@@ -1,15 +1,27 @@
 from __future__ import annotations
 
+import ast
+from typing import TYPE_CHECKING
+from typing import Any
 import unittest
+from unittest.mock import patch
 
 import pytest
+import torch
 
+import helion
+from helion._compiler.cute.passes import pipeline
 from helion._compiler.cute.passes.pipeline import DEVICE_BODY_PASSES
 from helion._compiler.cute.passes.pipeline import DEVICE_BODY_PROLOGUE
 from helion._compiler.cute.passes.pipeline import KERNEL_DEF_PASSES
 from helion._compiler.cute.passes.pipeline import DeviceBodyPass
 from helion._compiler.cute.passes.pipeline import PassContext
 from helion._compiler.cute.passes.pipeline import _check_pass_order
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.stored_row_kernels import random_rows_into
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.cpu_only
 
@@ -186,6 +198,58 @@ class TestCutePassPipeline(unittest.TestCase):
                 ),
                 set(),
             )
+
+
+@pytest.mark.cpu_render
+def test_every_entry_is_handed_statements_that_unparse() -> None:
+    """The passes print the statements they are handed through
+    ``ast.unparse``, which raises on an assignment or a loop without a
+    location.  The Philox packet lowering builds the assignments of its
+    packets with ``ast`` constructors and handed them on as they were, to
+    ``cut_carried_values`` and to the post-rename stage; the stages now give
+    such statements a location after every entry."""
+    bound = cpu_bind(random_rows_into, (torch.zeros(64, 1024), 123))
+    config = bound.config_spec.normalized_config(
+        helion.Config(
+            block_sizes=[4, 128],
+            num_threads=[0, 32],
+            cute_vector_widths=[1, 4],
+            cute_rng_packet=True,
+        )
+    )
+    handed: dict[str, str] = {}
+
+    def printing(entry: Any, statements: Callable[[Any], list[ast.stmt]]) -> Any:
+        def run(state: Any) -> None:
+            handed[entry.name] = ast.unparse(ast.Module(statements(state), []))
+            entry.run(state)
+
+        return entry._replace(run=run)
+
+    def tables(names: tuple[str, ...], statements: Any) -> dict[str, Any]:
+        return {
+            name: tuple(
+                printing(entry, statements) for entry in getattr(pipeline, name)
+            )
+            for name in names
+        }
+
+    with patch.multiple(
+        pipeline,
+        **tables(
+            ("DEVICE_BODY_PROLOGUE", "DEVICE_BODY_PASSES"),
+            lambda state: state.kernel_body,
+        ),
+        **tables(
+            ("KERNEL_DEF_PASSES",),
+            lambda state: [state.definition, *state.prefix],
+        ),
+    ):
+        code = bound.to_code(config)
+    assert "philox_packet_" in code
+    # The entries after the Philox lowering, one of each stage.
+    assert "philox_lanes_" in handed["cut_carried_values"]
+    assert "philox_lanes_" in handed["reassociate_boolean_guards"]
 
 
 if __name__ == "__main__":

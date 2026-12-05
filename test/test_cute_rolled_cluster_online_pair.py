@@ -68,7 +68,98 @@ def _rms_norm(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _softmax_scale_rebound_ahead_of_sum(x: torch.Tensor) -> torch.Tensor:
+    """``exp(x * c - max(x * c)) / sum`` whose row scalar ``c`` a loop negates
+    between the max and the sum: the sum's terms are not the values the max
+    reduced, so a warp's own maximum does not bound them."""
+    n, _m = x.size()
+    out = torch.empty_like(x)
+    for tile_n in hl.tile(n):
+        c = hl.full([tile_n], 1.0, dtype=x.dtype)
+        maximum = (x[tile_n, :] * c[:, None]).float().amax(-1)
+        for _step in hl.grid(3):
+            c = c * -1.0
+        values = (x[tile_n, :] * c[:, None]).float()
+        denominator = torch.exp(values - maximum[:, None]).sum(-1)
+        out[tile_n, :] = (
+            torch.exp(values - maximum[:, None]) / denominator[:, None]
+        ).to(x.dtype)
+    return out
+
+
+def _softmax_scale_rebound_behind_sum(x: torch.Tensor) -> torch.Tensor:
+    """The same row scalar negated between the sum and the write sweep: the
+    max and the sum read one value of it."""
+    n, _m = x.size()
+    out = torch.empty_like(x)
+    for tile_n in hl.tile(n):
+        c = hl.full([tile_n], 1.0, dtype=x.dtype)
+        maximum = (x[tile_n, :] * c[:, None]).float().amax(-1)
+        denominator = torch.exp(
+            (x[tile_n, :] * c[:, None]).float() - maximum[:, None]
+        ).sum(-1)
+        for _step in hl.grid(3):
+            c = c * -1.0
+        out[tile_n, :] = (
+            torch.exp((x[tile_n, :] * c[:, None]).float() - maximum[:, None])
+            / denominator[:, None]
+        ).to(x.dtype)
+    return out
+
+
+def _logsumexp_scale_rebound_ahead_of_sum(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape[0], dtype=torch.float32, device=x.device)
+    for row in hl.tile(x.shape[0]):
+        c = hl.full([row], 1.0, dtype=x.dtype)
+        maximum = (x[row, :] * c[:, None]).float().amax(-1)
+        for _step in hl.grid(3):
+            c = c * -1.0
+        denominator = torch.exp(
+            (x[row, :] * c[:, None]).float() - maximum[:, None]
+        ).sum(-1)
+        out[row] = denominator.log() + maximum
+    return out
+
+
+def _softmax_shifted_by_max_of_negated(x: torch.Tensor) -> torch.Tensor:
+    """``exp(v - max(-v)) / sum``: the sum's minuend is not the value the max
+    reduced."""
+    n, _m = x.size()
+    out = torch.empty_like(x)
+    for tile_n in hl.tile(n):
+        values = x[tile_n, :].float()
+        maximum = (-values).amax(-1)
+        denominator = torch.exp(values - maximum[:, None]).sum(-1)
+        out[tile_n, :] = (
+            torch.exp(values - maximum[:, None]) / denominator[:, None]
+        ).to(x.dtype)
+    return out
+
+
+def _softmax_with_exponentials(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A softmax that also stores its unnormalized ``exp(v - max(v))``."""
+    n, _m = x.size()
+    out = torch.empty_like(x)
+    exponentials = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        values = x[tile_n, :].float()
+        maximum = values.amax(-1)
+        e = torch.exp(values - maximum[:, None])
+        exponentials[tile_n, :] = e
+        out[tile_n, :] = (e / e.sum(-1)[:, None]).to(x.dtype)
+    return out, exponentials
+
+
 softmax_exact = helion.kernel(backend="cute", static_shapes=True)(_softmax)
+softmax_rebound_ahead = helion.kernel(backend="cute", static_shapes=True)(
+    _softmax_scale_rebound_ahead_of_sum
+)
+softmax_rebound_behind = helion.kernel(backend="cute", static_shapes=True)(
+    _softmax_scale_rebound_behind_sum
+)
+logsumexp_rebound_ahead = helion.kernel(backend="cute", static_shapes=True)(
+    _logsumexp_scale_rebound_ahead_of_sum
+)
 softmax_fast_math = helion.kernel(backend="cute", static_shapes=True, fast_math=True)(
     _softmax
 )
@@ -154,6 +245,49 @@ def test_exact_rolled_pair_keeps_every_exponential(register_row: bool) -> None:
     assert "cute.math.exp2(" not in code
     assert "scale=None, fastmath=False" in code
     assert "_rolled_pair_frame" in code
+
+
+def test_scale_rebound_between_the_max_and_the_sum_keeps_two_exchanges() -> None:
+    """A loop binds the row scalar of ``x * c`` again between the max and the
+    sum.  Ahead of ``ast_rename`` the loop's binding has a name of its own,
+    so both sweeps read ``c`` and their elements have the same text; they are
+    not the same values, and the sum stays in the frame of the row maximum."""
+    code = _render(softmax_rebound_ahead, cute_exact_div_form="plain")
+    assert WARP_PAIR not in code
+    assert PAIR not in code
+    assert code.count(CLUSTER) == 2
+    # Bound again behind the sum, both sweeps read one value: the pair forms.
+    code = _render(softmax_rebound_behind, cute_exact_div_form="plain")
+    assert code.count(WARP_PAIR) == 1
+    assert CLUSTER not in code
+
+
+@pytest.mark.parametrize(
+    "function", [_softmax_shifted_by_max_of_negated, _softmax_with_exponentials]
+)
+def test_fast_math_rolled_pair_needs_the_frame_to_itself(function: object) -> None:
+    """The cached pair takes the sum in the frame of each CTA's own maximum.
+    A maximum of other values than the sum exponentiates does not bound
+    them, and an exponential that is stored as well would be stored in that
+    frame: both keep two exchanges."""
+    kernel = helion.kernel(backend="cute", static_shapes=True, fast_math=True)(
+        function  # pyrefly: ignore [bad-argument-type]
+    )
+    code = _render(kernel)
+    assert PAIR not in code
+    assert WARP_PAIR not in code
+    assert code.count(CLUSTER) == 2
+
+
+def test_register_row_declines_a_scale_rebound_between_the_max_and_the_sum() -> None:
+    """The register-row lowering takes the same proof as the warp pair."""
+    code = _render(logsumexp_exact, cute_register_row=True)
+    assert "_register_row" in code
+    assert code.count(WARP_PAIR) == 1
+    code = _render(logsumexp_rebound_ahead, cute_register_row=True)
+    assert "_register_row" not in code
+    assert WARP_PAIR not in code
+    assert code.count(CLUSTER) == 2
 
 
 @pytest.mark.parametrize("kernel", [softmax_exact, softmax_fast_math])
@@ -245,3 +379,33 @@ class TestCuteRolledClusterOnlinePairCuda(TestCase):
         self.assertEqual(code.count(WARP_PAIR), 1)
         ref = torch.nn.functional.softmax(x, dim=1)
         torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-6)
+
+    def test_scale_rebound_between_the_max_and_the_sum_matches_torch(self) -> None:
+        """``sum(exp(-x - max(x)))``: rows whose CTA slices lie far apart
+        overflow in the frame of a warp's or CTA's own maximum of ``x``."""
+        torch.manual_seed(0)
+        x = torch.randn(8, 32768, device=DEVICE)
+        for row, low_first in ((1, True), (2, False)):
+            for segment in range(4):
+                columns = slice(segment * 8192, (segment + 1) * 8192)
+                if (segment % 2 == 0) == low_first:
+                    x[row, columns] = -50 + 5 * torch.rand(8192, device=DEVICE)
+                else:
+                    x[row, columns] = 40 + 4 * torch.rand(8192, device=DEVICE)
+        x = x.to(torch.float16)
+        maximum = x.float().amax(1, keepdim=True)
+        exponentials = torch.exp(-x.float() - maximum)
+        total = exponentials.sum(1, keepdim=True)
+        for kernel, config, expected in (
+            (softmax_rebound_ahead, {}, (exponentials / total).to(x.dtype)),
+            (
+                logsumexp_rebound_ahead,
+                {"cute_register_row": True},
+                (total.log() + maximum)[:, 0],
+            ),
+        ):
+            with self.subTest(kernel=kernel.name):
+                code, out = code_and_output(kernel, (x,), **(ROLLED | config))
+                self.assertNotIn(WARP_PAIR, code)
+                self.assertNotIn("_register_row", code)
+                torch.testing.assert_close(out, expected, rtol=2e-3, atol=1e-6)

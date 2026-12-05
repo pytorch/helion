@@ -10,6 +10,7 @@ from ._ast_pass_utils import is_name_assign
 from .analysis.online_pair import _PAIR_REDUCE
 from .analysis.online_pair import OnlinePairMatcher
 from .analysis.online_pair import _assigned_name
+from .analysis.online_pair import _Variables
 from .analysis.online_pair import _wrap_sites
 from .analysis.online_pair import rolled_pair_gate
 
@@ -76,14 +77,15 @@ def fuse_rolled_cluster_online_pair(
         working, owners, constexpr_values, rename_groups
     ):
         return _unwrap(working, owners)
-    for match in OnlinePairMatcher(working, rolled_pair_gate(owners)).proved():
+    variables = _Variables(rename_groups)
+    for match in OnlinePairMatcher(working, rolled_pair_gate(owners)).proved(variables):
         site_a, site_b, maximum, scale = (
             match.site_a,
             match.site_b,
             match.maximum,
             match.scale,
         )
-        frame = pair._unique_name(working, lambda name: name, "_rolled_pair_frame")
+        frame = pair._unique_name(working, variables.of, "_rolled_pair_frame")
         after_a = working.index(site_a.for_node) + 1
         working.insert(
             after_a,
