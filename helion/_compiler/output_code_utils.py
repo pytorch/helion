@@ -22,7 +22,12 @@ launch wrappers can instead implement ``Backend.build_standalone_code``.
 from __future__ import annotations
 
 import ast
+import builtins
+import dis
 import inspect
+import itertools
+import symtable
+from types import CodeType
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -33,6 +38,7 @@ from .backend import read_launcher_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -48,6 +54,386 @@ _SHIM_DOC = (
     "the ``helion`` namespace built from this function. The launcher is inlined in "
     "this private scope so its symbols can never collide with the kernel name."
 )
+
+
+def _artifact_global_reads(table: symtable.SymbolTable) -> set[str]:
+    """Use Python's scope analysis, including nested functions and defaults."""
+    names = {
+        symbol.get_name()
+        for symbol in table.get_symbols()
+        if symbol.is_global() and symbol.is_referenced()
+    }
+    for child in table.get_children():
+        names.update(_artifact_global_reads(child))
+    return names
+
+
+def compiled_scopes(source: str) -> Iterator[CodeType]:
+    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
+    while scopes:
+        scope = scopes.pop()
+        yield scope
+        scopes.extend(code for code in scope.co_consts if isinstance(code, CodeType))
+
+
+def _is_class_scope(scope: CodeType) -> bool:
+    return scope.co_name != "<module>" and not (scope.co_flags & inspect.CO_OPTIMIZED)
+
+
+def _class_bindings_at_load(
+    scope: CodeType, instructions: list[dis.Instruction]
+) -> dict[int, frozenset[str]]:
+    """Names bound on every incoming path through a class body."""
+    by_offset = {instruction.offset: instruction for instruction in instructions}
+    following = {a.offset: b.offset for a, b in itertools.pairwise(instructions)}
+    exception_entries = getattr(dis.Bytecode(scope), "exception_entries", ())
+    jump_opcodes = set(dis.hasjabs) | set(dis.hasjrel)
+    no_fallthrough = {
+        "JUMP",
+        "JUMP_ABSOLUTE",
+        "JUMP_BACKWARD",
+        "JUMP_BACKWARD_NO_INTERRUPT",
+        "JUMP_FORWARD",
+        "JUMP_NO_INTERRUPT",
+        "RAISE_VARARGS",
+        "RERAISE",
+        "RETURN_CONST",
+        "RETURN_VALUE",
+    }
+    entry = instructions[0].offset
+    states: dict[int, frozenset[str]] = {entry: frozenset()}
+    pending = [entry]
+
+    def propagate(target: int, names: frozenset[str]) -> None:
+        current = states.get(target)
+        incoming = names if current is None else current & names
+        if incoming != current:
+            states[target] = incoming
+            pending.append(target)
+
+    while pending:
+        offset = pending.pop()
+        instruction = by_offset[offset]
+        before = states[offset]
+        after = before
+        name = instruction.argval
+        if instruction.opname == "SETUP_ANNOTATIONS":
+            after = before | {"__annotations__"}
+        elif isinstance(name, str):
+            if instruction.opname == "STORE_NAME":
+                after = before | {name}
+            elif instruction.opname == "DELETE_NAME":
+                after = before - {name}
+        if instruction.opcode in jump_opcodes and isinstance(name, int):
+            # Python 3.10 encodes exception handlers as setup jumps.
+            propagate(
+                name, frozenset() if instruction.opname.startswith("SETUP_") else after
+            )
+        if offset in following and instruction.opname not in no_fallthrough:
+            propagate(following[offset], after)
+        for handler in exception_entries:
+            if handler.start <= offset < handler.end:
+                propagate(handler.target, before)
+    return states
+
+
+def global_name_accesses(scope: CodeType) -> Iterator[tuple[str, str | None]]:
+    """Yield global reads and any attributes immediately accessed on them."""
+    instructions = list(dis.get_instructions(scope))
+    bindings = (
+        _class_bindings_at_load(scope, instructions) if _is_class_scope(scope) else {}
+    )
+    for load, following in itertools.pairwise(instructions):
+        name = load.argval
+        if not isinstance(name, str):
+            continue
+        if load.opname == "LOAD_GLOBAL" or (
+            load.opname == "LOAD_NAME" and name not in bindings.get(load.offset, ())
+        ):
+            attribute = following.argval
+            yield (
+                name,
+                (
+                    attribute
+                    if following.opname in ("LOAD_ATTR", "LOAD_METHOD")
+                    and isinstance(attribute, str)
+                    else None
+                ),
+            )
+
+
+def class_fallback_reads(source: str) -> dict[tuple[str, int], set[str]]:
+    """Names a class body can read from the module at runtime."""
+    fallbacks = {}
+    if "class" not in source:
+        return fallbacks
+    for scope in compiled_scopes(source):
+        if not _is_class_scope(scope):
+            continue
+        fallbacks[scope.co_name, scope.co_firstlineno] = {
+            name for name, _ in global_name_accesses(scope)
+        }
+    return fallbacks
+
+
+def _artifact_annotation_reads(tree: ast.AST) -> set[str]:
+    # Future/quoted annotations are absent from Python's runtime symbol table,
+    # but may subsequently be evaluated by the backend or typing machinery.
+    names: set[str] = set()
+    pending = [(tree, False)]
+    while pending:
+        node, in_function = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            in_function = True
+        elif isinstance(node, ast.ClassDef):
+            in_function = False
+        pending.extend((child, in_function) for child in ast.iter_child_nodes(node))
+        annotation = None
+        if isinstance(node, ast.arg) or (
+            isinstance(node, ast.AnnAssign) and not in_function
+        ):
+            annotation = node.annotation
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotation = node.returns
+        if annotation is None:
+            continue
+        for value in ast.walk(annotation):
+            if isinstance(value, ast.Name):
+                names.add(value.id)
+            elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+                try:
+                    expression = ast.parse(value.value, mode="eval")
+                except SyntaxError:
+                    continue
+                names.update(
+                    item.id
+                    for item in ast.walk(expression)
+                    if isinstance(item, ast.Name)
+                )
+    return names
+
+
+def _artifact_runtime_nodes(tree: ast.Module) -> set[ast.AST]:
+    """Recognize the exact compiler-owned runtime, including optional CUDA APIs."""
+    from ..autotuner.aot_compile import _standalone_value_key
+    from .triton.backend import TritonBackend
+
+    canonical = _runtime_shim_statements(
+        TritonBackend().dependency_free_launcher_info, tree
+    )[0]
+    canonical_dumps = {
+        ast.dump(canonical),
+        ast.dump(ast.parse(inspect.getsource(_standalone_value_key)).body[0]),
+    }
+    return {
+        child
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and ast.dump(node) in canonical_dumps
+        for child in ast.walk(node)
+    }
+
+
+def _check_artifact_helion_namespace(tree: ast.Module) -> None:
+    """Reject references the inlined Helion namespace cannot satisfy."""
+    from .triton.backend import TritonBackend
+
+    info = TritonBackend().dependency_free_launcher_info
+    runtime_names = set(dependency_free_runtime_names(info))
+    host_names = {helper.__name__ for helper in _HOST_FUNCTIONS}
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Name)
+            and node.id == "helion"
+            and isinstance(node.ctx, ast.Load)
+        ):
+            continue
+        attribute = parents.get(node)
+        if isinstance(attribute, ast.Attribute) and attribute.value is node:
+            if attribute.attr in host_names:
+                continue
+            if attribute.attr == "runtime":
+                runtime_attribute = parents.get(attribute)
+                if (
+                    isinstance(runtime_attribute, ast.Attribute)
+                    and runtime_attribute.value is attribute
+                    and runtime_attribute.attr in runtime_names
+                ):
+                    continue
+        raise ValueError(
+            "artifact source uses an unsupported Helion namespace reference"
+        )
+
+
+def _check_artifact_torch_namespace(tree: ast.Module) -> None:
+    # Library registrations are process-local and can extend existing namespaces.
+    # Require direct Torch module references so a registry cannot escape via an alias.
+    registries = {"ops", "_ops", "classes", "_classes"}
+    torch_names = set()
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        for alias in node.names:
+            module = alias.name if isinstance(node, ast.Import) else node.module or ""
+            parts = module.split(".")
+            if parts[0] != "torch":
+                continue
+            if (
+                len(parts) > 1
+                and parts[1] in registries
+                or module == "torch"
+                and isinstance(node, ast.ImportFrom)
+                and alias.name in registries
+            ):
+                raise ValueError("artifact source depends on a Torch operator registry")
+            if isinstance(node, ast.Import) and (module == "torch" or not alias.asname):
+                torch_names.add(alias.asname or "torch")
+    for node, parent in parents.items():
+        if (
+            not isinstance(node, ast.Name)
+            or not isinstance(node.ctx, ast.Load)
+            or node.id not in torch_names
+        ):
+            continue
+        if not isinstance(parent, ast.Attribute) or parent.value is not node:
+            raise ValueError(
+                "artifact source uses a Torch operator registry or indirect module access"
+            )
+        attribute: ast.AST | None = parent
+        while isinstance(attribute, ast.Attribute):
+            if attribute.attr in registries:
+                raise ValueError("artifact source depends on a Torch operator registry")
+            attribute = parents.get(attribute)
+
+
+def close_artifact_source(source: str) -> str:
+    """Require emitted artifact code to depend only on its declared runtimes.
+
+    This checks the generated program, not equivalence to future executions of
+    the original Python kernel. Torch, Triton and the standard-library modules
+    used by native code generation are trusted runtime dependencies, as is the
+    exact native launcher (whose optional residency checks use CUDA bindings).
+    This is not a sandbox for untrusted source or a monkeypatched installation.
+    """
+    tree = ast.parse(source)
+    _check_artifact_helion_namespace(tree)
+    _check_artifact_torch_namespace(tree)
+    runtime_nodes = _artifact_runtime_nodes(tree)
+    source = ast.unparse(tree)
+    table = symtable.symtable(source, "<helion-artifact>", "exec")
+    class_reads = set().union(*class_fallback_reads(source).values())
+    referenced = (
+        _artifact_global_reads(table) | _artifact_annotation_reads(tree) | class_reads
+    )
+    # These are dependencies of the emitted launcher/dispatcher, not an
+    # allowlist of operations in the source Helion kernel.
+    runtime_modules = {
+        "__future__",
+        "builtins",
+        "collections",
+        "contextvars",
+        "functools",
+        "inspect",
+        "math",
+        "operator",
+        "torch",
+        "triton",
+        "types",
+        "typing",
+        "weakref",
+    }
+    dynamic_names = {
+        "__import__",
+        "__builtins__",
+        "eval",
+        "exec",
+        "compile",
+        "globals",
+        "locals",
+        "import_module",
+        "load_module",
+        "exec_module",
+    }
+    for node in ast.walk(tree):
+        if node in runtime_nodes:
+            continue
+        if (
+            (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id in dynamic_names
+            )
+            or isinstance(node, ast.Attribute)
+            and node.attr in dynamic_names
+        ):
+            raise ValueError("artifact source uses dynamic Python namespace access")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "vars"
+            and not node.args
+        ):
+            raise ValueError("artifact source uses dynamic Python namespace access")
+    for node in tuple(ast.walk(tree)):
+        if node in runtime_nodes or not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        kept = []
+        for alias in node.names:
+            if alias.name in dynamic_names:
+                raise ValueError("artifact source uses dynamic Python namespace access")
+            module = alias.name if isinstance(node, ast.Import) else node.module or ""
+            if alias.name == "*" or isinstance(node, ast.ImportFrom) and node.level:
+                raise ValueError(
+                    "artifact source cannot use relative or wildcard imports"
+                )
+            if module.split(".")[0] in runtime_modules:
+                kept.append(alias)
+                continue
+            name = alias.asname or (
+                alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name
+            )
+            # Only discard compiler-emitted top-level imports. Nested imports
+            # are rejected conservatively; they may have runtime side effects.
+            if node not in tree.body or name in referenced:
+                raise ValueError(
+                    f"artifact source depends on external module {module!r}"
+                )
+        if kept:
+            node.names = kept
+        else:
+            tree.body.remove(node)
+    closed = ast.unparse(tree) + "\n"
+    closed_table = symtable.symtable(closed, "<helion-artifact>", "exec")
+    bound = {
+        symbol.get_name()
+        for symbol in closed_table.get_symbols()
+        if symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()
+    }
+    implicit = {
+        "__name__",
+        "__doc__",
+        "__package__",
+        "__file__",
+        "__spec__",
+        "__loader__",
+        "__cached__",
+    }
+    missing = (
+        (_artifact_global_reads(closed_table) | class_reads)
+        - bound
+        - set(vars(builtins))
+        - implicit
+    )
+    if missing:
+        raise ValueError(
+            f"artifact source has unbound global names: {', '.join(sorted(missing))}"
+        )
+    return closed
 
 
 # The functions of the ``helion`` package that the host code of a kernel may
@@ -184,15 +570,16 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
     from ..runtime import _grid_range_length
 
     functions = host_functions_read(body)
-    host_functions: list[ast.stmt] = []
+    host_namespace: list[ast.stmt] = []
     namespace = "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
     if functions:
-        host_functions = private_module_statements(
-            "".join(inspect.getsource(fn) for fn in functions),
-            "_make_helion_functions",
-            [fn.__name__ for fn in functions],
+        host_namespace = private_module_statements(
+            "\n".join(inspect.getsource(fn) for fn in functions)
+            + "\nruntime = _make_helion_runtime()\n",
+            "_make_helion_namespace",
+            ["runtime", *(fn.__name__ for fn in functions)],
         )
-        namespace += "helion.__dict__.update(_make_helion_functions().__dict__)\n"
+        namespace = "helion = _make_helion_namespace()\n"
     module = ast.parse(
         f"{namespace}{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
     )
@@ -205,7 +592,7 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
             dependency_free_runtime_names(info),
             doc=_SHIM_DOC,
         ),
-        *host_functions,
+        *host_namespace,
         *module.body,
     ]
 
