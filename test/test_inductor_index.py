@@ -6,6 +6,7 @@ import unittest
 import pytest
 import sympy
 import torch
+from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.common import IndentedBuffer
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
@@ -20,14 +21,18 @@ from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 
+import helion
 from helion._compat import requires_torch_version
 from helion._testing import TestCase
 from helion._testing import skipIfFn
+from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import inductor_names_z0
@@ -780,6 +785,46 @@ class TestPersistentLoad(TestCase):
             "tmp0 = hl.load(__arg0__, [tile_x, slice(None)],"
             " extra_mask=mask.reshape([tile_x, 1]))\n",
         )
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("the refused configs are the CuTe backend's")
+    def test_masked_load_of_an_in_place_buffer_reads_its_parameter(self):
+        # A conv's output y, updated in place under a mask (y[:, :, :8] * 2)
+        # beside its amax over rdims of 513: the kernel writes y in place and
+        # reads it under tile_x < 8 through the in-place parameter, so it takes
+        # y once. Through a view of the mask's bound, y was two parameters,
+        #     kernel(in0: torch.Tensor, in_out0: torch.Tensor, out0: ...)
+        # and the CuTe backend refused the configs whose lane loops run the
+        # reduction (256 threads over 513): "synthetic-lane reduction would
+        # reorder a potentially aliasing write".
+        def fn(x, w):
+            y = torch.nn.functional.conv2d(x, w, padding=1)
+            z = y.clone()
+            z[:, :, :8] = y[:, :, :8] * 2
+            return z, z.float().amax(-1)
+
+        sources = helion_sources(
+            fn,
+            cuda_tensor(8, 16, 32, 513, dtype=torch.bfloat16),
+            cuda_tensor(16, 16, 3, 3, dtype=torch.bfloat16),
+        )
+        (source,) = [source for source in sources if "torch.amax" in source]
+        self.assertIn("def kernel(in_out0: torch.Tensor, out0: torch.Tensor)", source)
+        self.assertRegex(
+            source, r"hl\.load\(in_out0, \[tile_y, tile_x, slice\(None\)\]"
+        )
+        kernel = PyCodeCache.load(source).kernel
+        y = torch.randn(8, 16, 32, 513).to(torch.bfloat16)
+        args = (y.view(128, 32, 513), torch.empty(128, 32))
+        with cpu_target():
+            bound = cpu_bind(kernel, args)
+            lanes = {
+                **bound.config_spec.default_config(),
+                "num_threads": [0, 0, 256],
+                "cute_vector_widths": [1, 1, 1],
+                "cute_reduction_reloads": ["register"],
+            }
+            self.assertIn("_helion_kernel", bound.to_code(helion.Config(**lanes)))
 
 
 # A persistent kernel that reads its rdim as 2 runs of a tile of the runs

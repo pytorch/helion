@@ -293,6 +293,35 @@ def conv_inplace(x, w):
     return y, y.pow(2).mean(-1)
 
 
+# The kernel helion.inductor writes for a conv's output y [8, 16, 32, 513],
+# updated in place with y[:, :, :8] * 2, and the amax of each rdim of it
+# (TestPersistentLoad.test_masked_load_of_an_in_place_buffer_reads_its_parameter,
+# rendered on CPU): the masked load reads y through the in-place parameter.
+IN_PLACE_MASKED_UPDATE_KERNEL = """\
+import torch
+import helion
+import helion.language as hl
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def kernel(in_out0: torch.Tensor, out0: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile([128, 32]):
+        tmp9 = in_out0[tile_y, tile_x, :].to(torch.float32)
+        tmp0 = (tile_x.index).to(torch.int64)
+        tmp1 = hl.full([], 8, dtype=torch.int64)
+        tmp2 = tmp0 < tmp1
+        tmp3 = hl.load(in_out0, [tile_y, tile_x, slice(None)], extra_mask=tmp2.reshape([tile_x, 1])).to(torch.float32)
+        tmp4 = 2.0
+        tmp5 = tmp3 * tmp4
+        tmp6 = 0.0
+        tmp7 = tmp2.reshape([tile_x, 1])
+        tmp8 = torch.where(tmp7, tmp5, tmp6)
+        tmp10 = torch.where(tmp7, tmp8, tmp9)
+        in_out0[tile_y, tile_x, :] = tmp10.to(torch.bfloat16)
+        tmp11 = torch.amax(tmp10, -1)
+        out0[tile_y, tile_x] = tmp11
+"""
+
+
 def pin_blocks(r_block: int):
     """A patch of helion.kernel that pins each kernel's blocks: 1 for its outer
     tiles and r_block for the tile of its inner loop (tile_r, or a mix-order
@@ -2495,6 +2524,34 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         torch.testing.assert_close(y, conv + 1)
         expected = (conv + 1).pow(2).mean(-1)
         torch.testing.assert_close(mean, expected, rtol=1e-4, atol=1e-4)
+
+    def test_masked_load_of_an_in_place_buffer(self):
+        # The kernel of TestPersistentLoad.test_masked_load_of_an_in_place_buffer_reads_its_parameter
+        # (a CPU render: a GPU's conv layout keeps y from being reused in
+        # place there) on a GPU: reading the in-place buffer under the mask
+        # through its one parameter, it runs the config whose lanes loop over
+        # the rdim (256 threads over 513), which CuTe refused with two
+        # parameters of the buffer, and matches eager.
+        if not _has_cute_dsl():
+            self.skipTest("requires CuTeDSL")
+        kernel = PyCodeCache.load(IN_PLACE_MASKED_UPDATE_KERNEL).kernel
+        # Stands in for the conv's output; the kernel updates its clone z in
+        # place.
+        y = torch.randn(8, 16, 32, 513, device=DEVICE, dtype=torch.bfloat16)
+        z, amax = y.clone(), torch.empty(8, 16, 32, device=DEVICE)
+        args = (z.view(128, 32, 513), amax.view(128, 32))
+        bound = kernel.bind(args)
+        lanes = {
+            **bound.config_spec.default_config(),
+            "num_threads": [0, 0, 256],
+            "cute_vector_widths": [1, 1, 1],
+            "cute_reduction_reloads": ["register"],
+        }
+        bound.compile_config(helion.Config(**lanes))(*args)
+        expected = y.clone()
+        expected[:, :, :8] = y[:, :, :8] * 2
+        torch.testing.assert_close(z, expected)
+        torch.testing.assert_close(amax, expected.float().amax(-1))
 
     def test_masked_view(self):
         # TestInductorBackend.test_masked_view's pad: CuTe reads x through its
