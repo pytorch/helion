@@ -63,11 +63,12 @@ def dot(
              If None, a new tensor is created with appropriate dtype based on inputs.
         out_dtype: Optional dtype that controls the output type of the multiplication prior
             to any accumulation. This maps directly to the Triton ``tl.dot`` ``out_dtype``
-            argument and overrides the default promotion rules when provided.
+            argument and overrides the default dtype below when provided.
 
     Returns:
         Result of matrix multiplication. If acc is provided, returns acc + (mat1 @ mat2).
-        Otherwise returns (mat1 @ mat2) with promoted dtype.
+        Otherwise returns (mat1 @ mat2) in float32, or in int32 when an input is int8,
+        unless out_dtype is given.
 
     Example:
         >>> # FP8 example
@@ -79,7 +80,7 @@ def dot(
         >>> # Float16 example
         >>> a = torch.randn(32, 64, device="cuda", dtype=torch.float16)
         >>> b = torch.randn(64, 128, device="cuda", dtype=torch.float16)
-        >>> result = hl.dot(a, b)  # result dtype will be torch.float16
+        >>> result = hl.dot(a, b)  # result dtype will be torch.float32
 
         >>> # Int8 example
         >>> a = torch.randint(-128, 127, (32, 64), device="cuda", dtype=torch.int8)
