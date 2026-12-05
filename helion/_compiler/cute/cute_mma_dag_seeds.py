@@ -32,6 +32,7 @@ from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
 from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from .cute_mma_dag import MMA_DAG_CLUSTER_MAX
+from .cute_mma_dag import MMA_DAG_DEFAULT_WARPS
 from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
 from .cute_mma_dag import MMA_DAG_DERIVED_KEY
 from .cute_mma_dag import MMA_DAG_DERIVED_PASS
@@ -257,6 +258,7 @@ class MmaDagSeedPlanner:
         """The seeds in rank order: the tile seeds of both modes, then the
         twins each step inserts behind the seed it varies."""
         ranked, tensor_memory = self.tile_seeds()
+        self.int8_register_seed(ranked)
         if tensor_memory:
             top = tensor_memory[0]
             self.pass_warps_seed(ranked, top)
@@ -365,6 +367,46 @@ class MmaDagSeedPlanner:
         ][:SEED_TILES]
         ladder = ladder + extra
         return ladder, [seed for seed in ladder if ctas(seed) == most]
+
+    def int8_register_seed(self, ranked: list[MmaDagSeed]) -> None:
+        """A program with int8 dots leads with four warps at one stage on
+        the largest root tile whose fragments fit four warps (the squarer,
+        then the wider last root axis first among equal areas).  Its byte operands convert
+        in registers on top of fragments at the register budget: at two
+        stages ptxas spills, and eight warps leave one CTA per SM to hide
+        the per-block waits.  RTX 5080, W4A8 linears at M = 4096 (gs 256):
+        o 64x128 w4 s1 676 us (224 registers) against 754 at s2 (243) and
+        707 at the ladder's 128x128 w8 s2 (254 registers, spilling); gate/up
+        64x64 w4 s1 1664 us (M = 1024; 220 registers) against 3789 at s2
+        (254 + 224 B of stack) and 3776 at the ladder's 64x128 w8 s2 (254 +
+        224 B); among equal areas 64x128 676 us against 128x64 769 (o).
+        The seed moves to the front; the ladder follows for the search."""
+        facts = self.facts
+        if not facts.int8_dots:
+            return
+        best: tuple[tuple[int, int, tuple[int, ...]], Mapping[int, int]] | None = None
+        for sizes, _warps, _stages in mma_dag_seed_configs(facts):
+            if (
+                mma_dag_config_reason(facts, sizes, MMA_DAG_DEFAULT_WARPS, 1)
+                is not None
+            ):
+                continue
+            resolved = self.resolved(sizes)
+            roots = [
+                resolved[i]
+                for i, axis in enumerate(facts.axes)
+                if axis.kind == AXIS_ROOT
+            ]
+            area = 1
+            for tile in roots:
+                area *= tile
+            key = (area, -sum(roots), tuple(reversed(roots)))
+            if best is None or key > best[0]:
+                best = (key, sizes)
+        if best is None:
+            return
+        seed = MmaDagSeed(MMA_DAG_WARP, best[1], MMA_DAG_DEFAULT_WARPS, 1)
+        ranked[:] = [seed, *(entry for entry in ranked if not entry.same_seed(seed))]
 
     def lane_twins(self, ranked: list[MmaDagSeed]) -> None:
         """A grid short of one wave at the first warp seed's tile (fewer CTAs
