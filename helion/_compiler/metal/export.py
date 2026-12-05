@@ -98,7 +98,11 @@ class MetalArgument:
     starts from zero: ticket counters the host code allocates zeroed per
     call, per-tile counters zeroed once and reset by the kernel's last
     arrivers (``metal_launcher.tile_counters``).  Written, and read only as
-    those zeros.
+    those zeros.  ``handed_on`` marks a buffer of such a launch that a phase
+    writes before any phase reads it (``PHASE_ACCESS_GLOBAL``): it carries
+    what phases computed to later ones, and what it held before the launch
+    reaches a read only where the phases before it leave elements, as for
+    an output.
     """
 
     name: str
@@ -108,6 +112,7 @@ class MetalArgument:
     read: bool = False
     shares_storage: bool = False
     counters: bool = False
+    handed_on: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,7 +195,11 @@ class MLXKernel:
     are fresh arrays, so what the host code put in them before the launch
     (``torch.zeros``, say, for a kernel that writes only part of its output)
     reaches the kernel only as ``init_value``, one value for every output,
-    which the caller of :meth:`MetalLaunch.to_mlx` states.  An input may be
+    which the caller of :meth:`MetalLaunch.to_mlx` states.  A launch of
+    ``hl.barrier()`` phases has its ticket counters among its outputs and an
+    ``init_value`` of 0: MLX fills every output before each call, so the
+    counters start from zero.  A buffer its phases hand on
+    (``MetalArgument.handed_on``) is an output too.  An input may be
     an array of another dtype with the same bytes (MLX's ``uint32``
     quantized weights for a kernel that reads ``int16``): the source
     reinterprets each buffer as the kernel's own element type.
@@ -260,17 +269,32 @@ class MetalLaunch:
         launch, the header only when it compiles.
 
         Refused (``BackendUnsupported``): a buffer the kernel both reads and
-        writes, since MLX's outputs are fresh arrays; a written buffer that
+        writes, since MLX's outputs are fresh arrays, but for one that a
+        phase of a launch of ``hl.barrier()`` phases writes before any phase
+        reads it (``MetalArgument.handed_on``): an output like the others,
+        so what it held before the launch reaches the kernel as
+        ``init_value``, at the elements the phases before a read leave, and
+        an ``init_value`` of None says that they leave none; a written buffer that
         shares storage with another argument, since MLX passes each array as
         its own buffer; a buffer that is not row-contiguous, since the
         kernel indexes it by its strides; an input of fewer than
         ``MLX_MAX_CONSTANT_ARRAY_SIZE`` elements that the kernel reads
         through a ``device`` pointer (``MSLKernel.device_views``: MPP views
         and the loads that cast a buffer to one), since MLX binds such an
-        input in ``constant`` memory; the ticket counters of a launch of
-        ``hl.barrier()`` phases (``MetalArgument.counters``), which each
-        call has to start at 0; and a grid of more than ``MAX_GRID_X``
+        input in ``constant`` memory; and a grid of more than ``MAX_GRID_X``
         threadgroups along x, which :meth:`_MetalKernel.launch` refuses too.
+
+        A launch of ``hl.barrier()`` phases (``ticketed_phases.py``) runs
+        under MLX as under Helion, however many threadgroups the GPU keeps
+        resident: in one flat launch of ticketed phases the threadgroups take
+        their tasks from the ticket counter, not from their grid positions,
+        so every task a threadgroup waits for belongs to one that is running;
+        under per-tile completion nothing waits, since the last arriver of a
+        tile runs its later phase itself.  Either way each call has to start
+        its counters (``MetalArgument.counters``) at 0, so they are an
+        output, and the ``init_value`` of such a launch is 0, from None as
+        well; another is refused.  MLX fills every output with it before each
+        call, the buffers its last call left included.
 
         ``init_value`` is MLX's fill for every output, all that reaches the
         kernel of what its outputs held before the launch: None when the
@@ -314,6 +338,7 @@ class MetalLaunch:
         bound = [(p, arguments[p.name]) for p in msl.params]
         buffers = {p.name: a for p, a in bound if not p.by_value}
         _check_mlx_buffers(buffers, msl.device_views)
+        counters = [n for n, a in buffers.items() if a.counters]
         inputs = [n for n, a in buffers.items() if not a.written]
         outputs = [n for n, a in buffers.items() if a.written]
         mlx_names = _mlx_names(list(buffers))
@@ -414,6 +439,16 @@ class MetalLaunch:
         gx, gy, gz = self.grid
         bx, by, bz = self.threadgroup
         written = {n: cast("torch.Tensor", buffers[n].value) for n in outputs}
+        fill = _captured_init_value(written) if init_value == "captured" else init_value
+        if counters and fill is None:
+            fill = 0.0
+        elif counters and fill != 0.0:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"buffer {counters[0]} holds the ticket counters of a launch of "
+                "hl.barrier() phases, which start each call at 0, but "
+                f"init_value {fill} fills every output: pass None or 0",
+            )
         return MLXKernel(
             name=name,
             header=header,
@@ -425,11 +460,7 @@ class MetalLaunch:
             output_dtypes=tuple(t.dtype for t in written.values()),
             grid=(gx * bx, gy * by, gz * bz),
             threadgroup=self.threadgroup,
-            init_value=(
-                _captured_init_value(written)
-                if init_value == "captured"
-                else init_value
-            ),
+            init_value=fill,
             runtime_sizes=(
                 None
                 if sizes is None
@@ -593,12 +624,7 @@ def _check_mlx_buffers(
 ) -> None:
     for name, a in buffers.items():
         t = cast("torch.Tensor", a.value)
-        if a.counters:
-            reason = (
-                "holds the ticket counters of a launch of hl.barrier() phases, "
-                "which each call has to start at 0"
-            )
-        elif a.written and a.read:
+        if a.written and a.read and not a.handed_on:
             reason = "is read and written, but MLX hands a kernel fresh outputs"
         elif a.written and a.shares_storage:
             reason = "is written and shares storage, unlike MLX's arrays"
