@@ -2015,6 +2015,9 @@ class DeviceIR:
             grid_axis_block_ids=grid_axis_block_ids,
             live_tile_steps=analysis.kernel_live_tile_steps(),
             coalescing_sensitive_block_ids=tuple(sorted(coalescing_sensitive)),
+            reduction_operands=analysis.kernel_reduction_operands(),
+            has_unsized_value_or_access=analysis.kernel_has_unsized_value_or_access(),
+            load_vectors=analysis.kernel_load_vectors(),
         )
 
     def _per_reduction_memory_fields(
