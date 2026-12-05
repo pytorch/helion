@@ -18,6 +18,7 @@ from test.cute_population_contracts import _target
 from test.test_cute_grouped_prefix_adaptive_n_codegen import _kernel_ast
 from test.test_cute_grouped_prefix_adaptive_n_codegen import _plans
 
+from helion._compiler.cute.grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from helion._compiler.cute.grouped_prefix_adaptive_n_codegen import _is_role
 from helion._compiler.cute.grouped_prefix_adaptive_n_codegen import _role_payload
 from helion._compiler.cute.tcgen05_config import facts
@@ -26,12 +27,14 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import require_cute_codegen
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_grouped_configs import prefix_recipe_args as _args
 from helion._testing.cute_grouped_configs import prefix_recipes as _recipes
 from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 from helion._testing.cute_grouped_gemm import grouped_d_shift_config as _ordinary_config
 from helion._testing.cute_sdk_module import sdk_module as _sdk
+from helion.exc import InvalidConfig
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 
 if TYPE_CHECKING:
@@ -538,3 +541,22 @@ def test_m256_live_graph_branch_changes_and_input_preservation(
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(captured.cpu(), expected(skewed), rtol=0, atol=0)
+
+
+def test_m256_recipe_does_not_take_the_mixed_row_order() -> None:
+    """The recipe's panel decoder is the native raster's row choice alone
+    and does not apply ``tcgen05_grouped_mixed_rows``.  A recipe that names
+    the key is refused by name, and a repair keeps the recipe and drops the
+    order.  (A B200 bind: the rule reads no fact of a device.)"""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        # (32-bit row indices: the mixed order is a held bind's, and no
+        # bind is held under 64-bit ones)
+        spec = cpu_bind(with_index_type(_kernel()), _args(m=8192, k=256)).config_spec
+        recipe = _recipe(spec)
+        assert spec.normalized_config(deepcopy(recipe))[KEY] is True
+        recipe.config[GROUPED_MIXED_ROWS_KEY] = True
+        with pytest.raises(InvalidConfig, match="is not taken beside"):
+            spec.normalized_config(deepcopy(recipe))
+        spec.normalize(recipe, _fix_invalid=True)
+        assert recipe.config.get(KEY) is True
+        assert GROUPED_MIXED_ROWS_KEY not in recipe.config

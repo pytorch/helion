@@ -323,6 +323,11 @@ class CuteTcgen05Config:
         # promoted is held as one with them is.
         self.grouped_worklist_default_displaced: bool = False
         self.grouped_device_rhs_n_major: bool = False
+        # The same weights (the transposed view of stored ones) at a bind
+        # that is offered the M,N device worklist on them
+        # (``cute_mma._mn_major_b_worklist_offered``): its M,N seeds, and
+        # the repair of a sampled M,N worklist.
+        self.grouped_device_mn_major_b_offered: bool = False
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
         self.grouped_d_shift_supported: bool = False
@@ -370,6 +375,21 @@ class CuteTcgen05Config:
             int, GroupedPrefixAdaptiveNProfile
         ] = {}
         self.grouped_device_mn_swizzle_supported: bool = False
+        # The same proof held by a worklist that stores a program of its
+        # accumulator, every store into storage of the kernel's own: a config
+        # may name the panel its M,N tiles walk.  The panel policies stay
+        # unsearched and unseeded for it.
+        self.grouped_program_mn_panel_supported: bool = False
+        # Every worklist a config may name a panel for: the two above, the
+        # worklist whose output is a caller's or whose rows are placed,
+        # behind the launch guard, and each of them on transposed weights.
+        self.grouped_named_mn_panel_supported: bool = False
+        # (groups, rows, columns) of the device worklist at this binding,
+        # where all three are known: what the raster of a panel is bounded
+        # at (``grouped_device_panel_index_domain``).  The lowering judges a
+        # config's panel on the sizes it compiles; the search reads these to
+        # keep its samples inside that domain, as the seeds are.
+        self.grouped_panel_extents: tuple[int, int, int] | None = None
         self.grouped_full_coverage_supported: bool = False
         self.grouped_full_coverage_eligible: bool = False
         self.grouped_row_union_supported: bool = False

@@ -618,7 +618,9 @@ these labelled lines.
   stages, a row tile
   above 128 rows on a buffer whose row tile the worklist heuristic
   reopened, and an M,N worklist of a held bind with static shapes whose
-  worklist owns its root loop and has no fresh-output proof
+  worklist owns its root loop and has no fresh-output proof, an M,N
+  worklist over weights stored along N and a worklist whose panels hold
+  mixed rows (`tcgen05_grouped_mixed_rows`), each with that proof too
   (`cute_mma._worklist_names_layout_type`), and every config of a
   ragged-K grouped GEMM, whose rewritten launch plan names the type
   (`ragged_k_gemm_codegen.rewrite_plans`). A worklist on the 64-row

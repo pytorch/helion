@@ -90,6 +90,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_grouped_full_coverage",
         "tcgen05_grouped_l2_swizzle_alternate",
         "tcgen05_grouped_l2_swizzle_mn_ratio",
+        "tcgen05_grouped_mixed_rows",
         "tcgen05_grouped_mode",
         "tcgen05_grouped_prefix_adaptive_n",
         "tcgen05_grouped_row_union_ab_stages",

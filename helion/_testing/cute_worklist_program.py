@@ -2,7 +2,8 @@
 
 ``plain`` is the device-offset worklist as it has always been written: a
 rank-three weight, rows ``offsets[g] + m`` of the group, the rounded
-accumulator stored at them.  ``gated`` stores the gate of paired columns of
+accumulator stored at them (``plain_fresh`` into an output the kernel
+allocates).  ``gated`` stores the gate of paired columns of
 that accumulator instead (``cute_epilogue.gate``): it splits the tile's
 columns into panels of two packets of eight, which no other lowering
 compiles, so the worklist's lanes run it.  ``plain`` followed by
@@ -20,7 +21,9 @@ of a worklist computes, and ``gated_beside`` has a statement of its own
 beside the gate.
 
 ``gated_saved`` is the gate with stores of the product it gates, its gate
-columns in one half of a tensor and its up columns in the other.
+columns in one half of a tensor and its up columns in the other
+(``gated_saved_fresh`` into tensors the kernel allocates: its tiles are
+independent, whatever their order).
 ``gated_saved_window`` is that kernel with the saved product in rows of a
 flat buffer, at a place the device reads from a field (a planner's arena,
 whose fields another kernel lays out); ``saved_window_named`` is its stores
@@ -148,31 +151,6 @@ def plain(
 ) -> torch.Tensor:
     """out[offsets[g] + m] = a[offsets[g] + m] @ weight[g].T, rounded."""
     experts, width, reduction = weight.shape
-    bm = hl.register_block_size(256)
-    bn = hl.register_block_size(128)
-    bk = hl.register_block_size(64)
-    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
-        expert = group.index.sum()
-        start = offsets[expert]
-        size = offsets[expert + 1] - start
-        row = start + tm.index
-        active = tm.index < size
-        acc = hl.zeros([tm, tn], dtype=torch.float32)
-        for tk in hl.tile(reduction, block_size=bk):
-            x = hl.load(a, [row, tk], extra_mask=active[:, None])
-            acc = torch.addmm(acc, x, weight[expert, tn, tk].T)
-        hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
-    return out
-
-
-@helion.kernel(**_KERNEL)
-def plain_fresh(
-    a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor
-) -> torch.Tensor:
-    """``plain`` into an output of its own: the pure worklist. Rows past a
-    group's live ones are not written."""
-    experts, width, reduction = weight.shape
-    out = torch.empty([a.size(0), width], dtype=a.dtype, device=a.device)
     bm = hl.register_block_size(256)
     bn = hl.register_block_size(128)
     bk = hl.register_block_size(64)
@@ -321,6 +299,31 @@ def plain_fresh_view(
         for tk in hl.tile(reduction, block_size=bk):
             x = hl.load(a, [row, tk], extra_mask=active[:, None])
             acc = torch.addmm(acc, x, weight[expert, stored, tk].T)
+        hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def plain_fresh(
+    a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    """``plain`` into an output of its own: the pure worklist. Rows past a
+    group's live ones are not written."""
+    experts, width, reduction = weight.shape
+    out = torch.empty([a.size(0), width], dtype=a.dtype, device=a.device)
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, tn, tk].T)
         hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
     return out
 
@@ -838,6 +841,42 @@ def near_pairs(
 
 
 @helion.kernel(**_KERNEL)
+def near_pairs_padded(
+    a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``near_pairs`` into a destination with eight columns of padding
+    behind every 112 it stores: a column's place repeats every 224 source
+    columns, so of an M,N worklist's column tiles that width alone holds
+    the program."""
+    experts, width, reduction = weight.shape
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, tn, tk].T)
+        panels = acc.reshape(tm.block_size, tn.block_size // 8, 2, 4)
+        x, y = hl.split(panels.permute(0, 1, 3, 2))
+        x = x.reshape(tm.block_size, tn.block_size // 2)
+        y = y.reshape(tm.block_size, tn.block_size // 2)
+        cols = tn.begin // 2 + hl.arange(tn.block_size // 2)
+        hl.store(
+            out,
+            [row[:, None], cols + 8 * (cols // 112)],
+            gate(x, y, "swiglu").to(torch.bfloat16),
+            extra_mask=active[:, None],
+        )
+    return out
+
+
+@helion.kernel(**_KERNEL)
 def near_pairs_window(
     a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, field: torch.Tensor
 ) -> torch.Tensor:
@@ -954,6 +993,52 @@ def gated_saved(
             extra_mask=active[:, None],
         )
     return out
+
+
+@helion.kernel(**_KERNEL)
+def gated_saved_fresh(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    offsets: torch.Tensor,
+    activation: Annotated[str, hl.constexpr],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``gated_saved`` with both destinations allocated by the kernel: every
+    store of the program goes to storage no tile reads, so a group's tiles
+    may be walked in any order (a panel of column tiles), on stored weights
+    and on the transposed view of stored ones."""
+    experts, width, reduction = weight.shape
+    out = torch.empty([a.size(0), width // 2], dtype=a.dtype, device=a.device)
+    saved = torch.empty([a.size(0), width], dtype=a.dtype, device=a.device)
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, tn, tk].T)
+        value = acc.to(torch.bfloat16)
+        panels = value.reshape(tm.block_size, tn.block_size // 16, 2, 8)
+        x, y = hl.split(panels.permute(0, 1, 3, 2))
+        x = x.reshape(tm.block_size, tn.block_size // 2)
+        y = y.reshape(tm.block_size, tn.block_size // 2)
+        cols = tn.begin // 2 + hl.arange(tn.block_size // 2)
+        hl.store(saved, [row[:, None], cols], x, extra_mask=active[:, None])
+        hl.store(
+            saved, [row[:, None], cols + width // 2], y, extra_mask=active[:, None]
+        )
+        hl.store(
+            out,
+            [row[:, None], cols],
+            gate(x.float(), y.float(), activation).to(torch.bfloat16),
+            extra_mask=active[:, None],
+        )
+    return out, saved
 
 
 @helion.kernel(**_KERNEL)

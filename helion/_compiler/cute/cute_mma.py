@@ -122,6 +122,7 @@ from .grouped_full_coverage import full_coverage_pipeline_supported
 from .grouped_full_coverage import full_coverage_smem_upper_bound
 from .grouped_full_coverage import full_row_union_predicate
 from .grouped_full_coverage import full_row_union_statements
+from .grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from .grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from .grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from .grouped_panel_raster import grouped_device_panel_index_domain
@@ -809,7 +810,9 @@ class Tcgen05GroupedWorklistSeedFacts(NamedTuple):
     """Structural proof plus first-binding hints for worklist seed ranking.
 
     The integer fields are deliberately named ``*_hint``: they are not static
-    compiler facts and must not escape the grouped-worklist heuristic.
+    compiler facts. The grouped-worklist heuristic ranks and filters its
+    seeds with them and hands the search the extents it repairs a sample's
+    panel at (``grouped_panel_extents``); no lowering reads them.
     """
 
     groups_hint: int
@@ -964,6 +967,23 @@ class Tcgen05GroupedWorklistAnalysis:
     # ``_shared_rhs_region_is_exclusive``.  A program of several stores has
     # no such proof, and its seeds leave those worklists out.
     program_exclusive: bool = False
+    # The K64 proof of ``d_shift_supported`` held by a worklist that stores a
+    # program, with every store of the program into storage of the kernel's
+    # own.  It has no output descriptor to shift, but the order of a group's
+    # tiles is as free as the pure worklist's
+    # (``grouped_program_mn_panel_supported``).  The immutable inputs
+    # (``mn_full_allocation_supported``) and the K tile of two MMA steps
+    # (``ab_k_fusion_supported``) rest on the proof with one store.
+    program_k64_supported: bool = False
+    # The same K64 proof with a caller's output, or the two destinations of
+    # placed rows, behind the launch guard (``_guarded_grouped_output``): the
+    # tiles are then as independent as the pure worklist's, and their order
+    # as free (``grouped_named_mn_panel_supported``).
+    guarded_k64_supported: bool = False
+    # The weights are the transposed view of stored ones, and this bind is
+    # offered the M,N device worklist on them
+    # (``_mn_major_b_worklist_offered``).
+    mn_major_b_offered: bool = False
 
     @property
     def output_staging(self) -> str:
@@ -1337,7 +1357,12 @@ def _mma_loop_is_exclusive(node: Node) -> bool:
 
 
 def _shared_rhs_region_is_exclusive(
-    cg: GenerateAST, mma: Node, store: Node, *, paired_store: Node | None = None
+    cg: GenerateAST,
+    mma: Node,
+    store: Node,
+    *,
+    paired_store: Node | None = None,
+    program_stores: Collection[Node] = (),
 ) -> bool:
     """Keep rescheduling confined to one pure contraction and its fresh store.
 
@@ -1347,6 +1372,9 @@ def _shared_rhs_region_is_exclusive(
     Unknown calls and other control flow fail closed. ``paired_store`` is the
     second store of a placed worklist (``grouped_row_placement``), which the
     epilogue renders with ``store`` as one store of each row.
+    ``program_stores`` are the stores of a worklist's program, which its
+    epilogue renders together; the caller has shown each of their
+    destinations fresh, as ``store``'s.
     """
     from ...language import _tracing_ops
     from ...language import creation_ops
@@ -1371,11 +1399,14 @@ def _shared_rhs_region_is_exclusive(
         return False
     if paired_store is not None and paired_store.graph is not store.graph:
         return False
+    if any(owned.graph is not store.graph for owned in program_stores):
+        return False
     for graph in cg.codegen_graphs:
         for node in graph.graph.nodes:
             if (
                 node is store
                 or node is paired_store
+                or node in program_stores
                 or node is loops[0]
                 or node.op == "output"
             ):
@@ -1768,6 +1799,89 @@ def _grouped_fixed_d_descriptor_problems(
     return problems
 
 
+def _mn_major_b_worklist_offered(
+    env: CompileEnvironment,
+    *,
+    operands_compact: bool,
+    owns_every_write: bool,
+) -> bool:
+    """Whether a bind whose weights are the transposed view of stored ones
+    (the worklist's MN-major B) is offered the M,N device worklist: its
+    seeds, and the repair that keeps a sampled one on the descriptors the
+    launch takes.
+
+    Before the launch took that layout for the M,N worklist, a kernel on
+    such weights had the N,M worklist alone.  The M,N one is offered where
+    it is known to compile, and to mean what the kernel means:
+
+    - With static shapes.  A kernel without them is bound once for calls it
+      was not traced from (Inductor binds one from placeholders, in which
+      every stride its graph keeps symbolic is 1), and the tensors of
+      another call are not the ones this bind was judged on.
+    - On an ``A`` and weights that are compact (``operands_compact``: the
+      planner's ``contiguous_a_packed`` and ``contiguous_b_grouped`` checks
+      at this bind's strides): the output dimension is then the contiguous
+      one of every group's matrix, a group's matrix behind the one before
+      it, which is what the launch asks of an MN-major B.  Weights whose
+      rows lie apart in their storage have the same major and are refused
+      by the planner.
+    - With no effect of the kernel's own beside the worklist
+      (``owns_every_write``, ``write_beside_collective_matmul`` over the
+      worklist's stores): the collective path runs the rest of the root's
+      body once a thread, not once an element.
+    - At a bind that is held (``_held_bind_proven``: every tensor of the
+      kernel proven within the reach of its row indices, by host code and
+      a caller that the bind's key holds).  A bind without that proof is
+      offered nothing that is added to the plan it had; none is held under
+      64-bit row indices.  A destination that the bind's host code makes
+      (a view of a selection, a slice of an input) is one such bind's, and
+      one that no TensorMap addresses is refused by what is known of it,
+      where its store is compiled.
+
+    Elsewhere the bind keeps the seeds and the repairs it had.  Beside a
+    statement of the kernel's own no config compiles the worklist either
+    (``_MN_MAJOR_B_BESIDE_A_STATEMENT``), and none without static shapes
+    or where the bind is not held: the planner
+    keeps the check that refused the M,N worklist over such weights
+    (``k_major_b_grouped_for_mn``) for those binds.
+    """
+    return (
+        env.settings.static_shapes
+        and operands_compact
+        and owns_every_write
+        and _held_bind_proven(env)
+    )
+
+
+# The refusals of a panel with mixed rows that a config names where nothing
+# is added to the worklist configs a bind had: in a kernel without static
+# shapes, which is bound once for calls it was not traced from (Inductor
+# binds one from placeholders), and at a bind that is not held
+# (``_held_bind_proven``: a tensor not proven within the reach of its row
+# indices, or host code or a caller that the bind's key does not hold; no
+# bind is held under 64-bit row indices).  Normalization refuses it by the
+# same texts.
+_MIXED_ROWS_WITHOUT_STATIC_SHAPES = (
+    f"{GROUPED_MIXED_ROWS_KEY}=True is refused in a kernel without static "
+    "shapes, which keeps the worklist configs it had"
+)
+_MIXED_ROWS_REACH_NOT_PROVEN = (
+    f"{GROUPED_MIXED_ROWS_KEY}=True is refused where a tensor of the kernel is "
+    "not proven to lie within the reach of its row indices"
+)
+
+
+# The refusal of an M,N worklist over weights stored along N that a config
+# names in a kernel with a statement of its own beside the worklist.
+_MN_MAJOR_B_BESIDE_A_STATEMENT = (
+    "tcgen05_grouped_worklist_orientation='mn' takes grouped weights stored "
+    "along N only where every effect of the root loop is the worklist's own: "
+    "beside a statement of the kernel's (a store, an atomic, a print or an "
+    "impure instruction that is not the worklist's store) such weights take "
+    "the N,M worklist"
+)
+
+
 @dataclass(frozen=True)
 class _BorrowedGroupedOutput:
     output: torch.Tensor
@@ -1875,8 +1989,17 @@ def _grouped_ab_k_loop_supported(
     static_k: int | None,
     k_multiple: int = 128,
     borrowed: _BorrowedGroupedOutput | None = None,
+    program_stores: bool = False,
 ) -> bool:
-    """Retain the complete native worklist proof before grouping K iterations."""
+    """Retain the complete native worklist proof before grouping K iterations.
+
+    A worklist that stores a program holds the proof with one store, as the
+    worklist without a program does. ``program_stores`` admits its other
+    stores, each into storage of the kernel's own: the proof that the order
+    of a group's tiles is free (a named panel). The immutable input
+    descriptors and the K tile of two MMA steps are checked by their plans
+    against one store, so their facts stay on the proof without it.
+    """
     from ..compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
@@ -1910,17 +2033,43 @@ def _grouped_ab_k_loop_supported(
         return False
     output_node = store.store_node.args[0]
     output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+
+    def fresh(tensor: object) -> bool:
+        return (
+            isinstance(tensor, torch.Tensor)
+            and env.tensor_storage_is_compiler_allocated(tensor)
+            and all(
+                tensors_have_proven_disjoint_storage(env, tensor, other)
+                for other in (
+                    *env.input_sources,
+                    proof.lhs.source_fake,
+                    proof.rhs.source_fake,
+                )
+            )
+        )
+
     if not (
         isinstance(output, torch.Tensor)
         and output.is_contiguous()
-        and (
-            (borrowed is not None and borrowed.output is output)
-            or _worklist_stores_own_tensor(env, proof)
-        )
+        and ((borrowed is not None and borrowed.output is output) or fresh(output))
         and all(
             0 < env.size_hint(tensor.numel()) <= (1 << 31) - 1
             for tensor in (proof.lhs.source_fake, rhs, output)
         )
+    ):
+        return False
+    # The other stores of a worklist's program: each into storage of the
+    # kernel's own, so that no tile's store reaches another tile's reads.
+    # Without ``program_stores`` they are left to the region check below,
+    # which knows one store and refuses the rest.
+    owned_stores = (
+        tuple(owned for owned in store.program.stores if owned is not store.store_node)
+        if program_stores and store.program is not None
+        else ()
+    )
+    if not all(
+        isinstance(base := owned.args[0], Node) and fresh(base.meta.get("val"))
+        for owned in owned_stores
     ):
         return False
     acc = mma.args[0]
@@ -1933,7 +2082,11 @@ def _grouped_ab_k_loop_supported(
         static_k=static_k,
         zero_seed=_is_zero_init_acc_node(acc, graphs=cg.codegen_graphs),
         exclusive_region=_shared_rhs_region_is_exclusive(
-            cg, mma, store.store_node, paired_store=_worklist_paired_store(store)
+            cg,
+            mma,
+            store.store_node,
+            paired_store=_worklist_paired_store(store),
+            program_stores=owned_stores,
         ),
         k_multiple=k_multiple,
     )
@@ -8029,6 +8182,20 @@ def analyze_tcgen05_grouped_worklist(
                         proof.worklist_store.store_node,
                     )
                 )
+                # (with every store of a program: what the order of a group's
+                # tiles rests on. A worklist without a program has one store.)
+                k64_worklist_proof = not row_placement and _grouped_ab_k_loop_supported(
+                    cast("GenerateAST", graph_view),
+                    node,
+                    proof,
+                    static_k=fact.static_k,
+                    k_multiple=64,
+                    program_stores=True,
+                )
+                operands_compact = _grouped_worklist_operands_compact(env, proof)
+                owns_every_write = _grouped_worklist_owns_every_write(
+                    cast("GenerateAST", graph_view), proof
+                )
                 return Tcgen05GroupedWorklistAnalysis(
                     seed_facts=Tcgen05GroupedWorklistSeedFacts(
                         groups,
@@ -8062,15 +8229,7 @@ def analyze_tcgen05_grouped_worklist(
                         static_k=fact.static_k,
                     ),
                     operand_row_view=proof.rhs.rhs_row_view is not None,
-                    d_shift_supported=not row_placement
-                    and not program
-                    and _grouped_ab_k_loop_supported(
-                        cast("GenerateAST", graph_view),
-                        node,
-                        proof,
-                        static_k=fact.static_k,
-                        k_multiple=64,
-                    ),
+                    d_shift_supported=k64_worklist_proof and not program,
                     retire_idle_supported=(
                         proof.packed_split is not None
                         and proof.packed_split.layout_kind == "offsets"
@@ -8095,13 +8254,21 @@ def analyze_tcgen05_grouped_worklist(
                     ),
                     store_tma_addressable=store_tma_addressable,
                     store_fits_fixed_descriptor=store_fits_fixed_descriptor,
-                    operands_compact=_grouped_worklist_operands_compact(env, proof),
+                    operands_compact=operands_compact,
                     shared_rhs=proof.rhs.rhs_shared_group_count is not None,
                     sink_can_be_read=proof.sink_can_be_read,
                     guarded_d_shift_supported=guarded_d_shift_supported,
                     row_placement=row_placement,
                     program=program,
                     program_window=program_window,
+                    program_k64_supported=k64_worklist_proof and program,
+                    guarded_k64_supported=guarded_worklist_proof,
+                    mn_major_b_offered=b_major == "n"
+                    and _mn_major_b_worklist_offered(
+                        env,
+                        operands_compact=operands_compact,
+                        owns_every_write=owns_every_write,
+                    ),
                     program_tiles=(
                         proof.worklist_store.program.tiles
                         if proof.worklist_store is not None
@@ -8121,6 +8288,8 @@ def analyze_tcgen05_grouped_worklist(
                         else 0
                     ),
                     program_exclusive=program_exclusive,
+                    # (a program's immutable inputs: with its one store, the
+                    # proof the plan checks them against)
                     mn_full_allocation_supported=(
                         guarded_worklist_proof
                         if row_placement
@@ -8134,9 +8303,7 @@ def analyze_tcgen05_grouped_worklist(
                             k_multiple=64,
                         )
                     ),
-                    owns_every_write=_grouped_worklist_owns_every_write(
-                        cast("GenerateAST", graph_view), proof
-                    ),
+                    owns_every_write=owns_every_write,
                     stores_unloaded_rows=_worklist_stores_unloaded_rows(proof),
                     full_coverage_supported=_grouped_full_coverage_semantics(
                         cast("GenerateAST", graph_view), node, proof
@@ -12552,6 +12719,13 @@ def _mn_worklist_tile_unseeded(
         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
         column_tile=column_tile,
         output_staging=output_staging,
+        # (a proof that asks this owns every effect of its root loop, and
+        # ``_worklist_bind_unseeded`` has found its operands compact)
+        mn_major_b_offered=_mn_major_b_worklist_offered(
+            env,
+            operands_compact=True,
+            owns_every_write=True,
+        ),
     )
 
 
@@ -12609,8 +12783,9 @@ def _worklist_program_unseeded(
     the tiles are asked the heuristic's own conditions.  An N,M tile is
     seeded where one operand stage of a device tile of its row cluster fits
     (``_nm_worklist_tile_unseeded``).  An M,N tile is seeded where the
-    weights lie along K, the columns of all groups are within 32 bits, and
-    two operand stages of the tile fit (``_mn_worklist_tile_unseeded``).
+    weights lie along K, or along N on a column tile of whole swizzle units,
+    the columns of all groups are within 32 bits, and two operand stages of
+    the tile fit (``_mn_worklist_tile_unseeded``).
     (The seeds are priced with the output element of the program's first
     store, which has the operands' type.)
 
@@ -12626,11 +12801,12 @@ def _worklist_program_unseeded(
     device tile's one stage.  So there an M,N tile has no seed, and an N,M
     tile is asked the same condition as at any bind.
 
-    So a program has no seed where none of its tiles has one: weights
-    stored along N for a program whose lanes are M,N lanes alone, and the
-    layout of many thousand groups for any.  The tiles themselves are not
-    narrowed to the seeded ones: a config that names a tile without a seed
-    is held to its footprint, as one of any other tile is.
+    So a program has no seed where none of its tiles has one: a column tile
+    that weights stored along N are not seeded on for a program whose lanes
+    are M,N lanes alone, and the layout of many thousand groups for any.
+    The tiles themselves are not narrowed to the seeded ones: a config that
+    names a tile without a seed is held to its footprint, as one of any other
+    tile is.
     """
     staging = _grouped_worklist_output_staging(
         row_placement=False, program=True, window=window
@@ -12700,7 +12876,8 @@ def _placed_rows_bind_is_seeded(
     proof asks of the bind what every worklist of a form of its own asks
     (``_worklist_bind_unseeded``), and what an M,N worklist asks besides:
 
-    - The weights K-major (the M,N tiles take no other).
+    - The weights K-major, or the transposed view of stored ones at a bind
+      that is offered the M,N worklist on them (its MN-major B).
     - The smallest M,N tile, 128 rows by 128 columns on two operand
       stages, within the device's shared memory, which the layout of
       many groups exceeds, and the columns of every group within Int32
@@ -13223,11 +13400,16 @@ def _rank3_rhs_program_store_info(
     ``layout`` in), or where the planner, the destinations
     (``_worklist_program_destination_decline``, against the worklist's
     ``packed`` rows) or the lanes of every worklist refuse the program.  The
-    lanes are those of the orientations the bind's weights have a worklist
-    in: weights stored along N have none in M,N, so a program that only an
-    M,N lane holds is no program of such a bind.  It is then what it was
-    before the planner, a kernel the generic lowering refuses.  The refusal
-    here is the kernel's recorded decline.
+    lanes are those of either orientation, on stored weights and on weights
+    stored along N: a program's bind has what the M,N worklist asks of such
+    weights (``_mn_major_b_worklist_offered``: static shapes, compact
+    operands, no effect of its own beside its stores).  One of the tiles in
+    which a lane holds a program has to be a tile the heuristic seeds
+    (``_worklist_program_unseeded``), and on such weights it seeds the M,N
+    tiles of whole swizzle units alone: a program that only an M,N lane of
+    another width holds is no program of such a bind.  It is then what it
+    was before the planner, a kernel the generic lowering refuses.  The
+    refusal here is the kernel's recorded decline.
 
     Static shapes, because the lanes address their tensors at the sizes and
     strides the binding traced, and a binding of a kernel without them
@@ -16553,6 +16735,9 @@ def plan_tcgen05_pipeline(
         and knobs.persistence_model == Tcgen05PersistenceModel.CLC_PERSISTENT.value
     )
     tcgen05_l2_swizzle_size_value = 1
+    # The guarded output on which a named M,N panel rests, when its worklist
+    # has no fresh one.
+    panel_guarded_output: _BorrowedGroupedOutput | None = None
     tcgen05_grouped_static_quota_args: tuple[str, ...] = ()
     tcgen05_grouped_real_groups: str | None = None
     tcgen05_grouped_metadata_idx: str | None = None
@@ -16647,11 +16832,14 @@ def plan_tcgen05_pipeline(
             "contiguous_b_grouped": (
                 rhs_contiguous_gnk or rhs_contiguous_gkn or rhs_contiguous_shared
             ),
-            # The launcher takes grouped weights stored along N on the N,M
-            # route alone and refuses them at every M,N launch.
+            # The launch takes grouped weights stored along N for an M,N
+            # worklist that was compiled for them, and one is compiled in a
+            # kernel with static shapes at a bind that is held.  Any other
+            # bind keeps the refusal it had.
             "k_major_b_grouped_for_mn": (
                 requested_schedule is not Tcgen05Orientation.MN
                 or not rhs_contiguous_gkn
+                or (env.settings.static_shapes and _held_bind_proven(env))
             ),
             "aligned_shared_rhs_bases": (
                 not tcgen05_shared_rhs
@@ -16685,21 +16873,82 @@ def plan_tcgen05_pipeline(
                     "store; failed checks: " + ", ".join(failed_static_checks),
                 )
             )
+        # Weights stored along N reach the M,N worklist where a bind is
+        # offered it (``_mn_major_b_worklist_offered``).  Beside a statement
+        # of the kernel's own none is offered and none compiles: the
+        # collective path would run the statement once a thread.
+        if (
+            requested_schedule is Tcgen05Orientation.MN
+            and rhs_contiguous_gkn
+            and not (
+                rhs_rank3_grouped_proof is not None
+                and _grouped_worklist_owns_every_write(cg, rhs_rank3_grouped_proof)
+            )
+        ):
+            return refused(
+                exc.BackendUnsupported("cute", _MN_MAJOR_B_BESIDE_A_STATEMENT)
+            )
         if requested_schedule is Tcgen05Orientation.MN and (
             knobs.int_or(knobs.l2_swizzle_size, 1) > 1
             or knobs.grouped_panel_alternate is not None
         ):
+            # A caller's output, or the destinations of placed rows, hold the
+            # proof behind the launch guard, which this plan then emits. Only
+            # a named panel takes it: the alternate width stays with the pure
+            # worklist.  And only in a kernel with static shapes at a bind
+            # that is held, both of
+            # which the guarded proof asks itself: any other bind names the
+            # panels it had, the pure worklist's, in the order they had.
+            panels_added = env.settings.static_shapes and _held_bind_proven(env)
+            if (
+                not panels_added
+                and cg.device_function.config.get(GROUPED_MIXED_ROWS_KEY) is True
+            ):
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute",
+                        _MIXED_ROWS_REACH_NOT_PROVEN
+                        if env.settings.static_shapes
+                        else _MIXED_ROWS_WITHOUT_STATIC_SHAPES,
+                    )
+                )
+            if (
+                rhs_rank3_grouped_proof is not None
+                and fx_node is not None
+                and knobs.grouped_panel_alternate is None
+                and not _grouped_ab_k_loop_supported(
+                    cg,
+                    fx_node,
+                    rhs_rank3_grouped_proof,
+                    static_k=k_total_size,
+                    k_multiple=64,
+                    program_stores=True,
+                )
+            ):
+                panel_guarded_output = _guarded_grouped_output(
+                    cg, env, rhs_rank3_grouped_proof
+                )
             if (
                 rhs_rank3_grouped_proof is None
                 or rhs_rank3_grouped_proof.packed_split is None
                 or rhs_rank3_grouped_proof.packed_split.layout_kind != "offsets"
                 or fx_node is None
+                # A program's panel is added, with one store (which holds
+                # the proof below as the pure worklist's does) as with
+                # several: none where nothing is added.
+                or (
+                    not panels_added
+                    and rhs_rank3_grouped_proof.worklist_store is not None
+                    and rhs_rank3_grouped_proof.worklist_store.program is not None
+                )
                 or not _grouped_ab_k_loop_supported(
                     cg,
                     fx_node,
                     rhs_rank3_grouped_proof,
                     static_k=k_total_size,
                     k_multiple=64,
+                    borrowed=panel_guarded_output,
+                    program_stores=True,
                 )
                 or not grouped_device_panel_index_domain(
                     int(rhs_rank3_grouped_proof.rhs.rhs_group_count),
@@ -17615,6 +17864,10 @@ def plan_tcgen05_pipeline(
             guarded_output = None
         packed_input_checks = (
             tcgen05_grouped_device_split_sizes
+            # Weights stored along N keep the descriptors the worklist
+            # rewrites per group: the host wrapper builds an immutable A for
+            # K-major weights alone (its ``immutable_mn_profile``).
+            and tcgen05_b_k_major
             and tcgen05_grouped_dynamic_ab_tensormaps
             and tcgen05_grouped_dynamic_ab_tensormap_rank == 2
             and tcgen05_grouped_plan.d_mode is Tcgen05GroupedDMode.ALL_TILES
@@ -18445,7 +18698,9 @@ def plan_tcgen05_pipeline(
         if tcgen05_grouped_full_allocation_a
         or tcgen05_grouped_full_allocation_b
         or retire_idle
-        else None,
+        # The panel order of a worklist whose output is a caller's, or whose
+        # rows are placed, rests on the guard as well.
+        else panel_guarded_output,
         tcgen05_grouped_full_allocation_a=tcgen05_grouped_full_allocation_a,
         tcgen05_grouped_two_cta_full_allocation_b=tcgen05_grouped_two_cta_full_allocation_b,
         tcgen05_grouped_d_shift=tcgen05_grouped_d_shift,
@@ -18480,7 +18735,7 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
     the source's arithmetic runs, which changes an entry that the bind's
     type does not hold (KNOWN_GAPS.md,
     ``cute-grouped-launch-reads-offsets-of-another-integer-type``). A
-    worklist of the six kinds that a bind is offered beyond the kinds it
+    worklist of the eight kinds that a bind is offered beyond the kinds it
     had names the type, and its launch on a layout of another type is
     refused:
 
@@ -18505,6 +18760,14 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
       samples the mutable descriptors too. These are the facts it lists
       them by, which it registers with the bind: none holds of a bind
       whose worklist it has not analyzed;
+    - an M,N worklist over weights stored along N (the plan's own B is
+      not K-major, whatever order the kernel registers its block sizes
+      in), with the fresh-output proof too: such weights had the N,M
+      worklist alone before the launch took their layout for the M,N one
+      (``_mn_major_b_worklist_offered``);
+    - a worklist whose panels hold mixed rows (``GROUPED_MIXED_ROWS_KEY``),
+      with that proof too: the key is new, so no launch that worked is
+      turned away;
     - a worklist whose weights are read through a permuted view of their
       rows (``operand_row_view``): without the view's worklist such a
       kernel has the generic lowering, which reads each entry of the
@@ -18528,6 +18791,15 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
     if state.grouped_offset_m_pair_reopened and plan.bm > 128:
         return True
     if plan.rhs_operand.rhs_row_view is not None:
+        return True
+    if (
+        plan.requested_schedule is Tcgen05Orientation.MN
+        and not plan.tcgen05_mma_b_k_major
+    ):
+        return True
+    from ..device_function import DeviceFunction
+
+    if DeviceFunction.current().config.get(GROUPED_MIXED_ROWS_KEY) is True:
         return True
     if plan.requested_schedule is Tcgen05Orientation.NM:
         return (

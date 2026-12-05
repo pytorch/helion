@@ -1768,6 +1768,8 @@ TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
 TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256)
+
+
 # The schema bound of a worklist's AB ring in either orientation. The ring a
 # device runs is bounded by the worklist's exact per-CTA footprint
 # (``tcgen05_grouped_worklist_smem_bytes``), checked at normalization when
@@ -2052,6 +2054,11 @@ TCGEN05_GROUPED_OUTPUT_STAGINGS = (
     TCGEN05_GROUPED_OUTPUT_REGISTERS,
     TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS,
 )
+# A placed worklist is seeded panels with mixed rows
+# (``grouped_panel_raster.GROUPED_MIXED_ROWS_KEY``) where its groups average
+# this many 256-row tiles or more: below that a launch's window of tiles
+# spans the rows of both destinations in any order.
+TCGEN05_GROUPED_MIXED_ROWS_SEED_ROW_TILES = 8
 # A worklist program of this many math library calls an output
 # (``program_library_calls``) is expensive: one pass of four epilogue warps
 # over a tile then outlasts the tile's matmul, which the role-local protocol
@@ -2203,13 +2210,21 @@ def tcgen05_grouped_mn_bind_unseeded(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    mn_major_b_offered: bool = False,
 ) -> str | None:
     """What of a bind keeps the worklist heuristic from seeding any M,N
     worklist, as a phrase about that orientation, or None: the facts
     ``_tcgen05_grouped_mn_device_tile_seeds`` asks before it prices a
-    tile."""
-    if b_major != "k":
-        return "has no worklist for weights stored along N"
+    tile.  ``mn_major_b_offered`` says the bind is offered the M,N worklist
+    on weights stored along N (``cute_mma._mn_major_b_worklist_offered``)."""
+    if b_major != "k" and not (b_major == "n" and mn_major_b_offered):
+        return (
+            "has no worklist for weights stored along N but at a bind with "
+            "static shapes, compact operands, every tensor within the reach of "
+            "its row indices, a destination whose base is proved and whose "
+            "last row is known to fit the index type, and no statement of the "
+            "kernel's own beside the worklist"
+        )
     if dtype_bytes != 2 or output_dtype_bytes not in (2, 4):
         return (
             "has no worklist for operands of other than 2 bytes or an output "
@@ -2235,15 +2250,18 @@ def tcgen05_grouped_mn_tile_unseeded(
     column_tile: int = 128,
     immutable: bool = False,
     output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+    mn_major_b_offered: bool = False,
 ) -> str | None:
     """What keeps the worklist heuristic from seeding an M,N worklist of
     this tile, as a phrase about the orientation, or None.
 
     A tile is seeded where the bind has the facts of every M,N seed
-    (``tcgen05_grouped_mn_bind_unseeded``) and two operand stages of the tile
-    fit in a CTA's shared memory beside the layout of the groups, which
-    several thousand groups exceed, and beside each of two stagings: an
-    output ring and what the bind's own store keeps there
+    (``tcgen05_grouped_mn_bind_unseeded``), where its columns are whole
+    128-byte swizzle units if the weights are stored along N, and where two
+    operand stages of the tile fit in a CTA's shared memory beside the
+    layout of the groups, which several thousand groups exceed, and beside
+    each of two stagings: an output ring and what the bind's own store
+    keeps there
     (``output_staging``; the table of a program that stores into rows of a
     flat buffer, eight bytes a group, is the larger of the two from a few
     thousand groups on).  The first seed of a tile takes the shallower of
@@ -2261,9 +2279,18 @@ def tcgen05_grouped_mn_tile_unseeded(
         dtype_bytes=dtype_bytes,
         output_dtype_bytes=output_dtype_bytes,
         capacity_bytes=capacity_bytes,
+        mn_major_b_offered=mn_major_b_offered,
     )
     if fact is not None:
         return fact
+    # A stage of weights stored along N is a column tile to a row of shared
+    # memory, and such weights are seeded the column tiles that are whole
+    # 128-byte swizzle units alone: 224 columns of 2-byte elements are none.
+    if b_major == "n" and (column_tile * dtype_bytes) % 128:
+        return (
+            "has no seed on a column tile that is no whole 128-byte swizzle "
+            "unit of weights stored along N"
+        )
     if any(
         tcgen05_grouped_mn_seed_smem_bytes(
             groups=groups,

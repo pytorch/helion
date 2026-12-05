@@ -128,13 +128,11 @@ SLOW = {
 }
 
 
-# The measured configurations of these three ask for the M,N worklist panel
-# of a kernel whose rows a companion mover writes, which "[cutedsl] Let a
+# The measured configuration of this one asks for the M,N worklist panel of
+# a program that stores into callers' tensors, which "[cutedsl] Let a
 # program into callers' tensors name an M,N panel behind the guard" adds;
 # until then the config is refused (InvalidConfig).
 NEEDS_MN_PANEL = {
-    "helion_bf16_gather_project._gather_project",
-    "helion_bf16_gather_project._gather_project_gated",
     "helion_bf16_gather_project._gather_project_gated_arena",
 }
 # The measured configuration of this one sets ``cute_masked_packets``, which

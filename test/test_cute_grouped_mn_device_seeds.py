@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import operator
 import random
 from typing import TYPE_CHECKING
+from typing import Annotated
 from typing import NamedTuple
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -14,15 +15,21 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
+from helion._compiler.cute.target_facts import B200
+from helion._compiler.cute.target_facts import GB300
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
+from helion._testing import cpu_render_target
 from helion._testing import cute_worklist_program
+from helion._testing import default_cute_mma_support
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_epilogue import gate
+from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
 from helion._testing.cute_grouped_gemm import _unsupported_k_loop
 from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 from helion._testing.cute_population_contracts import _target
@@ -36,6 +43,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from helion._compiler.cute.target_facts import TargetFacts
     from helion.autotuner.config_spec import ConfigSpec
     from helion.runtime.kernel import BoundKernel
 
@@ -428,6 +436,341 @@ def _block_size_moves_return_to(generation, base: helion.Config) -> None:
             assert generation.unflatten(neighbour) == base, (index, moved)
             moves += 1
     assert moves >= 3
+
+
+def test_transposed_weights_receive_mn_seeds_on_mutable_descriptors() -> None:
+    """Weights that are the transposed view of stored ones (an input
+    gradient) are the M,N worklist's MN-major B, which the launch reads
+    through the descriptor it rewrites for every group. Behind the launch
+    guard K-major weights take the immutable descriptors; such weights keep
+    the mutable ones, in every M,N seed and in a sampled M,N worklist. They
+    take the column tiles that are whole 128-byte swizzle units (not 224
+    columns of 2-byte elements), and one seed a tile in panels of eight
+    column tiles, without the panel policies. The old seeds and the default
+    stay as they were, and a seed renders the native worklist on that layout."""
+    rows, _, offsets, out = _callers_output_args(guarded=True)
+    groups, columns, reduction = 4, out.size(1), rows.size(1)
+    transposed = torch.empty(
+        (groups, reduction, columns), dtype=torch.bfloat16
+    ).transpose(1, 2)
+    args = (rows, transposed, offsets, out)
+    panel = "tcgen05_l2_swizzle_size"
+
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        with patch.object(
+            heuristics, "_tcgen05_grouped_mn_device_tile_seeds", return_value=[]
+        ):
+            previous = cpu_bind(with_index_type(_callers_output_kernel()), args)
+            old_seeds = list(previous.config_spec.compiler_seed_configs)
+            old_default = previous.config_spec.compiler_default_config
+        assert not any(seed.get(ORIENTATION) == "mn" for seed in old_seeds)
+        # (32-bit row indices, whatever the environment's: no bind is held
+        # under 64-bit ones, and these seeds are a held bind's)
+        bound = cpu_bind(with_index_type(_callers_output_kernel()), args)
+        spec = bound.config_spec
+        facts = spec._cute_tcgen05_config
+        assert facts.grouped_device_rhs_n_major
+        assert facts.grouped_guarded_d_shift_supported
+        assert facts.grouped_named_mn_panel_supported
+        assert not facts.grouped_device_mn_swizzle_supported
+        seeds = spec.compiler_seed_configs
+        assert seeds[: len(old_seeds)] == old_seeds
+        assert spec.compiler_default_config == old_default
+        added = seeds[len(old_seeds) :]
+        assert added and all(seed.get(ORIENTATION) == "mn" for seed in added)
+        assert not any(
+            "tcgen05_grouped_full_allocation_a" in seed.config
+            or "tcgen05_grouped_d_shift" in seed.config
+            or PANEL_ALTERNATE in seed.config
+            for seed in added
+        )
+        tiles = {(seed[ROW_TILE], seed[WIDTH]) for seed in added}
+        assert tiles == {(m, n) for m in (128, 256) for n in (128, 192, 256)}
+        paneled = [seed for seed in added if panel in seed.config]
+        assert sorted((seed[ROW_TILE], seed[WIDTH]) for seed in paneled) == sorted(
+            tiles
+        )
+        assert all(
+            seed[panel] == 8
+            and seed.get("tcgen05_cluster_n", 1) == 1
+            and seed.get("tcgen05_c_stages", 2) == 2
+            for seed in paneled
+        )
+        # A sampled M,N worklist keeps the mutable descriptors with them.
+        sample = helion.Config(
+            **{**added[0].config, "tcgen05_grouped_full_allocation_a": True}
+        )
+        spec.normalize(sample, _fix_invalid=True)
+        assert "tcgen05_grouped_full_allocation_a" not in sample.config
+        source = bound.to_code(spec.normalized_config(paneled[0]))
+        assert NATIVE_WORKLIST in source
+        assert "cute.nvgpu.OperandMajorMode.MN" in source
+        assert "update_tensormap(" in source
+        assert "'full_allocation_a': True" not in source
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _grouped_offsets_beside(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+    kept: torch.Tensor,
+    beside: Annotated[str, hl.constexpr],
+) -> torch.Tensor:
+    """``_grouped_offsets_into_callers_output`` with a statement of the
+    kernel's own beside its store, on the tile's columns of the int32 vector
+    ``kept`` [N]: ``beside`` names it (``"random"`` draws numbers nothing
+    reads, which leaves no statement)."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+        if beside == "print":
+            hl.device_print("column ", kept[column_tile])
+        elif beside == "prefetch":
+            hl.prefetch(kept, [column_tile])
+        elif beside == "random":
+            torch.rand_like(kept[column_tile], dtype=torch.float32)
+    return out
+
+
+def _transposed_binds(
+    kernel: helion.Kernel, args: tuple[object, ...]
+) -> tuple[BoundKernel, ConfigSpec]:
+    """``kernel`` bound on ``args``, and the config spec of the same bind
+    without the M,N tiles of the device worklist: the seeds and the default
+    it had before those tiles took transposed weights. Both have 32-bit row
+    indices, whatever the environment's: no bind is held under 64-bit ones,
+    and the M,N tiles on such weights are a held bind's."""
+    kernel = with_index_type(kernel)
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        with patch.object(
+            heuristics, "_tcgen05_grouped_mn_device_tile_seeds", return_value=[]
+        ):
+            previous = cpu_bind(kernel, args).config_spec
+        return cpu_bind(kernel, args), previous
+
+
+def _transposed_weights(padding: int = 0) -> torch.Tensor:
+    """[4, 1536, 2048] weights that are the transposed view of stored ones,
+    each row of the stored matrices ``padding`` elements longer than the
+    view's."""
+    stored = torch.empty((4, 2048, 1536 + padding), dtype=torch.bfloat16)
+    return stored[:, :, :1536].transpose(1, 2)
+
+
+@pytest.mark.parametrize("beside", ["prefetch", "random"])
+def test_transposed_weights_beside_a_statement_keep_the_seeds_they_had(
+    beside: str,
+) -> None:
+    """The M,N worklist on transposed weights is a lowering the kernel did
+    not have, and the collective path runs a statement beside the
+    contraction once a thread, not once an element.  A kernel with a
+    statement of its own that has an effect (a prefetch: what dead-code
+    elimination keeps; the print of an element leaves the kernel no
+    worklist plan at all, ``test_cute_grouped_admissions.py``) is therefore
+    offered none of it: the seeds
+    and the default are the ones it has without the M,N tiles.  A config
+    that names the M,N worklist is refused where it is compiled, by name.
+    Random numbers nothing reads leave no statement in the graph, and the
+    bind is the one of the kernel without them: it compiles that config."""
+    rows, _, offsets, out = _callers_output_args(guarded=True)
+    kept = torch.empty([out.size(1)], dtype=torch.int32)
+    args = (rows, _transposed_weights(), offsets, out, kept, beside)
+    bound, previous = _transposed_binds(_grouped_offsets_beside, args)
+    spec = bound.config_spec
+    facts = spec._cute_tcgen05_config
+    assert facts.grouped_device_rhs_n_major
+    old_seeds = list(previous.compiler_seed_configs)
+    assert old_seeds and not any(seed.get(ORIENTATION) == "mn" for seed in old_seeds)
+    assert spec.compiler_default_config == previous.compiler_default_config
+    seeds = list(spec.compiler_seed_configs)
+    named = cute_worklist_program.worklist_config("mn", **{WIDTH: 256})
+    if beside == "random":
+        assert facts.grouped_device_mn_major_b_offered
+        assert seeds[: len(old_seeds)] == old_seeds
+        added = seeds[len(old_seeds) :]
+        assert added and all(seed.get(ORIENTATION) == "mn" for seed in added)
+        with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+            assert NATIVE_WORKLIST in bound.to_code(spec.normalized_config(named))
+        return
+    assert not facts.grouped_device_mn_major_b_offered
+    assert seeds == old_seeds
+    with (
+        forbid_cuda_work(),
+        _target(),
+        mock_cuda_unavailable(),
+        pytest.raises(
+            exc.BackendUnsupported,
+            match="'mn' takes grouped weights stored along N only where every "
+            "effect of the root loop is the worklist's own",
+        ),
+    ):
+        bound.to_code(spec.normalized_config(named))
+
+
+# 4 cases: the three other facts the M,N worklist on transposed weights is
+# offered on, each alone (static shapes, compact weights, a compact ``A``),
+# and the layout it does not ask: an output whose rows lie apart.
+@pytest.mark.parametrize(
+    ("case", "offered"),
+    [
+        ("dynamic", False),
+        ("padded_weights", False),
+        ("padded_a", False),
+        ("padded_out", True),
+    ],
+)
+def test_transposed_weights_get_mn_seeds_with_static_shapes_on_compact_operands(
+    case: str, offered: bool
+) -> None:
+    """A kernel without static shapes is bound for calls it was not traced
+    from (here as Inductor binds one whose graph holds every size and
+    stride: the sizes are the tensors', the setting is not), and weights or
+    an ``A`` whose rows lie apart in their storage (8 elements here: 16
+    bytes, which a TensorMap addresses) are a layout the planner's
+    contiguity checks refuse whatever the major of the weights.  Such a
+    bind is offered no M,N worklist on transposed weights: its seeds and
+    its default are the ones it has without the M,N tiles.
+
+    The output's rows may lie apart: its descriptor is built over the
+    output as the launch finds it.  That bind has the M,N seeds, and one
+    renders."""
+    rows, _, offsets, out = _callers_output_args(guarded=case != "padded_out")
+    weights = _transposed_weights(8 if case == "padded_weights" else 0)
+    if case == "padded_a":
+        rows = torch.empty((rows.size(0), rows.size(1) + 8), dtype=rows.dtype)[
+            :, : rows.size(1)
+        ]
+    args = (rows, weights, offsets, out)
+    if case == "dynamic":
+        for tensor in args:
+            setattr(tensor, HELION_STATIC_DIMS_ATTR, frozenset(range(tensor.ndim)))
+    kernel = helion.kernel(
+        _grouped_offsets_into_callers_output.fn,
+        backend="cute",
+        static_shapes=case != "dynamic",
+        autotune_effort="none",
+    )
+    bound, previous = _transposed_binds(kernel, args)
+    spec = bound.config_spec
+    facts = spec._cute_tcgen05_config
+    assert facts.grouped_device_rhs_n_major
+    assert facts.grouped_device_mn_major_b_offered == offered
+    assert spec.compiler_default_config == previous.compiler_default_config
+    seeds = list(spec.compiler_seed_configs)
+    old_seeds = list(previous.compiler_seed_configs)
+    assert not any(seed.get(ORIENTATION) == "mn" for seed in old_seeds)
+    if offered:
+        assert seeds[: len(old_seeds)] == old_seeds
+        added = seeds[len(old_seeds) :]
+        assert added and all(seed.get(ORIENTATION) == "mn" for seed in added)
+        with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+            source = bound.to_code(spec.normalized_config(added[0]))
+        assert NATIVE_WORKLIST in source
+        assert "cute.nvgpu.OperandMajorMode.MN" in source
+        return
+    assert seeds == old_seeds
+    # (operands that are not compact get no worklist seed of either
+    # orientation, and no default from the worklist heuristic)
+    assert bool(seeds) == (case == "dynamic")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _grouped_offsets_spelled(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+    spelling: Annotated[str, hl.constexpr],
+) -> torch.Tensor:
+    """``_grouped_offsets_into_callers_output`` with the weights' subscript
+    in one of its spellings: the two tiles, or the index of one of them."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            if spelling == "tiles":
+                right = weights[group, column_tile, inner]
+            elif spelling == "column index":
+                right = weights[group, column_tile.index, inner]
+            else:
+                right = weights[group, column_tile, inner.index]
+            acc = torch.addmm(acc, left, right.T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+def test_transposed_weights_bind_alike_in_every_spelling_of_a_tile_subscript() -> None:
+    """``weights[group, tile, inner]`` and the same subscript with the index
+    of one tile (``tile.index``) are one program.  The worklist's facts are
+    read from the device IR after it names a tile for its unneeded index, so
+    each spelling is the same candidate, with the same default, the same
+    seeds (the M,N tiles on transposed weights among them) and the same code
+    for an M,N seed."""
+    rows, _, offsets, out = _callers_output_args(guarded=True)
+    found = []
+    for spelling in ("tiles", "column index", "reduction index"):
+        args = (rows, _transposed_weights(), offsets, out, spelling)
+        with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+            bound = cpu_bind(with_index_type(_grouped_offsets_spelled), args)
+            spec = bound.config_spec
+            seeds = [seed.config for seed in spec.compiler_seed_configs]
+            first = next(
+                seed
+                for seed in spec.compiler_seed_configs
+                if seed.get(ORIENTATION) == "mn"
+            )
+            found.append(
+                (
+                    spec.tcgen05.search_enabled,
+                    spec._cute_tcgen05_config.grouped_device_mn_major_b_offered,
+                    spec.default_config().config,
+                    seeds,
+                    bound.to_code(spec.normalized_config(first)),
+                )
+            )
+    assert found[0][:2] == (True, True)
+    assert NATIVE_WORKLIST in found[0][4]
+    assert found[1] == found[0]
+    assert found[2] == found[0]
 
 
 def test_neighbours_of_a_deep_ring_worklist_keep_its_ring_and_descriptors() -> None:
@@ -1096,7 +1439,7 @@ def test_raw_seeds_name_no_n_pair_codegen_refuses() -> None:
 @pytest.mark.parametrize(
     "updates",
     [
-        {"b_major": "n"},
+        {"b_major": "col"},
         {"dtype_bytes": 4},
         {"k": 96},
         {"groups": 1 << 30},
@@ -1119,6 +1462,44 @@ def test_seed_helper_rejects_unproved_or_out_of_domain_inputs(updates) -> None:
         assert not heuristics._tcgen05_grouped_mn_device_tile_seeds(
             bound.config_spec, **values
         )
+
+
+def test_list_a_bind_keeps_holds_its_panel_seeds_past_the_raster_domain() -> None:
+    """The M,N seeds in panels are listed inside the index domain of the
+    panel raster at the bind's rows (rows times columns in a signed 32-bit
+    integer): past it they are left out.  A bind that keeps the list it had
+    (``established``: not every tensor of it is proven within the reach of
+    its row indices) loses no seed to that domain: its list does not read
+    the rows, and holds the panel seeds."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        spec = cpu_bind(_kernel(), _args(512, 4, 256, 256)).config_spec
+        assert spec.tcgen05.grouped_device_mn_swizzle_supported
+
+        def seeds(rows: int, established: bool = False) -> list[helion.Config]:
+            return heuristics._tcgen05_grouped_mn_device_tile_seeds(
+                spec,
+                groups=4,
+                n=256,
+                k=256,
+                b_major="k",
+                dtype_bytes=2,
+                output_dtype_bytes=2,
+                capacity_bytes=232448,
+                rows=rows,
+                established=established,
+            )
+
+        def panels(configs: list[helion.Config]) -> list[helion.Config]:
+            return [
+                config
+                for config in configs
+                if config.get("tcgen05_l2_swizzle_size", 1) > 1
+            ]
+
+        assert panels(seeds(512)) and not panels(seeds(1 << 24))
+        kept = seeds(1 << 24, established=True)
+        assert panels(kept) and kept == seeds(512, established=True)
+        assert len(kept) == len(seeds(512))
 
 
 def test_mn_seed_configs_are_in_a_fresh_full_search_population() -> None:
@@ -1369,6 +1750,55 @@ def test_two_peer_mn_worklist_drops_its_panel_alternate_on_the_m_fringe() -> Non
             config.get(PANEL_ALTERNATE) is not None and config["tcgen05_cluster_n"] == 2
             for _, config in gen.seed_flat_config_pairs()
         )
+
+
+# 2 cases: the two device models (the tiles and the rings of the seeds are a
+# model's).
+@pytest.mark.parametrize("model", [B200, GB300], ids=["B200", "GB300"])
+def test_a_kernel_without_static_shapes_keeps_its_mn_seeds_in_panels(
+    model: TargetFacts,
+) -> None:
+    """The M,N seeds read a bind's rows as a ranking hint and as the extent
+    the raster of a panel is bounded at.  For a kernel without static shapes
+    they get none (``rows=None``; the kernel is bound here as Inductor binds
+    one whose graph holds every size): such a bind keeps every M,N seed it
+    had, the seeds in panels among them, and gains none that needs the rows.
+    Its seeds are those of the same kernel with static shapes in another
+    order (no seed of a tile leads), and its default is that kernel's.
+    The counts are this bind's before the seeds read a row count for a
+    panel: 163 seeds, 114 of them M,N and 82 of those in panels."""
+    specs = {}
+    for static in (False, True):
+        kernel = helion.kernel(
+            _grouped_offsets_k64.fn,
+            backend="cute",
+            static_shapes=static,
+            autotune_effort="none",
+        )
+        args = _args(512, 4, 256, 256)
+        if not static:
+            for tensor in args:
+                setattr(tensor, HELION_STATIC_DIMS_ATTR, frozenset(range(tensor.ndim)))
+        with cpu_render_target(
+            model,
+            mma_support=default_cute_mma_support(),
+            matmul_num_sm=model.num_sm,
+            smem_capacity_bytes=model.smem_capacity_bytes,
+            reduction_smem_budget_bytes=model.smem_capacity_bytes,
+        ):
+            spec = kernel._bind_isolated(args).config_spec
+        assert spec.target_device_capability == model.capability
+        assert spec.num_sm == model.num_sm
+        specs[static] = spec
+    seeds = [seed.config for seed in specs[False].compiler_seed_configs]
+    mn = [seed for seed in seeds if seed.get(ORIENTATION) == "mn"]
+    panels = [seed for seed in mn if seed.get("tcgen05_l2_swizzle_size", 1) > 1]
+    assert (len(seeds), len(mn), len(panels)) == (163, 114, 82)
+    assert not any("tcgen05_grouped_mixed_rows" in seed for seed in seeds)
+    assert sorted(repr(sorted(seed.items())) for seed in seeds) == sorted(
+        repr(sorted(seed.config.items())) for seed in specs[True].compiler_seed_configs
+    )
+    assert specs[False].default_config() == specs[True].default_config()
 
 
 def test_noncanonical_reduction_does_not_receive_immutable_mn_proposals() -> None:

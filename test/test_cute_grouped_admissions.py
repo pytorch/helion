@@ -4,10 +4,12 @@ disqualify it.
 The worklist heuristic and the worklist's config keys admit more than the
 worklists a bind had: the 256-row pair on a 128-row buffer, an N,M ring past
 seven stages, ``retire_idle``, an M,N worklist's immutable A on a caller's
-output, the flat warp fields, the plain M,N seeds, and the guarded N,M
-worklists of a caller's output (one CTA, or a pair with immutable A). Each
-of them rests on facts of the bind, and a bind without one of those facts
-must get neither the offer nor the kernel:
+output, the flat warp fields, the plain M,N seeds, the guarded N,M
+worklists of a caller's output (one CTA, or a pair with immutable A), and a
+panel of column tiles that the config of an M,N worklist names, with its
+rows in the worklist's order or mixed. Each of them rests on facts of the
+bind, and a bind without one of those facts must get neither the offer nor
+the kernel:
 
 - a statement of the kernel's own beside the worklist, which the collective
   path runs once a thread;
@@ -33,7 +35,20 @@ must get neither the offer nor the kernel:
   and storages of its trace are no launch's, and such a bind keeps the
   worklist configs it had under 64-bit row indices as under 32-bit ones;
 - operands that are not compact;
-- weights stored along N, which the launcher takes on the N,M route alone;
+- weights stored along N, which the launcher takes on the N,M route and on
+  the plain M,N worklist (read there through the descriptors the worklist
+  rewrites for every group), beside no immutable input of an M,N worklist,
+  and on no M,N worklist beside a statement of the kernel's own, into a
+  destination whose base the bind does not prove, or into one whose last
+  row is not known to fit the index type (a row stride that the bind holds
+  as a symbol, under 64-bit row indices too);
+- for a named panel, an output that is neither the kernel's own nor a
+  caller's behind the launch guard: the order of a group's tiles is free
+  where no tile's store reaches another tile's reads;
+- for the mixed rows of a panel, a destination without one of those two
+  proofs: the pure worklist's own panel is a config such a bind had (its
+  fresh output may start at an offset, or lie at a row stride, that the
+  bind holds as a symbol), and the mixed order is added to it;
 - a host worklist whose destination its fixed descriptor does not map: rows
   that are padded, a destination stored along M or off a boundary, or one
   of another dtype than the operands;
@@ -56,8 +71,15 @@ names the refusal an explicit config meets, at normalization or when it is
 compiled, and such a bind's default and seeds do not carry the admission.
 The other cells say why the config is admitted: ``main`` (the config is one
 that compiled on this bind before the admission existed and it compiles as
-before; nothing offers it) or ``nm`` (an N,M schedule over weights stored
-along N, which the launcher validates; the bind is offered it).
+before; nothing offers it), ``nm`` (an N,M schedule over weights stored
+along N, which the launcher validates; the bind is offered it), ``mn``
+(the plain M,N worklist over such weights, likewise, in the worklist's
+order and in panels) or ``explicit`` (a config that a caller names
+compiles and nothing offers it: the mixed rows, which a kernel with static
+shapes takes where it takes the panel they reorder, every tensor of the
+kernel is proven within the reach of its row indices and the destination
+has its two proofs; a kernel without static shapes is refused them by name
+under either index type, on the panel that it had).
 
 One column is no admission: an M,N worklist's bounded D shift
 (``M,N D shift``). A fresh output compiled it before and compiles it, a
@@ -87,8 +109,8 @@ worklist addresses at each launch, as it did.
 
 ``PLACED`` is the row of a bind that is not disqualified but takes the
 admissions another way: its rows are placed by the lanes into two
-destinations, which the M,N worklist with the placed store does and no other
-admission.
+destinations, which the M,N worklist with the placed store does, in its own
+order or in a named panel, and no other admission.
 
 ``PROGRAM`` holds the rows of binds whose lanes store the values of a program
 of the accumulator (``helion._testing.cute_worklist_program``). With one store
@@ -96,7 +118,8 @@ into a caller's output such a bind stands behind the launch guard of that
 output, as a plain worklist does, and takes what the guard allows; with two
 destinations no guard covers both, and the admissions that need one are
 refused by name. No program has an output descriptor to shift or the idle
-workers' proof.
+workers' proof, and a program names a panel only where every store of it
+goes into storage the kernel allocates, which neither of these does.
 """
 
 from __future__ import annotations
@@ -217,6 +240,39 @@ def _own(a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor) -> torch
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _own_n_first(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    """``_own`` with the column tile's block size registered ahead of the
+    row tile's."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    out = torch.empty((rows, columns), device=a.device, dtype=a.dtype)
+    block_n = hl.register_block_size(128)
+    block_m = hl.register_block_size(256)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
 # The method's name, so that the call below stays a ``getattr`` (a literal
 # name is the attribute access itself).
 _TRANSPOSE = "transpose_"
@@ -278,6 +334,79 @@ def _own_spaced(
         (columns * (2 + spacing * spacing), 1),
         device=a.device,
         dtype=a.dtype,
+    )
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _own_shifted(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor, shift: int
+) -> torch.Tensor:
+    """``_own`` into a contiguous view of an allocation of the kernel's that
+    starts a number of elements into it which the kernel computes from an
+    integer argument: a bind traces the offset as a symbol, with static
+    shapes too."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    flat = torch.empty((rows * columns + 8,), device=a.device, dtype=a.dtype)
+    first = shift % 8
+    out = flat[first : first + rows * columns].view(rows, columns)
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _own_stepped(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor, spacing: int
+) -> torch.Tensor:
+    """``_own`` with a row stride that the kernel computes from an integer
+    argument, which a bind traces as a symbol: the output is contiguous at
+    the traced value, one."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    out = torch.empty_strided(
+        (rows, columns), (columns * spacing, 1), device=a.device, dtype=a.dtype
     )
     block_m = hl.register_block_size(256)
     block_n = hl.register_block_size(128)
@@ -931,6 +1060,13 @@ BINDS: dict[
         {},
     ),
     "own output, no static shapes": (_own, _operands, {"static_shapes": False}),
+    # 64-bit row indices reach every element, with static shapes or without
+    # them: the two binds below have a proven reach and no static shapes.
+    "own output, no static shapes, 64-bit row indices": (
+        _own,
+        _operands,
+        {"static_shapes": False, "index_dtype": torch.int64},
+    ),
     "caller's output, no static shapes": (
         _into,
         lambda: (*_operands(), _tensor(ROWS, COLUMNS)),
@@ -1007,6 +1143,39 @@ BINDS: dict[
         ),
         {},
     ),
+    "a print beside, weights stored along N": (
+        _beside,
+        lambda: (
+            _tensor(ROWS, REDUCTION),
+            _tensor(GROUPS, REDUCTION, COLUMNS).transpose(1, 2),
+            _offsets(),
+            _side(),
+            _side(),
+            "print",
+        ),
+        {},
+    ),
+    "weights stored along N, no static shapes, 64-bit row indices": (
+        _own,
+        lambda: (
+            _tensor(ROWS, REDUCTION),
+            _tensor(GROUPS, REDUCTION, COLUMNS).transpose(1, 2),
+            _offsets(),
+        ),
+        {"static_shapes": False, "index_dtype": torch.int64},
+    ),
+    # (64-bit row indices reach every element; a row stride that the bind
+    # holds as a symbol is still not known to fit them)
+    "rows apart by an argument, 64-bit row indices, weights stored along N": (
+        _own_spaced,
+        lambda: (
+            _tensor(ROWS, REDUCTION),
+            _tensor(GROUPS, REDUCTION, COLUMNS).transpose(1, 2),
+            _offsets(),
+            256,
+        ),
+        {"index_dtype": torch.int64},
+    ),
     "64-bit row indices over 32-bit offsets": (
         _own,
         lambda: (
@@ -1029,6 +1198,21 @@ BINDS: dict[
         _own_spaced,
         lambda: (*_operands(), 256),
         {},
+    ),
+    "own output at an offset held as a symbol": (
+        _own_shifted,
+        lambda: (*_operands(), 3),
+        {},
+    ),
+    "own output, a row stride held as a symbol, 64-bit row indices": (
+        _own_stepped,
+        lambda: (*_operands(), 1),
+        {"index_dtype": torch.int64},
+    ),
+    "caller's output behind a host call, 64-bit row indices": (
+        _into_behind_a_call,
+        lambda: (*_operands(), _tensor(ROWS, COLUMNS)),
+        {"index_dtype": torch.int64},
     ),
     "host worklist": (
         _external_into,
@@ -1096,6 +1280,8 @@ _M_N: dict[str, object] = {
     "tcgen05_grouped_worklist_mma_n": 256,
     "tcgen05_ab_stages": 4,
 }
+# The M,N worklist in panels of eight column tiles.
+_PANEL: dict[str, object] = {**_M_N, "tcgen05_l2_swizzle_size": 8}
 _HOST_WORKLIST: dict[str, object] = {
     "block_sizes": [256, 128, 64],
     "pid_type": "persistent_interleaved",
@@ -1128,6 +1314,8 @@ ADMISSIONS: dict[str, dict[str, object]] = {
         "tcgen05_grouped_worklist_source_m_tile": 32,
     },
     "N,M immutable A": {**_PAIR, "tcgen05_grouped_full_allocation_a": True},
+    "M,N panel": _PANEL,
+    "mixed rows": {**_PANEL, "tcgen05_grouped_mixed_rows": True},
     "host ring": {**_HOST_WORKLIST, "tcgen05_ab_stages": 8},
     # No admission: the host worklist on its fixed descriptors at four
     # stages, a config the control had and has.
@@ -1165,7 +1353,6 @@ REFUSALS: dict[str, tuple[type[Exception] | tuple[type[Exception], ...], str]] =
     ),
     "row-major": (BackendUnsupported, "N-contiguous storage expected"),
     "compact": (BackendUnsupported, "failed checks: contiguous_b_grouped"),
-    "k-major": (BackendUnsupported, "failed checks: k_major_b_grouped_for_mn"),
     "device": (InvalidConfig, "requires an independent device N,M worklist"),
     "fixed": (BackendUnsupported, "fixed full-allocation TensorMap cannot address"),
     "operand": (BackendUnsupported, r"TMA-load \+ TMA-store kernels"),
@@ -1177,7 +1364,18 @@ REFUSALS: dict[str, tuple[type[Exception] | tuple[type[Exception], ...], str]] =
         (BackendUnsupported, InvalidConfig),
         "not proven to lie within the reach of its row indices",
     ),
+    "shapes": (
+        (BackendUnsupported, InvalidConfig),
+        "is refused in a kernel without static shapes",
+    ),
+    # (the planner's check of an M,N worklist over weights stored along N)
+    "major": (BackendUnsupported, "failed checks: .*k_major_b_grouped_for_mn"),
     "placed": (BackendUnsupported, "placed worklist rows need the M,N-oriented"),
+    "panel": (InvalidConfig, "so the host runtime tile table owns panel rastering"),
+    "beside": (
+        BackendUnsupported,
+        "weights stored along N only where every effect of the root loop",
+    ),
 }
 _DEVICE = (
     "pair",
@@ -1188,6 +1386,8 @@ _DEVICE = (
     "plain M,N",
     "one CTA",
     "N,M immutable A",
+    "M,N panel",
+    "mixed rows",
 )
 _HOST = ("host ring", "host worklist")
 # bind -> the cell of each admission of ``_DEVICE``, or of each config of
@@ -1202,6 +1402,22 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "main",
         "main",
+        "main",
+        "shapes",
+    ),
+    # What is added needs static shapes beside the reach: with the reach
+    # proven by the index type the kernel takes what it took above.
+    "own output, no static shapes, 64-bit row indices": (
+        "main",
+        "static",
+        "retire",
+        "main",
+        "main",
+        "main",
+        "main",
+        "main",
+        "main",
+        "shapes",
     ),
     "caller's output, no static shapes": (
         "main",
@@ -1212,6 +1428,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     # A statement that runs for every row or column of the tile leaves the
     # kernel no worklist plan, and nothing of a worklist is registered for
@@ -1226,6 +1444,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "statement",
         "one",
         "device",
+        "panel",
+        "panel",
     ),
     "a print beside": (
         "print",
@@ -1236,6 +1456,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "print",
         "one",
         "device",
+        "panel",
+        "panel",
     ),
     "a constant store beside, caller's output": (
         "main",
@@ -1246,6 +1468,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     # A bind whose host code makes its destination (a view of one of two
     # tensors, a slice of an input) is not held: it keeps the worklist
@@ -1260,6 +1484,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     "a slice of an input off a boundary": (
         "main",
@@ -1270,6 +1496,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     # The caller's tensor is a destination of a held bind. One element past
     # a 16-byte boundary no descriptor addresses it: every worklist config
@@ -1284,6 +1512,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "residue",
         "residue",
         "residue",
+        "residue",
+        "residue",
     ),
     "caller's output stored along M": (
         "along M",
@@ -1294,6 +1524,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "row-major",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     "columns eight elements apart": (
         "columns",
@@ -1304,6 +1536,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "row-major",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     # The reach of a kernel without static shapes is not proven, and such a
     # bind keeps the worklist configs it had: the pair compiles into this
@@ -1318,6 +1552,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "row-major",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     # 64-bit row indices reach every element, and the bind is not held all
     # the same (a key holds the caller under row indices with a limit
@@ -1331,6 +1567,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "row-major",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     "weight rows padded": (
         "compact",
@@ -1341,26 +1579,76 @@ TABLE: dict[str, tuple[str, ...]] = {
         "compact",
         "compact",
         "compact",
+        "panel",
+        "panel",
     ),
     "weights stored along N": (
         "nm",
         "nm",
         "retire",
-        "k-major",
-        "k-major",
-        "k-major",
+        "pure",
+        "pure",
+        "mn",
         "nm",
         "pure",
+        "mn",
+        "explicit",
     ),
     "weights stored along N, caller's output": (
         "nm",
         "nm",
         "nm",
-        "k-major",
+        "pure",
         "shift",
-        "k-major",
+        "mn",
         "nm",
         "pure",
+        "mn",
+        "explicit",
+    ),
+    # The print of an element leaves the kernel no worklist plan, as on
+    # K-major weights (the row ``a print beside``).
+    "a print beside, weights stored along N": (
+        "print",
+        "stages, planned",
+        "retire",
+        "device",
+        "shift",
+        "beside",
+        "one",
+        "device",
+        "panel",
+        "panel",
+    ),
+    # Without static shapes such weights keep the N,M worklists they had,
+    # which nothing offers, and no M,N worklist takes them: the planner
+    # keeps its check of the weights' major, and no panel is named.
+    "weights stored along N, no static shapes, 64-bit row indices": (
+        "main",
+        "static",
+        "retire",
+        "major",
+        "major",
+        "major",
+        "main",
+        "pure",
+        "panel",
+        "panel",
+    ),
+    # No bind is held under 64-bit row indices: such weights keep the N,M
+    # worklists they had, and the planner keeps its check of the weights'
+    # major for the M,N worklist.
+    "rows apart by an argument, 64-bit row indices, weights stored along N": (
+        "main",
+        "reach",
+        "retire",
+        "major",
+        "shift",
+        "major",
+        "main",
+        "pure",
+        "panel",
+        "panel",
     ),
     # The worklist reads 32-bit offsets under 64-bit row indices where it
     # stores into an allocation of the kernel's own and the config names no
@@ -1376,6 +1664,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "main",
         "main",
+        "main",
+        "reach",
     ),
     # The launcher refuses every launch into such a destination, whatever
     # the config: the destination is out of the reach of the row indices,
@@ -1389,6 +1679,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
     # No bound of a row stride that the bind holds as a symbol is proved, so
     # the output is not proven to lie within reach, whatever the argument is
@@ -1403,6 +1695,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "main",
         "main",
+        "panel",
+        "panel",
     ),
     # A tensor out of the reach of the row indices that is not the
     # destination: the bind's reach is not proven, and it keeps the worklist
@@ -1418,6 +1712,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "main",
         "main",
+        "main",
+        "reach",
     ),
     "caller's output, a spare vector out of reach": (
         "main",
@@ -1428,6 +1724,51 @@ TABLE: dict[str, tuple[str, ...]] = {
         "main",
         "one",
         "pure",
+        "panel",
+        "panel",
+    ),
+    # The pure worklist's own panel is a config these two binds had: its
+    # proof takes a fresh output that is contiguous, here at an offset and
+    # with a row stride that the bind holds as a symbol. The mixed order is
+    # added to the panel, and neither bind is held.
+    "own output at an offset held as a symbol": (
+        "main",
+        "reach",
+        "retire",
+        "main",
+        "main",
+        "main",
+        "main",
+        "main",
+        "main",
+        "reach",
+    ),
+    "own output, a row stride held as a symbol, 64-bit row indices": (
+        "main",
+        "reach",
+        "retire",
+        "main",
+        "main",
+        "main",
+        "main",
+        "main",
+        "main",
+        "reach",
+    ),
+    # A caller's output whose storage the bind does not know (a host call
+    # ahead of the loop, under 64-bit row indices) is not held and has no
+    # launch guard either: it names no panel.
+    "caller's output behind a host call, 64-bit row indices": (
+        "main",
+        "reach",
+        "retire",
+        "pure",
+        "shift",
+        "main",
+        "one",
+        "pure",
+        "panel",
+        "panel",
     ),
     "host worklist, rows padded": ("fixed", "fixed"),
     "host worklist, caller's output stored along M": ("fixed", "fixed"),
@@ -1450,6 +1791,8 @@ PLACED = (
     "explicit",
     "one",
     "pure",
+    "explicit",
+    "explicit",
 )
 # What the code of a worklist with the placed store holds.
 PLACED_STORE = "_helion_tc_place"
@@ -1470,6 +1813,8 @@ PROGRAM: dict[str, tuple[str, ...]] = {
         "seeded",
         "seeded",
         "seeded",
+        "panel",
+        "panel",
     ),
     # Two destinations: no guard covers both.
     "two stores": (
@@ -1481,6 +1826,8 @@ PROGRAM: dict[str, tuple[str, ...]] = {
         "seeded",
         "one",
         "pure",
+        "panel",
+        "panel",
     ),
 }
 
@@ -1491,6 +1838,9 @@ def _carries(admission: str, values: dict[str, object]) -> bool:
     m_n = values.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
     immutable_a = values.get("tcgen05_grouped_full_allocation_a") is True
     d_shift = values.get("tcgen05_grouped_d_shift") is True
+    width = values.get("tcgen05_l2_swizzle_size", 1)
+    panel = isinstance(width, int) and width > 1
+    mixed = values.get("tcgen05_grouped_mixed_rows") is True
     stages = values.get("tcgen05_ab_stages")
     return (
         worklist
@@ -1506,6 +1856,8 @@ def _carries(admission: str, values: dict[str, object]) -> bool:
             "plain M,N": m_n and not immutable_a and not d_shift,
             "one CTA": not m_n and values.get("tcgen05_cluster_m") == 1,
             "N,M immutable A": not m_n and immutable_a,
+            "M,N panel": m_n and panel and not mixed,
+            "mixed rows": m_n and mixed,
         }[admission]
     )
 
@@ -1565,6 +1917,13 @@ def _offered(bound: BoundKernel, admission: str) -> bool:
     return any(
         _carries(admission, config.config)
         for config in (spec.default_config(), *spec.compiler_seed_configs)
+    )
+
+
+def _guarded(code: str) -> bool:
+    """Whether ``code`` launches behind the alias guard of its tensors."""
+    return any(
+        plan.get("kind") == "helion_mma_dag_alias" for plan in wrapper_plans(code)
     )
 
 
@@ -1635,7 +1994,13 @@ def test_every_admission_is_offered_where_its_facts_hold(model: str) -> None:
     neither proof of the immutable input descriptor holds, the plain M,N
     seeds. The bounded D shift is a seed of the fresh output alone, in a
     search that proposes it; the caller's output is refused a config that
-    names it, behind the guard too."""
+    names it, behind the guard too.
+
+    A named panel: the bind into an output of its own is seeded panels with
+    its fresh-output M,N seeds; into the caller's output a config that
+    names one compiles behind the launch guard, its rows mixed or not, and
+    nothing offers it; with padded rows, where the guard's proof does not
+    hold, it is refused by name."""
     with _model(model):
         own, into, padded = (
             _bound(name, model)
@@ -1676,6 +2041,15 @@ def test_every_admission_is_offered_where_its_facts_hold(model: str) -> None:
         assert into.config_spec.tcgen05.grouped_guarded_d_shift_supported
         assert _offered(padded, "plain M,N")
         assert not padded.config_spec.tcgen05.grouped_guarded_d_shift_supported
+        assert _offered(own, "M,N panel")
+        for admission in ("M,N panel", "mixed rows"):
+            config = helion.Config.from_dict(dict(ADMISSIONS[admission]))
+            assert not _offered(into, admission) and not _offered(padded, admission)
+            code = into.to_code(into.config_spec.normalized_config(config))
+            assert _is_worklist(code) and _guarded(code), admission
+            error, pattern = REFUSALS["panel"]
+            with pytest.raises(error, match=pattern):
+                padded.config_spec.normalized_config(config)
 
 
 # (a host worklist is seeded and promoted on the validated CuTe DSL release
@@ -1725,7 +2099,7 @@ def test_host_worklist_keeps_its_default_into_a_view_of_a_host_selection(
                 assert CuteLaunchDescriptor.of(plans).held_layouts == ()
 
 
-# 50 cases: the 25 rows of ``TABLE``, one bind each, on both device models.
+# 64 cases: the 32 rows of ``TABLE``, one bind each, on both device models.
 # A row is one disqualifying fact (or one way a bind comes by it) and is
 # needed for that fact; a model is needed because the budgets and the
 # families a bind is offered are the model's. The admissions are the table's
@@ -1758,12 +2132,12 @@ def test_disqualified_bind_gets_neither_the_offer_nor_the_kernel(
             assert not _is_worklist(bound.to_code(default))
         for admission, cell in cells.items():
             config = helion.Config.from_dict(dict(ADMISSIONS[admission]))
-            if cell == "nm":
+            if cell in ("nm", "mn"):
                 assert _offered(bound, admission)
                 assert _is_worklist(bound.to_code(spec.normalized_config(config)))
                 continue
             assert not _offered(bound, admission), admission
-            if cell == "main":
+            if cell in ("main", "explicit"):
                 assert _is_worklist(bound.to_code(spec.normalized_config(config)))
                 continue
             error, pattern = REFUSALS[cell]
@@ -1987,6 +2361,14 @@ def test_a_worklist_beyond_those_a_bind_had_names_the_type_of_its_layout(
       stages names none, and the M,N worklist behind the launch's guard
       names none either: the guard holds the bound layout of every read
       (``borrowed_read_layouts``).
+    - 256 rows over weights stored along N into an output of the kernel's
+      own: the M,N worklist names the type, with the fresh-output proof
+      too, and so does the one of a kernel that registers the column
+      tile's block size first. Such weights had the N,M worklist alone,
+      whose pair at five stages names none.
+    - the same bind on stored weights with mixed rows in its panels, a
+      key that is new: it names the type, where the panel alone names
+      none.
     - 128 rows, whose row tile the heuristic reopened: the pair names the
       type, that of this bind's layout; the bind's default, the tile it
       had, has no worklist plan, and no plan holds its launch to a type."""
@@ -2048,10 +2430,52 @@ def test_a_worklist_beyond_those_a_bind_had_names_the_type_of_its_layout(
         assert launched(ring, position, of[torch.int32]) == MARSHALLED_STEPS
         for other in (torch.int64, torch.int16):
             refused(ring, position, of[other], named)
-        for values in (seven, ADMISSIONS["plain M,N"]):
+        for values in (seven, ADMISSIONS["plain M,N"], ADMISSIONS["M,N panel"]):
             had, position, named = plans_of(own, values)
             assert named is None
             assert launched(had, position, of[torch.int64]) == MARSHALLED_STEPS
+        mixed, position, named = plans_of(own, ADMISSIONS["mixed rows"])
+        assert named == "torch.int32"
+        assert launched(mixed, position, of[torch.int32]) == MARSHALLED_STEPS
+        refused(mixed, position, of[torch.int64], named)
+
+        along = _bind(
+            _own,
+            lambda: (
+                _tensor(256, REDUCTION),
+                _tensor(GROUPS, REDUCTION, COLUMNS).transpose(1, 2),
+                _offsets(torch.int32, 256),
+            ),
+            {},
+            model,
+        )
+        state = along.config_spec.tcgen05
+        assert state.grouped_device_rhs_n_major
+        assert state.grouped_device_mn_major_b_offered
+        assert state.grouped_d_shift_supported
+        m_n, position, named = plans_of(along, ADMISSIONS["plain M,N"])
+        assert named == "torch.int32"
+        assert launched(m_n, position, of[torch.int32]) == MARSHALLED_STEPS
+        for other in (torch.int64, torch.int16):
+            refused(m_n, position, of[other], named)
+        had, position, named = plans_of(along, ADMISSIONS["pair"])
+        assert named is None
+        assert launched(had, position, of[torch.int64]) == MARSHALLED_STEPS
+        n_first = _bind(
+            _own_n_first,
+            lambda: (
+                _tensor(256, REDUCTION),
+                _tensor(GROUPS, REDUCTION, COLUMNS).transpose(1, 2),
+                _offsets(torch.int32, 256),
+            ),
+            {},
+            model,
+        )
+        m_n, position, named = plans_of(
+            n_first, {**ADMISSIONS["plain M,N"], "block_sizes": [128, 256, 64]}
+        )
+        assert named == "torch.int32"
+        refused(m_n, position, of[torch.int64], named)
 
         state = into.config_spec.tcgen05
         assert not state.grouped_d_shift_supported
@@ -3050,7 +3474,8 @@ def test_placed_rows_take_the_mn_worklist_with_immutable_a(model: str) -> None:
     """A bind whose rows the lanes place into two destinations is offered one
     admission, the M,N worklist with immutable A: its default and every seed
     carry it, and it stores the placed rows. A plain M,N config a caller
-    names stores them too. Every other admission is refused by name: the
+    names stores them too, in the worklist's order or in a named panel
+    with its rows mixed or not. Every other admission is refused by name: the
     N,M worklists (the pair, the deep ring, the one-CTA worklist, immutable
     A) where they are compiled, ``retire_idle`` and the D shift when they
     are normalized. Its tiles are whole 256-row tiles, so it has no reopened
@@ -3091,7 +3516,8 @@ def test_a_program_takes_the_admissions_its_destinations_allow(
     names the deep N,M ring or the M,N worklist with immutable A stores the
     program too. With a second destination the guarded worklists are refused
     where they are compiled. ``retire_idle`` and the D shift are refused when
-    they are normalized, for either."""
+    they are normalized, for either, and so is a named panel: no store of
+    these programs goes into storage the kernel allocates."""
     with _model(model):
         bound = _program_bound(name, model)
         spec = bound.config_spec
@@ -3111,3 +3537,367 @@ def test_a_program_takes_the_admissions_its_destinations_allow(
             error, pattern = REFUSALS[cell]
             with pytest.raises(error, match=pattern):
                 bound.to_code(spec.normalized_config(config))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _program_spare(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: torch.Tensor,
+    spare: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_own`` with a program in place of the accumulator's store, into two
+    tensors of the kernel's own: the SwiGLU gate of its paired columns
+    (panels of two packets of eight, which no other lowering compiles) and
+    the gate columns themselves.  One more tensor argument, which no
+    statement reads."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    out = torch.empty((rows, columns // 2), device=a.device, dtype=a.dtype)
+    kept = torch.empty((rows, columns // 2), device=a.device, dtype=a.dtype)
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        value = acc.to(out.dtype)
+        panels = value.reshape(row_tile.block_size, column_tile.block_size // 16, 2, 8)
+        gate, up = hl.split(panels.permute(0, 1, 3, 2))
+        gate = gate.reshape(row_tile.block_size, column_tile.block_size // 2)
+        up = up.reshape(row_tile.block_size, column_tile.block_size // 2)
+        halves = column_tile.begin // 2 + hl.arange(column_tile.block_size // 2)
+        hl.store(kept, [row_indices[:, None], halves], gate, extra_mask=valid[:, None])
+        gated = (gate.float() * (1.0 / (1.0 + torch.exp(-gate.float())))) * up.float()
+        hl.store(
+            out,
+            [row_indices[:, None], halves],
+            gated.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out, kept
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _program_spare_one(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: torch.Tensor,
+    spare: torch.Tensor,
+) -> torch.Tensor:
+    """``_program_spare`` with the gate's one store: a program that passes
+    the pure worklist's proof by itself."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    out = torch.empty((rows, columns // 2), device=a.device, dtype=a.dtype)
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        value = acc.to(out.dtype)
+        panels = value.reshape(row_tile.block_size, column_tile.block_size // 16, 2, 8)
+        gate, up = hl.split(panels.permute(0, 1, 3, 2))
+        gate = gate.reshape(row_tile.block_size, column_tile.block_size // 2)
+        up = up.reshape(row_tile.block_size, column_tile.block_size // 2)
+        halves = column_tile.begin // 2 + hl.arange(column_tile.block_size // 2)
+        gated = (gate.float() * (1.0 / (1.0 + torch.exp(-gate.float())))) * up.float()
+        hl.store(
+            out,
+            [row_indices[:, None], halves],
+            gated.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+def _spare_vector_bind(
+    model: str, weights: str, *, far: bool, kind: str = "own"
+) -> BoundKernel:
+    """A worklist that passes every proof, over 256 rows of four groups and
+    ``stored`` weights or weights stored ``along N``, beside a spare vector
+    that no statement reads, which lies within the reach of the row indices
+    or (``far``) has its 512 elements 2**23 apart.  ``kind`` is the bind:
+    ``own``, ``_beside`` with no statement beside it, into its own output;
+    ``caller's``, ``_into_spare``, into a caller's; ``program``,
+    ``_program_spare``, a program into its own; ``one store``,
+    ``_program_spare_one``, a program with one store.  Inside
+    ``_model(model)``."""
+    weight = _tensor(GROUPS, COLUMNS, REDUCTION)
+    if weights == "along N":
+        weight = _tensor(GROUPS, REDUCTION, COLUMNS).transpose(1, 2)
+    operands = (
+        _tensor(256, REDUCTION),
+        weight,
+        torch.arange(GROUPS + 1, dtype=torch.int64) * 64,
+    )
+    spare = apart(_side(), 1 << 23) if far else _side()
+    kernel, values = {
+        "own": (_beside, (*operands, spare, _side(), "none")),
+        "caller's": (_into_spare, (*operands, _tensor(256, COLUMNS), spare)),
+        "program": (_program_spare, (*operands, spare)),
+        "one store": (_program_spare_one, (*operands, spare)),
+    }[kind]
+    # (32-bit row indices, as every bind of the table: ``_bind``)
+    return _bind(kernel, lambda: values, {}, model)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_weights_stored_along_n_beside_a_far_vector_get_no_mn_worklist(
+    model: str,
+) -> None:
+    """Weights stored along N are offered the M,N worklist where every
+    tensor of the kernel is proven within the reach of its row indices.
+    With a spare vector within reach the bind has the offer: M,N seeds, a
+    panel seed among them, and the panel facts.  With the vector out of
+    reach nothing is added to the plan the bind had: no offer, no M,N seed,
+    no panel fact and no extents for a panel's domain, and the worklist of
+    its default is the N,M one."""
+
+    def m_n(bound: BoundKernel) -> list[helion.Config]:
+        return [
+            seed
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("tcgen05_grouped_worklist_orientation") == "mn"
+        ]
+
+    with _model(model):
+        near = _spare_vector_bind(model, "along N", far=False)
+        far = _spare_vector_bind(model, "along N", far=True)
+        twin = near.config_spec.tcgen05
+        assert twin.grouped_worklist_index_reach_proven
+        assert twin.grouped_device_mn_major_b_offered
+        assert twin.grouped_named_mn_panel_supported
+        assert twin.grouped_panel_extents == (GROUPS, 256, COLUMNS)
+        assert m_n(near) and _offered(near, "M,N panel")
+        state = far.config_spec.tcgen05
+        assert not state.grouped_worklist_index_reach_proven
+        assert not state.grouped_device_mn_major_b_offered
+        assert not state.grouped_named_mn_panel_supported
+        assert not state.grouped_program_mn_panel_supported
+        assert state.grouped_panel_extents is None
+        assert m_n(far) == []
+        default = far.config_spec.default_config()
+        assert default["tcgen05_grouped_mode"] == "worklist_nm"
+        assert default.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
+
+
+# 4 cases.  The weights' layout is an axis because it decides which added
+# config a bind can name at all (the M,N worklist and its panel over weights
+# stored along N; the mixed rows of the pure worklist's own panel over
+# stored ones); the model because the planner that refuses is the model's.
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("weights", ["stored", "along N"])
+def test_far_vector_bind_compiles_no_config_that_is_added(
+    weights: str, model: str
+) -> None:
+    """A config that names what is added compiles with a spare vector
+    within reach and is refused with it out of reach, when it is normalized
+    or, for the M,N worklist over weights stored along N, by the planner's
+    check that refused it before such weights were launched.  Handed to the
+    planner as if normalization had passed it (the state's fact set), each
+    is refused where it is compiled."""
+    reach = (InvalidConfig, "not proven to lie within the reach of its row indices")
+    refusals = {
+        "along N": {
+            "plain M,N": (
+                BackendUnsupported,
+                "failed checks: .*k_major_b_grouped_for_mn",
+            ),
+            "M,N panel": REFUSALS["panel"],
+            "mixed rows": REFUSALS["panel"],
+        },
+        "stored": {"mixed rows": reach},
+    }[weights]
+    compiled = {
+        "plain M,N": "failed checks: .*k_major_b_grouped_for_mn",
+        "M,N panel": "failed checks: .*k_major_b_grouped_for_mn",
+        "mixed rows": (
+            "failed checks: .*k_major_b_grouped_for_mn"
+            if weights == "along N"
+            else reach[1]
+        ),
+    }
+    with _model(model):
+        near = _spare_vector_bind(model, weights, far=False)
+        far = _spare_vector_bind(model, weights, far=True)
+        spec = far.config_spec
+        for admission, (error, pattern) in refusals.items():
+            config = helion.Config.from_dict(dict(ADMISSIONS[admission]))
+            code = near.to_code(near.config_spec.normalized_config(config))
+            assert _is_worklist(code), admission
+            with pytest.raises(error, match=pattern):
+                far.to_code(spec.normalized_config(config))
+            with (
+                patch.object(spec.tcgen05, "grouped_worklist_index_reach_proven", True),
+                patch.object(spec.tcgen05, "grouped_named_mn_panel_supported", True),
+                pytest.raises(BackendUnsupported, match=compiled[admission]),
+            ):
+                far.to_code(spec.normalized_config(config))
+        if weights == "stored":
+            # The pure worklist's own panel is no addition: it compiles.
+            config = helion.Config.from_dict(dict(ADMISSIONS["M,N panel"]))
+            assert _is_worklist(far.to_code(spec.normalized_config(config)))
+            # Epilogue rounds beside an M,N worklist without the output
+            # shift are refused where the config is normalized within reach,
+            # and out of reach where the store renders, as they were.
+            rounds = helion.Config.from_dict(
+                {**ADMISSIONS["plain M,N"], "tcgen05_epi_round_subtiles": 2}
+            )
+            with pytest.raises(InvalidConfig, match="an M,N grouped worklist stores"):
+                near.config_spec.normalized_config(rounds)
+            with pytest.raises(InvalidConfig, match="needs whole epilogue subtiles"):
+                far.to_code(spec.normalized_config(rounds))
+
+
+# 6 cases.  The bind is an axis because each names its panel by a proof of
+# its own, which the planner asks again (the launch guard of a caller's
+# output; every store of a program; a program of one store, which the pure
+# worklist's proof passes, by name); the model because the planner that
+# refuses is the model's.
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("kind", ["caller's", "program", "one store"])
+def test_far_vector_bind_names_no_panel_that_is_added(kind: str, model: str) -> None:
+    """Beyond the pure worklist's own, a panel is named where a caller's
+    output holds the worklist's proof behind the launch guard and where
+    every store of a program goes into storage the kernel allocates.  With
+    a spare vector within reach each such bind has the fact and compiles
+    the panel.  With the vector out of reach it has no fact and the config
+    is refused when it is normalized; handed to the planner as if
+    normalization had passed it, it is refused where it is compiled: a
+    program of one store too, whose store alone passes the pure worklist's
+    proof."""
+    config = helion.Config.from_dict(dict(ADMISSIONS["M,N panel"]))
+    with _model(model):
+        near = _spare_vector_bind(model, "stored", far=False, kind=kind)
+        far = _spare_vector_bind(model, "stored", far=True, kind=kind)
+        twin = near.config_spec.tcgen05
+        assert twin.grouped_named_mn_panel_supported
+        assert twin.grouped_program_mn_panel_supported is (kind != "caller's")
+        code = near.to_code(near.config_spec.normalized_config(config))
+        assert _is_worklist(code) and "tcgen05_grouped_panel" in code
+        assert _guarded(code) is (kind == "caller's")
+        assert (wp.WORKLIST_PROGRAM in code) is (kind != "caller's")
+        spec = far.config_spec
+        state = spec.tcgen05
+        assert not state.grouped_named_mn_panel_supported
+        assert not state.grouped_program_mn_panel_supported
+        error, pattern = REFUSALS["panel"]
+        with pytest.raises(error, match=pattern):
+            far.to_code(spec.normalized_config(config))
+        with (
+            patch.object(state, "grouped_worklist_index_reach_proven", True),
+            patch.object(state, "grouped_named_mn_panel_supported", True),
+            pytest.raises(BackendUnsupported, match="device MN panel raster requires"),
+        ):
+            far.to_code(spec.normalized_config(config))
+
+
+def _index_64_bind(model: str, weights: str, *, static_shapes: bool) -> BoundKernel:
+    """``_own`` under 64-bit row indices, which reach every element, over
+    ``stored`` weights or weights stored ``along N``, in a kernel with
+    static shapes or without them.  Inside ``_model(model)``."""
+    name = "own output" if weights == "stored" else "weights stored along N"
+    kernel, operands, _ = BINDS[name]
+    settings = {"static_shapes": static_shapes, "index_dtype": torch.int64}
+    return _bind(kernel, operands, settings, model)
+
+
+# 4 cases.  The weights' layout is an axis because it decides which added
+# config a bind can name at all (the M,N worklist and its panel over weights
+# stored along N; the mixed rows of the pure worklist's own panel over
+# stored ones); the model because the planner that refuses is the model's.
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("weights", ["stored", "along N"])
+def test_kernel_without_static_shapes_compiles_no_config_that_is_added(
+    weights: str, model: str
+) -> None:
+    """Under 64-bit row indices every tensor lies within reach, in a kernel
+    with static shapes or without them, and no bind is held; the binds are
+    made where the held proof answers as the reach proof does
+    (``held_proof_given``), so that the reach is not what the second lacks.
+    What is added still needs
+    static shapes: a kernel without them is bound once for calls it was not
+    traced from (bound here as the Inductor lowering binds one), and keeps
+    the worklist configs it had.  A config that names what is added
+    compiles with static shapes and is refused without them, when it is
+    normalized or, for the M,N worklist over weights stored along N, by the
+    planner's check that refused it before such weights were launched.
+    Handed to the planner as if normalization had passed it (the state's
+    facts set), each is refused where it is compiled.  The bind without
+    static shapes has no panel fact, no extents for a panel's domain and no
+    offer."""
+    shapes = (InvalidConfig, REFUSALS["shapes"][1])
+    refusals = {
+        "along N": {
+            "plain M,N": REFUSALS["major"],
+            "M,N panel": REFUSALS["panel"],
+            "mixed rows": REFUSALS["panel"],
+        },
+        "stored": {"mixed rows": shapes},
+    }[weights]
+    compiled = REFUSALS["major"][1] if weights == "along N" else shapes[1]
+    with _model(model), held_proof_given():
+        static = _index_64_bind(model, weights, static_shapes=True)
+        dynamic = _index_64_bind(model, weights, static_shapes=False)
+        twin = static.config_spec.tcgen05
+        assert twin.grouped_worklist_index_reach_proven
+        assert twin.grouped_worklist_traced_strides_hold
+        assert twin.grouped_named_mn_panel_supported
+        assert twin.grouped_panel_extents == (GROUPS, ROWS, COLUMNS)
+        assert twin.grouped_device_mn_major_b_offered is (weights == "along N")
+        spec = dynamic.config_spec
+        state = spec.tcgen05
+        # (the index type proves the reach; static shapes are what it lacks)
+        assert state.grouped_worklist_index_reach_proven
+        assert not state.grouped_worklist_traced_strides_hold
+        assert not state.grouped_named_mn_panel_supported
+        assert not state.grouped_program_mn_panel_supported
+        assert state.grouped_panel_extents is None
+        assert not state.grouped_device_mn_major_b_offered
+        for admission, (error, pattern) in refusals.items():
+            config = helion.Config.from_dict(dict(ADMISSIONS[admission]))
+            code = static.to_code(static.config_spec.normalized_config(config))
+            assert _is_worklist(code), admission
+            with pytest.raises(error, match=pattern):
+                dynamic.to_code(spec.normalized_config(config))
+            with (
+                patch.object(state, "grouped_worklist_traced_strides_hold", True),
+                patch.object(state, "grouped_named_mn_panel_supported", True),
+                pytest.raises(BackendUnsupported, match=compiled),
+            ):
+                dynamic.to_code(spec.normalized_config(config))
+        if weights == "stored":
+            # The pure worklist's own panel is no addition: it compiles.
+            config = helion.Config.from_dict(dict(ADMISSIONS["M,N panel"]))
+            assert _is_worklist(dynamic.to_code(spec.normalized_config(config)))
+            # Epilogue rounds beside an M,N worklist without the output
+            # shift are refused where the config is normalized with static
+            # shapes, and without them where the store renders, as they
+            # were.
+            rounds = helion.Config.from_dict(
+                {**ADMISSIONS["plain M,N"], "tcgen05_epi_round_subtiles": 2}
+            )
+            with pytest.raises(InvalidConfig, match="an M,N grouped worklist stores"):
+                static.config_spec.normalized_config(rounds)
+            with pytest.raises(InvalidConfig, match="needs whole epilogue subtiles"):
+                dynamic.to_code(spec.normalized_config(rounds))
