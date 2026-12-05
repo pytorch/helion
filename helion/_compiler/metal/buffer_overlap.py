@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import itertools
 from typing import NamedTuple
+from typing import cast
 
 import torch
 from torch._subclasses import FakeTensor
+
+from ..runtime_tensor_guards import mps_allocator_owns
 
 
 class _Span(NamedTuple):
@@ -25,6 +28,25 @@ def _span(tensor: torch.Tensor) -> _Span:
     ptr = storage.data_ptr()
     if not ptr:
         return _Span(device, None, 0, 0, False)
+    first, end = _byte_bounds(tensor)
+    if device.type == "cpu":
+        # Distinct frombuffer StorageImpls can address the same host allocation.
+        return _Span(device, ptr, ptr + first, ptr + end, True)
+    if device.type == "mps":
+        # MPS DataPtr is an id<MTLBuffer>, not a linear address. PyTorch's
+        # allocator places live buffers in distinct heap regions. Its host
+        # alias API verifies this handle belongs to that allocator; DLPack
+        # may instead introduce an external MTLBuffer we cannot prove apart.
+        # Optional on supported older Torch (e.g. 2.9). Without an
+        # ownership check we cannot assume different handles are disjoint.
+        owned = mps_allocator_owns(storage)
+        return _Span(device, ptr, first, end, owned)
+    return _Span(device, None, 0, 0, False)
+
+
+def _byte_bounds(tensor: torch.Tensor) -> tuple[int, int]:
+    """The ``[first, end)`` bytes, from its storage's start, that a strided
+    tensor's elements can occupy."""
     item = tensor.element_size()
     first = int(tensor.storage_offset()) * item
     width = item * (
@@ -34,26 +56,7 @@ def _span(tensor: torch.Tensor) -> _Span:
             for n, s in zip(tensor.shape, tensor.stride(), strict=True)
         )
     )
-    if device.type == "cpu":
-        # Distinct frombuffer StorageImpls can address the same host allocation.
-        return _Span(device, ptr, ptr + first, ptr + first + width, True)
-    if device.type == "mps":
-        # MPS DataPtr is an id<MTLBuffer>, not a linear address. PyTorch's
-        # allocator places live buffers in distinct heap regions. Its host
-        # alias API verifies this handle belongs to that allocator; DLPack
-        # may instead introduce an external MTLBuffer we cannot prove apart.
-        # Optional on supported older Torch (e.g. 2.9). Without an
-        # ownership check we cannot assume different handles are disjoint.
-        host_alias = getattr(torch._C, "_mps_host_alias_storage", None)
-        if host_alias is not None:
-            try:
-                host_alias(storage)
-            except RuntimeError:
-                pass  # Foreign or non-shared backing: no ownership proof.
-            else:
-                return _Span(device, ptr, first, first + width, True)
-        return _Span(device, ptr, first, first + width, False)
-    return _Span(device, None, 0, 0, False)
+    return first, first + width
 
 
 def _relation(left: _Span, right: _Span) -> bool | None:
@@ -76,6 +79,52 @@ def lane_arg_relations(
     """The nonempty tensor pairs, in argument order, that may overlap, each
     with whether the overlap is proven (their byte ranges intersect) rather
     than only not ruled out (:func:`_relation`)."""
+    groups = _owned_buffer_groups(args)
+    if groups is None:
+        return _span_relations(args)
+    # Two owned, distinct buffers are apart (``_relation``): only the views of
+    # one buffer need their bytes compared, and their buffer's owner is
+    # already proven, so an intersection is a proven overlap.
+    pairs = []
+    for group in groups:
+        bounds = {i: _byte_bounds(cast("torch.Tensor", args[i])) for i in group}
+        pairs.extend(
+            (i, j, True)
+            for i, j in itertools.combinations(group, 2)
+            if bounds[i][0] < bounds[j][1] and bounds[j][0] < bounds[i][1]
+        )
+    return tuple(sorted(pairs))
+
+
+def _owned_buffer_groups(
+    args: tuple[object, ...],
+) -> list[list[int]] | None:
+    """When every nonempty tensor argument is a strided MPS tensor on a buffer
+    of PyTorch's allocator, the positions of the arguments that share a
+    buffer, in groups of two or more; else None.  A launch runs this on every
+    call, so it reads only a buffer's handle per tensor and its owner once
+    per buffer, not ``_span``'s dozen properties."""
+    by_buffer: dict[int, list[int]] = {}
+    for i, arg in enumerate(args):
+        if not isinstance(arg, torch.Tensor) or arg.numel() == 0:
+            continue  # as ``_span_relations`` skips them
+        if isinstance(arg, FakeTensor) or not arg.is_mps or arg.layout != torch.strided:
+            return None
+        storage = arg.untyped_storage()
+        ptr = storage.data_ptr()
+        if ptr in by_buffer:
+            by_buffer[ptr].append(i)
+        elif not ptr or not mps_allocator_owns(storage):
+            return None
+        else:
+            by_buffer[ptr] = [i]
+    return [group for group in by_buffer.values() if len(group) > 1]
+
+
+def _span_relations(
+    args: tuple[object, ...],
+) -> tuple[tuple[int, int, bool], ...]:
+    """``lane_arg_relations`` from every tensor's span."""
     spans = [
         (i, _span(arg))
         for i, arg in enumerate(args)
