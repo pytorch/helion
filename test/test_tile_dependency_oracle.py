@@ -457,6 +457,173 @@ def split_k_partials(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@_kernel
+def wider_consumer_tiles(x: torch.Tensor) -> torch.Tensor:
+    """Six producer tiles of 16 under two consumer tiles of 48 (a fan-in of
+    three, no power of two)."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=48):
+        out[t] = tmp[t] * 2
+    return out
+
+
+def _unequal_tails(x: torch.Tensor) -> torch.Tensor:
+    """Tiles of 16 and 24 that both clip at a length neither divides."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=24):
+        out[t] = tmp[t] * 2
+    return out
+
+
+@_kernel
+def two_stores_one_tile(x: torch.Tensor) -> torch.Tensor:
+    """A producer task stores its tile twice."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+        tmp[t] = tmp[t] * 3
+    for t in hl.tile(n, block_size=16):
+        out[t] = tmp[t] * 2
+    return out
+
+
+@_kernel
+def in_place_update(x: torch.Tensor) -> torch.Tensor:
+    """The consumer reads and rewrites the producer's tile (read and write
+    after write), and a last root reads the rewrite."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = tmp[t] * 3
+    for t in hl.tile(n, block_size=32):
+        out[t] = tmp[t] * 2
+    return out
+
+
+@_kernel
+def write_after_read(x: torch.Tensor) -> torch.Tensor:
+    """A root overwrites the input tiles an earlier root read."""
+    (n,) = x.size()
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        out[t] = x[t] * 2
+    for t in hl.tile(n, block_size=32):
+        x[t] = out[t] + 1
+    return out
+
+
+@_kernel
+def data_columns_of_keyed_rows(x: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+    """Loaded column indices of each consumer's own rows: the rows still key
+    the producers."""
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty((rows, cols.size(0)), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, width], block_size=[16, 16]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, tk in hl.tile([rows, cols.size(0)], block_size=[16, 16]):
+        picked = cols[tk]
+        out[tr, tk] = hl.load(tmp, [tr.index[:, None], picked[None, :]]) * 2
+    return out
+
+
+@_kernel
+def overlapping_reads(x: torch.Tensor) -> torch.Tensor:
+    """Each consumer reads its tile and the tile 16 elements on."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    later = tmp[16:]
+    out = torch.empty((n - 16,), dtype=x.dtype, device=x.device)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n - 16, block_size=32):
+        out[t] = tmp[t] + later[t]
+    return out
+
+
+@_kernel
+def tile_id_scalars(x: torch.Tensor) -> torch.Tensor:
+    """One value per tile, stored and loaded at the tile's id."""
+    (n,) = x.size()
+    tmp = torch.empty((n // 128,), dtype=x.dtype, device=x.device)
+    out = torch.empty((n // 128,), dtype=x.dtype, device=x.device)
+    for t in hl.tile(n, block_size=128):
+        tmp[t.id] = x[t].sum(-1)
+    for t in hl.tile(n, block_size=128):
+        out[t.id] = tmp[t.id] * 2
+    return out
+
+
+@_kernel
+def rows_beside_a_written_half(x: torch.Tensor) -> torch.Tensor:
+    """Task i writes the first 16 columns of row i; task (j, k) reads rows
+    2j, 2j + 1 and columns 8k..8k+7: only k < 2 meet a write."""
+    rows, width = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    for ti in hl.tile(rows, block_size=1):
+        tmp[ti, :16] = x[ti, :16] + 1
+    for tj, tk in hl.tile([rows, width], block_size=[2, 8]):
+        out[tj, tk] = tmp[tj, tk] * 2
+    return out
+
+
+@_kernel
+def masked_and_shifted_indices(x: torch.Tensor) -> torch.Tensor:
+    """Task t of 16 reads tmp[(16 t + 16 + i) & 255] (the next producer's
+    tile, wrapping) and tmp[(16 t + i) >> 1] (half of producer t // 2's)."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=16):
+        out[t] = hl.load(tmp, [(t.index + 16) & 255]) + hl.load(tmp, [t.index >> 1])
+    return out
+
+
+def _views_of_an_offset_input(x: torch.Tensor) -> torch.Tensor:
+    """``x`` starts past its storage's start (its sizes and strides are
+    specialized, its offset stays symbolic, shared by its views); task r
+    reads row r of x as rows of 32, producers 2r and 2r + 1."""
+    hl.specialize(x.size())
+    hl.specialize(x.stride())
+    (n,) = x.size()
+    rows = x.view(n // 32, 32)
+    out = torch.empty_like(rows)
+    for t in hl.tile(n, block_size=16):
+        x[t] = x[t] + 1
+    for r in hl.tile(n // 32, block_size=1):
+        out[r, :] = rows[r, :] * 2
+    return out
+
+
+@_kernel
+def reversed_tiles(x: torch.Tensor) -> torch.Tensor:
+    """The consumer reads the producer's tiles back to front."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=16):
+        out[t] = hl.load(tmp, [n - 1 - t.index]) * 2
+    return out
+
+
 def _two_nested_reads(x: torch.Tensor) -> torch.Tensor:
     """One task's two nested loops read two buffers the same producers write."""
     rows, width = x.size()
@@ -552,35 +719,35 @@ def _int16(*shape: int) -> tuple[torch.Tensor]:
 # the oracle may leave something unchecked).  Each row is one rule; a change
 # of precision is a change of the analysis and must be deliberate.
 CASES = {
-    "negative_offset_view": (negative_offset_view, _f32(64, 256), (0, 0, 1), ()),
-    "positive_offset_view": (positive_offset_view, _f32(64, 256), (0, 0, 1), ()),
+    "negative_offset_view": (negative_offset_view, _f32(64, 256), (1, 0, 0), ()),
+    "positive_offset_view": (positive_offset_view, _f32(64, 256), (1, 0, 0), ()),
     "carrying_offset_view": (carrying_offset_view, _f32(36, 64), (0, 0, 1), ()),
-    "shifted_equal_views": (shifted_equal_views, _f32(64, 128), (0, 0, 1), ()),
+    "shifted_equal_views": (shifted_equal_views, _f32(64, 128), (1, 0, 0), ()),
     "arena_slots": (arena_slots, _f32(256), (1, 0, 0), ()),
-    "clamp_min": (clamp_min, _f32(256), (0, 1, 0), ()),
-    "clamp_max": (clamp_max, _f32(256), (0, 1, 0), ()),
+    "clamp_min": (clamp_min, _f32(256), (1, 0, 0), ()),
+    "clamp_max": (clamp_max, _f32(256), (1, 0, 0), ()),
     "negative_remainder": (negative_remainder, _f32(256), (0, 1, 0), ()),
-    "shifted_floor_division": (shifted_floor_division, _f32(256), (0, 1, 0), ()),
+    "shifted_floor_division": (shifted_floor_division, _f32(256), (1, 0, 0), ()),
     "where_shift": (where_shift, _f32(128), (0, 1, 0), ()),
     "maximum_constant": (maximum_constant, _f32(256), (0, 1, 0), ()),
-    "elementwise_lane_sum": (elementwise_lane_sum, _f32(256), (0, 1, 0), ()),
-    "compound_remainder": (compound_remainder, _f32(32, 192), (0, 1, 0), ()),
-    "clipped_mixed_radix": (clipped_mixed_radix, _f32(192), (0, 1, 0), ()),
+    "elementwise_lane_sum": (elementwise_lane_sum, _f32(256), (1, 0, 0), ()),
+    "compound_remainder": (compound_remainder, _f32(32, 192), (1, 0, 0), ()),
+    "clipped_mixed_radix": (clipped_mixed_radix, _f32(192), (1, 0, 0), ()),
     "head_split_view": (head_split_view, _f32(64, 128), (1, 0, 0), ()),
     "diagonal_blocks": (diagonal_blocks, _f32(64, 64), (1, 0, 0), ()),
     "unequal_blocks": (unequal_blocks, _f32(64, 128), (1, 0, 0), ()),
-    "wider_element_view": (wider_element_view, _half(32, 64), (0, 0, 1), ()),
-    "narrower_element_view": (narrower_element_view, _int16(256), (0, 0, 1), ()),
+    "wider_element_view": (wider_element_view, _half(32, 64), (1, 0, 0), ()),
+    "narrower_element_view": (narrower_element_view, _int16(256), (1, 0, 0), ()),
     "upper_bytes_of_written_half": (
         upper_bytes_of_written_half,
         _int16(256),
-        (0, 0, 1),
+        (1, 0, 0),
         (),
     ),
     "negative_slice": (negative_slice, _f32(32, 64), (1, 0, 0), ()),
     "transposed_view": (transposed_view, _f32(64, 48), (1, 0, 0), ()),
-    "two_divisors": (two_divisors, _f32(32, 192), (0, 1, 0), ()),
-    "strided_rows": (strided_rows, _f32(64, 32), (0, 0, 1), ()),
+    "two_divisors": (two_divisors, _f32(32, 192), (1, 0, 0), ()),
+    "strided_rows": (strided_rows, _f32(64, 32), (1, 0, 0), ()),
     "masked_rewrite": (masked_rewrite, _f32(256), (1, 2, 0), ()),
     "partial_rewrite": (partial_rewrite, _f32(64, 128), (3, 0, 0), ()),
     "gather_rows": (
@@ -591,11 +758,43 @@ CASES = {
     ),
     "offset_begin": (offset_begin, _f32(64, 128), (0, 0, 1), ()),
     "split_k_partials": (split_k_partials, _f32(64, 128), (1, 0, 0), ()),
-    "nested_windows": (nested_windows, _f32(256), (0, 1, 0), ()),
+    "nested_windows": (nested_windows, _f32(256), (1, 0, 0), ()),
     "dynamic_upper_half": (
         _dynamic(_reads_the_upper_half),
         _f32(64, 128),
         (0, 0, 1),
+        (),
+    ),
+    "wider_consumer_tiles": (wider_consumer_tiles, _f32(96), (1, 0, 0), ()),
+    "unequal_tails": (_dynamic(_unequal_tails), _f32(65), (1, 0, 0), ()),
+    "two_stores_one_tile": (two_stores_one_tile, _f32(128), (2, 0, 0), ()),
+    "in_place_update": (in_place_update, _f32(128), (3, 0, 0), ()),
+    "write_after_read": (write_after_read, _f32(128), (2, 0, 0), ()),
+    "data_columns_of_keyed_rows": (
+        data_columns_of_keyed_rows,
+        (*_f32(64, 128), torch.randint(0, 128, (32,))),
+        (0, 1, 0),
+        (),
+    ),
+    "overlapping_reads": (overlapping_reads, _f32(144), (2, 0, 0), ()),
+    "tile_id_scalars": (tile_id_scalars, _f32(512), (1, 0, 0), ()),
+    "rows_beside_a_written_half": (
+        rows_beside_a_written_half,
+        _f32(8, 32),
+        (1, 0, 0),
+        (),
+    ),
+    "reversed_tiles": (reversed_tiles, _f32(128), (1, 0, 0), ()),
+    "masked_and_shifted_indices": (
+        masked_and_shifted_indices,
+        _f32(256),
+        (2, 0, 0),
+        (),
+    ),
+    "views_of_an_offset_input": (
+        _dynamic(_views_of_an_offset_input),
+        ((torch.randn(300) * 100)[7:263],),
+        (1, 0, 0),
         (),
     ),
     "rebound_input_view": (
@@ -636,6 +835,18 @@ def test_relations_contain_the_truth(name: str) -> None:
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("length", [1, 31, 33, 65, 127])
+def test_a_dynamic_relation_holds_at_every_length(length: int) -> None:
+    """One dynamic-shape relation of tiles of 16 and 24 is exact at lengths
+    neither divides, one tile of each included."""
+    report = _check(_dynamic(_unequal_tails), _f32(length))
+    report.assert_sound()
+    assert report.precision == (1, 0, 0), (report.precision, report.failures)
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_an_input_updated_in_place_under_dynamic_shapes() -> None:
     """The binding compiled from a contiguous input serves an expanded view
     (the dynamic cache key leaves strides out), whose rows alias."""
@@ -645,6 +856,77 @@ def test_an_input_updated_in_place_under_dynamic_shapes() -> None:
     report = _check(kernel, (contiguous,), runtime_args=(expanded,))
     report.assert_sound()
     assert report.precision == (0, 0, 3) and report.ordered == 3, report
+
+
+@_kernel
+def _rank_shifted_columns(x: torch.Tensor) -> torch.Tensor:
+    """Task (r, c) writes row tile r at columns 64 + 16 c (a constant, as a
+    rank's own compiled into a peer store); task (r, c) of the second loop
+    reads its own tile."""
+    rows, width = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    for tr, tc in hl.tile([rows, width // 2], block_size=[16, 16]):
+        tmp[tr, tc + 64] = x[tr, tc] + 1
+    for tr, tc in hl.tile([rows, width], block_size=[16, 16]):
+        out[tr, tc] = tmp[tr, tc] * 2
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_peer_endpoints_keep_only_rank_free_ranges() -> None:
+    """On the peer graph (``td._rank_invariant``) every rank compiles its own
+    constants into an index: the shifted columns may be any rank's, so a
+    consumer waits for every producer of its row tile, while the row tiles,
+    spanning their dimension on every rank, stay exact (and keyed)."""
+    args = _f32(64, 128)
+    with cuda_metadata_trace():
+        bound = _rank_shifted_columns.bind(args)
+        config = oracle.uniform_config(_rank_shifted_columns, args)
+    host = bound.host_function
+    graph = host.device_ir.tile_dependency_graph
+    assert graph is not None
+    hints, _runtime = oracle.instance_values(bound, args, None)
+    with bound.env, host:
+        roots, sites = td.instantiate_coordinate_domains(
+            graph, axis_geometry=oracle._axis_geometry(bound, config)
+        )
+        peer = dataclasses.replace(
+            graph,
+            accesses=tuple(
+                td._rank_invariant(access, graph.task_families[access.root])
+                for access in graph.accesses
+            ),
+        )
+        matrices = []
+        for dependencies in (graph, peer):
+            (incidence,) = (
+                relation.incidence
+                for relation in td.instantiate_symbolic_dependencies(
+                    dependencies,
+                    root_domains=roots,
+                    site_domains=sites,
+                    prove_nonnegative=bound.env.known_nonnegative,
+                )
+                if (relation.producer_root, relation.consumer_root) == (0, 1)
+            )
+            assert incidence is not None and incidence.keys_by_item is not None
+            consumers = oracle.Points.of(incidence.items_by_key.source_domain, hints)
+            producers = oracle.Points.of(incidence.items_by_key.target_domain, hints)
+            matrices.append(
+                oracle.relation_matrix(
+                    incidence.items_by_key, consumers, producers, hints
+                )
+            )
+    local, rank_free = matrices
+    rows = (
+        consumers.coordinates[consumers.axes[0]][:, None]
+        == producers.coordinates[producers.axes[0]][None, :]
+    )
+    np.testing.assert_array_equal(rank_free, rows)
+    assert (local <= rank_free).all() and local.sum() < rank_free.sum()
 
 
 @skipUnlessBackends(["triton"])
@@ -803,7 +1085,7 @@ def test_coarser_rungs_contain_random_relations(seed: int) -> None:
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_the_oracle_finds_views_compared_in_elements() -> None:
-    """Without the element-size guard, an int8 view of int16 elements pairs
+    """Counted in elements, not bytes, an int8 view of int16 elements pairs
     consumer c with producer c: the relation misses bytes, or no relation
     orders the roots, also across an implicit stage."""
     x = torch.zeros(256, dtype=torch.int16)

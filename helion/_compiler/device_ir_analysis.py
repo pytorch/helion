@@ -2695,6 +2695,7 @@ class DeviceIRAnalysis:
                 subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
                 affine_subscript_ranges = None
                 layout_is_symbolically_exact = False
+                layout_is_injective = False
 
                 if fake is not None:
                     # A peer view stands for the local allocation on its owner
@@ -2734,6 +2735,10 @@ class DeviceIRAnalysis:
                     layout_is_symbolically_exact = placed and not any(
                         _has_unbacked(expression) for expression in symbolic_layout
                     )
+                    # A summary: reading a specialized stride's value here
+                    # must not specialize the symbols it shares for codegen.
+                    with env.shape_env.suppress_guards():
+                        layout_is_injective = env.layout_is_non_overlapping(fake)
                     rank = fake.ndim
                     tensor_shape = symbolic_layout[:rank]
                     tensor_strides = symbolic_layout[rank : 2 * rank]
@@ -2828,6 +2833,7 @@ class DeviceIRAnalysis:
                             subscript_dense_spans=subscript_dense_spans,
                             is_atomic=is_atomic,
                             layout_is_symbolically_exact=layout_is_symbolically_exact,
+                            layout_is_injective=layout_is_injective,
                             graph_node_index=graph_node_index,
                             affine_subscript_ranges=affine_subscript_ranges,
                             hint=is_load and owner_root in hint_roots,

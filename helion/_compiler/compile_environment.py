@@ -2405,6 +2405,54 @@ class CompileEnvironment:
             )
         )
 
+    def layout_is_non_overlapping(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` maps distinct elements to distinct addresses in
+        every call: a fresh allocation torch lays out itself
+        (``allocation_is_non_overlapping``), or each dimension's stride,
+        smallest first, passes the offsets the dimensions with smaller strides
+        reach.  Symbolic strides count when the generated wrapper lays the
+        tensor out from its sizes; the order is taken only where it is
+        provable, never guarded."""
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        if self.allocation_is_non_overlapping(tensor):
+            return True
+        if not self.traced_strides_hold(tensor):
+            return False
+        exact = self.tensor_layout_is_symbolically_exact(tensor)
+        dims: list[tuple[int | torch.SymInt, int | torch.SymInt]] = []
+        for dim, size in enumerate(tensor.size()):
+            if statically_known_true(size == 1):
+                continue
+            # A stride the cache key leaves open, as under dynamic shapes, may
+            # be any in a later call, an expanded view's 0 included; one the
+            # wrapper computes from the sizes (an allocation) is that
+            # expression in every call.
+            stride = self.known_stride(tensor, dim)
+            if stride is None and exact:
+                stride = tensor.stride(dim)
+            if stride is None:
+                return False
+            dims.append((size, stride))
+        reach: int | torch.SymInt = 0
+        while dims:
+            # The provably smallest stride (sorting symbolic strides would guard).
+            smallest = next(
+                (
+                    i
+                    for i, (_, stride) in enumerate(dims)
+                    if all(statically_known_true(stride <= other) for _, other in dims)
+                ),
+                None,
+            )
+            if smallest is None:
+                return False
+            size, stride = dims.pop(smallest)
+            if not statically_known_true(stride > reach):
+                return False
+            reach = reach + (size - 1) * stride
+        return True
+
     def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
         return tensor.untyped_storage() in self._runtime_layout_storages
 
