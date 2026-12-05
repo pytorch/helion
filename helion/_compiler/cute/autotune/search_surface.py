@@ -34,6 +34,8 @@ from ....autotuner.config_spec import _as_sequence
 from ....autotuner.config_spec import generic_block_size_default
 from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
+from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
+from ..bf16_kv_attention_config import normalize_bf16_kv_attention_config
 from ..block_scaled_config import block_scaled_choices
 from ..block_scaled_config import check_sm120_scaled_mma
 from ..block_scaled_config import default_scaled_mma
@@ -387,10 +389,10 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "epilogue_subtile",
     }
 )
-# A proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``) replaces its whole root with one launch of the
-# standalone runtime, which only the ``cute_nvfp4_attn_*`` knobs (and the compile options) change: the coordinates of
-# the displaced lowering, its store policy included, cannot.
-_NVFP4_ATTENTION_ROOT_LOWERING_KEYS = _CUTE_MXFP8_ROOT_LOWERING_KEYS | {
+# A proved SM120 KV-cache attention (``nvfp4_attention_sm120``, ``bf16_kv_attention_sm120``) replaces its whole root
+# with one launch of a standalone runtime, which only its plan's ``cute_*_attn_*`` knobs (and the compile options)
+# change: the coordinates of the displaced lowering, its store policy included, cannot.
+_KV_ATTENTION_ROOT_LOWERING_KEYS = _CUTE_MXFP8_ROOT_LOWERING_KEYS | {
     "cute_store_policy"
 }
 
@@ -4729,16 +4731,20 @@ def _normalize_cute_mxfp8_root_lowering(
     )
 
 
-def _normalize_nvfp4_attention_root_lowering(
+def _normalize_kv_attention_root_lowering(
     config_spec: ConfigSpec, config: dict[str, object]
 ) -> None:
-    """Collapse the displaced lowering's choices for a proved NVFP4-KV attention root: the plan replaces the
-    whole root (``plan_nvfp4_attention_sm120``), so they would only multiply configs that run one kernel."""
-    if config_spec.cute_nvfp4_attention_available:
+    """Collapse the displaced lowering's choices for a proved KV-cache attention root: the plan replaces the
+    whole root (``plan_nvfp4_attention_sm120``, ``plan_bf16_kv_attention_sm120``), so they would only multiply
+    configs that run one kernel."""
+    if (
+        config_spec.cute_nvfp4_attention_available
+        or config_spec.cute_bf16_kv_attention_available
+    ):
         _collapse_to_defaults(
             config_spec,
             config,
-            _NVFP4_ATTENTION_ROOT_LOWERING_KEYS.intersection(config),
+            _KV_ATTENTION_ROOT_LOWERING_KEYS.intersection(config),
         )
 
 
@@ -4780,7 +4786,7 @@ def normalize_entry(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
     _normalize_cute_mxfp8_root_lowering(config_spec, config, fix_invalid=fix_invalid)
-    _normalize_nvfp4_attention_root_lowering(config_spec, config)
+    _normalize_kv_attention_root_lowering(config_spec, config)
     if CUTE_COMPILER_PIPELINE_KEY in config:
         _normalize_enum_fragment(
             config,
@@ -6177,6 +6183,11 @@ def normalize_after_defaults(
     normalize_nvfp4_attention_config(
         config,
         available=config_spec.cute_nvfp4_attention_available,
+        fix_invalid=fix_invalid,
+    )
+    normalize_bf16_kv_attention_config(
+        config,
+        available=config_spec.cute_bf16_kv_attention_available,
         fix_invalid=fix_invalid,
     )
     normalize_block_scaled_config(
@@ -7689,6 +7700,12 @@ def cute_flat_fields(
         fields.update(
             (key, EnumFragment(choices=choices))
             for key, choices in NVFP4_ATTENTION_CHOICES.items()
+        )
+    if config_spec.cute_bf16_kv_attention_available:
+        # SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``)
+        fields.update(
+            (key, EnumFragment(choices=choices))
+            for key, choices in BF16_KV_ATTENTION_CHOICES.items()
         )
     if config_spec.cute_matmul_min_blocks_search_enabled:
         fields["cute_min_blocks_per_mp"] = EnumFragment(choices=(0, 1))

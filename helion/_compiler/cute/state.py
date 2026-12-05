@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
     from .attention_plan import AttentionScorePlan
+    from .bf16_kv_attention_sm120 import Bf16KvAttentionMatch
+    from .bf16_kv_attention_sm120 import Bf16KvAttentionPlan
     from .block_scaled_mma import NativeBlockScaledPlan
     from .chunk_prepare import CuteChunkPreparePlan
     from .chunk_recurrence import CuteChunkRecurrencePlan
@@ -120,6 +122,8 @@ class CuteEnvState:
 
     # The proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``), set by the expose pass.
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
+    # The proved SM120 BF16-KV pool attention (``bf16_kv_attention_sm120``), set by the expose pass.
+    bf16_kv_attention_match: Bf16KvAttentionMatch | None = None
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
         default_factory=list
@@ -822,6 +826,8 @@ class CuteRootPlans:
     block_scaled_plan: NativeBlockScaledPlan | None = None
     # Whole-root SM120 NVFP4-KV prefill attention (``nvfp4_attention_sm120``).
     nvfp4_attention_plan: Nvfp4AttentionPlan | None = None
+    # Whole-root SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``).
+    bf16_kv_attention_plan: Bf16KvAttentionPlan | None = None
     # Whole-root BT16 KDA recurrence/output schedule. Like the
     # prepare plan, this exists only after the complete semantic graph and
     # packed workspace ABI have matched.

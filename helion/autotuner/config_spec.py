@@ -1447,6 +1447,8 @@ class ConfigSpec:
         self.cute_sm120_w4a8_predecoded = False
         # Set by DeviceIR analysis (``nvfp4_attention_sm120``): a proved NVFP4-KV prefill attention on SM120.
         self.cute_nvfp4_attention_available = False
+        # Set by DeviceIR analysis (``bf16_kv_attention_sm120``): a proved BF16-KV pool prefill attention on SM120.
+        self.cute_bf16_kv_attention_available = False
         self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False
