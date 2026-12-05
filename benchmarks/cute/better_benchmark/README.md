@@ -39,11 +39,32 @@ at both.
   directory of Helion autotune cache entries (or autotune it), pin the
   configs into the kernels' decorators, and check that the file reproduces
   the compiled call bit for bit.
+- `rng_check.py`: the gate's judgment of outputs that depend on random draws.
+  A walk of the eager run finds the graph's random ops and the outputs they
+  reach. Tier A: an implementation that draws stock Inductor's stream must
+  match the default compile's outputs from the same generator states (seeds
+  1 and 2); where its draws are the compile's and only floats miss the
+  compile's values, those floats are judged against the float64 reference
+  with those draws, as deterministic outputs are. Tier B, where tier A
+  fails and the default compile's draws move with the generator (draws
+  from a seed input take tier A alone): the
+  implementation's draws are read back from its outputs (a keep mask, a
+  dropout output, raw draws), checked for their distribution and
+  independence (a keep mask's kept share, and the agreement of masks and
+  median-split raw draws with their neighbours, the other call and every
+  other random op's, within five standard deviations; neither raw draws
+  with another random op's draws nor any lag of the first 4M flattened
+  draws correlated past a Bonferroni bound; Kolmogorov-Smirnov and
+  chi-square tests at 1e-6), and substituted
+  into the float64 reference, which then judges the other drawn outputs
+  like deterministic ones. A graph whose draws neither tier can judge
+  (draws that reach the outputs only through a sort, or that a 16-bit
+  generator made) stays unmeasurable.
 - `check_port.py`: check a port on both Helion backends (optionally with random
   configs) against eager PyTorch and the anchored numerics gate, a loosened
   variant of better-benchmark's (it also accepts a one-ulp difference per
-  bf16 or fp16 element, and compares the outputs that depend on random
-  numbers with Inductor's). Like better-benchmark's, its reference is eager
+  bf16 or fp16 element, and judges the outputs that depend on random
+  numbers with `rng_check.py`). Like better-benchmark's, its reference is eager
   PyTorch on float64 copies of the inputs with the graph's own casts kept,
   so for a graph that converts to fp32 after its loads it is fp32 math
   (`common.AnchoredGate`). Integer and boolean outputs must equal eager's,
