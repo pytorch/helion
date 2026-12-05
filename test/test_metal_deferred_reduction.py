@@ -4,17 +4,34 @@ Metal device."""
 from __future__ import annotations
 
 import ast
+import math
 import re
+import struct
 import textwrap
+from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion import exc
+from helion._compiler.metal import metal_jit
+from helion._compiler.metal._constants import MAX_THREADGROUP_MEMORY_BYTES
 from helion._compiler.metal.deferred_reduction import defer_group_reductions
+from helion._compiler.metal.metal_jit import _MetalKernel
+from helion._compiler.metal.metal_jit import _threadgroup_buffers
+from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import _load
+from helion._testing.metal import explicit_row_max
 from helion._testing.metal import render_msl
+from helion._testing.metal import row_sums_of_float2
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from contextlib import AbstractContextManager
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
@@ -120,8 +137,13 @@ def _sums_in_k_loop(msl: str) -> tuple[int, int]:
         if lines[i].startswith(" " * indent + "}")
         and len(lines[i]) - len(lines[i].lstrip()) == indent
     )
-    inside = sum("group_sum(" in line for line in lines[start:end])
-    after = sum("group_sum(" in line for line in lines[end:])
+    inside = sum(
+        "group_sum(" in line or "group_sum_compensated" in line
+        for line in lines[start:end]
+    )
+    after = sum(
+        "group_sum(" in line or "group_sum_compensated" in line for line in lines[end:]
+    )
     return inside, after
 
 
@@ -224,8 +246,348 @@ def test_one_element_per_thread_cast_sum_moves_after_loop():
     assert _sums_in_k_loop(render_msl(row_sums, (x,), config)) == (0, 1)
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def sum_partials(x: torch.Tensor, multiply: hl.constexpr) -> torch.Tensor:
+    r, columns = x.shape
+    out = torch.empty(columns, dtype=torch.float32, device=x.device)
+    for col in hl.tile(columns):
+        acc = hl.zeros([col], dtype=torch.float32)
+        for row in hl.tile(r):
+            value = x[row, col]
+            if multiply:
+                value = value * 2.0
+            acc = acc + value.sum(0)
+        out[col] = acc
+    return out
+
+
+@pytest.mark.parametrize(
+    "dtype,multiply,expected",
+    [
+        (torch.float32, False, True),
+        (torch.float16, False, False),
+        (torch.float32, True, False),
+    ],
+)
+def test_only_direct_fp32_lane_folds_compensate_every_element(
+    dtype: torch.dtype, multiply: bool, expected: bool
+) -> None:
+    config = helion.Config(block_sizes=[8, 64], num_threads=[8, 16], num_warps=4)
+    msl = render_msl(sum_partials, (torch.empty(131, 8, dtype=dtype), multiply), config)
+    body = msl[msl.index("kernel void") :]
+    assert ("helion_red::group_sum_compensated(" in body) == expected
+    if expected:
+        lane_body = body[body.index("for (int lane_") :]
+        assert "lane_sum_part_next = (lane_sum_part + lane_sum_part_term)" in lane_body
+        assert (
+            lane_body.index("lane_sum_part_next =")
+            < lane_body.index("lane_sum_carry_next =")
+            < lane_body.index("group_sum_compensated(")
+        )
+        assert "lane_sum_carry_residual + lane_sum_part_err" in lane_body
+
+
+@pytest.mark.parametrize("width", [32, 128])
+def test_single_scope_pair_omits_logical_cold_collectives(width: int) -> None:
+    config = helion.Config(
+        block_sizes=[1, width], num_threads=[1, width], num_warps=width // 32
+    )
+    msl = render_msl(row_sums, (torch.empty(6, 64 * width + 1),), config)
+    assert "helion_red::group_sum_compensated_single_scope(" in msl
+    assert "if (risk) { return group_sum(path, scalar, v.x," in msl
+    assert "bool group_risk" not in msl
+
+
+def test_pair_guard_selects_by_logical_group_after_collectives() -> None:
+    config = helion.Config(block_sizes=[2, 128], num_threads=[2, 64], num_warps=4)
+    msl = render_msl(sum_partials, (torch.empty(259, 2), False), config)
+    assert "required_threads_per_threadgroup(64, 2, 1)" in msl
+    start = msl.index("inline float group_sum_compensated(")
+    end = msl.index("\n}", start)
+    helper = msl[start:end]
+    assert "simd_any(lane_risk)" in helper
+    assert "group_max(path, scalar, lane_risk ? 1.0f : 0.0f," in helper
+    assert "group_sum_pair(path, scratch, group_risk ? float2(0) : v," in helper
+    assert (
+        helper.index("if (risk)")
+        < helper.index("group_max(path, scalar,")
+        < helper.index("group_sum(path, scalar,")
+        < helper.index("return group_risk ? legacy : pair.x + pair.y;")
+    )
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _rounding_error(a: float, b: float, total: float) -> float:
+    if abs(a) < abs(b):
+        a, b = b, a
+    return _f32(_f32(a - total) + b)
+
+
+def test_tile_boundary_avoids_finite_overflow_and_keeps_small_terms() -> None:
+    def accrue(
+        high: float, low: float, term: float, error: float = 0.0
+    ) -> tuple[float, float]:
+        total = _f32(high + term)
+        if not math.isfinite(total):
+            return total, 0.0
+        residual = _rounding_error(high, term, total)
+        return total, _f32(low + _f32(residual + error))
+
+    def tiled(tiles: list[list[float]]) -> tuple[float, float]:
+        hi = lo = 0.0
+        for values in tiles:
+            tile_hi = tile_lo = 0.0
+            for term in values:
+                tile_hi, tile_lo = accrue(tile_hi, tile_lo, term)
+            hi, lo = accrue(hi, lo, tile_hi, tile_lo)
+        return hi, lo
+
+    max_float = float.fromhex("0x1.fffffep127")
+    assert math.isinf(_f32(_f32(max_float + max_float) - max_float))
+    assert tiled([[max_float], [max_float, -max_float]]) == (max_float, 0.0)
+    assert tiled([[2.0**25, 1.0, 1.0, -(2.0**25)]]) == (0.0, 2.0)
+    assert tiled([[math.inf], [1.0]]) == (math.inf, 0.0)
+    hi, lo = tiled([[math.inf], [-math.inf]])
+    assert math.isnan(hi) and lo == 0.0
+
+
+def _merge_pair(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    total = _f32(a[0] + b[0])
+    if not math.isfinite(total):
+        return total, 0.0
+    low = _f32(_f32(a[1] + b[1]) + _rounding_error(a[0], b[0], total))
+    hi = _f32(total + low)
+    return hi, _rounding_error(total, low, hi) if math.isfinite(hi) else 0.0
+
+
+def test_pair_merge_keeps_high_rounding_across_simd_groups() -> None:
+    # Nonzeros in SIMD groups 0, 1 and 2, one per group. Lane 0's
+    # private carry had already lost two terms of -1 from its high part.
+    groups = [(float(2**25), -2.0), (2.0, 0.0), (-float(2**25), 0.0), (0.0, 0.0)]
+    split_hi = split_lo = 0.0
+    pair = (0.0, 0.0)
+    for hi, lo in groups:
+        split_hi, split_lo = _f32(split_hi + hi), _f32(split_lo + lo)
+        assert _merge_pair(pair, (hi, lo)) == _merge_pair((hi, lo), pair)
+        pair = _merge_pair(pair, (hi, lo))
+    assert _f32(split_hi + split_lo) == -2.0
+    assert (
+        _f32(sum(pair)) == math.fsum(part for group in groups for part in group) == 0.0
+    )
+    assert _merge_pair((math.inf, 1.0), (1.0, 0.0)) == (math.inf, 0.0)
+    hi, lo = _merge_pair((math.inf, 0.0), (-math.inf, 0.0))
+    assert math.isnan(hi) and lo == 0.0
+
+
+def test_pair_sum_has_separately_budgeted_typed_scratch() -> None:
+    body = ast.parse("""\
+scalar = helion_red.group_sum(site, scratch, x, tid, 0, 128, 128, 1, 1)
+comp = helion_red.group_sum_compensated(site, scratch, float2(x, lo), tid, 0, 128, 128, 1, 1)
+""").body
+    globals_: dict[str, object] = {
+        f"{TG_BUFFER_GLOBAL_PREFIX}scratch": ("scratch", "float", "site")
+    }
+    dims = (128, 1, 1)
+    args = (globals_, {"site", "scratch"}, {"site": ("contiguous", 0)}, dims, {})
+    rewritten, buffers = _threadgroup_buffers(
+        body, *args, names_reserved=("scratch_pair",)
+    )
+    assert buffers == [
+        ("scratch_pair_", "float2", 4),
+        ("_red_compensated_votes", "uint", 4),
+        ("scratch", "float", 4),
+    ]
+    assert "group_sum(site, scratch," in ast.unparse(rewritten[0])
+    assert (
+        "group_sum_compensated_single_scope(site, scratch_pair_, scratch, _red_compensated_votes,"
+        in ast.unparse(rewritten[1])
+    )
+
+    # The same expressions cost scalar 16 + pair 32 + vote 16 bytes.
+    before = ast.parse("""\
+scalar = helion_red.group_sum(site, scratch, x, tid, 0, 128, 128, 1, 1)
+comp = helion_red.group_sum_compensated(site, scratch, float2(x, lo), tid, 0, 128, 128, 1, 1)
+""").body
+    with pytest.raises(exc.BackendUnsupported, match="need .* bytes"):
+        _threadgroup_buffers(before, *args, reserved=MAX_THREADGROUP_MEMORY_BYTES - 47)
+
+
+@pytest.mark.parametrize(
+    "cap,expected", [(63, "masked"), (64, "masked"), (700, "strided"), (784, "strided")]
+)
+def test_pair_budget_preserves_scalar_chosen_path(cap: int, expected: str) -> None:
+    body = ast.parse(
+        "y = helion_red.group_sum_compensated(site, scratch, float2(x, lo), tid, 1, 8, 16, 8, 1)"
+    ).body
+    fn_globals: dict[str, object] = {
+        f"{TG_BUFFER_GLOBAL_PREFIX}scratch": ("scratch", "float", "site")
+    }
+    sites = {"site": ("strided", 1)}
+    with patch.object(metal_jit, "MAX_THREADGROUP_MEMORY_BYTES", cap):
+        if cap < 64 or 255 < cap < 784:
+            with pytest.raises(
+                metal_jit._PairOptimizationUnavailable, match="threadgroup memory"
+            ):
+                _threadgroup_buffers(
+                    body, fn_globals, {"site", "scratch"}, sites, (16, 8, 1), {}
+                )
+        else:
+            _, buffers = _threadgroup_buffers(
+                body, fn_globals, {"site", "scratch"}, sites, (16, 8, 1), {}
+            )
+            assert ("scratch", "float", 4 if expected == "masked" else 64) in buffers
+    assert sites == {"site": (expected, 1)}
+
+
+def test_large_pair_vote_declines_partial_physical_simd_group() -> None:
+    body = ast.parse(
+        "y = helion_red.group_sum_compensated(site, scratch, float2(x, lo), tid, 1, 5, 3, 5, 1)"
+    ).body
+    fn_globals: dict[str, object] = {
+        f"{TG_BUFFER_GLOBAL_PREFIX}scratch": ("scratch", "float", "site")
+    }
+    with pytest.raises(
+        metal_jit._PairOptimizationUnavailable, match="vote participation"
+    ):
+        _threadgroup_buffers(
+            body,
+            fn_globals,
+            {"site", "scratch"},
+            {"site": ("shared_tree", 1)},
+            (3, 5, 1),
+            {},
+        )
+
+
+@pytest.mark.parametrize("late_exchange", [False, True])
+def test_pair_scratch_pressure_rerenders_same_config_as_scalar(
+    late_exchange: bool,
+) -> None:
+    x = torch.empty(4, 4096, dtype=torch.bfloat16)
+    config = helion.Config(block_sizes=[1, 128], num_threads=[1, 128], num_warps=4)
+    emit = metal_jit._emit_stmts
+
+    def with_exchange(*args, **kwargs):
+        emit(*args, **kwargs)
+        if late_exchange:
+            kwargs["state"].line_exchange = 4
+
+    # Scalar, pair, and vote arrays together cost 64 B. A late row
+    # exchange charges another 16 B after the initial scratch plan.
+    with patch.object(metal_jit, "_emit_stmts", side_effect=with_exchange):
+        with patch.object(
+            metal_jit, "_generate_msl_kernel", wraps=metal_jit._generate_msl_kernel
+        ) as generate:
+            normal = render_msl(row_sums, (x,), config)
+            assert [c.kwargs["compensate_sums"] for c in generate.call_args_list] == [
+                True
+            ]
+            generate.reset_mock()
+            with patch.object(
+                metal_jit, "MAX_THREADGROUP_MEMORY_BYTES", 79 if late_exchange else 63
+            ):
+                retried = render_msl(row_sums, (x,), config)
+            assert [c.kwargs["compensate_sums"] for c in generate.call_args_list] == [
+                True,
+                False,
+            ]
+        with patch.object(
+            metal_jit,
+            "defer_group_reductions",
+            side_effect=lambda *a, **kw: defer_group_reductions(
+                *a, **(kw | {"compensate_sums": False})
+            ),
+        ):
+            scalar = render_msl(row_sums, (x,), config)
+    assert "threadgroup float2 _red_scratch_pair[4]" in normal
+    assert "threadgroup float _red_scratch[4]" in retried
+    assert retried == scalar
+
+
+class _Library:
+    """A compiled shader library whose pipeline build can fail, as Apple's
+    shader compiler failed on an M4 Pro for some compensated combines."""
+
+    def __init__(self, source: str, fails: bool) -> None:
+        self.source = source
+        self.fails = fails
+
+    def __getattr__(self, name: str) -> object:
+        if self.fails:
+            raise RuntimeError("XPC_ERROR_CONNECTION_INTERRUPTED")
+        return lambda *args, **kwargs: None
+
+
+def _shaders(
+    fails: Callable[[str], bool],
+) -> tuple[list[str], AbstractContextManager[object]]:
+    """The sources ``torch.mps.compile_shader`` gets under the returned
+    patch, whose libraries' pipelines fail for the sources ``fails`` names."""
+    sources: list[str] = []
+
+    def compile_shader(source: str) -> _Library:
+        sources.append(source)
+        return _Library(source, fails(source))
+
+    shaders = patch.object(
+        torch.mps, "compile_shader", side_effect=compile_shader, create=True
+    )
+    return sources, shaders
+
+
+def _metal_kernel(
+    kernel: helion.Kernel, args: tuple[object, ...], config: helion.Config, key: str
+) -> _MetalKernel:
+    module, _, _ = _load(kernel, args, config, module_key=key)
+    return next(v for v in vars(module).values() if isinstance(v, _MetalKernel))
+
+
+def test_failed_pipeline_retries_only_a_render_with_a_pair() -> None:
+    pair = "helion_red::group_sum_compensated"
+    x, out = torch.empty(4, 4096, dtype=torch.bfloat16), torch.empty(4)
+    config = helion.Config(block_sizes=[1, 128], num_threads=[1, 128], num_warps=4)
+    kernel = _metal_kernel(row_sums, (x,), config, "pair_pipeline_retry")
+    sources, shaders = _shaders(lambda source: pair in source)
+    with shaders:
+        kernel._plan((128, 1, 1), (x, out), ())
+    scalar = kernel._msl((x, out), (), (128, 1, 1), compensate_sums=False).render()
+    assert len(sources) == 2
+    assert pair in sources[0]
+    assert sources[1] == scalar
+    # A library that does not build is an error in the MSL: it is not retried.
+    build = patch.object(
+        torch.mps, "compile_shader", side_effect=RuntimeError("bad MSL"), create=True
+    )
+    with build as compile_shader, pytest.raises(RuntimeError, match="bad MSL"):
+        kernel._plan((128, 1, 1), (x, out), ())
+    assert compile_shader.call_count == 1
+    # Without a pair, a pipeline failure has no other render to try.
+    rows, peak = torch.empty(2, 256), torch.empty(2)
+    max_kernel = _metal_kernel(explicit_row_max, (rows, peak), config, "max_pipeline")
+    sources, shaders = _shaders(lambda source: True)
+    with shaders, pytest.raises(RuntimeError, match="XPC"):
+        max_kernel._plan((128, 1, 1), (rows, peak), ())
+    assert len(sources) == 1
+    assert pair not in sources[0]
+
+
+def test_argument_named_like_the_pair_type_reaches_the_kernel_renamed() -> None:
+    config = helion.Config(block_sizes=[1, 32], num_threads=[1, 32], num_warps=1)
+    msl = render_msl(row_sums_of_float2, (torch.empty(6, 64 * 32 + 1),), config)
+    body = msl[msl.index("kernel void") :]
+    (param,) = re.findall(r"device float\* (\w+) \[\[buffer\(0\)\]\]", body)
+    assert param != "float2"
+    assert "threadgroup float2 " in body
+    assert "helion_red::group_sum_compensated_single_scope(" in body
+    assert re.search(r"\bfloat2\(sum_\w+_carry, ", body)
+
+
 @pytest.mark.parametrize("cast", ["float", "bfloat", "half", "int"])
-def test_named_group_sum_only_defers_through_float_cast(cast: str):
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_named_group_sum_only_defers_through_float_cast(cast: str, fast_math: bool):
     source = textwrap.dedent(
         f"""\
         for offset in range(0, 1024, 32):
@@ -235,12 +597,22 @@ def test_named_group_sum_only_defers_through_float_cast(cast: str):
             acc = copy + partial
         """
     )
-    stmts = defer_group_reductions(ast.parse(source).body, (), fast_math=False)
+    stmts = defer_group_reductions(ast.parse(source).body, (), fast_math=fast_math)
     loop = next(s for s in stmts if isinstance(s, ast.For))
-    assert ("group_sum" in ast.unparse(loop)) == (cast != "float")
+    emitted = ast.unparse(loop)
+    assert ("group_sum" in emitted) == (cast != "float")
     assert (
         "group_sum" in "\n".join(ast.unparse(s) for s in stmts if s is not loop)
     ) == (cast == "float")
+    compensated = cast == "float" and not fast_math
+    assert ("partial_carry_err" in emitted) == compensated
+    if compensated:
+        assert "metal.isfinite(partial_carry_next) else 0.0" in emitted
+        assert "metal.abs(partial_carry) >= metal.abs(partial_carry_term)" in emitted
+        epilogue = "\n".join(ast.unparse(s) for s in stmts if s is not loop)
+        assert epilogue.count("helion_red.group_sum_compensated(") == 1
+        assert "float2(partial_carry, partial_carry_err)" in epilogue
+        assert "helion_red.group_sum(" not in epilogue
 
 
 def test_carry_names_avoid_kernel_names():

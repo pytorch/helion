@@ -34,6 +34,13 @@ def _no_cuda_work() -> Iterator[None]:
         yield
 
 
+# A deferred FP32 sum keeps its rounding residual (``group_sum_compensated``,
+# which has no uniform form) unless fast_math is on.
+sums_in_loop_fast = helion.kernel(
+    sums_in_loop.fn, backend="metal", static_shapes=True, fast_math=True
+)
+
+
 def _calls(msl: str, name: str) -> int:
     return msl.count(f"helion_red::{name}(")
 
@@ -72,7 +79,7 @@ def test_group_within_one_simd_group_keeps_the_strided_butterfly() -> None:
     ("kernel", "args", "config"),
     [
         (
-            sums_in_loop,
+            sums_in_loop_fast,
             (torch.randn(37, 300, 16),),
             helion.Config(block_sizes=[1, 32], num_threads=[1, 32], num_warps=16),
         ),
@@ -94,7 +101,8 @@ def test_uniform_sites_only_rename_their_calls(
     uniform collective, so they rewrite the kernel as they would without it:
     the MSL differs from the one rendered with no site marked uniform only in
     the renamed calls and the uniform helpers.  ``sums_in_loop`` adds a
-    two-axis sum to a loop-carried accumulator."""
+    two-axis sum to a loop-carried accumulator, under fast_math, where the
+    sum deferred out of its loop keeps no residual."""
     msl = render_msl(kernel, args, config)
     assert "group_uniform_sum(" in msl
     monkeypatch.setattr(reduction, "uniform_below", lambda *_: False)

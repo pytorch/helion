@@ -59,6 +59,57 @@ def lane_copy(load_run: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def explicit_row_max(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Explicit row loop whose post-loop store observes the maximum's bits."""
+    m, n = x.shape
+    for row in hl.tile(m):
+        acc = hl.full([row], float("-inf"), dtype=torch.float32)
+        for col in hl.tile(n):
+            acc = torch.maximum(acc, x[row, col].amax(-1))
+        out[row] = acc
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def explicit_stats(
+    x: torch.Tensor,
+    peak: torch.Tensor,
+    total: torch.Tensor,
+    observe_early: hl.constexpr = False,  # pyrefly: ignore[bad-function-definition]
+) -> None:
+    """A row's stored max and exp-sum: sibling strict scans of a visible max,
+    stored before the exp-sum's scan (``observe_early``) or after it."""
+    m, n = x.shape
+    for row in hl.tile(m):
+        m_acc = hl.full([row], float("-inf"), dtype=torch.float32)
+        for col in hl.tile(n):
+            m_acc = torch.maximum(m_acc, x[row, col].float().amax(-1))
+        if observe_early:
+            peak[row] = m_acc
+        s_acc = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(n):
+            broadcast = m_acc.reshape([row, 1])  # pyrefly: ignore[no-matching-overload]
+            shifted = x[row, col].float() - broadcast
+            s_acc = s_acc + torch.exp(shifted).sum(-1)
+        if not observe_early:
+            peak[row] = m_acc
+        total[row] = s_acc
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_of_float2(float2: torch.Tensor) -> torch.Tensor:
+    """FP32 row sums of an argument named like the type of a compensated
+    sum's pair, which the kernel body names."""
+    m, n = float2.shape
+    out = torch.empty([m], dtype=torch.float32, device=float2.device)
+    for row in hl.tile(m):
+        acc = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(n):
+            acc = acc + float2[row, col].float().sum(-1)
+        out[row] = acc
+    return out
+
+
 def heuristic_seeds(
     heuristic: type[AutotunerHeuristic], bound: BoundKernel
 ) -> list[helion.Config]:
