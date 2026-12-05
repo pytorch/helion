@@ -1298,7 +1298,10 @@ class Settings(_Settings):
             "candidate adds to a cycle, which counts what it does to the next "
             "cycle's work (the L2 lines it leaves, the release of a dependent "
             "launch). Its winners get autotune cache keys of their own. Set "
-            "HELION_AUTOTUNE_PRELUDE_REGIME=cycle to enable."
+            "HELION_AUTOTUNE_PRELUDE_REGIME=cycle to enable. helion.inductor's "
+            "tune_in_sequence uses 'cycle' for kernels timed behind another "
+            "unless HELION_AUTOTUNE_PRELUDE_REGIME is set or "
+            "HELION_BENCHMARK_CUDAGRAPH is off."
         ),
         "autotune_benchmark_fn": (
             "Custom benchmark function for rebenchmarking during autotuning. "

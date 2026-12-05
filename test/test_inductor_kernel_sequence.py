@@ -75,6 +75,7 @@ class _Kernel:
         self.preludes: list[object] = []
         self.followed: list[bool] = []
         self.name = getattr(fn, "__name__", "kernel")
+        self.settings = SimpleNamespace(autotune_prelude_regime="flush")
 
     def normalize_args(self, *args: object) -> tuple[object, ...]:
         return args
@@ -132,6 +133,37 @@ def test_a_first_call_is_timed_behind_the_call_before() -> None:
     assert module["second"] is second.kernel  # pyrefly: ignore [missing-attribute]
     graph = module["_helion_graph_kernels"]
     assert isinstance(graph, GraphKernels) and graph.last is None
+
+
+def test_a_kernel_behind_another_searches_in_the_cycle_regime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Behind the call before, the search times its candidates in cycles of
+    # that call and the candidate; a kernel tuned alone keeps its setting,
+    # and so does one whose setting the environment names.
+    monkeypatch.delenv("HELION_AUTOTUNE_PRELUDE_REGIME", raising=False)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    module = _module()
+    first, second = module["first"], module["second"]
+    assert first.kernel.settings.autotune_prelude_regime == "flush"  # pyrefly: ignore [missing-attribute]
+    assert second.kernel.settings.autotune_prelude_regime == "cycle"  # pyrefly: ignore [missing-attribute]
+    # (an empty variable is unset, as for Settings)
+    monkeypatch.setenv("HELION_AUTOTUNE_PRELUDE_REGIME", " ")
+    assert _module()["second"].kernel.settings.autotune_prelude_regime == "cycle"  # pyrefly: ignore [missing-attribute]
+    # The user's choice of regime, whatever it names, leaves the kernel's
+    # setting alone (the stand-in's is "flush"), and so does an opt-out of
+    # timing CUDA graphs, which the cycle timer captures.
+    for name, value in (
+        ("HELION_AUTOTUNE_PRELUDE_REGIME", "cycle"),
+        ("HELION_BENCHMARK_CUDAGRAPH", "0"),
+    ):
+        monkeypatch.delenv("HELION_AUTOTUNE_PRELUDE_REGIME", raising=False)
+        monkeypatch.setenv(name, value)
+        second = _module()["second"]
+        assert second.kernel.settings.autotune_prelude_regime == "flush"  # pyrefly: ignore [missing-attribute]
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    assert _module()["second"].kernel.settings.autotune_prelude_regime == "cycle"  # pyrefly: ignore [missing-attribute]
 
 
 def test_later_calls_skip_the_sequence() -> None:
