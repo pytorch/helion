@@ -62,6 +62,9 @@ from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import matmul2d_copy_repro
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import matmul_softmax_fast
+from helion._testing.metal_fragment import mixed_computed_rhs
+from helion._testing.metal_fragment import mixed_dot
+from helion._testing.metal_fragment import mixed_pv_attention
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import online_rescale_ref
@@ -1390,6 +1393,65 @@ def _seeds(spec: ConfigSpec) -> list[helion.Config]:
     """The spec's compiler seeds completed from the defaults, as the
     search benchmarks them."""
     return [config for _, config in ConfigGeneration(spec).seed_flat_config_pairs()]
+
+
+@_requires_mps
+class TestFragmentMixedFloats(unittest.TestCase):
+    """Operands of two float dtypes on simdgroup fragments (float fragments,
+    ``fragment_mma.run_form``), on the GPU against float64."""
+
+    def test_two_float_dtypes(self) -> None:
+        """Every pair of half, bfloat and float at float32 precision, as MPP
+        computes them (``TestMppMixedFloats``): the float fragments hold each
+        operand exactly, so each product and the float accumulation are a
+        mixed MMA's."""
+        torch.manual_seed(0)
+        for a, b in (
+            (torch.float16, torch.bfloat16),
+            (torch.bfloat16, torch.float16),
+            (torch.float32, torch.float16),
+            (torch.float16, torch.float32),
+            (torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+        ):
+            with self.subTest(a=a, b=b):
+                x = torch.randn(48, 96, device=DEVICE).to(a)
+                y = torch.randn(96, 40, device=DEVICE).to(b)
+                out, msl = _run(mixed_dot, (x, y), fragment_config([16, 16, 32]))
+                self.assertIn("simdgroup_float8x8 _frag_a[2];", msl)
+                ref = x.cpu().double() @ y.cpu().double()
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-5 * ref.abs().max().item(), rtol=0
+                )
+
+    def test_computed_operand(self) -> None:
+        """A half view times a computed float32 ``exp(y)``, converted into the
+        float fragments as it is computed, at float32 precision."""
+        torch.manual_seed(0)
+        x = torch.randn(48, 96, device=DEVICE).half()
+        y = torch.randn(96, 40, device=DEVICE) * 0.5
+        out, _ = _run(mixed_computed_rhs, (x, y), fragment_config([16, 16, 32]))
+        ref = x.cpu().double() @ torch.exp(y.cpu().double())
+        torch.testing.assert_close(
+            out.cpu().double(), ref, atol=1e-5 * ref.abs().max().item(), rtol=0
+        )
+
+    def test_attention_mix(self) -> None:
+        """One head of the 8da4w build's "mix" attention, P rounded to half
+        against v's bfloat tile, at its head dim (128) over 256 keys: within
+        P's half rounding of the exact attention (the largest error, 7e-5 of
+        the largest output on an M4 Max, is P's 2^-11)."""
+        torch.manual_seed(0)
+        q, k, v = (
+            torch.randn(s, 128, device=DEVICE).bfloat16() for s in (64, 256, 256)
+        )
+        out, msl = _run(mixed_pv_attention, (q, k, v), fragment_config([32, 32]))
+        self.assertNotIn("mpp::", msl)
+        qd, kd, vd = (t.cpu().double() for t in (q, k, v))
+        ref = torch.softmax(qd @ kd.T, -1) @ vd
+        torch.testing.assert_close(
+            out.cpu().double(), ref, atol=1e-3 * ref.abs().max().item(), rtol=0
+        )
 
 
 @_requires_mps
