@@ -44,6 +44,7 @@ from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import mpp_only
+from helion._testing.metal import mul_add_without_contraction
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
@@ -16912,6 +16913,21 @@ class TestMetalMultiRoot(unittest.TestCase):
         torch.testing.assert_close(s, s_src * 2.0, rtol=0, atol=0)
         torch.testing.assert_close(out, x * (s_src * 2.0)[:, None], rtol=0, atol=0)
         torch.testing.assert_close(out_y, y * 0.5, rtol=0, atol=0)
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin" and torch.backends.mps.is_available(), "requires MPS"
+)
+class TestMetalFpContraction(unittest.TestCase):
+    def test_contraction_off_rounds_the_product(self) -> None:
+        # (1 + 2**-12)**2 rounds to 1 + 2**-11 in float32: an FMA would keep
+        # its 2**-24 and give 2**-24 instead of 0.
+        a = torch.full((32,), 1 + 2**-12, device=DEVICE)
+        c = torch.full((32,), -(1 + 2**-11), device=DEVICE)
+        config = helion.Config(block_sizes=[32])
+        args = (a, a, c)
+        out = mul_add_without_contraction.bind(args).compile_config(config)(*args)
+        torch.testing.assert_close(out, torch.zeros_like(a), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

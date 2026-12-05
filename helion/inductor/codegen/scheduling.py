@@ -15,6 +15,7 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import Reduction
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -28,6 +29,7 @@ from torch.utils._sympy.functions import Where
 
 from ..._compiler._inductor.template_buffer import HelionTemplateBuffer
 from ..._compiler.backend_registry import get_backend
+from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import fused_reindex
@@ -378,6 +380,43 @@ class HelionScheduling(SIMDScheduling):
         check_supported(kernel_features.scheduler_nodes())
         return super().codegen_node_schedule(kernel_features)
 
+    @staticmethod
+    def _fits_fusion_resources(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether a Metal kernel of node1 and node2 fused binds at most its
+        MAX_DIRECT_BUFFER_SLOTS buffers (any pair fits on other backends):
+        those its nodes read and none writes, and those they write that stay
+        outside the kernel (read by another node, returned or mutated:
+        Scheduler.can_buffer_be_removed_through_fusion()). Inductor's
+        fusion_prevent_too_many_reads_and_writes() keeps only node1's writes
+        inside, so its count depends on the order of the pair, which
+        SIMDScheduling.can_fuse() swaps for a reduction and its epilogue
+        (can_fuse_horizontal(epilogue, reduction)), and counts the buffers
+        internal to a fused node2. Names are an estimate: a buffer read
+        through several views, or a by-value scalar, takes a slot of its
+        own."""
+        if helion_config.backend != "metal":
+            return True
+        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+        fused = OrderedSet(node.get_name() for node in nodes)
+        # A WeakDep orders a mutation after an earlier read and binds nothing.
+        reads = OrderedSet(
+            dep.name
+            for node in nodes
+            for dep in node.read_writes.reads
+            if not isinstance(dep, WeakDep)
+        )
+        writes = OrderedSet(
+            dep.name for node in nodes for dep in node.read_writes.writes
+        )
+        outside = OrderedSet(
+            name
+            for name in writes
+            if not node1.scheduler.can_buffer_be_removed_through_fusion(name, fused)
+        )
+        return len((reads - writes) | outside) <= MAX_DIRECT_BUFFER_SLOTS
+
     def can_fuse(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """SIMDScheduling.can_fuse() without its check of a pointwise pair's
         tilings (config.triton.tiling_prevents_pointwise_fusion), which
@@ -391,6 +430,8 @@ class HelionScheduling(SIMDScheduling):
         on different loop vars (a transposed product beside a plain one) never
         fuse: a kernel tiles its dots' rows on one axis
         (HelionKernel.dot_axes())."""
+        if not self._fits_fusion_resources(node1, node2):
+            return False
         if len(dot_rows_on_x(node1) | dot_rows_on_x(node2)) > 1:
             return False
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):

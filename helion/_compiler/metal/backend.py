@@ -31,6 +31,7 @@ from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
+from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
 from .lane_fold import BF16_CAST
 from .lane_fold import BF16_TRUNC
@@ -2483,6 +2484,12 @@ class MetalBackend(Backend):
         finally:
             settings.autotune_budget_seconds = original_budget
 
+    @property
+    def controls_fp_contraction(self) -> bool:
+        # ``#pragma clang fp contract(off)`` heads the shader
+        # (``_constants.NO_FP_CONTRACTION_GLOBAL``).
+        return True
+
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
@@ -2493,6 +2500,10 @@ class MetalBackend(Backend):
             # MSL emission takes the setting's max, min and folds.
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{FAST_MATH_GLOBAL} = True"
+            )
+        if not CompileEnvironment.current().settings.fp_contraction:
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{NO_FP_CONTRACTION_GLOBAL} = True"
             )
         dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:

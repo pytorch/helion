@@ -7,9 +7,13 @@ from typing import ClassVar
 import unittest
 
 import pytest
+import torch
 
+import helion
 from helion._compiler.metal.fma_fusion import fuse_multiply_adds
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import mul_add_without_contraction
+from helion._testing.metal import render_msl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
@@ -163,3 +167,16 @@ class TestMetalFmaFusionRewrite(unittest.TestCase):
             with self.subTest(name):
                 source = textwrap.dedent(source)
                 self.assertEqual(self._fuse(source), ast.unparse(ast.parse(source)))
+
+
+def test_contraction_off_keeps_the_include() -> None:
+    # The pragma comes first, ahead of the include and the c10 helpers'
+    # placeholder, which the helpers fill; the multiply and add stay apart.
+    a = torch.ones(32)
+    msl = render_msl(
+        mul_add_without_contraction, (a, a, a), helion.Config(block_sizes=[32])
+    )
+    lines = msl.splitlines()
+    assert lines[0] == "#pragma clang fp contract(off)"
+    assert lines[1] == "#include <metal_stdlib>"
+    assert "metal::fma(" not in msl

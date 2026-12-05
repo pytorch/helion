@@ -424,8 +424,12 @@ class HelionCSEProxy(CSEProxy):
             # int64 and back.
             return source
         if not (kernel.rolled and x in kernel.dot_results):
-            value = self._default("to_dtype", (x, dtype), kwargs)
-            if exact_cast(x.dtype, value.dtype):
+            value = self._typed_cast(x, dtype, kwargs)
+            # Under emulate_precision_casts a cast to bf16 or fp16 rounds
+            # through that dtype (HelionOverrides.to_dtype()): int16 to bf16
+            # and back rounds, where computed in float32 it would not.
+            through = dtype if inductor_config.emulate_precision_casts else value.dtype
+            if exact_cast(x.dtype, through):
                 kernel.cast_sources[value.name] = x
             return value
         # A bf16 matmul output saved for backward is rounded between the dot and
@@ -444,11 +448,50 @@ class HelionCSEProxy(CSEProxy):
         # which has no loop: silu(a @ b) would read tmp3 before
         #     tmp3 = tmp2.to(torch.float32)
         with kernel.swap_buffers(kernel.stores, kernel.stores, kernel.stores):
-            value = self._default("to_dtype", (x, dtype), kwargs)
+            value = self._typed_cast(x, dtype, kwargs)
         # So that tmp5 = tmp4.to(torch.float32) follows tmp4 out of the loop.
         kernel.dot_results.add(value)
         # The epilogue then reads value, not out0[tile_y, tile_x] from memory.
         kernel.outer_vars.add(value)
+        return value
+
+    def _typed_cast(
+        self, x: CSEVariable, dtype: torch.dtype, kwargs: dict[str, Any]
+    ) -> CSEVariable:
+        """ops.to_dtype(x, dtype), typed as HelionOverrides.to_dtype() computes
+        it: with compute types in upcast_compute_type(dtype), float32 for bf16
+        and fp16. CSEProxy types a value of the mps device by the rules of
+        Inductor's MPS backend, whose compute type of bf16 is bf16 before
+        PyTorch 2.17: the rounding x.to(torch.bfloat16).to(torch.float32) of
+        emulate_precision_casts would be bf16, and a bitcast of it would
+        reinterpret the float32 value (HelionOverrides.to_dtype_bitcast())."""
+        value: CSEVariable = self._default("to_dtype", (x, dtype), kwargs)
+        if kwargs["use_compute_types"]:
+            value.dtype = upcast_compute_type(dtype)
+        return value
+
+    def to_dtype_bitcast(
+        self, x: CSEVariable, dtype: torch.dtype, src_dtype: torch.dtype
+    ) -> CSEVariable:
+        """ops.to_dtype_bitcast(x, dtype, src_dtype), typed as
+        HelionOverrides.to_dtype_bitcast() computes it: in
+        upcast_compute_type(dtype), which CSEProxy does not give it on the mps
+        device either (_typed_cast()). Typed bf16, the float32 value of
+        x.view(torch.bfloat16) would reach a second bitcast,
+        .view(torch.float16), as 16 bits it need not cast back first. A
+        bitcast of a bitcast reinterprets the first one's bits, x.view(
+        torch.float16), with no float round trip: Metal's float-to-bfloat
+        cast can flush a bfloat subnormal. A bitcast of the first one's
+        float32 value, as a no-op cast leaves it, reinterprets that value."""
+        kernel = cast("HelionKernel", self.kernel)
+        source = kernel.bitcast_sources.get(x.name)
+        if source is not None and source[2] == src_dtype:
+            x, src_dtype, _ = source
+        value: CSEVariable = self._default(
+            "to_dtype_bitcast", (x, dtype, src_dtype), {}
+        )
+        value.dtype = upcast_compute_type(dtype)
+        kernel.bitcast_sources[value.name] = (x, src_dtype, dtype)
         return value
 
 
@@ -931,6 +974,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # The value each cast that keeps every value exactly was cast from
         # (HelionCSEProxy.to_dtype()).
         self.cast_sources: dict[str, CSEVariable] = {}
+        # The bits each bitcast reinterprets, their dtype and the dtype it
+        # reinterprets them as (HelionCSEProxy.to_dtype_bitcast()).
+        self.bitcast_sources: dict[
+            str, tuple[CSEVariable, torch.dtype, torch.dtype]
+        ] = {}
         # The 16-bit float of each load upcast to the compute type, by the
         # load's name (load()), and of each select whose values all are such
         # loads (note_exact_select(), masked()): a cat's parts, each behind

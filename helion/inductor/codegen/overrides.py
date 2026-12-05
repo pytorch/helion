@@ -106,7 +106,18 @@ class HelionOverrides(OpOverrides):
         use_compute_types: bool = True,
     ) -> CSEVariable | str:
         if use_compute_types:
-            dtype = upcast_compute_type(dtype)
+            compute_dtype = upcast_compute_type(dtype)
+            if (
+                config.emulate_precision_casts
+                and compute_dtype != dtype
+                and x.dtype != dtype
+            ):
+                # Rounded to dtype, as eager's cast rounds, then computed in
+                # compute_dtype. A value already of dtype, as Inductor's own
+                # rounding (a cast to dtype without compute types) leaves
+                # it, only widens.
+                return f"{x}.to({dtype}).to({compute_dtype})"
+            dtype = compute_dtype
         if x.dtype == dtype:
             return x
         is_float = x.dtype is not None and x.dtype.is_floating_point
