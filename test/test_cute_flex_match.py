@@ -46,7 +46,11 @@ from helion._testing import onlyBackends
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import as_sm100
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_codegen import load_generated_module
+from helion._testing.cute_launcher import mock_cute_launcher_runtime
+from helion.exc import BackendUnsupported
 import helion.language as hl
+from helion.runtime.cute import launcher
 from helion.runtime.kernel import Kernel
 
 if TYPE_CHECKING:
@@ -1853,6 +1857,44 @@ def test_row_max_store_renders_beside_the_lse(
     assert (
         f"_flash_mRowMax = cute.make_tensor(arg{plan['row_max_idx']}.iterator, " in host
     )
+
+
+def test_row_max_and_lse_launch_in_fp32_only(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fused body stores the row maxima and the LSE in fp32 whatever the
+    tensors of a launch hold, and its plan names both outputs: the launcher
+    marshals the launch that the host function issues, and refuses a bf16
+    tensor of the same sizes in the place of either. Nothing is launched."""
+    kernel = _row_max_kernel(tmp_path, "m_i")
+    args = _causal_args()
+    bound = _bind(kernel, args, flex=True)
+    with _as_sm100_flex(flex=True):
+        code = bound.to_code(bound.config_spec.default_config())
+    path = tmp_path / "row_max_bound.py"
+    path.write_text(code)
+    launches: list[tuple[Any, tuple[Any, ...], tuple[int, ...]]] = []
+
+    def record(device_kernel: Any, grid: Any, *launched: Any, **_: object) -> None:
+        launches.append((device_kernel, launched, (*grid, *(1,) * (3 - len(grid)))))
+
+    host = getattr(load_generated_module(path), kernel.fn.__name__)
+    with _as_sm100_flex(flex=True):
+        host(*args, _launcher=record)
+    ((device_kernel, as_bound, grid),) = launches
+    (plan,) = device_kernel._helion_cute_wrapper_plans
+    assert plan["kind"] == "helion_flash"
+    mock_cute_launcher_runtime(
+        monkeypatch, lambda dtype, address, space, *, assumed_align: address
+    )
+    launcher._build_cute_schema_and_args(device_kernel, as_bound, grid)
+    for key in ("lse_idx", "row_max_idx"):
+        position = plan[key]
+        assert as_bound[position].dtype == torch.float32
+        other = list(as_bound)
+        other[position] = torch.empty_like(as_bound[position], dtype=torch.bfloat16)
+        with pytest.raises(BackendUnsupported, match=f"argument {position} is"):
+            launcher._build_cute_schema_and_args(device_kernel, tuple(other), grid)
 
 
 # -- the LSE store's units --------------------------------------------------------

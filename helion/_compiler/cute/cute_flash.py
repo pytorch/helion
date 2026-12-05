@@ -28667,6 +28667,14 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
                 "batch": batch,
                 "seq": seq,
                 **({"flat_grid": True} if small_flat_grid else {}),
+                # The body's five tensors and their one element type: the
+                # launcher compares the tensors of a launch with it.
+                "dtype": io_dtype_str,
+                "q_name": q_arg.name,
+                "k_name": k_arg.name,
+                "v_name": v_arg.name,
+                "o_name": o_arg.name,
+                "bias_name": bias_arg.name,
             }
         )
         df.placeholder_args.update(
@@ -28741,6 +28749,10 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
                 "row_warps": cfg.row_warps,
                 "row_tile_m": cfg.row_tile_m,
                 "total_tiles": batch * (seq // cfg.row_tile_m),
+                # The element type of the query, the keys, the values, the
+                # output and a tensor bias: the launcher compares the
+                # tensors of a launch with it (a log-sum-exp is FP32).
+                "dtype": io_dtype_str,
                 # Resolved to launcher argument positions so the wrapper
                 # can refuse a base its schema proves under-aligned.
                 "q_name": q_arg.name,
@@ -28759,6 +28771,12 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
                         **{
                             f"epi_aux{index}_name": aux_arg.name
                             for index, aux_arg in enumerate(plan.epi_aux_args)
+                        },
+                        # The element type that the row program reads each
+                        # input in, compared like the plan's own.
+                        **{
+                            f"epi_aux{index}_dtype": dtype
+                            for index, dtype in enumerate(row_mma_aux_dtypes)
                         },
                     }
                     if plan.epi_aux_args
@@ -29132,6 +29150,9 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         wrapper_plan["epi_aux_count"] = len(plan.epi_aux_args)
         for index, aux_arg in enumerate(plan.epi_aux_args):
             wrapper_plan[f"epi_aux{index}_name"] = aux_arg.name
+            # The element type that the row program reads this input in. The
+            # launcher compares the tensor of a launch with it.
+            wrapper_plan[f"epi_aux{index}_dtype"] = row_emit.aux_dtypes[index]
         wrapper_plan["epi_aux_tma"] = aux_smem_staging
     codegen_state.wrapper_plans.append(wrapper_plan)
     if cfg.use_2cta_instrs:

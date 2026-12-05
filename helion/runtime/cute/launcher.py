@@ -32,6 +32,7 @@ from torch.utils.weak import WeakIdKeyDictionary
 
 from ... import exc
 from ..._compiler.cute.device_state import Tcgen05GroupedSchedulerMode
+from ..._compiler.cute.dtypes import CUTLASS_DTYPE_NAME
 from ..._compiler.cute.dtypes import cutlass_pointer_dtype
 from ..._compiler.cute.grouped_balanced_workers import balanced_workers_index_domain
 from ..._compiler.cute.grouped_d_shift import bounded_d_shift_index_domain
@@ -2216,6 +2217,48 @@ def _validate_tcgen05_grouped_dynamic_d_tensormap(
         )
 
 
+def _validate_compiled_dtypes(cute_kernel: object, args: tuple[object, ...]) -> None:
+    """Compare a launch's tensors with the element types its kernel names.
+
+    A raw launch takes new tensors without a rebind, and the launcher builds
+    their pointers from their own element types. The MMA of a kernel, its
+    staged tiles and the boxes of its TensorMaps are of the compiled types
+    all the same, as are the copies and the shared memory of the raw warp
+    TF32 kernel, whatever the tensors of a launch hold, and the launcher's
+    other validations compare the operands' element types with each other at
+    most.
+
+    Every argument for which the kernel names a type is compared with it: a
+    type that a plan names, and one that a native module without a plan for
+    its tensors states (``_helion_cute_compiled_dtypes``). The kernel's
+    launch descriptor holds them, read once from the plans and the module
+    (``CuteLaunchDescriptor.compiled_dtypes``). Where two plans name one
+    argument in two types, a tensor of either is taken: it is the tensor of
+    one of them.
+
+    A tensor whose type neither a plan nor its module's
+    ``_helion_cute_compiled_dtypes`` names is not compared: among them an
+    output that a tcgen05 kernel stores without a descriptor, and the
+    tensors of the kernel families whose plans name no type for them.
+    ``KNOWN_GAPS.md`` lists them under
+    cute-launch-takes-another-element-type."""
+    for index, dtypes in cute_launch_descriptor(cute_kernel).compiled_dtypes:
+        if not 0 <= index < len(args):
+            continue
+        tensor = args[index]
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        launched = CUTLASS_DTYPE_NAME.get(tensor.dtype)
+        if launched not in dtypes:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a kernel launches on tensors of the element types it was "
+                f"compiled for: argument {index} is "
+                f"{launched or tensor.dtype}, and the kernel was compiled for "
+                f"{' or '.join(dtypes)}",
+            )
+
+
 def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     plan: dict[str, object],
     args: tuple[object, ...],
@@ -3576,6 +3619,16 @@ def _build_cute_schema_and_args(
     if signature is None:
         signature = _cute_arg_signature(cute_kernel, args)
     descriptor = cute_launch_descriptor(cute_kernel)
+    # Every launch that is marshalled, in front of the validations that this
+    # function makes of its plans: a kernel's MMA, its shared-memory tiles
+    # and its TensorMaps, and the raw warp TF32 kernel's copies, are of the
+    # element types they were compiled for, whatever the tensors of the
+    # launch hold. The layout of a grouped plan with a dynamic, non-immutable
+    # A/B TensorMap, a dynamic D TensorMap, or neither is validated earlier,
+    # where the launch's cache key is built. That of a plan with immutable
+    # A/B TensorMaps and no dynamic D TensorMap, such as the bounded output
+    # shift, is validated in this function, after the comparison.
+    _validate_compiled_dtypes(cute_kernel, args)
     # Universal MMA needs runtime tensor layouts for its SMEM-load guards.
     # Full-tile tcgen05 wrapper schemas are specialized by problem shape and
     # stride, while partial-tile paths still propagate runtime tensor layouts.

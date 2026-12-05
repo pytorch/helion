@@ -35,7 +35,7 @@
   "mla_192_128_uneven_o_over_q": {"sha256": "d88c0fc4c8e4c17b2ba5bcb167688577b7b83f4de909d575c8c3a8ffca1a2114", "lines": 526},
   "row_kv_begin_global": {"sha256": "b033de24904131d69e3ed537d1fc326c0d574bc8a3f68a1e57d4966acc410bc1", "lines": 539},
   "row_kv_begin_segment": {"sha256": "a872cd80628a3a44a0ccc34f74fb4bb9f91bf988c9f2f1b83c15f1ebc9032095", "lines": 882},
-  "row_mma_flattened_rows_hd128": {"sha256": "b6281a7f635ab27ec5062de6034449db0a1882b1ce4f30bcd83fcbbc08a9db63", "lines": 1076},
+  "row_mma_flattened_rows_hd128": {"sha256": "ac02bc59b283b7d9ff0aae17829d173e4fad93d9bf37f8cf6155af606ff202be", "lines": 1076},
   "ws_2cta_causal_hd256_loader_warp_flat": {"sha256": "3b02b998c354aa49b032a7f8bf6c680533f5f6620c6ef0d5ceb3f46b5c359d6d", "lines": 360},
   "ws_2cta_causal_hd256_loader_warp_persistent": {"sha256": "ce0580bdb01524200759c1d272ba5a028a67c24aed249bcc76b9ac25faee4371", "lines": 390},
   "ws_2cta_hd256_flat": {"sha256": "41fd442cbf548793a2a6d3619e3206a7be92fdfbad55545d5d326cb4991c4dc0", "lines": 401},

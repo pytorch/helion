@@ -2373,6 +2373,182 @@ these labelled lines.
   loops that need a signed counter; judging it takes Metal-wide measurements.
 - Pinned by: none.
 
+## cute-launch-takes-another-element-type
+
+- Area: the CuTe launcher, for a launch through the host function of a
+  bind (what `BoundKernel.compile_config` returns) on a tensor of another
+  element type than the bind's. A call of the kernel binds the other type
+  anew and does not reach it. The launcher compares a tensor with the
+  type its kernel was compiled for where the kernel names the tensor and
+  the type (`launcher._validate_compiled_dtypes`): in the operand, output
+  and auxiliary plans of the tcgen05 matmul family, in seven attention
+  plans (`helion_flash`, `helion_flash_row_mma`,
+  `helion_small_biased_attention`, `helion_flash_gated`,
+  `helion_flash_gated_row_mma`, `helion_flash_bwd`,
+  `helion_flash_bwd_row_mma`) and in what two native modules state
+  themselves (the raw warp TF32 kernel's of its four tensors, the flat
+  grouped template's of its bias). A tensor whose type neither a plan
+  nor its module's statement names is not compared:
+  - in the tcgen05 matmul family, every tensor but the ones that an
+    operand plan, an output descriptor, the TensorMap of an auxiliary
+    input or such a statement names. Among them: an output that a kernel
+    stores without a descriptor; an input of the epilogue that a kernel
+    reads without a TensorMap; the operands of a kernel that takes them
+    through scalar producers, without TensorMaps (the one that was
+    measured has no list of plans at all); and, of the integer tensors
+    that a grouped plan names itself without a type, its layout and the
+    N and K sizes of a kernel that has them. The launcher reads each of
+    those itself and takes a tensor of int32 or of int64 for it,
+    whichever the bind's was (`_tcgen05_grouped_static_layout_arg`,
+    `_tcgen05_grouped_static_size_arg`). The two tables of external
+    direct pointers are not among them: the launcher holds them to int64
+    and int32 on every such launch
+    (`_tcgen05_grouped_external_direct_metadata_args`);
+  - of an attention kernel whose plan is compared, every tensor but the
+    ones that the comparison reads. It reads the query, keys, values and
+    output; of a forward kernel also, where its plan names them, a bias,
+    the log-sum-exp output, the row maxima, the ALiBi slopes and the
+    inputs of a row epilogue; of a backward kernel the nine tensors of
+    its plan. Among the others are the integer tensors (the document ids
+    and the row bounds that a fused forward plan names, each of which
+    may be of either of two integer types; the tables of a flex kernel;
+    the tensors that the gate of a gated kernel reads, which no plan
+    names, such as the sequence offsets of
+    `examples/jagged_hstu_attn.py`, int64 in the bind that was
+    rendered), a floating-point tensor that a gate reads (by reading the
+    gated writer, a gate loads floating-point elements as well as
+    integer ones), and the auxiliary buffers of a flex kernel;
+  - the tensors of the kernels of eight other plan kinds, of the 26 in
+    the registry of host wrapper emitters (`HOST_WRAPPER_EMITTERS`)
+    when this entry was written (the SM120 block-scaled and attention
+    lowerings have since added two kinds, which this entry does not
+    cover). Their plans name tensors and no type, or no tensor. Each
+    kind, with
+    the function under `helion/_compiler/cute/` that writes its plan,
+    and among the tensors that the plan names:
+    - the two operands and the output: `helion_warp_mma_gemm`
+      (`codegen_warp_mma_gemm`; also the inputs of its epilogue, and by
+      name the offsets of a grouped kernel) and `gathered_mma_tma`
+      (`emit_gathered_mma_region`);
+    - operands, scales, output and workspace, and the types that the
+      kernel rounds in (`round_dtypes`): `block_scaled_mma`
+      (`to_wrapper_dict`);
+    - the tensors of its TensorMaps: `helion_paged_attention`
+      (`codegen_paged_attention`) and `helion_mma_dag_tma`
+      (`tma_wrapper_plan`), the second with each element's size in
+      bytes;
+    - every tensor of its program: `helion_mma_dag_alias`
+      (`mma_dag_alias_plan`);
+    - no tensor: `helion_mma_dag_fixup` (`codegen_mma_dag_tcgen05`) and
+      `helion_register_subblocks` (`codegen_register_subblocks`);
+  - the tensors of a kernel of any family that has no wrapper plan and
+    states nothing of its tensors: it is compared with nothing. Beyond
+    the GEMM with scalar producers below, no such kernel was measured.
+- What is wrong: the host function launches the tensors it is handed
+  without a rebind. The launcher builds their pointers and the wrapper's
+  schema from their own element types, while the kernel's MMA, its
+  shared-memory tiles and its copies are of the types that the bind
+  compiled. Measured on a CPU, where a launch is marshalled and its
+  wrapper compiled, with a tensor of another element type and the same
+  sizes in the place of one of the bind's: an FP16 tensor for a BF16
+  one, unless a line names another pair. Nothing was launched, so what
+  such a launch computes on a device was not measured. "The same PTX"
+  below is a comparison line for line with three names masked: the
+  launch's, the kernel's and the sizes of the byte arrays.
+  - A tcgen05 GEMM whose plans hold an operand plan and no output
+    descriptor: `plain_mm_into` (`helion._testing.cute_dense_tcgen05`)
+    bound on BF16 tensors, `a` of [4096, 1024], `b` the first four
+    columns of a [1024, 8] tensor and `out` of [4096, 4], under the
+    modelled GB300 (`gb300_target`) and the bind's default config. Its
+    host function, handed an FP16 `out`, issues a launch that is
+    marshalled and compiles to the same PTX as the bind's own launch
+    (822 lines): that kernel stores BF16 encodings, here into an FP16
+    tensor, and nothing is raised. An FP32 `out` stops the wrapper's
+    compile ("`copy` currently only supports equal source and
+    destination element type bit width").
+  - A tcgen05 GEMM with scalar producers, which has no list of plans:
+    the same kernel bound on BF16 tensors, `a` of [512, 256] (a
+    [512, 257] tensor without its first column: off the 16-byte rule of
+    a TensorMap), `b` of [256, 512] and `out` of [512, 512], under the
+    modelled B200 (`tcgen05_target`) and the bind's default config. An
+    FP16 `out` is marshalled and compiles to the same PTX as the bind's
+    own launch (553 lines). An FP16 `a` or `b` is marshalled and stops
+    the wrapper's compile with a type error of the CuTe DSL (the two
+    branches of a producer's conditional have two types): no kernel
+    comes of it. By reading the emitter, a producer's other branch is a
+    zero of the bind's type for either operand, so an operand of any
+    other type meets the same rule.
+  - A grouped worklist's layout: the worklist under the bounded output
+    shift of `test/test_cute_launch_dtypes.py`, bound on int32 offsets.
+    int64 offsets in their place are marshalled, with the launcher's own
+    reading of the layout replaced as that module's tests replace it; by
+    reading, that reading takes a layout of int32 or int64
+    (`_tcgen05_grouped_static_layout_arg`), and int32 alone under the
+    wide source tile. The wrapper was not compiled.
+  - Paged attention (`helion_paged_attention` with
+    `helion_mma_dag_alias`), with every BF16 tensor of a marshalled
+    launch replaced by an FP16 tensor of the same sizes: the two kernels
+    that `test_the_cold_depth_renders_and_compiles_with_the_role`
+    (`test/test_cute_paged_attention_prefetch_cold.py`) compiles are
+    marshalled and compile through the CuTe DSL, and the test passes
+    with its own assertions.
+  - Not measured: the kernels of the other seven kinds; of the attention
+    kernels whose plans are compared, the integer tensors, the tensors
+    that a gate reads and the auxiliary buffers; an input of the
+    epilogue that a tcgen05 kernel reads without a TensorMap; and the
+    N and K sizes that a grouped plan names. By reading the launcher's
+    marshalling and the host wrapper emitters of the eight kinds,
+    neither compares a tensor's element type.
+  - Not part of the gap: two kinds of the tcgen05 family that name no
+    type of their own (`tcgen05_grouped_static_persistent`,
+    `helion_tcgen05_split_k`). The operands and outputs of their kernels
+    are compared by the operand and output plans beside them, where a
+    kernel has those (the split-K kernel that was rendered has an
+    operand plan and no output descriptor: its output is of the first
+    form above). The split-K plan names no tensor, and of the integer
+    tensors that a grouped plan names, the layout and the sizes are in
+    the list of the Area. And the recurrences (`chunk_prepare_tma`,
+    `chunk_recurrence_sm100`, `chunk_recurrence_warp_dv4`,
+    `gdn_recurrence_sm100`), whose marshalling holds the tensors of
+    their plans to fixed dtypes (`chunk_prepare_tensor_map_specs`,
+    `chunk_recurrence_tensor_map_specs`,
+    `validate_gdn_recurrence_launch_args`).
+- Since: on `main` when the entry was added.
+- Why deferred: the repair is a project of its own. It states the
+  element type of each floating-point tensor argument, from the bind's
+  own tensors, after every generated kernel, with or without plans
+  (`host_metadata.post_kernel_metadata_statements` writes the statements
+  after a kernel that the lowering generates), in the attribute that two
+  native modules state and the comparison reads
+  (`_helion_cute_compiled_dtypes`). That is one more statement in the
+  text of every generated module with such a tensor, of every family.
+  Three compiler passes find a module's statements by the name
+  `_helion_cute_wrapper_plans` (`grouped_prefix_adaptive_n_codegen.py`,
+  `pdl_release.py`, `split_k_workspace_codegen.py`), and each has to be
+  read for whether a kernel that it composes or rewrites keeps a new
+  sibling statement. And each family's device lane has to show that no
+  launch of the suite is refused. Naming the output in the operand plan
+  of a kernel that stores without a descriptor would close that form
+  alone, and only for a kernel that has an operand plan; it changes the
+  plan literal, so the module text and the wrapper key, of every such
+  kernel: of the first GEMM above, which stores with a `copy`, of the
+  split-K kernel whose pass deletes the descriptor
+  (`split_k_workspace_codegen.py`), and of others not read. The integer
+  tensors of the Area are a question of their own, which a statement of
+  the bind's types does not answer as it stands: the launcher reads a
+  grouped layout and the sizes itself and takes either of two integer
+  types for each, and a document id or a row bound of an attention
+  kernel may be of either, so each plan has to say whether its kernel
+  reads the type of the launch's tensor or that of the bind's before a
+  tensor of another integer type can be refused.
+- Pinned by: `test_an_fp16_output_that_no_plan_names_is_marshalled` and
+  `test_an_fp16_query_on_a_bf16_paged_attention_bind_is_marshalled` in
+  `test/test_cute_launch_dtypes.py`: the marshalling of a paged
+  attention kernel's launch, and of the launch of the first GEMM's
+  kernel and tensors, which the test binds under the modelled B200
+  (`tcgen05_target`) and holds to one operand plan and no output
+  descriptor there as well.
+
 ## metal-mpp-int8-accumulates-through-float-before-m5
 
 - Area: the Metal backend's MPP matmuls of int8 operands into an int32
