@@ -82,58 +82,30 @@ def default_launcher(
     *args: object,
     num_warps: int,
     num_stages: int,
-    _remote_copy_signal_dst: torch.Tensor | None = None,
-    _remote_copy_signal_slots_per_program: int = 0,
-    _remote_copy_process_group_name: str | None = None,
-    _remote_barrier_signal_slots_per_program: int = 0,
-    _remote_barrier_process_group_name: str | None = None,
-    _remote_copy_scratch_specs: tuple[tuple[torch.Tensor, int], ...] = (),
-    _persistent_state_specs: tuple[
-        tuple[torch.Tensor, int, torch.dtype, bool], ...
-    ] = (),
-    _persistent_state_process_group_name: str | None = None,
-    _persistent_state_rank_digest: str | None = None,
-    _persistent_state_rank_shares: tuple[int, ...] = (),
     _timeline: tuple[int, TimelineMeta] | None = None,
-    _minimum_resident_programs: int = 0,
-    _cluster_size: int = 1,
-    _tensor_memory: bool = True,
-    ptx_options: str | None = None,
-    launch_cooperative_grid: bool = False,
-    **kwargs: dict,
+    **kwargs: object,
 ) -> object:
     """Thin in-process wrapper over the dependency-free
-    :func:`helion.runtime.triton.launcher.default_launcher` that translates
-    Triton's opaque "incompatible dimensions" error into
-    :class:`helion.exc.ShapeMismatch`.
+    :func:`helion.runtime.triton.launcher.default_launcher`, which takes the
+    same arguments, that translates Triton's opaque "incompatible dimensions"
+    error into :class:`helion.exc.ShapeMismatch` and registers the timeline
+    of a ``_timeline`` launch.
+
+    It passes on only the arguments the launch gave: spelling out each of
+    the launcher's options with its default costs about a microsecond a
+    launch.
     """
     try:
+        if _timeline is not None:
+            kwargs["_timeline"] = _timeline
+            kwargs["_timeline_register"] = _timeline_register(_timeline[1])
         return _triton_default_launcher(
             triton_kernel,
             grid,
             *args,
             num_warps=num_warps,
             num_stages=num_stages,
-            _remote_copy_signal_dst=_remote_copy_signal_dst,
-            _remote_copy_signal_slots_per_program=_remote_copy_signal_slots_per_program,
-            _remote_copy_process_group_name=_remote_copy_process_group_name,
-            _remote_barrier_signal_slots_per_program=_remote_barrier_signal_slots_per_program,
-            _remote_barrier_process_group_name=_remote_barrier_process_group_name,
-            _remote_copy_scratch_specs=_remote_copy_scratch_specs,
-            _persistent_state_specs=_persistent_state_specs,
-            _persistent_state_process_group_name=_persistent_state_process_group_name,
-            _persistent_state_rank_digest=_persistent_state_rank_digest,
-            _persistent_state_rank_shares=_persistent_state_rank_shares,
-            _timeline=_timeline,
-            _timeline_register=None
-            if _timeline is None
-            else _timeline_register(_timeline[1]),
-            _minimum_resident_programs=_minimum_resident_programs,
-            _cluster_size=_cluster_size,
-            _tensor_memory=_tensor_memory,
-            ptx_options=ptx_options,
-            launch_cooperative_grid=launch_cooperative_grid,
-            **kwargs,
+            **kwargs,  # pyrefly: ignore [bad-argument-type]
         )
     except Exception as error:
         message = str(error)
@@ -175,14 +147,17 @@ def get_num_sm(
         count = override(device, reserved_sms, cluster_size)
         if count is not None:
             return count
-    if device.type in ("cpu", "tpu"):
+    # Read once: a ``torch.device``'s type costs 0.16 us, and the generated
+    # host code of a persistent config asks on every launch.
+    device_type = device.type
+    if device_type in ("cpu", "tpu"):
         # The GPU helper checks the cluster size on the other devices.
         _check_cluster_device(device, cluster_size)
-    if device.type == "cpu":
+    if device_type == "cpu":
         if not _module_is_pallas_interpret():
             raise AssertionError("TODO: implement for other devices")
         return 1
-    if device.type == "tpu":
+    if device_type == "tpu":
         return 1
     return _triton_get_num_sm(
         device, reserved_sms=reserved_sms, cluster_size=cluster_size

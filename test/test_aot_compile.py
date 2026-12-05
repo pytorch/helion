@@ -27,6 +27,7 @@ from helion._testing import skipIfTileIR
 from helion.autotuner.aot_cache import _config_uses_tensor_descriptor
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.triton import launcher as triton_launcher
 
 
 def _synthetic_code(kernel_name: str = "add") -> str:
@@ -506,15 +507,30 @@ class TestAOTStandaloneRuntime(RefEagerTestDisabled, TestCase):
             sys.modules[name] = module
             try:
                 spec.loader.exec_module(module)
-                first = module._aot_add_one(x)
-                torch.testing.assert_close(first, x + 1)
-                jit_fn = module._helion__aot_add_one_c0
+                from triton import knobs
 
-                other = torch.randn_like(x)
-                with patch.object(jit_fn, "run", wraps=jit_fn.run) as jit_run:
-                    second = module._aot_add_one(other)
+                # Triton's default launch hooks for both calls (a hook
+                # installed by another test of the process would send the
+                # launches through run).
+                chain = getattr(knobs, "HookChain", None)
+                with knobs.runtime.scope():
+                    knobs.runtime.launch_enter_hook = None if chain is None else chain()
+                    knobs.runtime.launch_exit_hook = (
+                        None if chain is None else chain(True)
+                    )
+                    first = module._aot_add_one(x)
+                    torch.testing.assert_close(first, x + 1)
+                    jit_fn = module._helion__aot_add_one_c0
+
+                    other = torch.randn_like(x)
+                    with patch.object(jit_fn, "run", wraps=jit_fn.run) as jit_run:
+                        second = module._aot_add_one(other)
                 torch.testing.assert_close(second, other + 1)
-                jit_run.assert_called_once()
+                # The inlined launcher launches the kernel that the first call
+                # compiled without JITFunction.run, where it reproduces this
+                # Triton's run (``_launch_runtime``), else through run.
+                cached = triton_launcher._launch_runtime() is not None
+                self.assertEqual(jit_run.call_count, 0 if cached else 1)
             finally:
                 sys.modules.pop(name, None)
 
