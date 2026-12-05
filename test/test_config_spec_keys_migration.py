@@ -238,6 +238,7 @@ _BASE_VALID_KEYS = """
     cross_loop_inband_protocol
     worker_registers
     cross_loop_claim_groups
+    cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
 # ``BACKEND_SPECIFIC_KEYS``.
@@ -437,6 +438,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cross_loop_inband_protocol
     worker_registers
     cross_loop_claim_groups
+    cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
 # ``_CUTE_IMPLICIT_DEFAULT_KEYS``.
@@ -698,6 +700,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
     tcgen05_worklist_program_subtiles
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
+    cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
 # The same census for ``TritonBackend``.

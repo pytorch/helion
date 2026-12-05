@@ -4438,6 +4438,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_jammed_column_store",
     "cute_nvfp4_attention_sm120",
     "cute_ragged_k_gemm",
+    "cute_companion_pipeline",
 )
 
 

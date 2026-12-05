@@ -1853,6 +1853,10 @@ class ConfigSpec:
         # The reason that lowering refuses a contraction it proved, as a
         # sentence for the error of a config that asks for it.
         self.cute_ragged_k_gemm_refusal: str | None = None
+        # A producer loop and the consumer loop that reads its rows, bound as
+        # kernels of their own (the backend's ``CompanionState``, read through
+        # its ``companion_state_of``): ``cross_loop_pipeline="companion"``.
+        self.cute_companion_pipeline: object | None = None
         # ``cute_split_k_partials="output"`` (16-bit partials) is offered when
         # a proved plain GEMM store's 16-bit output may take them
         # (``split_k_workspace.partials_admissible``).
@@ -2587,8 +2591,10 @@ class ConfigSpec:
         cross-loop dependencies and its backend lowers a pipeline other than
         root barriers between separate phases."""
         fragment = self.cross_loop_pipeline
+        # "companion" joins two roots in one launch without the megakernel's
+        # task schedule (and its timeline).
         return fragment is not None and any(
-            choice != "barrier" for choice in fragment.choices
+            choice not in ("barrier", "companion") for choice in fragment.choices
         )
 
     @property

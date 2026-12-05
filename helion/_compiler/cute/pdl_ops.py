@@ -55,6 +55,7 @@ def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bo
         or config.get("cute_split_k_workspace", False)
         or config.get(COMPACT_ROWS_KEY, False)
         or config.get("cute_ragged_k_gemm", False)
+        or config.get("cross_loop_pipeline") == "companion"
     ):
         return True
     if assertion and (

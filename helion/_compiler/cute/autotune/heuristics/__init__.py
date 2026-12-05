@@ -169,6 +169,7 @@ from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
+from .cute_companion_pipeline import CuteCompanionPipelineHeuristic
 from .cute_dot_row_reduction import CuteDotRowReductionHeuristic
 from .cute_epilogue_fanout import register_aux_fragment_hoist_coverage
 from .cute_epilogue_fanout import register_epi_warp_groups_coverage
@@ -370,6 +371,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteSegmentRootRowHeuristic,
     CuteRowRunsHeuristic,
     CuteRaggedKGemmHeuristic,
+    CuteCompanionPipelineHeuristic,
 )
 
 

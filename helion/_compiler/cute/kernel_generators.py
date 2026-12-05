@@ -320,6 +320,16 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
         ),
     ),
     KernelGenerator(
+        "companion_pipeline",
+        applies=lambda func, config, transforms: (
+            config.get("cross_loop_pipeline") == "companion"
+        ),
+        generate=_plain_generator("companion_codegen", "generate_companion_pipeline"),
+        transform_policy=_complete_kernel_only(
+            "the companion pipeline joins complete kernels"
+        ),
+    ),
+    KernelGenerator(
         "split_k_workspace",
         applies=lambda func, config, transforms: bool(
             config.get("cute_split_k_workspace", False)
