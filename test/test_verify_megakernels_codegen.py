@@ -708,7 +708,9 @@ def _glm5_3_args(
         }
         return (
             empty(tokens, H, dtype=bf16),
-            empty(tokens, E),
+            empty(8, m.top_k, dtype=torch.int32),
+            empty(8, m.top_k),
+            empty(8, E // 32, dtype=torch.int32),
             *_setup.moe_kernel_weight_args(weights, m),
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
