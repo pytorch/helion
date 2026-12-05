@@ -41,6 +41,7 @@ from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.metal import addmm_k_loop
+from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
@@ -1475,6 +1476,23 @@ class TestMetalMatmul(unittest.TestCase):
             self.assertRaisesRegex(exc.BackendUnsupported, "paravirtual MPS"),
         ):
             _raise_if_mpp_unsupported_device()
+
+    def test_dot_into_a_carry_beside_a_reduction(self) -> None:
+        """``attention_dot_acc`` (an hl.dot into a loop-carried ``acc`` beside
+        the running max of a float32 product of bf16 operands) compiles, as it
+        didn't while hl.dot's result took its operands' dims, and matches
+        torch: P rounds to bfloat16 at each tile's running max."""
+        q, k, v = (
+            torch.randn(2, n, 64, device=DEVICE, dtype=torch.bfloat16)
+            for n in (32, 128, 128)
+        )
+        config = helion.Config(block_sizes=[1, 16, 32], metal_matmul="scalar")
+        out, _, _ = run_with_msl(attention_dot_acc, (q, k, v), config)
+        s = q.float() @ k.float().transpose(1, 2)
+        ref = torch.exp(s - s.amax(-1, keepdim=True)) @ v.float()
+        torch.testing.assert_close(
+            out, ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item()
+        )
 
     def test_matmul_basic(self) -> None:
         """Square matmul: 64x64 @ 64x64."""
