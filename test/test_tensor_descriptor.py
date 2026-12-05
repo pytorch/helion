@@ -518,8 +518,12 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(result, x)
-        self.assertEqual(code.count("_helion_tensor_descriptor("), 1)
-        self.assertTrue(
+        # The generated code's descriptor call and the layout guards of its
+        # bind: in reference mode ``code`` is the kernel's own source, which
+        # has no such call, and the bind has no layout guard.
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 1, f"{calls} descriptor calls")
+        self.assertTrueIfInNormalMode(
             any(
                 guard.has_derived_block_extent
                 for guard in copy_scaled_tiles.bind(
@@ -549,7 +553,8 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(result, x[0, 16:32])
-        self.assertEqual(code.count("_helion_tensor_descriptor("), 1)
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 1, f"{calls} descriptor calls")
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_contiguous_index_reduction_operand(self):
@@ -575,7 +580,8 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(result, x.sum(1), rtol=1e-4, atol=1e-4)
-        self.assertEqual(code.count("_helion_tensor_descriptor("), 1)
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 1, f"{calls} descriptor calls")
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_non_power_of_two_index_falls_back(self):

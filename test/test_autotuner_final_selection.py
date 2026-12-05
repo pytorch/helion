@@ -31,6 +31,7 @@ from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.metal import metal_gpu_cores
 from helion._testing.search_harness import mock_kernel
 from helion.autotuner import PatternSearch
 from helion.autotuner import search_algorithms
@@ -6435,7 +6436,11 @@ class TestFinalSelectionSeedCut(TestCase):
         # seed or the reference does.
         values = ("a", "b", "c", "d", "e")
         for strategy in InitialPopulationStrategy:
-            with self.subTest(strategy=strategy), cpu_target():
+            with (
+                self.subTest(strategy=strategy),
+                cpu_target(),
+                metal_gpu_cores(_get_backend()),
+            ):
                 backend = get_backend(_get_backend())
                 spec = ConfigSpec(
                     backend=backend,

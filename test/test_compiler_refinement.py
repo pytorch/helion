@@ -12,6 +12,7 @@ import torch
 import helion
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
+from helion._testing.metal import metal_gpu_cores
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.compiler_refinement import compiler_refinement_candidates
@@ -52,6 +53,7 @@ def pointwise_bound():
 def bound(pointwise_bound):
     with (
         cpu_render_target(),
+        metal_gpu_cores(pointwise_bound.config_spec.backend_name),
         pointwise_bound.env,
         patch.dict(
             pointwise_bound.config_spec.user_defined_tunables,

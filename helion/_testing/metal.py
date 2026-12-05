@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -14,6 +15,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
@@ -837,6 +839,23 @@ def no_mpp_lines() -> mock._patch[mock.MagicMock]:
     from .._compiler.metal import fragment_lines
 
     return mock.patch.object(fragment_lines, "has_row_reductions", return_value=False)
+
+
+@contextlib.contextmanager
+def metal_gpu_cores(backend_name: str) -> Iterator[None]:
+    """A GPU core count for the Metal backend's grid budget off a Mac.
+
+    An autotuner asks the backend whether a config is viable, and Metal
+    answers by the cores of this Mac's GPU (``grid_budget.gpu_cores``,
+    ``torch.backends.mps.get_core_count()``). A torch built without MPS has
+    none to report, so under ``backend_name`` "metal" there the CPU-only
+    checks get an M4 Pro's 16; with MPS built, or for another backend,
+    nothing is patched."""
+    if backend_name != "metal" or torch.backends.mps.is_built():
+        yield
+        return
+    with mock.patch("helion._compiler.metal.grid_budget.gpu_cores", return_value=16):
+        yield
 
 
 def mpp_only(
