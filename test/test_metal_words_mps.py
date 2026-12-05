@@ -248,9 +248,10 @@ class TestLaneSink(unittest.TestCase):
         words = [_words(slots, g, 16, seed=10 + i) for i in range(2)]
         pos = torch.tensor([live - 1])
         scale = d**-0.5
-        # The last two at 2 x 8 x 8 threads (8 words a thread, round robin:
-        # ``TestLaneSink`` of ``test_metal_words.py``), the words' rows one
-        # element off a vector in the last.
+        # The last two at 2 x 8 x 8 threads (8 words a thread in two runs of
+        # 4, each run's loads first: ``TestLaneSink`` of
+        # ``test_metal_words.py``), the words' rows one element off a vector
+        # in the last.
         blocked = _mpp(block_sizes=[16, 64], num_warps=4, num_threads=[16, 8])
         for qat, stack_v, config, offset in (
             (False, False, _mpp(block_sizes=[16, 32], num_warps=2), 0),

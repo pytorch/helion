@@ -292,7 +292,8 @@ def _dealt(msl: str, axis: int, extent: int) -> list[str]:
     adjacent lanes where their loads go first (``for (int l_blk = 0; l_blk <
     b; l_blk += 1) { auto l = ((static_cast<int>(tid[axis]) * b) +
     l_blk);``), or, for a nest's inner loop of one lane per thread, ``auto
-    l = static_cast<int>(tid[axis]);``."""
+    l = static_cast<int>(tid[axis]);``.  A block run in runs of 4
+    (``_mpp_run_`` loops) matches none of these."""
     n = int(re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)[1])  # pyrefly: ignore
     found = re.findall(
         rf"for \(int (\w+) = tid\[{axis}\]; \1 < {extent}; \1 \+= {n}\)", msl
@@ -407,11 +408,12 @@ class TestLaneSink:
             msl,
         ), msl
 
-    def test_staging_round_robin_beyond_the_lane_arrays(self) -> None:
+    def test_staging_in_runs_of_four(self) -> None:
         # 8 words a thread at 2 x 8 x 8 threads: the words' and their scales'
         # lane arrays would take 64 bytes, past
-        # ``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``, so the words are dealt
-        # round robin, their parts still stored four at a time.
+        # ``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``, so a thread's block of 8
+        # runs as two runs of 4 words, each run's loads first (32 bytes), its
+        # words four at a time.
         g, s = 2, 320
         words = torch.zeros(s, g, 16, dtype=I32)
         pairs = torch.zeros(s, g, 8, dtype=F16)
@@ -430,9 +432,10 @@ class TestLaneSink:
         config = _mpp(block_sizes=[16, 64], num_warps=4, num_threads=[16, 8])
         msl = render_msl(words_attention, args, config)
         assert re.search(
-            r"for \(int slice_lane_\d+ = tid\[0\]; slice_lane_\d+ < 16; ", msl
+            r"for \(int _mpp_run_slice_lane_\d+ = 0; _mpp_run_slice_lane_\d+ < 2; ", msl
         ), msl
-        assert "_blk" not in msl and "_mpp_lanes_" not in msl, msl
+        assert re.search(r"int _mpp_lanes_\d+\[4\];", msl), msl
+        assert re.search(r"_helion_vload4(_selected)?\(load_\d+_run, kc, ", msl), msl
         assert re.search(_STAGE_RUN, msl), msl
 
 
