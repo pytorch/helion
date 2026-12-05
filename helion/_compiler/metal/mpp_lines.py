@@ -32,8 +32,10 @@ back by ``metal_jit``.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import math
 from typing import TYPE_CHECKING
+from typing import cast
 
 from ..ast_extension import statement_from_string
 from ._constants import SIMD_WIDTH
@@ -42,6 +44,11 @@ from .coop_layout import RowLayout
 from .coop_layout import destination_elements
 from .coop_layout import row_layout
 from .mask_elision import MppLinesUnavailable
+from .mpp_matmul import ELEMENTS
+from .mpp_matmul import HOLD_LOOP
+from .mpp_matmul import LINE_RED
+from .mpp_matmul import LINES
+from .mpp_matmul import call_name
 from .mpp_registers import LANE as REGISTER_LANE
 from .operand_elements import SIMDGROUP
 
@@ -385,7 +392,9 @@ def emit_line_reduce(
     group order, and the next run of this reduction takes the exchange's
     other half: a thread reaches that run's writes only after every thread
     passed this run's barrier, so after every read of this half, and one
-    barrier per run orders both."""
+    barrier per run orders both.  A sum :func:`defer_line_sums` deferred
+    (``deferred=True``) skips the exchange: its loop's
+    :func:`emit_line_exchange` folds the SIMD groups once, after the loop."""
     from .fragment_lines import COMBINE
     from .fragment_lines import FAST_LANE_COMBINE
     from .fragment_lines import IDENTITY
@@ -472,13 +481,43 @@ def emit_line_reduce(
                 ]
         lines += [f"{inner}{target}[{r}] = _lr;", f"{pad}}}"]
         parts += lines
-    if layout.peers > 1:
+    if layout.peers > 1 and not _deferred(stmt):
         parts += _exchange(state, layout, target, combine, pad)
     if _fenced(stmt):
         # Before the next writes to the vector's tile.
         state.barrier(parts, pad)
     state.lines[target] = layout.rows
     state.declare(target)
+
+
+def _deferred(stmt: ast.For) -> bool:
+    """Whether the line reduction's exchange is deferred past its loop
+    (:func:`defer_line_sums`)."""
+    assert isinstance(stmt.iter, ast.Call)
+    return any(k.arg == "deferred" for k in stmt.iter.keywords)
+
+
+def emit_line_exchange(
+    call: ast.Call, parts: list[str], indent: int, state: EmitState
+) -> None:
+    """``_helion_mpp_line_exchange(root, line)`` after a loop whose line sum
+    :func:`defer_line_sums` deferred: fold the line's partials over the SIMD
+    groups that hold each row, as the sum's own exchange would have.  A
+    fragment root's line reductions exchange nothing."""
+    from .fragment_lines import COMBINE
+
+    root_arg, line_arg = call.args
+    assert isinstance(root_arg, ast.Name)
+    root = state.coop[root_arg.id]
+    if root in state.fragments:
+        return
+    found = root_rows(state, root)
+    assert found is not None, root
+    layout, _ = found
+    if layout.peers > 1:
+        parts += _exchange(
+            state, layout, ast.literal_eval(line_arg), COMBINE["sum"], " " * indent
+        )
 
 
 #: The max or min of two values, MSL's own, which ignore a NaN: :func:`_tree`
@@ -613,3 +652,256 @@ def emit_hold_loop(
         state.barrier(parts, pad)
     state.held[target] = root
     state.declare(target)
+
+
+#: The marker :func:`defer_line_sums` puts after a loop, for
+#: :func:`emit_line_exchange`.
+LINE_EXCHANGE_CALL = "_helion_mpp_line_exchange"
+
+
+def defer_line_sums(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """*stmts* with the SIMD groups' exchange of each deferrable line sum
+    moved past its loop.
+
+    Online softmax keeps a row sum ``l = l * alpha + sum(p)`` across the K
+    loop and reads it only after the loop.  Each run of ``sum(p)`` folds the
+    row's lanes, then its SIMD groups through a threadgroup exchange and a
+    barrier (:func:`_exchange`).  The recurrence is linear in ``sum(p)`` with
+    a factor every SIMD group holds alike, so each SIMD group can carry its
+    own partial of ``l`` through the loop and the groups' partials can be
+    folded once, after it: the same sum with its adds in another order, and
+    the factor applied to each group's partial rather than to their sum.
+
+    A sum ``T = _helion_mpp_line_red(root, 'sum', T)`` in a loop's body is
+    deferred when:
+
+    - one statement of the body reads ``T``: a line ``A = X + T`` (or ``T +
+      X``), after it, ``X`` and ``T`` its operands themselves;
+    - ``X`` is a line ``X = P * U`` (or ``U * P``) of the body that only that
+      statement reads, ``P`` a copy of ``A``'s value from the loop's last
+      iteration: ``A`` itself or a chain of line copies of it (``C = A``),
+      each assigned once;
+    - ``A`` and the copies are read in the body by those copies and ``X``
+      alone, and ``A`` is assigned there only by ``A = X + T``;
+    - ``T``, ``X`` and the copies are read nowhere outside the loop: after
+      it, each would hold one SIMD group's partial;
+    - ``U`` reads, directly or through the body's lines, none of them,
+      ``T``, nor another deferred sum or its line: the factor every SIMD
+      group holds alike;
+    - before the loop, at the loop's level, ``A`` is last assigned by a line
+      ``A = V`` of zero (``V = float(0.0)``, set before it): each SIMD
+      group's partial starts at the sum's identity.
+
+    The sum's loop then folds only the row's lanes (``deferred=True``), and
+    a ``_helion_mpp_line_exchange(root, A)`` right after the loop folds
+    ``A``'s partials over the SIMD groups (:func:`emit_line_exchange`)."""
+    reads = Counter(
+        n.id
+        for s in stmts
+        for n in ast.walk(s)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    )
+    return _defer(stmts, reads)
+
+
+def _defer(stmts: list[ast.stmt], reads: Counter[str]) -> list[ast.stmt]:
+    """:func:`defer_line_sums` over *stmts*, *reads* counting every name's
+    reads in the whole body."""
+    out: list[ast.stmt] = []
+    for i, s in enumerate(stmts):
+        if isinstance(s, ast.If):
+            s.body = _defer(s.body, reads)
+            s.orelse = _defer(s.orelse, reads)
+        elif isinstance(s, ast.For) and call_name(s.iter) not in _LINE_LOOPS:
+            s.body = _defer(s.body, reads)
+            out.append(s)
+            out += [
+                ast.Expr(
+                    ast.Call(
+                        ast.Name(LINE_EXCHANGE_CALL, ast.Load()),
+                        [ast.Name(root, ast.Load()), ast.Constant(line)],
+                        [],
+                    )
+                )
+                for root, line in _defer_in_loop(s, stmts[:i], reads)
+            ]
+            continue
+        out.append(s)
+    return out
+
+
+#: The loops of line code (``mpp_matmul.elementize``), which hold no K loop.
+_LINE_LOOPS = frozenset({LINES, LINE_RED, HOLD_LOOP, ELEMENTS})
+
+
+def _line_assign(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
+    """``(name, value)`` of a line loop assigning one line,
+    ``_helion_mpp_lines(..., [name], ...)`` whose body ends ``name =
+    value``."""
+    if not (isinstance(stmt, ast.For) and call_name(stmt.iter) == LINES and stmt.body):
+        return None
+    last = stmt.body[-1]
+    names = cast("ast.Call", stmt.iter).args[2]
+    if not (
+        isinstance(names, ast.List)
+        and len(names.elts) == 1
+        and isinstance(last, ast.Assign)
+        and len(last.targets) == 1
+        and isinstance(last.targets[0], ast.Name)
+        and isinstance(names.elts[0], ast.Constant)
+        and names.elts[0].value == last.targets[0].id
+    ):
+        return None
+    return last.targets[0].id, last.value
+
+
+def _reads(node: ast.AST) -> set[str]:
+    return {
+        n.id
+        for n in ast.walk(node)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+
+
+def _stores(node: ast.AST) -> set[str]:
+    return {
+        n.id
+        for n in ast.walk(node)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+    }
+
+
+def _is_zero(value: ast.expr, before: list[ast.stmt]) -> bool:
+    """Whether *value* is a zero: a literal ``0``, ``float(...)`` of one, or
+    a name last assigned one in *before*."""
+    while (
+        isinstance(value, ast.Call)
+        and call_name(value) == "float"
+        and len(value.args) == 1
+    ):
+        value = value.args[0]
+    if isinstance(value, ast.Constant):
+        return type(value.value) in (int, float) and value.value == 0
+    if isinstance(value, ast.Name):
+        for s in reversed(before):
+            if value.id in _stores(s):
+                return (
+                    isinstance(s, ast.Assign)
+                    and len(s.targets) == 1
+                    and _is_zero(s.value, [])
+                )
+    return False
+
+
+def _zero_before(a: str, before: list[ast.stmt]) -> bool:
+    """Whether the last statement of *before* that assigns *a* is a line
+    ``a = V`` of zero."""
+    for i in range(len(before) - 1, -1, -1):
+        if a in _stores(before[i]):
+            la = _line_assign(before[i])
+            return la is not None and la[0] == a and _is_zero(la[1], before[:i])
+    return False
+
+
+def _defer_in_loop(
+    loop: ast.For, before: list[ast.stmt], reads: Counter[str]
+) -> list[tuple[str, str]]:
+    """Mark the deferrable sums of *loop*'s body (:func:`defer_line_sums`)
+    and return each one's ``(root, A)``; *before* holds the statements before
+    the loop at its level, *reads* every name's reads in the whole body."""
+    body = loop.body
+    lines = {la[0]: (j, la[1]) for j, s in enumerate(body) if (la := _line_assign(s))}
+    assigned: Counter[str] = Counter(n for s in body for n in _stores(s))
+    inside: Counter[str] = Counter(
+        n.id
+        for s in body
+        for n in ast.walk(s)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    )
+
+    def readers(name: str) -> list[int]:
+        return [j for j, s in enumerate(body) if name in _reads(s)]
+
+    def outside(name: str) -> bool:
+        return reads[name] > inside[name]
+
+    def depends(expr: ast.expr, avoid: set[str]) -> bool:
+        seen: set[str] = set()
+        pending = list(_reads(expr))
+        while pending:
+            n = pending.pop()
+            if n in avoid:
+                return True
+            if n in seen or n not in lines:
+                continue
+            seen.add(n)
+            pending += _reads(lines[n][1])
+        return False
+
+    deferred: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    for j, s in enumerate(body):
+        if not (isinstance(s, ast.For) and call_name(s.iter) == LINE_RED):
+            continue
+        call = cast("ast.Call", s.iter)
+        root, op, target = call.args
+        if not (
+            isinstance(root, ast.Name)
+            and isinstance(op, ast.Constant)
+            and op.value == "sum"
+            and isinstance(target, ast.Constant)
+            and isinstance(target.value, str)
+        ):
+            continue
+        t: str = target.value
+        uses = [k for k in readers(t) if k != j]
+        if len(uses) != 1 or uses[0] < j or (la := _line_assign(body[uses[0]])) is None:
+            continue
+        a, value = la
+        if not (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)):
+            continue
+        # ``X + T`` or ``T + X``, the operands themselves.
+        if isinstance(value.right, ast.Name) and value.right.id == t:
+            x = value.left
+        elif isinstance(value.left, ast.Name) and value.left.id == t:
+            x = value.right
+        else:
+            continue
+        if not (
+            isinstance(x, ast.Name)
+            and x.id != t
+            and x.id in lines
+            and readers(x.id) == [uses[0]]
+            and assigned[a] == 1
+        ):
+            continue
+        product = lines[x.id][1]
+        if not (isinstance(product, ast.BinOp) and isinstance(product.op, ast.Mult)):
+            continue
+        # A and its copies of the last iteration's value.
+        chain = {a}
+        grew = True
+        while grew:
+            grew = False
+            for name, (_, v) in lines.items():
+                if name not in chain and isinstance(v, ast.Name) and v.id in chain:
+                    chain.add(name)
+                    grew = True
+        p, u = product.left, product.right
+        if not (isinstance(p, ast.Name) and p.id in chain):
+            p, u = u, p
+        if not (isinstance(p, ast.Name) and p.id in chain):
+            continue
+        copies = {lines[c][0] for c in chain if c != a}
+        if (
+            not all(set(readers(c)) <= copies | {lines[x.id][0]} for c in chain)
+            or any(assigned[c] != 1 for c in chain)
+            or any(outside(n) for n in (chain - {a}) | {t, x.id})
+            or depends(u, chain | {t} | taken)
+            or not _zero_before(a, before)
+        ):
+            continue
+        call.keywords.append(ast.keyword("deferred", ast.Constant(True)))
+        deferred.append((root.id, a))
+        taken |= chain | {t, x.id}
+    return deferred

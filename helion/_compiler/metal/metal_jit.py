@@ -84,6 +84,7 @@ from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
 from .mpp_lines import EXCHANGE_BYTES_GLOBAL
 from .mpp_lines import LINE_EXCHANGE
+from .mpp_lines import defer_line_sums
 from .mpp_lines import read_globals as read_line_globals
 from .mpp_matmul import ACC
 from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
@@ -688,6 +689,7 @@ def _generate_msl_kernel(
         reserved=cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
     )
     tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
+    body_stmts = defer_line_sums(body_stmts)
     body_stmts = fuse_multiply_adds(
         body_stmts,
         {
