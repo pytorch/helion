@@ -39,6 +39,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.node import Node
 
 from ... import exc
+from ...runtime.cute.arg_signature import tensor_map_describes
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
@@ -1250,8 +1251,10 @@ def _tcgen05_tma_tensor_is_aligned(
     for later tensors), fresh host allocations are allocator-aligned at
     offset zero, and a static alias view of exactly one input inherits that
     input's guarded base.  Exactly one unit stride; every other stride a
-    whole 16-byte multiple.  Shared by the TMA-load operands and the
-    TMA-store destination.
+    whole 16-byte multiple (``tensor_map_describes``, which every static
+    TensorMap of the dense plans is asked again at each launch:
+    ``plan_facts.Tcgen05StaticTensorMap``).  Shared by the TMA-load operands
+    and the TMA-store destination.
     """
     from .input_view_layout import input_view_copy_facts
     from .memory_ops import tensor_has_specialized_tma_alignment
@@ -1276,18 +1279,15 @@ def _tcgen05_tma_tensor_is_aligned(
         if facts is None:
             return False
         strides = facts.strides
-    unit_strides = 0
+    stride_facts = []
     for stride in strides:
         if isinstance(stride, torch.SymInt):
             expression = env.specialize_expr(env.shape_env.replace(stride._sympy_()))
             if expression.free_symbols:
                 return False
             stride = int(expression)
-        if stride == 1:
-            unit_strides += 1
-        elif stride * tensor.element_size() % 16:
-            return False
-    return unit_strides == 1
+        stride_facts.append((stride == 1, stride * tensor.element_size()))
+    return tensor_map_describes(0, stride_facts)
 
 
 def _tcgen05_tma_destination_is_legal(

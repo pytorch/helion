@@ -6,7 +6,9 @@ kernel call arguments under construction, the plan, the device SM count,
 the argument schema and the launch device -- and hands it to the
 :class:`HostWrapperEmitter` registered for the plan's kind.  The context
 carries the typed plan reads the emitters share; ``descriptors`` is the
-wrapped grouped-descriptor proof a typed grouped RNA plan declares.
+wrapped grouped-descriptor proof a typed grouped RNA plan declares, and
+``kernel_plans`` are all the wrapper plans of the kernel the wrapper is
+compiled for (none where a plan is emitted alone).
 """
 
 from __future__ import annotations
@@ -99,6 +101,7 @@ class HostWrapperContext:
     schema_key: Sequence[tuple[object, ...]] | None
     device: torch.device | None
     descriptors: WrappedGroupedDescriptorPlan | None
+    kernel_plans: Sequence[dict[str, object]] = ()
 
     def plan_int(self, key: str, default: int | None = None) -> int:
         value = self.plan.get(key, default) if default is not None else self.plan[key]

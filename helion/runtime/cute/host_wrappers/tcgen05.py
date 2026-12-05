@@ -30,13 +30,40 @@ from ...._compiler.cute.strategies import tcgen05_smem_stage_expr
 from ...._compiler.cute.tcgen05_constants import (
     TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY,
 )
+from ..arg_signature import schema_layout_facts
+from ..arg_signature import schema_pointer_alignment
 from ..plan_facts import tcgen05_grouped_dynamic_ab_tensormap_rank
 from ..plan_facts import tcgen05_grouped_scheduler_mode
+from ..plan_facts import tcgen05_has_worklist_tensormaps
 from ..plan_facts import tcgen05_plan_orientation
+from ..plan_facts import tcgen05_static_tensor_maps
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 from .grouped_static import grouped_static_active_clusters
 from .grouped_static import grouped_static_quotas
+
+
+def _refuse_layouts_off_their_tensor_maps(ctx: HostWrapperContext) -> None:
+    """Ask the plan's static TensorMaps of the key the wrapper is compiled for
+    (``Tcgen05StaticTensorMap.refuse_unless_described``).
+
+    A key that bakes a tensor's layout is asked it here, once for all the
+    launches it serves; the wrapper compiled for it is the same whatever
+    stride a dimension of one element has, so that stride is asked nothing.
+    A key that keeps the layout a runtime value serves every layout with one
+    wrapper: it is asked the base alone, and the launcher asks the live
+    tensors (``_build_cute_schema_and_args``).  An emission without a key
+    asks nothing.
+    """
+    if ctx.schema_key is None or tcgen05_has_worklist_tensormaps(
+        (ctx.plan, *ctx.kernel_plans)
+    ):
+        return
+    for tensor_map in tcgen05_static_tensor_maps(ctx.plan):
+        entry = ctx.schema_key[tensor_map.index]
+        tensor_map.refuse_unless_described(
+            schema_pointer_alignment(entry), schema_layout_facts(entry), baked=True
+        )
 
 
 def append_epilogue_tma_wrapper(
@@ -235,6 +262,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"layout=cute.make_layout(({rows}, {cols}), "
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride1)))"
         )
+    _refuse_layouts_off_their_tensor_maps(ctx)
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=d_idx,
@@ -269,6 +297,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     stage_count = ctx.plan_int("stage_count")
     input_dtype = str(plan["input_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
+    _refuse_layouts_off_their_tensor_maps(ctx)
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=c_idx,
@@ -576,6 +605,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     else:
         assert len(kernel_args) == 4
         tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = kernel_args
+    _refuse_layouts_off_their_tensor_maps(ctx)
 
     # CtaGroup.TWO is selected when ``cluster_m == 2 and bm == 256`` —
     # the V=2 path. ``cluster_n`` extends the cluster along the N axis

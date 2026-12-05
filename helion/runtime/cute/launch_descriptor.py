@@ -7,8 +7,9 @@ the launcher used to re-derive the constants it needs from the plan list on
 every slow-path launch.  :class:`CuteLaunchDescriptor` computes the
 plan-derived constants once per plan list -- which plans are present (and
 that the singleton kinds are singletons), which operands the staged plan
-kinds address with 16-byte instructions, whether the plans bake tensor
-shapes -- and :func:`cute_launch_descriptor` caches it on the kernel keyed
+kinds address with 16-byte instructions, which static TensorMaps the dense
+tcgen05 plans build, whether the plans bake tensor shapes -- and
+:func:`cute_launch_descriptor` caches it on the kernel keyed
 on the identity of the plan list object (tests reassign the attribute on a
 live kernel).  The launch attributes read live: tests set them after the
 first use and ``_helion_cute_source_hash`` is assigned after module load.
@@ -29,11 +30,15 @@ from typing import Any
 from typing import cast
 
 from ... import exc
+from .plan_facts import tcgen05_has_worklist_tensormaps
 from .plan_facts import tcgen05_plan_orientation
+from .plan_facts import tcgen05_static_tensor_maps
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
+
+    from .plan_facts import Tcgen05StaticTensorMap
 
 
 def cluster_shape_from_wrapper_plans(
@@ -447,6 +452,7 @@ class CuteLaunchDescriptor:
     compiled_dtypes: tuple[tuple[int, tuple[str, ...]], ...]
     staged_operands: tuple[tuple[int, bool], ...]
     fastpath_excluded: bool
+    static_tensor_maps: tuple[Tcgen05StaticTensorMap, ...]
 
     @staticmethod
     def of(
@@ -501,6 +507,15 @@ class CuteLaunchDescriptor:
             staged_operands=_staged_operands(plans),
             fastpath_excluded=any(
                 plan.get("kind") in FASTPATH_EXCLUDED_KINDS for plan in plans
+            ),
+            static_tensor_maps=(
+                ()
+                if tcgen05_has_worklist_tensormaps(plans)
+                else tuple(
+                    tensor_map
+                    for plan in plans
+                    for tensor_map in tcgen05_static_tensor_maps(plan)
+                )
             ),
         )
 
