@@ -44,6 +44,7 @@ from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
+from helion._testing.metal_fragment import mixed_dot
 from helion._testing.metal_staged import dequant_args
 from helion._testing.metal_staged import dequant_mm
 import helion.language as hl
@@ -5286,16 +5287,13 @@ class TestMppStagingRejects(_MppCase):
             None,
             "an hl.dot over per-thread parts with out_dtype=torch.float16",
         )
-        # Two float dtypes run on MPP (TestMppMixedFloats), on simdgroup
-        # fragments not: they take one element type.
+        # Two float dtypes run on MPP (TestMppMixedFloats) and on simdgroup
+        # fragments, in float fragments (test_metal_fragment_mma.py's
+        # TestFragmentMixedFloats).
         args = (self.x, self.y.float())
         out, code, _ = _run(computed_rhs, args, mpp_only(computed_rhs, args, TILE16))
         self._assert_mpp(code)
         _close(out, _d(self.x) @ torch.exp(_d(self.y)))
-        with self.assertRaisesRegex(
-            exc.BackendUnsupported, re.escape("MPP operands of two dtypes")
-        ):
-            _run(computed_rhs, args, fragment_config([16, 16, 16]))
         self._rejects(
             parts_arange_base,
             (a, b0, b1),
@@ -11800,20 +11798,6 @@ def dot_last_column(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(**S)
-def mixed_acc(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """A float32 accumulation of operands of two float dtypes."""
-    m, k = x.size()
-    n = y.size(1)
-    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
-    for tm, tn in hl.tile([m, n]):
-        acc = hl.zeros([tm, tn], dtype=torch.float32)
-        for tk in hl.tile(k):
-            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(**S)
 def mixed_full_k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Operands of two float dtypes over a ``:`` K: one op."""
     m, _ = x.size()
@@ -11976,9 +11960,10 @@ class TestMppMixedFloats(_MppCase):
             with self.subTest(a=a, b=b):
                 x = torch.randn(48, 96, device=DEVICE).to(a)
                 y = torch.randn(96, 40, device=DEVICE).to(b)
-                out, code, _ = _run(
-                    mixed_acc, (x, y), helion.Config(block_sizes=[16, 16, 32])
+                config = mpp_only(
+                    mixed_dot, (x, y), helion.Config(block_sizes=[16, 16, 32])
                 )
+                out, code, _ = _run(mixed_dot, (x, y), config)
                 self._assert_mpp(code)
                 # At float32 precision, as the scalar contraction was: rounding
                 # the float32 operand to the other dtype first would be off by
@@ -12000,7 +11985,9 @@ class TestMppMixedFloats(_MppCase):
         # A computed float16 lhs beside a float32 rhs, formerly a test of the
         # scalar contraction.
         x16, y32 = _randn(32, 48), _randn(48, 40, dtype=torch.float32)
-        out, code, _ = _run(dot_mixed_dtypes, (x16, y32), None)
+        out, code, _ = _run(
+            dot_mixed_dtypes, (x16, y32), mpp_only(dot_mixed_dtypes, (x16, y32), None)
+        )
         self.assertIn("_helion_mpp_run(", code)
         _close(out, (2 * _d(x16)) @ _d(y32))
 
