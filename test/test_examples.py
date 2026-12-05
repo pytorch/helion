@@ -5,6 +5,7 @@ import itertools
 import math
 import typing
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 import warnings
 
@@ -41,6 +42,7 @@ from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfNotTriton
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasInterpret
 from helion._testing import skipIfRefEager
@@ -152,6 +154,54 @@ class TestExamples(RefEagerTestBase, TestCase):
             args,
             args[0] @ args[1],
             block_sizes=[128, 128, 128],
+        )
+
+    @skipIfNotTriton("the matmul backward uses the split-K kernel on Triton only")
+    def test_matmul_split_k_partials(self):
+        # k = 1200 splits into 8 chunks of 160 (5 tiles) with a short last one,
+        # and m and n are not multiples of the tile: split_k=1 stores, split_k=8
+        # adds the partial sums of 8 programs per tile and scales the sum.
+        args = (
+            torch.randn([1200, 72], device=DEVICE, dtype=HALF_DTYPE).T,
+            torch.randn([1200, 40], device=DEVICE, dtype=HALF_DTYPE),
+            2.0,
+        )
+        expected = 2.0 * (args[0].float() @ args[1].float())
+        for split_k in (1, 8):
+            check_example(
+                "matmul",
+                args,
+                expected.to(HALF_DTYPE),
+                fn_name="matmul_split_k_partials",
+                block_sizes=[32, 32, 32],
+                split_k=split_k,
+            )
+        # m = n = 128, k = 64: the partials are capped at one slice, so
+        # split_k=8 sums a single chunk.
+        args = (
+            torch.randn([64, 128], device=DEVICE, dtype=HALF_DTYPE).T,
+            torch.randn([64, 128], device=DEVICE, dtype=HALF_DTYPE),
+            1.0,
+        )
+        check_example(
+            "matmul",
+            args,
+            (args[0].float() @ args[1].float()).to(HALF_DTYPE),
+            fn_name="matmul_split_k_partials",
+            block_sizes=[32, 32, 16],
+            split_k=8,
+        )
+        # alpha scales the sum of the partials: partial sums of +16 and -16
+        # scaled by 2**125 one by one would overflow to inf - inf.
+        y = torch.ones([32, 16], device=DEVICE)
+        y[16:] = -1
+        check_example(
+            "matmul",
+            (torch.ones([16, 32], device=DEVICE), y, 2.0**125),
+            torch.zeros([16, 16], device=DEVICE),
+            fn_name="matmul_split_k_partials",
+            block_sizes=[16, 16, 16],
+            split_k=2,
         )
 
     def test_matmul_default(self):
@@ -298,6 +348,11 @@ class TestExamples(RefEagerTestBase, TestCase):
         original_configs = mod.matmul.configs
         self.addCleanup(setattr, mod.matmul, "configs", original_configs)
         mod.matmul.configs = [config]
+        # The weight gradient on Triton: two K splits, so the partial sums are
+        # added. The other backends compute it with ``matmul``.
+        split_kernel = mod.matmul_split_k_partials
+        self.addCleanup(setattr, split_kernel, "configs", split_kernel.configs)
+        split_kernel.configs = [helion.Config(block_sizes=[16, 16, 16], split_k=2)]
 
         mat1 = torch.randn(
             [128, 128], device=DEVICE, dtype=torch.float32, requires_grad=True
@@ -331,6 +386,9 @@ class TestExamples(RefEagerTestBase, TestCase):
         original_configs = mod.matmul.configs
         self.addCleanup(setattr, mod.matmul, "configs", original_configs)
         mod.matmul.configs = [config]
+        split_kernel = mod.matmul_split_k_partials
+        self.addCleanup(setattr, split_kernel, "configs", split_kernel.configs)
+        split_kernel.configs = [helion.Config(block_sizes=[16, 16, 16], split_k=2)]
 
         bias = torch.randn(
             [128, 128], device=DEVICE, dtype=torch.float32, requires_grad=True
@@ -357,6 +415,71 @@ class TestExamples(RefEagerTestBase, TestCase):
         torch.testing.assert_close(bias.grad, bias_ref.grad, atol=1e-1, rtol=1e-2)
         torch.testing.assert_close(mat1.grad, mat1_ref.grad, atol=1e-1, rtol=1e-2)
         torch.testing.assert_close(mat2.grad, mat2_ref.grad, atol=1e-1, rtol=1e-2)
+
+    @skipIfNotTriton("the matmul backward uses the split-K kernel on Triton only")
+    def test_matmul_bwd_small_shapes(self):
+        """The backward of matmul_autograd and addmm_autograd over dimensions
+        of 0 to 3 and a short last chunk of k, against eager autograd: the
+        weight gradient takes ``matmul`` for a batch of 0 or 1 rows and for an
+        empty gradient, and the split kernel otherwise."""
+        mod = import_path(EXAMPLES_DIR / "matmul.py")
+        split_kernel = mod.matmul_split_k_partials
+        # Pinned configs, restored on teardown (see test_matmul_bwd).
+        for kernel, config in (
+            (mod.matmul, helion.Config(block_sizes=[16, 16, 16])),
+            (
+                mod.matmul_split_k_partials,
+                helion.Config(block_sizes=[16, 16, 16], split_k=2),
+            ),
+        ):
+            self.addCleanup(setattr, kernel, "configs", kernel.configs)
+            kernel.configs = [config]
+
+        def check(fn, ref_fn, *shapes):
+            inputs = [torch.randn(s, device=DEVICE, requires_grad=True) for s in shapes]
+            refs = [t.detach().clone().requires_grad_(True) for t in inputs]
+            out, ref = fn(*inputs), ref_fn(*refs)
+            grad_out = torch.randn_like(ref)
+            out.backward(grad_out)
+            ref.backward(grad_out)
+            torch.testing.assert_close(out, ref, atol=1e-1, rtol=1e-2)
+            for t, r in zip(inputs, refs, strict=True):
+                torch.testing.assert_close(t.grad, r.grad, atol=1e-1, rtol=1e-2)
+
+        # (M, K, N) of mat1 [M, K] @ mat2 [K, N], and whether the weight
+        # gradient mat1.T @ grad_out (a reduction over M) is split.
+        for (m, k, n), splits in (
+            ((0, 3, 2), False),
+            ((1, 3, 2), False),
+            ((3, 0, 2), False),
+            ((3, 2, 0), False),
+            ((2, 1, 3), True),
+            ((33, 3, 1), True),  # chunks of 32 rows and of 1 row
+        ):
+            # Count the backward's calls of the split kernel.
+            calls = Mock(wraps=split_kernel, settings=split_kernel.settings)
+            with patch.object(mod, "matmul_split_k_partials", calls):
+                check(mod.matmul_autograd, torch.matmul, [m, k], [k, n])
+                check(
+                    lambda bias, mat1, mat2: mod.addmm_autograd(
+                        bias, mat1, mat2, 2.0, 0.5
+                    ),
+                    lambda bias, mat1, mat2: torch.addmm(
+                        bias, mat1, mat2, alpha=2.0, beta=0.5
+                    ),
+                    [m, n],
+                    [m, k],
+                    [k, n],
+                )
+            self.assertEqual(calls.call_count, 2 if splits else 0)
+        # A backend set on ``matmul`` alone moves the weight gradient too.
+        with patch.object(mod.matmul.settings, "backend", "metal"):
+            self.assertFalse(
+                mod._splits_weight_grad(
+                    torch.empty([33, 3], device=DEVICE),
+                    torch.empty([33, 1], device=DEVICE),
+                )
+            )
 
     def test_matmul_layernorm_static_shapes(self):
         args = (
@@ -2081,6 +2204,87 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="grouped_gemm_jagged_persistent",
         )
 
+    @onlyBackends(["triton"])
+    def test_grouped_gemm_jagged_persistent_round_robin(self):
+        # An empty group, a group of one row, groups whose sizes are not
+        # multiples of the row tile (the deal across groups then starts from
+        # an inexact count of the earlier tiles), and a group of 564 32x32
+        # tiles: more tiles than current GPUs have workers, with a partial
+        # last round.
+        torch.manual_seed(0)
+        K, N = 64, 64
+        dtype = torch.bfloat16
+        mod = import_example("grouped_gemm")
+        group_A = [
+            torch.randn(rows, K, device=DEVICE, dtype=dtype)
+            for rows in (33, 0, 64, 95, 1, 9001)
+        ]
+        group_B = [torch.randn(K, N, device=DEVICE, dtype=dtype)] * len(group_A)
+        args = mod._pack_group_inputs(group_A, group_B)
+        expected = torch.cat([a @ group_B[0] for a in group_A], dim=0)
+        for block_sizes in ([32, 32, 32], [64, 128, 64]):
+            check_example(
+                "grouped_gemm",
+                args,
+                expected,
+                fn_name="grouped_gemm_jagged_persistent_round_robin",
+                block_sizes=block_sizes,
+            )
+
+        # The per-call wrapper's packing builds the same tensors, and the
+        # TritonBench wrappers run this kernel on the Triton backend only:
+        # TileIR, which this test also runs on, keeps
+        # grouped_gemm_jagged_persistent there.
+        for got, want in zip(
+            mod._pack_group_inputs_per_call(group_A, group_B), args, strict=True
+        ):
+            self.assertEqual(got.dtype, want.dtype)
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        self.assertIs(
+            mod._tritonbench_persistent_kernel(),
+            mod.grouped_gemm_jagged_persistent_round_robin
+            if _get_backend() == "triton"
+            else mod.grouped_gemm_jagged_persistent,
+        )
+
+        # The per-call closure packs in every call, the pack-once closure
+        # once, when it is built (a stub stands in for the kernel).
+        packs = []
+
+        def counted(packer):
+            def pack(*packer_args):
+                packs.append(packer.__name__)
+                return packer(*packer_args)
+
+            return pack
+
+        with (
+            patch.object(mod, "_pack_group_inputs", counted(mod._pack_group_inputs)),
+            patch.object(
+                mod,
+                "_pack_group_inputs_per_call",
+                counted(mod._pack_group_inputs_per_call),
+            ),
+            patch.object(
+                mod, "_tritonbench_persistent_kernel", return_value=lambda *a: a[0]
+            ),
+        ):
+            per_call = mod.grouped_gemm_jagged_persistent_tritonbench(
+                None, group_A, group_B
+            )
+            self.assertEqual(packs, [])
+            per_call()
+            per_call()
+            self.assertEqual(packs, ["_pack_group_inputs_per_call"] * 2)
+            packs.clear()
+            pack_once = mod.grouped_gemm_jagged_persistent_preprocessed_tritonbench(
+                None, group_A, group_B
+            )
+            self.assertEqual(packs, ["_pack_group_inputs"])
+            pack_once()
+            pack_once()
+            self.assertEqual(packs, ["_pack_group_inputs"])
+
     def test_grouped_gemm_jagged_moe(self):
         # One weight matrix per group. Uneven groups: an empty one, and ones
         # that start and end inside a row tile.
@@ -2383,6 +2587,56 @@ class TestExamples(RefEagerTestBase, TestCase):
                 atol=1.0,
                 **config,
             )
+
+    @skipIfNotTriton("int4_gemm's kernels are written for the Triton backend")
+    def test_int4_gemm_triton(self):
+        mod = import_path(EXAMPLES_DIR / "int4_gemm.py")
+        K, N = 1024, 256
+        A = torch.randn(64, K, dtype=torch.bfloat16, device=DEVICE)
+        B_unpacked = torch.randint(-8, 8, (K, N), dtype=torch.int8, device=DEVICE)
+        B_halves = mod.pack_int4_halves(B_unpacked)
+        W = B_unpacked.to(torch.bfloat16)
+        configs = {
+            "matmul_bf16_int4_halves_split_k": {
+                "block_sizes": [16, 64, 64],
+                "num_warps": 4,
+                "num_stages": 2,
+            },
+            "sum_partials": {"block_sizes": [16, 64], "num_warps": 4},
+            "matmul_bf16": {"block_sizes": [32, 64, 64], "num_warps": 4},
+        }
+        # unpack_int4_halves keeps the fixed config it ships with.
+        with contextlib.ExitStack() as stack:
+            for name, config in configs.items():
+                kernel = helion.kernel(
+                    getattr(mod, name).fn,
+                    static_shapes=True,
+                    config=helion.Config(**config),
+                )
+                stack.enter_context(patch.object(mod, name, kernel))
+            stack.enter_context(patch.object(mod, "UNPACK_ONCE_MIN_M", 64))
+            torch.testing.assert_close(
+                mod.unpack_int4_halves(B_halves).view(K, N), W, rtol=0, atol=0
+            )
+            # 1 and 32 rows run the split-K kernel in two chunks of K (both
+            # leave only a few output tiles), 64 (the patched threshold) the
+            # unpack-once GEMM.
+            programs = helion.runtime.get_num_sm(A.device)
+            for m in (1, 32, 64):
+                with self.subTest(m=m):
+                    if m < 64:
+                        self.assertEqual(mod.split_k_chunks(m, N, K // 2, programs), 2)
+                    torch.testing.assert_close(
+                        mod.int4_gemm(A[:m], B_halves).float(),
+                        A[:m].float() @ W.float(),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+        # The split follows the device's program count: one row by 7168
+        # columns is 112 output tiles, which 132 programs (H100) split in 2
+        # chunks of K and 256 (MI350) in 4.
+        self.assertEqual(mod.split_k_chunks(1, 7168, 4096, 132), 2)
+        self.assertEqual(mod.split_k_chunks(1, 7168, 4096, 256), 4)
 
     @onlyBackends(["cute"])
     @onlyOn(["cuda", "xpu"])

@@ -2,9 +2,10 @@
 
 The weights are packed outside timing:
 
-- Helion and torch get what the nightly gives Helion
-  (``int4_gemm_tritonbench``): two int4 values per int8 along K, row 2i in
-  the low nibble, row-major [K/2, N].  Torch eager is the example's
+- Helion and torch get the format of the example's ``matmul_bf16_int4``,
+  which ``int4_gemm_tritonbench`` packs for backends other than Triton: two
+  int4 values per int8 along K, row 2i in the low nibble, row-major
+  [K/2, N].  Torch eager is the example's
   ``reference_matmul_bf16_int4``, which unpacks them for a bf16 matmul.
   Helion runs ``_int4_gemm_metal``'s copy of the example's kernel, which
   skips the zero fill of its output (see its docstring).
