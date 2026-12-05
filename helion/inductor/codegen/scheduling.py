@@ -633,8 +633,8 @@ class HelionScheduling(SIMDScheduling):
             # dim, which Helion cannot roll where it is a power of two:
             # x.flip(-1).sum(-1) over rdims of 131072 would read each rdim as
             # one block of 131072 lanes. Such a kernel loops over the rdim, as
-            # Triton's rule has it, unless rolls_factory_rdim() says Helion
-            # rolls it. A gather's rdim, in1[tmp1, :], needs no rdim name and
+            # Triton's rule has it, unless rolls_factory_rdim() says one block
+            # holds it. A gather's rdim, in1[tmp1, :], needs no rdim name and
             # stays one block. The loop probes for the segments of a pointwise
             # axis as any loop does (HelionKernel.pointwise_segments()).
             looped_kwargs = {**kernel_kwargs, "override_persistent_reduction": False}
@@ -662,18 +662,34 @@ class HelionScheduling(SIMDScheduling):
     def rolls_factory_rdim(kernel: HelionKernel, masked: bool, late_reads: int) -> bool:
         """Whether the persistent `kernel`, whose rdim past UNROLLED_RDIM_MAX
         no input names, stays one block: it loads a tensor along the rdim
-        (HelionKernel.rdim_reads), its factory's dim is no power of two,
-        which Helion names by a reduction dim of its own
+        (HelionKernel.rdim_reads), stock Inductor compiles the kernel
+        persistent as well (HelionKernel.stock_persistent(): its multi_kernel
+        bound, inner rdims of up to 16384), and the backend runs that block
+        faster than the loop (Backend.prefers_persistent_padded_reduction(),
+        given whether the kernel has `masked` parts and how many tensors it
+        reads along the rdim only after its reductions, `late_reads`
+        (late_reads()): CuTe measured its own bound, with masked parts too,
+        but keeps the default for a kernel with a late read; the default,
+        which the other backends keep, is a padded block of at most 2048 and a
+        loop for masked parts and for a power of two). A factory's dim of no
+        power of two is a reduction dim of its own
         (CompileEnvironment.padded_extent_dim()) that Config.reduction_loops
-        rolls, stock Inductor compiles the kernel persistent as well
-        (HelionKernel.stock_persistent(): its multi_kernel bound, inner rdims
-        of up to 16384), and the backend runs that block faster than the loop
-        (Backend.prefers_persistent_padded_reduction(), given whether the
-        kernel has `masked` parts and how many tensors it reads along the
-        rdim only after its reductions, `late_reads` (late_reads()): CuTe
-        measured its own bound, with masked parts too, but keeps the default
-        for a kernel with a late read; the default, which the other backends
-        keep, is a padded block of at most 2048 and a loop for masked parts).
+        rolls; a power of two is its own dim, one block whatever the config,
+        as stock's persistent kernel is: DenseNet's BatchNorm over a cat of 16 +
+        160 bf16 channels of 128 images of 8 x 8 (rdim 8192, read through
+        r // 64 and r % 64), the form cdmk's persistent kernel takes, ran 4.29
+        us as one block against 6.91 us looped (GB300, cold full searches).
+        Such a block holds every config's rdim, also one that leaves a thread
+        hundreds of lanes, which the CuTe backend sums in one chain where
+        stock's Triton kernel sums in a tree (KNOWN_GAPS.md's
+        cute-persistent-lane-sums-chain). So a power of two is one block only
+        where the tensors read along it sum exactly within a binade in any
+        order (HelionKernel.rdim_reads_sum_exactly(): bf16 and fp16 inputs);
+        a float32 input keeps the loop, whose block sums and merges are at
+        least as accurate as stock's. The float32 BatchNorm over a cat of the
+        same shape, one block, summed a constant channel 13 float32 spacings
+        off at the default config (32 threads, 256 lanes each), where stock's
+        is exact.
         The BatchNorm in training of an NCHW bf16 [32, 1152, 7, 7], whose rdim
         of 32 runs of 49 the kernel reads through r // 49 and r % 49:
             for tile_x in hl.tile(1152):
@@ -690,13 +706,13 @@ class HelionScheduling(SIMDScheduling):
         # A HelionKernel's extents are constants (supports_tiling()).
         extent = int(kernel.extents["r0_"])
         return (
-            extent & (extent - 1) != 0
             # A reduction of a value broadcast over the rdim, which no load
             # indexes (x.expand(64, 3000).sum(-1)), keeps its loop: one block
             # of it is the Helion form of KNOWN_GAPS.md's
             # reduction-over-a-broadcast-rdim, and none of the kernels this
             # rule was measured on had one.
-            and bool(kernel.rdim_reads)
+            bool(kernel.rdim_reads)
+            and (extent & (extent - 1) != 0 or kernel.rdim_reads_sum_exactly())
             and kernel.stock_persistent()
             and get_backend(helion_config.backend).prefers_persistent_padded_reduction(
                 extent, masked=masked, late_reads=late_reads
