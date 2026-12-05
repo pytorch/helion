@@ -47,6 +47,7 @@ from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessPackageMetadata
+from helion._testing.inductor_cpu import restored_triton_libdevice
 from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
@@ -694,6 +695,147 @@ class InductorBackendTestCase(TestCase):
         self.assertRegex(source, r"part(\d) = part\1 \* torch\.prod\(")
         self.assertRegex(source, r"ws\[2, tile_y, :\] = part2")
         self.assertIn(".sum(dim=0)", self.code)
+
+    def under_emulation(self, fn, *args, backend):
+        """`fn`'s output with Inductor's emulate_precision_casts on: from
+        helion.inductor on Helion's `backend`, or from stock Inductor for
+        backend None, with its Helion kernel sources."""
+        if backend == "cute" and not _has_cute_dsl():
+            self.skipTest("requires CuTeDSL")
+        torch._dynamo.reset()
+        if backend is None:
+            with (
+                config.patch(cuda_backend="triton", emulate_precision_casts=True),
+                restored_triton_libdevice(),
+            ):
+                result = torch.compile(fn, fullgraph=True)(*args)
+            torch._dynamo.reset()
+            return result, []
+        with (
+            config.patch(emulate_precision_casts=True),
+            helion_config.patch(backend=backend),
+            restored_triton_libdevice(),
+        ):
+            result, codes = run_and_get_code(
+                self.torch_compile(fn, fullgraph=True), *args
+            )
+        torch._dynamo.reset()
+        sources = SOURCE_RE.findall("\n".join(codes))
+        self.assertTrue(sources)
+        for source in sources:
+            self.assertIn("fp_contraction=False", source)
+        return result, sources
+
+    @staticmethod
+    def ulps(result, expected):
+        """The distance in units in the last place of each element of
+        `result` from `expected` (equal dtypes), by the ranks of their bit
+        patterns in float order: 0 for equal values and for two NaNs, an
+        infinite distance for one NaN."""
+        bits = torch.finfo(result.dtype).bits
+        ints = {16: torch.int16, 32: torch.int32}[bits]
+
+        def rank(t):
+            i = t.contiguous().view(ints).to(torch.int64)
+            return torch.where(i < 0, -(i + (1 << (bits - 1))), i)
+
+        distance = (rank(result) - rank(expected)).abs().double()
+        nan_r, nan_e = result.isnan(), expected.isnan()
+        distance = torch.where(nan_r & nan_e, 0.0, distance)
+        return torch.where(nan_r ^ nan_e, math.inf, distance)
+
+    def check_emulated_pointwise(self, backend):
+        """Under emulate_precision_casts each element of a bf16 or fp16
+        pointwise chain is eager's bit for bit wherever stock Inductor's is,
+        and otherwise no farther from eager (in ulps) than stock's: each op
+        rounds its result to the dtype (the IR's round trips) and no product
+        contracts into an add (fp_contraction=False). The chains multiply into
+        adds, divide and call exp, tanh, erf (gelu), rsqrt and sigmoid, over
+        normal numbers, zeros of both signs, infinities and NaN."""
+        chains = {
+            "mul_add_sigmoid": lambda x, y: ((x * 2.0 + y) * y).sigmoid() * x,
+            "tanh_exp": lambda x, y: torch.tanh(x) * y + torch.exp(-x * x),
+            "gelu_div": lambda x, y: F.gelu(x) * y - x / (y.abs() + 1),
+            "rsqrt_fma": lambda x, y: torch.rsqrt(x.abs() + 1) * y + x * y,
+        }
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(256, 256, device=DEVICE).to(dtype)
+            y = torch.randn(256, 256, device=DEVICE).to(dtype)
+            x.view(-1)[:6] = torch.tensor(
+                [0.0, -0.0, math.inf, -math.inf, math.nan, 1e-3], dtype=dtype
+            )
+            for name, fn in chains.items():
+                with self.subTest(dtype=dtype, chain=name):
+                    eager = fn(x, y)
+                    stock, _ = self.under_emulation(fn, x, y, backend=None)
+                    helion, _ = self.under_emulation(fn, x, y, backend=backend)
+                    stock_ulps = self.ulps(stock, eager)
+                    helion_ulps = self.ulps(helion, eager)
+                    worse = (helion_ulps > stock_ulps).sum().item()
+                    self.assertEqual(worse, 0, name)
+
+    def check_emulated_batch_invariance(self, backend):
+        """A pointwise graph under the mode computes each element alone: the
+        first 100 of 512 sets of inputs give the same bits on their own."""
+        fn = lambda x, y: torch.tanh(x * y + x) * y  # noqa: E731
+        x = torch.randn(512, 256, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(512, 256, device=DEVICE, dtype=torch.bfloat16)
+        full, _ = self.under_emulation(fn, x, y, backend=backend)
+        part, _ = self.under_emulation(fn, x[:100], y[:100], backend=backend)
+        self.assertEqual(part, full[:100], atol=0, rtol=0)
+
+    def check_emulated_unary_ops(self, backend):
+        """Under the mode, every bf16 and fp16 bit pattern (NaN, infinities
+        and denormals included) through a handful of unary ops: each element
+        is no farther from eager, in ulps, than stock Inductor's with the
+        mode. On H100 CuTe matched eager bit for bit on all of them, where
+        stock's libdevice flushes denormal inputs of tanh, erf and log1p, and
+        Triton matched stock bit for bit; sigmoid computes Triton's form on
+        every backend (fp16: 2 elements 1 ulp off eager)."""
+        ops = {
+            "exp": torch.exp,
+            "tanh": torch.tanh,
+            "erf": torch.erf,
+            "log1p": torch.log1p,
+            "rsqrt": torch.rsqrt,
+            "sigmoid": torch.sigmoid,
+        }
+        bits = torch.arange(-(1 << 15), 1 << 15, dtype=torch.int32, device=DEVICE)
+        for dtype in (torch.bfloat16, torch.float16):
+            x = bits.to(torch.int16).view(dtype)
+            for name, fn in ops.items():
+                with self.subTest(dtype=dtype, op=name):
+                    eager = fn(x)
+                    stock, _ = self.under_emulation(fn, x, backend=None)
+                    helion, _ = self.under_emulation(fn, x, backend=backend)
+                    stock_ulps = self.ulps(stock, eager)
+                    helion_ulps = self.ulps(helion, eager)
+                    worse = (helion_ulps > stock_ulps).sum().item()
+                    self.assertEqual(worse, 0, name)
+
+    def check_emulated_reductions(self, backend):
+        """Reductions under the mode: their sums run in another order than
+        eager's and stock's, so neither is matched bit for bit; their error
+        against a float64 reference is no larger than stock's (by its mean,
+        within an eighth for the order) and within bf16's tolerance of eager.
+        A LayerNorm (var_mean), a softmax (max, sum, division) and a
+        sum of scaled values over r, over bf16."""
+        x = torch.randn(64, 4096, device=DEVICE, dtype=torch.bfloat16) * 4 + 1
+        w = torch.randn(4096, device=DEVICE, dtype=torch.bfloat16)
+        cases = {
+            "layer_norm": lambda x, w: F.layer_norm(x, (4096,), w, None),
+            "softmax": lambda x, w: torch.softmax(x * w, -1),
+            "scaled_sum": lambda x, w: (x * w + x).sum(-1),
+        }
+        for name, fn in cases.items():
+            with self.subTest(case=name):
+                reference = fn(x.double(), w.double())
+                stock, _ = self.under_emulation(fn, x, w, backend=None)
+                helion, _ = self.under_emulation(fn, x, w, backend=backend)
+                self.assertEqual(helion, fn(x, w), atol=2e-2, rtol=2e-2)
+                stock_err = (stock.double() - reference).abs().mean().item()
+                helion_err = (helion.double() - reference).abs().mean().item()
+                self.assertLessEqual(helion_err, stock_err * 1.125, name)
 
 
 @skipIfNotCUDA()
@@ -2422,6 +2564,18 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # Swin's padded softmax as one kernel, compiled and run by the CuTe
         # backend.
         self.check_padded_softmax("cute")
+
+    def test_emulated_pointwise(self):
+        self.check_emulated_pointwise("cute")
+
+    def test_emulated_batch_invariance(self):
+        self.check_emulated_batch_invariance("cute")
+
+    def test_emulated_reductions(self):
+        self.check_emulated_reductions("cute")
+
+    def test_emulated_unary_ops(self):
+        self.check_emulated_unary_ops("cute")
 
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
@@ -4300,6 +4454,18 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # Swin's padded softmax as one kernel, compiled and run by the
         # Triton backend.
         self.check_padded_softmax("triton")
+
+    def test_emulated_pointwise(self):
+        self.check_emulated_pointwise("triton")
+
+    def test_emulated_batch_invariance(self):
+        self.check_emulated_batch_invariance("triton")
+
+    def test_emulated_reductions(self):
+        self.check_emulated_reductions("triton")
+
+    def test_emulated_unary_ops(self):
+        self.check_emulated_unary_ops("triton")
 
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by

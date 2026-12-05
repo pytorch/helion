@@ -9850,6 +9850,44 @@ def test_a_port_counts_only_while_its_autotune_record_holds_the_timed_kernels(
     assert every["kernels"] == 7 and every["triton_vs_inductor_kernels"] == 2
 
 
+def test_a_forced_compile_policy_goes_over_every_points_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``bench.py --compile-policy inductor.emulate_precision_casts=true``
+    (or $BETTER_BENCHMARK_COMPILE_POLICY, which run.sh's --env can carry):
+    every Inductor compile of every point takes the forced options over the
+    point's own policy, as better-benchmark validates a policy."""
+    assert common.parse_compile_policy("") == {}
+    forced = common.parse_compile_policy(" inductor.emulate_precision_casts=true ")
+    assert forced == {"inductor": {"emulate_precision_casts": True}}
+    for bad in ("emulate_precision_casts=true", "inductor.x", "inductor.x=nope"):
+        with pytest.raises(ValueError):
+            common.parse_compile_policy(bad)
+
+    normalized: list[object] = []
+    harness = types.SimpleNamespace(
+        compile_policy_from_config=lambda config: config.get("compile_policy", {}),
+        normalize_compile_policy=lambda policy, source: (
+            normalized.append(policy) or policy
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "repro_harness", harness)
+    monkeypatch.setattr(common, "bb_path", lambda: None)
+    own = {"inductor": {"emulate_precision_casts": False, "other": 1}}
+    monkeypatch.setattr(
+        common,
+        "shape_configs",
+        lambda repro_id: {"s": {"compile_policy": own}, "t": {}},
+    )
+    assert common.compile_policy("r", "s") == own
+    monkeypatch.setattr(common, "FORCED_COMPILE_POLICY", forced)
+    assert common.compile_policy("r", "s") == {
+        "inductor": {"emulate_precision_casts": True, "other": 1}
+    }
+    assert common.compile_policy("r", "t") == forced
+    assert len(normalized) == 2
+
+
 def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

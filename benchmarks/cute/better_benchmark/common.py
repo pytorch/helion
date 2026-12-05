@@ -557,11 +557,46 @@ def input_bytes(inputs: Sequence[Any]) -> int:
     return sum(input_storages(inputs).values())
 
 
+# The compile policy every point takes over its own (``bench.py
+# --compile-policy``): {"inductor": {"emulate_precision_casts": True}} compiles
+# every Inductor implementation of every point, stock and helion.inductor, the
+# way the points whose shapes.json carries that policy are compiled.
+FORCED_COMPILE_POLICY: dict[str, Any] = {}
+# What ``bench.py --compile-policy`` defaults to: run.sh's ``--env`` carries no
+# spaces or quotes, so the same ``section.option=value`` form.
+COMPILE_POLICY_ENV = "BETTER_BENCHMARK_COMPILE_POLICY"
+
+
+def parse_compile_policy(spec: str) -> dict[str, Any]:
+    """``section.option=value[,section.option=value...]`` as a compile policy,
+    each value a JSON literal: ``inductor.emulate_precision_casts=true`` is
+    {"inductor": {"emulate_precision_casts": True}}; empty is none."""
+    policy: dict[str, Any] = {}
+    for item in filter(None, (part.strip() for part in spec.split(","))):
+        key, sep, value = item.partition("=")
+        section, dot, option = key.partition(".")
+        if not (sep and dot and section and option):
+            raise ValueError(f"not section.option=value: {item!r}")
+        policy.setdefault(section, {})[option] = json.loads(value)
+    return policy
+
+
 def compile_policy(repro_id: str, shape: str) -> dict[str, Any]:
+    """The point's compile policy (its shapes.json entry), with
+    ``FORCED_COMPILE_POLICY`` over it, as better-benchmark validates one."""
     bb_path()
     import repro_harness  # pyrefly: ignore [missing-import]
 
-    return repro_harness.compile_policy_from_config(shape_configs(repro_id)[shape])
+    policy = repro_harness.compile_policy_from_config(shape_configs(repro_id)[shape])
+    if not FORCED_COMPILE_POLICY:
+        return policy
+    merged = {
+        section: {**policy.get(section, {}), **options}
+        for section, options in FORCED_COMPILE_POLICY.items()
+    }
+    return repro_harness.normalize_compile_policy(
+        {**policy, **merged}, source="forced compile policy"
+    )
 
 
 def inductor_options(impl: str) -> dict[str, Any]:

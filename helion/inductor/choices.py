@@ -1361,6 +1361,10 @@ class HelionChoices(InductorChoices):
             config.native_matmul
             and python_wrapper()
             and not numerics_modes()
+            # Under emulate_precision_casts the product is cuBLAS's (eager's
+            # own mm), as with stock Inductor, whose native matmul is off:
+            # a dot would sum K in another order.
+            and not inductor_config.emulate_precision_casts
             and mat1.get_dtype() in MATMUL_DTYPES
             and static_layout(mat1)
             and static_layout(mat2)
