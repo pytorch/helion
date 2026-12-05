@@ -1476,7 +1476,8 @@ def _uses_pdl(body: Sequence[ast.stmt]) -> bool:
 def _without_entry_release(body: list[ast.stmt]) -> list[ast.stmt]:
     """``body`` without the generic early release of the dependents: the
     plain ``griddepcontrol_launch_dependents()`` after the kernel's wait
-    (``cute_pdl_release`` entry) or the last-wave guard around it.  The
+    (``cute_pdl_release`` entry) or ahead of it (``launch``), or the
+    last-wave guard around it.  The
     ring releases after its last MMA instead (as the warp_mma family does):
     released at entry, the dependents' CTAs take the slots the ring's CTAs
     leave free and the kernel reads 55 us instead of 46 on gather_gemv

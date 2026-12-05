@@ -1602,6 +1602,13 @@ class ConfigSpec:
         # captured graph (``autotune_benchmark_input_banks`` above one), the
         # regime that observes it. Elsewhere searched configs keep the default.
         self.cute_pdl_capture_overlap_searched: bool = False
+        # Whether the kernel's searches behind a benchmark prelude time their
+        # candidates in back-to-back cycles of the prelude's work and the
+        # candidate (``autotune_prelude_regime="cycle"``), the one benchmark
+        # that sees what a candidate does to the launch of the kernel its
+        # sequence runs next.  Set from the kernel's settings when it binds,
+        # so a backend can shape the search space by it at bind.
+        self.timed_in_sequence_cycles: bool = False
         # Whether the search samples the range skew of that kernel's balanced
         # work partition: the same regime, whose back-to-back launches of
         # several input banks resolve an effect of a few tenths of a percent.

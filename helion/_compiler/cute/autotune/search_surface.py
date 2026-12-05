@@ -223,6 +223,7 @@ from ..warp_carry_packet import warp_carry_tile
 from ..warp_row_dot_spec import row_dot_geometry
 from ..warp_row_unroll import unrolled_row_geometry
 from .config_generation_ext import CuteConfigGenerationExtension
+from .config_generation_ext import launch_release_measured
 from .config_keys import COMPACT_ROWS_KEY
 from .config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
 from .config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
@@ -3082,6 +3083,33 @@ def _hold_proposed_capture_policy(
         )
         if was != now
     )
+
+
+def _hold_proposed_launch_release(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> tuple[str, ...]:
+    """Give ``config``, a normalized proposal that reaches a search under
+    ``overrides`` from outside its flat fields
+    (``ConfigSpec.search_proposal``), the release placement that search
+    keeps, in place, and name the option if this changed it.
+
+    A candidate decoded from a flat config reads ``launch`` as ``auto`` in
+    a search that cannot rank it (``launch_release_measured``,
+    ``CuteConfigGenerationExtension.repair_flat_config``).  A proposal, the
+    configs of an LLM's reply, is decoded from no flat config, so the same
+    step is applied here.  An override of ``cute_pdl_release`` is left to
+    the search, which layers it over the proposal afterwards, as over every
+    candidate."""
+    if (
+        config.get("cute_pdl_release") != "launch"
+        or "cute_pdl_release" in overrides
+        or launch_release_measured(config_spec)
+    ):
+        return ()
+    config["cute_pdl_release"] = CUTE_PDL_RELEASE_DEFAULT
+    return ("cute_pdl_release",)
 
 
 def _capture_policy_overrides(overrides: Mapping[str, object]) -> dict[str, object]:
@@ -6452,6 +6480,21 @@ def normalize_finalize(
     )
 
 
+def launch_release_observed(config_spec: ConfigSpec) -> bool:
+    """Whether the kernel's searches time their candidates in back-to-back
+    cycles behind a benchmark prelude, the only benchmark that sees what
+    ``cute_pdl_release="launch"`` changes (``pdl_fields``): the kernel's
+    settings name that regime, which the sequence harnesses give a kernel
+    they mean to time behind its predecessor
+    (``ConfigSpec.timed_in_sequence_cycles``); a search of it that runs
+    with no prelude reads ``launch`` as ``auto``
+    (``config_generation_ext.launch_release_measured``).
+    The question is answered at bind, so the search space is the one the
+    bind's compiler coverage groups recorded
+    (``ConfigSpec.register_compiler_coverage_group``)."""
+    return config_spec.timed_in_sequence_cycles
+
+
 def pdl_fields(
     config_spec: ConfigSpec,
     fields: dict[str, BlockIdSequence[Any] | ConfigSpecFragment],
@@ -6469,16 +6512,35 @@ def pdl_fields(
     kernel runs (their CTAs sit resident at their own wait), ``exit``
     after the body's last statement, ``none`` leaves the implicit trigger
     at grid completion, ``last_wave`` releases at entry in the last wave's
-    CTAs only (plain entry for a one-wave grid).  Inert when ``cute_pdl``
-    is off (the default value is then normalized away).  The search
-    leaves the placement at ``auto``: a kernel whose back-to-back calls
-    are separated by a plain launch (the zero fill of an output) cannot
-    observe its own placement in isolation, so a searched placement is a
-    coin flip there, while the kernel's dependent in the real call
+    CTAs only (plain entry for a one-wave grid), ``launch`` right ahead of
+    the wait (``passes.pdl._pdl_release_placement``).  Inert when
+    ``cute_pdl`` is off (the default value is then normalized away).  The
+    search leaves the placement at ``auto``: a kernel whose back-to-back
+    calls are separated by a plain launch (the zero fill of an output)
+    cannot observe its own placement in isolation, so a searched placement
+    is a coin flip there, while the kernel's dependent in the real call
     sequence pays for a non-releasing pick (mamba2_ssd backward: dqkg
     alone reads 3.66 us under every placement; the sequence reads 11.2 us
     per call with dqkg at ``none`` and 10.3 at ``entry``).  The explicit
     values stay valid for pins, seeds and users.
+
+    The exception is ``launch`` for a kernel whose searches time their
+    candidates behind a prelude in back-to-back cycles of the prelude's
+    work and the candidate (``autotune_prelude_regime="cycle"``, which the
+    sequence harnesses give a kernel they mean to time behind its
+    predecessor; ``launch_release_observed``).  There the next cycle's work launches
+    behind the candidate as the sequence's next kernel does, so the search
+    reads what ``launch`` changes: the work's launch and prologue overlap
+    the candidate's predecessor instead of waiting for it (a 64-CTA row-max
+    fold behind a 4096 x 128256 x 4096 GEMM: 2126 us a call against 2166
+    at ``entry``), and a chain of releases ahead of their waits parks the
+    CTAs of every later kernel (32 back-to-back 128-CTA row sums: 3.21 us
+    a call against 2.05 at ``entry``).  Every other search leaves
+    ``launch`` out, which no isolated timing can rank: a kernel such a
+    harness gives the setting but then tunes alone (no prelude could be
+    built, or the provider refused it) reads ``launch`` as ``auto`` in its
+    candidates and in the proposals it admits
+    (``config_generation_ext.launch_release_measured``).
 
     The dependent-launch policy of a proved paired kernel (the capture
     contract: ``cute_pdl``, capture overlap and its ``loader_tail`` release)
@@ -6521,13 +6583,16 @@ def pdl_fields(
         fields["cute_pdl_capture_overlap"] = EnumFragment(
             (False, True), search_choices=(False, True) if observed else (False,)
         )
+    release_choices: tuple[object, ...] = (CUTE_PDL_RELEASE_DEFAULT,)
+    if observed:
+        release_choices = (
+            CUTE_PDL_RELEASE_DEFAULT,
+            CUTE_PDL_CAPTURE_DEFAULT["cute_pdl_release"],
+        )
+    elif searched and launch_release_observed(config_spec):
+        release_choices = (CUTE_PDL_RELEASE_DEFAULT, "launch")
     fields["cute_pdl_release"] = EnumFragment(
-        CUTE_PDL_RELEASE_CHOICES,
-        search_choices=(
-            (CUTE_PDL_RELEASE_DEFAULT, CUTE_PDL_CAPTURE_DEFAULT["cute_pdl_release"])
-            if observed
-            else (CUTE_PDL_RELEASE_DEFAULT,)
-        ),
+        CUTE_PDL_RELEASE_CHOICES, search_choices=release_choices
     )
     # Pad the kernel's shared memory to one wave's density so an early
     # launch cannot pack its CTAs onto the SMs its primary left idle
@@ -8378,7 +8443,11 @@ class CuteSearchSurface(BackendSearchSurface):
         returned = surface.repair_search_proposal(
             config_spec.tcgen05, config, overrides
         )
-        return returned + _hold_proposed_capture_policy(config_spec, config, overrides)
+        return (
+            returned
+            + _hold_proposed_capture_policy(config_spec, config, overrides)
+            + _hold_proposed_launch_release(config_spec, config, overrides)
+        )
 
     def prepare_config_generation_overrides(
         self, config_spec: ConfigSpec, overrides: Mapping[str, object] | None

@@ -85,6 +85,9 @@ from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
+from .reduce_call import GROUPED_SHARED_REDUCES
+from .reduce_call import ReduceScope
+from .reduce_call import int_keyword
 from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
@@ -394,6 +397,59 @@ def _reject_dropped_root_threads(
             f"launch block {tuple(dims)} drops threads of a root tile that "
             f"reads {live} threads on axis {axis}",
         )
+
+
+def _reject_launch_unfit_for_shared_reductions(
+    statements: Sequence[ast.AST], dims: Sequence[int]
+) -> None:
+    """Refuse a launch that does not run whole groups of a shared reduction.
+
+    The shared grouped reductions (``GROUPED_SHARED_REDUCES`` and the shared
+    tree) fold groups of ``group_span`` lanes of the flattened CTA thread id:
+    each warp of a group leaves a partial in shared memory and the group's
+    first lanes fold all ``group_span // 32`` of them, in scratch sized for
+    ``group_count`` groups.
+
+    - A thread count that is not a whole number of groups leaves the last
+      group short: its first lanes fold partials no thread wrote.
+      ``finalize_reduce_groups`` trims ``group_count`` to the groups a launch
+      forms, but only whole ones (``_launched_groups``).
+    - More threads than ``group_count`` groups hold write past the scratch.
+
+    The silent-truncation check of ``launcher_args`` refuses a launch that
+    drops threads the code reads only in kernels without an MMA, so in a
+    kernel with several roots one root's ``cute.gemm`` lifted it from a
+    sibling root's K-split dot: two roots asking for ``16 x 16 x 16``
+    threads launched ``block=(16, 16, 1)``, 256 threads, for a fold over
+    4096 lanes.
+    """
+    threads = functools.reduce(operator.mul, dims, 1)
+    shared = GROUPED_SHARED_REDUCES | {ReduceScope.SHARED_TREE.value}
+    for statement in statements:
+        for node in ast.walk(statement):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in shared
+            ):
+                continue
+            span = int_keyword(node, "group_span")
+            if span is None or span <= 0:
+                continue
+            if threads % span:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"a shared cross-warp reduction folds groups of {span} lanes "
+                    f"but the launch block {tuple(dims)} runs {threads} threads",
+                )
+            groups = int_keyword(node, "group_count")
+            if groups is not None and threads > span * groups:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"a shared cross-warp reduction folds {groups} groups of "
+                    f"{span} lanes but the launch block {tuple(dims)} runs "
+                    f"{threads} threads",
+                )
 
 
 def _reject_multi_root_reduction_surplus(
@@ -1607,7 +1663,12 @@ class CuteBackend(Backend):
         ``loader_tail_release_rendered``) it ranks with the generic early
         release, which the same config renders past one wave.  A config
         without the knob ranks 2, and is rendered only for the store policy
-        below.
+        below.  So does a config that releases ahead of its wait
+        (``cute_pdl_release="launch"``): only a search timed in back-to-back
+        cycles of its sequence sees what that release changes, a gain behind
+        a large kernel or a cascade of parked CTAs behind a chain of small
+        ones, and there it wins outright when it gains; a search that cannot
+        tell it apart from a release after the wait keeps the latter.
 
         Behind all of these come the kernels that flush a packet with the
         streaming store policy (``cute_store_policy='streaming'``,
@@ -1642,7 +1703,7 @@ class CuteBackend(Backend):
             return 2
         rendered = source()
         rank = 2
-        if releasing:
+        if releasing and config.config.get("cute_pdl_release") != "launch":
             if generic_release_rendered(rendered):
                 rank = 0 if spread_rendered(rendered) else 1
             elif loader_tail_release_rendered(rendered):
@@ -5871,6 +5932,18 @@ class CuteBackend(Backend):
                             ),
                         )
 
+        if (
+            tcgen05_compact_dims is None
+            and not specialized_root_tcgen05
+            and not symbolic_axes
+        ):
+            # Unlike the check above, this one holds with an MMA as well: a
+            # shared fold's lanes are SIMT threads whatever else the kernel
+            # runs.  An argument-sized axis keeps a one in ``dims`` until the
+            # launch substitutes its extent, so its thread count is unknown.
+            _reject_launch_unfit_for_shared_reductions(
+                [*device_function.preamble, *device_function.body], dims
+            )
         if (
             len(device_ir.grid_block_ids) > 1
             and tcgen05_compact_dims is None

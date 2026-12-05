@@ -15,10 +15,23 @@ runtime (``passes.pdl._implicit_pdl_release``); a paired attention launch
 of one unit per CTA on a static grid keeps ``entry`` past one wave, where
 each CTA holds an SM for its whole life and the last wave's guard would
 only wait for the first CTAs in particular
-(``passes.pdl._entry_release_past_one_wave``).  The placement follows
-the grid, so the search leaves it at ``auto`` (the proved paired kernel
-aside, below); the explicit values serve
-pins, seeds and users. Proved paired capture overlap can request
+(``passes.pdl._entry_release_past_one_wave``).  ``launch`` releases
+right ahead of the kernel's own wait, so the dependents launch once this
+grid's CTAs are all resident, even while its own primary still runs: a
+small kernel between two large ones then lets the next large kernel's
+launch and prologue overlap the first one's last wave, which ``entry``
+holds back until that kernel completes.  On a chain of small kernels that
+all release that way the dependents' dependents launch too, a cascade of
+parked CTAs (32 back-to-back row-max folds of 64 CTAs on a GB300: 3.13 us a
+call against 2.37 with ``entry``), so no default takes it.  It is a
+generic-path placement (``passes.pdl._pdl_release_placement``; the paged
+attention schedule takes ``entry`` for it, the tcgen05 entry-wait path
+too).  The placement follows the grid, so the search leaves it at
+``auto`` (the proved paired kernel aside, below) except where its
+benchmark sees what ``launch`` changes, the next kernel's launch: a search
+timed in back-to-back cycles behind the kernel its sequence runs before
+it samples ``launch`` too (``search_surface.pdl_fields``); the explicit
+values serve pins, seeds and users. Proved paired capture overlap can request
 ``loader_tail``: while the launch is known to fit in one wave the audited
 loader releases four logical pages before its end, with an unconditional
 release after the loop for short/empty ranges
@@ -47,7 +60,8 @@ The tcgen05 GEMM kernels, whose lowering waits in
 its warp roles and releases after the MMA warp's last MMA, take the same
 placements: ``entry`` and ``last_wave`` add the (guarded) release right
 after each of those waits, ``exit`` and ``none`` keep the late release
-alone (``passes.pdl._tcgen05_early_pdl_release``).  The choices live
+alone, and ``launch`` adds the release as ``entry`` does
+(``passes.pdl._tcgen05_early_pdl_release``).  The choices live
 here, a leaf module, because both the config spec (the fragment and
 normalization) and the device-function codegen read them.
 
@@ -93,6 +107,7 @@ CUTE_PDL_RELEASE_CHOICES: tuple[str, ...] = (
     "exit",
     "last_wave",
     "loader_tail",
+    "launch",
 )
 CUTE_PDL_RELEASE_DEFAULT = CUTE_PDL_RELEASE_CHOICES[0]
 # The releases a launch with the capture contract can use.  ``last_wave`` is
@@ -406,12 +421,14 @@ def loader_tail_release_rendered(source: str) -> bool:
 
 def generic_release_rendered(source: str) -> bool:
     """Whether the generated module ``source`` renders the generic early
-    release of ``cute_pdl_release`` (``entry``, or ``last_wave``'s guard).
+    release of ``cute_pdl_release`` (``entry``, ``last_wave``'s guard, or
+    ``launch``).
 
     The generic path places its release as a top-level statement of the
     kernel body right after the top-level ``griddepcontrol_wait`` (``entry``;
     ``last_wave`` puts the CTA index assignment and the guard whose only
-    statement is the release there).  The families that own their dependent
+    statement is the release there), or right before it (``launch``, below
+    any allocation the passes hoist above both).  The families that own their dependent
     launch (tcgen05, warp-MMA, collective, block-scaled) release under their
     own role predicates or after their last MMA, and a kernel on the generic
     path with ``none`` or ``exit`` releases nowhere early.  A tcgen05 kernel
@@ -443,11 +460,12 @@ def generic_release_rendered(source: str) -> bool:
             continue
         index = waits[0]
         if index > 0:
-            # The late wait behind this kernel's fill kernels: the entry
-            # release (plain, or ``last_wave``'s CTA index and guard) leads
-            # the body, the wait precedes the first touch of a filled tensor.
+            # ``launch``'s release right ahead of the wait, or the late wait
+            # behind this kernel's fill kernels: the entry release (plain, or
+            # ``last_wave``'s CTA index and guard) leads the body, the wait
+            # precedes the first touch of a filled tensor.
             leading = kernel.body[:2]
-            if _is_release(kernel.body[0]):
+            if _is_release(kernel.body[0]) or _is_release(kernel.body[index - 1]):
                 return True
             if (
                 len(leading) == 2

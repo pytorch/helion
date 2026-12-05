@@ -62,6 +62,28 @@ def smem_ab_alloc_stmts(
     ]
 
 
+def mma_tile_contains_thread_expr(plan: Tcgen05PipelinePlan) -> str:
+    """Whether this thread's ``(m_local, n_local)`` lies in the MMA's ``bm x bn`` tile.
+
+    A kernel with several roots launches one block, sized for the root that
+    needs the most threads, so a root with a smaller tile runs with threads
+    past it. In a two-root kernel whose other root takes four threads in y,
+    a ``bm = 8, bn = 2`` tile runs ``n_local`` 0..3: without this guard the
+    threads at 2 and 3 write rows 2 and 3 of the two-row ``sB``, past its end,
+    and their ``get_slice(m_local + n_local * bm)`` (16..31 of the 16-thread
+    tiled MMA) aliases the slices of threads in the tile, so the write-back
+    ``smem_c[(0, 2)]`` lands on ``smem_c[(1, 0)]`` with a sum taken from
+    those rows. The result is wrong elements; with enough threads past the
+    tile, the stores also leave the CTA's shared memory. Only threads in the
+    tile stage the operands, run the MMA and write ``smem_c``; the warp path
+    reads its result through the same guard (``result_read_stmt``).
+    """
+    return (
+        f"({plan.m_local}) < cutlass.Int32({plan.bm}) "
+        f"and ({plan.n_local}) < cutlass.Int32({plan.bn})"
+    )
+
+
 def universal_acc_init_stmt(plan: Tcgen05PipelinePlan) -> ast.stmt:
     """Zero, or seed from ``acc_expr``, the universal accumulator on the first K step."""
     if plan.acc_expr is None:
@@ -112,7 +134,8 @@ def universal_smem_load_stmts(
     """
     return [
         statement_from_string(
-            f"if {plan.n_physical} == cutlass.Int32(0):\n"
+            f"if {plan.n_physical} == cutlass.Int32(0) "
+            f"and ({plan.m_local}) < cutlass.Int32({plan.bm}):\n"
             f"    for _k in range({plan.bk}):\n"
             f"        _gk = {plan.k_offset_var} + cutlass.Int32(_k)\n"
             f"        {smem_a}[{plan.m_local}, cutlass.Int32(_k)] = ("
@@ -122,7 +145,8 @@ def universal_smem_load_stmts(
             f"else {plan.input_dtype_str}(0.0))"
         ),
         statement_from_string(
-            f"if {plan.m_physical} == cutlass.Int32(0):\n"
+            f"if {plan.m_physical} == cutlass.Int32(0) "
+            f"and ({plan.n_local}) < cutlass.Int32({plan.bn}):\n"
             f"    for _k in range({plan.bk}):\n"
             f"        _gk = {plan.k_offset_var} + cutlass.Int32(_k)\n"
             f"        {smem_b}[{plan.n_local}, cutlass.Int32(_k)] = ("
@@ -160,24 +184,17 @@ def universal_gemm_stmts(
     barrier of its own; tcgen05 uses its pipeline/mbarrier protocol.
     """
     return [
-        statement_from_string(f"{tAsA} = {plan.thr_mma}.partition_A({smem_a})"),
-        statement_from_string(f"{tBsB} = {plan.thr_mma}.partition_B({smem_b})"),
         statement_from_string(
-            f"{rA} = cute.make_fragment_like({tAsA}, {plan.acc_dtype_str})"
-        ),
-        statement_from_string(
-            f"{rB} = cute.make_fragment_like({tBsB}, {plan.acc_dtype_str})"
-        ),
-        statement_from_string(
-            f"for _mma_i in range(cute.size({rA})):\n"
-            f"    {rA}[_mma_i] = {plan.acc_dtype_str}({tAsA}[_mma_i])"
-        ),
-        statement_from_string(
-            f"for _mma_i in range(cute.size({rB})):\n"
-            f"    {rB}[_mma_i] = {plan.acc_dtype_str}({tBsB}[_mma_i])"
-        ),
-        statement_from_string(
-            f"cute.gemm({plan.tiled_mma}, {plan.acc_frag}, {rA}, {rB}, {plan.acc_frag})"
+            f"if {mma_tile_contains_thread_expr(plan)}:\n"
+            f"    {tAsA} = {plan.thr_mma}.partition_A({smem_a})\n"
+            f"    {tBsB} = {plan.thr_mma}.partition_B({smem_b})\n"
+            f"    {rA} = cute.make_fragment_like({tAsA}, {plan.acc_dtype_str})\n"
+            f"    {rB} = cute.make_fragment_like({tBsB}, {plan.acc_dtype_str})\n"
+            f"    for _mma_i in range(cute.size({rA})):\n"
+            f"        {rA}[_mma_i] = {plan.acc_dtype_str}({tAsA}[_mma_i])\n"
+            f"    for _mma_i in range(cute.size({rB})):\n"
+            f"        {rB}[_mma_i] = {plan.acc_dtype_str}({tBsB}[_mma_i])\n"
+            f"    cute.gemm({plan.tiled_mma}, {plan.acc_frag}, {rA}, {rB}, {plan.acc_frag})"
         ),
         statement_from_string("cute.arch.sync_threads()"),
     ]
@@ -257,10 +274,11 @@ def universal_suffix_stmts(
 ) -> list[ast.stmt]:
     """Write the universal accumulator fragment to ``smem_c`` after the K loop."""
     return [
-        statement_from_string(f"{tCsC} = {plan.thr_mma}.partition_C({smem_c})"),
         statement_from_string(
-            f"for _mma_i in range(cute.size({tCsC})):\n"
-            f"    {tCsC}[_mma_i] = {plan.acc_frag}[_mma_i]"
+            f"if {mma_tile_contains_thread_expr(plan)}:\n"
+            f"    {tCsC} = {plan.thr_mma}.partition_C({smem_c})\n"
+            f"    for _mma_i in range(cute.size({tCsC})):\n"
+            f"        {tCsC}[_mma_i] = {plan.acc_frag}[_mma_i]"
         ),
     ]
 
@@ -283,7 +301,12 @@ def warp_suffix_stmts(
 def result_read_stmt(
     plan: Tcgen05PipelinePlan, *, result_var: str, smem_c: str
 ) -> ast.stmt:
-    """Each thread reads its own (m, n) element of the finished tile from ``smem_c``."""
+    """Each thread reads its own (m, n) element of the finished tile from ``smem_c``.
+
+    A thread outside the ``bm x bn`` tile (``mma_tile_contains_thread_expr``)
+    reads nothing: its element lies past ``smem_c``, and its stores are masked.
+    """
     return statement_from_string(
-        f"{result_var} = {smem_c}[{plan.m_local}, {plan.n_local}]"
+        f"{result_var} = ({smem_c}[{plan.m_local}, {plan.n_local}] "
+        f"if {mma_tile_contains_thread_expr(plan)} else {plan.acc_dtype_str}(0.0))"
     )

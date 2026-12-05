@@ -968,6 +968,9 @@ class CompileEnvironment:
             num_sm=_num_sm,
             log_restrictions_verbose=settings.autotune_log_search_space_verbose,
         )
+        self.config_spec.timed_in_sequence_cycles = (
+            settings.autotune_prelude_regime == "cycle"
+        )
         # Correctness facts registered by compiler heuristics can depend on
         # dynamic runtime inputs even when seed generation is disabled or later
         # found ineligible. Bound-kernel caching consumes this set separately
