@@ -29,6 +29,7 @@ import torch
 from torch.utils._cpp_embed_headers import _embed_headers
 
 from ... import exc
+from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from .lane_fold import MSL_SCALAR_BYTES
 from .metal_launcher import DEFAULT_BLOCK_DIMS
 from .metal_launcher import check_grid
@@ -281,8 +282,12 @@ class MetalLaunch:
         ``MLX_MAX_CONSTANT_ARRAY_SIZE`` elements that the kernel reads
         through a ``device`` pointer (``MSLKernel.device_views``: MPP views
         and the loads that cast a buffer to one), since MLX binds such an
-        input in ``constant`` memory; and a grid of more than ``MAX_GRID_X``
-        threadgroups along x, which :meth:`_MetalKernel.launch` refuses too.
+        input in ``constant`` memory; more buffers than Metal's
+        ``MAX_DIRECT_BUFFER_SLOTS``, counting the ``<input>_shape``
+        arguments MLX binds for the sizes read at run time, but not the
+        runtime scalars, which the header bakes or the source computes from
+        those shapes; and a grid of more than ``MAX_GRID_X`` threadgroups
+        along x, which :meth:`_MetalKernel.launch` refuses too.
 
         A launch of ``hl.barrier()`` phases (``ticketed_phases.py``) runs
         under MLX as under Helion, however many threadgroups the GPU keeps
@@ -424,6 +429,24 @@ class MetalLaunch:
                 "",
             ]
         )
+        # MLX binds each buffer and, after an input of rank 1 or more, each
+        # of its ``_shape``, ``_strides`` and ``_ndim`` that the source
+        # names (a substring search): the sizes read at run time.  It binds
+        # no runtime scalar: the header bakes it or the source computes it
+        # from those shapes.
+        slots = len(buffers) + sum(
+            f"{mlx_name}{suffix}" in source
+            for mlx_name, rank in ranks.items()
+            if rank
+            for suffix in _MLX_INPUT_SUFFIXES
+        )
+        if slots > MAX_DIRECT_BUFFER_SLOTS:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"MLX export of {self.name!r} requires {slots} direct buffer "
+                f"slots (tensors: {len(buffers)}, shapes: {slots - len(buffers)}), "
+                f"but Metal has {MAX_DIRECT_BUFFER_SLOTS}",
+            )
         header = "\n".join(
             [
                 _inline_c10("\n".join(msl.preamble)),
@@ -517,7 +540,11 @@ def capture_metal_launches(
     persistent kernel captured on CPU tensors takes ``num_sm``.  For MSL
     that will run, capture on MPS tensors, with the ``num_sm`` of the GPU
     that will run it if that is another; CPU tensors suffice to read the
-    code.
+    code.  A launch is captured even where a native launch refuses it
+    (:meth:`_MetalKernel.launch`): a grid too wide, which
+    :meth:`MetalLaunch.to_mlx` refuses too, or a ``source`` that binds more
+    arguments than Metal's 31 buffer slots, which it may still export,
+    since MLX binds no runtime scalar.
 
     A kernel compiled with dynamic shapes runs one code at many sizes, so
     each launch's ``sizes`` gives it at any sizes of its inputs: the host
