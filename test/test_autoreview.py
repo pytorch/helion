@@ -1182,6 +1182,8 @@ def test_a_reviewer_that_dies_at_its_start_is_started_once_more(tmp_path, monkey
     assert codex() == "LGTM"
     assert len(calls) == 2 and calls[0][:-1] == calls[1][:-1]
     (notice,) = notices
+    # The notice's seconds are measured: a busy machine reports "1s".
+    notice = re.sub(r"failed \d+s after", "failed 0s after", notice)
     assert notice == autoreview.START_RETRY_NOTICE.format(
         name="codex", failure="exit status 101", seconds=0, log=log_path
     )
@@ -1213,6 +1215,7 @@ def test_a_reviewer_that_dies_at_its_start_is_started_once_more(tmp_path, monkey
         assert claude() == "LGTM"
         assert len(calls) == 2 and calls[0] == calls[1]
         (notice,) = notices
+        notice = re.sub(r"failed \d+s after", "failed 0s after", notice)
         assert notice.startswith("[claude] failed 0s after its start (")
         assert ("exit status 1" if first else "error result") in notice
     outcomes += [(1, ""), (1, "")]

@@ -46,6 +46,7 @@ from helion._testing import xfailIfPallas
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_fragment_models import _simulate_fragment_warp_reduction
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 
@@ -7474,8 +7475,6 @@ def _bounded_gather_mixed_scan(x: torch.Tensor, unsafe: hl.constexpr):
 @onlyBackends(["cute"])
 class TestCuteGatherWarpScanCPU(TestCase):
     def test_explicit_options_and_wide_generated_model(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         for dtype in (torch.int32, torch.int64):
             for reverse in (False, True):
                 with self.subTest(dtype=dtype, reverse=reverse):
@@ -7612,8 +7611,6 @@ class TestCuteGatherWarpScanCPU(TestCase):
                         )
 
     def test_mixed_phases_execute_and_keep_publication(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         x = (torch.arange(130).reshape(2, 65) % 11 - 5).int()
         with mock_cuda_unavailable(), _target(), forbid_native_compile():
             bound = cpu_bind(_bounded_gather_mixed_scan, (x, False))

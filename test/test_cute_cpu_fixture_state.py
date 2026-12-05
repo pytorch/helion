@@ -8,8 +8,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import helion
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import cuda_metadata_trace
+from helion._utils import triton_is_available
+import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 
@@ -127,3 +131,143 @@ def test_cpu_metadata_fixture_rejects_a_new_initialization() -> None:
     ):
         state[0] = True
     assert torch.get_num_threads() == threads
+
+
+def _keep_above_a_tenth(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.where(x[tile] > 0.1, x[tile], 0.0)
+    return out
+
+
+def _keep_above_zero(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.where(x[tile] > 0, x[tile], 0.0)
+    return out
+
+
+def _store_a_comparison(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = (x[tile] == 1).to(x.dtype)
+    return out
+
+
+def _branch_on_a_sum(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if x[tile].sum() > 0:
+            out[tile] = x[tile] * 2.0
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+def _branch_on_a_sum_above_a_tenth(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if x[tile].sum() > 0.1:
+            out[tile] = x[tile] * 2.0
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+def _branch_on_a_sum_above_an_argument(x: torch.Tensor, p: float) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if x[tile].sum() > p:
+            out[tile] = x[tile] * 2.0
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+def _select_by_a_sum(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.where(x[tile].sum() > 0, x[tile], 0.0)
+    return out
+
+
+def _branch_on_a_maximum(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if x[tile].amax() >= 1:
+            out[tile] = x[tile] * 2.0
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+def _loop_while_a_sum_is_positive(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        value = x[tile]
+        while value.sum() > 0:
+            value = value - 1.0
+        out[tile] = value
+    return out
+
+
+def _remainder_by_a_number(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] % 0.3
+    return out
+
+
+def _fmod_by_a_number(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.fmod(x[tile], 0.3)
+    return out
+
+
+# A kernel, its scalar arguments, and the number that its code holds rounded
+# to the tensor's dtype (None: it holds no such number).
+_OPERATIONS_WITH_A_NUMBER = (
+    (_keep_above_a_tenth, (), 0.1),
+    (_keep_above_zero, (), None),
+    (_store_a_comparison, (), None),
+    (_branch_on_a_sum, (), None),
+    (_branch_on_a_sum_above_a_tenth, (), 0.1),
+    (_branch_on_a_sum_above_an_argument, (0.5,), None),
+    (_select_by_a_sum, (), None),
+    (_branch_on_a_maximum, (), None),
+    (_loop_while_a_sum_is_positive, (), None),
+    (_remainder_by_a_number, (), 0.3),
+    (_fmod_by_a_number, (), 0.3),
+)
+
+
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cpu_metadata_fixture_binds_a_16_bit_tensor_beside_a_number(
+    backend: str, dtype: torch.dtype
+) -> None:
+    # A lowering rounds a Python number beside a float16 or bfloat16 tensor
+    # on the host, ``torch.tensor(number, dtype=dtype).item()``, on the
+    # kernel's device: Inductor's ``promote_constants`` for a comparison,
+    # Helion's ``create_fp16_to_fp32_fallback_lowering`` for a remainder and
+    # ``torch.fmod``.  For this trace's CUDA device, which the process does
+    # not initialize, the item was an unbacked symbol (``zuf0``) and the
+    # kernel did not bind: an elementwise comparison, one of a tile's sum or
+    # maximum, as a value, a branch's condition and a loop's; a remainder
+    # and ``torch.fmod``.  A float argument in the number's place is no such
+    # number, and bound.
+    if backend == "triton" and not triton_is_available():
+        pytest.skip("Triton is not installed")
+    x = torch.linspace(0.5, 9.0, 64).to(dtype)
+    for fn, scalars, number in _OPERATIONS_WITH_A_NUMBER:
+        kernel = helion.kernel(
+            fn, backend=backend, static_shapes=True, autotune_effort="none"
+        )
+        with cpu_target(), cuda_metadata_trace():
+            bound = cpu_bind(kernel, (x, *scalars))
+            code = bound.to_code(bound.config_spec.default_config())
+        assert "zuf" not in code, (fn.__name__, code)
+        if number is not None:
+            rounded = repr(torch.tensor(number, dtype=dtype).item())
+            assert rounded in code, (fn.__name__, rounded, code)

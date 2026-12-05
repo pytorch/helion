@@ -10,6 +10,11 @@ import pytest
 import torch
 
 import helion
+
+# Imported before a test patches ``local_atomic``: a first import inside the
+# patch keeps the patched function in ``fragment_control_flow`` and in
+# ``private_scalar_loops``, which ``fragment_control_flow`` imports.
+from helion._compiler.cute import fragment_control_flow
 from helion._testing import DEVICE
 from helion._testing import LONG_INT_TYPE
 from helion._testing import RefEagerTestBase
@@ -6195,8 +6200,6 @@ class TestFragmentPrivateScalarLoopCPU(unittest.TestCase):
     def test_emitted_owner_and_scratch_initialization_fail_closed(self):
         import ast
         from unittest.mock import patch
-
-        from helion._compiler.cute import fragment_control_flow
 
         original = fragment_control_flow.privatize_scalar_loop
         for mutation in (

@@ -25,9 +25,6 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from test.cute_register_model import execute_register_plan_events
-from test.cute_register_model import gather_registers
-
 import helion
 from helion import exc
 from helion._compiler.autotuner_heuristics import get_heuristics
@@ -56,7 +53,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import tcgen05_target as _target
+from helion._testing.cute_fragment_models import _simulate_network_topk_fragment
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
+from helion._testing.cute_register_model import gather_registers
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
@@ -8492,148 +8491,6 @@ def test_fragment_single_computed_topk_fallback_native(width, k):
         assert torch.equal(indices, expected)
         assert torch.equal(values, torch.where(valid, x, 0.0).gather(-1, expected))
         assert torch.equal(x.view(torch.int32), before.view(torch.int32))
-
-
-def _simulate_network_topk_fragment(source, inputs, outputs, blocks, threads=128):
-    """Execute scalar instructions or ordinary compact-plan tensor operations.
-
-    Encoding, masks, physical row ownership, cyclic slots, payload gathers and
-    shared lifetime also execute the emitted AST. Every compare-exchange and
-    shuffle participates in the model, with no replacement selection oracle.
-    SDK and native tests separately verify compact-plan TensorSSA lowering.
-    """
-    import inspect
-    import math
-
-    from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
-    text = inspect.getsource(_simulate_fragment_warp_reduction)
-    text = text.replace(
-        "        def visit_Call(self, node):\n",
-        "        def visit_Call(self, node):\n"
-        "            if ast.unparse(node.func) == '_cute_execute_register_plan':\n"
-        "                return ast.Yield(ast.Tuple([ast.Tuple(node.args, ast.Load()), ast.Constant(0), ast.Constant('register_plan')], ast.Load()))\n",
-    )
-    text = text.replace(
-        '            if kind == "index":\n',
-        '            if kind == "register_plan":\n'
-        "                peers, count = _execute_register_plan_events(events)\n"
-        "                state.exchanges += count\n"
-        "                events = advance(peers)\n"
-        "                continue\n"
-        '            if kind == "index":\n',
-    )
-    text = text.replace(
-        "min=np.minimum, max=np.maximum",
-        "min=lambda a, b, propagate_nan=False: (np.minimum if propagate_nan else np.fmin)(a, b), "
-        "max=lambda a, b, propagate_nan=False: (np.maximum if propagate_nan else np.fmax)(a, b), "
-        "tanh=np.tanh",
-    )
-    text = text.replace(
-        '"operator": operator,',
-        '"operator": operator, "_bitcast": _bitcast, '
-        '"_cute_gather_registers": _gather_registers,',
-    )
-    text = text.replace(
-        "Float16=np.float16,",
-        "Float16=np.float16, Int16=np.int16, range_constexpr=range,",
-    )
-    text = text.replace(
-        "BFloat16=lambda value: torch.tensor(float(value)).bfloat16().item(),",
-        "BFloat16=_bfloat16,",
-    )
-    text = text.replace(
-        "make_layout=lambda shape: shape,",
-        "make_layout=lambda shape: shape, make_rmem_tensor=lambda shape, dtype: np.empty(shape, dtype=dtype),",
-    )
-    text = text.replace(
-        "assert all(event[1:] == (offset, kind) for event in events)",
-        "assert all(event[2] == kind for event in events)",
-    )
-    text = text.replace(
-        """                assert 0 <= offset < 32
-                peers = [events[offset][0] for lane in range(32)]""",
-        """                assert all(0 <= event[1] < 32 for event in events)
-                peers = [events[event[1]][0] for event in events]""",
-    )
-    text = text.replace(
-        "assert offset in (16, 8, 4, 2, 1)",
-        "assert 0 <= offset < 32 and all(event[1] == offset for event in events)",
-    )
-    text = text.replace(
-        'ast.literal_eval(kwargs["mask"])',
-        'ast.literal_eval(kwargs.get("mask", ast.Constant(0xFFFFFFFF)))',
-    )
-    text = text.replace(
-        'ast.literal_eval(kwargs["mask_and_clamp"])',
-        'ast.literal_eval(kwargs.get("mask_and_clamp", ast.Constant(0 if kind == "up" else 31)))',
-    )
-    text = text.replace(
-        'assert len(node.args) == (2 if kind == "index" else 1)',
-        "assert 1 <= len(node.args) <= 2",
-    )
-    text = text.replace(
-        'offset = node.args[1] if kind == "index" else kwargs["offset"]',
-        'offset = kwargs.get("offset", node.args[1] if len(node.args) == 2 else None)\n            assert offset is not None',
-    )
-    # The scalar model's Pointer is contiguous-only. Keep actual storage strides
-    # and offsets here, exactly as the independent fragment pointer model does.
-    text = text.replace(
-        """            assert 0 <= self.offset < self.tensor.numel()
-            return self.tensor.reshape(-1)[self.offset].item()""",
-        """            storage = self.tensor.as_strided((self.tensor.untyped_storage().nbytes() // self.tensor.element_size(),), (1,), storage_offset=0)
-            offset = self.tensor.storage_offset() + int(self.offset)
-            assert 0 <= offset < storage.numel()
-            value = storage[offset]
-            return value.clone() if value.dtype == torch.bfloat16 else value.item()""",
-    )
-
-    def bfloat16(value):
-        # Tensor casts retain a loaded BF16 NaN's payload and sign.
-        if isinstance(value, torch.Tensor):
-            return value.to(torch.bfloat16)
-        return torch.tensor(float(value), dtype=torch.bfloat16)
-
-    namespace = {
-        "ast": ast,
-        "_bfloat16": bfloat16,
-        "_execute_register_plan_events": execute_register_plan_events,
-        "_gather_registers": gather_registers,
-        "math": math,
-        "torch": torch,
-        "SimpleNamespace": SimpleNamespace,
-        "Counter": __import__("collections").Counter,
-        "itertools": __import__("itertools"),
-    }
-
-    def bitcast(value, dtype):
-        if isinstance(value, torch.Tensor):
-            assert value.dtype == torch.bfloat16 and dtype == np.int16
-            return np.int16(value.view(torch.int16).item())
-        return np.asarray(value).view(dtype)[()]
-
-    class Bitcasts(ast.NodeTransformer):
-        def visit_Call(self, node):
-            node = self.generic_visit(node)
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "bitcast":
-                return ast.copy_location(
-                    ast.Call(
-                        ast.Name("_bitcast", ast.Load()),
-                        [node.func.value, *node.args],
-                        [],
-                    ),
-                    node,
-                )
-            return node
-
-    namespace["_bitcast"] = bitcast
-    exec(compile(text, "<existing-fragment-model-network>", "exec"), namespace)
-    modeled = ast.unparse(
-        ast.fix_missing_locations(Bitcasts().visit(ast.parse(source)))
-    )
-    return namespace["_simulate_fragment_warp_reduction"](
-        modeled, inputs, outputs, blocks, threads, allow_lane_stores=True
-    )
 
 
 @pytest.mark.parametrize(
