@@ -57,6 +57,7 @@ from ..support import split_k_reduction
 from .overrides import HelionOverrides
 from .overrides import HelionPrinter
 from .overrides import number_constant
+from .overrides import rounds_narrow_casts
 from .overrides import upcast_compute_type
 from .sequence import note_call
 from .tiling import REDUCTION_RUNS_MAX
@@ -424,8 +425,12 @@ class HelionCSEProxy(CSEProxy):
             # int64 and back.
             return source
         if not (kernel.rolled and x in kernel.dot_results):
-            value = self._default("to_dtype", (x, dtype), kwargs)
-            if exact_cast(x.dtype, value.dtype):
+            value = self._typed_cast(x, dtype, kwargs)
+            # Where a cast to bf16 or fp16 rounds through that dtype
+            # (rounds_narrow_casts()), int16 to bf16 and back rounds, where
+            # computed in float32 it would not.
+            through = dtype if rounds_narrow_casts() else value.dtype
+            if exact_cast(x.dtype, through):
                 kernel.cast_sources[value.name] = x
             return value
         # A bf16 matmul output saved for backward is rounded between the dot and
@@ -444,11 +449,41 @@ class HelionCSEProxy(CSEProxy):
         # which has no loop: silu(a @ b) would read tmp3 before
         #     tmp3 = tmp2.to(torch.float32)
         with kernel.swap_buffers(kernel.stores, kernel.stores, kernel.stores):
-            value = self._default("to_dtype", (x, dtype), kwargs)
+            value = self._typed_cast(x, dtype, kwargs)
         # So that tmp5 = tmp4.to(torch.float32) follows tmp4 out of the loop.
         kernel.dot_results.add(value)
         # The epilogue then reads value, not out0[tile_y, tile_x] from memory.
         kernel.outer_vars.add(value)
+        return value
+
+    def _typed_cast(
+        self, x: CSEVariable, dtype: torch.dtype, kwargs: dict[str, Any]
+    ) -> CSEVariable:
+        """ops.to_dtype(x, dtype), typed as HelionOverrides.to_dtype() computes
+        it: with compute types in upcast_compute_type(dtype), float32 for bf16
+        and fp16. CSEProxy types a value of the mps device by the rules of
+        Inductor's MPS backend, whose compute type of bf16 is bf16 before
+        PyTorch 2.17: the rounding x.to(torch.bfloat16).to(torch.float32) of
+        emulate_precision_casts would be bf16, and a bitcast of it would
+        reinterpret the float32 value (HelionOverrides.to_dtype_bitcast())."""
+        value: CSEVariable = self._default("to_dtype", (x, dtype), kwargs)
+        if kwargs["use_compute_types"]:
+            value.dtype = upcast_compute_type(dtype)
+        return value
+
+    def to_dtype_bitcast(
+        self, x: CSEVariable, dtype: torch.dtype, src_dtype: torch.dtype
+    ) -> CSEVariable:
+        """ops.to_dtype_bitcast(x, dtype, src_dtype), typed as
+        HelionOverrides.to_dtype_bitcast() computes it: in
+        upcast_compute_type(dtype), which CSEProxy does not give it on the mps
+        device either (_typed_cast()). Typed bf16, the float32 value of
+        x.view(torch.bfloat16) would reach a second bitcast,
+        .view(torch.float16), as 16 bits it need not cast back first."""
+        value: CSEVariable = self._default(
+            "to_dtype_bitcast", (x, dtype, src_dtype), {}
+        )
+        value.dtype = upcast_compute_type(dtype)
         return value
 
 

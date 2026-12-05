@@ -16914,5 +16914,30 @@ class TestMetalMultiRoot(unittest.TestCase):
         torch.testing.assert_close(out_y, y * 0.5, rtol=0, atol=0)
 
 
+@helion.kernel(backend="metal", static_shapes=True, fp_contraction=False)
+def _mul_add_without_contraction(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(a)
+    for tile in hl.tile(a.size(0)):
+        out[tile] = a[tile] * b[tile] + c[tile]
+    return out
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin" and torch.backends.mps.is_available(), "requires MPS"
+)
+class TestMetalFpContraction(unittest.TestCase):
+    def test_contraction_off_rounds_the_product(self) -> None:
+        # (1 + 2**-12)**2 rounds to 1 + 2**-11 in float32: an FMA would keep
+        # its 2**-24 and give 2**-24 instead of 0.
+        a = torch.full((32,), 1 + 2**-12, device=DEVICE)
+        c = torch.full((32,), -(1 + 2**-11), device=DEVICE)
+        config = helion.Config(block_sizes=[32])
+        args = (a, a, c)
+        out = _mul_add_without_contraction.bind(args).compile_config(config)(*args)
+        torch.testing.assert_close(out, torch.zeros_like(a), rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     unittest.main()

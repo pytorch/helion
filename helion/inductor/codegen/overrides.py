@@ -13,6 +13,7 @@ from torch._inductor.utils import TRITON_FLOAT8_DTYPES
 from torch._inductor.utils import upcast_compute_type as inductor_upcast_compute_type
 from torch._inductor.virtualized import V
 
+from .. import config as helion_config
 from ..support import UPCAST_TO_FP32
 
 if TYPE_CHECKING:
@@ -73,6 +74,18 @@ class HelionPrinter(PythonPrinter):
         return self._print_min_max(expr, "maximum")
 
 
+def rounds_narrow_casts() -> bool:
+    """Whether a cast to bf16 or fp16 that computes in float32
+    (use_compute_types) rounds to the narrow dtype before widening back:
+    under emulate_precision_casts on Metal, as stock Inductor's
+    MetalOverrides.to_dtype() rounds every such cast. Triton and CuTe widen
+    without rounding, as stock Triton does (triton_compute_type()): the
+    mode's round trips in the IR round their low-precision pointwise ops,
+    and a cast of a float32 value with no downcast before it stays unrounded
+    (KNOWN_GAPS.md, inductor-compute-cast-skips-emulated-rounding)."""
+    return bool(config.emulate_precision_casts) and helion_config.backend == "metal"
+
+
 class HelionOverrides(OpOverrides):
     """Inductor ops as Helion device code, i.e. torch ops on tiles. The ops that
     are a single torch function are added from TORCH_FUNCTIONS below."""
@@ -106,7 +119,12 @@ class HelionOverrides(OpOverrides):
         use_compute_types: bool = True,
     ) -> CSEVariable | str:
         if use_compute_types:
-            dtype = upcast_compute_type(dtype)
+            compute_dtype = upcast_compute_type(dtype)
+            if rounds_narrow_casts() and compute_dtype != dtype:
+                # Rounded to dtype, as eager's cast rounds, then computed in
+                # compute_dtype.
+                return f"{x}.to({dtype}).to({compute_dtype})"
+            dtype = compute_dtype
         if x.dtype == dtype:
             return x
         is_float = x.dtype is not None and x.dtype.is_floating_point
