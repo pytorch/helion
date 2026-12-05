@@ -1620,20 +1620,25 @@ class CompileEnvironment:
         )
 
     def _tensor_input_storage_owners(
-        self, fake_tensor: torch.Tensor
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[tuple[torch.Tensor, Source], ...]:
         """Trace an exact view to inputs sharing its storage, not disjoint inputs.
 
         This is provenance only. Different fake storages do not establish any
         runtime alias fact. Static/exact layouts retain the traced view/copy
-        decision when a bound kernel is reused.
+        decision when a bound kernel is reused.  ``symbolic_sizes`` admits a
+        symbolically exact view with symbolic sizes (a base-offset proof,
+        which no size enters).
         """
         if (
             not (
                 self.settings.static_shapes
                 or self.tensor_layout_is_symbolically_exact(fake_tensor)
             )
-            or not all(isinstance(value, int) for value in fake_tensor.size())
+            or not (
+                symbolic_sizes
+                or all(isinstance(value, int) for value in fake_tensor.size())
+            )
             or not all(isinstance(value, int) for value in fake_tensor.stride())
         ):
             return ()
@@ -1667,7 +1672,7 @@ class CompileEnvironment:
         return source
 
     def tensor_alignment_owner(
-        self, fake_tensor: torch.Tensor
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[Source, int] | None:
         """The input whose runtime base ``fake_tensor`` starts a fixed number of bytes past.
 
@@ -1678,7 +1683,10 @@ class CompileEnvironment:
         difference is a constant (with dynamic shapes, both offsets may carry
         the input's symbolic storage offset).  The input at the storage's
         start owns the views when there is one.  Layout legality remains a
-        separate proof.
+        separate proof.  ``symbolic_sizes`` also admits a view with symbolic
+        sizes and static strides (a dynamic kernel's ``x.view(m, ...)``):
+        no size enters the base, which only the register-MMA DAG's
+        callers (``cute_tensor_base_is_aligned``) read this way so far.
         """
         source = self.tensor_input_source(fake_tensor)
         if source is not None and _is_supported_tensor_input_source(source):
@@ -1688,7 +1696,10 @@ class CompileEnvironment:
                 self.settings.static_shapes
                 or self.tensor_layout_is_symbolically_exact(fake_tensor)
             )
-            or not all(isinstance(value, int) for value in fake_tensor.size())
+            or not (
+                symbolic_sizes
+                or all(isinstance(value, int) for value in fake_tensor.size())
+            )
             or not all(isinstance(value, int) for value in fake_tensor.stride())
         ):
             return None
@@ -1708,7 +1719,9 @@ class CompileEnvironment:
 
         owners = [
             (candidate, delta, at_storage_start(tensor))
-            for tensor, candidate in self._tensor_input_storage_owners(fake_tensor)
+            for tensor, candidate in self._tensor_input_storage_owners(
+                fake_tensor, symbolic_sizes=symbolic_sizes
+            )
             if (
                 # pyrefly: ignore [unsupported-operation]
                 delta := sympy.expand(byte_offset(fake_tensor) - byte_offset(tensor))

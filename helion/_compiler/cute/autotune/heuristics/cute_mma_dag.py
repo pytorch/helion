@@ -27,6 +27,13 @@ if TYPE_CHECKING:
     from ...cute_mma_dag import CuteMmaDagFacts
 
 
+def _has_runtime_extent(env: CompileEnvironment) -> bool:
+    """Whether the matched program has a root axis of runtime extent
+    (``Axis.dynamic``: a dynamic-shape kernel's M)."""
+    facts = env.config_spec.cute_mma_dag_facts
+    return facts is not None and any(axis.dynamic for axis in facts.axes)
+
+
 class CuteMmaDagHeuristic(AutotunerHeuristic):
     """Admit and seed the warp-level MMA lowering of serial state recurrences.
 
@@ -191,6 +198,25 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         enable_cute_mma_dag_search(env.config_spec, facts)
         if facts.attention is not None:
             return cls.ATTENTION_SPECIALIZATION_FACTS
+        if _has_runtime_extent(env):
+            # Matched at any runtime extent (the matcher reads no size but
+            # the extent's hint, which no rendered program reads).
+            return frozenset()
+        return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
+    def seed_specialization_facts(
+        cls, env: CompileEnvironment
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        if _has_runtime_extent(env):
+            # A runtime extent (a dynamic-shape kernel's M): the seeds rank
+            # tiles at the first binding's size hint, and every config renders
+            # the extent as the runtime size, so one binding serves every size
+            # (exact input metadata would compile a kernel per size).  The
+            # program bakes in only strides every call has (the matcher
+            # declines others: ``_Matcher.match``), and the inputs' alignment
+            # is keyed apart.
+            return cls.CACHE_SPECIALIZATION_FACTS - {"input_tensor_metadata"}
         return cls.CACHE_SPECIALIZATION_FACTS
 
     @classmethod
