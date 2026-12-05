@@ -130,6 +130,7 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
     _lane_span = 0
     _serialized_extent = 0
     _folds = False
+    folds_beside_slices = False
     _position_lanes: dict[int, str] | None = None
     _position_extent = 1
     _position_hosts: dict[int, tuple[int, int]] | None = None
@@ -178,16 +179,17 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
         assert self._lane_var is not None
         block_id = self.block_index
         twins = padded_twins(block_id)
+        env = CompileEnvironment.current()
+        backend = env.backend
+        assert isinstance(backend, MetalBackend)
         others = [
             info.block_id
-            for info in CompileEnvironment.current().block_sizes
+            for info in env.block_sizes
             if info.reduction
             and info.block_id != block_id
             and info.block_id not in twins
         ]
-        if others:
-            # Folds are shown correct only as the kernel's single reduction
-            # dim.  Its padded twins are the same dim and fold with it.
+        if others and not backend.admits_fold_beside_slices(block_id, twins):
             raise exc.BackendUnsupported(
                 "metal",
                 f"reduction over persistent dim {block_id} in a lane loop beside "
@@ -203,6 +205,7 @@ class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStr
                 f"(max {MAX_LANE_COPIES}){budget_note()}",
             )
         self._folds = True
+        self.folds_beside_slices = bool(others)
 
     def codegen_reduction(
         self,

@@ -4513,6 +4513,7 @@ class TestHeuristicRegistry(TestCase):
                 "metal_nax_matmul",
                 "metal_mpp_matmul",
                 "metal_split_reduction",
+                "metal_slice_epilogue",
             ),
         }
         for backend, names in expected.items():

@@ -5996,3 +5996,44 @@ these labelled lines.
   augmented assignment, and through loop and branch bodies, which trace
   copies of their tensors: a redesign of how device code binds names.
 - Pinned by: none.
+
+## metal-repeated-store-loop-unproven-storage
+
+- Area: Metal backend, a device loop that lane placement repeats whole once
+  per lane and that stores to a buffer argument
+  (`helion/_compiler/metal/repeated_loop.py`, `register_repeated_stores`),
+  called with MPS tensors whose storage PyTorch's MPS allocator does not
+  vouch for: any MPS tensor on Torch 2.9 to 2.11, which lack
+  `torch._C._mps_host_alias_storage`, or a foreign `MTLBuffer` that DLPack
+  hands over on later Torch.
+- What is wrong: each lane's pass of the loop stores before the next lane's
+  pass loads, where the tile program loads first, so the loop computes the
+  program only while its stored buffer shares no bytes with the other
+  buffers of its lane loop. The launch (`metal_jit._MetalKernel._msl`)
+  refuses a call that shows such an overlap (views of one storage or of one
+  host allocation), but runs a call whose two distinct MPS handles it can
+  show neither apart nor overlapping (`buffer_overlap._relation` returns
+  None); two such handles over one allocation get the reorder. Inside
+  `for rows in hl.tile(4):`, at `block_sizes=[4, 16], num_threads=[1, 16]`,
+
+  ```python
+  for cols in hl.tile(32):
+      out[rows, cols] = x[rows, cols]
+  ```
+
+  keeps the `cols` loop inside the `rows` lane loop. Rendered on a CPU, a
+  call on shifted views of one tensor is refused, and the same call with
+  that relation forced to None runs.
+- Since: on `main` at `57246ef7` without any check: there such a loop runs
+  on every overlapping call, shifted views of one tensor included (rendered
+  on a CPU). The check that refuses the overlaps a call shows came with
+  "[metal] Prove lane-loop memory effects and parallelize slice epilogues".
+- Why deferred: refusing the pairs a call cannot show apart would refuse
+  every MPS launch of such a config on Torch 2.9 to 2.11, which ran before.
+  A precise fix needs an ownership proof those versions do not offer, or a
+  lane placement that never repeats a store loop over buffer arguments, a
+  change to the placement the CuTe backend shares.
+- Pinned by: `test/test_metal_repeated_loop.py`,
+  `test_launch_refuses_unproven_pairs_only_where_the_schedule_needs_them_apart`;
+  `test/test_metal.py`,
+  `TestMetalLaneLoopReductions.test_store_loop_repeated_per_lane_runs_without_ownership_check`.

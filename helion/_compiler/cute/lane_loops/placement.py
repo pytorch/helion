@@ -1046,14 +1046,39 @@ def _inexact_repeated_loop(
             shared = statement.tensors & other.tensors & pointed
             if not shared:
                 continue
-            reason = _repetition_conflict(
-                dataclasses.replace(statement, index=position, sites=()),
-                other,
-                other_varies,
-                shared,
-            )
-            if reason is not None:
-                return f"{reason} once per {lane_var} from a loop repeated whole"
+            repeated = dataclasses.replace(statement, index=position, sites=())
+            reason = _repetition_conflict(repeated, other, other_varies, shared)
+            if reason is None:
+                continue
+            if (
+                not statement.tensors_written
+                and other.pinned
+                and not other.atomic
+                and not other.fence
+                and scope.repeat_read_proof is not None
+                and _repetition_conflict(
+                    repeated,
+                    dataclasses.replace(other, pinned=False),
+                    other_varies,
+                    shared,
+                )
+                is None
+                and scope.repeat_read_proof(
+                    other.node,
+                    other.tensors_read,
+                    other.tensors_written,
+                    frozenset().union(
+                        *(
+                            _pointer_tensors(s.node, renames) | s.tensors_written
+                            for s in (*everything, *(s for _, s, _ in surrounding))
+                        )
+                    ),
+                )
+            ):
+                # Only the peer's memory summary was refined; its placement,
+                # iteration count, register effects and barriers are unchanged.
+                continue
+            return f"{reason} once per {lane_var} from a loop repeated whole"
     return None
 
 

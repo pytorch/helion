@@ -51,6 +51,7 @@ from .thread_counts import shrink_tile_threads
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     from torch._inductor.ops_handler import OpsHandler
 
@@ -713,6 +714,7 @@ class MetalBackend(Backend):
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
+        from .slice_epilogue_heuristic import MetalSliceEpilogueHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
 
@@ -724,6 +726,7 @@ class MetalBackend(Backend):
             MetalNaxMatmulHeuristic,
             MetalMppMatmulHeuristic,
             MetalSplitReductionHeuristic,
+            MetalSliceEpilogueHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {
@@ -1157,6 +1160,21 @@ class MetalBackend(Backend):
 
         return METAL_SEARCH_SURFACE
 
+    def lane_repeat_read_proof(
+        self, renames: Mapping[str, str]
+    ) -> (
+        Callable[[ast.AST, frozenset[str], frozenset[str], frozenset[str]], bool] | None
+    ):
+        from ..device_function import DeviceFunction
+        from ..host_function import NoCurrentFunction
+        from .repeated_loop import prove_repeated_read_peer
+
+        try:
+            fn = DeviceFunction.current()
+        except NoCurrentFunction:
+            return None
+        return functools.partial(prove_repeated_read_peer, fn, renames)
+
     def register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
     ) -> None:
@@ -1164,8 +1182,10 @@ class MetalBackend(Backend):
         ``hl.barrier()`` separates two roots, one per phase
         (``MetalKernelFacts.tile_barrier``, which exposes ``metal_barrier``
         to the search)."""
+        from .lane_alias import register_lane_argument_overlap
         from .search_surface import kernel_facts
 
+        register_lane_argument_overlap(device_ir)
         self._register_search_surface(device_ir, config_spec)
         if [list(phase.roots) for phase in device_ir.phases] == [[0], [1]]:
             config_spec.backend_facts = dataclasses.replace(
@@ -1555,6 +1575,11 @@ class MetalBackend(Backend):
 
         return MetalRetry()
 
+    def new_device_state(self, config: Config) -> dict[tuple[str, str], bool]:
+        # The storage pairs this shader's launch checks
+        # (``lane_reduction.AliasChecks``).
+        return {}
+
     def finalize_kernel_def(
         self,
         fn_def: ast.FunctionDef,
@@ -1572,10 +1597,14 @@ class MetalBackend(Backend):
         reads loads at the op names their tensors
         (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
         shares its storage with a tensor the kernel writes."""
+        from .lane_reduction import record_alias_checks
         from .metal_jit import assembled_buffers_fit
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
+        from .repeated_loop import register_repeated_stores
 
+        register_repeated_stores(ctx.device_function, fn_def)
+        record_alias_checks(ctx.device_function, fn_def)
         plan = self.mpp_plan
         if plan is None:
             return []
@@ -1855,10 +1884,13 @@ class MetalBackend(Backend):
     def after_device_codegen(
         self, codegen: GenerateAST, host: HostFunction, config: Config
     ) -> None:
+        from ..device_function import TensorArg
+        from .lane_reduction import add_alias_check
         from .multi_root import guard_root
         from .multi_root import guard_roots
         from .multi_root import record_repeated_reads
         from .multi_root import write_updates_once
+        from .reduction_strategy import MetalPersistentReductionStrategy
         from .ticketed_phases import order_phases
 
         if not self._root_dims:
@@ -1868,9 +1900,34 @@ class MetalBackend(Backend):
         if len(self._root_dims) == 1:
             # An in-place update that the root's own threads repeat lands once.
             function = codegen.device_function
-            guarded = guard_root(function, launch)
+            prove_store_owners = any(
+                isinstance(strategy, MetalPersistentReductionStrategy)
+                and strategy.folds_beside_slices
+                for strategy in function.tile_strategy.strategies
+            )
+            guarded = guard_root(
+                function, launch, prove_store_owners=prove_store_owners
+            )
             write_updates_once([cast("list[ast.stmt]", function.body)], guarded)
             record_repeated_reads(function, guarded)
+            if guarded.apart:
+                renames = function.variable_renames()
+                params = {
+                    renames.get(arg.name, arg.name)
+                    for arg in function.arguments
+                    if isinstance(arg, TensorArg)
+                }
+                # A pair codegen proves apart (an allocation of the kernel's
+                # own) needs no check; a name that is no buffer argument is no
+                # memory a caller passes.
+                disjoint = {
+                    frozenset(renames.get(name, name) for name in pair)
+                    for pair in function.proven_disjoint_tensor_pairs()
+                }
+                checks = cast("dict[tuple[str, str], bool]", function.backend_state)
+                for target, other in sorted(guarded.apart):
+                    if other in params and frozenset((target, other)) not in disjoint:
+                        add_alias_check(checks, target, other, strict=True)
             return
         # Each root fits a threadgroup, but their per-axis maximum need not:
         # refuse here rather than when Metal builds the pipeline.  A phased
@@ -2165,6 +2222,37 @@ class MetalBackend(Backend):
             value=value,
             index=index,
             dtype=dtype,
+        )
+
+    def admits_fold_beside_slices(self, block_id: int, twins: list[int]) -> bool:
+        """Admit the scalar, single-root case with just one folded axis.
+
+        The other persistent blocks need only walk their slice positions;
+        none can add a nested fold. Keep the existing admission for matmuls,
+        selections and scans, whose ownership is not a scalar reduction's.
+        """
+        from ...language.atomic_ops import ATOMIC_OPS
+        from ...language.reduce_ops import _reduce
+        from ...language.scan_ops import _associative_scan
+        from ..compile_environment import CompileEnvironment
+        from ..host_function import HostFunction
+        from .search_surface import kernel_facts
+
+        env = CompileEnvironment.current()
+        device_ir = HostFunction.current().device_ir
+        return (
+            len(device_ir.grid_block_ids) == 1
+            and not kernel_facts(env.config_spec).scalar_matmuls
+            and not _contracted_reduction_blocks(device_ir).difference(
+                (block_id, *twins)
+            )
+            and not any(
+                node.target in ATOMIC_OPS
+                or node.target
+                in (torch.ops.aten.topk.default, _associative_scan, _reduce)
+                for graph in device_ir.graphs
+                for node in graph.graph.nodes
+            )
         )
 
     def create_reduction_strategy(

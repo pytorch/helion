@@ -1099,6 +1099,16 @@ class DeviceGridState(DeviceLoopOrGridState):
             self.tile_masks,
         )
         rename_groups = _current_rename_groups()
+        backend = CompileEnvironment.current().backend
+        if (
+            scopes
+            and (repeat_read_proof := backend.lane_repeat_read_proof(rename_groups))
+            is not None
+        ):
+            scopes = [
+                dataclasses.replace(scope, repeat_read_proof=repeat_read_proof)
+                for scope in scopes
+            ]
         placement = None
         if (
             live_loops
@@ -1137,7 +1147,6 @@ class DeviceGridState(DeviceLoopOrGridState):
         # statements is moved or dropped afterwards.  Both passes are the
         # backend's (``Backend.demote_grid_tile_vec_stores`` /
         # ``add_lane_nest_barriers``).
-        backend = CompileEnvironment.current().backend
         if placement is None:
             # The full nest keeps every statement inside every loop: a site's
             # later accesses are the body statements after it.
