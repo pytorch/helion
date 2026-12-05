@@ -226,7 +226,8 @@ _BASE_VALID_KEYS = """
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
-    tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps waves_per_eu
+    tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
+    tcgen05_worklist_program_subtiles waves_per_eu
     xcd_remap
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
@@ -421,7 +422,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
-    tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps waves_per_eu
+    tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
+    tcgen05_worklist_program_subtiles waves_per_eu
     xcd_remap
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
@@ -682,6 +684,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
+    tcgen05_worklist_program_subtiles
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
 """
 

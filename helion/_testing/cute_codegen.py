@@ -26,6 +26,7 @@ from torch.utils._pytree import tree_leaves
 
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.cute import cute_mma
+from .._compiler.cute import tcgen05_constants
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
 from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
@@ -242,6 +243,82 @@ def kernel_body(code: str) -> str:
         for line in code[start : end if end >= 0 else len(code)].splitlines()
         if "# src[" not in line
     )
+
+
+# Bytes of the element types generated kernels allocate shared memory in.
+_SMEM_ELEMENT_BYTES = {
+    "Uint8": 1,
+    "BFloat16": 2,
+    "Float16": 2,
+    "Int32": 4,
+    "Float32": 4,
+    "Int64": 8,
+}
+
+
+def smem_allocations(code: str) -> list[tuple[str, int | None, int]]:
+    """The shared memory a rendered CuTe module allocates, in source order.
+
+    Args:
+        code: Source of a rendered module.
+
+    Returns:
+        ``(name, bytes, alignment)`` of each ``name = cute.arch.alloc_smem(
+        dtype, count[, alignment=...])`` statement. ``bytes`` is None where
+        the count is not a literal (a layout's ``cute.cosize``); without an
+        alignment argument the element's size aligns the allocation.
+    """
+    statements = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "cute.arch.alloc_smem"
+    ]
+    allocations: list[tuple[str, int | None, int]] = []
+    for node in sorted(statements, key=lambda node: node.lineno):
+        call = cast("ast.Call", node.value)
+        element = _SMEM_ELEMENT_BYTES[
+            ast.unparse(call.args[0]).removeprefix("cutlass.")
+        ]
+        count = call.args[1]
+        if isinstance(count, ast.Call) and ast.unparse(count.func) == "cutlass.Int32":
+            count = count.args[0]
+        elements = count.value if isinstance(count, ast.Constant) else None
+        alignment = element
+        for keyword in call.keywords:
+            assert keyword.arg == "alignment"
+            alignment = cast("int", ast.literal_eval(keyword.value))
+        allocations.append(
+            (
+                ast.unparse(node.targets[0]),
+                element * elements if isinstance(elements, int) else None,
+                alignment,
+            )
+        )
+    return allocations
+
+
+def priced_smem_allocations(
+    footprint: Callable[[], int],
+) -> tuple[list[tuple[int, int]], int]:
+    """What a tcgen05 shared-memory footprint bound prices.
+
+    Args:
+        footprint: A call of a bound of ``tcgen05_constants``, such as
+            ``tcgen05_grouped_worklist_smem_bytes`` with its geometry bound.
+
+    Returns:
+        The ``(bytes, alignment)`` allocations the bound lays out, in order,
+        and its total. Tests compare the allocations with those of a rendered
+        kernel (``smem_allocations``).
+    """
+    append = tcgen05_constants._append_aligned_tcgen05_smem
+    with patch.object(
+        tcgen05_constants, "_append_aligned_tcgen05_smem", wraps=append
+    ) as appended:
+        total = footprint()
+    return [call.args[1:] for call in appended.call_args_list], total
 
 
 def cpu_bind(

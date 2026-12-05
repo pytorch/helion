@@ -15,6 +15,7 @@ import functools
 import gc
 import importlib.util
 from itertools import pairwise
+import random
 import re
 import sys
 from types import SimpleNamespace
@@ -51,17 +52,21 @@ from helion._compiler.cute.tcgen05 import search_plan
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES,
 )
+from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing.cuda_page_touch import tensor_at_block_end
 from helion._testing.cute_codegen import grouped_raw_launch_kernel
 from helion._testing.cute_codegen import marshal_grouped_raw_launch
+from helion._testing.cute_codegen import priced_smem_allocations
 from helion._testing.cute_codegen import require_cute_codegen
+from helion._testing.cute_codegen import smem_allocations
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_launcher import MARSHALLED_STEPS
 from helion._testing.cute_launcher import marshalled_launch
+from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 from helion.runtime.cute import launcher
 from helion.runtime.cute.launch_descriptor import CuteLaunchDescriptor
@@ -1156,7 +1161,7 @@ def test_groups_past_the_shared_memory_are_not_placed() -> None:
     with _target(smem_capacity_bytes=1 << 16):
         _assert_generic_bind(bind(1024))
         for groups, seeded in (
-            (4, [(192, 128, 2), (128, 128, 2), (224, 128, 2)]),
+            (4, [(192, 128, 2), (128, 128, 2), (224, 128, 2), (128, 128, 3)]),
             (700, [(128, 128, 2)]),
         ):
             bound = bind(groups)
@@ -1802,6 +1807,17 @@ def test_placed_worklists_search_the_mn_orientation() -> None:
         assert sampled[orientation] == "mn" and sampled["tcgen05_c_stages"] == 2
         assert sampled["tcgen05_grouped_worklist_source_m_tile"] in (128, 256)
         assert "_helion_tc_place.store_staged_rows(" in bound.to_code(sampled)
+        # The search does not leave the worklist for the kernel's generic
+        # lowering, which an explicit config may still name.
+        mode = spec._flat_fields()["tcgen05_grouped_mode"]
+        assert isinstance(mode, EnumFragment)
+        assert mode.choices == (None, "worklist_nm")
+        assert mode.search_choices == ("worklist_nm",)
+        random.seed(0)
+        assert {
+            generation.unflatten(generation.random_flat())["tcgen05_grouped_mode"]
+            for _ in range(8)
+        } == {"worklist_nm"}
         with pytest.raises(exc.BackendUnsupported, match="M,N-oriented"):
             bound.to_code(helion.Config.from_dict(crossed))
         # There is no output descriptor to shift.
@@ -1855,6 +1871,66 @@ def test_placed_seeds_lead_with_one_tile_whatever_the_group_rows() -> None:
             assert tiles[1] == (256, 224, 7) if rows == 1024 else tiles[1][0] == 128
 
 
+def test_footprint_bound_prices_the_staged_subtile_alone() -> None:
+    """A placed store keeps one staged epilogue subtile in shared memory, in
+    place of the TMA store's output TensorMap and two-subtile ring. The
+    footprint that bounds the operand ring prices exactly that (the
+    allocations of the rendered kernel, one for one and in order), so 256
+    rows by 192 columns take seven operand stages where a ring-priced bound
+    stopped at six. The seeds carry both depths of such a tile, and a stage
+    more is refused."""
+    require_cute_codegen()
+    deep = {"tcgen05_grouped_worklist_source_m_tile": 256, "tcgen05_ab_stages": 7}
+    with cpu_render_target(GB300, mma_support=default_cute_mma_support()):
+        bound = _placed.bind((*_operands(), "idiom", *_ALONE))
+        spec = bound.config_spec
+        source = bound.to_code(spec.normalized_config(_config(192, **deep)))
+        with pytest.raises(exc.InvalidConfig, match="per-CTA SMEM footprint"):
+            spec.normalized_config(_config(192, **deep | {"tcgen05_ab_stages": 8}))
+    ring = functools.partial(
+        tcgen05_grouped_worklist_smem_bytes,
+        group_count=4,
+        device_split_sizes=True,
+        sched_stage_count=1,
+        bm=256,
+        bn=192,
+        bk=64,
+        dtype_bytes=2,
+        ab_stages=7,
+        acc_stages=2,
+        c_stages=2,
+        cluster_m=2,
+        orientation="mn",
+    )
+    priced, total = priced_smem_allocations(
+        functools.partial(ring, output_staging="subtile")
+    )
+    allocations = smem_allocations(source)
+    assert allocations[-1] == ("tcgen05_place_stage_ptr", None, 128)
+    # one subtile of 128 rows by 64 columns of BF16
+    assert priced[-1] == (128 * 64 * 2, 128)
+    assert [alignment for *_, alignment in allocations] == [
+        alignment for _, alignment in priced
+    ]
+    assert all(
+        size in (None, expected)
+        for (_, size, _), (expected, _) in zip(allocations, priced, strict=True)
+    )
+    capacity = GB300.smem_capacity_bytes
+    assert total <= capacity < ring()
+    depths: dict[tuple[int, int], set[int]] = {}
+    for seed in spec.compiler_seed_configs:
+        if seed.get("tcgen05_cluster_n", 1) == 1:
+            tile = (
+                seed["tcgen05_grouped_worklist_source_m_tile"],
+                seed["tcgen05_grouped_worklist_mma_n"],
+            )
+            depths.setdefault(tile, set()).add(seed["tcgen05_ab_stages"])
+    assert depths[256, 192] == {6, 7} and depths[128, 224] == {9, 10}
+    # (128 rows by 192 columns, the default, fit ten stages either way)
+    assert depths[128, 192] == {10} and depths[256, 224] == {7}
+
+
 def test_guarded_placed_rows_keep_immutable_inputs() -> None:
     """The immutable input descriptors (full allocation A) read rows of
     other groups, which nothing observes while both destinations are
@@ -1882,7 +1958,7 @@ def test_guarded_placed_rows_keep_immutable_inputs() -> None:
         )
         good = kernel.bind((*operands, "idiom", *_ALONE))
         facts = good.config_spec.tcgen05
-        assert facts.grouped_placed_full_allocation_supported
+        assert facts.grouped_mn_full_allocation_supported
         assert not facts.grouped_guarded_d_shift_supported
         assert not facts.grouped_d_shift_supported
         source = good.to_code(good.config_spec.normalized_config(config))
@@ -1988,7 +2064,7 @@ def test_guarded_placed_rows_keep_immutable_inputs() -> None:
         assert bound is not good
         facts = bound.config_spec.tcgen05
         assert facts.grouped_row_placement
-        assert not facts.grouped_placed_full_allocation_supported
+        assert not facts.grouped_mn_full_allocation_supported
         with pytest.raises(exc.BackendUnsupported, match="full-allocation"):
             bound.to_code(config)
         assert "_helion_tc_place.store_staged_rows(" in bound.to_code(_config(192))
@@ -2643,13 +2719,16 @@ def _blackwell_device() -> None:
         pytest.skip("requires Blackwell datacenter tensor cores")
 
 
-# 9 cases: a whole last tile, a partial last tile (192 columns on 512),
+# 10 cases: a whole last tile, a partial last tile (192 columns on 512),
 # routes wider than the packed rows, the 256-row source tile (224 columns:
 # a 64-column last tile), two column tiles to a cluster, the immutable
 # inputs on whole column tiles (flat weights) and with a feature tail (the
-# rank-3 weights), a layout of split sizes (the others read offsets), and
+# rank-3 weights), a layout of split sizes (the others read offsets),
 # offsets whose start the source clamps (the placed store then counts rows
-# ahead of ``a`` only where the layout is wider than the row indices).
+# ahead of ``a`` only where the layout is wider than the row indices), and
+# the deepest operand ring beside the staged subtile (ten stages of 128 rows
+# by 224 columns, 2,304 bytes under the capacity of a CTA: a footprint
+# priced too low does not launch).
 @pytest.mark.cuda
 @pytest.mark.parametrize(
     ("width", "route_rows", "override", "form"),
@@ -2663,6 +2742,7 @@ def _blackwell_device() -> None:
         (192, 256, {"tcgen05_grouped_full_allocation_a": True}, "idiom"),
         (128, 256, {}, "split_sizes"),
         (128, 256, {}, "clamped_start"),
+        (224, 256, {"tcgen05_ab_stages": 10}, "idiom"),
     ],
 )
 def test_placed_rows_land_at_their_owners_on_device(

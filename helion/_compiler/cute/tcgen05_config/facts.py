@@ -76,6 +76,7 @@ from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
@@ -1609,11 +1610,12 @@ def register_grouped_worklist_smem_facts(
     group_count: int,
     device_split_sizes: bool,
     output_dtype_bytes: int = 2,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> None:
     if group_count <= 0:
         raise ValueError("grouped worklist SMEM facts require a positive group count")
     facts = Tcgen05GroupedWorklistSmemFacts(
-        group_count, device_split_sizes, output_dtype_bytes
+        group_count, device_split_sizes, output_dtype_bytes, output_staging
     )
     if state.grouped_worklist_smem_facts not in (None, facts):
         raise RuntimeError(

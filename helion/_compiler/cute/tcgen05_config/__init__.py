@@ -309,9 +309,22 @@ class CuteTcgen05Config:
         # The device worklist places its rows through a table
         # (``grouped_row_placement``): only its M,N orientation renders.
         self.grouped_row_placement: bool = False
-        # ... and the launch guard covers its destinations and tables, so its
-        # inputs may keep their immutable descriptors (full allocation A).
-        self.grouped_placed_full_allocation_supported: bool = False
+        # The device worklist stores a program of its accumulator, which its
+        # epilogue lanes compute and store themselves (``worklist_program``):
+        # it has no output ring.
+        self.grouped_worklist_program: bool = False
+        # The tiles in which a lane holds what each output of that program
+        # reads, as (N,M orientation, physical column tile) pairs
+        # (``worklist_program_tiles``).  The program's seeds are of these
+        # tiles, and a search sample of another one is moved onto one a seed
+        # has (``repair._fix_grouped_program_tile_search_config``).
+        self.grouped_worklist_program_tiles: frozenset[tuple[bool, int]] = frozenset()
+        # Such a worklist (placed rows, a program) has no output descriptor
+        # to shift. Under the pure worklist proof (the launch guard of a
+        # placed worklist's destinations and tables, a program's fresh
+        # output) its M,N schedule may still keep the immutable input
+        # descriptors (full allocation A).
+        self.grouped_mn_full_allocation_supported: bool = False
         self.grouped_warp_mma_search_supported: bool = False
         self.grouped_balanced_workers_supported: bool = False
         self.grouped_retire_idle_supported: bool = False

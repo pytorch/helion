@@ -132,6 +132,7 @@ from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
+from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
@@ -143,6 +144,8 @@ from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_DYNAMIC
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_STATIC
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
+from ...tcgen05_constants import TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
+from ...tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ...tcgen05_constants import TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CLC_MAX_CLUSTERS
 from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
@@ -167,11 +170,21 @@ from ...tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_UNROLLED
 from ...tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
+from ...tcgen05_constants import tcgen05_grouped_mn_bind_unseeded
+from ...tcgen05_constants import tcgen05_grouped_mn_seed_smem_bytes
+from ...tcgen05_constants import tcgen05_grouped_mn_tile_unseeded
+from ...tcgen05_constants import tcgen05_grouped_nm_seed_smem_bytes
 from ...tcgen05_constants import tcgen05_grouped_worklist_block_sizes
 from ...tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ...tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ...tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
+from ...tcgen05_constants import tcgen05_worklist_program_tile
 from ...thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ...unpadded_rows import unpadded_row_layout
@@ -9404,7 +9417,7 @@ def _tcgen05_grouped_worklist_source_analysis(
 _TCGEN05_GROUPED_WORKLIST_AUTOMATIC_SEED_LIMIT = 8
 # Seed ranking leaves room for CuTe pipeline bookkeeping beyond the explicit
 # shared arena. Final codegen/resource validation still decides admissibility.
-_TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM = 1024
+_TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM = TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
 
 
 def _grouped_worklist_families_within_footprint(
@@ -9506,6 +9519,7 @@ def _tcgen05_grouped_output_ring_seeds(
     dtype_bytes: int,
     capacity_bytes: int,
     output_dtype_bytes: int | None = None,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     """Cover the alternate output ring for device-metadata mailbox schedules.
 
@@ -9513,6 +9527,11 @@ def _tcgen05_grouped_output_ring_seeds(
     existing seeds all use C2, so random configurations cannot sample a complete
     C4 schedule. Add one C4/default-register witness per existing two-CTA
     source-M/BK geometry, retaining the original seed prefix at the caller.
+
+    A witness is priced beside its ring and beside what the bind's own store
+    keeps in shared memory (``output_staging``), whichever takes more: a
+    worklist whose lanes store its values keeps no ring, and its witness
+    runs on the operand ring that fits beside what it does keep.
     """
     budget = capacity_bytes - _TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM
     if group_count <= 0 or dtype_bytes != 2 or budget <= 0:
@@ -9535,21 +9554,25 @@ def _tcgen05_grouped_output_ring_seeds(
         # worklist tile, which differs from the logical [256, 128] config tile.
         ab_stages = min(cast("int", seed.config["tcgen05_ab_stages"]), 3)
         while ab_stages > 0:
-            required = tcgen05_grouped_worklist_smem_bytes(
-                group_count=group_count,
-                device_split_sizes=True,
-                sched_stage_count=cast(
-                    "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
-                ),
-                bm=profile.mma_m,
-                bn=profile.mma_n,
-                bk=block_k,
-                dtype_bytes=dtype_bytes,
-                output_dtype_bytes=output_dtype_bytes,
-                ab_stages=ab_stages,
-                acc_stages=cast("int", seed.config["tcgen05_acc_stages"]),
-                c_stages=4,
-                cluster_m=profile.cluster_m,
+            required = max(
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=group_count,
+                    device_split_sizes=True,
+                    sched_stage_count=cast(
+                        "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
+                    ),
+                    bm=profile.mma_m,
+                    bn=profile.mma_n,
+                    bk=block_k,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    ab_stages=ab_stages,
+                    acc_stages=cast("int", seed.config["tcgen05_acc_stages"]),
+                    c_stages=4,
+                    cluster_m=profile.cluster_m,
+                    output_staging=staging,
+                )
+                for staging in {TCGEN05_GROUPED_OUTPUT_RING, output_staging}
             )
             if required <= budget:
                 values = dict(seed.config)
@@ -9571,6 +9594,7 @@ def _tcgen05_grouped_deep_ring_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     """One deepest-ring witness per N,M device profile among ``seeds``.
 
@@ -9580,7 +9604,9 @@ def _tcgen05_grouped_deep_ring_seeds(
     physical profile (CTA group, row tile, MMA M, operand K tile and the
     weights' descriptor kind) gets one more seed: its deepest existing one,
     at the deepest ring that fits the device and that the reduction can
-    fill. A profile already seeded at that depth adds nothing.
+    fill. A profile already seeded at that depth adds nothing. The ring is
+    priced beside an output ring and beside what the bind's own store keeps
+    in shared memory (``output_staging``), whichever takes more.
     """
     budget = capacity_bytes - _TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM
     if min(group_count, k, dtype_bytes, output_dtype_bytes) <= 0 or budget <= 0:
@@ -9619,21 +9645,25 @@ def _tcgen05_grouped_deep_ring_seeds(
     for (cluster_m, source_m_tile, mma_m, block_k, _), seed in deepest.items():
         ab_stages = min(TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES, k // block_k)
         while ab_stages > cast("int", seed.config["tcgen05_ab_stages"]) and (
-            tcgen05_grouped_worklist_smem_bytes(
-                group_count=group_count,
-                device_split_sizes=True,
-                sched_stage_count=cast(
-                    "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
-                ),
-                bm=mma_m,
-                bn=source_m_tile,
-                bk=block_k,
-                dtype_bytes=dtype_bytes,
-                output_dtype_bytes=output_dtype_bytes,
-                ab_stages=ab_stages,
-                acc_stages=2,
-                c_stages=2,
-                cluster_m=cluster_m,
+            max(
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=group_count,
+                    device_split_sizes=True,
+                    sched_stage_count=cast(
+                        "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
+                    ),
+                    bm=mma_m,
+                    bn=source_m_tile,
+                    bk=block_k,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    ab_stages=ab_stages,
+                    acc_stages=2,
+                    c_stages=2,
+                    cluster_m=cluster_m,
+                    output_staging=staging,
+                )
+                for staging in {TCGEN05_GROUPED_OUTPUT_RING, output_staging}
             )
             > budget
         ):
@@ -9660,12 +9690,18 @@ def _tcgen05_grouped_device_tile_seeds(
     capacity_bytes: int,
     source_m_tile: int,
     physical_k: int | None = None,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     """Seed complete device pipelines using their physical allocation sizes.
 
     Physical rows and the CTA group determine each ring's actual footprint.
     Cover both a deep ring and an independent ONE ring that can occupy two
     CTAs per SM; kernel names and routing-vector contents are irrelevant.
+
+    A ring is priced beside an output ring and beside what the bind's own
+    store keeps in shared memory (``output_staging``), whichever takes more
+    (``tcgen05_grouped_nm_seed_smem_bytes``): no seed is deeper than the
+    footprint its render is held to.
     """
     if (
         min(groups, n, k, dtype_bytes, output_dtype_bytes) <= 0
@@ -9702,19 +9738,18 @@ def _tcgen05_grouped_device_tile_seeds(
             if profile is None:
                 continue
 
+            # The price that a proof ahead of the seeds asks of the row
+            # clusters it needs (``tcgen05_grouped_nm_tile_unseeded``: a
+            # program's admission), so that the two cannot part.
             footprint = partial(
-                tcgen05_grouped_worklist_smem_bytes,
-                group_count=groups,
-                device_split_sizes=True,
-                sched_stage_count=1,
-                bm=profile.mma_m,
-                bn=profile.mma_n,
-                bk=effective_k,
+                tcgen05_grouped_nm_seed_smem_bytes,
+                groups=groups,
+                source_m_tile=source_m_tile,
+                block_k=effective_k,
+                cluster_m=cluster_m,
                 dtype_bytes=dtype_bytes,
                 output_dtype_bytes=output_dtype_bytes,
-                acc_stages=2,
-                c_stages=2,
-                cluster_m=cluster_m,
+                output_staging=output_staging,
             )
 
             max_stages = min(7, k // effective_k)
@@ -9797,6 +9832,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
     rows: int | None = 0,
     established: bool = False,
 ) -> list[Config]:
@@ -9812,11 +9848,30 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     otherwise they come in tile order. None, for a kernel without static
     shapes, leaves the seeds in the order they had: no plain seed leads.
 
+    Every tile takes the deepest operand ring that fits beside an output ring.
+    A worklist whose lanes store its values keeps less than that ring in
+    shared memory (``output_staging``: one staged subtile for placed rows,
+    nothing for a program), and where that admits a deeper operand ring the
+    tile gets a second seed with it: both depths are measured.  One staging
+    can take more than the ring: a program that stores into rows of a flat
+    buffer keeps the source's first row of every group, eight bytes a group,
+    which is more than a tile's ring of two stages from 1,043 groups on (the
+    128x224 tile; most tiles from 2,067).  A tile's seeds then stop at the
+    ring that fits beside that table, so that no seed is deeper than the
+    footprint its config is held to
+    (``_grouped_worklist_nm_ab_config_mismatch``), and a tile without two
+    operand stages beside the table has no seed
+    (``tcgen05_grouped_mn_tile_unseeded``, which a proof ahead of the seeds
+    asks of the tiles it needs).
+
     Full-allocation A needs the pure worklist proof on a fresh output, or on
     a caller's output behind the launch alias guard. A worklist with neither
     runs the same physical tiles on the worklist's mutable descriptors, so
     its seeds leave the option out instead of leaving M,N out: the
-    orientation, its widths and its deep rings stay in the search.
+    orientation, its widths and its deep rings stay in the search. A
+    worklist whose lanes store its values themselves (placed rows, a
+    program) has no output descriptor: under its proof the seeds keep
+    full-allocation A.
 
     ``established`` asks for the list as a bind had it before the plain seeds
     led and before an edge shape lost the variants of its two N peers: the
@@ -9837,21 +9892,22 @@ def _tcgen05_grouped_mn_device_tile_seeds(
         spec._cute_tcgen05_config.grouped_d_shift_supported
         or spec._cute_tcgen05_config.grouped_guarded_d_shift_supported
     )
-    # Placed rows have no output descriptor: their guarded worklist keeps the
-    # immutable inputs alone.
-    placed_immutable = (
-        spec._cute_tcgen05_config.grouped_placed_full_allocation_supported
-    )
+    # A worklist whose lanes store its values (placed rows, a program) has no
+    # output descriptor: under its proof it keeps the immutable inputs alone.
+    inputs_immutable = spec._cute_tcgen05_config.grouped_mn_full_allocation_supported
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
         or not spec._cute_tcgen05_config.matmul_operands_tma_provable
-        or min(groups, n, k, capacity_bytes) <= 0
-        or dtype_bytes != 2
-        or output_dtype_bytes not in (2, 4)
-        or b_major != "k"
-        or n % 32
-        or k % 64
-        or groups * n > (1 << 31) - 1
+        or tcgen05_grouped_mn_bind_unseeded(
+            groups=groups,
+            n=n,
+            k=k,
+            b_major=b_major,
+            dtype_bytes=dtype_bytes,
+            output_dtype_bytes=output_dtype_bytes,
+            capacity_bytes=capacity_bytes,
+        )
+        is not None
         or not all(
             _block_size_value_reachable(spec, index, size)
             for index, size in enumerate((256, 128, 64))
@@ -9859,11 +9915,56 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     ):
         return []
 
+    def deepest_ring(
+        row_tile: int, column_tile: int, c_stages: int, staging: str
+    ) -> int:
+        """The deepest operand ring of a tile that fits beside ``staging``."""
+        stages = TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
+        while stages >= 2 and (
+            tcgen05_grouped_mn_seed_smem_bytes(
+                groups=groups,
+                row_tile=row_tile,
+                column_tile=column_tile,
+                dtype_bytes=dtype_bytes,
+                output_dtype_bytes=output_dtype_bytes,
+                ab_stages=stages,
+                c_stages=c_stages,
+                immutable=shifted,
+                output_staging=staging,
+            )
+            > capacity_bytes
+        ):
+            stages -= 1
+        return stages
+
     seeds: list[Config] = []
     # The first seed of every tile, in tile order.
     leaders: list[Config] = []
     for row_tile in (128, 256):
         for column_tile in (128, 192, 224, 256):
+            # A tile has seeds where two operand stages of it fit beside an
+            # output ring and beside the bind's own staging.  The proofs
+            # ahead of the seeds ask this function of the tiles they need (a
+            # program's admission, placed rows), so the seeds ask it too:
+            # the depths below give the same answer at two C stages, and the
+            # two cannot part.
+            if (
+                tcgen05_grouped_mn_tile_unseeded(
+                    groups=groups,
+                    n=n,
+                    k=k,
+                    b_major=b_major,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    capacity_bytes=capacity_bytes,
+                    row_tile=row_tile,
+                    column_tile=column_tile,
+                    immutable=shifted,
+                    output_staging=output_staging,
+                )
+                is not None
+            ):
+                continue
             led = False
             epi_m, epi_n = tcgen05_grouped_worklist_epilogue_shape(
                 bm=row_tile,
@@ -9889,28 +9990,17 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                 for c_stages in (2, 3, 4):
                     if c_stages != 2 and subtiles % c_stages:
                         continue
-                    ab_stages = 32
-                    while ab_stages >= 2:
-                        required = tcgen05_grouped_worklist_smem_bytes(
-                            group_count=groups,
-                            device_split_sizes=True,
-                            sched_stage_count=1,
-                            bm=row_tile,
-                            bn=column_tile,
-                            bk=64,
-                            dtype_bytes=dtype_bytes,
-                            output_dtype_bytes=output_dtype_bytes,
-                            ab_stages=ab_stages,
-                            acc_stages=2,
-                            c_stages=c_stages,
-                            cluster_m=2,
-                            orientation="mn",
-                            immutable_ab_tensormaps=shifted,
-                            immutable_d_tensormap=shifted,
-                        )
-                        if required <= capacity_bytes:
-                            break
-                        ab_stages -= 1
+                    # (beside the bind's own staging, and no deeper than
+                    # beside an output ring)
+                    staged = deepest_ring(
+                        row_tile, column_tile, c_stages, output_staging
+                    )
+                    ab_stages = min(
+                        staged,
+                        deepest_ring(
+                            row_tile, column_tile, c_stages, TCGEN05_GROUPED_OUTPUT_RING
+                        ),
+                    )
                     if ab_stages < 2:
                         continue
                     candidate = _tcgen05_grouped_worklist_config(
@@ -9932,7 +10022,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         ] = True
                         if shifted:
                             candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
-                    elif placed_immutable:
+                    elif inputs_immutable:
                         candidate.config[
                             TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
                         ] = True
@@ -9947,6 +10037,12 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         )
                         variants.append(balanced)
                     seeds.extend(variants)
+                    # (the staging of a lane store does not depend on the
+                    # output ring's depth: one deeper seed a tile and cluster)
+                    if c_stages == 2 and staged > ab_stages:
+                        deep = deepcopy(candidate)
+                        deep.config["tcgen05_ab_stages"] = staged
+                        seeds.append(deep)
                     # Two N peers on an edge shape (rows that do not fill the
                     # logical M tile: a 128-row buffer) run the split
                     # full/fringe scheduler, which takes no L2 swizzle and no
@@ -10062,6 +10158,116 @@ def _tcgen05_grouped_placed_row_seeds(seeds: list[Config]) -> list[Config]:
         )
 
     return sorted(placed, key=lambda seed: not leads(seed))
+
+
+def _tcgen05_grouped_program_seeds(
+    seeds: list[Config],
+    tiles: frozenset[tuple[bool, int]],
+    *,
+    library_calls: int = 0,
+    instructions: int = 0,
+    exclusive: bool = True,
+) -> list[Config]:
+    """The seeds of a worklist that stores a program of its accumulator.
+
+    Its epilogue lanes compute and store the program themselves
+    (``grouped_worklist_program``), so the kernel has no output ring: every
+    worklist seed takes the one ring depth, and seeds that differed in it
+    alone are one seed. ``tiles`` are the (N,M orientation, physical column
+    tile) pairs whose lanes hold what each output of the program reads; a
+    worklist of another tile is left out.
+
+    ``exclusive`` says the program is its root's one effect, a store into an
+    output that is fresh or behind the launch guard
+    (``Tcgen05GroupedWorklistAnalysis.program_exclusive``). The worklist's
+    seeds are listed by sizes and prices; a one-CTA worklist and immutable
+    weights (``tcgen05_grouped_full_allocation_a``) also need that proof
+    when they are rendered, so without it (a program of several stores)
+    those seeds are left out.
+
+    ``library_calls`` are the math library calls an output of the program
+    pays (``program_library_calls``). From
+    ``TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS`` of them on, one pass of four
+    epilogue warps over a tile outlasts the tile's matmul, which runs one
+    tile ahead of them at most: the first seed of every M,N tile then gets a
+    twin whose program runs on two groups of epilogue warps
+    (``tcgen05_epi_warp_groups``). The twins follow the last of those first
+    seeds, so the seeds of one group keep their order and the default.
+
+    ``instructions`` are what an output of the program is estimated to pay
+    (``program_instructions``). From
+    ``TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS`` on, the lanes'
+    unrolled code is near the size where a kernel stops keeping it at hand
+    (``tcgen05_worklist_program_subtiles``): the same first seeds then get a
+    twin that names the looped form, and their twins on two groups one for
+    each form, behind the twins of the groups. One group is not seeded in
+    the unrolled form: a program of this size walks every subtile of its
+    tile there, and that form won nowhere it was measured (the constant's
+    comment).
+    """
+    programs: list[Config] = []
+    for seed in seeds:
+        # A seed of another mode (the flat collective seeds of a small bind)
+        # is no seed of a program: no other lowering takes its split.
+        if (
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ):
+            continue
+        if tcgen05_worklist_program_tile(seed) not in tiles:
+            continue
+        if not exclusive and (
+            seed.get("tcgen05_cluster_m", 1) == 1
+            or seed.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+        ):
+            continue
+        if seed.get("tcgen05_c_stages", 2) != 2:
+            seed = Config.from_dict({**seed.config, "tcgen05_c_stages": 2})
+        programs.append(seed)
+    programs = dedupe_configs(programs)
+    groups = library_calls >= TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS
+    forms = instructions >= TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS
+    if not groups and not forms:
+        return programs
+    # The first seed of every M,N tile, by its position.
+    leaders: dict[tuple[object, object], int] = {}
+    for index, seed in enumerate(programs):
+        if (
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            and seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        ):
+            leaders.setdefault(
+                (
+                    seed.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY),
+                    seed.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY),
+                ),
+                index,
+            )
+    if not leaders:
+        return programs
+    cut = max(leaders.values()) + 1
+    twins = [
+        Config.from_dict(
+            {**programs[index].config, TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 2}
+        )
+        for index in leaders.values()
+        if groups
+    ]
+    if forms:
+        looped = (TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED,)
+        both = (*looped, TCGEN05_WORKLIST_PROGRAM_SUBTILES_UNROLLED)
+        twins += [
+            Config.from_dict(
+                {**seed.config, TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY: form}
+            )
+            for seed, named in (
+                *((programs[index], looped) for index in leaders.values()),
+                *((twin, both) for twin in twins),
+            )
+            for form in named
+        ]
+    return dedupe_configs([*programs[:cut], *twins, *programs[cut:]])
 
 
 def _tcgen05_grouped_prefix_adaptive_n_m128_seeds(spec: ConfigSpec) -> list[Config]:
@@ -10191,6 +10397,7 @@ def _tcgen05_grouped_source128_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     return _tcgen05_grouped_device_tile_seeds(
         spec,
@@ -10202,6 +10409,7 @@ def _tcgen05_grouped_source128_seeds(
         output_dtype_bytes=output_dtype_bytes,
         capacity_bytes=capacity_bytes,
         source_m_tile=TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+        output_staging=output_staging,
     )
 
 
@@ -10215,6 +10423,7 @@ def _tcgen05_grouped_physical_k_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     if not spec._cute_tcgen05_config.grouped_ab_k_fusion_supported:
         return []
@@ -10238,6 +10447,7 @@ def _tcgen05_grouped_physical_k_seeds(
                 capacity_bytes=capacity_bytes,
                 source_m_tile=source_m_tile,
                 physical_k=128,
+                output_staging=output_staging,
             )
         ]
     )
@@ -10500,6 +10710,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 group_count=seed_facts.groups_hint,
                 device_split_sizes=seed_facts.device_split_sizes,
                 output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
+                output_staging=analysis.output_staging,
             )
         spec._cute_tcgen05_config.grouped_device_worklist_supported = (
             seed_facts.device_split_sizes
@@ -10612,8 +10823,12 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             seeded and analysis.guarded_d_shift_supported
         )
         spec._cute_tcgen05_config.grouped_row_placement = analysis.row_placement
-        spec._cute_tcgen05_config.grouped_placed_full_allocation_supported = (
-            analysis.placed_full_allocation_supported
+        spec._cute_tcgen05_config.grouped_worklist_program = analysis.program
+        spec._cute_tcgen05_config.grouped_worklist_program_tiles = (
+            analysis.program_tiles
+        )
+        spec._cute_tcgen05_config.grouped_mn_full_allocation_supported = (
+            analysis.mn_full_allocation_supported
         )
         # The pure typed device-worklist palette can exceed the nominal search
         # population as physical layouts/panel policies compose. Keep its legal
@@ -11071,6 +11286,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
                     ),
                 ]
             )
@@ -11088,6 +11304,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         analysis.output_dtype or fact.lhs_dtype
                     ).itemsize,
                     capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+                    output_staging=analysis.output_staging,
                 )
             )
             spec._cute_tcgen05_config.grouped_source128_search_enabled = bool(
@@ -11110,6 +11327,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
                     ),
                 ]
             )
@@ -11137,6 +11355,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                                 env.device
                             ),
                             source_m_tile=source_m_tile,
+                            output_staging=analysis.output_staging,
                         ),
                     ]
                 )
@@ -11190,6 +11409,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
                     ),
                 ]
             )
@@ -11226,6 +11446,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
                         # (a kernel without static shapes keeps the list
                         # it had, in its order)
                         rows=(
@@ -11256,6 +11477,35 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         )
         if analysis.row_placement:
             seeds = _tcgen05_grouped_placed_row_seeds(seeds)
+        if analysis.program:
+            seeds = _tcgen05_grouped_program_seeds(
+                seeds,
+                analysis.program_tiles,
+                library_calls=analysis.program_library_calls,
+                instructions=analysis.program_instructions,
+                exclusive=analysis.program_exclusive,
+            )
+            # A program's seeds are the ones of the tiles its lanes hold,
+            # whichever builder listed them, and no other lowering takes a
+            # program's statements: without the worklist its bind has no
+            # default that compiles. So the first of them is the bind's
+            # default (``should_promote``), also where the families rank no
+            # candidate within its footprint.
+            state = spec._cute_tcgen05_config
+            if keeps_plan:
+                # A bind that keeps its plan lists the candidates of its
+                # N,M families without judging their rings, ahead of the
+                # device tiles that were priced. A candidate whose ring
+                # takes more than its footprint is refused where it is
+                # normalized or rendered, and would be the default: the
+                # seeds within the footprint go first, in their order.
+                seeds = sorted(
+                    seeds,
+                    key=lambda seed: smem.grouped_worklist_nm_ring_exceeds_footprint(
+                        state, seed.config
+                    ),
+                )
+            state.grouped_worklist_seed_ranked = bool(seeds)
         return seeds
 
     @classmethod

@@ -171,6 +171,14 @@ class CuteEnvState:
     # None and False for an environment that no bind of a call made.
     bound_kernel: weakref.ReferenceType[BoundKernel[Any]] | None = None
     caller_modes_held: bool = False
+    # The physical tiles whose lanes can run the program of a grouped
+    # worklist (``worklist_program_tiles``), or the bind's reason that none
+    # does, by the text of the program's nodes: found once a binding
+    # (``cute_mma._rank3_rhs_program_store_info``) and read by its renders,
+    # whose graphs are copies of the binding's.
+    worklist_program_tiles: dict[object, object] = dataclasses.field(
+        default_factory=dict
+    )
     # Loops ``expose_scaled_contractions`` rewrote; read after
     # ``prepare_graph_lowerings`` (``cute/ir_passes.py``).
     scaled_contraction_count: int = 0

@@ -151,6 +151,13 @@ class CuteTcgen05GroupedPlan:
     # coordinates. It retains ALL_TILES tail semantics without a mutable map.
     bounded_output_shift: bool = False
     worker_balance: GroupedBalancedWorkersPlan | None = None
+    # A worklist whose program stores into rows of a flat buffer keeps every
+    # row of the source's row loop, the rows ahead of the packed operand and
+    # behind it among them (``worklist_program_store``).  The kernel's name
+    # of a second SMEM table beside ``starts``: the source's first row of
+    # each group, a 64-bit integer, which the prologue writes once.  The
+    # schedule's own start of a group is where its tiles read the operand.
+    source_starts: str | None = None
     full_coverage: Tcgen05GroupedFullCoveragePlan | None = None
 
     def __post_init__(self) -> None:
@@ -924,7 +931,12 @@ class CuteDeviceFunctionState:
         self, store: Node | None
     ) -> Tcgen05FragmentEpiloguePlan | None:
         plan = self.tcgen05.fragment_epilogue_plan
-        return plan if plan is not None and plan.store_node is store else None
+        if plan is None or not (
+            plan.store_node is store
+            or any(peer.store_node is store for peer in plan.worklist_peers)
+        ):
+            return None
+        return plan
 
     def is_deferred_tcgen05_fragment_epilogue_node(self, node: Node) -> bool:
         plan = self.tcgen05.fragment_epilogue_plan

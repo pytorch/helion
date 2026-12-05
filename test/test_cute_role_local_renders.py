@@ -84,6 +84,7 @@ from helion.language import _tracing_ops
 from helion.runtime.cute.launcher import _tcgen05_grouped_tensor_cache_key
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterator
 
     from helion._compiler.device_ir import GraphInfo
@@ -2849,9 +2850,10 @@ class TestWorklistScaffolding(TestCase):
             node: torch.fx.Node,
             matmul: torch.fx.Node,
             config: helion.Config | None = None,
+            program_stores: Collection[torch.fx.Node] = (),
         ) -> Iterator[torch.fx.Node]:
             asked.append((node.name, config is not None))
-            return escapes(cg, node, matmul, config)
+            return escapes(cg, node, matmul, config, program_stores)
 
         with (
             patch.object(cute_mma, "_grouped_scaffold_escapes", recording),

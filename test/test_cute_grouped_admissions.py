@@ -89,6 +89,14 @@ worklist addresses at each launch, as it did.
 admissions another way: its rows are placed by the lanes into two
 destinations, which the M,N worklist with the placed store does and no other
 admission.
+
+``PROGRAM`` holds the rows of binds whose lanes store the values of a program
+of the accumulator (``helion._testing.cute_worklist_program``). With one store
+into a caller's output such a bind stands behind the launch guard of that
+output, as a plain worklist does, and takes what the guard allows; with two
+destinations no guard covers both, and the admissions that need one are
+refused by name. No program has an output descriptor to shift or the idle
+workers' proof.
 """
 
 from __future__ import annotations
@@ -115,6 +123,7 @@ from helion._compiler.cute.target_facts import B200
 from helion._compiler.cute.target_facts import GB300
 from helion._compiler.cute.tcgen05 import search_plan
 from helion._testing import cpu_render_target
+from helion._testing import cute_worklist_program as wp
 from helion._testing import default_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessTcgen05RuntimeNPtx
@@ -1445,6 +1454,36 @@ PLACED = (
 # What the code of a worklist with the placed store holds.
 PLACED_STORE = "_helion_tc_place"
 
+# The binds whose lanes store a program: the cell of each admission of
+# ``_DEVICE``. ``offered`` and ``explicit`` as for ``PLACED``; ``seeded``: a
+# seed carries the admission, and its config stores the program. The others
+# are refusals.
+PROGRAM: dict[str, tuple[str, ...]] = {
+    # One store, into a caller's output: the launch guard of that output
+    # stands in front of the immutable descriptors, as for a plain worklist.
+    "one store": (
+        "offered",
+        "explicit",
+        "retire",
+        "explicit",
+        "shift",
+        "seeded",
+        "seeded",
+        "seeded",
+    ),
+    # Two destinations: no guard covers both.
+    "two stores": (
+        "offered",
+        "explicit",
+        "retire",
+        "pure",
+        "shift",
+        "seeded",
+        "one",
+        "pure",
+    ),
+}
+
 
 def _carries(admission: str, values: dict[str, object]) -> bool:
     """Whether a default or a seed carries ``admission``."""
@@ -1505,6 +1544,20 @@ def _bind(
 def _bound(name: str, model: str) -> BoundKernel:
     """The bind ``name`` of ``BINDS`` for ``model``."""
     return _bind(*BINDS[name], model)
+
+
+def _program_bound(name: str, model: str) -> BoundKernel:
+    """The bind ``name`` of ``PROGRAM`` for ``model``, inside ``_model(model)``."""
+    a, weight, offsets, out = wp.operands(n=512, width=256)
+    if name == "one store":
+        kernel, values = wp.gated, (a, weight, offsets, out, "swiglu")
+    else:
+        saved = torch.empty((a.shape[0], 512), dtype=a.dtype)
+        kernel = wp.gated_saved
+        values = (a, weight, offsets, out, saved, "swiglu", "idiom")
+    if model == "B200":
+        return cpu_bind(kernel, values)
+    return kernel._bind_isolated(values)
 
 
 def _offered(bound: BoundKernel, admission: str) -> bool:
@@ -3020,6 +3073,41 @@ def test_placed_rows_take_the_mn_worklist_with_immutable_a(model: str) -> None:
                 code = bound.to_code(spec.normalized_config(config))
                 assert _is_worklist(code) and PLACED_STORE in code, admission
                 continue
+            error, pattern = REFUSALS[cell]
+            with pytest.raises(error, match=pattern):
+                bound.to_code(spec.normalized_config(config))
+
+
+# 4 cases: the two rows of ``PROGRAM`` on both device models (a model's
+# budgets decide what a bind is seeded).
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("name", PROGRAM)
+def test_a_program_takes_the_admissions_its_destinations_allow(
+    name: str, model: str
+) -> None:
+    """A bind whose lanes store a program is a worklist in every offer. Into
+    one caller's output it is seeded the plain M,N worklist and the guarded
+    N,M worklists (one CTA; the pair with immutable A), and a config that
+    names the deep N,M ring or the M,N worklist with immutable A stores the
+    program too. With a second destination the guarded worklists are refused
+    where they are compiled. ``retire_idle`` and the D shift are refused when
+    they are normalized, for either."""
+    with _model(model):
+        bound = _program_bound(name, model)
+        spec = bound.config_spec
+        assert spec.tcgen05.grouped_worklist_program
+        offers = (spec.default_config(), *spec.compiler_seed_configs)
+        assert wp.WORKLIST_PROGRAM in bound.to_code(spec.default_config())
+        for admission, cell in zip(_DEVICE, PROGRAM[name], strict=True):
+            carried = [_carries(admission, config.config) for config in offers]
+            config = helion.Config.from_dict(dict(ADMISSIONS[admission]))
+            if cell in ("offered", "seeded", "explicit"):
+                assert (cell == "explicit") != any(carried), admission
+                assert cell != "offered" or all(carried), admission
+                code = bound.to_code(spec.normalized_config(config))
+                assert _is_worklist(code) and wp.WORKLIST_PROGRAM in code, admission
+                continue
+            assert not any(carried), admission
             error, pattern = REFUSALS[cell]
             with pytest.raises(error, match=pattern):
                 bound.to_code(spec.normalized_config(config))

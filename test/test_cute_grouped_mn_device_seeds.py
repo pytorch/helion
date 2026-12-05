@@ -16,11 +16,13 @@ import helion
 from helion import exc
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
+from helion._testing import cute_worklist_program
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_d_shift_gate import d_shift_proposals
+from helion._testing.cute_epilogue import gate
 from helion._testing.cute_grouped_gemm import _unsupported_k_loop
 from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 from helion._testing.cute_population_contracts import _target
@@ -89,6 +91,55 @@ def _grouped_offsets_into_callers_output(
             out,
             [row_indices, column_tile],
             acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+# (32-bit row indices, whatever ``HELION_INDEX_DTYPE`` says: no bind is held
+# under 64-bit ones, and the kernel is no program worklist there)
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    fast_math=False,
+    autotune_effort="none",
+    index_dtype=torch.int32,
+)
+def _gate_into_fresh_output(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    """The worklist storing a program of its accumulator, the gate of its
+    paired columns (``cute_worklist_program.gated``), in an output it
+    allocates."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    out = torch.empty((rows, columns // 2), dtype=a.dtype, device=a.device)
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - start
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        panels = acc.to(torch.bfloat16).reshape(
+            row_tile.block_size, column_tile.block_size // 16, 2, 8
+        )
+        x, y = hl.split(panels.permute(0, 1, 3, 2))
+        x = x.reshape(row_tile.block_size, column_tile.block_size // 2).float()
+        y = y.reshape(row_tile.block_size, column_tile.block_size // 2).float()
+        halves = column_tile.begin // 2 + hl.arange(column_tile.block_size // 2)
+        hl.store(
+            out,
+            [row_indices[:, None], halves],
+            gate(x, y, "swiglu").to(torch.bfloat16),
             extra_mask=valid[:, None],
         )
     return out
@@ -898,6 +949,56 @@ def test_tall_groups_lead_with_the_256_row_tiles() -> None:
             if seed.get(ORIENTATION) == "mn"
         ]
         assert proposals[:8] == sorted(tall)
+
+
+def test_a_program_on_a_fresh_output_seeds_mn_with_immutable_inputs() -> None:
+    """A worklist that stores a program of its accumulator has no output
+    descriptor, so the bounded D shift is not its choice. On an output it
+    allocates the pure worklist proof still holds for its reads: every M,N
+    seed takes full-allocation A alone, a sampled M,N worklist keeps it, and
+    the kernel renders on fixed input maps. The same program into a caller's
+    output has no such proof: its seeds leave the option out."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_gate_into_fresh_output, _args(1024, 4, 512, 128))
+        spec = bound.config_spec
+        facts = spec._cute_tcgen05_config
+        assert facts.grouped_worklist_program
+        assert facts.grouped_mn_full_allocation_supported
+        assert not facts.grouped_d_shift_supported
+        assert not facts.grouped_guarded_d_shift_supported
+        proposals = [
+            seed for seed in spec.compiler_seed_configs if seed.get(ORIENTATION) == "mn"
+        ]
+        assert proposals
+        for seed in proposals:
+            assert seed.get("tcgen05_grouped_full_allocation_a") is True
+            assert "tcgen05_grouped_d_shift" not in seed.config
+        assert "tcgen05_grouped_d_shift" not in spec._flat_fields()
+        sample = helion.Config(**proposals[0].config)
+        spec.normalize(sample, _fix_invalid=True)
+        assert sample.config["tcgen05_grouped_full_allocation_a"] is True
+        source = bound.to_code(proposals[0])
+        assert NATIVE_WORKLIST in source
+        assert cute_worklist_program.WORKLIST_PROGRAM in source
+        assert "'full_allocation_a': True" in source
+        assert "update_tensormap(" not in source
+
+        callers = cpu_bind(
+            cute_worklist_program.gated,
+            (*cute_worklist_program.operands(width=256), "swiglu"),
+        )
+        facts = callers.config_spec._cute_tcgen05_config
+        assert facts.grouped_worklist_program
+        assert not facts.grouped_mn_full_allocation_supported
+        proposals = [
+            seed
+            for seed in callers.config_spec.compiler_seed_configs
+            if seed.get(ORIENTATION) == "mn"
+        ]
+        assert proposals
+        assert not any(
+            "tcgen05_grouped_full_allocation_a" in seed.config for seed in proposals
+        )
 
 
 @pytest.mark.parametrize(

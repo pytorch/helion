@@ -394,5 +394,12 @@ def _resolve_plan_arg_positions(
             resolved["stride_idx"] = [
                 launcher_arg_positions[str(name)] for name in stride_names
             ]
+        # ... and so does the plan of a worklist whose lanes store a program,
+        # for the tensors they address.
+        program_names = resolved.get("program_tensor_names")
+        if isinstance(program_names, list):
+            resolved["program_tensor_idx"] = [
+                launcher_arg_positions[str(name)] for name in program_names
+            ]
         resolved_plans.append(resolved)
     return resolved_plans

@@ -689,7 +689,7 @@ def _row(
     with env, bound.host_function:
         proven = cute_mma._index_reach_proven(env)
         judgment = cute_mma._grouped_sink_can_be_read(
-            cute_mma._MmaSearchGraphView(device_ir.graphs), env, output
+            cute_mma._MmaSearchGraphView.of(device_ir), env, output
         )
     seeds = bound.config_spec.compiler_seed_configs
     seeded = tuple(
@@ -972,7 +972,7 @@ def test_a_result_with_its_receivers_storage_is_no_fresh_output(
     kernel = _bound(f"out = {_ALIASES[call][bound]}\n", "a", "static")
     env = kernel.env
     assert kernel.host_function is not None
-    graphs = cute_mma._MmaSearchGraphView(kernel.host_function.device_ir.graphs)
+    graphs = cute_mma._MmaSearchGraphView.of(kernel.host_function.device_ir)
     output = _stored(kernel)
     with env, kernel.host_function:
         assert not cute_mma._grouped_worklist_has_fresh_sink(graphs, env, output)
