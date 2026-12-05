@@ -680,12 +680,16 @@ def _is_cluster_recv(node: ast.AST) -> TypeGuard[ast.Call]:
 
 
 def _allocation(tensor: torch.Tensor) -> int:
-    """The allocation a (fake) tensor views: a peer view stands for its owner's."""
+    """The allocation a (fake) tensor views: a peer view stands for its owner's,
+    and tensor arguments that overlap at run time are one
+    (``CompileEnvironment.input_storage_aliases``), as in the tile accesses."""
     state = HostFunction.current().compiler_state
     source = state.ssa_source(tensor)
     storage = (tensor if source is None else source).untyped_storage()
     owner = state.peer_views.get(storage)
-    return id(owner[0] if owner else storage)
+    allocation = id(owner[0] if owner else storage)
+    aliases = CompileEnvironment.current().input_storage_aliases
+    return aliases.get(allocation, allocation)
 
 
 def _access_allocations() -> dict[int, int]:

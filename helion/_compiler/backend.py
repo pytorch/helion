@@ -402,10 +402,10 @@ class Backend(abc.ABC):
 
     @property
     def orders_overlapping_inputs(self) -> bool:
-        """Whether the barrier walks order accesses through tensor arguments
-        that overlap at runtime as accesses of one storage
-        (``CompileEnvironment.input_storage_aliases``), so the cache key
-        partitions tensor arguments by overlap rather than by identity
+        """Whether the barrier walks and the tile dependencies order accesses
+        through tensor arguments that overlap at runtime as accesses of one
+        storage (``CompileEnvironment.input_storage_aliases``), so the cache
+        key partitions tensor arguments by overlap rather than by identity
         (``_overlap_aliases``)."""
         return False
 

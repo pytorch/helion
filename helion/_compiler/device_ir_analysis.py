@@ -2543,7 +2543,7 @@ class DeviceIRAnalysis:
             return True
 
         hint_roots = {root for root in prefetching - effectful if steers_only(root)}
-        allocation_ids: dict[torch.UntypedStorage, int] = {}
+        allocation_ids: dict[int, int] = {}
         accesses: list[TileAccess] = []
         # The indexing slot of each load and store: codegen numbers them in
         # the order it lowers them (one in a ``while`` condition keeps its
@@ -2555,20 +2555,29 @@ class DeviceIRAnalysis:
             if node.target in (memory_ops.load, memory_ops.store):
                 slots.setdefault(node, slot)
 
-        def allocation_of(
-            fake: torch.Tensor,
-        ) -> tuple[torch.UntypedStorage, int | None] | None:
-            """The local allocation a tensor views and the rank whose copy a
-            peer view reaches (None: this rank's), or None when unknown."""
+        # Tensor arguments that overlap at run time are one allocation
+        # (``CompileEnvironment.input_storage_aliases``, which the binding's
+        # key partitions by), keyed by its first argument's storage.
+        aliases = env.input_storage_aliases
+        overlapping = set(aliases.values())
+
+        def allocation_of(fake: torch.Tensor) -> tuple[int, int | None] | None:
+            """The local allocation a tensor views (``id`` of its storage) and
+            the rank whose copy a peer view reaches (None: this rank's), or
+            None when unknown."""
             source = host.compiler_state.ssa_source(fake)
             if source is None:
                 return None
             storage = source.untyped_storage()
-            return host.compiler_state.peer_views.get(storage, (storage, None))
+            peer = host.compiler_state.peer_views.get(storage, (storage, None))
+            if peer is None:
+                return None  # a peer view of no known owner
+            storage, owner_rank = peer
+            return aliases.get(id(storage), id(storage)), owner_rank
 
         # Allocations some memory op of the kernel writes: a load of this
         # rank's copy of any other one reads one value for the whole launch.
-        written: set[torch.UntypedStorage] = set()
+        written: set[int] = set()
         for graph_analysis in self.graphs:
             for node in graph_analysis.nodes:
                 if node.op == "call_function" and (
@@ -2645,11 +2654,16 @@ class DeviceIRAnalysis:
                     # rank; an unmapped peer view has none (allocation_id
                     # stays -1 and the check below rejects the kernel).
                     allocation = allocation_of(fake)
+                    placed = True
                     if allocation is not None:
                         storage, owner_rank = allocation
                         allocation_id = allocation_ids.setdefault(
                             storage, len(allocation_ids)
                         )
+                        # Each of the overlapping arguments sits where the call
+                        # puts it: the binding fixes its layout, not its offset
+                        # from the others.
+                        placed = storage not in overlapping
 
                     def symbolic_layout_value(
                         value: int | torch.SymInt,
@@ -2670,7 +2684,7 @@ class DeviceIRAnalysis:
                     symbolic_layout = tuple(
                         symbolic_layout_value(value) for value in raw_layout
                     )
-                    layout_is_symbolically_exact = not any(
+                    layout_is_symbolically_exact = placed and not any(
                         _has_unbacked(expression) for expression in symbolic_layout
                     )
                     rank = fake.ndim
