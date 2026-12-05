@@ -695,6 +695,64 @@ def chained_half(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Ten
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def mixed_dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A float32 accumulation of ``x @ y`` over a K loop, the operands of two
+    float dtypes (``mpp_matmul._check_dtypes``)."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def mixed_pv_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """One head's ``softmax(q k^T) v`` with P rounded to float16 against v's
+    bfloat16 tile: a chained lhs (P from its scores' fragments) of another
+    float dtype than its rhs, the 8da4w build's "mix" attention product."""
+    m, d = q.size()
+    n = k.size(0)
+    hl.specialize(d)
+    out = torch.empty([m, d], dtype=F32, device=q.device)
+    for tile_m in hl.tile(m):
+        m_i = hl.full([tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_m], dtype=F32)
+        acc = hl.zeros([tile_m, d], dtype=F32)
+        for tile_n in hl.tile(n):
+            s = hl.dot(q[tile_m, :], k[tile_n, :].T, out_dtype=F32)
+            m_ij = torch.maximum(m_i, torch.amax(s, -1))
+            p = torch.exp(s - m_ij[:, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, None]
+            acc = hl.dot(p.to(torch.float16), v[tile_n, :], acc=acc)
+            m_i = m_ij
+        out[tile_m, :] = acc / l_i[:, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def mixed_computed_rhs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``x @ exp(y)`` accumulated in float32 over a K loop: a view times a
+    computed operand of another float dtype."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], torch.exp(y[tile_k, tile_n]), acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
 #: The softmax scale of the grouped-scale attention kernels.
 GROUPED_SCALE = 0.34206289052963257
 

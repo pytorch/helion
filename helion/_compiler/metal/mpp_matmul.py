@@ -1755,7 +1755,6 @@ def _plan_matmuls(
                 defer_vecs=fragment is not None or lines is not None,
                 invariant_views=invariant_views,
                 nibbles=nibbles,
-                mixed_floats=fragment is None,
             )
         else:
             group = _plan_full_k(
@@ -1766,7 +1765,6 @@ def _plan_matmuls(
                 widen,
                 invariant_views,
                 nibbles,
-                mixed_floats=fragment is None,
             )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
@@ -2176,7 +2174,6 @@ def _plan_group(
     defer_vecs: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
-    mixed_floats: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
@@ -2248,7 +2245,7 @@ def _plan_group(
         levels=levels,
         batch_block=batch,
     )
-    _check_dtypes(group, mixed_floats)
+    _check_dtypes(group)
     if update:
         upd = _insert(_mpp_upd, acc, args=(placeholder, acc))
         for user in list(acc.users):
@@ -2433,14 +2430,21 @@ def _mnk(matmul: Node, k_block: int) -> tuple[int, int, tuple[int, int], int | N
     return m, n, kdim, batch
 
 
-def _check_dtypes(group: MppGroup, mixed_floats: bool) -> None:
-    """Refuse operands of two dtypes, but for two float dtypes on MPP's
-    cooperative ops (``mixed_floats``): ``matmul2d`` multiplies every pair
-    of half, bfloat and float into float (MPPTensorOpsMatMul2d.h), the
-    group's accumulator.  Simdgroup fragments take one element type."""
+def _check_dtypes(group: MppGroup) -> None:
+    """Refuse operands of two dtypes unless both are float dtypes, which
+    Metal multiplies into a float accumulator on either path: MPP's
+    ``matmul2d`` takes every pair of half, bfloat and float
+    (MPPTensorOpsMatMul2d.h), and ``simdgroup_multiply_accumulate`` takes
+    any floating-point ``a``, ``b``, ``c`` and ``d`` (metal_simdgroup_matrix:
+    ``is_floating_point_v`` of each, 8x8x8), which a fragment run meets with
+    float fragments (``fragment_mma.run_form``)."""
     lhs, rhs = group.lhs.dtype, group.rhs.dtype
-    if lhs != rhs and not (mixed_floats and lhs in _DTYPES and rhs in _DTYPES):
-        raise metal_unsupported("MPP operands of two dtypes")
+    if lhs != rhs and not (lhs in _DTYPES and rhs in _DTYPES):
+        raise metal_unsupported(
+            f"matmul operands of two dtypes ({lhs} and {rhs}): Metal multiplies "
+            "operands of two dtypes only when both are half, bfloat or float "
+            "(MPP matmul2d; simdgroup_multiply_accumulate, is_floating_point_v)"
+        )
 
 
 def acc_dtype(operand: torch.dtype) -> torch.dtype:
@@ -2486,7 +2490,6 @@ def _plan_full_k(
     widen: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
-    mixed_floats: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
@@ -2540,7 +2543,7 @@ def _plan_full_k(
         ),
         batch_block=batch,
     )
-    _check_dtypes(group, mixed_floats)
+    _check_dtypes(group)
     _storage(group, acc)
     group.recomputable = Recomputable(group, graphs)
     _classify_uses(group, graphs)

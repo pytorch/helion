@@ -1102,10 +1102,13 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
     operand fragments' element type.  A chained side reads its source's
     fragments a K step at a time, in order, and a tile side loads them so
     (:func:`tile_side`); such a run's operand fragments hold the operands'
-    own type (half or bfloat); any other run keeps the order
-    :func:`emit_fragment_run` describes and float fragments.  A 16x16
-    atom's run takes K in order, so a lane's four adjacent elements of a
-    fragment that run along K are adjacent K positions, and holds the
+    own type (half or bfloat) when both operands have it; any other run
+    keeps the order :func:`emit_fragment_run` describes and float
+    fragments.  Operands of two float dtypes (``mpp_matmul._check_dtypes``)
+    take float fragments, which hold either operand's values exactly, so
+    each product and the float accumulation are those of a mixed MMA.  A
+    16x16 atom's run takes K in order, so a lane's four adjacent elements
+    of a fragment that run along K are adjacent K positions, and holds the
     operands' type (:func:`nax_refusal`), the cooperative tensors' input
     type, which their values take exactly."""
     natural = (
@@ -1114,7 +1117,11 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
         or any(tile_side(group, side) for side in (0, 1))
     )
     element = "float"
-    if natural and group.lhs.dtype in (torch.float16, torch.bfloat16):
+    if (
+        natural
+        and group.lhs.dtype == group.rhs.dtype
+        and group.lhs.dtype in (torch.float16, torch.bfloat16)
+    ):
         element = CompileEnvironment.current().backend.dtype_str(group.lhs.dtype)
     return natural, element
 
