@@ -5553,10 +5553,11 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                     * scale[:, :, None]
                 ).reshape(batch, intermediate) @ w2.float()
                 torch.testing.assert_close(out, expected, rtol=3e-2, atol=3e-2)
-                if (batch, intermediate, group_size) == (2, 128, 32):
-                    # This schedule's task loop holds a guarded scheduler wait:
-                    # Triton must not pipeline it across the wait (at one stage
-                    # nothing is pinned: the guarded-spin unit test).
+                if "tile_dependency_readiness_wait =" in code:
+                    # A task loop holding a guarded scheduler wait: Triton must
+                    # not pipeline it across the wait (at one stage nothing is
+                    # pinned: the guarded-spin unit test).  Where the keys are
+                    # exact, the last producer runs the consumer: no wait.
                     self.assertTrue(_pinned_task_loops(code))
 
                 if reverse_groups:
@@ -5760,59 +5761,25 @@ _ORACLE_UNCHECKED = {
 # The relations a case does not get exact: (exact, superset, failed); a failed
 # relation is all to all.  Every other case gets every relation exact.
 _ORACLE_INEXACT = {
-    "_two_roots_reading/dynamic": (0, 0, 1),
-    "broadcast_index_consumer/dynamic/48x80": (0, 0, 1),
-    "cartesian_affine_chain/dynamic/48x80": (0, 0, 1),
-    "cartesian_affine_join/dynamic/48x80": (0, 0, 2),
-    "coalesced_multi_producer_join/dynamic": (1, 0, 1),
-    "coalesced_single_producer_fanout/dynamic/48x80": (0, 0, 1),
-    "conditional_payload_completion_chain/static": (1, 1, 0),
-    "conditional_payload_completion_chain/dynamic": (0, 0, 2),
-    "counter_read_before_barrier/static": (3, 0, 1),
     "counter_read_before_barrier/dynamic": (3, 0, 1),
-    "fan_in_and_split_keyed_consumers/dynamic": (0, 0, 4),
-    "fixed_block_dense_span_chain/dynamic/200": (0, 0, 1),
+    "counter_read_before_barrier/static": (3, 0, 1),
+    "fan_in_and_split_keyed_consumers/dynamic": (2, 0, 2),
     "fixed_index_view_chain/dynamic/8x6x80": (0, 0, 1),
     "fixed_index_view_halves/dynamic/8x6x80": (0, 0, 2),
-    "flat_load_after_store/static": (0, 1, 0),
     "flat_load_after_store/dynamic": (0, 1, 0),
-    "guarded_prefix_chain/dynamic": (0, 0, 2),
-    "guarded_readiness_fanout/dynamic": (0, 0, 1),
-    "guarded_row_pair/dynamic": (0, 0, 1),
-    "inline_then_two_rows/dynamic/48x80": (0, 0, 3),
-    "keyed_rows_beside_whole_read/dynamic/48x80": (1, 0, 1),
-    "masked_rows_chain/static": (0, 1, 0),
+    "flat_load_after_store/static": (0, 1, 0),
     "masked_rows_chain/dynamic": (0, 1, 0),
-    "mixed_radix_continuation/static/48x80": (0, 2, 0),
-    "mixed_radix_continuation/dynamic/48x80": (0, 2, 0),
+    "masked_rows_chain/static": (0, 1, 0),
+    "mixed_radix_continuation/dynamic/48x80": (1, 1, 0),
     "mixed_radix_continuation/static/40x72": (0, 2, 0),
-    "nested_early_completion_chain/dynamic/48x80": (0, 0, 2),
-    "nested_load_store_chain/dynamic/48x80": (0, 0, 2),
-    "nested_store_chain/dynamic/48x80": (0, 0, 1),
-    "nested_two_axis_consumer/dynamic/48x80": (0, 0, 1),
+    "mixed_radix_continuation/static/48x80": (1, 1, 0),
     "offset_affine_chain/static/200": (0, 0, 1),
-    "overshooting_tile_chain/dynamic/48x80": (0, 0, 1),
-    "pdl_store_chain/dynamic/48x80": (0, 0, 1),
-    "pdl_unwaited_chain/dynamic/48x80": (0, 0, 1),
-    "prewait_singleton_reduction/dynamic/48x80": (0, 0, 2),
     "regrouped_view_of_whole_rows/dynamic": (0, 0, 2),
-    "row_block_beside_whole_rows/dynamic/8x6x80": (0, 0, 2),
-    "runtime_bound_store_chain/static": (0, 0, 1),
     "runtime_bound_store_chain/dynamic": (0, 0, 1),
-    "scaled_then_self_guarded_chain/static": (2, 1, 0),
-    "shard_of_whole_rows/dynamic": (0, 0, 2),
-    "singleton_gate_chain/dynamic/48x80": (1, 0, 2),
-    "singleton_root_join/dynamic/48x80": (0, 0, 2),
-    "size_one_view_chain/dynamic/48x80": (0, 0, 1),
+    "runtime_bound_store_chain/static": (0, 0, 1),
+    "source_ordered_reader/dynamic": (1, 1, 0),
     "source_ordered_reader/static": (1, 1, 0),
-    "source_ordered_reader/dynamic": (0, 1, 1),
-    "split_independent_merge/dynamic": (0, 0, 1),
-    "split_keyed_and_fan_in_consumers/dynamic": (0, 0, 4),
-    "split_merge_chain/dynamic/48x80": (0, 0, 1),
-    "split_merge_then_independent/dynamic": (0, 0, 1),
-    "split_norm_then_scale/dynamic/8x6x80": (1, 0, 2),
-    "streamed_sibling_reductions/dynamic/48x80": (0, 0, 2),
-    "streamed_singleton_reduction/dynamic/48x80": (0, 0, 2),
+    "split_keyed_and_fan_in_consumers/dynamic": (2, 0, 2),
     "three_way_affine_chain/static/40x72": (2, 1, 0),
 }
 

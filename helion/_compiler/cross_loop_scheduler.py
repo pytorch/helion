@@ -3462,6 +3462,41 @@ def build_static_pipeline_plan(
             )
         ),
     )
+    symbolic_dependencies = instantiate_symbolic_dependencies(
+        dependency_graph,
+        root_domains=root_domains,
+        site_domains=site_domains,
+        prove_nonnegative=prove_nonnegative,
+    )
+    # A dependency whose every relation is empty (no consumer task reads what
+    # a producer task writes) orders nothing.
+    vacuous = {
+        d.dependency_id
+        for d in symbolic_dependencies
+        if d.incidence is not None and not d.incidence.items_by_key.pieces
+    } - {
+        d.dependency_id
+        for d in symbolic_dependencies
+        if d.incidence is None or d.incidence.items_by_key.pieces
+    }
+    if vacuous:
+        symbolic_dependencies = tuple(
+            d for d in symbolic_dependencies if d.dependency_id not in vacuous
+        )
+        dependency_graph = dataclasses.replace(
+            dependency_graph,
+            edges=tuple(
+                dataclasses.replace(edge, access_dependencies=kept)
+                for edge in dependency_graph.edges
+                if (
+                    kept := tuple(
+                        dependency
+                        for dependency in edge.access_dependencies
+                        if dependency.dependency_id not in vacuous
+                    )
+                )
+            ),
+        )
 
     def plan_for(
         symbolic_dependencies: tuple[TileDependencyRelation, ...],
@@ -3686,12 +3721,6 @@ def build_static_pipeline_plan(
             peer_counters=peer_counters,
         )
 
-    symbolic_dependencies = instantiate_symbolic_dependencies(
-        dependency_graph,
-        root_domains=root_domains,
-        site_domains=site_domains,
-        prove_nonnegative=prove_nonnegative,
-    )
     plan = plan_for(symbolic_dependencies)
     # The ladder: an obligation a root barrier orders because its relation's
     # form found no counter (StaticPipelinePlan.form_failures) retries one rung

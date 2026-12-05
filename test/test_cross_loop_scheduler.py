@@ -21,6 +21,7 @@ import helion
 from helion import exc
 from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_scheduler
+from helion._compiler import footprint
 from helion._compiler.cross_loop_scheduler import ReadinessConsumer
 from helion._compiler.cross_loop_scheduler import ReadinessCounterPlan
 from helion._compiler.cross_loop_scheduler import ReadinessEvent
@@ -225,11 +226,12 @@ def _reads_the_upper_bytes_of_the_written_half(x: torch.Tensor) -> torch.Tensor:
 @skipIfTileIR("TileIR does not support barrier operations")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_views_with_another_element_size_order_their_roots() -> None:
-    """Layouts count elements of each view's own dtype. An int8 view's task c
+    """Views of other element sizes meet on bytes. An int8 view's task c
     reads the bytes the int16 task c // 2 writes, not task c's, so the pair
-    takes a root barrier instead of a continuation; and int8 bytes n/2..n-1 lie
-    in int16 elements 0..n/2-1, so the second kernel's roots are ordered
-    although their element ranges are apart."""
+    waits on a readiness counter, not a continuation (a producer feeds two
+    consumer tasks); and int8 bytes n/2..n-1 lie in int16 elements 0..n/2-1,
+    so the second kernel's roots are ordered although their element ranges
+    are apart."""
     args = (torch.zeros(256, dtype=torch.int16),)
     config = helion.Config(
         block_sizes=[16, 16],
@@ -239,7 +241,7 @@ def test_views_with_another_element_size_order_their_roots() -> None:
     with cuda_metadata_trace():
         kernel = helion.kernel(_reads_int16_elements_as_int8, static_shapes=True)
         code = kernel.bind(args).to_triton_code(config)
-    assert "tile_dependency_root_barrier_wait" in code, code
+    assert "tile_dependency_readiness_wait" in code, code
     assert "tile_dependency_continuation_task" not in code, code
     with cuda_metadata_trace():
         kernel = helion.kernel(
@@ -248,6 +250,32 @@ def test_views_with_another_element_size_order_their_roots() -> None:
         bound = kernel.bind(args)
         code = bound.to_triton_code(bound.config_spec.default_config())
     assert "grid_barrier(" in code, code
+
+
+def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    out = torch.empty_like(x)
+    for tile in hl.tile(n // 2, block_size=16):
+        out[tile] = x[tile] + 1
+    for tile in hl.tile(n // 2, block_size=16):
+        upper = n // 2 + tile.begin + hl.arange(16)
+        out[upper] = hl.load(x, [upper]) * 2
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_dependency_with_an_empty_relation_orders_nothing() -> None:
+    """The loops write the two halves of ``out``: their write-after-write
+    dependency's relation is empty, so neither waits on the other."""
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with cuda_metadata_trace():
+        kernel = helion.kernel(_writes_the_two_halves, static_shapes=True)
+        code = kernel.bind((torch.zeros(256),)).to_triton_code(config)
+    assert "grid_barrier(" not in code, code
+    assert "tile_dependency_root_barrier_wait" not in code, code
+    assert "tile_dependency_readiness_wait" not in code, code
 
 
 def _nested_window(x: torch.Tensor) -> torch.Tensor:
@@ -1042,6 +1070,56 @@ def _access(
     )
 
 
+_engine_incidence = footprint.incidence
+
+
+def _tile_incidence(
+    producer: TileAccess,
+    producer_domain: CoordinateDomain,
+    consumer: TileAccess,
+    consumer_domain: CoordinateDomain,
+    prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
+) -> Incidence | str:
+    """The incidence of two FX-free accesses ``_access`` builds (one tile of a
+    128-element tensor each): consumer task c waits for the producer tiles
+    its own tile overlaps.  Accesses of a kernel, and the engine's layout
+    preconditions, take the engine's."""
+    if (
+        producer.graph_node_index >= 0
+        or consumer.graph_node_index >= 0
+        or not producer.layout_is_symbolically_exact
+        or not consumer.layout_is_symbolically_exact
+    ):
+        return _engine_incidence(
+            producer, producer_domain, consumer, consumer_domain, prove_nonnegative
+        )
+    ((p_axis, p_count),) = producer_domain.axis_counts_items
+    ((c_axis, _c_count),) = consumer_domain.axis_counts_items
+    p_block = producer_domain.block_sizes[p_axis]
+    c_block = consumer_domain.block_sizes[c_axis]
+    c = coordinate_axis_symbol(c_axis)
+    items = CoordinateRelation(
+        consumer_domain,
+        producer_domain,
+        (
+            _CoordinateRelationPiece(
+                ((c_axis, 0, _c_count, 1),),
+                (
+                    (
+                        p_axis,
+                        FloorDiv(c_block * c, p_block),
+                        sympy.Min(
+                            p_count, FloorDiv(c_block * c + c_block - 1, p_block) + 1
+                        ),
+                        1,
+                    ),
+                ),
+            ),
+        ),
+    )
+    return Incidence.from_fibers(items, keys_by_item=items.converse())
+
+
 def _dependency_graph(
     root_axes: list[list[int]],
     *accesses: TileAccess,
@@ -1081,6 +1159,12 @@ def _configured_readiness_graph(
 
 
 class TestCrossLoopScheduler(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(footprint, "incidence", _tile_incidence)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_dispatch_mode_changes_only_physical_root_ownership(self) -> None:
         roots = tuple(
             _domain((axis, count, 1), identity=root)

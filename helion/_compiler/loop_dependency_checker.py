@@ -491,54 +491,15 @@ def _pointer_storages(target: object) -> set[int]:
 
 def _non_overlapping(target: object) -> bool:
     """Whether the tensor ``target`` names maps distinct elements to distinct
-    addresses: a fresh allocation torch lays out itself
-    (``allocation_is_non_overlapping``), or each dimension's stride, smallest
-    first, passes the offsets the dimensions with smaller strides reach.
-    Symbolic strides count when the generated wrapper lays the tensor out from
-    its sizes; the order is taken only where it is provable, never guarded."""
+    addresses in every call (``layout_is_non_overlapping``)."""
     from .compile_environment import CompileEnvironment
 
     value = target.meta.get("val") if isinstance(target, Node) else None
-    if not isinstance(value, torch.Tensor) or not CompileEnvironment.has_current():
-        return False
-    env = CompileEnvironment.current()
-    if env.allocation_is_non_overlapping(value):
-        return True
-    if not env.traced_strides_hold(value):
-        return False
-    exact = env.tensor_layout_is_symbolically_exact(value)
-    dims: list[tuple[int | torch.SymInt, int | torch.SymInt]] = []
-    for dim, size in enumerate(value.size()):
-        if statically_known_true(size == 1):
-            continue
-        # A stride the cache key leaves open, as under dynamic shapes, may be
-        # any in a later call, an expanded view's 0 included; one the wrapper
-        # computes from the sizes (an allocation) is that expression in every
-        # call.
-        stride = env.known_stride(value, dim)
-        if stride is None and exact:
-            stride = value.stride(dim)
-        if stride is None:
-            return False
-        dims.append((size, stride))
-    reach: int | torch.SymInt = 0
-    while dims:
-        # The provably smallest stride (sorting symbolic strides would guard).
-        smallest = next(
-            (
-                i
-                for i, (_, stride) in enumerate(dims)
-                if all(statically_known_true(stride <= other) for _, other in dims)
-            ),
-            None,
-        )
-        if smallest is None:
-            return False
-        size, stride = dims.pop(smallest)
-        if not statically_known_true(stride > reach):
-            return False
-        reach = reach + (size - 1) * stride
-    return True
+    return (
+        isinstance(value, torch.Tensor)
+        and CompileEnvironment.has_current()
+        and CompileEnvironment.current().layout_is_non_overlapping(value)
+    )
 
 
 def _same_index(first: object, second: object) -> bool:
