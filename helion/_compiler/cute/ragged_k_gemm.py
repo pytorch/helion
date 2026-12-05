@@ -31,15 +31,10 @@ device data (rows saved in an arena another kernel laid out):
 The window is read in place as well: the loaded base, which the source keeps
 on a TensorMap (16-byte) boundary, lays the source's rows on the buffer.
 
-A descriptor holds whole rows: the kernel reads a row of a group that the
-buffer's first or last element cuts as zeros, where the source reads the
-elements of it that the buffer holds.  Which row a position cuts is device
-data.  A buffer on which no position cuts a row is read like a matrix
-(``window_can_cut_a_row``).  On any other buffer the lowering is the
-caller's to ask for and is not the autotuner's to pick: it gets no seed and
-no search field there, and an explicit ``cute_ragged_k_gemm=True`` takes it
-under the precondition that every row of a group lies whole in the buffer
-(KNOWN_GAPS.md, ``cute-ragged-k-gemm-reads-a-cut-row-as-zeros``).
+A TensorMap covers the rows the buffer holds whole. If a group contains
+a partially present row, its epilogue reads the valid features with scalar
+loads and accumulates that row's product in FP32.
+Positions and group bounds stay on the device, including during graph replay.
 
 No operand's extent takes a row out of a group.  A group's K is its run
 from the first of its rows that some operand holds to the last one, and
@@ -47,8 +42,9 @@ every operand, a matrix as a buffer, is read through a descriptor of the
 rows it holds itself: a row outside them is filled with zeros beside the
 other operand's row, so a NaN there stays one, as it does in the source's
 ordinary lowering, which masks a read past a tensor's end to zero
-(``rewrite_operands``).  A group no operand holds a row of has no row, and
-its plane is zeros.  One operand at most is a window, under a 32-bit index
+(``rewrite_operands``). Groups outside both nominal row grids use zeros
+unless their 32-bit flat indices wrap into the buffer. Wrapped groups use the spare warp's bounded
+elementwise reduction.  One operand at most is a window, under a 32-bit index
 type: the buffer's rows then lie at most a 32-bit position from the
 matrix's, where the kernel's 32-bit row starts name them.
 """
@@ -164,8 +160,8 @@ class RaggedKGemmProof:
     lhs_window: RaggedKWindow | None = None
     rhs_window: RaggedKWindow | None = None
     # Rows each operand holds: a matrix's, and the whole rows a flat buffer
-    # holds from its first element.  A group's K runs from its first row
-    # that some operand holds to its last (``rewrite_in_place``).
+    # holds from its first element. Group scheduling also accounts for any
+    # partial rows at the device position and for a wrapped flat subscript.
     lhs_rows: int = field(kw_only=True)
     rhs_rows: int = field(kw_only=True)
     # Elements from one row of an operand to the next: a matrix's row stride
@@ -279,9 +275,9 @@ def _row_load(
     """``operand[start + r.index, tile]``: the operand, its host expression
     and the block id of its feature tile.
 
-    The plain subscript alone.  The mask of ``hl.load(operand, [...],
-    extra_mask=...)`` is a value of its own, which this proof does not read:
-    that form is not this program and keeps its ordinary lowering."""
+    The proof recognizes the plain subscript. An explicit extra mask can
+    discard in-bounds features independently of the buffer geometry and
+    keeps its ordinary lowering."""
     if (
         not _is_call(node, memory_ops.load)
         or not isinstance(node, torch.fx.Node)
@@ -537,10 +533,7 @@ def window_can_cut_a_row(proof: RaggedKGemmProof) -> bool:
     across the buffer's first or last element: a conservative test, False
     only where none does.
 
-    A descriptor holds whole rows, so the kernel reads such a row as zeros,
-    where the source reads the elements of it that the buffer holds: for a
-    group that has the row the kernel's result is not the source's.  No
-    position cuts a row where
+    No position cuts a row where
     - the position is a whole number of rows: its scale is a multiple of the
       pitch, and the pitch divides the 2**32 elements that the source's
       32-bit position wraps by (a power of two), so a wrapped position is one
@@ -548,14 +541,7 @@ def window_can_cut_a_row(proof: RaggedKGemmProof) -> bool:
     - the buffer ends with a row's features or in the padding behind them.
     These conditions are sufficient and not necessary: rows of 256 features
     512 elements apart at a position counted in 256 elements are cut by no
-    position and answer True.  Where the answer is True, which row is cut,
-    and whether a group has it, is device data, which neither a bind nor a
-    launch reads (a compiled function replayed in a CUDA graph runs no host
-    code).  There the lowering is not offered to the autotuner
-    (``RaggedKFacts.offered``), and tuning data collected on another shape
-    is not applied (``ragged_k_config_is_offered``): only a config that the
-    caller names takes it, under the precondition that every row of a group
-    lies whole in the buffer."""
+    position and answer True. The device checks which groups need edge loads."""
     for window, features in (
         (proof.lhs_window, proof.m),
         (proof.rhs_window, proof.n),
@@ -992,13 +978,9 @@ def prove_ragged_k_gemm(
     # position, behind the matrix's rows as inside them: a tensor of 2**31
     # elements or more has no 32-bit index type (a fixed one is refused at
     # bind, and the automatic one is 64-bit, where a window is declined).
-    # The offsets can still name a row that neither operand holds and whose
-    # product wraps into the buffer (row 2**24 at a pitch of 256).  The
-    # source's ordinary lowering bounds the wrapped index and reads the
-    # buffer there (``KNOWN_GAPS.md``, index-tensor-out-of-bounds), and
-    # reference mode wraps the same way.  The kernel names rows by their
-    # numbers: a row that neither operand holds by its number is no row of
-    # a group, whatever its flat index wraps to.  This lowering's choice.
+    # A wrapped address in a group outside this range is handled by the
+    # spare warp. This bound ensures that its modular read visits at most
+    # one matrix row in a period of the flat operand's index.
     if any(rows * window.pitch >= 1 << 31 for window in windows):
         return None
     if any(
