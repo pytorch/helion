@@ -81,12 +81,37 @@ class CuteResidentSequenceHeuristic(AutotunerHeuristic):
         seeds = cls.get_seed_configs(env, device_ir)
         return seeds[0] if seeds else None
 
+    @staticmethod
+    def _writes_what_it_reads(env: CompileEnvironment) -> bool:
+        """Whether the kernel stores into a tensor it also loads: a running
+        statistic updated in place (a BatchNorm in training's), a row
+        rewritten in place.  The resident and reload schedules refuse every
+        layout of such a kernel: ``materialize_resident_sequences`` declines a
+        body any of whose read roots it cannot prove disjoint from a written
+        one (``proven_disjoint_tensor_pairs`` pairs two different tensors),
+        and a tensor is never disjoint from itself; the barrier pass may
+        refuse the race first.  By tensor name (``MemoryOpFact.tensor_name``,
+        the root name the proof pairs): two names of one storage are refused
+        too, but keep their seeds, as before."""
+        facts = env.config_spec.memory_op_facts
+        loaded = {
+            fact.tensor_name
+            for fact in facts
+            if fact.kind == "load" and fact.tensor_name is not None
+        }
+        return any(
+            fact.kind == "store" and fact.tensor_name in loaded for fact in facts
+        )
+
     @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
         plan = cls._plan(env, device_ir)
-        if plan is None:
+        if plan is None or cls._writes_what_it_reads(env):
+            # A kernel that writes a tensor it reads gets no seed whose
+            # compile is known to fail; the facts registered for the bounded
+            # schedules (``register_facts``) stay.
             return None
         row, columns = plan
         spec = env.config_spec
