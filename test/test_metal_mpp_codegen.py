@@ -24,6 +24,7 @@ from helion._compiler.metal.metal_jit import least_threadgroup_bytes
 from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import Q_VIEW
+from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_q_before_loop_into
 from helion._testing.metal import render_code_and_msl
@@ -344,7 +345,46 @@ def grouped_int8_products(
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def dot_transposed_accumulator(
+    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
+) -> torch.Tensor:
+    """An accumulator bound to the other tile's lanes (``t[tm, tn].T``),
+    stored back transposed, so no store meets it at another block."""
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty([n, m], dtype=torch.float32, device=a.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = t[tm, tn].T
+        for tk in hl.tile(k):
+            acc = hl.dot(a[tm, tk], b[tk, tn], acc=acc)
+        out[tn, tm] = acc
+    return out
+
+
 class TestMppCodegen(unittest.TestCase):
+    def test_transposed_accumulator_refused_at_the_matmul(self) -> None:
+        """The accumulator meets the product, whose dims are its operands':
+        hl.dot's result has the accumulator's own shape, so the check doesn't
+        compare it with the result."""
+        args = (torch.randn(64, 32), torch.randn(32, 64), torch.randn(64, 64))
+        with self.assertRaisesRegex(exc.BackendUnsupported, "a matmul accumulator"):
+            render_msl(
+                dot_transposed_accumulator,
+                args,
+                helion.Config(block_sizes=[16, 16, 32], metal_matmul="scalar"),
+            )
+
+    def test_dot_into_a_carry_beside_a_reduction(self) -> None:
+        """``attention_dot_acc`` renders: an hl.dot into ``acc`` returns
+        ``acc``'s shape.  With its operands' dims instead (V's head dim among
+        them), the loop that carries ``acc`` beside the running max of a bf16
+        product taken in float32 failed the check for a reduction broadcast
+        across two tile axes (``ShapeMismatch``) before any lowering ran."""
+        q, k, v = (torch.randn(2, n, 64, dtype=torch.bfloat16) for n in (32, 128, 128))
+        config = helion.Config(block_sizes=[1, 16, 32], metal_matmul="scalar")
+        render_msl(attention_dot_acc, (q, k, v), config)
+
     def test_dot_the_planner_skips_keeps_every_dot_scalar(self) -> None:
         """An hl.dot without an acc argument outside its K loop's body is no
         per-tile product the planner takes, so neither dot of the kernel runs
