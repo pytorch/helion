@@ -4506,7 +4506,10 @@ class TestHeuristicRegistry(TestCase):
                 "pallas_matmul_f32_no_tiling_seed",
             ),
             "metal": (
+                "metal_pointwise",
+                "metal_nd_pointwise",
                 "metal_strict_row_scan",
+                "metal_output_row_stream",
                 "metal_row_reduction",
                 "metal_streaming_reduction",
                 "metal_staged_matmul",

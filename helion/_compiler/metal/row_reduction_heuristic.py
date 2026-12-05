@@ -42,6 +42,7 @@ from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
 from .backend import MetalBackend
 from .loop_counter import steps_fit_int
+from .scalar_partition import full_thread_tile_config
 
 if TYPE_CHECKING:
     from ...autotuner.config_fragment import BlockSizeFragment
@@ -332,18 +333,17 @@ class MetalStrictRowScanHeuristic(MetalRowReductionHeuristic):
             # third pass still requires the prior complete-tile layout.
             return len(passes) == 2 and pitch >= extent
 
+        stages = [(outer, axis) for axis in passes]
         return [
-            Config(
-                block_sizes=[
-                    1 if b.block_id == outer else width for b in spec.block_sizes
-                ],
-                num_threads=[
-                    1 if b.block_id == outer else width for b in spec.num_threads
-                ],
-                num_warps=width // SIMD_WIDTH,
-            )
+            seed
             for width in (MAX_THREADS_PER_THREADGROUP, MAX_THREADS_PER_THREADGROUP // 2)
             if all(scan_fits(axis, width) for axis in passes)
+            and (
+                seed := full_thread_tile_config(
+                    spec, {outer: 1, **dict.fromkeys(passes, width)}, stages
+                )
+            )
+            is not None
         ]
 
 
