@@ -58,6 +58,11 @@ KERNELS = [
     "nvfp4_gemm_sm120",
     "w4a8_gemm_sm120",
     "nvfp4_kv_attention_sm120",
+    # RTX 50-series (sm120) CuTe: int4 x int8 prefill linears.
+    "int4_int8_gemm_cute",
+    "int4_int8_gate_up_cute",
+    # RTX 50-series (sm120) CuTe: prefill attention over a BF16 KV pool.
+    "bf16_kv_prefill_attention_cute",
     # B200 tcgen05 register-fragment epilogues.
     "projection_rotary",
     "interleaved_swiglu",

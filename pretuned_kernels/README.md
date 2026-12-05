@@ -7,7 +7,7 @@ who want to quickly try Helion.
 
 The checked-in heuristics let these kernels run immediately without online
 autotuning.  Each entry lists the NVIDIA architecture it supports (currently
-H100, B200, or both; four entries are for SM120, the RTX 50xx and RTX PRO
+H100, B200, or both; seven entries are for SM120, the RTX 50xx and RTX PRO
 Blackwell GPUs, alone), and Helion picks the matching file at runtime.  Treat the
 files as kernel recipes: copy the kernel and its local `_helion_aot_*` heuristic
 into your code, then retune when your target shapes or hardware differ
@@ -51,6 +51,9 @@ pretuned_kernels/
 ├── nvfp4_gemm_sm120/                 # SM120 CuTe NVFP4 W4A4 GEMM with row and tensor scales
 ├── w4a8_gemm_sm120/                  # SM120 CuTe W4A8 GEMM (NVFP4 weight decoded to MXFP8)
 ├── nvfp4_kv_attention_sm120/         # SM120 CuTe GQA prefill attention over an NVFP4 KV cache
+├── int4_int8_gemm_cute/              # RTX 50-series (sm120) CuTe int4 x int8 linear
+├── int4_int8_gate_up_cute/           # RTX 50-series (sm120) CuTe int4 x int8 gate/up + SiLU-and-mul
+├── bf16_kv_prefill_attention_cute/   # RTX 50-series (sm120) CuTe prefill attention over a BF16 KV pool
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── gather_gemv_cute/                 # B200 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
@@ -117,6 +120,9 @@ there rather than replacing the discovery file.
 | `nvfp4_gemm_sm120` | The same model's MLP projections, `(N, K)` = (19968, 6656) and (6656, 19968), at `M` = 16, 512 and 4096 (SM120 CuTe only) | `torch._scaled_mm` (cuBLASLt NVFP4) and an in-place multiply by the row and tensor scales |
 | `w4a8_gemm_sm120` | The attention projections of `mxfp8_gemm_sm120`, with the weight in NVFP4 (SM120 CuTe only) | `torch._scaled_mm` (cuBLASLt MXFP8) on the weight decoded to MXFP8 beforehand, and an in-place multiply by the per-column scale |
 | `nvfp4_kv_attention_sm120` | The same model's prefill attention, 32 q / 2 kv heads of 128, 4096 queries: sliding (2048-key window, 6143-slot ring) and global (8192-position cache) layers at kv_len 4096 and 8192 (SM120 CuTe only) | `scaled_dot_product_attention` with a boolean mask and compiled `flex_attention` with a block mask, over a BF16 copy of the decoded cache |
+| `int4_int8_gemm_cute` | Prefill linears `(M, N, K)` at M 4096 / 1024, 4-bit weights with a scale and an FP16 offset per 256 K values, per-token INT8 activations (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` of the dequantized operands |
+| `int4_int8_gate_up_cute` | The fused gate/up projection `(M, F, K)` of the same formats, with the SiLU-and-mul epilogue (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` then `F.silu(gate) * up` |
+| `bf16_kv_prefill_attention_cute` | Prefill chunks of 4096 rows of one sequence over a BF16 KV pool in the batched-sequence layout (32 q / 2 kv heads, D 128): a sliding layer (window 2048 over a 6143-row ring) at kv_end 4096 and 8192, a global layer (a 16384-row history) at kv_end 4096, 8192 and 16384 (RTX 50-series CuTe only) | PyTorch SDPA (flash or memory-efficient with the bottom-right causal mask where the mask is causal only, memory-efficient with a boolean mask built once where the window cuts keys) + compiled flex attention, over the visible keys gathered once outside the timed region, each checked against the fp32 reference |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |
@@ -186,6 +192,31 @@ implementations, and the same example on Helion's Triton backend with the
 configs of its own cold searches, which is faster than that at the three larger
 inputs. The eager expression is not timed: it copies the gathered matrices and
 converts the copy.
+
+`int4_int8_gemm_cute` and `int4_int8_gate_up_cute` are int4 x int8 prefill
+linears for RTX 50-series GPUs (sm120): the CuTe backend lowers their group-size
+256 branch to its register-MMA program (INT8 `mma.sync` on TMA-fed tiles, the
+nibbles unpacked four at a time in registers, ring slots released through
+per-slot mbarriers). The checked-in configs are the fastest of a sweep on an RTX
+5090 at M = 4096 and Helion's default at M = 1024. Each smaller group size has
+one entry, Helion's default config at one shape: at group size 128, whose
+sub-group loop is one trip, that is the register-MMA program; at 32 and 64 it is
+Helion's default lowering, which that program does not match and which runs
+slowly. Correctness is checked against the exact result, at sampled rows, within
+the BF16 bound.
+
+`bf16_kv_prefill_attention_cute` is the prefill attention of a BF16 KV cache
+in the batched-sequence layout (ExecuTorch's off-graph KV cache) for RTX
+50-series GPUs (sm120): a chunk of one sequence attends the keys of its
+column of a `[rows, columns, H_kv, D]` pool, a ring on a sliding-window layer
+and a flat history on a global one, with the segment read from a device
+`seq_info` table, so one compiled kernel serves every chunk. The CuTe backend
+lowers it to its whole-root BF16-KV attention plan (bf16 `mma.sync`, K/V
+blocks staged through shared memory, the last position groups' keys split
+across a CTA's warps). The checked-in configs are the fastest tail split of a
+sweep on an RTX 5090, per layer kind, with the plan's other knobs at their
+defaults. Correctness is checked against the fp32 reference within 5e-3
+relative error.
 
 `grouped_gemm` compares Helion with the same pinned CUTLASS kernel. Required
 device pointer tables are initialized before graph capture, and both

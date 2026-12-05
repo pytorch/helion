@@ -469,6 +469,169 @@ def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> No
     assert list(module._TRITON_CONFIGS) == keys
 
 
+_INT4_INT8_ENTRIES = {"int4_int8_gemm_cute": False, "int4_int8_gate_up_cute": True}
+
+
+def _int4_int8_cpu_arguments(
+    shape: tuple[int, int, int, int], gated: bool
+) -> tuple[torch.Tensor, ...]:
+    """CPU operands of an int4 x int8 entry at ``(M, N or F, K, gs)``."""
+    m, n, k, group_size = shape
+    rows = 2 * n if gated else n
+    groups = k // group_size
+    return (
+        torch.empty(m, k, dtype=torch.int8),
+        torch.empty(m, dtype=torch.float16),
+        torch.empty(m, groups, dtype=torch.int32),
+        torch.empty(rows, k // 2, dtype=torch.uint8),
+        torch.empty(rows, groups, dtype=torch.float16),
+        torch.empty(rows, groups, dtype=torch.float16),
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", sorted(_INT4_INT8_ENTRIES))
+def test_int4_int8_tables_hold_normalized_sm120_configs(name: str) -> None:
+    """The int4 x int8 entries are registered for sm120, their tables have a
+    config for each shape of the benchmark sweep, and the modelled RTX 5090
+    normalizes each config unchanged: the gs = 256 ones select the
+    register-MMA program.  Each smaller group size has one entry, the binding's
+    default config at the listed shape: the register-MMA program at gs = 128,
+    whose sub-group loop is one trip, and the default lowering at gs = 32 and
+    64.  An unseen shape takes the nearest entry of its group size."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    gated = _INT4_INT8_ENTRIES[name]
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name, "sm120")
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"sm120"}
+    keys = getattr(heuristic, f"_KEYS_{name}")
+    configs = getattr(heuristic, f"_CONFIGS_{name}")
+    select = getattr(heuristic, f"autotune_{name}")
+    tuned = [key for key in keys if key[3] == 256]
+    assert sorted(tuned) == sorted(module.SHAPES) and len(configs) == len(keys)
+    assert sorted(key[3] for key in keys if key[3] != 256) == [32, 64, 128]
+    kernel = getattr(module, name)
+    with sm120_render_target():
+        for key, config in zip(keys, configs, strict=True):
+            args = _int4_int8_cpu_arguments(key, gated)
+            assert select(*args) is config
+            bound = kernel._bind_isolated(args)
+            with bound.env:
+                normalized = bound.config_spec.normalized_config(
+                    helion.Config(**config)
+                )
+                default = bound.config_spec.default_config()
+            assert dict(normalized.config) == config, key
+            if key[3] != 256 or key[0] == 1024:
+                # The untuned entries: each group size below 256, and M = 1024.
+                assert normalized == default, key
+            assert (config.get("cute_mma_dag") == "warp") == (key[3] >= 128), key
+    m, n, k, _group_size = tuned[0]
+    for group_size in (256, 32):
+        nearest = _int4_int8_cpu_arguments((m + 128, n, k + 256, group_size), gated)
+        index = keys.index(
+            min(
+                (key for key in keys if key[3] == group_size),
+                key=lambda key: (
+                    abs(math.log(key[0] / (m + 128)))
+                    + abs(math.log(key[1] / n))
+                    + abs(math.log(key[2] / (k + 256)))
+                ),
+            )
+        )
+        assert select(*nearest) is configs[index]
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_bf16_kv_prefill_attention_table_holds_normalized_sm120_configs() -> None:
+    """The BF16-KV attention entry is registered for sm120, its table has a
+    config for each layer kind of the benchmark sweep, the modelled RTX 5090
+    normalizes each config unchanged (the attention plan's knobs stay), and an
+    unseen shape takes the tuned config of its layer kind."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    name = "bf16_kv_prefill_attention_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name, "sm120")
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"sm120"}
+    keys = getattr(heuristic, f"_KEYS_{name}")
+    configs = getattr(heuristic, f"_CONFIGS_{name}")
+    select = getattr(heuristic, f"autotune_{name}")
+
+    def arguments(lq: int, window: int, rows: int) -> tuple[object, ...]:
+        return (
+            torch.empty(32, lq, 128, dtype=torch.bfloat16),
+            torch.empty(rows, 2, 2, 128, dtype=torch.bfloat16),
+            torch.empty(rows, 2, 2, 128, dtype=torch.bfloat16),
+            torch.zeros(2, 4, dtype=torch.int32),
+            window,
+            1.0 / math.sqrt(128),
+        )
+
+    swept = {(window > 0, lq, rows, 2) for _, lq, _, window, rows in module.SHAPES}
+    assert set(keys) == swept and len(configs) == len(keys)
+    kernel = getattr(module, name)
+    with sm120_render_target():
+        for (sliding, lq, rows, _), config in zip(keys, configs, strict=True):
+            args = arguments(lq, 2048 if sliding else 0, rows)
+            assert select(*args) == config
+            bound = kernel._bind_isolated(args)
+            with bound.env:
+                normalized = bound.config_spec.normalized_config(
+                    helion.Config(**config)
+                )
+            assert dict(normalized.config) == config, (sliding, lq, rows)
+    assert (
+        select(*arguments(2048, 1024, 3071))
+        == configs[keys.index((True, 4096, 6143, 2))]
+    )
+    assert (
+        select(*arguments(1024, 0, 8192))
+        == configs[keys.index((False, 4096, 16384, 2))]
+    )
+
+
+@pytest.mark.cpu_only
+def test_int4_int8_inputs_keep_offsets_finite() -> None:
+    """The int4 x int8 entries' weight quantizer keeps a nearly constant group's
+    fp16 offset finite (a span of 1e-4 at 1.0 would make the plain span / 15
+    scale an fp16 subnormal and the offset overflow) and reconstructs it within
+    a step; weights past its fp16 domain raise."""
+    module = _import_pretuned_kernel_module("int4_int8_gemm_cute")
+    w = torch.ones(1, 256)
+    w[0, 0] = 1.0001
+    codes, scale, offset = module.quantize_weight(w, 256)
+    assert torch.isfinite(scale).all() and torch.isfinite(offset).all()
+    restored = (
+        codes.float().view(1, 1, 256) + offset.float()[..., None]
+    ) * scale.float()[..., None]
+    torch.testing.assert_close(
+        restored.view(1, 256), w, atol=float(scale.float().max()), rtol=0
+    )
+    # A constant group inside the domain: scale 512, offset 2048, zero codes.
+    constant = torch.full((1, 256), 2.0**20)
+    codes, scale, offset = module.quantize_weight(constant, 256)
+    assert (codes == 0).all() and float(scale) == 512.0 and float(offset) == 2048.0
+    # max |w| / 2048 = 131072 is past fp16's 65504 (the scale would be inf).
+    large = torch.full((1, 256), 2.0**28)
+    large[0, 0] += 32
+    with pytest.raises(ValueError, match="fp16 domain"):
+        module.quantize_weight(large, 256)
+    # A span past 15 * 65504 (the scale would be inf as well).
+    wide = torch.linspace(-6e5, 6e5, 256).view(1, 256)
+    with pytest.raises(ValueError, match="fp16 domain"):
+        module.quantize_weight(wide, 256)
+
+
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 def test_an_examples_pretuned_kernel_selects_its_config_or_searches() -> None:
@@ -2101,6 +2264,29 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check()
+
+    @pytest.mark.slow
+    def test_int4_int8_cute(self) -> None:
+        """The int4 x int8 entries take their configs on sm120 and match the
+        exact result within the BF16 bound, at gs 256 (the register-MMA
+        program, tuned), gs 128 (the register-MMA program as Helion's default
+        config) and gs 32 (Helion's default lowering)."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("the int4 x int8 entries are pretuned for NVIDIA SM120.")
+        for name in sorted(_INT4_INT8_ENTRIES):
+            with self.subTest(name=name):
+                _import_pretuned_kernel_module(name).correctness_check()
+
+    def test_bf16_kv_prefill_attention_cute(self) -> None:
+        """The BF16-KV attention entry takes its configs on sm120 and matches
+        the fp32 reference within 5e-3 at each shape of its sweep."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest(
+                "bf16_kv_prefill_attention_cute is pretuned for NVIDIA SM120."
+            )
+        _import_pretuned_kernel_module(
+            "bf16_kv_prefill_attention_cute"
+        ).correctness_check()
 
     def test_mxfp8_gemm_cute_untuned_small_k(self) -> None:
         """An untuned shape takes the nearest tuned config, which loads its
