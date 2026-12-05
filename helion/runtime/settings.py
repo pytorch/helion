@@ -68,6 +68,7 @@ AutotuneFp8Accuracy = Literal["ulp", "bitwise"]
 # dtype, also exchanged rounded to a 16-bit output dtype, or no split at all
 # (``Settings.split_k_reduction``).
 SplitKReduction = Literal["accumulator", "output", "none"]
+PreludeRegime = Literal["flush", "cycle"]
 _TRUE_LITERALS = frozenset({"1", "true", "yes", "on"})
 _FALSE_LITERALS = frozenset({"0", "false", "no", "off"})
 
@@ -686,6 +687,14 @@ class _Settings:
             _env_get_bool, "HELION_AUTOTUNE_L2_FLUSH_SWEEP", False
         )
     )
+    autotune_prelude_regime: PreludeRegime = dataclasses.field(
+        default_factory=functools.partial(
+            _env_get_literal,
+            "HELION_AUTOTUNE_PRELUDE_REGIME",
+            cast("PreludeRegime", "flush"),
+            mapping={k: k for k in get_args(PreludeRegime)},
+        )
+    )
     autotune_best_available_max_configs: int = dataclasses.field(
         default_factory=functools.partial(
             _env_get_int, "HELION_BEST_AVAILABLE_MAX_CONFIGS", 20
@@ -1277,6 +1286,20 @@ class Settings(_Settings):
             "Readings leave the sweep out as they leave the flush out. "
             "Default False. Set HELION_AUTOTUNE_L2_FLUSH_SWEEP=1 to enable."
         ),
+        "autotune_prelude_regime": (
+            "How a search timed behind a benchmark prelude (the kernel calls "
+            "before it in a sequence, ``benchmark_prelude.timed_behind``) times "
+            "its candidates. 'flush' (default): every timed call follows an L2 "
+            "flush and the prelude's work, and the reading leaves the work "
+            "out. 'cycle': back-to-back cycles over rotating copies of the "
+            "arguments, without a flush, the regime the kernels run in when "
+            "the sequence repeats: CUDA graphs of cycles of the work alone and "
+            "of the work and the candidate, and the reading is the time the "
+            "candidate adds to a cycle, which counts what it does to the next "
+            "cycle's work (the L2 lines it leaves, the release of a dependent "
+            "launch). Its winners get autotune cache keys of their own. Set "
+            "HELION_AUTOTUNE_PRELUDE_REGIME=cycle to enable."
+        ),
         "autotune_benchmark_fn": (
             "Custom benchmark function for rebenchmarking during autotuning. "
             "Should have the following signature: "
@@ -1374,6 +1397,13 @@ class Settings(_Settings):
         ):
             raise ValueError(
                 "autotune_benchmark_input_banks must be a positive integer"
+            )
+
+        if self.autotune_prelude_regime not in get_args(PreludeRegime):
+            raise ValueError(
+                "autotune_prelude_regime must be one of "
+                f"{', '.join(get_args(PreludeRegime))}, "
+                f"got {self.autotune_prelude_regime!r}"
             )
 
         if self.split_k_reduction not in get_args(SplitKReduction):

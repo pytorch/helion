@@ -35,6 +35,7 @@ from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import KernelSequence
+from helion.autotuner.benchmark_prelude import LoadedPrelude
 from helion.autotuner.benchmark_prelude import PreludeFailed
 from helion.autotuner.benchmark_prelude import PreludeOutput
 from helion.autotuner.benchmark_prelude import PreludeRefused
@@ -266,6 +267,67 @@ def test_a_prelude_makes_its_calls_in_order_and_hands_on_what_they_made(
     )
 
 
+def test_a_prelude_copy_runs_the_same_work_on_copies_of_the_callers_tensors(
+    kernels: types.ModuleType,
+) -> None:
+    sequence, tensors = _sequence(kernels)
+    buffer, x = tensors["buffer"], tensors["x"]
+    loaded = sequence.prelude(
+        (tensors["scaled"].view(4, 3)[1:], tensors["pairs"][1], buffer)
+    ).loaded()
+    copy = loaded.copy()
+    originals = {t.untyped_storage().data_ptr() for t in loaded.caller_tensors()}
+    copied = copy.caller_tensors()
+    # (x for the first step, the buffer the second fills and the timed call
+    # reads)
+    assert len(originals) == 2
+    assert originals.isdisjoint(t.untyped_storage().data_ptr() for t in copied)
+    loaded.run()
+    copy.run()
+    assert loaded.args is not None and copy.args is not None
+    for own, other in zip(loaded.args, copy.args, strict=True):
+        assert torch.equal(own, other)
+    # The buffer the second step fills is the one the timed call reads, in
+    # the copy as in the original; the original's buffer is left alone.
+    buffer.zero_()
+    copy.run()
+    assert copy.args[2].untyped_storage().data_ptr() in {
+        t.untyped_storage().data_ptr() for t in copied
+    }
+    assert torch.equal(copy.args[2], torch.full((4,), 3.0))
+    assert torch.equal(buffer, torch.zeros(4))
+    x.mul_(10.0)
+    copy.run()
+    assert torch.equal(
+        copy.args[0], (torch.arange(12.0).reshape(3, 4) * 2.0).view(4, 3)[1:]
+    )
+
+
+def test_a_prelude_copy_copies_what_a_callback_captures(
+    kernels: types.ModuleType,
+) -> None:
+    # An epilogue's operand captured in a closure is an operand of the step
+    # too: the copy reads its own clone of it, which shares storage with the
+    # copy of the same tensor among the plain arguments.
+    bias = torch.arange(4.0)
+
+    def epilogue(t: torch.Tensor) -> torch.Tensor:
+        return t + bias
+
+    loaded = LoadedPrelude([(kernels.total, (bias, epilogue))], [])
+    copy = loaded.copy()
+    (plain, callback) = copy._steps[0][1]
+    assert callback is not epilogue
+    (cell,) = callback.__closure__
+    clone = cell.cell_contents
+    assert clone.untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()
+    assert clone.untyped_storage().data_ptr() == plain.untyped_storage().data_ptr()
+    assert torch.equal(clone, bias)
+    assert {t.untyped_storage().data_ptr() for t in loaded.caller_tensors()} == {
+        bias.untyped_storage().data_ptr()
+    }
+
+
 def test_a_saved_prelude_runs_alike_where_it_is_loaded(
     kernels: types.ModuleType, tmp_path: Path
 ) -> None:
@@ -350,6 +412,17 @@ def test_a_prelude_that_cannot_cross_says_so(tmp_path: Path) -> None:
     prelude = BenchmarkPrelude((PreludeStep(local, (torch.ones(2),)),), ())
     with pytest.raises(PreludeUnsupported, match="cannot reach the benchmark worker"):
         prelude.save(str(tmp_path / "prelude.pt"))
+
+
+def test_the_prelude_regime_setting_takes_flush_or_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HELION_AUTOTUNE_PRELUDE_REGIME", raising=False)
+    assert Settings().autotune_prelude_regime == "flush"
+    monkeypatch.setenv("HELION_AUTOTUNE_PRELUDE_REGIME", "cycle")
+    assert Settings().autotune_prelude_regime == "cycle"
+    with pytest.raises(ValueError, match="flush, cycle"):
+        Settings(autotune_prelude_regime="cycles")
 
 
 def test_timed_behind_names_a_prelude_inside_its_block_only() -> None:
@@ -1027,6 +1100,48 @@ def test_a_benchmark_job_times_its_candidate_behind_the_saved_prelude(
     assert seen[-1][0] != seen[0][0]
 
 
+def test_a_benchmark_job_in_the_cycle_regime_times_its_candidate_in_cycles(
+    monkeypatch: pytest.MonkeyPatch, kernels: types.ModuleType, tmp_path: Path
+) -> None:
+    sequence, tensors = _sequence(kernels)
+    trusted = (tensors["scaled"], tensors["buffer"])
+    path = str(tmp_path / "cycle_prelude.pt")
+    sequence.prelude(trusted).save(path)
+    cycles: list[tuple[object, ...]] = []
+
+    def time_cycles(
+        fn: object,
+        prelude: object,
+        *,
+        rep: float,
+        warmup: int,
+        fixed_repetitions: int | None,
+    ) -> float:
+        cycles.append((fn, prelude, rep, warmup, fixed_repetitions))
+        return 3.0
+
+    def candidate(scaled: torch.Tensor, buffer: torch.Tensor) -> float:
+        return float(scaled.sum() + buffer.sum())
+
+    calls = _job_stand_ins(monkeypatch, candidate, trusted)
+    monkeypatch.setattr(benchmark_job, "time_sequence_cycles", time_cycles)
+    job = benchmark_job.BenchmarkJob(
+        None,
+        "unused",
+        warmup=2,
+        rep=40,
+        fixed_repetitions=3,
+        prelude_path=path,
+        prelude_regime="cycle",
+    )
+    assert job() == 3.0
+    assert cycles == [(candidate, load_prelude(path), 40, 2, 3)] and calls == []
+    # Without a prelude the regime names nothing: the job times its
+    # candidate as it always did.
+    assert benchmark_job.BenchmarkJob(None, "unused", prelude_regime="cycle")() == 5.0
+    assert len(cycles) == 1 and len(calls) == 1
+
+
 def test_a_prelude_that_fails_before_the_candidate_runs_says_so(
     monkeypatch: pytest.MonkeyPatch, kernels: types.ModuleType, tmp_path: Path
 ) -> None:
@@ -1355,6 +1470,11 @@ def test_a_provider_hands_its_preludes_file_to_every_worker_job(
         len, warmup=1, rep=50, l2_flush_mode="kernel"
     )
     assert [job.prelude_path for job in jobs] == [None, "prelude.pt"]
+    # and the search's regime behind it
+    assert [job.prelude_regime for job in jobs] == ["flush", "flush"]
+    provider.settings = Settings(autotune_prelude_regime="cycle")
+    provider._run_subprocess_benchmark_job(len, warmup=1, rep=50)
+    assert jobs[-1].prelude_regime == "cycle"
     # Its finalists share the prelude's tensors: no private copies.
     provider._benchmark_prelude = BenchmarkPrelude((PreludeStep(len, ((),)),), ())
     provider._private_argument_copies_disabled = False
@@ -1396,9 +1516,11 @@ def test_a_search_behind_a_prelude_reads_in_the_worker(
     with pytest.raises(exc.AutotuneError, match="behind a benchmark prelude"):
         search.mirrored_rebenchmark([object(), object()], desc="refinement")
 
-    def policy(prelude: BenchmarkPrelude | None) -> tuple[str, bool]:
+    def policy(
+        prelude: BenchmarkPrelude | None, regime: str = "flush"
+    ) -> tuple[str, bool]:
         stand_in = SimpleNamespace(
-            settings=Settings(),
+            settings=Settings(autotune_prelude_regime=regime),
             _benchmark_provider_cls=LocalBenchmarkProvider,
             _benchmark_prelude=prelude,
             _search_policy_cacheable=True,
@@ -1429,6 +1551,17 @@ def test_a_search_behind_a_prelude_reads_in_the_worker(
 
     key = behind(kernels.scale, x, 2.0, timed=(PreludeOutput(0, 0, (4, 3), (3, 1), 0),))
     assert key not in (policy(None)[0], policy(prelude)[0])
+    # The cycle regime's winners have keys of their own behind the same
+    # work; a search without a prelude keeps its key in either regime.
+    cycle_key, cacheable = policy(
+        BenchmarkPrelude(
+            (PreludeStep(kernels.scale, (x, 2.0)),),
+            (PreludeOutput(0, 0, (4, 3), (3, 1), 0),),
+        ),
+        "cycle",
+    )
+    assert cacheable and cycle_key != key
+    assert policy(None, "cycle") == policy(None)
     assert key == behind(
         kernels.scale,
         torch.zeros(4, 3),
