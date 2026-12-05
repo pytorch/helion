@@ -79,6 +79,7 @@ from .cute_mma_dag import MMA_DAG_STORE_DIRECT
 from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
 from .cute_mma_dag import MMA_DAG_TCGEN05
+from .cute_mma_dag import MMA_DAG_TILE_LADDER
 from .cute_mma_dag import MMA_DAG_V_LAG_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
@@ -371,36 +372,67 @@ class MmaDagSeedPlanner:
     def int8_register_seed(self, ranked: list[MmaDagSeed]) -> None:
         """A program with int8 dots leads with four warps at one stage on
         the largest root tile whose fragments fit four warps (the squarer,
-        then the wider last root axis first among equal areas).  Its byte operands convert
-        in registers on top of fragments at the register budget: at two
-        stages ptxas spills, and eight warps leave one CTA per SM to hide
-        the per-block waits.  RTX 5080, W4A8 linears at M = 4096 (gs 256):
-        o 64x128 w4 s1 676 us (224 registers) against 754 at s2 (243) and
-        707 at the ladder's 128x128 w8 s2 (254 registers, spilling); gate/up
-        64x64 w4 s1 1664 us (M = 1024; 220 registers) against 3789 at s2
-        (254 + 224 B of stack) and 3776 at the ladder's 64x128 w8 s2 (254 +
-        224 B); among equal areas 64x128 676 us against 128x64 769 (o).
-        The seed moves to the front; the ladder follows for the search."""
+        then the wider last root axis first among equal areas).  Its byte
+        operands convert in registers on top of fragments at the register
+        budget: at two stages ptxas spills, and eight warps leave one CTA
+        per SM to hide the per-block waits.  RTX 5080, W4A8 linears at
+        M = 4096 (gs 256): o 64x128 w4 s1 676 us (224 registers) against
+        754 at s2 (243) and 707 at the ladder's 128x128 w8 s2 (254
+        registers, spilling); gate/up 64x64 w4 s1 1664 us (M = 1024; 220
+        registers) against 3789 at s2 (254 + 224 B of stack) and 3776 at the
+        ladder's 64x128 w8 s2 (254 + 224 B); among equal areas 64x128 676 us
+        against 128x64 769 (o).  A tail axis (``tail_root_axes``) also
+        offers the ladder tiles that leave a partial last tile, up to the
+        smallest one covering the extent; a tile whose padding exceeds
+        ``1 / 32`` of the axis weighs its area by the covered fraction (the
+        lm_head projection's 202048 columns under 128-wide tiles waste
+        0.03%: 8887 against 10339 us on the dividing 128x64, M = 1024).  The
+        seed moves to the front; the ladder follows for the search."""
         facts = self.facts
         if not facts.int8_dots:
             return
-        best: tuple[tuple[int, int, tuple[int, ...]], Mapping[int, int]] | None = None
+        best: tuple[tuple[float, int, tuple[int, ...]], Mapping[int, int]] | None = None
+        candidates: list[dict[int, int]] = []
         for sizes, _warps, _stages in mma_dag_seed_configs(facts):
+            options = [dict(sizes)]
+            for axis in facts.axes:
+                if (
+                    axis.kind != AXIS_ROOT
+                    or not axis.tail
+                    or axis.block_id not in sizes
+                ):
+                    continue
+                cover = next(
+                    (t for t in MMA_DAG_TILE_LADDER if t >= axis.extent),
+                    MMA_DAG_TILE_LADDER[-1],
+                )
+                tiles = [t for t in MMA_DAG_TILE_LADDER if axis.tail <= t <= cover]
+                options = [
+                    {**option, axis.block_id: tile}
+                    for option in options
+                    for tile in dict.fromkeys([option[axis.block_id], *tiles])
+                ]
+            candidates.extend(option for option in options if option not in candidates)
+        for sizes in candidates:
             if (
                 mma_dag_config_reason(facts, sizes, MMA_DAG_DEFAULT_WARPS, 1)
                 is not None
             ):
                 continue
             resolved = self.resolved(sizes)
-            roots = [
-                resolved[i]
-                for i, axis in enumerate(facts.axes)
-                if axis.kind == AXIS_ROOT
-            ]
+            roots = []
             area = 1
-            for tile in roots:
+            covered = 1.0
+            for i, axis in enumerate(facts.axes):
+                if axis.kind != AXIS_ROOT:
+                    continue
+                tile = resolved[i]
+                roots.append(tile)
                 area *= tile
-            key = (area, -sum(roots), tuple(reversed(roots)))
+                fraction = axis.extent / (-(-axis.extent // tile) * tile)
+                covered *= fraction if fraction < 1 - 1 / 32 else 1.0
+            weighted = area * covered
+            key = (weighted, -sum(roots), tuple(reversed(roots)))
             if best is None or key > best[0]:
                 best = (key, sizes)
         if best is None:
