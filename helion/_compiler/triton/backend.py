@@ -159,6 +159,9 @@ class TritonBackend(Backend):
     def compiler_pipelines_ranges(self) -> bool:
         return True
 
+    def elides_tile_masks_by_loop_bounds(self) -> bool:
+        return True
+
     def pipeline_loops(
         self, body: list[ast.stmt], device_function: DeviceFunction
     ) -> list[ast.stmt]:

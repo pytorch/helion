@@ -42,6 +42,7 @@ from .device_function import DeviceFunction
 from .device_function import TensorArg
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
+from .loop_bounds import whole_tile_loops
 from .program_id import FlatProgramIDs
 from .program_id import ForEachProgramID
 from .program_id import L2GroupingProgramIDs
@@ -3659,6 +3660,20 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             return expr_from_string(x)
         raise NotImplementedError(f"{type(x)} is not implemented.")
 
+    @staticmethod
+    def _whole_tile_loops(
+        state: CodegenState, block_sizes: Sequence[SymIntLike]
+    ) -> list[bool]:
+        """Per loop dim, whether the arithmetic computing the device loop's
+        bounds proves every tile whole (``loop_bounds``), so its mask can go
+        although the extent is not static; False where the backend does not
+        take that proof or the loop's node is not at hand."""
+        if not CompileEnvironment.current().backend.elides_tile_masks_by_loop_bounds():
+            return [False] * len(block_sizes)
+        return whole_tile_loops(
+            state.fx_node, block_sizes, CompileEnvironment.current().index_dtype
+        )
+
     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
         # TODO(jansel): refactor this to share code with codegen_grid
         block_ids = self.block_ids
@@ -3681,12 +3696,32 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             steps = [None] * len(block_ids)
         assert isinstance(steps, list)
         assert isinstance(proxy_ends, list)
+        whole_tiles = self._whole_tile_loops(state, block_sizes)
         block_id_to_info = {}
         tracker = ThreadAxisTracker()
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
-        for block_idx, block_size, begin, end, step, proxy_end in self._reorder(
-            [*zip(block_ids, block_sizes, begins, ends, steps, proxy_ends, strict=True)]
+        for (
+            block_idx,
+            block_size,
+            begin,
+            end,
+            step,
+            proxy_end,
+            whole_tile,
+        ) in self._reorder(
+            [
+                *zip(
+                    block_ids,
+                    block_sizes,
+                    begins,
+                    ends,
+                    steps,
+                    proxy_ends,
+                    whole_tiles,
+                    strict=True,
+                )
+            ]
         ):
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
@@ -3767,6 +3802,8 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 loop_origin=offset_var,
                 thread_axis=axis if uses_thread_axis else None,
                 block_size_var=bs if uses_thread_axis else None,
+                # The proof is of tiles a block apart.
+                whole_tiles=whole_tile and _unit_grid_step(step),
             )
             if mask_statement is not None:
                 extra_body.append(mask_statement)
@@ -3829,12 +3866,17 @@ class NDTileStrategy(_BaseNDTileStrategy):
         thread_axis: int | None = None,
         block_size_var: str | None = None,
         loop_origin: str | None = None,
+        whole_tiles: bool = False,
     ) -> ast.stmt | None:
-        """Build the bounds mask for one tile axis."""
+        """Build the bounds mask for one tile axis.
+
+        ``whole_tiles``: a device loop's bounds prove its extent a multiple
+        of ``block_size`` (``_whole_tile_loops``) where the extent itself is
+        not a known one."""
         env = CompileEnvironment.current()
         if (
             not env.backend.force_tile_mask()
-            and env.block_sizes[block_idx].known_multiple(block_size)
+            and (whole_tiles or env.block_sizes[block_idx].known_multiple(block_size))
             and not env.is_jagged_tile(block_idx)
             and not (
                 env.backend.launches_surplus_tile_threads()
