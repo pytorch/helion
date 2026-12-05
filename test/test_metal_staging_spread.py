@@ -105,15 +105,16 @@ class TestMppStagingSpreadRule(unittest.TestCase):
     def test_blocks_where_loads_go_first(self) -> None:
         """Lanes whose loads fit the wide lane arrays
         (``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``) are dealt in blocks, their
-        loads issued first; lanes whose loads don't fit, or that bind a name
-        twice, stay round robin, as do the lanes of
+        loads issued first, a run of 4 lanes at a time where a whole block's
+        don't fit; lanes whose loads don't fit a run either, or that bind a
+        name twice, stay round robin, as do the lanes of
         :meth:`test_deals_lanes`, which load nothing."""
         word = (
             "w_0 = tl.load(x + (tid[1] * 64 + slice_lane_0), slice_lane_0 < 64,"
             " other=0)"
         )
         stage = _SPREAD_STAGE.replace("16", "64")
-        dtypes = {"x": torch.int32, "y": torch.int32}
+        dtypes = {"x": torch.int32, "y": torch.int32, "z": torch.int32}
 
         def text(*run: str) -> str:
             out = self._rewrite(
@@ -128,11 +129,23 @@ class TestMppStagingSpreadRule(unittest.TestCase):
             "slice_lane_0 = static_cast(int, tid[0]) * 8 + slice_lane_0_blk", blocked
         )
         self.assertIn("_metal_lane_array('int', 8)", blocked)
-        # Two int32 loads: 64 bytes.
+        # Two int32 loads: 64 bytes a block of 8, 32 a run of 4, so the
+        # block runs in runs of 4 lanes, each run's loads first.
         second = word.replace("w_0", "w_1").replace("x +", "y +")
+        runs = text(word, second, "v_1 = float(w_0 + w_1) * 2.0", stage)
+        self.assertIn("for _mpp_run_slice_lane_0 in range(2):", runs)
+        self.assertIn("for slice_lane_0_blk in range(4):", runs)
+        self.assertIn(
+            "slice_lane_0 = static_cast(int, tid[0]) * 8 + "
+            "_mpp_run_slice_lane_0 * 4 + slice_lane_0_blk",
+            runs,
+        )
+        self.assertEqual(runs.count("_metal_lane_array('int', 4)"), 2)
+        # Three: 48 bytes even a run of 4.
+        third = word.replace("w_0", "w_2").replace("x +", "z +")
         self.assertIn(
             "for slice_lane_0 in range(tid[0], 64, 8):",
-            text(word, second, "v_1 = float(w_0 + w_1) * 2.0", stage),
+            text(word, second, third, "v_1 = float(w_0 + w_1 + w_2) * 2.0", stage),
         )
         # A name bound twice before it is read, which ``_Replicas.spread``
         # accepts.
@@ -147,6 +160,55 @@ class TestMppStagingSpreadRule(unittest.TestCase):
                 stage.replace("tid[1] * 64 + slice_lane_0,", "i_1,"),
             ),
         )
+
+    def test_nest_under_round_robin_stays_round_robin(self) -> None:
+        """A staging nest whose outer lanes are dealt round robin (no more of
+        them than their axis's threads) deals its inner lanes round robin as
+        well, though their loads would fit a block: a blocked loop inside a
+        lane loop gets no loads-first rewrite (``_loads_first_all``)."""
+        source = (
+            _SPREAD_OWNER
+            + "for slice_lane_1 in range(4):\n"
+            + "    for slice_lane_0 in range(32):\n"
+            + "        w_0 = tl.load(x + (slice_lane_1 * 32 + slice_lane_0),"
+            + " slice_lane_0 < 32, other=0)\n"
+            + "        v_1 = float(w_0) * 2.0\n"
+            + "        _helion_mpp_stage(_mpp_tile, slice_lane_1 * 32 + slice_lane_0,"
+            + " v_1, slice_lane_0 < 32 and _mpp_owner, (0, 2))\n"
+            + "    for offset_3 in tl.range(0, 64, 16):\n"
+            + "        acc = _helion_mpp_run(0)\n"
+        )
+        out = self._rewrite(source, (8, 1, 4), {"x": torch.int32})
+        text = ast.unparse(ast.fix_missing_locations(ast.Module(out, [])))
+        self.assertIn("for slice_lane_1 in range(tid[0], 4, 8):", text)
+        self.assertIn("for slice_lane_0 in range(tid[2], 32, 4):", text)
+        self.assertNotIn("_blk", text)
+
+    def test_runs_in_a_lane_loop_go_round_robin(self) -> None:
+        """A block's runs in a lane loop that stays a loop, whose loads
+        ``_loads_first_all`` can't move first there, are dealt round robin
+        instead (``mpp_matmul._runs_round_robin``)."""
+        word = (
+            "        {w} = tl.load({t} + (lane_7 * 64 + slice_lane_0),"
+            " slice_lane_0 < 64, other=0)\n"
+        )
+        source = (
+            _SPREAD_OWNER
+            + "for lane_7 in range(2):\n"
+            + "    for slice_lane_0 in range(64):\n"
+            + word.format(w="w_0", t="x")
+            + word.format(w="w_1", t="y")
+            + "        v_1 = float(w_0 + w_1) * 2.0\n"
+            + "        _helion_mpp_stage(_mpp_tile, lane_7 * 64 + slice_lane_0, v_1,"
+            + " slice_lane_0 < 64 and _mpp_owner, (0, 2))\n"
+            + "        for offset_3 in tl.range(0, 64, 16):\n"
+            + "            acc = _helion_mpp_run(0)\n"
+        )
+        out = self._rewrite(source, tensor_dtypes={"x": torch.int32, "y": torch.int32})
+        text = ast.unparse(ast.fix_missing_locations(ast.Module(out, [])))
+        self.assertIn("for lane_7 in range(2):", text)
+        self.assertIn("for slice_lane_0 in range(tid[0], 64, 8):", text)
+        self.assertNotIn("_mpp_run_", text)
 
     def test_uniform_inputs_deal_lanes(self) -> None:
         """Names and control every thread of the threadgroup computes alike,
