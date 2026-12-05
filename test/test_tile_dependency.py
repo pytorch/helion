@@ -2988,14 +2988,115 @@ class TestTileDependency(TestCase):
         self.assertEqual(relation(extent - 1).source_axes_affecting_targets(), ())
         self.assertIsNone(relation(unknown).source_axes_affecting_targets())
 
-    def test_rectangular_fibers_recognize_only_full_clipped_axes(self) -> None:
+    def test_boxes_and_shifted_coordinates_have_their_converse(self) -> None:
+        # Every consumer task reads producers 0..9: no target bound moves with
+        # a consumer, so the converse pairs each producer of the box with every
+        # consumer, and the incidence has its keys.
+        consumers = CoordinateDomain((10,), ((10, 4),))
+        producers = CoordinateDomain((20,), ((20, 16),))
+        relation = CoordinateRelation(
+            consumers,
+            producers,
+            (_CoordinateRelationPiece(((10, 0, 4, 1),), ((20, 0, 10, 1),)),),
+        )
+        self.assertEqual(
+            relation.converse(),
+            CoordinateRelation(
+                producers,
+                consumers,
+                (_CoordinateRelationPiece(((20, 0, 10, 1),), ((10, 0, 4, 1),)),),
+            ),
+        )
+        self.assertIsNotNone(Incidence.from_fibers(relation).keys_by_item)
+        # Each consumer (g, k) reads every producer p of 0..12 and producer q =
+        # k + 1: the converse pairs (p, q) with every g and k = q - 1, and
+        # producer q = 0 with none.
+        consumers = CoordinateDomain((10, 11), ((10, 192), (11, 3)))
+        producers = CoordinateDomain((20, 21), ((20, 12), (21, 4)))
+        k, q = coordinate_axis_symbol(11), coordinate_axis_symbol(21)
+        relation = CoordinateRelation(
+            consumers,
+            producers,
+            (
+                _CoordinateRelationPiece(
+                    ((10, 0, 192, 1), (11, 0, 3, 1)),
+                    ((20, 0, 12, 1), (21, k + 1, k + 2, 1)),
+                ),
+            ),
+        )
+        self.assertEqual(
+            relation.converse(),
+            CoordinateRelation(
+                producers,
+                consumers,
+                (
+                    _CoordinateRelationPiece(
+                        ((20, 0, 12, 1), (21, 1, 4, 1)),
+                        ((10, 0, 192, 1), (11, q - 1, q, 1)),
+                    ),
+                ),
+            ),
+        )
+        self.assertIsNotNone(Incidence.from_fibers(relation).keys_by_item)
+        # One coordinate in two targets (p = q = k) pairs no boxes.
+        diagonal = CoordinateRelation(
+            consumers,
+            producers,
+            (
+                _CoordinateRelationPiece(
+                    ((10, 0, 192, 1), (11, 0, 3, 1)),
+                    ((20, k, k + 1, 1), (21, k, k + 1, 1)),
+                ),
+            ),
+        )
+        self.assertIsNone(diagonal.converse())
+        # Producer t = 2 g + j (a dense mixed radix) and u = c // 4 (a
+        # quotient): the converse takes g = t // 2, j = t mod 2 and c of 4 u..
+        # 4 u + 4.
+        consumers = CoordinateDomain((10, 11, 12), ((10, 4), (11, 2), (12, 8)))
+        producers = CoordinateDomain((20, 21), ((20, 8), (21, 2)))
+        g, j, c = (coordinate_axis_symbol(axis) for axis in (10, 11, 12))
+        t, u = coordinate_axis_symbol(20), coordinate_axis_symbol(21)
+        relation = CoordinateRelation(
+            consumers,
+            producers,
+            (
+                _CoordinateRelationPiece(
+                    ((10, 0, 4, 1), (11, 0, 2, 1), (12, 0, 8, 1)),
+                    (
+                        (20, 2 * g + j, 2 * g + j + 1, 1),
+                        (21, FloorDiv(c, 4), FloorDiv(c, 4) + 1, 1),
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(
+            relation.converse(),
+            CoordinateRelation(
+                producers,
+                consumers,
+                (
+                    _CoordinateRelationPiece(
+                        ((20, 0, 8, 1), (21, 0, 2, 1)),
+                        (
+                            (10, FloorDiv(t, 2), FloorDiv(t, 2) + 1, 1),
+                            (11, sympy.Mod(t, 2), sympy.Mod(t, 2) + 1, 1),
+                            (12, 4 * u, 4 * u + 4, 1),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    def test_fiber_counts_are_the_fiber_sizes(self) -> None:
         keys = CoordinateDomain.scalar(1, kind="event")
         items = CoordinateDomain.scalar(5, axis=1)
-        for begin, end, step, expected_count in (
-            (-1, 6, 1, 5),
-            (1, 6, 1, None),
-            (0, 4, 1, None),
-            (0, 6, 2, None),
+        # A full clipped axis always has its count; any other count is exact.
+        for begin, end, step, expected_count, full in (
+            (-1, 6, 1, 5, True),
+            (1, 6, 1, 4, False),
+            (0, 4, 1, 4, False),
+            (0, 6, 2, 3, False),
         ):
             with self.subTest(begin=begin, end=end, step=step):
                 incidence = Incidence.from_fibers(
@@ -3010,10 +3111,9 @@ class TestTileDependency(TestCase):
                         ),
                     )
                 )
-                if expected_count is None:
-                    self.assertIsNone(incidence.count_by_key)
-                else:
-                    assert incidence.count_by_key is not None
+                if full:
+                    self.assertIsNotNone(incidence.count_by_key)
+                if incidence.count_by_key is not None:
                     self.assertEqual(
                         incidence.count_by_key.value_bounds(),
                         (expected_count, expected_count),

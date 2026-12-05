@@ -749,9 +749,10 @@ def _targets_in_domain(relation: td.CoordinateRelation, source: oracle.Points) -
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 @pytest.mark.parametrize("seed", range(4))
 def test_coarser_rungs_contain_random_relations(seed: int) -> None:
-    """Each rung of coarser_incidence contains its relation, keeps its targets
-    in the producer domain, pairs its keys with its items, counts and orders
-    them, and rung 2 is one key (random relations, enumerated)."""
+    """A relation's keys pair with its items; each rung of coarser_incidence
+    contains its relation, keeps its targets in the producer domain, pairs its
+    keys with its items, counts and orders them, and rung 2 is one key
+    (random relations, enumerated)."""
     rng = random.Random(seed)
     checked = 0
     while checked < 200:
@@ -766,6 +767,12 @@ def test_coarser_rungs_contain_random_relations(seed: int) -> None:
             continue
         checked += 1
         incidence = td.Incidence.from_fibers(relation)
+        if incidence.keys_by_item is not None:
+            # The relation's own keys (its converse) pair with its items.
+            keys = oracle.relation_matrix(
+                incidence.keys_by_item, producer, consumer, {}
+            )
+            assert (keys == original.T).all(), (seed, relation, incidence.keys_by_item)
         for rung in (1, 2):
             coarse = td.coarser_incidence(
                 incidence,

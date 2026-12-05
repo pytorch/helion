@@ -1073,6 +1073,9 @@ class CoordinateRelation:
         dense_inverse = _dense_point_fiber_inverse(self)
         if dense_inverse is not None:
             return dense_inverse
+        separable = _separable_converse(self)
+        if separable is not None:
+            return separable
         parameters = source.parameter_symbols | self.target_domain.parameter_symbols
         pieces = []
         for piece in self.pieces:
@@ -3712,6 +3715,135 @@ def _in_domain_point_support(
         bounds[source_axis] = [first, upper, period]
     # pyrefly: ignore [bad-return]
     return tuple((axis, *bounds[axis]) for axis in source_domain.axis_order)
+
+
+def _separable_converse(relation: CoordinateRelation) -> CoordinateRelation | None:
+    """The converse of pieces whose every target bound is a box no source
+    coordinate moves or a function of source coordinates of its own that
+    inverts (_factor_inverse): such a piece pairs its source box with its
+    target box and each function's arguments with its image, so the converse
+    piece swaps them (else None)."""
+    source = relation.source_domain
+    coordinates = {coordinate_axis_symbol(axis): axis for axis in source.axis_order}
+    pieces = []
+    for piece in relation.pieces:
+        preimage: dict[int, tuple[sympy.Expr, sympy.Expr, int]] = {
+            axis: (sympy.sympify(begin), sympy.sympify(end), step)
+            for axis, begin, end, step in piece.source_bounds_items
+        }
+        used: set[int] = set()
+        image: list[tuple[int, sympy.Expr, sympy.Expr, int]] = []
+        for axis, begin, end, step in piece.target_ranges:
+            begin, end = sympy.sympify(begin), sympy.sympify(end)
+            moving = (begin.free_symbols | end.free_symbols) & coordinates.keys()
+            if not moving:
+                image.append((axis, begin, end, step))
+                continue
+            arguments = {coordinates[symbol] for symbol in moving}
+            inverse = (
+                None
+                if arguments & used or step != 1
+                else _factor_inverse(
+                    begin,
+                    sympy.simplify(end - begin),  # pyrefly: ignore [unsupported-operation]
+                    {argument: preimage[argument] for argument in arguments},
+                    coordinate_axis_symbol(axis),
+                    source,
+                )
+            )
+            if inverse is None:
+                return None
+            used |= arguments
+            (low, high), points = inverse
+            image.append((axis, low, high, 1))
+            preimage.update(points)
+        pieces.append(
+            _CoordinateRelationPiece(
+                tuple(image), tuple((axis, *preimage[axis]) for axis in preimage)
+            )
+        )
+    return CoordinateRelation(relation.target_domain, source, tuple(pieces))
+
+
+def _factor_inverse(
+    begin: sympy.Expr,
+    width: sympy.Expr,
+    bounds: dict[int, tuple[sympy.Expr, sympy.Expr, int]],
+    target: sympy.Symbol,
+    domain: CoordinateDomain,
+) -> (
+    tuple[tuple[sympy.Expr, sympy.Expr], dict[int, tuple[sympy.Expr, sympy.Expr, int]]]
+    | None
+):
+    """The image of a target range ``[begin, begin + width)`` over the unit-step
+    ``bounds`` of its arguments, and each argument's range for target
+    coordinate ``target``, when the range inverts: a dense mixed radix
+    ``x_1 + n_1 x_2 + ... + c`` (every argument but the outermost over
+    ``[0, n_i)``; a shift is one argument) or a quotient ``x // d + c``, both
+    of width 1 (else None)."""
+    if width != 1 or any(step != 1 for _low, _high, step in bounds.values()):
+        return None
+    affine = _static_affine_coefficients(begin, domain=domain)
+    if affine is not None:
+        # A dense mixed radix: the arguments are the digits of target - c.
+        coefficients, offset = affine
+        order = sorted((coefficients[axis], axis) for axis in bounds)
+        strides: list[sympy.Expr] = [sympy.Integer(1)]
+        for _c, axis in order[:-1]:
+            # pyrefly: ignore [unsupported-operation]
+            strides.append(strides[-1] * bounds[axis][1])
+        if any(
+            coefficient != stride or (axis != order[-1][1] and bounds[axis][0] != 0)
+            for (coefficient, axis), stride in zip(order, strides, strict=True)
+        ):
+            return None
+        outer_coefficient, outer = order[-1]
+        low, high, _step = bounds[outer]
+        # pyrefly: ignore [unsupported-operation]
+        digits = target - offset
+        points = {
+            axis: (
+                digit := cast(
+                    "sympy.Expr",
+                    sympy.Mod(FloorDiv(digits, coefficient), bounds[axis][1]),
+                ),
+                # pyrefly: ignore [unsupported-operation]
+                digit + 1,
+                1,
+            )
+            for coefficient, axis in order[:-1]
+        }
+        outer_digit = cast("sympy.Expr", FloorDiv(digits, outer_coefficient))
+        # pyrefly: ignore [unsupported-operation]
+        points[outer] = (outer_digit, outer_digit + 1, 1)
+        return (
+            # pyrefly: ignore [unsupported-operation]
+            offset + outer_coefficient * low,
+            # pyrefly: ignore [unsupported-operation]
+            offset + outer_coefficient * high,
+        ), points
+    offset, quotient = begin.as_independent(*begin.free_symbols, as_Add=True)
+    if (
+        quotient.func is not FloorDiv
+        or len(bounds) != 1
+        or quotient.args[0] != coordinate_axis_symbol(next(iter(bounds)))
+        or not quotient.args[1].is_Integer
+        # pyrefly: ignore [unsupported-operation]
+        or quotient.args[1] <= 0
+        or offset.free_symbols
+    ):
+        return None
+    # A quotient: the arguments of one target form a block of d.
+    ((axis, (low, high, _step)),) = bounds.items()
+    divisor = quotient.args[1]
+    # pyrefly: ignore [unsupported-operation]
+    first = divisor * (target - offset)
+    return (
+        # pyrefly: ignore [unsupported-operation]
+        cast("sympy.Expr", FloorDiv(low, divisor)) + offset,
+        # pyrefly: ignore [unsupported-operation]
+        FloorDiv(high - 1, divisor) + offset + 1,
+    ), {axis: (sympy.Max(low, first), sympy.Min(high, first + divisor), 1)}
 
 
 def _dense_point_fiber_inverse(
