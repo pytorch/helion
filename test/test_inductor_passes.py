@@ -25,7 +25,9 @@ from torch._inductor import lowering as inductor_lowering
 from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
+from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import make_pointwise
@@ -69,6 +71,7 @@ from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
+from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
 from helion.inductor.lowering.max_pool_gradient import SCATTER_ADD
 from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
@@ -295,17 +298,64 @@ class TestPostGradPass(TestCase):
         # An inner pass that asks to skip caching (uuid None) still does.
         self.assertIsNone(HelionPostGradPass(Recorder(uuid=None)).uuid())
 
-    def test_cat_pass_without_online_softmax(self):
-        # The cat pass runs with online softmax off, which only the softmax
-        # rewrite reads.
+    def test_pre_pass(self):
+        # The cat pass runs ahead of Inductor's pattern passes, for
+        # cuda_backend "helion" only, also with online softmax off, which only
+        # the softmax rewrite reads; the post-grad pass no longer runs it.
         gm = torch.fx.symbolic_trace(lambda x: x + 1)
         graphs = []
-        with (
-            patch.object(post_grad, "split_cat_reductions", side_effect=graphs.append),
-            config.patch(cuda_backend="helion", online_softmax=False),
-        ):
-            HelionPostGradPass(None)(gm)
+        with patch.object(post_grad, "split_cat_reductions", side_effect=graphs.append):
+            with config.patch(cuda_backend="helion", online_softmax=False):
+                HelionPostGradPrePass()(gm.graph)
+                HelionPostGradPass(None)(gm)
+            with config.patch(cuda_backend="triton"):
+                HelionPostGradPrePass()(gm.graph)
         self.assertEqual(graphs, [gm.graph])
+
+    def test_pre_pass_registration(self):
+        # helion.inductor's import adds the pre-pass to Inductor's post-grad
+        # custom pre-passes. Registering it again adds it once, after the
+        # passes set before it, which keep running.
+        def user_pass(graph: torch.fx.Graph) -> None:
+            pass
+
+        self.assertTrue(
+            any(
+                isinstance(p, HelionPostGradPrePass)
+                for p in get_custom_graph_passes(config.post_grad_custom_pre_pass)
+            )
+        )
+        with config.patch(post_grad_custom_pre_pass=user_pass):
+            post_grad.register_pre_pass()
+            post_grad.register_pre_pass()
+            passes = config.post_grad_custom_pre_pass
+        self.assertEqual(len(passes), 2)
+        self.assertIs(passes[0], user_pass)
+        self.assertIsInstance(passes[1], HelionPostGradPrePass)
+
+    def test_pre_pass_runs_before_the_pattern_passes(self):
+        # An online softmax rewrite in Inductor's pattern passes would leave
+        # the softmax over a cat nothing that split_cat_reductions() splits
+        # (HelionPostGradPrePass), so the split comes first. x.t() compiles
+        # to no kernel, so no C++ compiler runs.
+        events = []
+        patterns = inductor_post_grad.pass_patterns[0]
+
+        def apply(graph: torch.fx.Graph) -> int:
+            events.append("pattern pass")
+            return type(patterns).apply(patterns, graph)
+
+        def split(graph: torch.fx.Graph) -> bool:
+            events.append("split_cat_reductions")
+            return False
+
+        with (
+            patch.object(post_grad, "split_cat_reductions", side_effect=split),
+            patch.object(patterns, "apply", apply),
+            config.patch(cuda_backend="helion", force_disable_caches=True),
+        ):
+            torch.compile(lambda x: x.t(), backend="inductor")(torch.randn(8, 4))
+        self.assertEqual(events, ["split_cat_reductions", "pattern pass"])
 
     def test_uuid_keys_the_split_k_flags(self):
         # Inductor's key lacks allow_bf16_reduced_precision_reduction's _split_k half,
