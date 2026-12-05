@@ -95,11 +95,19 @@ KERNELS = [
     # External grouped references compile substantial CuTe/DeepGEMM code.
     "grouped_gemm",
     "grouped_gemm_deepgemm",
+    # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels, at the
+    # bindings its benchmark cells ran; eager PyTorch baselines.
+    "dist_moe",
 ]
 
 # Map a compute capability (heuristic file suffix) to a hardware alias (gfx950
 # also covers MI355X). Each benchmark job passes its alias with --hardware.
-_HARDWARE_BY_COMPUTE = {"sm90": "h100", "sm100": "b200", "gfx950": "mi350x"}
+_HARDWARE_BY_COMPUTE = {
+    "sm90": "h100",
+    "sm100": "b200",
+    "sm103": "gb300",
+    "gfx950": "mi350x",
+}
 
 
 def _kernel_directory(name: str) -> Path:

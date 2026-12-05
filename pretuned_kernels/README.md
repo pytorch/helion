@@ -7,11 +7,11 @@ who want to quickly try Helion.
 
 The checked-in heuristics let these kernels run immediately without online
 autotuning.  Each entry lists the NVIDIA architecture it supports (currently
-H100, B200, or both; seven entries are for SM120, the RTX 50xx and RTX PRO
-Blackwell GPUs, alone), and Helion picks the matching file at runtime.  Treat the
-files as kernel recipes: copy the kernel and its local `_helion_aot_*` heuristic
-into your code, then retune when your target shapes or hardware differ
-materially from the included sweep.
+H100, B200, GB300, or several of them; seven entries are for SM120, the RTX
+50xx and RTX PRO Blackwell GPUs, alone), and Helion picks the matching file at
+runtime.  Treat the files as kernel recipes: copy the kernel and its local
+`_helion_aot_*` heuristic into your code, then retune when your target shapes
+or hardware differ materially from the included sweep.
 
 Each kernel module has a `main()` that benchmarks against one or more named
 reference baselines, with these exceptions. The Llama, Qwen3-8B and DeepSeek-V3
@@ -57,6 +57,7 @@ pretuned_kernels/
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── gather_gemv_cute/                 # B200 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
+├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -112,6 +113,7 @@ there rather than replacing the discovery file.
 | `scale_mm_cute` | Skinny-M FP8 decode + decoder-layer FP8 W8A8 serving `(M, K, N)` shapes (B200 CuTe backend only) | `torch._scaled_mm` (rowwise) + vLLM CUTLASS |
 | `grouped_gemm` | Seven CUTLASS-example-derived heterogeneous FP16 grouped-NT cases (3--4 GEMMs, including M/N tails; B200 CuTe only) | pinned NVIDIA CUTLASS CuTeDSL kernel |
 | `grouped_gemm_deepgemm` | Eight official DeepGEMM BF16 grouped-NT shapes with deterministic heterogeneous per-group M (B200 CuTe only) | pinned DeepGEMM `m_grouped_bf16_gemm_nt_contiguous` + CUDA's `cublasGemmGroupedBatchedEx` |
+| `dist_moe` | Stored: the 362 bindings of Dist-MoE's 59 Helion kernels that its benchmark cells ran on a GB300 (two ranks; BF16, MXFP8 and NVFP4; inference and training), each with the config its cell ran it with (a search's selection for 282, the kernel's declared or Helion's default config for the 80 run without a search). Checked and timed by `main()`: the 100 bindings of the 8 kernels that have a reference, the BF16 grouped projections and SwiGLU gates (CuTe only) | eager PyTorch programs of those 8 kernels (`_dist_moe_ref_*.py`) |
 | `nvfp4_gemv` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes (Llama-3 / Qwen projections), W4A4 + W4A16 (B200 Triton backend) | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `nvfp4_gemv_cute` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes, W4A4 + W4A16, using Helion kernels compiled with the CuTe backend on B200 | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `mxfp8_gemm` | Six decode-to-prefill MXFP8 dense GEMM `(M, N, K)` shapes, M from 1 to 1024, E8M0 scales packed four per int32 word in DeepGEMM's MN-major layout (B200 Triton backend) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
