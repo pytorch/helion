@@ -455,3 +455,19 @@ def scale_by_0dim(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] * s[()]
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_scaled_sums(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """``(x * s[:, None]).sum(-1)`` over a tile of rows wider than its
+    threads: each row's scale, a lone load ahead of the K loop that reads
+    it, and the rows' loads of x in the loop, which issue together."""
+    m, k = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        sv = s[tile_m]
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = acc + (x[tile_m, tile_k] * sv[:, None]).sum(-1)
+        out[tile_m] = acc
+    return out
