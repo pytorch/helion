@@ -22,6 +22,7 @@ from .tile_dependency import TileDependencyGraph
 from .tile_dependency import TileDependencyRelation
 from .tile_dependency import consumer_to_preceding_site_relation
 from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import forget_memoized
 from .tile_dependency import instantiate_symbolic_dependencies
 from .tile_dependency import nested_logical_axes
 
@@ -3345,6 +3346,7 @@ def build_static_pipeline_plan(
         raise ValueError(
             f"invalid cross-loop dispatch mode {cross_loop_dispatch_mode!r}"
         )
+    forget_memoized()
     charge = _new_relation_work_budget()
     root_identities = tuple(
         order.tasks_by_ordinal.target_domain.identity for order in root_task_orders
