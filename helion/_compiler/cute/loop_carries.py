@@ -181,12 +181,15 @@ def finish_device_loop_body(
     device_function = state.device_function
     for index, initial in joins.items():
         value = cast("ast.AST", outputs[index])
-        if isinstance(
-            value, ast.Name
-        ) and device_function.cute_state.get_tcgen05_store_value(
-            device_function.variable_aliases(value.id)
+        if isinstance(value, ast.Name) and (
+            device_function.cute_state.get_tcgen05_store_value(
+                device_function.variable_aliases(value.id)
+            )
+            or not device_function.cute_state.mma_result_vars.isdisjoint(
+                device_function.variable_aliases(value.id)
+            )
         ):
-            # A tcgen05 accumulator: the MMA lowering owns its type.
+            # An MMA accumulator: the MMA lowering owns its type.
             continue
         # The loop statement follows the enclosing statements
         # once its body is complete.

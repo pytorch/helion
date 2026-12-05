@@ -793,6 +793,10 @@ class CuteDeviceFunctionState:
         # (``tracing_ops``).  An extremum that reads one of its own kind
         # chains with it.
         self.extremum_results: dict[str, str] = {}
+        # Variables holding a universal or warp MMA's accumulator read after
+        # its K loop (``cute_mma``): the MMA lowering types them (fp32, or
+        # int32 for int8 operands), so a K-loop carry keeps them as emitted.
+        self.mma_result_vars: set[str] = set()
         self.signed_byte_packets: dict[Node, SignedBytePacket] = {}
         # The load_eviction_policies slot each load node took
         # (``memory_ops._cute_load_eviction_slot``): a load lowered again (a

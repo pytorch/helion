@@ -1204,6 +1204,10 @@ _MMA_SUPPORTED_DTYPES = {
     torch.float32,
     torch.float8_e4m3fn,
 }
+# Matrix operand dtypes of an MMA: the float ones and signed int8, which only
+# the warp INT8 atom lowers (int32 accumulation); an int8 dot no warp atom
+# takes runs on the scalar path, summing in int32.
+_MMA_OPERAND_DTYPES = _MMA_SUPPORTED_DTYPES | {torch.int8}
 
 
 def _tcgen05_tma_matrix_major(tensor: torch.Tensor) -> str | None:
@@ -3487,8 +3491,8 @@ def _has_mma_operands(
     lhs_fake = lhs_info.logical_fake
     rhs_fake = rhs_info.logical_fake
     return (
-        lhs_fake.dtype in _MMA_SUPPORTED_DTYPES
-        and rhs_fake.dtype in _MMA_SUPPORTED_DTYPES
+        lhs_fake.dtype in _MMA_OPERAND_DTYPES
+        and rhs_fake.dtype in _MMA_OPERAND_DTYPES
         and lhs_fake.dtype == rhs_fake.dtype
         and lhs_fake.ndim == 2
         and rhs_fake.ndim == 2
@@ -3970,7 +3974,7 @@ def _analyze_mma_operand(
     value_fake = node.meta.get("val")
     if not isinstance(value_fake, torch.Tensor):
         return None
-    if cast_dtype is None and source_fake.dtype not in _MMA_SUPPORTED_DTYPES:
+    if cast_dtype is None and source_fake.dtype not in _MMA_OPERAND_DTYPES:
         return None
     subscript = load_node.args[1] if len(load_node.args) > 1 else None
     if not isinstance(subscript, (list, tuple)) or len(subscript) != source_fake.ndim:
@@ -10156,9 +10160,10 @@ def plan_tcgen05_pipeline(
         torch.bfloat16: "cutlass.BFloat16",
         torch.float32: "cutlass.Float32",
         torch.float8_e4m3fn: "cutlass.Float8E4M3FN",
+        torch.int8: "cutlass.Int8",
     }
     input_dtype_str = _dtype_map[input_dtype]
-    acc_dtype_str = "cutlass.Float32"
+    acc_dtype_str = "cutlass.Int32" if input_dtype == torch.int8 else "cutlass.Float32"
     # The kernel-side `tcgen05_epi_tile` (built in
     # `_make_tcgen05_layout_plan_setup`) and the store-side
     # `tcgen05_store_epi_tile` (built in `_codegen_cute_store_tcgen05_tile`)
@@ -10887,6 +10892,11 @@ def plan_tcgen05_pipeline(
             zero_acc_expr = True
     if acc_expr is not None and mma_impl != "universal" and not zero_acc_expr:
         mma_impl = "universal"
+    if input_dtype == torch.int8 and mma_impl != "warp":
+        # ``_choose_mma_impl`` falls back to the universal atom, and a seeded
+        # accumulator moves to it: it has no int8 form (its FMA takes float
+        # types only), so the scalar path sums the products in int32.
+        return _unsupported_schedule("int8 operands lower on the warp INT8 MMA only")
     if mma_impl != "universal" and zero_acc_expr:
         acc_expr = None
     if analysis is None and mma_impl != "tcgen05" and _has_non_root_lane_loops(cg):
@@ -20324,6 +20334,7 @@ def _emit_mma_pipeline(
         suffix.append(
             universal_mma.result_read_stmt(plan, result_var=result_var, smem_c=smem_c)
         )
+        df.cute_state.mma_result_vars.add(result_var)
 
     emitted.register(df.cute_state)
 
@@ -20480,6 +20491,10 @@ def _mma_impl_matches_problem_shape(
     tcgen05_cluster_m: int = 1,
     tcgen05_large_bn_proof: bool = False,
 ) -> bool:
+    if input_dtype == torch.int8:
+        # Signed int8 runs on the warp m16n8k32 atom only (32 K per
+        # instruction); the universal atom's FMA takes float types only.
+        return mma_impl == "warp" and bk == 32 and bm >= 16 and bm % 16 == 0 and bn == 8
     if mma_impl == "universal":
         return True
     is_fp8 = input_dtype == torch.float8_e4m3fn
@@ -20836,11 +20851,14 @@ def _make_tiled_mma_setup(
     tcgen05_use_2cta_instrs: bool | None = None,
 ) -> list[ast.AST]:
     if mma_impl == "warp":
+        warp_op = (
+            "_cute_warp_mma_s8()"
+            if input_dtype_str == "cutlass.Int8"
+            else f"cute.nvgpu.warp.MmaF16BF16Op({input_dtype_str}, {acc_dtype_str}, (16, 8, 16))"
+        )
         tiled_mma_expr = (
             "cute.make_tiled_mma("
-            "cute.make_mma_atom("
-            f"cute.nvgpu.warp.MmaF16BF16Op({input_dtype_str}, {acc_dtype_str}, (16, 8, 16))"
-            f"), atom_layout_mnk=({bm // 16}, 1, 1))"
+            f"cute.make_mma_atom({warp_op}), atom_layout_mnk=({bm // 16}, 1, 1))"
         )
     elif mma_impl == "tcgen05":
         tiled_mma_expr = _tcgen05_tiled_mma_expr(
@@ -22018,11 +22036,15 @@ def codegen_cute_mma_dot(state: CodegenState) -> object | None:
         return None
 
     acc_proxy = state.proxy_args[2] if len(state.proxy_args) > 2 else None
-    if isinstance(acc_proxy, FakeTensor) and acc_proxy.dtype != torch.float32:
+    # The MMA accumulates int8 operands in int32 and every other dtype in fp32.
+    mma_acc_dtype = (
+        torch.int32 if candidate.operands.lhs.mma_dtype == torch.int8 else torch.float32
+    )
+    if isinstance(acc_proxy, FakeTensor) and acc_proxy.dtype != mma_acc_dtype:
         return cast_ast(result, acc_proxy.dtype)
 
     out_dtype_proxy = state.proxy_args[3] if len(state.proxy_args) > 3 else None
-    if isinstance(out_dtype_proxy, torch.dtype) and out_dtype_proxy != torch.float32:
+    if isinstance(out_dtype_proxy, torch.dtype) and out_dtype_proxy != mma_acc_dtype:
         return cast_ast(result, out_dtype_proxy)
 
     return result

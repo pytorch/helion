@@ -569,12 +569,12 @@ def _emit_cute_owned_product_sum(
     k_block_id: int,
     owner_lane: str,
 ) -> str:
-    """Describe a complete serial-K and physical-thread FP32 product sum."""
+    """Describe a complete serial-K and physical-thread FP32 (or int32) product sum."""
     from .lane_loops.markers import _lane_reduce_marker_expr
 
     backend = CompileEnvironment.current().backend
-    if value_dtype != torch.float32:
-        raise exc.BackendUnsupported("cute", "staged matmul sum requires FP32")
+    if value_dtype not in (torch.float32, torch.int32):
+        raise exc.BackendUnsupported("cute", "staged matmul sum requires FP32 or int32")
     axis_sizes, block_axes = _cute_active_thread_layout(cg)
     loop_block_axes = getattr(loop_state, "block_thread_axes", {})
     thread_axis = block_axes.get(k_block_id)
