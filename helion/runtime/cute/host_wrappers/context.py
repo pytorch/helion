@@ -142,6 +142,19 @@ class HostWrapperContext:
             f"layout=cute.make_layout(({shape}), stride=({stride})))"
         )
 
+    def plan_optional_row_modes(self, key: str) -> tuple[tuple[int, int], ...] | None:
+        """``(extent, step)`` of every mode of an operand's row axis, fastest
+        first: row ``n`` of the operand is the stored row ``sum(digit_i(n) *
+        step_i)`` for the mixed-radix digits of ``n`` over the extents.  A
+        permuted view of the stored rows; every value is a positive int."""
+        value = self.plan.get(key)
+        if value is None:
+            return None
+        assert isinstance(value, (list, tuple)) and value
+        modes = tuple((int(extent), int(step)) for extent, step in value)
+        assert all(extent > 0 and step > 0 for extent, step in modes)
+        return modes
+
     @staticmethod
     def require_positive_int(value: int | None, name: str) -> int:
         assert type(value) is int, name

@@ -32,6 +32,16 @@ the tile's own columns, and one subscript of the kernel written as the
 tile or as the tile's index tensor.  ``window_selected`` stores the gate in
 rows of a flat buffer, the buffer and the field of its position being the
 ones a host ``if`` selects.
+
+``plain_view``, ``plain_fresh_view`` and ``gated_view`` are ``plain``,
+``plain_fresh`` and ``gated`` on a weight that stays as a layer stores it,
+the gate rows in its first half and the rows they multiply in its second:
+the kernels name the stored row of every row of the operand
+(``paired_rows``), a permuted view that the operand's descriptor reads.  The
+kernels of the stored order on ``paired(weight)``, a copy in that order, are
+the same kernels on an operand read as stored.  ``plain_rows`` is
+``plain_view`` on the rows one of ``VIEW_ROWS`` names: other orders of a
+view's digits.
 """
 
 from __future__ import annotations
@@ -151,6 +161,166 @@ def plain(
         for tk in hl.tile(reduction, block_size=bk):
             x = hl.load(a, [row, tk], extra_mask=active[:, None])
             acc = torch.addmm(acc, x, weight[expert, tn, tk].T)
+        hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def plain_fresh(
+    a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    """``plain`` into an output of its own: the pure worklist. Rows past a
+    group's live ones are not written."""
+    experts, width, reduction = weight.shape
+    out = torch.empty([a.size(0), width], dtype=a.dtype, device=a.device)
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, tn, tk].T)
+        hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
+    return out
+
+
+def paired_rows(index: torch.Tensor, half: int) -> torch.Tensor:
+    """The stored row of every row ``index`` of an operand that keeps a gate
+    row beside the row it multiplies: operand row ``16 j + 8 h + i`` is row
+    ``h * half + 8 j + i`` of a weight whose first ``half`` rows are the gate
+    rows."""
+    return (index // 8 % 2) * half + index // 16 * 8 + index % 8
+
+
+def paired(weight: torch.Tensor) -> torch.Tensor:
+    """A copy of ``weight`` [E, N, K] with its rows in the order of
+    ``paired_rows``."""
+    experts, rows, reduction = weight.shape
+    return (
+        weight.view(experts, 2, rows // 16, 8, reduction)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(experts, rows, reduction)
+        .contiguous()
+    )
+
+
+@helion.kernel(**_KERNEL)
+def plain_view(
+    a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``plain`` on the rows ``paired_rows`` names: column ``n`` of ``out`` is
+    the product with stored row ``paired_rows(n)`` of the group's weight."""
+    experts, width, reduction = weight.shape
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        stored = paired_rows(tn.index, width // 2)
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, stored, tk].T)
+        hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
+    return out
+
+
+def strand_rows(index: torch.Tensor, half: int) -> torch.Tensor:
+    """Rows that alternate between the halves of the weight: operand row
+    ``2 j + h`` is stored row ``h * half + j``.  Two digits, the faster one
+    half a tensor apart."""
+    return (index % 2) * half + index // 2
+
+
+def quad_rows(index: torch.Tensor, half: int) -> torch.Tensor:
+    """``paired_rows`` in blocks of four rows: operand row ``8 j + 4 h + i``
+    is stored row ``h * half + 4 j + i``."""
+    return (index // 4 % 2) * half + index // 8 * 4 + index % 4
+
+
+def reversed_rows(index: torch.Tensor, half: int) -> torch.Tensor:
+    """Three digits in the reverse of the stored order: operand row
+    ``16 j + 2 e + h`` is stored row ``h * half + e * (half // 8) + j``, the
+    halves fastest and single rows slowest."""
+    return (index % 2) * half + (index // 2 % 8) * (half // 8) + index // 16
+
+
+# The stored row of every operand row, by the name ``plain_rows`` takes.
+VIEW_ROWS = {
+    "paired": paired_rows,
+    "strands": strand_rows,
+    "quads": quad_rows,
+    "reversed": reversed_rows,
+}
+
+
+@helion.kernel(**_KERNEL)
+def plain_rows(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+    form: Annotated[str, hl.constexpr],
+) -> torch.Tensor:
+    """``plain_view`` on the rows ``VIEW_ROWS[form]`` names."""
+    experts, width, reduction = weight.shape
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        if form == "strands":
+            stored = strand_rows(tn.index, width // 2)
+        elif form == "quads":
+            stored = quad_rows(tn.index, width // 2)
+        elif form == "reversed":
+            stored = reversed_rows(tn.index, width // 2)
+        else:
+            stored = paired_rows(tn.index, width // 2)
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, stored, tk].T)
+        hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def plain_fresh_view(
+    a: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    """``plain_view`` into an output of its own: the pure worklist, whose
+    inputs may keep one immutable descriptor each."""
+    experts, width, reduction = weight.shape
+    out = torch.empty([a.size(0), width], dtype=a.dtype, device=a.device)
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        stored = paired_rows(tn.index, width // 2)
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, stored, tk].T)
         hl.store(out, [row, tn], acc.to(out.dtype), extra_mask=active[:, None])
     return out
 
@@ -317,6 +487,48 @@ def gated_selected(
             out,
             [row[:, None], cols],
             gate(x, y, "swiglu").to(torch.bfloat16),
+            extra_mask=active[:, None],
+        )
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def gated_view(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+    activation: Annotated[str, hl.constexpr],
+) -> torch.Tensor:
+    """``gated`` on a weight read as stored: column ``c`` of ``out``
+    [R, N // 2] is the gate of the rounded products with stored rows ``c``
+    and ``N // 2 + c`` (``paired_rows`` puts them 8 columns apart in a
+    tile)."""
+    experts, width, reduction = weight.shape
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+        expert = group.index.sum()
+        start = offsets[expert]
+        size = offsets[expert + 1] - start
+        row = start + tm.index
+        active = tm.index < size
+        stored = paired_rows(tn.index, width // 2)
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(reduction, block_size=bk):
+            x = hl.load(a, [row, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[expert, stored, tk].T)
+        value = acc.to(torch.bfloat16)
+        panels = value.reshape(tm.block_size, tn.block_size // 16, 2, 8)
+        x, y = hl.split(panels.permute(0, 1, 3, 2))
+        x = x.reshape(tm.block_size, tn.block_size // 2).float()
+        y = y.reshape(tm.block_size, tn.block_size // 2).float()
+        cols = tn.begin // 2 + hl.arange(tn.block_size // 2)
+        hl.store(
+            out,
+            [row[:, None], cols],
+            gate(x, y, activation).to(torch.bfloat16),
             extra_mask=active[:, None],
         )
     return out

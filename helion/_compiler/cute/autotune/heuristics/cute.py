@@ -152,6 +152,7 @@ from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_COMMON_K_BLOCK_PAIRS
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_MAX
+from ...tcgen05_constants import TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
@@ -8960,7 +8961,7 @@ _TCGEN05_GROUPED_B200_HIGH_RESERVED_SMS = 52
 _TCGEN05_GROUPED_B200_PANEL_RESERVED_SMS = 20
 # Grouped tcgen05 lowering is supported on both Blackwell compute capabilities;
 # target-specific seed ranking remains separate from this architecture gate.
-_TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = frozenset({"sm100", "sm103"})
+_TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 # The bound-kernel key already carries device kind and capability. Registering
 # every policy identity as a named promotion target adds the exact product name,
 # so two products on the same architecture cannot reuse different ranked seeds.
@@ -10816,8 +10817,11 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             analysis.ab_k_fusion_supported
         )
         spec._cute_tcgen05_config.grouped_d_shift_supported = analysis.d_shift_supported
+        spec._cute_tcgen05_config.grouped_operand_row_view = analysis.operand_row_view
         spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
-            analysis.d_shift_supported and d_shift_searched()
+            analysis.d_shift_supported
+            and not analysis.operand_row_view
+            and d_shift_searched()
         )
         spec._cute_tcgen05_config.grouped_guarded_d_shift_supported = (
             seeded and analysis.guarded_d_shift_supported

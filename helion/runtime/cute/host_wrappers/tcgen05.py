@@ -478,6 +478,34 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     b_k_major = bool(plan.get("b_k_major"))
     lhs_tma_order = ctx.plan_optional_order("lhs_tma_order")
     rhs_tma_order = ctx.plan_optional_order("rhs_tma_order")
+    # A grouped B whose rows are a permuted view of the stored rows: every
+    # mode of the row axis is a TensorMap dimension of its own, and a tile is
+    # one box over them (no copy of the operand in the paired order).
+    rhs_row_modes = ctx.plan_optional_row_modes("rhs_tma_row_modes")
+    lhs_row_modes = ctx.plan_optional_row_modes("lhs_tma_row_modes")
+
+    def row_modes_layout(
+        idx: int, modes: tuple[tuple[int, int], ...], form: str
+    ) -> str:
+        """The layout of the grouped ``[group, row, k]`` argument ``idx`` with
+        its rows as the modes of a view, in the form of its descriptor: the
+        rows of one group (``"rows"``, placed per group on the device), of
+        every group in one axis (``"groups"``: the groups are one more mode,
+        the slowest) or of one group beside a group axis (``"rank3"``)."""
+        extents = [str(extent) for extent, _ in modes]
+        strides = [f"{step} * arg{idx}_stride1" for _, step in modes]
+        if form == "groups":
+            extents.append(f"arg{idx}_shape0")
+            strides.append(f"arg{idx}_stride0")
+        rows = f"({', '.join(extents)},)"
+        row_strides = f"({', '.join(strides)},)"
+        if form == "rank3":
+            return (
+                f"({rows}, arg{idx}_shape2, arg{idx}_shape0), "
+                f"stride=({row_strides}, arg{idx}_stride2, arg{idx}_stride0)"
+            )
+        return f"({rows}, arg{idx}_shape2), stride=({row_strides}, arg{idx}_stride2)"
+
     rhs_rank3_grouped_nt = bool(plan.get("rhs_rank3_grouped_nt"))
     lhs_rank3_grouped_nt = bool(plan.get("lhs_rank3_grouped_nt"))
     shared_rhs = bool(plan.get("shared_rhs"))
@@ -661,6 +689,18 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"(arg{lhs_idx}_shape1, arg{lhs_idx}_shape0), "
                 f"stride=(arg{lhs_idx}_stride1, arg{lhs_idx}_stride0)"
             )
+        elif lhs_row_modes is not None:
+            # The weights' rows are the modes of a view in every descriptor
+            # form: immutable over all groups or rewritten per group.
+            lhs_tma_layout = row_modes_layout(
+                lhs_idx,
+                lhs_row_modes,
+                (
+                    ("rank3" if fixed_grouped_b_rank3 else "groups")
+                    if fixed_ab_tensormaps or full_allocation_a
+                    else ("rows" if dynamic_ab_tensormap_rank2 else "rank3")
+                ),
+            )
         elif fixed_ab_tensormaps or full_allocation_a:
             if fixed_grouped_b_rank3:
                 lhs_tma_layout = (
@@ -750,7 +790,21 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"arg{rhs_idx}.iterator, "
                 "layout=cute.make_layout("
                 + (
-                    f"({rhs_physical_n}, arg{rhs_idx}_shape2), "
+                    # The weights' rows as the modes of a view, in the form
+                    # of their descriptor.
+                    row_modes_layout(
+                        rhs_idx,
+                        rhs_row_modes,
+                        (
+                            ("groups" if full_allocation_b else "rows")
+                            if dynamic_ab_tensormap_rank2
+                            and not full_allocation_b_rank3
+                            else "rank3"
+                        ),
+                    )
+                    + "))"
+                    if rhs_row_modes is not None
+                    else f"({rhs_physical_n}, arg{rhs_idx}_shape2), "
                     f"stride=(arg{rhs_idx}_stride1, arg{rhs_idx}_stride2)))"
                     if dynamic_ab_tensormap_rank2 and not full_allocation_b_rank3
                     else (

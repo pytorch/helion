@@ -301,6 +301,10 @@ class CuteTcgen05Config:
         # the knob as a search coordinate (``grouped_d_shift.d_shift_searched``).
         # ``grouped_d_shift_supported`` alone admits a config that names it.
         self.grouped_d_shift_search_enabled: bool = False
+        # The worklist reads its weights through a view of their rows
+        # (``Tcgen05GroupedWorklistAnalysis.operand_row_view``): no config of
+        # it takes the bounded output shift, whatever the proof above says.
+        self.grouped_operand_row_view: bool = False
         # The same proof on a caller's output behind the launch alias guard:
         # an M,N worklist may then read its inputs through their immutable
         # descriptors (full-allocation A). The bounded D shift itself stays
