@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import inspect
+import json
 import math
 import os
 import runpy
@@ -549,6 +550,54 @@ def test_int4_int8_tables_hold_normalized_sm120_configs(name: str) -> None:
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+@pytest.mark.parametrize("name", sorted(_INT4_INT8_ENTRIES))
+def test_int4_int8_m_range_tables_hold_normalized_sm120_configs(name: str) -> None:
+    """The int4 x int8 entries' dynamic-M tables (RTX 5080 configs) have four
+    ascending ranges of M for each weight of the benchmark sweep, the last one
+    open, and the modelled sm120 target normalizes each config, on a binding
+    whose M is a runtime size, with the config's knobs kept (the register-MMA
+    program).  An unseen or empty weight takes the ranges of the nearest
+    listed one, and a group size without entries Helion's default config."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    gated = _INT4_INT8_ENTRIES[name]
+    module = _import_pretuned_kernel_module(name)
+    linear = _import_pretuned_kernel_module("int4_int8_gemm_cute")
+    table = linear.m_range_table(name, "sm120")
+    assert sorted(table) == sorted({(n, k, gs) for _, n, k, gs in module.SHAPES})
+    fn = getattr(module, name).fn
+    with sm120_render_target():
+        for (n, k, group_size), ranges in table.items():
+            assert [last for last, _ in ranges] == [64, 256, 1024, None]
+            first = 5
+            for last, config in ranges:
+                m = first if last is None else last
+                assert linear.select_m_range(table, m, n, k, group_size) is config
+                args = _int4_int8_cpu_arguments((m, n, k, group_size), gated)
+                kernel = linear.dynamic_kernel(fn, json.dumps(config, sort_keys=True))
+                bound = kernel._bind_isolated(args)
+                with bound.env:
+                    normalized = bound.config_spec.normalized_config(
+                        helion.Config(**config)
+                    ).config
+                assert {key: normalized[key] for key in config} == config, (n, k, m)
+                first = m + 1
+    n, k, group_size = min(table)
+    assert linear.select_m_range(
+        table, 300, n + 64, k + 256, group_size
+    ) is linear.select_m_range(table, 300, n, k, group_size)
+    assert linear.select_m_range(table, 5, 0, k, group_size) is not None
+    assert linear.select_m_range(table, 300, n, k, 32) is None
+    # An empty activation gives an empty output before any binding or device
+    # query (a binding made at M = 0 would not take the register-MMA program).
+    empty = _int4_int8_cpu_arguments((0, n, k, group_size), gated)
+    out = getattr(module, f"{name}_dynamic")(*empty)
+    assert out.shape == (0, n) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 def test_bf16_kv_prefill_attention_table_holds_normalized_sm120_configs() -> None:
     """The BF16-KV attention entry is registered for sm120, its table has a
     config for each layer kind of the benchmark sweep, the modelled RTX 5090
@@ -630,6 +679,30 @@ def test_int4_int8_inputs_keep_offsets_finite() -> None:
     wide = torch.linspace(-6e5, 6e5, 256).view(1, 256)
     with pytest.raises(ValueError, match="fp16 domain"):
         module.quantize_weight(wide, 256)
+
+    def at_bounds(bound: float) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.full((1, 256), 2048 * bound),  # max |w|
+            torch.linspace(0, 15 * bound, 256).view(1, 256),  # span
+        )
+
+    # At either bound the scale and offset are finite; one past it raises,
+    # although fp16 would round that scale down to 65504 rather than to inf.
+    for edge in at_bounds(65504.0):
+        _, scale, offset = module.quantize_weight(edge, 256)
+        assert torch.isfinite(scale).all() and torch.isfinite(offset).all()
+    for past in at_bounds(65505.0):
+        with pytest.raises(ValueError, match="fp16 domain"):
+            module.quantize_weight(past, 256)
+    with pytest.raises(ValueError, match="fp16 domain"):
+        module.quantize_weight(torch.full((1, 256), float("nan")), 256)
+    # The activation quantizer's fp16 scale: finite at max |x| = 127 * 65504,
+    # a ValueError one past it and for NaN.
+    _, a_scale = module.quantize_activation(torch.full((1, 256), 127 * 65504.0))
+    assert torch.isfinite(a_scale).all()
+    for bad in (127 * 65505.0, float("nan")):
+        with pytest.raises(ValueError, match="fp16 domain"):
+            module.quantize_activation(torch.full((1, 256), bad))
 
 
 @pytest.mark.cpu_only
@@ -2276,6 +2349,18 @@ class TestPretunedCuteCodegen(TestCase):
         for name in sorted(_INT4_INT8_ENTRIES):
             with self.subTest(name=name):
                 _import_pretuned_kernel_module(name).correctness_check()
+
+    @pytest.mark.slow
+    def test_int4_int8_cute_dynamic_m(self) -> None:
+        """The int4 x int8 entries' dynamic-M kernels match the exact result
+        within the BF16 bound at gs 256 (each M at its range's config, M on
+        both sides of each range edge, and odd), gs 128 and gs 32 (Helion's
+        default config), and M = 5 and 37 reuse one compiled kernel."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("the int4 x int8 entries are pretuned for NVIDIA SM120.")
+        for name in sorted(_INT4_INT8_ENTRIES):
+            with self.subTest(name=name):
+                _import_pretuned_kernel_module(name).dynamic_correctness_check()
 
     def test_bf16_kv_prefill_attention_cute(self) -> None:
         """The BF16-KV attention entry takes its configs on sm120 and matches

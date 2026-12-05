@@ -12,7 +12,11 @@ output tile and the epilogue
 register-MMA program on sm120 with two INT32 accumulators per tile, and at
 ``gs = 128`` (a one-trip sub-group loop) Helion's default config is that program
 too (untuned); the ``gs = 32`` and ``64`` branches run Helion's default lowering,
-slowly.  The tuned configs and the benchmark sweep cover ``gs = 256``.
+slowly.  The tuned configs and the benchmark sweep cover ``gs = 256``.  The
+kernel takes a weight of at least one row per projection (``F >= 1``): the
+register-MMA program matches no axis of extent 0.
+``int4_int8_gate_up_cute_dynamic`` (M a runtime size) returns an empty output
+for an empty weight or an empty activation (M = 0).
 
 Benchmarked against the same kernel source on Helion's Triton backend (the fixed
 config ``block_sizes=[64, 64]``, 4 warps, 3 stages) and against BF16 cuBLAS:
@@ -50,6 +54,8 @@ SHAPES = [
     (4096, 19968, 6656, 256),
     (1024, 19968, 6656, 256),
 ]
+# The dynamic-M benchmark (``main(dynamic=True)``, ``--dynamic``).
+DYNAMIC_SHAPES = [(m, 19968, 6656, 256) for m in (5, 64, 128, 300, 1024, 4096)]
 TRITON_CONFIG = helion.Config(block_sizes=[64, 64], num_warps=4, num_stages=3)
 
 
@@ -73,6 +79,25 @@ def int4_int8_gate_up_cute(
     k = hl.specialize(codes.size(1))
     f = hl.specialize(qdata.size(0)) // 2
     groups = hl.specialize(scale.size(1))
+    # Under ``static_shapes=False`` (M dynamic) the weight's dims and every
+    # stride are fixed too (the cache keys them), so the tiles below have
+    # static layouts; the activation's three tensors each hold M rows.
+    hl.specialize(qdata.size(1))
+    hl.specialize(scale.size(0))
+    hl.specialize(offset.size(0))
+    hl.specialize(offset.size(1))
+    hl.specialize(group_sum.size(1))
+    hl.specialize(codes.stride(0))
+    hl.specialize(codes.stride(1))
+    hl.specialize(a_scale.stride(0))
+    hl.specialize(group_sum.stride(0))
+    hl.specialize(group_sum.stride(1))
+    hl.specialize(qdata.stride(0))
+    hl.specialize(qdata.stride(1))
+    hl.specialize(scale.stride(0))
+    hl.specialize(scale.stride(1))
+    hl.specialize(offset.stride(0))
+    hl.specialize(offset.stride(1))
     group_size = k // groups
     blocks = k // 256
     block_k = min(group_size, 128)
@@ -218,6 +243,14 @@ def baselines(args: tuple[torch.Tensor, ...]) -> list[tuple[str, Callable[[], ob
     return [("helion_triton", lambda: triton(*args)), ("torch_bf16", torch_bf16)]
 
 
+def int4_int8_gate_up_cute_dynamic(*args: torch.Tensor) -> torch.Tensor:
+    """``int4_int8_gate_up_cute`` with M a runtime size, at the config of M's
+    range for the weight (the linear entry's ``range_kernels``)."""
+    return _linear.run_dynamic(
+        "int4_int8_gate_up_cute", int4_int8_gate_up_cute.fn, args, args[3].size(0) // 2
+    )
+
+
 def use_cudagraph() -> bool:
     """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py)."""
     return True
@@ -234,7 +267,24 @@ def correctness_check(shapes: list[tuple[int, int, int, int]] | None = None) -> 
         check_rows(int4_int8_gate_up_cute(*args), args)
 
 
-def main(verbose: bool = True) -> dict:
+def dynamic_correctness_check(f: int = 384, k: int = 1024) -> None:
+    """Check the dynamic-M kernel against the exact result at sampled rows
+    (the linear entry's ``check_dynamic_kernel``)."""
+    _linear.check_dynamic_kernel(
+        "int4_int8_gate_up_cute",
+        int4_int8_gate_up_cute.fn,
+        int4_int8_gate_up_cute_dynamic,
+        make_inputs,
+        check_rows,
+        f,
+        k,
+    )
+
+
+def main(verbose: bool = True, dynamic: bool = False) -> dict:
+    """Benchmark the CuTe kernel over ``SHAPES``; with ``dynamic``, the
+    dynamic-M kernel at the config of each M's range over ``DYNAMIC_SHAPES``,
+    beside the static-M kernel (``helion_static``) and the baselines."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from _bench import run_sweep
 
@@ -242,15 +292,23 @@ def main(verbose: bool = True) -> dict:
         m, f, k, group_size = shape
         args = make_inputs(m, f, k, group_size)
         check_rows(int4_int8_gate_up_cute(*args), args)
+        others = baselines(args)
 
         def helion_call() -> None:
             int4_int8_gate_up_cute(*args)
 
+        if dynamic:
+            check_rows(int4_int8_gate_up_cute_dynamic(*args), args)
+            others.insert(0, ("helion_static", helion_call))
+
+            def helion_call() -> None:
+                int4_int8_gate_up_cute_dynamic(*args)
+
         cells = f"{m:>6d}  {f:>6d}  {k:>6d}  {group_size:>4d}"
-        return helion_call, baselines(args), cells
+        return helion_call, others, cells
 
     return run_sweep(
-        SHAPES,
+        DYNAMIC_SHAPES if dynamic else SHAPES,
         make_calls,
         use_cudagraph=use_cudagraph(),
         verbose=verbose,
@@ -259,4 +317,4 @@ def main(verbose: bool = True) -> dict:
 
 
 if __name__ == "__main__":
-    main()
+    main(dynamic="--dynamic" in sys.argv)
