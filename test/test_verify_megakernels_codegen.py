@@ -710,6 +710,8 @@ def _glm5_3_args(
         }
         return (
             empty(tokens, H, dtype=bf16),
+            empty(tokens, H // 2, dtype=torch.uint8),
+            empty(tokens, H // 16, dtype=e4m3),
             empty(8, m.top_k, dtype=torch.int32),
             empty(8, m.top_k),
             empty(8, E // 32, dtype=torch.int32),

@@ -170,10 +170,11 @@ def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> di
 
 
 def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
-    """The MoE weights in order, ``router_weight``, ``correction_bias``, then the
-    kernel's ``w13`` .. ``routed_scale`` (the kernel takes the picks the attention
-    side routes in place of the router and its bias: ``moe_kernel_weight_args``,
-    ``moe_picks``)."""
+    """The MoE weights in order: ``router_weight``, ``correction_bias``, ``w13`` ..
+    ``alpha2``, ``input_global_scale``, ``activation_global_scale`` ..
+    ``routed_scale`` (the kernel takes the picks and the NVFP4 input the attention
+    side writes in place of the router, its bias and the input global scale:
+    ``moe_kernel_weight_args``, ``moe_picks``, ``moe_input_nvfp4``)."""
     E, H, N = shape.num_experts, shape.hidden, shape.intermediate
     return (
         w["router"],
@@ -195,8 +196,35 @@ def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
 
 def moe_kernel_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
     """The MoE kernel's weight arguments after the picks (``w13`` ..
-    ``routed_scale``): the attention side routes."""
-    return moe_weight_args(w, shape)[2:]
+    ``routed_scale`` without ``input_global_scale``): the attention side routes
+    and writes the NVFP4 input."""
+    args = moe_weight_args(w, shape)
+    return args[2:8] + args[9:]
+
+
+def moe_input_nvfp4(x: torch.Tensor, global_scale: float):
+    """``x`` [T, H]'s NVFP4 copy as the attention side's norm tail writes it (the
+    MoE's input): E2M1 codes of ``x * global_scale`` over each 16-group's E4M3
+    scale (``max |x| * global_scale / 6``), rounded by FlashInfer's ties, packed
+    two a byte (the even element low) [T, H / 2] uint8, and the scales [T, H / 16]."""
+    T, H = x.shape
+    groups = x.float().reshape(T, H // 16, 16)
+    scales = (groups.abs().amax(-1) * global_scale / 6.0).to(torch.float8_e4m3fn)
+    div = torch.where(scales.float() > 0, scales.float(), 1.0)
+    v = groups * global_scale / div[..., None]
+    m = v.abs()
+    # fp4_nibble's ladder: ties to the even code.
+    code = (
+        (m > 0.25).int()
+        + (m >= 0.75).int()
+        + (m > 1.25).int()
+        + (m >= 1.75).int()
+        + (m > 2.5).int()
+        + (m >= 3.5).int()
+        + (m > 5.0).int()
+    ) | ((v < 0).int() << 3)
+    code = code.reshape(T, H // 2, 2)
+    return (code[..., 0] | code[..., 1] << 4).to(torch.uint8), scales
 
 
 def moe_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
