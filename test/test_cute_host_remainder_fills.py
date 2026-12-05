@@ -23,7 +23,8 @@ if TYPE_CHECKING:
 
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
-pytestmark = skipUnlessBackends("cute")
+# The source tests bind on a CPU; the device tests are marked ``cuda``.
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends("cute")]
 
 
 def _rows_plus_one(x: torch.Tensor) -> torch.Tensor:
@@ -39,6 +40,62 @@ def _rows_plus_one_zeros(x: torch.Tensor) -> torch.Tensor:
     for i, j in hl.tile([x.size(0), x.size(1)]):
         out[i, j] = x[i, j] + 1
     out[-1, :] = 0
+    return out
+
+
+def _rows_plus_one_sevens(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    out[-1, :] = 7
+    return out
+
+
+def _read_through_an_alias(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.zeros([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    alias = out.view_as(out)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    other = alias * 2
+    out[-1, :] = 7
+    return out, other
+
+
+def _read_through_a_container(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.zeros([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    aliases = (out.view_as(out),)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    other = aliases[0] * 2
+    out[-1, :] = 7
+    return out, other
+
+
+def _view_read_in_the_loop(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    tail = out[-1, :]
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + tail[j]
+    out[-1, :] = 7
+    return out
+
+
+def _grid_without_programs(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(1) + 1], dtype=x.dtype, device=x.device)
+    for _g in hl.grid(0, 1, -1):
+        for j in hl.tile(x.size(1)):
+            out[j] = x[0, j]
+    out[-1] = 7
+    return out
+
+
+def _store_through_an_alias(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    alias = out.view_as(out)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    alias[-1, :] = 5
+    out[-1, :] = 7
     return out
 
 
@@ -232,23 +289,43 @@ def test_zero_factory_and_remainder_fill_both_leave_the_host() -> None:
 
 @skipIfRefEager("generates code")
 @pytest.mark.parametrize(
-    "fn,fill",
+    "fn,fill,shape",
     [
-        (_read_between, "out[-1, :] = 0"),
-        (_kernel_loads_output, "out[-1, :] = 0"),
-        (_inexact_value, "out[-1, :] = 2.5"),
-        (_wrong_remainder, "out[-1, :] = 0"),
+        (_read_between, "out[-1, :] = 0", (64, 128)),
+        (_kernel_loads_output, "out[-1, :] = 0", (64, 128)),
+        (_inexact_value, "out[-1, :] = 2.5", (64, 128)),
+        (_wrong_remainder, "out[-1, :] = 0", (64, 128)),
+        # ``other`` reads the output through a view made ahead of the loop:
+        # with the fill in the kernel its last row would be 14, not 0.
+        (_read_through_an_alias, "out[-1, :] = 7", (64, 128)),
+        (_store_through_an_alias, "out[-1, :] = 7", (64, 128)),
+        (_read_through_a_container, "out[-1, :] = 7", (64, 128)),
+        # A view of the unwritten row, read by the kernel's own loop.
+        (_view_read_in_the_loop, "out[-1, :] = 7", (64, 128)),
+        # A grid with an extent of 1 and no program: its step is negative.
+        (_grid_without_programs, "out[-1] = 7", (64, 128)),
+        # No row of ``x``: the launch has no block, so no thread to store
+        # the row of sevens that the output still has.
+        (_rows_plus_one_sevens, "out[-1, :] = 7", (0, 128)),
     ],
     ids=[
         "host read between",
         "kernel loads the tensor",
         "inexact value",
         "rows left unwritten",
+        "host read through an alias",
+        "host store through an alias",
+        "host read through a container",
+        "view read in the loop",
+        "a grid with a negative step",
+        "a grid without blocks",
     ],
 )
-def test_unproven_fills_stay_on_the_host(fn: Callable[..., Any], fill: str) -> None:
+def test_unproven_fills_stay_on_the_host(
+    fn: Callable[..., Any], fill: str, shape: tuple[int, int]
+) -> None:
     with mock_cuda_unavailable():
-        bound, code = _code(fn, torch.empty((64, 128)))
+        bound, code = _code(fn, torch.empty(shape))
         assert bound.host_function is not None
         with bound.env:
             assert not prove_host_remainder_fills(
@@ -256,6 +333,24 @@ def test_unproven_fills_stay_on_the_host(fn: Callable[..., Any], fill: str) -> N
             )
         assert fill in _host(code)
         assert "_cute_remainder_fill" not in code
+
+
+@skipIfRefEager("generates code")
+def test_a_fill_under_dynamic_shapes_stays_on_the_host() -> None:
+    # A binding with dynamic shapes also serves a call without rows, whose
+    # launch has no block and so no thread to store the fill.
+    kernel = helion.kernel(
+        _rows_plus_one_sevens,
+        backend="cute",
+        static_shapes=False,
+        autotune_effort="full",
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, (torch.empty((64, 128)),))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "out[-1, :] = 7" in _host(code)
+    assert "_cute_remainder_fill" not in code
 
 
 @skipIfRefEager("generates code")
@@ -309,7 +404,138 @@ def test_fill_under_a_runtime_branch_stays_on_the_host() -> None:
         assert "_cute_remainder_fill" not in code
 
 
+def _packed_load_through_a_view(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    tail = out[-1, :]
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        lanes = hl.load_bfloat16_x16_to_float16(tail, j.index // 16)
+        out[i, j] = x[i, j] + lanes[0].to(x.dtype)
+    out[-1, :] = 7
+    return out
+
+
+def _sevens_into_an_argument(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    out[-1, :] = 7
+    return out
+
+
+@skipIfRefEager("generates code")
+def test_a_fill_of_an_output_that_overlaps_itself_stays_on_the_host() -> None:
+    # Row 64 of the output shares its elements with row 0 from column 1 on:
+    # a block that stores row 0 late would overwrite the kernel's fill.
+    out = torch.empty(8193).as_strided((65, 128), (1, 64))
+    with mock_cuda_unavailable():
+        _bound, code = _code(_sevens_into_an_argument, torch.empty((64, 128)), out)
+    assert "out[-1, :] = 7" in _host(code)
+    assert "_cute_remainder_fill" not in code
+
+
+@skipIfRefEager("generates code")
+def test_a_packed_load_through_a_view_keeps_the_fill_on_the_host() -> None:
+    with mock_cuda_unavailable():
+        _bound, code = _code(
+            _packed_load_through_a_view, torch.empty((64, 128), dtype=torch.bfloat16)
+        )
+    assert "out[-1, :] = 7" in _host(code)
+    assert "_cute_remainder_fill" not in code
+
+
+@skipIfRefEager("generates code")
+def test_a_fill_of_a_contiguous_output_argument_moves_into_the_kernel() -> None:
+    with mock_cuda_unavailable():
+        _bound, code = _code(
+            _sevens_into_an_argument, torch.empty((64, 128)), torch.empty((65, 128))
+        )
+    assert "out[-1, :] = 7" not in _host(code)
+    assert "_cute_remainder_fill(out, dim=0, remainder=1, value=7" in code
+
+
+def _sevens_into_a_picked_view(
+    x: torch.Tensor, backing: torch.Tensor, select: bool
+) -> torch.Tensor:
+    if select:
+        out = backing[: 64 * 128].view(64, 128)
+    else:
+        out = backing.as_strided((64, 128), (127, 1))
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    out[:, -1] = 7
+    return out
+
+
+@skipIfRefEager("generates code")
+def test_a_fill_of_an_output_whose_layout_a_host_branch_picks_stays_on_the_host() -> (
+    None
+):
+    # The joined tensor's fake has the first branch's contiguous strides; a
+    # call that takes the other branch runs at a row stride of 127, where
+    # the fill's column shares its elements with the next row's first.
+    with mock_cuda_unavailable():
+        _bound, code = _code(
+            _sevens_into_a_picked_view,
+            torch.empty((64, 127)),
+            torch.empty(64 * 128),
+            True,
+        )
+    assert "out[:, -1] = 7" in _host(code)
+    assert "_cute_remainder_fill" not in code
+
+
+def _sevens_into_a_view_of_an_argument_stride(
+    x: torch.Tensor, backing: torch.Tensor, ld: int
+) -> torch.Tensor:
+    out = backing.as_strided((64, 128), (ld, 1))
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    out[:, -1] = 7
+    return out
+
+
+@skipIfRefEager("generates code")
+def test_a_fill_of_an_output_whose_stride_is_an_argument_stays_on_the_host() -> None:
+    # One binding serves every ``ld``: at 127 the fill's column shares its
+    # elements with the next row's first.
+    with mock_cuda_unavailable():
+        _bound, code = _code(
+            _sevens_into_a_view_of_an_argument_stride,
+            torch.empty((64, 127)),
+            torch.empty(64 * 128),
+            128,
+        )
+    assert "out[:, -1] = 7" in _host(code)
+    assert "_cute_remainder_fill" not in code
+
+
+def _sevens_beside_opaque_assembly(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = hl.inline_asm_elementwise(
+            "fence.acq_rel.gpu; mov.b32 $0, $1;",
+            "=r,r",
+            [x[i, j]],
+            dtype=torch.float32,
+            is_pure=False,
+            pack=1,
+        )
+    out[-1, :] = 7
+    return out
+
+
+@skipIfRefEager("generates code")
+def test_a_fill_beside_opaque_inline_assembly_stays_on_the_host() -> None:
+    # Assembly that is not declared pure could hide a store to the row.
+    with mock_cuda_unavailable():
+        _bound, code = _code(_sevens_beside_opaque_assembly, torch.empty((64, 128)))
+    assert "out[-1, :] = 7" in _host(code)
+    assert "_cute_remainder_fill" not in code
+
+
 def _reference(fn: Callable[..., Any], x: torch.Tensor) -> torch.Tensor:
+    if fn is _rows_plus_one_sevens:
+        tail = torch.full((1, x.size(1)), 7, dtype=x.dtype, device=x.device)
+        return torch.cat([x + 1, tail])
     if fn in (
         _rows_plus_one,
         _rows_plus_one_zeros,
@@ -326,6 +552,7 @@ def _reference(fn: Callable[..., Any], x: torch.Tensor) -> torch.Tensor:
     return torch.cat([x * 2, tail], dim=1)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize(
     "fn,shape,dtype",
@@ -339,6 +566,8 @@ def _reference(fn: Callable[..., Any], x: torch.Tensor) -> torch.Tensor:
         (_fill_under_true, (64, 128), torch.float32),
         (_fill_under_constexpr, (33, 1000), torch.bfloat16),
         (_fill_in_constexpr_else, (5, 7), torch.float16),
+        # A launch without blocks: the host makes the fill.
+        (_rows_plus_one_sevens, (0, 128), torch.float32),
     ],
 )
 def test_device_fill_matches_the_reference(
