@@ -236,6 +236,7 @@
  "test/test_cute_layout.py": 2.4,
  "test/test_cute_live_row_lanes.py": 13.3,
  "test/test_cute_lowerings.py": 194.5,
+ "test/test_cute_masked_packets.py": 3.7,
  "test/test_cute_masked_rolled_cluster.py": 14.2,
  "test/test_cute_materialize_operand_rounding.py": 10.2,
  "test/test_cute_materialize_operand_seeded.py": 20.9,

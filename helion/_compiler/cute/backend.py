@@ -2153,6 +2153,9 @@ class CuteBackend(Backend):
             "cute_exact_div_form": weighted_choice({"redo": 3.0, "plain": 1.0}),
             "cute_bf16x2_recurrence": weighted_choice({True: 4.0, False: 1.0}),
             "cute_proven_bounds": weighted_choice({False: 4.0, True: 1.0}),
+            # Values are the same either way; it pays where a mask turns
+            # rows off, which a seed of such a launch names.
+            "cute_masked_packets": weighted_choice({False: 4.0, True: 1.0}),
             # tcgen05 / 2-CTA matmul knobs (absent on non-matmul kernels).
             "tcgen05_cluster_m": weighted_choice({2: 3.0, 1: 1.0}),
             "tcgen05_ab_stages": weighted_choice(

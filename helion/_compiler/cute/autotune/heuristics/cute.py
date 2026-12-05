@@ -192,6 +192,7 @@ from ...tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
 from ...tcgen05_constants import tcgen05_worklist_program_tile
 from ...thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ...tile_packing import TILES_PER_BLOCK_CHOICES
 from ...unpadded_rows import unpadded_row_layout
 from ..config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
 from ..config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
@@ -201,6 +202,7 @@ from ..config_keys import CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY
 from ..config_keys import CUTE_GDN_RECURRENCE_MMA_M_KEY
 from ..config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
 from ..config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
+from ..config_keys import CUTE_MASKED_PACKETS_KEY
 from ..config_keys import _cute_chunk_recurrence_config_is_safe
 from ..flash_surface import cute_flash_gated_seed_configs
 from ..flash_surface import cute_flash_seed_configs
@@ -13651,6 +13653,26 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         if not spec.pointwise_facts:
             return []
         fact = spec.pointwise_facts[0]
+        if spec.cute_pointer_packet_sites:
+            # Rows at device addresses are no tensors of the kernel, so the
+            # fact has not seen their elements, and beside them it takes a
+            # table of one address a row for an operand of the tile: a kernel
+            # that moves nothing else would size its packets by a one-byte
+            # element, and one with more rows than columns by the 8-byte
+            # addresses. The packet's element is the widest among those rows
+            # and the tensors indexed along a contiguous block.
+            along = [
+                memory_fact.dtype.itemsize
+                for memory_fact in spec.memory_op_facts
+                if memory_fact.dtype is not None
+                and any(
+                    block_id in fact.contig_block_ids
+                    for block_id in memory_fact.subscript_block_ids
+                )
+            ]
+            fact = fact._replace(
+                storage_itemsize=max([spec.cute_pointer_packet_itemsize, *along])
+            )
         if not spec.block_sizes:
             return []
         if not fact.contig_block_ids:
@@ -13850,6 +13872,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # vector loads precede the packet's arithmetic and stores follow
         # it. Only 1-D tiles split FP32 width eight into two 128-bit transfers.
         # Keep wide/unrolled seeds as alternatives for bandwidth work.
+        plain_packets: list[dict[str, Any]] = []
         for threads in (128, 256):
             for packet_width in (4, 8):
                 if extent % packet_width or (
@@ -13864,6 +13887,22 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                     spec.cute_vector_widths, {vec_block: packet_width}
                 )
                 seeds.append(Config.from_dict(packet))
+                # Rows at device addresses are another launch's operands: the
+                # kernel cannot tell who reads them next, and the hints the
+                # primary's plain alternate drops are as much a guess on
+                # these tiles.  Their full-width packets also come without
+                # hints.  A gate over 2,048 rows of 6,144 bf16 columns at
+                # device addresses, in a complete step on GB300: 459 us a
+                # step at one packet a thread on 1,024 columns without
+                # hints, 495 with them, 463 on the primary's two packets a
+                # thread; over 24,576 rows 3,016, 3,501 and 3,080.
+                if spec.cute_pointer_packet_sites and packet_width == full_vec:
+                    plain_packet = deepcopy(packet)
+                    # A kernel whose loads all name their policy has no hint
+                    # to drop: the tile above is the plain one already.
+                    if plain_packet.pop("load_eviction_policies", None):
+                        seeds.append(Config.from_dict(plain_packet))
+                    plain_packets.append(plain_packet)
         seeds.extend(cls._wide_row_packet_seeds(env, fact, candidates, vec_block))
         seeds.extend(cls._broadcast_hoist_seeds(env, fact, candidates, vec_block))
         packet_tiles = cls._packet_tile_seeds(
@@ -13941,6 +13980,122 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             )
         # Last, so the families above keep their seeds and their order.
         seeds.extend(packet_tiles)
+        seeds.extend(
+            seed
+            for seed in cls._masked_row_seeds(
+                env, candidates, vec_block, primary, plain_packets
+            )
+            if all(seed.config != previous.config for previous in seeds)
+        )
+        return seeds
+
+    # The threads a row takes in a launch whose rows may all be off.
+    MASKED_ROW_THREADS = 32
+
+    @classmethod
+    def _masked_row_seeds(
+        cls,
+        env: CompileEnvironment,
+        candidates: list[int],
+        vec_block: int,
+        primary: Config,
+        plain_packets: list[dict[str, Any]],
+    ) -> list[Config]:
+        """The tiles of a kernel whose packets through device pointers are
+        masked (``cute_masked_packet_sites`` where those accesses take
+        packets, ``cute_pointer_packet_sites``), with
+        ``cute_masked_packets``.
+
+        The knob puts each packet under the mask of its own access: a row
+        whose masks are off moves nothing and runs nothing, where without it
+        one false mask sends the row's fragment through the element loop.
+        It is a field of such a kernel's search, off in every other seed;
+        these name it.  A kernel whose index type gives its device pointers
+        no packets has the field and none of these seeds.
+
+        * The primary's tile without eviction hints, its bounds proven, its
+          lanes strided where a thread has several packets: rows that move
+          under masks of their own (a store only some launches need, a row
+          gathered under one count and rewritten under another).
+        * That tile on half the threads, where half is still a warp: a
+          launch whose rows are off in most calls and compute when they are
+          on.  A launch whose rows are all off pays for the blocks it starts
+          and for their threads, not for bytes.
+        * The one-packet tiles without hints (``plain_packets``): rows that
+          compute under their masks in every call (a gate that renews one
+          row of four in most epochs: 9.2 us a step over 2,048 rows of 6,144
+          bf16 columns on 1,024 columns a block, 11.4 on the primary's
+          tile).
+        * Where the tile is the kernel's one free block and the rows are a
+          grid axis of one row a tile, the tile on a warp a row with as many
+          rows a CTA as divide the row count (``cute_tiles_per_block``): the
+          cheapest launch of rows that are off, for rows that only move
+          bytes when they are on.
+
+        24,576 rows of 3,072 bf16 columns on GB300.  A gather in a complete
+        call, nothing moving: 34 us at a block of 256 threads a row and 40
+        more in the element loops under their false masks, 4 us a warp a
+        row.  A gate of two such rows alone on a device, nothing moving and
+        every row computing: 22.0 and 143.3 us at 128 threads a row, 17.7 and
+        247.9 a warp a row with eight rows a CTA.
+        """
+        spec = env.config_spec
+        if (
+            not spec.cute_masked_packet_sites
+            or not spec.cute_pointer_packet_sites
+            or primary.config.get("flatten_loops")
+            or vec_block not in spec.num_threads.valid_block_ids()
+        ):
+            return []
+        base: dict[str, Any] = deepcopy(primary.config)
+        base.pop("load_eviction_policies", None)
+        if spec.cute_proven_bounds_enabled:
+            base["cute_proven_bounds"] = True
+        base[CUTE_MASKED_PACKETS_KEY] = True
+        block = math.prod(primary.block_sizes)
+        width = cast("list[int]", base["cute_vector_widths"])[
+            spec.cute_vector_widths.block_id_to_index(vec_block)
+        ]
+
+        def tile(threads: int) -> dict[str, Any]:
+            values = deepcopy(base)
+            values["num_threads"] = _seq_config_list(
+                spec.num_threads, {vec_block: threads}
+            )
+            if (
+                block >= 2 * threads * width
+                and vec_block in spec.cute_lane_layouts.valid_block_ids()
+            ):
+                values["cute_lane_layouts"] = _seq_config_list(
+                    spec.cute_lane_layouts, {vec_block: "strided"}
+                )
+            return values
+
+        threads = math.prod(max(1, count) for count in primary.num_threads)
+        seeds = [Config.from_dict(tile(threads))]
+        if threads >= 2 * cls.MASKED_ROW_THREADS:
+            seeds.append(Config.from_dict(tile(threads // 2)))
+        for packet in plain_packets:
+            masked = deepcopy(packet)
+            if spec.cute_proven_bounds_enabled:
+                masked["cute_proven_bounds"] = True
+            masked[CUTE_MASKED_PACKETS_KEY] = True
+            seeds.append(Config.from_dict(masked))
+        counts = spec.cute_tile_pack_counts
+        if (
+            len(candidates) == 1
+            and counts
+            and spec.supports_config_key("cute_tiles_per_block")
+        ):
+            packed = tile(min(cls.MASKED_ROW_THREADS, threads))
+            pack = max(
+                choice
+                for choice in TILES_PER_BLOCK_CHOICES
+                if all(count % choice == 0 for count in counts.values())
+            )
+            if pack > 1:
+                packed["cute_tiles_per_block"] = pack
+            seeds.append(Config.from_dict(packed))
         return seeds
 
     # N-D packet tile seed: the bytes of a lane's packet and the threads per

@@ -17,25 +17,18 @@ from ...language.memory_ops import store
 from .affine_vector_io import PACKET_DTYPES
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from ..device_ir import DeviceIR
 
 
-def device_pointer_itemsize(device_ir: DeviceIR) -> int:
-    """The widest element in bytes among the kernel's loads and stores
-    through a stack tensor (``hl.stacktensor_like(template, addresses)``)
-    whose template has a dtype ``affine_vector_io`` moves in packets, 0
-    without such an access.
-
-    A stack tensor is no tensor of the kernel, so the facts built from the
-    kernel's tensors do not see its elements: a kernel that moves nothing but
-    rows at device addresses would size its packets by a one-byte element.
-
-    Structure only: whether the lanes of a config are packets there (a
-    unit-stride tile under vector lanes) is the pass's to decide, and where
-    they are not the knob changes nothing."""
-    widest = 0
+def _device_pointer_accesses(device_ir: DeviceIR) -> Iterator[tuple[torch.dtype, bool]]:
+    """The element dtype of every load or store through a stack tensor
+    (``hl.stacktensor_like(template, addresses)``) whose template has a dtype
+    ``affine_vector_io`` moves in packets, and whether the access has an
+    ``extra_mask``."""
     for info in device_ir.graphs:
-        for target in (load, store):
+        for target, mask_position in ((load, 2), (store, 3)):
             for node in info.graph.find_nodes(op="call_function", target=target):
                 stack = node.args[0]
                 if not (isinstance(stack, tuple) and len(stack) == 2):
@@ -47,5 +40,33 @@ def device_pointer_itemsize(device_ir: DeviceIR) -> int:
                     isinstance(template, torch.Tensor)
                     and template.dtype in PACKET_DTYPES
                 ):
-                    widest = max(widest, template.dtype.itemsize)
-    return widest
+                    mask = (
+                        node.args[mask_position]
+                        if len(node.args) > mask_position
+                        else node.kwargs.get("extra_mask")
+                    )
+                    yield template.dtype, mask is not None
+
+
+def device_pointer_accesses(device_ir: DeviceIR) -> tuple[int, bool]:
+    """Two facts of the kernel's loads and stores through a stack tensor
+    (``hl.stacktensor_like(template, addresses)``) whose template has a
+    dtype ``affine_vector_io`` moves in packets, in one pass over them.
+
+    * The widest element among them in bytes, 0 without such an access.  A
+      stack tensor is no tensor of the kernel, so the facts built from the
+      kernel's tensors do not see its elements: a kernel that moves nothing
+      but rows at device addresses would size its packets by a one-byte
+      element.
+    * Whether one of them has an ``extra_mask``: the accesses whose packets
+      ``cute_masked_packets`` puts under the mask of their own access.
+
+    Structure only: whether the lanes of a config are packets there (a
+    unit-stride tile under vector lanes), and which masks are one value for
+    a packet, is the pass's to decide, and where they are not the knobs
+    change nothing."""
+    widest, any_masked = 0, False
+    for dtype, masked in _device_pointer_accesses(device_ir):
+        widest = max(widest, dtype.itemsize)
+        any_masked |= masked
+    return widest, any_masked

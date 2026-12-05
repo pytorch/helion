@@ -4130,7 +4130,22 @@ these labelled lines.
   stack tensor without an `extra_mask`, a call that CuTe takes only since
   then as well, asks no list: it is the statement `tensors[i] = v` in
   another spelling, and its kernel is the one that the statement compiles,
-  with such a load where the kernel holds one.
+  with such a load where the kernel holds one. The conversion alone was
+  built and reviewed, and dropped. Launched on a GB300 with it, rows of
+  `uint8` and of `uint32` with the high bit set, widened to int64 under
+  the masks of their tiles and without one, returned the rows. By the
+  review's reading of the lowerings (not launched): two kernels that
+  compile without it stop compiling when first launched, the load's
+  unsigned value meeting an operand that generated code still holds
+  signed in one select (`torch.stack` of a `uint8` stack load with an
+  ordinary `int8` load, whose operands are not converted to the result
+  type; `hl.join` of such a load with a half that `hl.split` read back
+  from shared memory); and masked loads that compile for the first time
+  reach `cute-store-exchange-takes-unequal-extents` (`out[:, tile] =
+  members[:, tile] + 1` through one address with a `[3, 3]` member reads
+  the member's fourth row) and `cute-pointer-table-load-read-at-its-store`
+  (a `2 x 8` `uint8` member loaded under an `extra_mask` and stored:
+  both rows go to one row of the destination).
 - Pinned by: none holds the signed value. The refusals beside a masked
   store through a stack tensor and beside a scan of unsigned elements
   across warps are held by cells of `test_the_forms_and_what_decides_them`
@@ -4903,6 +4918,98 @@ these labelled lines.
   through a 4 x 4 table over 4 elements, a table of the destination's first
   two lengths, with no store in between and no mask, and compares the result
   with PyTorch's.
+
+## cute-lane-arm-guard-computes-masked-addresses
+
+- Area: CuTe, a lane loop that moves in packets
+  (`helion/_compiler/cute/affine_vector_io.py`, `_Vectorizer._emit`): the
+  guard of its fast arm, for an access under a mask that is one value for
+  the fragment. In a loop of tensors alone and, with `cute_pointer_packets`,
+  in a loop with a device pointer; with `cute_masked_packets` on or off.
+- What is wrong: the guard of the fast arm is one `and` of the masks that
+  read no lane and of the checks of the accesses' addresses (the alignment
+  of a device address, of an offset and of a pointer's prefix, and the
+  distance of two fragments). The CuTe DSL evaluates a dynamic `and` in
+  full, so a check computes its address where the mask of its access is
+  false, and with the address an operation that the mask is there to
+  guard. The element loop computes the address under the mask. An address
+  that divides keeps the element loop (`_divides`); what is left is an
+  integer conversion of a float in the address, which the mask may keep
+  from a NaN or an infinity: a load at `src.iterator +
+  (cutlass.Int32(extra) + cutlass.Int32(i))` under `extra == extra`
+  renders the guard, with the lane bounds left out,
+  `extra == extra and ... and (cutlass.Int32(extra) +
+  cutlass.Int32(lane_base + cutlass.Int32(0))) % 4 == 0`.
+
+  The entry is the rendered guard: no kernel with a NaN in such a term was
+  launched, so what a device does with it is not recorded here. A name in
+  an address is no part of the gap: the kernel computes a name where it
+  binds it. Reference mode (`HELION_INTERPRET=1`) runs the source without
+  this pass and does not show the gap.
+- Since: on `main` when the entry was added, for a loop of tensors alone
+  (the pass renders the same guard there); for a loop with a device
+  pointer since such a loop has packets, "[cutedsl] Move stack-tensor
+  rows in packets through their device addresses".
+  `cute_masked_packets` adds no such term: a site takes a
+  condition of its own only at an address of sums and products of
+  integers (`_takes_own_condition`).
+- Why deferred: keeping the element loop here, as for a division, needs
+  the kind of every value an address converts, and the pass has that only
+  as evidence (`_Vectorizer.integer_valued`), which is partial: a
+  conversion of an integer that the evidence does not reach would lose
+  its packets with the conversion of a float. Tried on the pass's own
+  tests (a masked access whose pointer converts a value that is no
+  integer on evidence keeps the element loop): loops that pack on `main`
+  stop packing, among them an offset that an outer loop binds again,
+  every binding an `Int32`
+  (`test_loop_carried_offset_does_not_reuse_outer_definition` in
+  `test/test_cute_affine_vector_io.py`), and a parameter of a device
+  function whose integer arguments are not recorded
+  (`test_generated_caller_checks_abs_argument_and_module_bindings`). A
+  fix therefore begins with the facts: the kind of a name from all of its
+  bindings and from the arguments of the launch, for every lane loop of
+  the backend, which changes what other decisions of the pass read. The
+  repair that keeps the packets (a flag that starts false, the checks of
+  the access computed inside its mask, then the one branch between
+  packets and elements) has the same trigger, an unproven conversion: it
+  changes the generated code of those same loops of `main`, and it is a
+  new shape of the fast arm's test, which the store tiers, the
+  predicated packets and the sites' own conditions each build on. Of
+  the 362 stored bindings of the Dist-MoE benchmark kernels none converts
+  an unproven value in a masked address (202 masked accesses).
+- Pinned by: `test_the_arm_guard_computes_a_masked_address_pin` in
+  `test/test_cute_masked_packets.py` (the guard, knob off and on).
+
+## cute-lane-guard-of-or-masks-is-one-flat-conjunction
+
+- Area: CuTe, a lane loop that moves in packets
+  (`helion/_compiler/cute/affine_vector_io.py`): the guard of its fast
+  arm, for a mask that varies with the lane and is spelled with `|` or
+  `~`, in a loop of tensors alone. A loop with a device pointer keeps
+  its element accesses under such a mask (`_lane_mask_spells_or`).
+- What is wrong: a mask that varies with the lane is one term of the
+  guard for each lane (16 for a fragment of 16 lanes). The pass that
+  nests a long conjunction of pure Boolean scalars
+  (`_pure_boolean_guard`, read by `_conjunction` and
+  `reassociate_boolean_guards`) takes `&` of two Booleans and `not` for
+  such a scalar, but neither `|` of two Booleans nor `~` of one, so the
+  terms stay one flat `and`, of which the DSL's rewrite copies the left
+  side four times a term: the work of compiling the guard grows
+  exponentially with the lanes. A load masked by
+  `(_cute_python_mod(i, 3) != 0) | (i == 0)` in a loop of 16 lanes
+  renders one `and` of more than 16 values. The entry is the rendered
+  guard; no such kernel was compiled, so the time is not recorded here.
+  A mask that is one value for the fragment (`extra_mask=~first`) is one
+  term and not affected.
+- Since: on `main` when the entry was added.
+- Why deferred: a fix takes `|` as the pass takes `&`, and `~` of a
+  Boolean as it takes `not`; that nests the guards of every kernel with
+  such a mask, a change of the generated code of loops that pack on
+  `main`, beyond the change that found it. The other repair, the element
+  loop for such a mask as a loop with a device pointer has it, takes the
+  packets from the loops of few lanes, whose flat guard compiles.
+- Pinned by: `test_a_guard_of_or_masks_by_lane_is_one_flat_conjunction_pin`
+  in `test/test_cute_pointer_packets.py`.
 
 ## host-subscript-short-of-the-tensors-rank-is-an-internal-error
 

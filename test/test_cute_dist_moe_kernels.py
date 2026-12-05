@@ -128,24 +128,10 @@ SLOW = {
 }
 
 
-# The measured configuration of this one sets ``cute_masked_packets``, which
-# "[cutedsl] Condition each lane's packet on its own mask" adds; until then the
-# config key is refused (InvalidConfig).
-NEEDS_MASKED_PACKETS = {"helion_swiglu._replay_gate_and_publish"}
-
-
 def _marks(case: dict) -> list[pytest.MarkDecorator]:
     marks = []
     if case["id"] in SLOW:
         marks.append(pytest.mark.slow)
-    if case["id"] in NEEDS_MASKED_PACKETS:
-        marks.append(
-            pytest.mark.xfail(
-                reason="the measured config sets cute_masked_packets",
-                raises=helion.exc.InvalidConfig,
-                strict=True,
-            )
-        )
     return marks
 
 

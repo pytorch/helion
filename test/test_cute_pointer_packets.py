@@ -472,26 +472,257 @@ _DIVIDED_INDEX = (
 )
 
 
-@pytest.mark.parametrize(
-    "loads", [_DIVIDED_ADDRESS, _DIVIDED_INDEX], ids=["address", "index"]
+# ... and the same with the quotient in front of the lane's offset, in the
+# prefix of the tensor's pointer.
+_DIVIDED_PREFIX = (
+    f"                first = ({_device('source')}).load()"
+    " if target == 0 else cutlass.Float32(0)\n"
+    "                second = ((src.iterator"
+    " + cutlass.Int32(8 * (1 // cutlass.Int32(target))))"
+    " + cutlass.Int32(indices_1)).load()"
+    " if target != 0 else cutlass.Float32(0)\n"
 )
-def test_the_masks_of_a_loop_with_a_device_pointer_stand_before_its_pointers(
+
+
+@pytest.mark.parametrize(
+    "loads",
+    [_DIVIDED_ADDRESS, _DIVIDED_INDEX, _DIVIDED_PREFIX],
+    ids=["address", "index", "prefix"],
+)
+def test_a_pointer_that_divides_under_its_mask_keeps_the_element_loop(
     loads: str,
 ) -> None:
-    # Loads of tensors under such masks each take a packet under its own
-    # mask, and the fast arm evaluates their pointers whether the mask
-    # holds or not.  Each of these loops has a pointer that is a value only
-    # where its mask holds: at a ``target`` of zero it divides by zero.  In
-    # a loop with a device pointer every mask is a guard of the fast arm,
-    # in front of every pointer, so nothing divides; these masks exclude
-    # each other, so no fragment takes the arm.
+    # Each of these loops has a pointer that is a value only where its mask
+    # holds: at a ``target`` of zero it divides by zero.  In a loop with a
+    # device pointer every mask is a term of the fast arm's guard, beside
+    # the checks of the addresses, the prefixes and the offsets, and the
+    # guard is a dynamic ``and``: the device evaluates every term, so a
+    # mask in front of a check keeps nothing from dividing (the Python
+    # ``and`` of this module's model would skip it, which is why the
+    # rendered code is read here and nothing is run).  Such a loop keeps
+    # its element accesses, which divide under their masks.
     kernel = _HEAD.format(lanes=8) + loads + _STORE.format(_OUT, "first + second")
+    tree, changed = rewrite(kernel, device_pointers=True)
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
+    # The same loads without the division move in packets, each mask a
+    # term of the arm's guard.
+    plain = loads.replace("source // target", "source").replace(
+        "8 * (1 // cutlass.Int32(target))", "8"
+    )
+    assert plain != loads and "//" not in plain
+    kernel = _HEAD.format(lanes=8) + plain + _STORE.format(_OUT, "first + second")
     tree = _packets(kernel)
-    for target in (0, 1):
-        expected, _before = _run(ast.parse(kernel), 64, target, 16)
-        actual, after = _run(tree, 64, target, 16)
-        assert actual == expected
-        assert after["vector_loads"] == after["vector_stores"] == 0
+    arms = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and "target != 0" in ast.unparse(node.test)
+    ]
+    assert arms and all("target == 0" in ast.unparse(arm.test) for arm in arms)
+
+
+# A load under two nested conditions, which the pass folds into one mask of
+# two terms: the inner one divides by what the outer one tests.
+_GUARDED_MASK = (
+    f"                value = (({_device('source')}).load()"
+    " if 32 // cutlass.Int32(target) > 1 else cutlass.Float32(0))"
+    " if target != 0 else cutlass.Float32(0)\n"
+)
+
+
+def test_a_mask_that_guards_its_own_division_keeps_the_element_loop() -> None:
+    # The element loop divides where ``target`` is no zero; a guard of the
+    # fast arm would hold both terms of the mask in a dynamic ``and`` and
+    # divide at a ``target`` of zero as well.
+    kernel = _HEAD.format(lanes=8) + _GUARDED_MASK + _STORE.format(_OUT, "value")
+    tree, changed = rewrite(kernel, device_pointers=True)
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
+    # Two terms without a division, and a division by a literal, are terms
+    # of the arm's guard.
+    for divisor in ("cutlass.Int32(4)", "8"):
+        plain = kernel.replace("cutlass.Int32(target) > 1", f"{divisor} > 1")
+        assert plain != kernel
+        text = ast.unparse(_packets(plain))
+        guard = text[text.index("if ") : text.index("_helion_affine_load")]
+        assert f"32 // {divisor} > 1" in guard and "target != 0" in guard
+    # A literal that its conversion narrows to zero, or that is zero, is no
+    # such divisor.
+    for divisor in ("cutlass.Int32(4294967296)", "cutlass.Int32(0)", "0"):
+        narrowed = kernel.replace("cutlass.Int32(target) > 1", f"{divisor} > 1")
+        assert narrowed != kernel
+        assert rewrite(narrowed, device_pointers=True)[1] == 0
+
+
+# ``out[i] = source[i]`` where ``i`` is no multiple of three: a mask that
+# differs between the lanes of a fragment, of Python's remainder.
+_REMAINDER_MASK = (
+    f"                value = ({_device('source')}).load()"
+    " if _cute_python_mod(indices_1, 3) != 0 else cutlass.Float32(0)\n"
+)
+
+
+def test_a_guard_of_remainders_by_lane_is_no_flat_conjunction() -> None:
+    # A loop with a device pointer takes no packet under a mask of its own:
+    # a mask that varies with the lane is one term a lane of the arm's
+    # guard, sixteen here beside the checks of the address.  The DSL
+    # copies the left side of a flat ``and`` four times a term, so the
+    # terms are nested to the right, as they are for ``%``.
+    kernel = _HEAD.format(lanes=16) + _REMAINDER_MASK + _STORE.format(_OUT, "value")
+    tree = _packets(kernel)
+    guards = [
+        node.test
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and "_cute_python_mod" in ast.unparse(node.test)
+    ]
+    assert len(guards) == 1
+    (guard,) = guards
+    assert ast.unparse(guard).count("_cute_python_mod(") == 16
+    conjunctions = [
+        node
+        for node in ast.walk(guard)
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And)
+    ]
+    assert conjunctions and all(len(node.values) == 2 for node in conjunctions)
+
+
+_OR_MASKS = (
+    "(_cute_python_mod(indices_1, 3) != 0) | (indices_1 == 0)",
+    "~(_cute_python_mod(indices_1, 3) == 0)",
+    # The ``|`` is in a term that reads no lane: the guard pass does not
+    # take that term either, and one such term keeps the guard flat.
+    "((target == 0) | (target == 1)) and (_cute_python_mod(indices_1, 3) != 0)",
+)
+
+
+@pytest.mark.parametrize("mask", _OR_MASKS, ids=["or", "invert", "uniform-or"])
+def test_a_lane_mask_spelled_with_or_keeps_the_element_loop_of_a_device_loop(
+    mask: str,
+) -> None:
+    # A mask that varies with the lane and is spelled with ``|`` or ``~``
+    # is one term a lane too, but the guard pass takes neither for a pure
+    # scalar: the sixteen terms and the checks of the address would stay
+    # one flat ``and``, which the DSL's rewrite does not finish.  A loop
+    # with a device pointer had no packets before the knob and keeps its
+    # element accesses: its kernel compiles as it did.
+    kernel = (
+        _HEAD.format(lanes=16)
+        + _REMAINDER_MASK.replace("_cute_python_mod(indices_1, 3) != 0", mask)
+        + _STORE.format(_OUT, "value")
+    )
+    assert mask in kernel
+    tree, changed = rewrite(kernel, device_pointers=True)
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
+
+
+def test_a_guard_of_or_masks_by_lane_is_one_flat_conjunction_pin() -> None:
+    # KNOWN_GAPS.md, cute-lane-guard-of-or-masks-is-one-flat-conjunction:
+    # in a loop of tensors alone the same mask is still one flat ``and``
+    # of a term a lane, as it is without this module's knob.
+    kernel = (
+        _HEAD.format(lanes=16)
+        + _LOAD.format(_SRC).replace("if mask_1", f"if {_OR_MASKS[0]}")
+        + _STORE.format(_OUT, "value")
+    )
+    assert _OR_MASKS[0] in kernel
+    for device_pointers in (False, True):
+        tree, changed = rewrite(kernel, device_pointers=device_pointers)
+        assert changed == 1
+        (guard,) = [
+            node.test
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If) and "_cute_python_mod" in ast.unparse(node.test)
+        ]
+        flat = [
+            node
+            for node in ast.walk(guard)
+            if isinstance(node, ast.BoolOp)
+            and isinstance(node.op, ast.And)
+            and len(node.values) >= 16
+        ]
+        assert len(flat) == 1
+
+
+def test_a_divisor_of_a_rename_group_is_no_constant() -> None:
+    # ``d`` is bound to a literal in front of the tile loop, which makes
+    # ``source // d`` a division that is defined for every value, and the
+    # masked load a packet.  Where ``d_next``, which the tile loop binds at
+    # the end of each of its passes, is one variable with ``d`` after the
+    # pass (a rename group), the second pass divides by what the first one
+    # stored: the literal is not the divisor, and the loop keeps its
+    # element accesses.
+    head = _HEAD.format(lanes=8)
+    assert head.count("    for tile_offset_1 in ") == 1
+    kernel = (
+        head.replace(
+            "    for tile_offset_1 in ",
+            "    d = cutlass.Int32(4)\n    for tile_offset_1 in ",
+        )
+        + f"                value = ({_device('source // d')}).load()"
+        " if d != 0 else cutlass.Float32(0)\n"
+        + _STORE.format(_OUT, "value")
+        + "        d_next = cutlass.Int32(target)\n"
+    )
+    assert rewrite(kernel, device_pointers=True)[1] == 1
+    tree, changed = rewrite(kernel, device_pointers=True, renames={"d_next": "d"})
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
+
+
+def test_an_address_of_a_rename_group_the_loop_writes_stays_scalar() -> None:
+    # ``target_next`` and ``target`` become one variable after the pass
+    # (a rename group): the element loop would then move the address
+    # between its lanes, and the address check, which reads the names as
+    # they are before, would see no write.
+    kernel = _SCATTER + "                target_next = target + 16\n"
+    assert rewrite(kernel, device_pointers=True)[1] == 1
+    tree, changed = rewrite(
+        kernel, device_pointers=True, renames={"target_next": "target"}
+    )
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
+    # A group the address does not read changes nothing.
+    assert (
+        rewrite(kernel, device_pointers=True, renames={"target_next": "other"})[1] == 1
+    )
+    # The same for a mask: ``length_next`` and ``length``, which the tile's
+    # bound reads, are one variable after the pass, so the element loop
+    # would see the bound move between its lanes.
+    kernel = _GATHER4 + "                length_next = 0\n"
+    assert rewrite(kernel, device_pointers=True)[1] == 1
+    tree, changed = rewrite(
+        kernel, device_pointers=True, renames={"length_next": "length"}
+    )
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
+
+
+# A four-lane fragment is one 16-byte packet, or two of 8 bytes at the
+# narrower store tier.
+@pytest.mark.parametrize("skew,packets_a_fragment", [(0, 1), (2, 2), (1, 0), (3, 0)])
+@pytest.mark.parametrize("length", [4, 37])
+def test_a_store_to_an_address_takes_the_narrower_tier_its_address_allows(
+    skew: int, packets_a_fragment: int, length: int
+) -> None:
+    # ``cute_store_packet_tiers`` beside the knob: no tier proves a device
+    # address, so every arm guards it at its own packet width.  An address
+    # on a 16-byte boundary stores whole packets; one on an 8-byte boundary
+    # alone fails the first arm's guard and stores packets of two elements
+    # (the model's store asserts the boundary of what it is handed); any
+    # other runs the element loop.
+    tree, changed = rewrite(_SCATTER4, store_tiers=True, device_pointers=True)
+    assert changed == 1
+    text = ast.unparse(tree)
+    assert "cutlass.Int64(target) % 16 == 0" in text
+    assert "cutlass.Int64(target) % 8 == 0" in text
+    target = _APART[1] + skew
+    expected, _before = _run(ast.parse(_SCATTER4), _APART[0], target, length)
+    actual, after = _run(tree, _APART[0], target, length)
+    assert actual == expected
+    full, tail = divmod(length, 4)
+    assert after["vector_stores"] == packets_a_fragment * full
+    assert after["scalar_stores"] == (tail if packets_a_fragment else length)
 
 
 @pytest.mark.parametrize(
@@ -621,6 +852,65 @@ def _peer_rows(
 def _add_rows(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
     for r, d in hl.tile([x.size(0), x.size(1)]):
         out[r, d] = x[r, d] + y[r, d]
+
+
+@helion.kernel(static_shapes=True, **_KERNEL)
+def _row_tiles(
+    dense: torch.Tensor, template: torch.Tensor, ptrs: torch.Tensor, count: torch.Tensor
+) -> None:
+    # A row a tile, gathered through the address the table holds for it.
+    for r, d in hl.tile([dense.size(0), dense.size(1)], block_size=[1, None]):
+        row = r.begin
+        live = row < count[0]
+        addr = hl.load(ptrs, [row], extra_mask=live)
+        peer = hl.stacktensor_like(template, addr.to(torch.uint64))
+        value = hl.load(peer, [d], extra_mask=live & (addr != 0))
+        hl.store(dense, [row, d], value, extra_mask=live)
+
+
+@helion.kernel(static_shapes=True, **_KERNEL)
+def _relay_rows(
+    template: torch.Tensor,
+    sources: torch.Tensor,
+    targets: torch.Tensor,
+    count: torch.Tensor,
+) -> None:
+    # A row a tile from one device address to another: no tensor of the
+    # kernel holds an element of the rows it moves.
+    for r, d in hl.tile([sources.size(0), template.size(0)], block_size=[1, None]):
+        row = r.begin
+        live = row < count[0]
+        source = hl.load(sources, [row], extra_mask=live)
+        target = hl.load(targets, [row], extra_mask=live)
+        valid = live & (source != 0) & (target != 0)
+        value = hl.load(
+            hl.stacktensor_like(template, source.to(torch.uint64)),
+            [d],
+            extra_mask=valid,
+        )
+        hl.store(
+            hl.stacktensor_like(template, target.to(torch.uint64)),
+            [d],
+            value,
+            extra_mask=valid,
+        )
+
+
+@helion.kernel(static_shapes=True, **_KERNEL)
+def _own_rows(x: torch.Tensor, out: torch.Tensor) -> None:
+    # A row a tile of the kernel's own tensors.
+    for r, d in hl.tile([x.size(0), x.size(1)], block_size=[1, None]):
+        row = r.begin
+        out[row, d] = x[row, d] + x[row, d]
+
+
+@helion.kernel(static_shapes=True, **_KERNEL)
+def _every_row(dense: torch.Tensor, template: torch.Tensor, ptrs: torch.Tensor) -> None:
+    # Every row has an address: no access through it is masked.
+    for r, d in hl.tile([dense.size(0), dense.size(1)], block_size=[1, None]):
+        row = r.begin
+        peer = hl.stacktensor_like(template, ptrs[row].to(torch.uint64))
+        dense[row, d] = hl.load(peer, [d])
 
 
 _ROWS, _WIDTH = 8, 1000
@@ -956,11 +1246,134 @@ def test_overridden_widths_decide_the_knob_of_every_candidate(
         assert config == reference
 
 
+def _row_args(kernel: Any, rows: int, width: int) -> tuple[Any, ...]:
+    template = torch.zeros(width, dtype=torch.bfloat16)
+    table = torch.zeros(rows, dtype=torch.int64)
+    count = torch.full([1], rows, dtype=torch.int32)
+    if kernel is _relay_rows:
+        return (template, table, table.clone(), count)
+    dense = torch.zeros(rows, width, dtype=torch.bfloat16)
+    return (
+        (dense, template, table)
+        if kernel is _every_row
+        else (dense, template, table, count)
+    )
+
+
+@pytest.mark.parametrize(
+    "kernel,rows,seen",
+    [
+        (_row_tiles, 24, 2),
+        # More rows than a tile has columns: the table of one 8-byte address
+        # a row is then an operand as large as the tile.
+        (_row_tiles, 4096, 8),
+        # No tensor of the kernel's own along the row: a one-byte element.
+        (_relay_rows, 24, 1),
+        (_relay_rows, 4096, 8),
+    ],
+)
+def test_seeds_size_their_packets_by_the_rows_at_device_addresses(
+    kernel: Any, rows: int, seen: int
+) -> None:
+    """The seeds of a kernel that moves rows at device addresses take the
+    16-byte packets of those rows' element (eight bf16 lanes) whatever the
+    kernel's own tensors hold: the facts built from them see a one-byte
+    element where the kernel has no tensor along the row, and the 8-byte
+    addresses where the rows outnumber a tile's columns, which sized the
+    packets of such a kernel at 32 and at 4 bytes."""
+    bound = cpu_bind(kernel, _row_args(kernel, rows, 512))
+    spec = bound.config_spec
+    assert spec.cute_pointer_packet_sites
+    assert spec.cute_pointer_packet_itemsize == torch.bfloat16.itemsize
+    assert spec.pointwise_facts[0].storage_itemsize == seen
+    seeds = spec.compiler_seed_configs
+    primary = dict(seeds[0].config)
+    assert set(primary.pop("load_eviction_policies")) == {"l2_last"}
+    assert primary == {
+        "block_sizes": [512],
+        "num_threads": [64],
+        "cute_vector_widths": [1, 8],
+    }
+    # ... and every other seed is that tile or its half-width twin.
+    assert {tuple(seed.config["cute_vector_widths"]) for seed in seeds} == {
+        (1, 8),
+        (1, 4),
+    }
+
+
+def _one_packet_tiles(spec: Any) -> dict[tuple[int, int], list[bool]]:
+    """(columns, threads) of every seed with one eight-lane packet a thread on
+    fewer columns than the primary's 4,096, without the bounds proof: whether
+    each such seed carries eviction hints, in seed order."""
+    tiles: dict[tuple[int, int], list[bool]] = {}
+    for seed in spec.compiler_seed_configs:
+        config = seed.config
+        block, threads = config["block_sizes"][-1], config["num_threads"][-1]
+        if (
+            block == 8 * threads
+            and block < 4096
+            and config["cute_vector_widths"][-1] == 8
+            and not config.get("cute_proven_bounds")
+        ):
+            tiles.setdefault((block, threads), []).append(
+                bool(config.get("load_eviction_policies"))
+            )
+    return tiles
+
+
+def test_one_packet_tiles_of_rows_at_device_addresses_come_without_hints() -> None:
+    """The one-packet tiles copy the primary's eviction hints. Where the
+    kernel reads rows at device addresses (another launch's operands, read
+    again by launches the kernel does not see) each full-width one of them
+    also comes without, as the primary does; a kernel of its own tensors
+    keeps the one hinted tile."""
+    rows = cpu_bind(_row_tiles, _row_args(_row_tiles, 24, 4096)).config_spec
+    assert _one_packet_tiles(rows) == {
+        (1024, 128): [True, False],
+        (2048, 256): [True, False],
+    }
+    x = torch.zeros(24, 4096, dtype=torch.bfloat16)
+    own = cpu_bind(_own_rows, (x, torch.zeros_like(x))).config_spec
+    assert _one_packet_tiles(own) == {(1024, 128): [True], (2048, 256): [True]}
+    # The gather's accesses are masked: the plain one-packet tiles are also
+    # seeded under masked packets, between the primary's two tiles and the
+    # warp a row, for rows that compute under their masks in every call.
+    masked = [
+        seed.config
+        for seed in rows.compiler_seed_configs
+        if seed.config.get("cute_masked_packets")
+    ]
+    assert [(c["block_sizes"][-1], c["num_threads"][-1]) for c in masked] == [
+        (4096, 256),
+        (4096, 128),
+        (1024, 128),
+        (2048, 256),
+        (4096, 32),
+    ]
+    assert all(
+        c["cute_proven_bounds"] is True and "load_eviction_policies" not in c
+        for c in masked
+    )
+
+
+def test_masked_device_accesses_are_a_fact_of_the_kernel() -> None:
+    masked = cpu_bind(_row_tiles, _row_args(_row_tiles, 24, 512)).config_spec
+    assert masked.cute_pointer_packet_sites and masked.cute_masked_packet_sites
+    plain = cpu_bind(_every_row, _row_args(_every_row, 24, 512)).config_spec
+    assert plain.cute_pointer_packet_sites and not plain.cute_masked_packet_sites
+    assert plain.cute_pointer_packet_itemsize == torch.bfloat16.itemsize
+    assert not any(
+        "cute_masked_packets" in seed.config for seed in plain.compiler_seed_configs
+    )
+
+
 def test_a_kernel_without_a_stack_tensor_has_no_sites() -> None:
     x = torch.zeros(_ROWS, _WIDTH)
     bound = cpu_bind(_add_rows, (x, x, x))
     spec = bound.config_spec
     assert not spec.cute_pointer_packet_sites
+    assert spec.cute_pointer_packet_itemsize == 0
+    assert not spec.cute_masked_packet_sites
     with bound.env:
         generation = ConfigGeneration(spec)
         config = spec.normalized_config(helion.Config.from_dict(_LANES))
@@ -1138,3 +1551,39 @@ def test_packets_through_device_addresses_match_the_element_loop(
         results.append((dense.clone(), pool.clone()))
     assert torch.equal(results[0][0], results[1][0])
     assert torch.equal(results[0][1], results[1][1])
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_relay_between_device_addresses_moves_the_rows_of_its_seeds() -> None:
+    # 4096 rows of 512 from one pool to another, a row in seven without a
+    # source and the rows past the count left alone, through the candidates
+    # a search makes of the primary seed and of the seeds whose packets take
+    # their masks.
+    rows, width = 4096, 512
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+    source = torch.randn(rows, width, device=DEVICE, generator=generator)
+    source = source.to(torch.bfloat16)
+    target = torch.empty_like(source)
+    index = torch.arange(rows, device=DEVICE)
+    sources = source.data_ptr() + 2 * width * index
+    sources = torch.where(index % 7 == 3, torch.zeros_like(sources), sources)
+    targets = target.data_ptr() + 2 * width * index
+    count = torch.full([1], rows - 5, dtype=torch.int32, device=DEVICE)
+    template = torch.zeros(width, dtype=torch.bfloat16, device=DEVICE)
+    expected = source.clone()
+    expected[index % 7 == 3] = -7.0
+    expected[rows - 5 :] = -7.0
+    args = (template, sources, targets, count)
+    bound = _relay_rows.bind(args)
+    spec = bound.config_spec
+    generation = spec.create_config_generation()
+    seeds = spec.compiler_seed_configs
+    masked = [seed for seed in seeds if seed.config.get("cute_masked_packets")]
+    assert len(masked) == 3
+    for seed in (seeds[0], *masked):
+        assert seed.config["cute_vector_widths"] == [1, 8]
+        target.fill_(-7.0)
+        bound.compile_config(generation.unflatten(generation.flatten(seed)))(*args)
+        torch.cuda.synchronize()
+        assert torch.equal(target.view(torch.int16), expected.view(torch.int16))

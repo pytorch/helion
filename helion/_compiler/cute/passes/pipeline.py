@@ -800,6 +800,14 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     inline_asm = (
         s.ctx.config.cute_asm_packets and not s.ctx.env.config_spec.unversioned_aot_code
     )
+    # Nor is a packet conditioned on its own mask there: its predicated load
+    # is a helper of ``masked_packet_load``, an import that a standalone
+    # export of such a bundle does not take, where the same loop's packets
+    # were plain loads before the knob.
+    masked_packets = (
+        s.ctx.config.cute_masked_packets
+        and not s.ctx.env.config_spec.unversioned_aot_code
+    )
     if s.bounded_cache_request is not None:
         s.kernel_body = vectorize_affine_tile_lanes(
             s.kernel_body,
@@ -810,6 +818,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             launch=_launch_extents(s),
             device_pointers=device_pointers,
             inline_asm=inline_asm,
+            masked_packets=masked_packets,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -820,6 +829,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             launch=_launch_extents(s),
             device_pointers=device_pointers,
             inline_asm=inline_asm,
+            masked_packets=masked_packets,
         )
 
 

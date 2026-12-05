@@ -204,6 +204,7 @@ class Config(Mapping[str, object]):
         cute_asm_packets: bool | None = None,
         cute_scan_warp_totals: bool | None = None,
         cute_mixed_tile_order: bool | None = None,
+        cute_masked_packets: bool | None = None,
         cute_pdl: bool | None = None,
         cute_pdl_capture_overlap: bool | None = None,
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
@@ -883,6 +884,45 @@ class Config(Mapping[str, object]):
                 its cluster outside its tile coordinates, inline assembly
                 that names a register of these (``%ctaid``, ``%clusterid``,
                 ``%cluster_ctaid``, ``%cluster_ctarank``) included.
+            cute_masked_packets: Let a mask that does not depend on an
+                element's place in its tile decide the packets of its own
+                load or store. A vector lane loop moves a fragment in
+                packets when every mask of the loop holds for it, and
+                element by element otherwise: a row that one ``extra_mask``
+                turns off (a row past the live count, a store only some
+                launches need) then costs the loop over its elements, and so
+                does every other access of that row. On, such a mask
+                conditions its own access: a load it turns off is a
+                predicated packet that reads as zeros, a store it turns off
+                is skipped, the alignment and overlap checks of an access
+                count only where it is on, and a fragment whose stores are
+                all off runs nothing where the loop leaves no value behind.
+                The masks that differ between the elements of a tile (its
+                bounds) still choose between the packets and the element
+                loop. Values are unchanged. An access keeps its mask on the
+                fragment where its packets would evaluate, with the mask
+                false, what the mask may be there to guard: a load whose
+                address is more than sums and products of integers, a store
+                whose value converts a float to an integer, a mask any part
+                of which divides, takes a remainder or converts a float
+                (``live and count // n > 0`` stays on the fragment); and so
+                does a load of fp16 elements or of a packet narrower than
+                four bytes. A binding whose code an AOT bundle without
+                versions may hold renders the same code with or without
+                the option: a predicated packet needs a helper that a
+                standalone export of such a bundle does not import. Off by
+                default. A search has it among its
+                fields for a kernel with static shapes and without a matmul
+                that has a masked load or store through a device pointer
+                (``hl.stacktensor_like``) of a dtype the lanes move in
+                packets. The autotuner tries it there where the kernel's
+                index type is ``torch.int32`` (named, or chosen for its
+                shapes where ``index_dtype`` is left automatic), the one
+                under which lanes move in packets through a device pointer,
+                and its seeds then name it on the row tiles of a launch
+                whose rows may be off; under another index type the search
+                leaves it off. A config may name it for any kernel and
+                keeps what it names.
             cute_pdl: Launch the kernel as a programmatic dependent of the
                 previous kernel in the stream: its launch and prologue overlap
                 that kernel's tail and it waits (``griddepcontrol.wait``) ahead
@@ -1181,6 +1221,7 @@ class Config(Mapping[str, object]):
             "cute_asm_packets": cute_asm_packets,
             "cute_scan_warp_totals": cute_scan_warp_totals,
             "cute_mixed_tile_order": cute_mixed_tile_order,
+            "cute_masked_packets": cute_masked_packets,
             "cute_pdl": cute_pdl,
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
             "cute_pdl_release": cute_pdl_release,
@@ -1550,6 +1591,10 @@ class Config(Mapping[str, object]):
     @property
     def cute_mixed_tile_order(self) -> bool:
         return self.config.get("cute_mixed_tile_order") is True
+
+    @property
+    def cute_masked_packets(self) -> bool:
+        return self.config.get("cute_masked_packets") is True
 
     @property
     def cute_exact_div_form(self) -> CuteExactDivFormLiteral:

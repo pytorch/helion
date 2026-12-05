@@ -1364,13 +1364,22 @@ class ConfigSpec:
         # read on the device), in a kernel with static shapes,
         # ``index_dtype=torch.int32`` and no matmul.  The search then gives
         # the configs it decodes ``cute_pointer_packets`` where they have
-        # vector lanes (``pointer_packets.device_pointer_itemsize``, as the
-        # next).
+        # vector lanes (``pointer_packets.device_pointer_accesses``, as the
+        # next two).
         self.cute_pointer_packet_sites = False
-        # ... and the widest element among those accesses in bytes, 0 without
-        # a site: a stack tensor is no tensor of the kernel, so no other fact
-        # of the spec holds the element that its packets carry.
+        # ... the widest element among those accesses (0 without one): the
+        # pointwise seeds size their packets by it where the kernel's own
+        # tensors hold nothing wider ...
         self.cute_pointer_packet_itemsize = 0
+        # Set by DeviceIR analysis: whether such an access has an
+        # ``extra_mask``, in a kernel with static shapes and no matmul under
+        # any index type.  The search then has ``cute_masked_packets`` among
+        # its fields: the flat layout is the same for every index type a
+        # binding resolves.  Where ``cute_pointer_packet_sites`` is set too
+        # the search draws the field and the pointwise seeds set it on the
+        # row tiles of a launch whose rows may be off; elsewhere the search
+        # leaves it at its default.
+        self.cute_masked_packet_sites = False
         # Set by DeviceIR analysis: whether the kernel has inline assembly
         # (``hl.inline_asm_elementwise``) that is declared pure and proven to
         # be scalar arithmetic, the compiler's own uniform stream
