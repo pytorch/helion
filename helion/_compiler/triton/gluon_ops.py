@@ -450,8 +450,11 @@ def copy_wait(copy, TRANSPOSED: gl.constexpr = None):  # pyrefly: ignore [bad-fu
 
 @gluon.jit
 def _descriptor_load(
-    desc, offsets, TRANSPOSED: gl.constexpr = None, DEFER: gl.constexpr = False
-):  # pyrefly: ignore [bad-function-definition]
+    desc,
+    offsets,
+    TRANSPOSED: gl.constexpr = None,  # pyrefly: ignore [bad-function-definition]
+    DEFER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+):
     """``desc.load``: a TMA copy of the box, its value (``copy_wait``) or with
     ``DEFER`` the copy in flight."""
     smem, bar = _copy_buffer(desc.dtype, desc.block_shape, desc.layout, TRANSPOSED)  # pyrefly: ignore [bad-argument-count]
@@ -466,16 +469,23 @@ def _descriptor_load(
 
 @gluon.jit
 def _descriptor_gather(
-    desc, rows, column, TRANSPOSED: gl.constexpr = None, DEFER: gl.constexpr = False
-):  # pyrefly: ignore [bad-function-definition]
+    desc,
+    rows,
+    column,
+    TRANSPOSED: gl.constexpr = None,  # pyrefly: ignore [bad-function-definition]
+    DEFER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+):
     """The rows ``rows`` (1-D) of a descriptor's one-row box at ``column``
     (``indexing_strategy._row_gather``) by a TMA gather into the layout its host
     laid out for them (``gluon_ring.ring_descriptor``'s ``gather_rows``), as
     ``_descriptor_load``'s copy."""
     ROWS: gl.constexpr = rows.shape[0]
-    smem, bar = _copy_buffer(
-        desc.dtype, [ROWS, desc.block_shape[1]], desc.layout, TRANSPOSED
-    )  # pyrefly: ignore [bad-argument-count]
+    smem, bar = _copy_buffer(  # pyrefly: ignore [bad-argument-count]
+        desc.dtype,
+        [ROWS, desc.block_shape[1]],  # pyrefly: ignore [bad-argument-type]
+        desc.layout,
+        TRANSPOSED,
+    )
     mbarrier.expect(bar, ROWS * desc.block_type.nbytes)
     rows = gl.convert_layout(rows, _gather_rows_layout(gl.num_warps()))
     blackwell_tma.async_gather(desc, rows, column, bar, smem)
@@ -620,10 +630,14 @@ def ksplit_value(x, WK, TRANSPOSED, _semantic: Any = None):
     [WK, M, K / WK], sub-block q the 128-byte column chunks q, q + WK, ...;
     ``TRANSPOSED`` (a B operand [K, N]): [WK, K / WK, N].  (A plain load's
     slot is read first.)"""
-    WK, TRANSPOSED = map(tl.core._unwrap_if_constexpr, (WK, TRANSPOSED))
+    WK = cast("int", tl.core._unwrap_if_constexpr(WK))
+    TRANSPOSED = tl.core._unwrap_if_constexpr(TRANSPOSED)
     x = _loaded(x, _semantic)
-    rows, cols = (int(tl.core._unwrap_if_constexpr(s)) for s in x.shape)
-    k = rows if TRANSPOSED else cols
+    rows, cols = (
+        int(tl.core._unwrap_if_constexpr(s))  # pyrefly: ignore [bad-argument-type]
+        for s in x.shape
+    )
+    k: int = rows if TRANSPOSED else cols
     chunk = 1024 // x.dtype.primitive_bitwidth  # a 128-byte column chunk
     chunks = k // WK // chunk  # a sub-block's
     if TRANSPOSED:
@@ -643,10 +657,12 @@ def ksplit_read(slot, M, N, WK, LHS, TRANSPOSED, _semantic: Any = None):
     the dot keep it, and the dot takes the value with no conversion.  The
     slot holds the operand ([M, K] for A, [K, N] for B), transposed if
     ``TRANSPOSED``, beside unit dimensions."""
-    M, N, WK, LHS, TRANSPOSED = map(
-        tl.core._unwrap_if_constexpr, (M, N, WK, LHS, TRANSPOSED)
-    )
-    shape = [int(tl.core._unwrap_if_constexpr(d)) for d in slot.shape]
+    M, N, WK = (cast("int", tl.core._unwrap_if_constexpr(v)) for v in (M, N, WK))
+    LHS, TRANSPOSED = map(tl.core._unwrap_if_constexpr, (LHS, TRANSPOSED))
+    shape: list[int] = [
+        int(tl.core._unwrap_if_constexpr(d))  # pyrefly: ignore [bad-argument-type]
+        for d in slot.shape
+    ]
     dims = [i for i, d in enumerate(shape) if d != 1]
     rows, cols = (shape[i] for i in dims)
     k = (cols if TRANSPOSED else rows) if not LHS else (rows if TRANSPOSED else cols)
@@ -655,7 +671,7 @@ def ksplit_read(slot, M, N, WK, LHS, TRANSPOSED, _semantic: Any = None):
     operand = gl.DotOperandLayout(
         0 if LHS else 1, _ksplit_layout(WK, M, N, _semantic._warps()), k_width
     )
-    linear = tl.core._unwrap_if_constexpr(
+    linear: Any = tl.core._unwrap_if_constexpr(
         _semantic.to_linear_layout(
             operand, [WK, M, k // WK] if LHS else [WK, k // WK, N]
         )
@@ -717,7 +733,10 @@ def ksplit_fold(acc, init, INIT: gl.constexpr):  # pyrefly: ignore [bad-function
     result = gl.sum(buffer.load(_fold_layout(WK, M, N, gl.num_warps())), axis=0)  # pyrefly: ignore [bad-argument-count]
     gl.barrier()
     if INIT:
-        result = result + gl.convert_layout(init, result.type.layout)
+        result = result + gl.convert_layout(
+            init,
+            result.type.layout,  # pyrefly: ignore [missing-attribute]
+        )
     return result
 
 
@@ -1693,7 +1712,7 @@ def stamp_dot(word, mask, full, a_put=None, b_put=None):
     """A dot's word: the clock as it issued, then 10 bits each for when its
     step's full wait ended and its block scales A and B were put (``_back``)."""
     issued = _now()
-    value = (issued & 0x1FFFFFFFF) << 30
+    value = (issued & 0x1FFFFFFFF) << 30  # pyrefly: ignore [unsupported-operation]
     value |= _back(issued, full) << 20  # pyrefly: ignore [bad-argument-count]
     value |= _back(issued, a_put) << 10  # pyrefly: ignore [bad-argument-count]
     value |= _back(issued, b_put)  # pyrefly: ignore [bad-argument-count]
@@ -1706,7 +1725,11 @@ def stamp_put(word, mask, ready):
     """A producer's word: the clock as its put returned (the slot free, the
     loads issued), then the ns since it reached the step (``ready``)."""
     issued = _now()
-    value = (issued & 0x1FFFFFFFF) << 30 | gl.minimum(issued - ready, 0x3FFFFFFF)
+    value = (
+        (issued & 0x1FFFFFFFF)  # pyrefly: ignore [unsupported-operation]
+        << 30
+        | gl.minimum(issued - ready, 0x3FFFFFFF)
+    )
     gl.atomic_xchg(word, value, mask=mask, sem="relaxed", scope="gpu")
     return value
 

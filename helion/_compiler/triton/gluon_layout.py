@@ -647,7 +647,8 @@ class HelionGluonSemantic(GluonSemantic):
             return super().convert_layout(x, layout)
         m = self.meta[x.handle.id()]
         if m.recipe is None:  # a load ``layout`` widens (``_reload_into``)
-            ptr, mask, other, flags = m.reload[:4]  # pyrefly: ignore [not-iterable]
+            assert m.reload is not None
+            ptr, mask, other, flags = m.reload[:4]
             ptr, mask, other = (self.remat(a, layout) for a in (ptr, mask, other))
             return self._loaded(
                 GluonSemantic.load(self, ptr, mask, other, *flags),

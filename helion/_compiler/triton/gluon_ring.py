@@ -1602,10 +1602,12 @@ class RingLowering:
         wk = self._k_split(node)
         if wk == 1:
             # The register dot reads a shared operand in its operand layout.
-            operands = {}
+            operands: dict[str, ast.AST] = {}
             for key, position in (("a", a_pos), ("b", b_pos)):
                 value = env[cast("torch.fx.Node", node.args[position])]
-                operands[key] = value.expr if isinstance(value, SharedValue) else value
+                operands[key] = cast(
+                    "ast.AST", value.expr if isinstance(value, SharedValue) else value
+                )
             acc = ""
             if isinstance(acc_node, torch.fx.Node):
                 operands["acc"] = cast("ast.AST", env[acc_node])
