@@ -39,6 +39,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
+from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import promoted_bias_mm_into
@@ -2611,8 +2612,11 @@ class TestCuteTcgen05AlignedAdditiveEpilogue(RefEagerTestDisabled, TestCase):
     def test_additive_epilogues_run_aligned_width_pairs(self) -> None:
         # A residual and (Inductor's addmm order) a bias row added on the
         # 256x224 pair. N = 4096 ends in a clipped tile (18 x 224 + 64),
-        # whose residual the register reads take; N = 4032 is 18 whole
-        # tiles, where the residual also runs on the epilogue-issued ring
+        # which the register reads and the epilogue-issued ring both run
+        # (the ring's loads zero-fill past N, the TMA store clips; at
+        # M = 2048 a pair runs two tiles, and on the pairs whose second
+        # tile is a clipped one the ring's state carries over from a whole
+        # tile into it); N = 4032 is 18 whole tiles, where the ring runs
         # beside six AB stages.
         torch.manual_seed(0)
         base = {
@@ -2627,6 +2631,7 @@ class TestCuteTcgen05AlignedAdditiveEpilogue(RefEagerTestDisabled, TestCase):
         # (the ring's deepest: four aux stages beside five AB stages)
         cases = (
             (4096, {"tcgen05_aux_load_mode": "simt"}),
+            (4096, {"tcgen05_aux_load_mode": "epi_tma", "m": 2048}),
             (4032, {"tcgen05_aux_load_mode": "simt"}),
             (4032, {"tcgen05_aux_load_mode": "epi_tma"}),
             (
@@ -2639,10 +2644,12 @@ class TestCuteTcgen05AlignedAdditiveEpilogue(RefEagerTestDisabled, TestCase):
             ),
         )
         for n, changes in cases:
+            changes = dict(changes)
+            rows = changes.pop("m", m)
             aux_mode = changes["tcgen05_aux_load_mode"]
-            a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+            a = torch.randn((rows, k), device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
-            residual = torch.randn((m, n), device=DEVICE, dtype=torch.bfloat16)
+            residual = torch.randn((rows, n), device=DEVICE, dtype=torch.bfloat16)
             bound = rank_two_aux.bind((a, b, residual))
             config = helion.Config(**{**base, **changes})
             code = bound.to_code(config)
@@ -2665,6 +2672,22 @@ class TestCuteTcgen05AlignedAdditiveEpilogue(RefEagerTestDisabled, TestCase):
         bound.set_config(config)
         bound(a, b, bias, out)
         expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        # The residual on the ring beside the bias row: every tile, clipped
+        # ones included, runs the ring's body and stages its bias row
+        # through the partial-output row copy (priced by the aligned plan).
+        residual = torch.randn((m, n), device=DEVICE, dtype=torch.bfloat16)
+        bound = bias_residual_mm_into.bind((a, b, bias, residual, out))
+        config = helion.Config(**{**base, "tcgen05_aux_load_mode": "epi_tma"})
+        code = bound.to_code(config)
+        self.assertIn("tcgen05_aux_smem_layout_0 = ", code)
+        self.assertIn("tcgen05_aux_rowvec_smem_0 = ", code)
+        self.assertNotIn("tcgen05_full_tile = ", code)
+        bound.set_config(config)
+        bound(a, b, bias, residual, out)
+        expected = (a.float() @ b.float() + bias.float() + residual.float()).to(
+            out.dtype
+        )
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
 

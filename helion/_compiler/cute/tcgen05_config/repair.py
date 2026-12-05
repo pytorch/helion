@@ -6201,9 +6201,11 @@ def epi_tma_refusal(
     Mirrors the codegen gate in ``cute_mma`` (which fails closed on the
     same facts) so a sample is repaired and an explicit config refused
     before a compile: an exact-shape auxiliary operand, static full tiles
-    of the config's blocks, the default-layout normal TMA-store epilogue,
-    no producer warp, the CtaGroup.TWO pair for a clustered config (not
-    its ``bm=128`` tile), a rank-2 row-major output and the plain K loop.
+    of the config's blocks (an aligned-N width's clipped last N tile over
+    whole carrier tiles included), the default-layout normal TMA-store
+    epilogue, no producer warp, the CtaGroup.TWO pair for a clustered
+    config (not its ``bm=128`` tile), a rank-2 row-major output and the
+    plain K loop.
     On a materialized chain the ring renders on every GEMM launch with an
     operand it carries (``chain_launches``), each judged as
     ``region_launch_config`` projects it; its AB ring is priced beside
@@ -6245,10 +6247,24 @@ def epi_tma_refusal(
     if not all(type(value) is int and value > 0 for value in (bm, bn, bk)):
         return "requires integer tcgen05 block sizes"
     bm, bn, bk = cast("int", bm), cast("int", bn), cast("int", bk)
-    if not facts._static_full_tiles(
-        state, bm=bm, bn=_stored_block_n(config, bn), bk=bk, region=region
-    ):
-        return "requires static full output tiles"
+    stored_bn = _stored_block_n(config, bn)
+    if not facts._static_full_tiles(state, bm=bm, bn=stored_bn, bk=bk, region=region):
+        # An aligned-N width over whole carrier tiles clips only the last N
+        # tile (4096 = 18 x 224 + 64): every tile takes the clipping TMA
+        # store (``cute_mma``'s ``tcgen05_partial_output_tma_store``) and
+        # the ring's bulk loads zero-fill the columns past N. A carrier that
+        # does not divide the problem leaves edge tiles of the program's own
+        # (masked loads and the output-edge store families), which the ring
+        # does not render.
+        if stored_bn == bn:
+            return "requires static full output tiles"
+        if region is not None or not facts._static_full_tiles(
+            state, bm=bm, bn=bn, bk=bk
+        ):
+            return (
+                "requires static full output tiles (an aligned-N width "
+                "clips only the last N tile of whole carrier tiles)"
+            )
     if config.get(
         TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY, Tcgen05LayoutStrategy.DEFAULT.value
     ) != Tcgen05LayoutStrategy.DEFAULT.value or any(

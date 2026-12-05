@@ -14930,11 +14930,14 @@ def _emit_mma_pipeline(
         c_input_aux_tensor_descriptors_value = tuple(
             d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring
         )
-        aux_tma_productive_body_gate_open = (
-            tcgen05_warp_spec.c_input_warps > 0
-            and bool(c_input_aux_tensor_descriptors_value)
+        # The SMEM rings carry the epilogue's staged operands of one store.
+        aux_ring_staged_one_store = (
+            bool(c_input_aux_tensor_descriptors_value)
             and len({d.store_value_node for d in c_input_aux_tensor_descriptors_value})
             <= 1
+        )
+        aux_tma_productive_body_gate_open = (
+            tcgen05_warp_spec.c_input_warps > 0 and aux_ring_staged_one_store
         )
         # CuTe's TMA descriptor bounds checks correctly suppress partial M/N
         # output stores for the admitted aux-TMA output-edge family, so keep
@@ -14966,6 +14969,40 @@ def _emit_mma_pipeline(
                 (
                     plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA
                     and aux_tma_productive_body_gate_open
+                )
+                # The epilogue-issued ring (``epi_tma``) over an aligned-N
+                # width's clipped last N tile, the one partial tile
+                # ``repair.epi_tma_refusal`` admits: the ring's bulk loads
+                # zero-fill past N and the store clips, so every tile renders
+                # the full-tile body. Without this term the store splits,
+                #
+                #     if tcgen05_full_tile:
+                #         ... ring prefetch and reads, TMA store ...
+                #     else:
+                #         ... predicated register reads of the residual,
+                #             predicated SIMT store ...
+                #
+                # and the clipped tiles run the slow predicated body (bf16
+                # 4096^3 + residual on the 256x224 pair: 82.1 vs 74.3 us).
+                # A row-vector operand beside the ring (a bias row,
+                # ``bias[tile_n]``) stages each N tile through the
+                # partial-output row copy (``store_epilogue``'s
+                # ``stage_partial_tma_rowvec``), which the aligned-N plan
+                # prices beside the rings over a clipped last N tile
+                # (``dense_aligned_n_plan``'s row stage); every other operand
+                # rides the ring.
+                or (
+                    plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                    and aux_ring_staged_one_store
+                    and all(
+                        d.stages_through_smem_ring
+                        or (
+                            d.broadcast_axis == 1
+                            and plan.tcgen05_aligned_n_plan is not None
+                            and not plan.tcgen05_static_output_tiles
+                        )
+                        for d in aux_tensor_descriptors_value
+                    )
                 )
                 or not aux_tensor_descriptors_value
                 or plan.tcgen05_simt_aux_partial_output
@@ -17034,8 +17071,9 @@ def _emit_mma_pipeline(
             # requirement, so the monolithic strategy and the two-CTA pair
             # take it. The strict normalizer (``epi_tma_refusal``) admits the
             # mode inside its envelope only: one store reading exact-shape
-            # auxiliary tiles of any dtype, static full tiles, the
-            # default layout, no producer warp and the 256-row pair when
+            # auxiliary tiles of any dtype, static full tiles (or an aligned-N
+            # width's clipped last N tile, on the partial-output TMA store),
+            # the default layout, no producer warp and the 256-row pair when
             # clustered. Two facts stay codegen's proof and fail closed here:
             # the plan's TMA-store epilogue (``tcgen05_use_tma_store_epilogue``
             # also needs the output's TMA legality; the staging asserts on it)

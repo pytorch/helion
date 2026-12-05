@@ -970,6 +970,7 @@ def _dense_aligned_n_plan(
     ):
         return None
     blocks, mi, ni, ki = view
+    rowvec_facts = state.rowvec_aux_facts
     return dense_aligned_n_plan(
         state.dense_gemm_facts,
         config,
@@ -980,6 +981,11 @@ def _dense_aligned_n_plan(
         sm_count=state.device_sm_count,
         batched_partial_tiles=state.flat_edge_tma,
         smem_facts=state.pipeline_smem_facts,
+        row_stage_itemsizes=(
+            ()
+            if rowvec_facts is None
+            else tuple(row.itemsize for row in rowvec_facts.rows)
+        ),
     )
 
 

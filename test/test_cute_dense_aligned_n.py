@@ -6,6 +6,7 @@ Normal (TMA store) and direct (R2G) epilogues share one physical plan.
 from __future__ import annotations
 
 import ast
+import dataclasses
 from dataclasses import replace
 import functools
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from helion._compiler.cute.dense_aligned_n import carrier_n
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_defaults
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_mn_b_atom_bytes
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_mn_b_width
+from helion._compiler.cute.dense_aligned_n import dense_aligned_n_plan
 from helion._compiler.cute.dense_aligned_n import n_major_b_one_wave_pair128_gain
 from helion._compiler.cute.dense_aligned_n import pair_tile_wave_cost
 from helion._compiler.cute.dense_aligned_n import transposed_double_edge_without_pairs
@@ -74,6 +76,7 @@ from helion._testing.cute_codegen import kernel_body
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
+from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import output_alias_reading_mm
@@ -3503,11 +3506,113 @@ def test_epi_tma_residual_ring_is_priced_at_the_physical_width():
         bound.to_code(
             aligned_n_bf16_config(**{**config.config, "tcgen05_ab_stages": 7})
         )
-    # Over a clipped last N tile (4096 = 18 x 224 + 64) the ring is the
-    # epilogue's own to refuse: it loads whole output tiles only.
-    clipped = _additive_bind("residual", 4096, 4096, 4096)
+
+
+def test_epi_tma_residual_ring_runs_the_clipped_last_n_tile():
+    # bf16 4096^3: 224 leaves a clipped last N tile (4096 = 18 x 224 + 64)
+    # over whole 256-wide carrier tiles. The ring's bulk loads zero-fill
+    # the columns past N and every tile takes the clipping TMA store, so
+    # the store renders one body, the ring's, for full and clipped tiles
+    # alike (no ``tcgen05_full_tile`` split into a predicated SIMT body).
+    bound = _additive_bind("residual", 4096, 4096, 4096)
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=6,
+        pid_type="persistent_interleaved",
+        tcgen05_aux_load_mode="epi_tma",
+    )
+    code = bound.to_code(config)
+    assert "CtaGroup.TWO, (256, 224)" in code
+    assert "tcgen05_aux_smem_layout_0 = " in code
+    assert "tcgen05_full_tile = " not in code
+    assert "cute.nvgpu.CopyR2GOp()" not in code
+    # A carrier that leaves a partial tile of its own (4000 = 15 x 256 +
+    # 160) keeps the ring refused.
+    ragged = _additive_bind("residual", 4096, 4000, 4096)
     with pytest.raises(InvalidConfig, match="requires static full output tiles"):
-        clipped.to_code(config)
+        ragged.to_code(config)
+    # A bias row beside the residual stages each N tile through the
+    # partial-output row copy, which the aligned plan prices beside the rings
+    # (``dense_aligned_n_plan``'s row stage): at the plan's deepest AB ring
+    # the store renders one body, the ring's, for whole and clipped tiles.
+    a, b, out = _empty_bf16_mm_args(4096, 4096, 4096)
+    with patch_target_facts(num_sm=152):
+        both = bias_residual_mm_into._bind_isolated(
+            (
+                a,
+                b,
+                torch.empty((4096,), dtype=torch.bfloat16),
+                torch.empty_like(out),
+                out,
+            )
+        )
+    state = both.config_spec._cute_tcgen05_config
+    deepest = smem.epi_tma_ab_stage_limit(state, dict(config.config))
+    assert deepest is not None
+    code = both.to_code(
+        aligned_n_bf16_config(**{**config.config, "tcgen05_ab_stages": deepest})
+    )
+    assert "tcgen05_aux_smem_layout_0 = " in code
+    assert "tcgen05_aux_rowvec_smem_0 = " in code
+    assert "tcgen05_full_tile = " not in code
+
+
+@pytest.mark.parametrize("n", [4096, 4032])
+def test_epi_tma_ring_prices_the_bias_row_stage_over_a_clipped_tile(n):
+    # The partial-output row copy stages a bias row of the physical width per
+    # N tile (448 bytes at 224, priced 512 at its 128-byte alignment) beside
+    # the rings when the ring runs a clipped last N tile (4096 = 18 x 224 +
+    # 64); over whole N tiles (4032 = 18 x 224) the ring takes no partial
+    # output store and no row stage. Found at the arena where six AB stages
+    # just fit without the row.
+    a, b, out = _empty_bf16_mm_args(4096, n, 4096)
+    with patch_target_facts(num_sm=152):
+        both = bias_residual_mm_into._bind_isolated(
+            (a, b, torch.empty((n,), dtype=torch.bfloat16), torch.empty_like(out), out)
+        )
+    state = both.config_spec._cute_tcgen05_config
+    values = dict(
+        aligned_n_bf16_config(
+            tcgen05_tile_n=224,
+            tcgen05_ab_stages=6,
+            pid_type="persistent_interleaved",
+            tcgen05_aux_load_mode="epi_tma",
+        ).config
+    )
+    view = facts._matmul_config_view(state, values)
+    assert view is not None
+    blocks, mi, ni, ki = view
+    bounds = facts._dense_aligned_n_bounds(state)
+    assert bounds is not None and state.dense_gemm_facts is not None
+
+    def deepest(capacity: int, itemsizes: tuple[int, ...]) -> int:
+        plan = dense_aligned_n_plan(
+            dataclasses.replace(state.dense_gemm_facts, capacity_bytes=capacity),
+            values,
+            (blocks[mi], blocks[ni], blocks[ki]),
+            bounds=bounds,
+            sm_pairs=facts._sm_pairs(state),
+            smem_facts=state.pipeline_smem_facts,
+            row_stage_itemsizes=itemsizes,
+        )
+        return 0 if plan is None else plan.max_ab_stages
+
+    low, high = 100_000, 232_448
+    while low < high:
+        mid = (low + high) // 2
+        if deepest(mid, ()) >= 6:
+            high = mid
+        else:
+            low = mid + 1
+    assert deepest(low, ()) == 6
+    assert deepest(low, (2,)) == (5 if n % 224 else 6)
+    assert deepest(low + 512, (2,)) == 6
+    # The kernel's own facts carry the bias row: the epilogue-issued ring's
+    # stage limit at that arena holds it.
+    state.dense_gemm_facts = dataclasses.replace(
+        state.dense_gemm_facts, capacity_bytes=low
+    )
+    assert smem.epi_tma_ab_stage_limit(state, values) == (5 if n % 224 else 6)
 
 
 def test_epi_tma_residual_ring_keeps_a_sampled_depth():
