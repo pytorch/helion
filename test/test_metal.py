@@ -21,7 +21,9 @@ import torch.nn.functional as F
 
 import helion
 from helion import exc
+from helion._compiler import runtime_tensor_guards
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
+from helion._compiler.metal import buffer_overlap
 from helion._compiler.metal import free_arange
 from helion._compiler.metal import lane_reduction
 from helion._compiler.metal import row_reduction_heuristic
@@ -42,6 +44,7 @@ from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.inline_asm_kernels import store_between_reductions
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import explicit_stats
@@ -7700,6 +7703,126 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
         ]
         with self.assertRaisesRegex(exc.BackendUnsupported, "split drops"):
             lane_reduction.check_schedule(body, unstored)
+
+
+_needs_ownership_proof = unittest.skipUnless(
+    hasattr(torch._C, "_mps_host_alias_storage"),
+    "needs MPS allocator ownership proof",
+)
+_disjoint_matrix = runtime_tensor_guards._tensor_storage_disjoint_matrix_signature
+_disjoint_guard = runtime_tensor_guards._tensor_storage_disjoint_prepared_guard
+
+
+@_requires_darwin
+class TestMetalStorageIdentity(unittest.TestCase):
+    """An MPS storage's data pointer is its ``id<MTLBuffer>``, not an
+    address.  The storage-disjointness key tells buffers apart by identity:
+    a byte-range test over handles gave each call a matrix of its own, and
+    every new one bound, compiled (and under autotuning, tuned) the kernel
+    again.  The launch-time overlap check compares bytes only between views
+    of one buffer."""
+
+    @_needs_ownership_proof
+    def test_distinct_buffers_are_disjoint_whatever_their_size(self) -> None:
+        # 1 MiB buffers: their handles lie far closer than that, so a byte
+        # range from a handle would swallow the others' handles.
+        bufs = [torch.empty(1 << 18, device=DEVICE) for _ in range(4)]
+        self.assertEqual(_disjoint_matrix(bufs), (True,) * 6)
+        x = bufs[0]
+        halves = (x[: 1 << 17], x[1 << 17 :], torch.empty(0, device=DEVICE))
+        self.assertEqual(_disjoint_matrix(halves), (False, True, True))
+        guard = _disjoint_guard([lambda a, i=i: a[i] for i in range(4)], (True,) * 6)
+        for _ in range(4):
+            fresh = [torch.empty(1 << 18, device=DEVICE) for _ in range(4)]
+            self.assertEqual(_disjoint_matrix(fresh), (True,) * 6)
+            self.assertTrue(guard(fresh))
+        self.assertFalse(guard((x, x, *bufs[2:])))
+
+    def test_buffer_without_ownership_proof_meets_every_other(self) -> None:
+        # A buffer the allocator does not own (DLPack) may alias another under
+        # a different handle: no pair with it is disjoint, and empty stays so.
+        bufs = [torch.empty(1 << 10, device=DEVICE) for _ in range(3)]
+        args = (*bufs, torch.empty(0, device=DEVICE))
+        foreign = bufs[1].untyped_storage().data_ptr()
+        with patch.object(
+            runtime_tensor_guards,
+            "mps_allocator_owns",
+            lambda storage: storage.data_ptr() != foreign,
+        ):
+            expected = _disjoint_matrix(args)
+            self.assertEqual(expected, (False, True, True, False, True, True))
+            guard = _disjoint_guard([lambda a, i=i: a[i] for i in range(4)], expected)
+            self.assertTrue(guard(args))
+
+    @_needs_ownership_proof
+    def test_fresh_outputs_reuse_the_bound_kernel(self) -> None:
+        # Rolling the reductions reloads ``x`` after the store into
+        # ``target``, which the storage-disjointness key licenses.
+        kernel = helion.kernel(
+            store_between_reductions.fn,
+            backend="metal",
+            static_shapes=True,
+            config=helion.Config(reduction_loops=[256], num_warps=4),
+        )
+        x = torch.randn(64, 4096, device=DEVICE)
+        for _ in range(8):
+            target = torch.empty(64, device=DEVICE)
+            out = kernel(x, target, False)
+        (bound,) = kernel._bound_kernels.values()
+        self.assertIn(
+            "tensor_storage_disjoint_matrix_v1",
+            bound.env.runtime_input_specializations,
+        )
+        # The proven disjointness keeps the reductions rolled, as configured.
+        config = bound._normalized_config_copy(kernel.configs[0])
+        self.assertEqual(config.config["reduction_loops"], [256])
+        torch.testing.assert_close(target, x.sum(-1), rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(
+            out, x.sum(-1) * 2 + x.amax(-1), rtol=1e-5, atol=1e-4
+        )
+
+    @_needs_ownership_proof
+    def test_launch_overlap_by_buffer_matches_the_span_walk(self) -> None:
+        out = torch.empty(1000, 16, 128, device=DEVICE, dtype=torch.bfloat16)
+        a = torch.empty(4096, device=DEVICE)
+        b = torch.empty(4096, device=DEVICE)
+        cases = (
+            # Distinct buffers, a scalar and an empty tensor between them.
+            (a, b, 2.0, torch.empty(0, device=DEVICE), torch.empty(16, device=DEVICE)),
+            # One buffer under two views, as Inductor passes an output and its
+            # flattened alias: they overlap; a third buffer does not.
+            (out, a, out.view(-1), b),
+            # Disjoint halves of one buffer, and overlapping ones.
+            (a[:2048], a[2048:], b[:3000], b[1000:]),
+            # Two buffers' groups interleaved: pairs still in argument order.
+            (a, b, a[:16], b[:16], a[:8]),
+            # Every argument on one buffer.
+            (a, a[1:], a[::2], a[4095:]),
+        )
+        for args in cases:
+            self.assertIsNotNone(buffer_overlap._owned_buffer_groups(args))
+            self.assertEqual(
+                buffer_overlap.lane_arg_relations(args),
+                buffer_overlap._span_relations(args),
+            )
+        args = (out, a, out.view(-1))
+        self.assertEqual(buffer_overlap._owned_buffer_groups(args), [[0, 2]])
+        self.assertEqual(buffer_overlap.lane_arg_relations(args), ((0, 2, True),))
+
+    def test_launch_overlap_without_ownership_proof_takes_the_span_walk(self) -> None:
+        a = torch.empty(64, device=DEVICE)
+        b = torch.empty(64, device=DEVICE)
+        foreign = b.untyped_storage().data_ptr()
+        with patch.object(
+            buffer_overlap,
+            "mps_allocator_owns",
+            lambda storage: storage.data_ptr() != foreign,
+        ):
+            self.assertIsNone(buffer_overlap._owned_buffer_groups((a, b)))
+            # An unproven buffer may meet any other.
+            self.assertEqual(
+                buffer_overlap.lane_arg_relations((a, b)), ((0, 1, False),)
+            )
 
 
 @helion.kernel(backend="metal", static_shapes=True)

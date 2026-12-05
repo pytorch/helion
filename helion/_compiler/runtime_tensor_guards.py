@@ -51,6 +51,47 @@ def _prepared_guard_source(
     return f"{name}(args)"
 
 
+# A span that meets every nonempty MPS storage's: no proof it is apart.
+_UNPROVEN_MPS_SPAN = (0, 1 << 64)
+
+
+def mps_allocator_owns(storage: torch.UntypedStorage) -> bool:
+    """Whether PyTorch's MPS allocator owns ``storage``'s buffer, which it
+    then keeps apart from every other live buffer it owns.  Its host-alias
+    API checks that; a buffer brought in from outside (DLPack) cannot be
+    proven apart from another, nor can any buffer on a Torch without it."""
+    # Looked up on each call: it is optional on older supported Torch
+    # (e.g. 2.9), and a test stands in for such a Torch by removing it.
+    host_alias = getattr(torch._C, "_mps_host_alias_storage", None)
+    if host_alias is None:
+        return False
+    try:
+        host_alias(storage)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _mps_storage_span(storage: torch.UntypedStorage) -> tuple[int, int]:
+    """The ``[start, end)`` an MPS storage covers as the disjointness key
+    compares it.
+
+    An MPS data pointer is the storage's ``id<MTLBuffer>``, not an address:
+    two buffers' handles lie a few hundred bytes apart whatever their sizes,
+    so byte ranges from them intersect at random and the matrix would change
+    between calls with nothing but allocations.  An allocator-owned storage
+    spans one unit instead: two meet exactly when they are one buffer (views
+    of one tensor).  Any other storage meets every nonempty one, as no proof
+    keeps it apart; an empty storage stays empty.
+    """
+    start = int(storage.data_ptr())
+    if not storage.nbytes():
+        return start, start
+    if mps_allocator_owns(storage):
+        return start, start + 1
+    return _UNPROVEN_MPS_SPAN
+
+
 def _tensor_storage_disjoint_matrix_signature(
     values: Sequence[object],
 ) -> Hashable:
@@ -61,8 +102,12 @@ def _tensor_storage_disjoint_matrix_signature(
             spans.append(None)
             continue
         storage = value.untyped_storage()
-        start = int(storage.data_ptr())
-        spans.append((value.device, start, start + storage.nbytes()))
+        if value.is_mps:
+            start, end = _mps_storage_span(storage)
+        else:
+            start = int(storage.data_ptr())
+            end = start + storage.nbytes()
+        spans.append((value.device, start, end))
 
     result: list[bool] = []
     for left, right in itertools.combinations(spans, 2):
@@ -89,17 +134,25 @@ def _tensor_storage_disjoint_prepared_guard(
     costs a fallback to the full dispatch path.  A pair's spans are compared
     before either is asked whether it is empty: every call evaluates the
     predicate of every pair, and two storages that hold elements apart are
-    the common answer.
+    the common answer.  A CPU or CUDA storage's span is read inline; only
+    an MPS storage takes the call to ``_mps_storage_span``.
     """
-    namespace: dict[str, object] = {}
+    namespace: dict[str, object] = {"_mps_storage_span": _mps_storage_span}
     lines = ["def guard(args):"]
     for index, extract in enumerate(source_extractors):
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
         lines.extend(
             (
-                f"    storage_{index} = {source}.untyped_storage()",
-                f"    start_{index} = storage_{index}.data_ptr()",
-                f"    end_{index} = start_{index} + storage_{index}.nbytes()",
+                f"    tensor_{index} = {source}",
+                f"    storage_{index} = tensor_{index}.untyped_storage()",
+                f"    if tensor_{index}.is_mps:",
+                (
+                    f"        start_{index}, end_{index} = "
+                    f"_mps_storage_span(storage_{index})"
+                ),
+                "    else:",
+                f"        start_{index} = storage_{index}.data_ptr()",
+                f"        end_{index} = start_{index} + storage_{index}.nbytes()",
             )
         )
     conditions: list[str] = []
