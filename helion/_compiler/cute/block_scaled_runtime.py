@@ -34,6 +34,9 @@ from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 from cutlass.utils.layout import LayoutEnum
 
 from .block_scaled_config import block_scaled_workspace_shape
+from .device.sync import fence_release_shared_cluster
+from .device.sync import mbar_arrive_relaxed_cluster
+from .device.sync import mbar_wait_shared_cluster
 
 if TYPE_CHECKING:
     from ._mlir_compat import ir
@@ -1446,13 +1449,26 @@ class Sm100BlockScaledGemm:
             raw_sa_shared, raw_sb_shared = None, None
             raw_sa_words, raw_sb_words = None, None
             raw_sf_full, raw_sf_pipe = None, None
+        # On a CTA pair the scale warp of each CTA publishes its stage's
+        # scales to the leader, whose 2-CTA tcgen05.cp reads both CTAs'
+        # shared memory: a cluster-scope release and arrival per lane, which
+        # the leader's MMA warp acquires at cluster scope (``device.sync``,
+        # "cluster-scope handoff of shared memory").  The pipelines' own
+        # arrival and waits are CTA-scoped and do not order the peer's
+        # stores for the leader:
+        #     fence_release_shared_cluster()  # replaces fence_view_async_shared
+        #     mbar_arrive_relaxed_cluster(full[stage], sf_leader)
+        #     ...
+        #     mbar_wait_shared_cluster(full[stage], phase)  # leader MMA warp
+        # (``full[stage]``: the pipeline's ``producer_get_barrier(state)``).
+        sf_leader = None
+        if cutlass.const_expr(self.fused_scales and self.cluster_m == 2):
+            sf_leader = pipeline.PipelineAsyncUmma._compute_leading_cta_rank(
+                self.cluster_m
+            )
         if cutlass.const_expr(self.fused_scales):
             if cutlass.const_expr(self.sf_inplace):
-                sf_target = None
-                if cutlass.const_expr(self.cluster_m == 2):
-                    sf_target = pipeline.PipelineAsyncUmma._compute_leading_cta_rank(
-                        self.cluster_m
-                    )
+                sf_target = sf_leader
                 sf_pipe = pipeline.PipelineAsyncUmma(
                     ab_pipe.sync_object_full.recast_to_new_op_type(
                         pipeline.PipelineOp.AsyncThread
@@ -1960,12 +1976,27 @@ class Sm100BlockScaledGemm:
                     tile_acc = cute.make_tensor(tmem + cstate.index * self.bn, c_layout)
                     mma.set(tcgen05.Field.ACCUMULATE, False)
                     for _ki in cutlass.range(self.kp // self.bk, unroll=1):
-                        ab_pipe.consumer_wait(state)
+                        if cutlass.const_expr(
+                            self.fused_scales
+                            and self.sf_inplace
+                            and sf_leader is not None
+                        ):
+                            # The scale warps arrive on the TMA's full barrier.
+                            mbar_wait_shared_cluster(
+                                ab_pipe.producer_get_barrier(state), state.phase
+                            )
+                        else:
+                            ab_pipe.consumer_wait(state)
                         if cutlass.const_expr(
                             self.fused_scales and not self.sf_inplace
                         ):
                             assert sf_pipe is not None
-                            sf_pipe.consumer_wait(state)
+                            if cutlass.const_expr(sf_leader is not None):
+                                mbar_wait_shared_cluster(
+                                    sf_pipe.producer_get_barrier(state), state.phase
+                                )
+                            else:
+                                sf_pipe.consumer_wait(state)
                         _scale_copy(sa, tsa, state.index, self.group)
                         _scale_copy(sb, tsb, state.index, self.group)
                         for kk in cutlass.range_constexpr(self.bk // self.mma_k):
@@ -2142,11 +2173,19 @@ class Sm100BlockScaledGemm:
                                             + lane * 4
                                             + segment
                                         ] = value
-                        cute.arch.fence_view_async_shared()
+                        if cutlass.const_expr(sf_leader is not None):
+                            fence_release_shared_cluster()
+                        else:
+                            cute.arch.fence_view_async_shared()
                         if cutlass.const_expr(self.sf_tma and not self.sf_inplace):
                             assert raw_sf_pipe is not None and raw_state is not None
                             raw_sf_pipe.consumer_release(raw_state)
-                        sf_pipe.producer_commit(state)
+                        if cutlass.const_expr(sf_leader is not None):
+                            mbar_arrive_relaxed_cluster(
+                                sf_pipe.producer_get_barrier(state), sf_leader
+                            )
+                        else:
+                            sf_pipe.producer_commit(state)
                         state.advance()
                         if cutlass.const_expr(self.sf_tma):
                             assert raw_state is not None
