@@ -626,7 +626,9 @@ def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
     starts where that kernel alone ends (its start plus its duration alone,
     the median of the runs of the work alone that close the session), so it
     ranks by the sequence's span. A drift of the work between sessions does
-    not enter the samples, and a call that reads zero or less is no
+    not enter the samples. A call behind a run of the work shorter than
+    alone may read zero or less: its sample stands, and only a window whose
+    samples' median, or the statistic it is read by, is zero or less has no
     reading."""
     pytest.importorskip("triton")
     # (name, gap after the previous kernel's end in ns, negative under it,
@@ -664,7 +666,10 @@ def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
             log.append(("producer", 10, 300_000))
 
     def window(
-        candidate: Callable[[], None], prelude: object, **kwargs: object
+        candidate: Callable[[], None],
+        prelude: object,
+        return_mode: str = "median",
+        **kwargs: object,
     ) -> object:
         # (the flush alone: the work runs after the marker)
         return benchmarking._do_bench_kernel_durations(
@@ -674,7 +679,7 @@ def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
             warmup=0,
             rep=1,
             quantiles=None,
-            return_mode="median",
+            return_mode=return_mode,
             fixed_repetitions=3,
             prelude=prelude,  # pyrefly: ignore[bad-argument-type]
             **kwargs,  # pyrefly: ignore[bad-argument-type]
@@ -746,17 +751,63 @@ def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
             log.append(("producer", 10, 300_000 + (self.extra if runs >= 3 else 0)))
 
     # The alone runs read the last kernel 2 us longer: the plain launch reads
-    # 2 us less (6 us), and with 12 us longer it would read -4 us, which is no
-    # reading rather than the fastest.
+    # 2 us less (6 us), as every call of the window does, so the dependent
+    # that slows the work still ranks behind it (5 us longer: 3 against 5 us,
+    # whose sequence ends 2 us later). With 12 us longer every call reads -4
+    # us: the window has no reading rather than the fastest.
     assert window(plain, Settling(2_000)) == pytest.approx(0.006)
-    with pytest.raises(benchmarking.KernelTraceUnreadable):
+    assert window(plain, Settling(5_000)) == pytest.approx(0.003)
+    assert window(slowing, Settling(5_000)) == pytest.approx(0.005)
+    with pytest.raises(benchmarking.KernelTraceUnreadable, match="zero or less"):
         window(plain, Settling(12_000), unreadable_reads_infinite=False)
+
+    class Varying(benchmarking.KernelSequenceWork):
+        """Work whose last kernel runs ``shifts`` ns longer than alone in the
+        three timed calls of a session, and as long as alone in the runs
+        alone that close it: a long GEMM's spread from call to call."""
+
+        def __init__(self, *shifts: int) -> None:
+            self.shifts = shifts
+
+        def run(self) -> None:
+            runs = sum(1 for name, _gap, _ns in log if name == "producer") // 2
+            shift = self.shifts[runs] if runs < 3 else 0
+            log.append(("producer", 10, 500_000))
+            log.append(("producer", 10, 300_000 + shift))
+
+    # A 3 us call 1 us behind work whose last kernel varies by 5 us: behind
+    # the short run it reads -1 us, which left the window without a reading.
+    # Its sample stands beside the others' 9 and 4 us, and the window reads
+    # their median, 4 us.
+    short = launch("candidate", 3_000, gap=1_000)
+    jittering = Varying(-5_000, 5_000, 0)
+    assert window(short, jittering, return_mode="all") == pytest.approx(
+        [-0.001, 0.009, 0.004]
+    )
+    assert window(short, jittering) == pytest.approx(0.004)
+    # (a dependent that slows the work pays for it there too: 5, 15, 10 us)
+    assert window(slowing, jittering) == pytest.approx(0.010)
+    # Behind a run 20 us short the call reads -16 us beside 4 and 4: the
+    # median reads 4 us, but the mean (-2.67 us) and the minimum would rank
+    # as the fastest, so a window read by them has no reading.
+    lopsided = Varying(-20_000, 0, 0)
+    assert window(short, lopsided) == pytest.approx(0.004)
+    for mode in ("mean", "min"):
+        with pytest.raises(benchmarking.KernelTraceUnreadable, match="zero or less"):
+            window(short, lopsided, return_mode=mode, unreadable_reads_infinite=False)
     # A window whose calls launch nothing past the work has no reading, and
     # neither has one whose calls end inside the work's tail: they add
     # nothing to the span, and their own end minus the work's reads -0.15 ms.
-    for nothing_past in (lambda: None, launch("candidate", 100_000, gap=-250_000)):
-        with pytest.raises(benchmarking.KernelTraceUnreadable):
-            window(nothing_past, work, unreadable_reads_infinite=False)
+    with pytest.raises(benchmarking.KernelTraceUnreadable, match="could not split"):
+        window(lambda: None, work, unreadable_reads_infinite=False)
+    with pytest.raises(
+        benchmarking.KernelTraceUnreadable, match="ended inside its work's tail"
+    ):
+        window(
+            launch("candidate", 100_000, gap=-250_000),
+            work,
+            unreadable_reads_infinite=False,
+        )
 
     # do_bench hands the trace timer the flush alone behind such work, and
     # the work with the flush behind any other prelude.

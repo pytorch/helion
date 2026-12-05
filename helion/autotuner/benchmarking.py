@@ -563,9 +563,11 @@ class KernelSequenceWork(abc.ABC):
     timed calls, in the regime the timer reads them in, and anew in every
     session, so drift between sessions does not enter. The noise of the last
     kernel's duration enters every candidate's samples alike, and the
-    timer's median over a session's calls damps it; a call that reads zero
-    or less against it is no reading. Its window holds [flush, marker, work,
-    call] per call, so nothing runs between the work and the candidate, as
+    timer's median over a session's calls damps it: a call may read zero or
+    less against it and its sample stands, and a window whose samples'
+    median, or the statistic it is read by, is zero or less has no reading.
+    Its window holds [flush, marker, work, call] per call, so nothing runs
+    between the work and the candidate, as
     in the sequence. Reading the candidate's own span instead
     (behind [flush, work, marker]) leaves out the launch gap between the two
     kernels, and with it what a programmatic dependent launch (CuTe's
@@ -1965,6 +1967,14 @@ def _cuda_kernel_events(run: Callable[[], None]) -> list[_TraceEvent]:
     return sorted(events, key=lambda event: event.start)
 
 
+class _TraceCallUnreadable(RuntimeError):
+    """A traced call behind a sequence's work that has no reading
+    (``_kernel_trace_samples``): it ended inside its work's tail, which a
+    call that waits for the work it reads cannot. ``_do_bench_kernel_durations``
+    reads the window as unreadable with this reason, apart from a trace that
+    does not split into its calls."""
+
+
 def _kernel_trace_samples(
     events: Sequence[_TraceEvent],
     calls: int,
@@ -1984,9 +1994,10 @@ def _kernel_trace_samples(
     call's milliseconds run to the end of its last kernel from its work's
     last kernel's start plus that kernel's duration alone, its median
     duration in those runs: what the call adds to the sequence's span, a
-    delay of the work's last kernel included; a call that reads zero or
-    less is no reading. Without such runs they run from the end of the
-    work's last kernel."""
+    delay of the work's last kernel included; behind a work whose last
+    kernel ran shorter than alone they may be zero or less. Without such
+    runs they run from the end of the work's last kernel. A call that ends
+    inside its work's tail raises ``_TraceCallUnreadable``."""
     starts = [
         index for index, event in enumerate(events) if event.name == _TRACE_MARKER
     ]
@@ -2027,13 +2038,17 @@ def _kernel_trace_samples(
             # one waiting for the work it reads cannot, so such a call is no
             # reading.
             if end <= work_end:
-                return None
+                raise _TraceCallUnreadable(
+                    "traced a call that ended inside its work's tail"
+                )
             last = call[work_events - 1]
             start = work_end if duration is None else last.start + duration
-            # A call whose work's last kernel ran that much shorter than alone
-            # reads zero or less: no reading, rather than a fastest one.
-            if end <= start:
-                return None
+            # A call whose work's last kernel ran shorter than alone by more
+            # than the call takes reads zero or less. Its sample stands: the
+            # work's spread from call to call enters every call alike, and the
+            # window's median damps it (``_do_bench_kernel_durations`` reads a
+            # window whose samples' median, or whose statistic, is zero or
+            # less as unreadable).
             samples.append((call[0].start, (end - start) / 1e6))
         return samples
     # A call's span, first kernel start to last kernel end: summing the
@@ -2372,11 +2387,15 @@ def _do_bench_kernel_durations(
     second session would cancel its trace), the ranks of a process group time
     in lockstep, or the flush's trace footprint could not be learned (another
     tool holds the activity API; then for every later window of the process
-    alike). A trace that does not split into the flushed calls, or holds no
-    settled call, reads infinite (the candidate's window cannot win); without
-    ``unreadable_reads_infinite`` it raises ``KernelTraceUnreadable`` (a window
-    of a search that reads its candidates from the trace: no reading, rather
-    than one on another scale or one that drops a member re-timed)."""
+    alike). A trace that does not split into the flushed calls, holds no
+    settled call, holds a call that ended inside its work's tail
+    (``_TraceCallUnreadable``), or reads zero or less behind a sequence's work
+    (its settled samples' median, or the statistic it is read by, is zero or
+    less), reads infinite (the candidate's window cannot win); without
+    ``unreadable_reads_infinite`` it raises
+    ``KernelTraceUnreadable`` (a window of a search that reads its candidates
+    from the trace: no reading, rather than one on another scale or one that
+    drops a member re-timed)."""
     from triton.testing import _summarize_statistics
 
     if not _kernel_timer_preconditions(process_group_name):
@@ -2445,6 +2464,30 @@ def _do_bench_kernel_durations(
             f"could not split {len(events)} trace events into {calls} flushed calls"
         )
 
+    def reading(readings: list[float]) -> float | tuple[float, ...]:
+        # Behind a sequence's work a call may read zero or less
+        # (``_kernel_trace_samples``). A window whose samples' median is zero
+        # or less adds nothing beyond the work's spread that the trace can
+        # tell, and neither does one read by a statistic that comes out zero
+        # or less (a mean, a minimum or a low quantile over a lopsided
+        # spread): such a reading would rank as the fastest. A window read
+        # as all its samples keeps them, signs included.
+        summary = summarized(readings)
+        if not work_events:
+            return summary
+        if quantiles is None and return_mode == "all":
+            statistic: Sequence[float] = ()
+        elif isinstance(summary, (list, tuple)):
+            statistic = summary
+        else:
+            statistic = (summary,)
+        if statistics.median(readings) <= 0 or any(value <= 0 for value in statistic):
+            below = sum(1 for ms in readings if ms <= 0)
+            return unreadable(
+                f"read zero or less behind its work ({below} of {len(readings)} calls)"
+            )
+        return summary
+
     if fixed_repetitions is None:
         # Flushed calls size the windows with the flush, which every warmup
         # and timed iteration runs too; a first call longer than both
@@ -2465,12 +2508,15 @@ def _do_bench_kernel_durations(
 
         first_events = _cuda_kernel_events(probe) if probe_long_kernel else None
         if first_events is not None and start.elapsed_time(end) >= max(warmup, rep):
-            first_samples = _kernel_trace_samples(
-                first_events, 1, per_flush, work_events, alone_runs
-            )
+            try:
+                first_samples = _kernel_trace_samples(
+                    first_events, 1, per_flush, work_events, alone_runs
+                )
+            except _TraceCallUnreadable as error:
+                return unreadable(str(error))
             if first_samples is None:
                 return unsplit(first_events, 1)
-            return summarized([ms for _start, ms in first_samples])
+            return reading([ms for _start, ms in first_samples])
         # one call after a profiling session reads up to 3x long
         calls(_KERNEL_TIMER_ESTIMATE_CALLS)
         estimate_ms = float(start.elapsed_time(end)) / _KERNEL_TIMER_ESTIMATE_CALLS
@@ -2500,16 +2546,19 @@ def _do_bench_kernel_durations(
             di.synchronize()
 
         events = _cuda_kernel_events(timed)
-        traced = _kernel_trace_samples(
-            events, traced_calls, per_flush, work_events, alone_runs
-        )
+        try:
+            traced = _kernel_trace_samples(
+                events, traced_calls, per_flush, work_events, alone_runs
+            )
+        except _TraceCallUnreadable as error:
+            return unreadable(str(error))
         if traced is None:
             return unsplit(events, traced_calls)
         # integer nanoseconds: a float sum would round the epoch clock
         settled = traced[0][0] + round(settle_ms * 1e6)
         samples = [ms for began, ms in traced if began >= settled][:n_repeat]
         if len(samples) * 2 >= n_repeat:
-            return summarized(samples)
+            return reading(samples)
         if session == 0:
             first_settled = samples
         period_ms = max(
@@ -2524,14 +2573,16 @@ def _do_bench_kernel_durations(
     # still readings of the same window.
     readings = samples or first_settled
     if readings:
-        return summarized(readings)
+        return reading(readings)
     return unreadable("traced no settled call")
 
 
 class KernelTraceUnreadable(RuntimeError):
     """A window that a search asked to be timed from the CUDA activity trace
-    gave no reading: its trace did not split into the window's calls or held
-    no settled call, or the benchmark worker cannot trace any more
+    gave no reading: its trace did not split into the window's calls, held
+    no settled call, held a call that ended inside its work's tail
+    (``_TraceCallUnreadable``) or read zero or less behind a sequence's work,
+    or the benchmark worker cannot trace any more
     (``BenchmarkJob``). The window is not timed with CUDA events instead, whose
     readings sit 4-5 us above the trace's on a B200: the search that asked
     compares the reading with trace readings. The benchmark worker's job
