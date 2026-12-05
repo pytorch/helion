@@ -11891,6 +11891,15 @@ def _reversed_root_loop_orders(env: CompileEnvironment) -> list[object] | None:
     return _seq_config_list(spec.loop_orders, overrides)
 
 
+def _tile_layout(seed: Config) -> tuple[str, ...]:
+    """The keys of a pointwise seed that fix its tile's layout: its tiles,
+    threads, loop order and flattening."""
+    return tuple(
+        repr(seed.config.get(key))
+        for key in ("block_sizes", "num_threads", "loop_orders", "flatten_loops")
+    )
+
+
 class CutePointwiseVecHeuristic(AutotunerHeuristic):
     """Seed config for PURE pointwise kernels (add, gelu, cast, ...).
 
@@ -12505,8 +12514,21 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 seeds.append(Config.from_dict(packet))
         seeds.extend(cls._wide_row_packet_seeds(env, fact, candidates, vec_block))
         seeds.extend(cls._broadcast_hoist_seeds(env, fact, candidates, vec_block))
-        if flatten and narrow:
-            seeds.extend(cls._row_tile_seeds(env, fact, candidates, vec_block, primary))
+        packet_tiles = cls._packet_tile_seeds(
+            env, device_ir, fact, candidates, vec_block
+        )
+        if narrow:
+            row_tiles = cls._row_tile_seeds(
+                env, fact, candidates, vec_block, primary, flattened=flatten
+            )
+            if not flatten:
+                # A packet tile below with the same layout already holds the
+                # tile (with a y of 8, its rows on y walked in the same order).
+                layouts = {_tile_layout(seed) for seed in packet_tiles}
+                row_tiles = [
+                    seed for seed in row_tiles if _tile_layout(seed) not in layouts
+                ]
+            seeds.extend(row_tiles)
         if spec.cute_proven_bounds_enabled:
             # Keep the complete existing family and its order. Add independent
             # true counterparts so ordinary cold search can compare the proof
@@ -12566,9 +12588,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 if not seed.config.get("cute_rng_packet", False)
             )
         # Last, so the families above keep their seeds and their order.
-        seeds.extend(
-            cls._packet_tile_seeds(env, device_ir, fact, candidates, vec_block)
-        )
+        seeds.extend(packet_tiles)
         return seeds
 
     # N-D packet tile seed: the bytes of a lane's packet and the threads per
@@ -12990,6 +13010,8 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         candidates: list[int],
         vec_block: int,
         primary: Config,
+        *,
+        flattened: bool,
     ) -> list[Config]:
         """One tile per row of a contiguous axis too narrow for the CTA.
 
@@ -13016,6 +13038,30 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         search's block sizes (its CTAs exceed the grid budget), so the
         search reaches them only through this seed; its tiles of 16 rows
         ran 100-123 us.
+
+        A primary that keeps the tile axes (``flattened`` False: the group
+        reads its tile indices, or has no flatten group) tiles the contiguous
+        axis alone, so a narrow axis leaves its CTA a few threads: a Swin
+        window shift over ``[57344, 7, 128]`` bf16 (better-benchmark's
+        var_mean_a4aad49412c5_2038fe94) got CTAs of 16 threads, one packet
+        each.  There the row tile fills the CTA from the outer axes for a row
+        whose tile takes fewer packets than a warp has threads, the rows the
+        primary's CTA leaves part of its warp idle on: no flat offset is
+        decoded, so a
+        power-of-two row and a row of fewer than ``ROW_TILE_MIN_LANES`` lanes
+        take it too, and the rows go to the innermost outer axis whose
+        extent they divide (a 7-wide one would leave an eighth of the CTA
+        masked off), else to the one the flattened case takes, and the tile
+        walks its contiguous axis fastest (its lanes on thread x).  A row
+        whose tile takes a warp of packets or more gets none: the primary's
+        CTA fills its
+        warps, and its rows per CTA are the search's to tune: planted there
+        anyway, the 128-thread tile pulled searches into slower landings (the
+        same window shift at 256 channels, 32 packets a row, and kernels of
+        32 to 64 packets a row such as better-benchmark's
+        sum_20ba1158c4b0_ee4b9eab and var_mean_5ec2187b5869_3b387564).
+        ``_tile_seed_configs`` plants no row tile a packet tile of the same
+        layout holds.
         """
         spec = env.config_spec
         layout = cls._packet_layout(
@@ -13028,22 +13074,30 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         lanes = row_tile // vec
         if (
             # A power-of-two row splits a flat offset with shifts and masks.
-            row_tile == inner
+            (flattened and row_tile == inner)
             or row_tile - inner > row_tile * cls.ROW_TILE_MASKED_FRACTION
-            or lanes < cls.ROW_TILE_MIN_LANES
+            or (flattened and lanes < cls.ROW_TILE_MIN_LANES)
             or not fragments[vec_block].low <= row_tile <= fragments[vec_block].high
         ):
+            return []
+        if not flattened and lanes >= WARP_THREADS:
+            # A row whose tile takes a warp of packets or more: the primary's
+            # CTA fills its warps.
             return []
         # A row narrower than the primary's CTA of packets spans fewer than
         # ``NT`` lanes, a power of two: at most ``ROW_TILE_THREADS``.
         rows = cls.ROW_TILE_THREADS // lanes
+        fitting = [
+            axis for axis in reversed(candidates[:-1]) if rows <= fragments[axis].high
+        ]
         outer = next(
             (
                 axis
-                for axis in reversed(candidates[:-1])
-                if rows <= fragments[axis].high
+                for axis in fitting
+                if not flattened
+                and spec.block_sizes.block_id_lookup(axis).size_hint % rows == 0
             ),
-            None,
+            fitting[0] if fitting else None,
         )
         if outer is None:
             return []
@@ -13065,6 +13119,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             values["load_eviction_policies"] = deepcopy(evictions)
         if spec.cute_pair_lane_math_sites:
             values["cute_pair_lane_math"] = True
+        if not flattened and (orders := _reversed_root_loop_orders(env)) is not None:
+            # Several rows share the CTA: walk the contiguous axis fastest, so
+            # that its lanes are thread x and a warp reads whole rows (the
+            # identity order puts the rows on thread x: a warp then reads 64
+            # bytes of each of 8 rows), as the packet tiles above do.
+            values["loop_orders"] = orders
         return [Config(**values)]
 
     # Wide row packets: bytes per lane load, lanes across the contiguous axis,

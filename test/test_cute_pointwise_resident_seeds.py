@@ -271,6 +271,111 @@ def test_narrow_rows_seed_a_whole_row_tile(width: int, seeded: bool) -> None:
     assert "_cute_exp_f32x2_parts(" in code
 
 
+def _rolled_windows(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A window shift: out's [z, y] row is x's row ((z + 3) % Z) * Y + y, a row
+    index that reads tile_z.index and tile_y.index (Swin's window roll)."""
+    z_size, y_size = out.size(0), out.size(1)
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        rows = ((tile_z.index[:, None] + 3) % z_size) * y_size + tile_y.index[None, :]
+        out[tile_z, tile_y, tile_x] = x[rows, tile_x] * 2
+    return out
+
+
+def test_narrow_tiles_kept_whole_seed_a_cta_of_rows() -> None:
+    """A kernel that reads its tile indices keeps its tile axes, which the
+    pointwise seed then sizes to the 128-wide contiguous axis alone: 16
+    threads per CTA.  The row tile fills a 128-thread CTA with eight rows of
+    16 packets, from the innermost outer axis whose extent eight divides (z,
+    past a y of 7, which would leave an eighth of the CTA masked off), and
+    walks the contiguous axis fastest: its 16 lanes are thread x, so a warp
+    reads two whole rows."""
+    bound = _bind(
+        _rolled_windows,
+        torch.empty((64 * 7, 128), dtype=torch.bfloat16),
+        torch.empty((64, 7, 128), dtype=torch.bfloat16),
+    )
+    seeds = bound.config_spec.compiler_seed_configs
+    assert _geometry(seeds[0]) == ((1, 1, 128), (0, 0, 16))
+    assert not any(cast("list[bool]", seeds[0].config.get("flatten_loops", [])))
+    rows = [s for s in seeds if _geometry(s) == ((8, 1, 128), (8, 1, 16))]
+    # The seed and its proven-bounds counterpart.
+    assert sorted(bool(s.config.get("cute_proven_bounds")) for s in rows) == [
+        False,
+        True,
+    ]
+    for seed in rows:
+        assert seed.config["cute_vector_widths"] == [1, 1, 8]
+        assert seed.config["loop_orders"] == [[2, 1, 0]]
+        bound.config_spec.normalized_config(seed)
+    code = bound.to_code(rows[0])
+    assert code.count("ir.VectorType.get([8], cutlass.Uint16.mlir_type)") >= 1
+    assert "block=(16, 8, 1)" in code
+
+
+def _rolled_partition(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """Swin's shifted window partition: out's row (z, y) is x's row ((z + 3)
+    % Z, y), scaled per channel, stored at the window's position ((z % 4) *
+    Z / 4 + z // 4, y): a store into another layout, which no packet tile
+    seed plants."""
+    rows_total, channels = x.shape
+    z_size = rows_total // 7
+    for tile_z, tile_y, tile_x in hl.tile([z_size, 7, channels]):
+        z = tile_z.index[:, None]
+        rows = ((z + 3) % z_size) * 7 + tile_y.index[None, :]
+        dest = ((z % 4) * (z_size // 4) + z // 4) * 7 + tile_y.index[None, :]
+        scaled = x[rows, tile_x].to(torch.float32) * w[tile_x].to(torch.float32)
+        out[dest, tile_x] = scaled.to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("channels", "planted"), [(128, True), (256, False), (512, False)]
+)
+def test_a_cta_of_rows_only_where_a_row_leaves_its_warp_idle(
+    channels: int, planted: bool
+) -> None:
+    """At 128 channels a row is 16 packets of eight, half a warp: the row tile
+    puts eight rows in a 128-thread CTA.  At 256 a row is 32 packets, a whole
+    warp (at 512 two): the primary's CTA fills its warps, and no CTA of rows
+    is planted."""
+    bound = _bind(
+        _rolled_partition,
+        torch.empty((448 * 7, channels), dtype=torch.bfloat16),
+        torch.empty(channels, dtype=torch.bfloat16),
+        torch.empty((448 * 7, channels), dtype=torch.bfloat16),
+    )
+    seeds = bound.config_spec.compiler_seed_configs
+    lanes = channels // 8
+    assert _geometry(seeds[0]) == ((1, 1, channels), (0, 0, lanes))
+    rows = [
+        s
+        for s in seeds
+        if _geometry(s) == ((128 // lanes, 1, channels), (128 // lanes, 1, lanes))
+    ]
+    assert bool(rows) == planted
+
+
+def test_a_row_tile_another_family_plants_is_not_planted_twice() -> None:
+    """With a y of 8 the rows go to y, whose tile of 8 rows of 16 packets
+    the packet tile family already plants, its lanes on thread x too: the
+    row tile adds no second copy of it."""
+    bound = _bind(
+        _rolled_windows,
+        torch.empty((64 * 8, 128), dtype=torch.bfloat16),
+        torch.empty((64, 8, 128), dtype=torch.bfloat16),
+    )
+    tiles = [
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if _geometry(s) == ((1, 8, 128), (1, 8, 16))
+    ]
+    # Only the packet tile family's, which carries its guarded lanes.
+    assert tiles
+    assert all(s.config.get("cute_guarded_lanes") for s in tiles)
+
+
 @pytest.mark.parametrize(
     ("queries", "geometry"),
     [(64, ((1, 2, 512), (1, 2, 64))), (1, ((2, 1, 512), (2, 1, 64)))],
