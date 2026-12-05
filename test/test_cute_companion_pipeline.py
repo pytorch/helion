@@ -4110,7 +4110,10 @@ def test_consumer_without_a_grouped_worklist_is_declined() -> None:
     bound = _bind(_kernel(_copy_scale_fn), (dense, torch.empty_like(dense)))
     state = companion_state_of(bound.config_spec)
     assert state is not None and state.roots is None
-    assert state.declined == "the consumer is not a grouped tcgen05 worklist"
+    assert state.declined == (
+        "the consumer is neither a grouped tcgen05 worklist nor a batched "
+        "MXFP8 contraction"
+    )
     assert bound.config_spec.cross_loop_pipeline is not None
     assert bound.config_spec.cross_loop_pipeline.choices == ("barrier",)
     # The facts name every tensor the consumer reads of a mover.

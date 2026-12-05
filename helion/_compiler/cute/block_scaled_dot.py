@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
+    from ..host_function import HostFunction
 
 # Capability marker. Kernels outside this repository read it by module and
 # name before they write a body in the form this module recognizes, and take
@@ -421,6 +422,50 @@ def expose_scaled_dot(device_ir: DeviceIR) -> bool:
     )
     spec.tcgen05.gate_window = program.window if program is not None else 0
     return True
+
+
+def batched_dot_row_operand(host: HostFunction) -> str | None:
+    """The host name of the tensor the exposed contraction loads its row
+    operand from, as the dependency analysis names the tensor of an access;
+    None where the kernel is not one contraction or the tensor has no name."""
+    device_ir = host.device_ir
+    if len(device_ir.root_ids) != 1:
+        return None
+    dots = device_ir.graphs[device_ir.root_ids[0]].graph.find_nodes(
+        op="call_function", target=dot_scaled
+    )
+    loaded = _row_major(dots[0].args[0]) if len(dots) == 1 else None
+    if loaded is None:
+        return None
+    fake = loaded[0].args[0].meta["val"]  # pyrefly: ignore [missing-attribute]
+    # An SSA copy stands for its source; an ambiguous join has no name.
+    tensor = host.compiler_state.ssa_source(fake)
+    origin = None if tensor is None else host.tensor_to_origin.get(tensor)
+    return None if origin is None else origin.root_rw_name()
+
+
+def row_operand_base_is_aligned(
+    env: CompileEnvironment, host: HostFunction, name: str | None
+) -> bool:
+    """Whether the binding's key holds the tensor ``host`` names ``name``
+    (``batched_dot_row_operand``) to a base at a 16-byte boundary: the
+    pointer residue of the argument that owns it, which the key of every
+    CuTe binding records for an input of a packet dtype
+    (``register_persistent_vec_alignment_specializations``), so a call
+    whose operand starts elsewhere is another binding. Read as a seed
+    heuristic reads it, ahead of the binding's snapshot of the residues
+    (``base_aligned_for_seed``). False where no such fact is at hand (an
+    operand no single argument owns, an outer trace's placeholder)."""
+    from .flat_gather_lane import base_aligned_for_seed
+
+    tensors = [
+        tensor
+        for tensor, origin in host.tensor_to_origin.items()
+        if origin.root_rw_name() == name
+    ]
+    return bool(tensors) and all(
+        base_aligned_for_seed(env, tensor, 16) for tensor in tensors
+    )
 
 
 def batched_dot_shape(

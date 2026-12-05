@@ -92,6 +92,11 @@ def preparation_source(plan: Mapping[str, object]) -> str:
         # The device offset of the first row (``block_scaled_row_base``).
         scale_args += ", row_base: cute.Tensor"
         scale_call += ", row_base=(row_base,)"
+    if "companion" in plan:
+        # The launch state, then the arguments of the producer the launch
+        # runs on companion warps (``companion_block_scaled.py``).
+        scale_args += ", companion: tuple"
+        scale_call += ", companion=companion"
     if plan.get("fused") is not None:
         # E4M3 rows and E8M0 atoms need no transform: the batched MXFP8
         # consumer reads both sources as they are (``direct_entry``).
@@ -342,6 +347,15 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
     from .block_scaled_runtime import Sm100BlockScaledGemm
 
     source = preparation_source(plan)
+    companion = None
+    if "companion" in plan:
+        from torch._inductor.codecache import PyCodeCache
+
+        joined = cast("Mapping[str, object]", plan["companion"])
+        companion = (
+            cast("int", joined["warps"]),
+            PyCodeCache.load(cast("str", joined["module"])),
+        )
 
     def consumer() -> Sm100BlockScaledGemm:
         return Sm100BlockScaledGemm(
@@ -401,6 +415,7 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
                 if "row_base_index" in plan
                 else None
             ),
+            companion=companion,
         )
 
     namespace: dict[str, Any] = {

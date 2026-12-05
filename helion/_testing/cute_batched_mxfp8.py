@@ -437,6 +437,255 @@ def quant_rows(
     return out
 
 
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    fast_math=False,
+    cute_exact_division=True,
+)
+def gathered_mxfp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    edges: torch.Tensor,
+    ptrs: torch.Tensor,
+    row_like: torch.Tensor,
+) -> torch.Tensor:
+    """``batched_mxfp8`` ("plain") behind the mover of its row operand: the
+    first loop copies every row of ``a`` inside its batch's count from the
+    address ``ptrs`` holds for it, four bytes a word (a zero address clears
+    the row), and the second contracts the rows.  Two roots one launch can
+    run (``cross_loop_pipeline="companion"``)."""
+    batches, rows, k = a.shape
+    groups = k // 32
+    out = torch.empty((batches, rows, b.size(1)), dtype=torch.bfloat16, device=a.device)
+    words = a.view(torch.int32)
+    flat = words.view(batches * rows, k // 4)
+    for r, lane in hl.tile([batches * rows, k // 4], block_size=[1, None]):
+        row = r.begin
+        source_batch = row // rows
+        moved = row % rows < edges[source_batch + 1] - edges[source_batch]
+        address = hl.load(ptrs, [row], extra_mask=moved)
+        source = hl.stacktensor_like(row_like, address.to(torch.uint64))
+        word = hl.load(source, [lane], extra_mask=moved & (address != 0))
+        hl.store(flat, [row, lane], word, extra_mask=moved)
+    hl.barrier()
+    for batch, m, n in hl.tile((batches, rows, b.size(1)), block_size=(1, None, None)):
+        e = batch.begin
+        g = hl.arange(groups)
+        left = sa[e, _offset(m.index[:, None], g[None, :], groups)]
+        right = sb[e, _offset(n.index[:, None], g[None, :], groups)]
+        acc = hl.dot_scaled(a[e, m, :], left, "e4m3", b[e, n, :].T, right, "e4m3")
+        live = (m.index < edges[e + 1] - edges[e])[:, None]
+        hl.store(out, [e, m, n], acc.to(torch.bfloat16), extra_mask=live)
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    fast_math=False,
+    cute_exact_division=True,
+)
+def gathered_mxfp8_gate(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    edges: torch.Tensor,
+    ptrs: torch.Tensor,
+    row_like: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``gathered_mxfp8`` with the "glu8_mx" epilogue of ``batched_mxfp8``:
+    the gate quantized again, its bytes and the atoms of its codes in the
+    two results."""
+    batches, rows, k = a.shape
+    groups = k // 32
+    columns = b.size(1)
+    out = torch.empty(
+        (batches, rows, columns // 2), dtype=torch.float8_e4m3fn, device=a.device
+    )
+    # ``atom_bytes(rows, columns // 64)``, as arithmetic a prelude may hold.
+    atoms = ((rows + 127) // 128) * 128 * ((columns // 64 + 3) // 4) * 4
+    scales = torch.empty((batches, atoms), dtype=torch.uint8, device=a.device)
+    words = a.view(torch.int32)
+    flat = words.view(batches * rows, k // 4)
+    for r, lane in hl.tile([batches * rows, k // 4], block_size=[1, None]):
+        row = r.begin
+        source_batch = row // rows
+        moved = row % rows < edges[source_batch + 1] - edges[source_batch]
+        address = hl.load(ptrs, [row], extra_mask=moved)
+        source = hl.stacktensor_like(row_like, address.to(torch.uint64))
+        word = hl.load(source, [lane], extra_mask=moved & (address != 0))
+        hl.store(flat, [row, lane], word, extra_mask=moved)
+    hl.barrier()
+    for batch, m, n in hl.tile((batches, rows, columns), block_size=(1, None, None)):
+        e = batch.begin
+        g = hl.arange(groups)
+        left = sa[e, _offset(m.index[:, None], g[None, :], groups)]
+        right = sb[e, _offset(n.index[:, None], g[None, :], groups)]
+        acc = hl.dot_scaled(a[e, m, :], left, "e4m3", b[e, n, :].T, right, "e4m3")
+        live = (m.index < edges[e + 1] - edges[e])[:, None]
+        value = acc.to(torch.bfloat16)
+        pairs = value.reshape(m.block_size, n.block_size // 16, 2, 8)
+        x, y = hl.split(pairs.permute(0, 1, 3, 2))
+        x = x.reshape(m.block_size, n.block_size // 2).float()
+        y = y.reshape(m.block_size, n.block_size // 2).float()
+        gate = paired_gate("glu8_mx", x, y)
+        col = n.begin // 2 + hl.arange(n.block_size // 2)
+        windows = n.block_size // 64
+        payload, code = quant_mx_group(gate.reshape(m.block_size * windows, 32))
+        hl.store(
+            out,
+            [e, m, col],
+            payload.reshape(m.block_size, n.block_size // 2),
+            extra_mask=live,
+        )
+        window = n.begin // 64 + hl.arange(windows)
+        address = _offset(m.index[:, None], window[None, :], columns // 64)
+        hl.store(
+            scales,
+            [e, address],
+            code.reshape(m.block_size, windows),
+            extra_mask=live,
+        )
+    return out, scales
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    fast_math=False,
+    cute_exact_division=True,
+)
+def moved_mxfp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    edges: torch.Tensor,
+    source: torch.Tensor,
+    extra: torch.Tensor,
+    saved: torch.Tensor,
+) -> torch.Tensor:
+    """``batched_mxfp8`` ("plain") behind two movers over the rows of its
+    batch: the rows of its row operand, word by word from ``source``, and the
+    rows of ``extra``, saved, which the contraction does not read.  Three
+    roots one launch can run (``cross_loop_pipeline="companion"``): a
+    companion warp runs both movers' tasks of a row."""
+    batches, rows, k = a.shape
+    groups = k // 32
+    out = torch.empty((batches, rows, b.size(1)), dtype=torch.bfloat16, device=a.device)
+    words = a.view(torch.int32)
+    flat = words.view(batches * rows, k // 4)
+    for r, lane in hl.tile([batches * rows, k // 4], block_size=[1, None]):
+        row = r.begin
+        hl.store(flat, [row, lane], hl.load(source, [row, lane]))
+    for r, lane in hl.tile([batches * rows, extra.size(1)], block_size=[1, None]):
+        row = r.begin
+        hl.store(saved, [row, lane], hl.load(extra, [row, lane]))
+    hl.barrier()
+    for batch, m, n in hl.tile((batches, rows, b.size(1)), block_size=(1, None, None)):
+        e = batch.begin
+        g = hl.arange(groups)
+        left = sa[e, _offset(m.index[:, None], g[None, :], groups)]
+        right = sb[e, _offset(n.index[:, None], g[None, :], groups)]
+        acc = hl.dot_scaled(a[e, m, :], left, "e4m3", b[e, n, :].T, right, "e4m3")
+        live = (m.index < edges[e + 1] - edges[e])[:, None]
+        hl.store(out, [e, m, n], acc.to(torch.bfloat16), extra_mask=live)
+    return out
+
+
+def moved_mxfp8_config(
+    words: int, extra: int, *, warps: int = 2, chunk: int = 4, **overrides: object
+) -> helion.Config:
+    """``moved_mxfp8`` as one launch: both movers a warp per row (rows of
+    ``words`` and of ``extra`` words) on ``warps`` companion warps of the
+    contraction's CTAs, and ``batched_mxfp8_config`` for the rest."""
+    return helion.Config(
+        cross_loop_pipeline="companion",
+        cute_companion_warps=warps,
+        cute_companion_chunk=chunk,
+        cute_companion_configs=[
+            {"block_sizes": [words], "num_threads": [32]},
+            {"block_sizes": [extra], "num_threads": [32]},
+            dict(batched_mxfp8_config(**overrides).config),
+        ],
+    )
+
+
+def moved_mxfp8_operands(
+    device: torch.device | str,
+    *,
+    e: int = 3,
+    m: int = 128,
+    k: int = 512,
+    columns: int = 128,
+    extra: int = 32,
+) -> tuple:
+    """Uninitialized operands of ``moved_mxfp8`` in its argument order."""
+    a, b, sa, sb, _, edges, _ = batched_mxfp8_operands(
+        device, e=e, m=m, k=k, columns=columns
+    )
+    source = torch.empty(e * m, k // 4, dtype=torch.int32, device=device)
+    rows = torch.empty(e * m, extra, dtype=torch.int32, device=device)
+    return a, b, sa, sb, edges, source, rows, torch.empty_like(rows)
+
+
+def gathered_mxfp8_config(
+    words: int, *, warps: int = 2, chunk: int = 4, rows: int = 1, **overrides: object
+) -> helion.Config:
+    """``gathered_mxfp8`` as one launch: the mover of rows of ``words`` words
+    on ``warps`` companion warps of the contraction's CTAs, a warp per row
+    with sixteen-byte packets, and ``batched_mxfp8_config`` for the rest.
+    With ``rows`` above one a warp keeps that many rows of its ticket in
+    flight; the mover then proves its bounds from the launch, which a task
+    of several rows needs."""
+    mover: dict[str, object] = {
+        "block_sizes": [1 << (words - 1).bit_length()],
+        "num_threads": [32],
+        "cute_vector_widths": [1, 4],
+        "cute_lane_layouts": ["blocked", "strided"],
+        "cute_pointer_packets": True,
+    }
+    if rows != 1:
+        mover["cute_proven_bounds"] = True
+    return helion.Config(
+        cross_loop_pipeline="companion",
+        cute_companion_warps=warps,
+        cute_companion_chunk=chunk,
+        cute_companion_rows=rows,
+        cute_companion_configs=[
+            mover,
+            dict(batched_mxfp8_config(**overrides).config),
+        ],
+    )
+
+
+def gathered_mxfp8_operands(
+    device: torch.device | str,
+    *,
+    e: int = 3,
+    m: int = 137,
+    k: int = 512,
+    columns: int = 128,
+    sources: int = 64,
+) -> tuple:
+    """Uninitialized operands of ``gathered_mxfp8`` in its argument order,
+    then the ``sources`` rows the pointers may name."""
+    a, b, sa, sb, _, edges, _ = batched_mxfp8_operands(
+        device, e=e, m=m, k=k, columns=columns
+    )
+    ptrs = torch.empty(e * m, dtype=torch.int64, device=device)
+    row_like = torch.empty(k // 4, dtype=torch.int32, device=device)
+    source = torch.empty(sources, k, dtype=torch.float8_e4m3fn, device=device)
+    return a, b, sa, sb, edges, ptrs, row_like, source
+
+
 def batched_mxfp8_config(**overrides: object) -> helion.Config:
     return helion.Config.from_dict(
         {

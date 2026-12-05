@@ -878,6 +878,7 @@ class Sm100BlockScaledGemm:
         pooled: bool = False,
         mixed_rows: bool = False,
         window_program: tuple | None = None,
+        companion: tuple[int, Any] | None = None,
         rows_first: bool = False,
     ) -> None:
         assert operand_format in ("nvfp4", "mxfp8")
@@ -1126,6 +1127,25 @@ class Sm100BlockScaledGemm:
         )
         self.epilogue_teams = epilogue_teams
         self.threads += 128 * (epilogue_teams - 1)
+        # ``cross_loop_pipeline="companion"``: the launch runs another loop of
+        # the kernel, a row mover that writes this consumer's row operand, on
+        # companion warps behind every other team (``companion_device.py``).
+        # ``companion`` is their count and the protocol's device functions:
+        # ``arrive(state)`` counts the CTA, ``role(state, *producer_args)`` is
+        # what a companion warp runs, and ``wait(state, first, end)`` holds
+        # the TMA warp until rows ``[first, end)`` of the operand, counted
+        # over the whole batch, are written. Every CTA of the grid arrives
+        # and runs the role, with or without a tile of its own: the protocol
+        # counts both per launch. One or two warps fit the half-used
+        # 128-thread group the register file is handed out by, so the
+        # consumer's own threads keep their registers.
+        self.consumer_threads = self.threads
+        self.companion: Any = None
+        if companion is not None:
+            warps, self.companion = companion
+            assert warps in (1, 2)
+            assert self.direct_mxfp8 and row_prefix_indices is not None and not pdl
+            self.threads += 32 * warps
         # Programmatic dependent launch: the preparation kernel triggers its
         # dependents at its start, so this kernel's prologue (barrier and
         # pipeline init, TMEM allocation, descriptor prefetch) overlaps the
@@ -1395,6 +1415,7 @@ class Sm100BlockScaledGemm:
         k_prefix: tuple = (),
         row_base: tuple = (),
         window_codes: tuple = (),
+        companion: tuple = (),
     ) -> None:
         """Batched MXFP8: consume dense E4M3 rows and E8M0 scale atoms directly.
 
@@ -1454,6 +1475,7 @@ class Sm100BlockScaledGemm:
             k_prefix,
             row_base,
             window_codes=window_codes,
+            companion=companion,
         )
 
     @cute.jit
@@ -1531,6 +1553,7 @@ class Sm100BlockScaledGemm:
         k_prefix: tuple = (),
         row_base: tuple = (),
         window_codes: tuple = (),
+        companion: tuple = (),
     ) -> None:
         assert (len(row_base) != 0) == (self.row_base is not None)
         mma = blackwell_helpers.make_blockscaled_trivial_tiled_mma(
@@ -1774,7 +1797,23 @@ class Sm100BlockScaledGemm:
         )
         # The batched consumer's operands follow in the kernel's parameter
         # order; a plan without them passes nothing in their place.
-        if cutlass.const_expr(len(row_base) != 0):
+        if cutlass.const_expr(len(companion) != 0):
+            # The launch state and the producer's arguments close the list:
+            # every parameter before them takes its place.
+            assert self.companion is not None
+            assert bounds is not None
+            assert len(k_prefix) == 0 and len(row_base) == 0
+            args = (
+                *args,
+                bounds,
+                output_scales,
+                placement,
+                window_codes,
+                k_prefix,
+                row_base,
+                companion,
+            )
+        elif cutlass.const_expr(len(row_base) != 0):
             # The last parameter: every one before it takes its place.
             assert len(placement) == 0
             assert len(window_codes) == 0
@@ -1852,7 +1891,14 @@ class Sm100BlockScaledGemm:
         window_codes: tuple = (),
         k_prefix: tuple = (),
         row_base: tuple = (),
+        companion: tuple = (),
     ) -> None:
+        if cutlass.const_expr(self.companion is not None):
+            # The CTA is counted before any thread of it can ask which launch
+            # this is: the sync orders the count ahead of every such read.
+            assert len(companion) != 0 and not self.pdl
+            self.companion.arrive(companion[0])
+            cute.arch.sync_threads()
         batch_index = None
         first_tile, tile_stride = None, None
         if cutlass.const_expr(self.balanced_workers):
@@ -1997,7 +2043,20 @@ class Sm100BlockScaledGemm:
                 row_origin=row_origin,
                 bounds=bounds if cutlass.const_expr(self.pooled) else None,
                 window_codes=window_codes,
+                companion=companion,
             )
+        elif cutlass.const_expr(self.companion is not None):
+            # A CTA without a tile still runs the producer on its companion
+            # warps: every CTA of the grid draws its claims.
+            self._companion_role(companion)
+
+    @cute.jit
+    def _companion_role(self, companion: tuple) -> None:
+        """The producer's tasks, on the warps behind the consumer's own."""
+        assert self.companion is not None
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if warp >= self.consumer_threads // 32:
+            self.companion.role(*companion)
 
     @cute.jit
     def _batch_work(self, bounds: cute.Tensor, k_prefix: tuple, batch: int) -> tuple:
@@ -2349,6 +2408,7 @@ class Sm100BlockScaledGemm:
         row_origin: cutlass.Int64 | None = None,
         bounds: cute.Tensor | None = None,
         window_codes: tuple = (),
+        companion: tuple = (),
     ) -> None:
         """Run this CTA's grid-stride tiles, from TMEM allocation to its release.
 
@@ -2374,6 +2434,10 @@ class Sm100BlockScaledGemm:
         those of the whole batch: each warp looks its tile's product, rows
         and multipliers up as it reaches the tile (``_pooled_tile``), and
         the product and the live rows of the epilogue are that tile's.
+
+        ``companion`` (the launch state, then the producer's arguments) runs
+        the producer of the row operand on this CTA's companion warps: the
+        TMA warp waits for the rows of each tile before it loads them.
         """
         if cutlass.const_expr(k_tiles is None):
             k_count = self.kp // self.bk
@@ -2856,10 +2920,12 @@ class Sm100BlockScaledGemm:
             ):
                 tile_a, tile_b, tile_sa, tile_sb = a_tma, b_tma, sa_tma, sb_tma
                 tile = tile_index
+                tile_product = batch_index
                 if cutlass.const_expr(bounds is not None):
                     assert bounds is not None
                     # The pool's tile: its product's operand and scale planes.
                     product, tile, _ = self._pooled_tile(pool, tile_index)
+                    tile_product = product
                     tile_a = cute.domain_offset((0, 0, product), a_tma)
                     tile_b = cute.domain_offset((0, 0, product), b_tma)
                     tile_sa = cute.domain_offset(
@@ -2869,6 +2935,19 @@ class Sm100BlockScaledGemm:
                         (0, 0, product * ((self.n + 127) // 128)), sb_tma
                     )
                 mi, ni = self._tile_position(tile, live_tiles)
+                if cutlass.const_expr(self.companion is not None):
+                    # The rows this CTA loads of the tile, counted over the
+                    # batch as the producer counts its tasks: a product's
+                    # rows end with its plane.
+                    assert tile_product is not None
+                    assert self.logical_m_per_cta == 128
+                    product_row = tile_product * self.m
+                    first_row = (mi * self.cluster_m + v) * 128
+                    self.companion.wait(
+                        companion[0],
+                        product_row + first_row,
+                        product_row + min(first_row + 128, self.m),
+                    )
                 if cutlass.const_expr(self.compact_m):
                     ga = cute.local_tile(
                         tile_a,
@@ -3087,7 +3166,9 @@ class Sm100BlockScaledGemm:
             # Extra epilogue teams follow the transform team.
             fold_warp = (
                 cutlass.Uint32(warp - 6) < cutlass.Uint32(self.transform_threads // 32)
-                if cutlass.const_expr(self.epilogue_teams > 1)
+                if cutlass.const_expr(
+                    self.epilogue_teams > 1 or self.companion is not None
+                )
                 else warp >= 6
             )
             if fold_warp:
@@ -3457,12 +3538,15 @@ class Sm100BlockScaledGemm:
         # A warp reads the accumulator rows of its index modulo four, so
         # inside a team the thread index below is that row: the drain code is
         # the first team's, on other column chunks.
-        first = self.threads // 32 - 4 * (self.epilogue_teams - 1)
+        first = self.consumer_threads // 32 - 4 * (self.epilogue_teams - 1)
         drain_warp = (
             cutlass.Uint32(warp - 4) >= cutlass.Uint32(first - 4)
             if cutlass.const_expr(self.epilogue_teams > 1)
             else warp < 4
         )
+        if cutlass.const_expr(self.epilogue_teams > 1 and self.companion is not None):
+            # The companion warps come after the last team.
+            drain_warp = drain_warp and warp < self.consumer_threads // 32
         team = (
             (max(warp - first, -4) + 4) // 4
             if cutlass.const_expr(self.epilogue_teams > 1)
@@ -4184,6 +4268,11 @@ class Sm100BlockScaledGemm:
                 # a later kernel publishes the rows. Order each writer's
                 # stores at system scope once, also for a partly live tile.
                 cute.arch.fence_acq_rel_sys()
+        if cutlass.const_expr(self.companion is not None):
+            # The companion warps had no part above. They depend on no tile
+            # of this CTA and its tiles on rows any CTA may write, so the
+            # role ends on its own; the block then meets as before.
+            self._companion_role(companion)
         cute.arch.sync_threads()
         if cutlass.const_expr(self.cluster_m == 2):
             cute.arch.cluster_arrive_relaxed()

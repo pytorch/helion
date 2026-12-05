@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 
 import torch
@@ -153,6 +154,60 @@ def companion_state(
     return state
 
 
+def argument_leaf(args: tuple[object, ...], path: tuple[object, ...]) -> object:
+    """The value of a call's ``args`` at ``path``: the position of a
+    parameter, then ``("attr", name)`` and ``("item", key)`` steps
+    (``_compiler.cute.companion_pipeline.ArgumentPath``).  None where the
+    call has no such value.  Each step reads as the binding's replay of an
+    input source does (``_replay_tensor_input_source``) and as a root's
+    wrapper does: an item by subscript, so a mapping that answers
+    ``[key]`` and ``get(key)`` differently gives the launch the value the
+    roots receive."""
+    index, *steps = path
+    assert isinstance(index, int)
+    value = args[index] if index < len(args) else None
+    for step in steps:
+        kind, key = cast("tuple[str, Any]", step)
+        if kind == "attr":
+            value = getattr(value, key, None) if value is not None else None
+        else:
+            sequence = (
+                isinstance(key, int)
+                and isinstance(value, (list, tuple))
+                and 0 <= key < len(value)
+            )
+            mapping = isinstance(value, dict) and key in value
+            value = cast("Any", value)[key] if sequence or mapping else None
+    return value
+
+
+_StorageSpan = tuple[torch.device, int, int]
+
+
+def _storage_span(value: object) -> _StorageSpan | None:
+    """The bytes of a tensor's whole storage, by address; None for a value
+    that is no tensor."""
+    if not isinstance(value, torch.Tensor):
+        return None
+    storage = value.untyped_storage()
+    start = int(storage.data_ptr())
+    return value.device, start, start + storage.nbytes()
+
+
+def _storages_overlap(left: _StorageSpan, right: _StorageSpan) -> bool:
+    """Whether two storages do not lie apart, as the binding's key asks
+    (``_tensor_storage_disjoint_matrix_signature``): the bytes of each
+    tensor's whole storage, by address.  A root's host code may place a
+    view anywhere in a storage (a strided view at an absolute offset), so
+    two tensors of one storage are not apart even where their own bytes
+    are; a tensor imported over another's memory has a storage of its own
+    over the same addresses."""
+    (device, first, end), (other_device, other_first, other_end) = left, right
+    if first == end or other_first == other_end or device != other_device:
+        return False
+    return not (end <= other_first or other_end <= first)
+
+
 def companion_launch(
     launcher: Callable[..., object],
     producer_hosts: Sequence[Callable[..., object]],
@@ -162,9 +217,41 @@ def companion_launch(
     warps: int,
     tasks: int,
     state_bytes: int,
+    apart: Sequence[tuple[tuple[object, ...], tuple[object, ...]]] | None = None,
 ) -> object:
     """Run the roots' host wrappers as one launch; return what the consumer's
-    wrapper returns (the kernel's result)."""
+    wrapper returns (the kernel's result).
+
+    ``apart``: the roots' orders were proved for the binding's tensors, by
+    the storage facts its dispatch guards hold for these pairs of arguments
+    (``CompanionFacts.apart``), and the compiled kernel called directly is
+    under no guard.  The launch then asks the call for the same facts,
+    before any root's host wrapper runs: the storages of each pair lie
+    apart (``_storages_overlap``), and each of its arguments is a tensor in
+    this call as it was in the binding's.  Arguments outside the pairs may
+    share memory, as they may under the guards."""
+    # Each argument once: a tensor is the member of several pairs.
+    spans: dict[tuple[object, ...], _StorageSpan | None] = {}
+    for paths in apart or ():
+        for path in paths:
+            if path not in spans:
+                spans[path] = _storage_span(argument_leaf(args, path))
+    for paths in apart or ():
+        left, right = (spans[path] for path in paths)
+        if left is None or right is None:
+            raise exc.BackendUnsupported(
+                "cute",
+                "companion pipeline: the call has no tensor where the joined "
+                "launch was compiled for one whose storage lies apart from "
+                "another argument's",
+            )
+        if _storages_overlap(left, right):
+            raise exc.BackendUnsupported(
+                "cute",
+                "companion pipeline: two tensor arguments of the call share "
+                "memory, and the joined launch was compiled for arguments "
+                "that lie apart",
+            )
     recorded: list[tuple[object, ...]] = []
 
     def record(
