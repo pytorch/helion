@@ -194,6 +194,10 @@ class _MetalKernel:
         # A phased launch's ticket counters are written, through atomics,
         # and their contents read only as the zeros each call starts from.
         counters = self._fn.__globals__.get(PHASE_STATE_GLOBAL)
+        # The phases that read and that store to each of its tensor arguments.
+        access: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = (
+            self._fn.__globals__.get(PHASE_ACCESS_GLOBAL, {})
+        )
         # A per-tile launch's counters are the kernel's own, kept for its
         # later launches (``metal_launcher.tile_counters``): a capture gets
         # zeros of its own, which nothing it does can carry back.
@@ -223,6 +227,7 @@ class _MetalKernel:
                     read=name in read and name != counters,
                     shares_storage=i in shared,
                     counters=name == counters,
+                    handed_on=_handed_on(*access.get(name, ((), ()))),
                 )
                 for i, (name, arg) in enumerate(zip(names, args, strict=True))
             ),
@@ -1064,6 +1069,13 @@ def _overlaps_itself(arg: object) -> bool:
             return True
         span = stride * size
     return False
+
+
+def _handed_on(reads: tuple[int, ...], writes: tuple[int, ...]) -> bool:
+    """Whether a phase writes a buffer before any phase reads it
+    (``MetalArgument.handed_on``): ``reads`` and ``writes`` are the phases
+    that read it and that store to it (``PHASE_ACCESS_GLOBAL``)."""
+    return bool(reads and writes) and min(writes) < min(reads)
 
 
 def _reject_coherent_views(body_stmts: list[ast.stmt], coherent: set[str]) -> None:
