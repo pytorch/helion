@@ -141,6 +141,12 @@ from ..pdl_release import CUTE_PDL_RELEASE_CHOICES
 from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
 from ..pdl_release import capture_policy_available
+from ..ragged_k_gemm_config import RAGGED_K_CONFIG_KEYS
+from ..ragged_k_gemm_config import RAGGED_K_KEY
+from ..ragged_k_gemm_config import finalize_ragged_k_config
+from ..ragged_k_gemm_config import normalize_ragged_k_config
+from ..ragged_k_gemm_config import ragged_k_facts_of
+from ..ragged_k_gemm_config import ragged_k_search_fields
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import WARP_THREADS
 from ..reduction_lanes import fit_reduction_threads
@@ -5157,6 +5163,10 @@ def _drop_inert_workspace_knobs(config: Config) -> None:
             SPLIT_K_PARTIALS_KEY,
         ):
             config.config.pop(key, None)
+    # Likewise the ragged-K grouped GEMM: seeded, never the plain default.
+    if config.config.get(RAGGED_K_KEY, False) is False:
+        for key in RAGGED_K_CONFIG_KEYS:
+            config.config.pop(key, None)
 
 
 def normalize_entry(
@@ -5321,6 +5331,12 @@ def normalize_knobs(
         atomic_epilogue_available=config_spec.cute_split_k_atomic_epilogue_available,
         partials_available=config_spec.cute_split_k_partials_available,
         tile_n_choices=workspace_tile_n_choices_of(config_spec),
+    )
+    normalize_ragged_k_config(
+        config,
+        facts=ragged_k_facts_of(config_spec),
+        fix_invalid=fix_invalid,
+        refusal=config_spec.cute_ragged_k_gemm_refusal,
     )
     normalize_grouped_rna_config(
         config,
@@ -6856,6 +6872,11 @@ def normalize_finalize(
     for key in CUTE_IMPLICIT_DEFAULT_KEYS - provided_keys - preserve_keys:
         config.pop(key, None)
 
+    finalize_ragged_k_config(
+        config,
+        facts=ragged_k_facts_of(config_spec),
+        fix_invalid=fix_invalid,
+    )
     validate_cluster_config(config_spec, config, fix_invalid=fix_invalid)
     normalize_cluster_finalizer(
         config,
@@ -7630,6 +7651,9 @@ def cute_flat_fields(
         # for plain tcgen05 GEMM stores alike; the latter has no
         # collective ``matmul_facts``, so the knobs live outside them.
         fields.update(workspace_search_fields(config_spec))
+        ragged_k = ragged_k_facts_of(config_spec)
+        if ragged_k is not None and ragged_k.offered:
+            fields.update(ragged_k_search_fields())
         if config_spec.matmul_facts:
             if (
                 config_spec.cute_grouped_rna_k_choices

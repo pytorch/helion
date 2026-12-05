@@ -506,6 +506,17 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             )
         return f"({rows}, arg{idx}_shape2), stride=({row_strides}, arg{idx}_stride2)"
 
+    # A physical operand that is a rank-1 buffer of rows: its descriptor
+    # view is built from the plan's static geometry (dynamic TensorMaps
+    # place it per group on device).
+    lhs_tma_flat = ctx.plan_optional_flat_matrix("lhs_tma_flat")
+    rhs_tma_flat = ctx.plan_optional_flat_matrix("rhs_tma_flat")
+    if (lhs_tma_flat is not None and lhs_tma_order is not None) or (
+        rhs_tma_flat is not None and rhs_tma_order is not None
+    ):
+        raise exc.BackendUnsupported(
+            "cute", "a tcgen05 operand view is either permuted or a flat matrix"
+        )
     rhs_rank3_grouped_nt = bool(plan.get("rhs_rank3_grouped_nt"))
     lhs_rank3_grouped_nt = bool(plan.get("lhs_rank3_grouped_nt"))
     shared_rhs = bool(plan.get("shared_rhs"))
@@ -671,6 +682,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or fixed_ab_tensormaps
             or swapped_nm
             or lhs_tma_order is not None
+            or lhs_tma_flat is not None
         )
         else f"arg{lhs_idx}"
     )
@@ -848,10 +860,18 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
     if rhs_tma_order is not None:
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
+    if lhs_tma_flat is not None:
+        ctx.append_flat_matrix_view(lhs_tma, lhs_idx, lhs_tma_flat)
+    if rhs_tma_flat is not None:
+        ctx.append_flat_matrix_view(rhs_tma, rhs_idx, rhs_tma_flat)
     lhs_tma_setup_lines = (
-        () if lhs_tma_order is not None or a_cp_async else lhs_tma_setup
+        ()
+        if lhs_tma_order is not None or lhs_tma_flat is not None or a_cp_async
+        else lhs_tma_setup
     )
-    rhs_tma_setup_lines = () if rhs_tma_order is not None else rhs_tma_setup
+    rhs_tma_setup_lines = (
+        () if rhs_tma_order is not None or rhs_tma_flat is not None else rhs_tma_setup
+    )
     ctx.body.extend(
         (
             (
@@ -935,6 +955,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             ),
         )
     )
+    if lhs_tma_flat is not None:
+        ctx.append_flat_matrix_coordinates(tma_tensor_a, lhs_tma_flat)
+    if rhs_tma_flat is not None:
+        ctx.append_flat_matrix_coordinates(tma_tensor_b, rhs_tma_flat)
     ctx.call_args.extend(kernel_args)
 
 

@@ -72,6 +72,7 @@ from ..._compiler.cute.tcgen05_constants import (
     TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
 )
 from ..._compiler.cute.tcgen05_constants import Tcgen05GroupedRuntimeTileField
+from ..._compiler.cute.tensormap_fetch_window import fetch_window_elements
 from ..triton.launcher import get_num_sm
 from .arg_signature import ArgSignature
 from .arg_signature import FastpathTensorGuard
@@ -2128,7 +2129,17 @@ def _validate_tcgen05_grouped_dynamic_ab_base_offsets(
     group that has rows and ``last_group`` the largest index of such a group
     among the weights' groups, of a schedule that the host builds; a device
     layout is not read here, its groups may start at any of the plan's rows
-    and be any of its groups, and the caller passes the last of each.
+    and be any of its groups, and the caller passes the last of each. A
+    ragged-K plan (``ragged_k_rows``) names no group here: its kernel forms
+    neither product, and the base of its maps is the same for every group
+    and lies in an operand's first row. Its launch passes the last row of
+    the left operand as ``last_start`` and the last row of the right
+    operand as ``last_group``. For an operand that is a matrix the product
+    asked about is then the start of that row, which the operands' own
+    check bounds more tightly (``_validate_tcgen05_ragged_k_operands``:
+    rows times the row stride below ``2**31``). A flat buffer has a
+    storage stride of one element: for it the product is the row's number,
+    and the buffer's pitch and elements are held by that check.
 
     Not asked, because the device forms no product for them: tables of
     direct pointers (each base is a 64-bit address that the host writes),
@@ -2745,6 +2756,175 @@ def _tcgen05_grouped_program_stores_output(plan: dict[str, object]) -> bool:
     return True
 
 
+def _tcgen05_ragged_k_window(
+    plan: dict[str, object], args: tuple[object, ...], key: str
+) -> tuple[torch.Tensor, int, int, int] | None:
+    """``(position tensor, index, pitch, elements)`` of an operand the plan
+    stores as rows of a flat buffer; ``None`` for a matrix operand.
+
+    The plan names the position vector's integer type: the kernel computes
+    the position in it, as the source does (a 32-bit product wraps, a
+    64-bit one does not), so a launch on a vector of the other width would
+    read other elements than the source.  The kernel loads the position at
+    the vector's own stride, so a view of every other element is taken as
+    it is."""
+    window = plan.get(key)
+    if window is None:
+        return None
+    if (
+        not isinstance(window, (list, tuple))
+        or len(window) != 5
+        or any(type(item) is not int for item in window[:4])
+        or window[4] not in ("torch.int32", "torch.int64")
+    ):
+        raise exc.BackendUnsupported("cute", f"invalid ragged-K window plan: {key}")
+    field_idx, index, pitch, elements, dtype = cast(
+        "tuple[int, int, int, int, str]", window
+    )
+    field = args[field_idx] if 0 <= field_idx < len(args) else None
+    if (
+        not isinstance(field, torch.Tensor)
+        or field.ndim != 1
+        or str(field.dtype) != dtype
+        or not 0 <= index < field.numel()
+        or pitch <= 0
+        or elements <= 0
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands in a flat buffer are positioned by a "
+            f"rank-1 {dtype.removeprefix('torch.')} vector, the type the "
+            "kernel was compiled to compute the position in",
+        )
+    return field, index, pitch, elements
+
+
+def _validate_tcgen05_ragged_k_operands(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+) -> None:
+    """The in-place operands of a ragged-K grouped GEMM (``ragged_k_rows`` on
+    the grouped plan: the rows each operand was bound with, left and right,
+    which are the rows of a matrix the kernel's descriptors cover): an
+    operand is a feature-contiguous ``[rows, features]`` matrix of rows at
+    least their features apart, as the bind admits it, whose rows the
+    per-group TensorMaps address as the K axis, or a contiguous rank-1
+    buffer holding such rows at a device-read position
+    (``ragged_k_{lhs,rhs}_window``: at least the elements the kernel was
+    compiled to stay inside, and a position vector of the integer type the
+    kernel computes the position in), and D is the dense ``[G * m, n]``
+    view of the output planes.  The three tensors have the element type the
+    kernel was compiled for (``ragged_k_dtype``): its MMA, staged tiles and
+    descriptors are of that type."""
+    lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
+    rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
+    output = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "ragged_k_d_idx", "D")
+    operand_rows = plan.get("ragged_k_rows")
+    if (
+        not isinstance(operand_rows, (list, tuple))
+        or len(operand_rows) != 2
+        or any(type(rows) is not int or rows < 1 for rows in operand_rows)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid ragged-K row plan")
+    groups = _plan_int_value(plan, "group_count")
+    m_total = _plan_int_value(plan, "m_size")
+    n = _plan_int_value(plan, "n_size")
+    lhs_window = _tcgen05_ragged_k_window(plan, args, "ragged_k_lhs_window")
+    rhs_window = _tcgen05_ragged_k_window(plan, args, "ragged_k_rhs_window")
+    if (
+        _tcgen05_plan_orientation(plan) != "nm"
+        or not bool(plan.get("dynamic_ab_tensormaps"))
+        or not bool(plan.get("dynamic_d_tensormap"))
+        or _tcgen05_grouped_dynamic_ab_tensormap_rank(plan) != 2
+        or not _tcgen05_grouped_device_split_sizes(plan)
+        or groups <= 0
+        or m_total % groups
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands require the device N,M worklist with "
+            "rank-2 dynamic A/B and D TensorMaps",
+        )
+    pitches = []
+    fits = lhs.dtype in (torch.float16, torch.bfloat16) and str(lhs.dtype) == plan.get(
+        "ragged_k_dtype"
+    )
+    for tensor, features, window, rows in (
+        (lhs, m_total // groups, lhs_window, operand_rows[0]),
+        (rhs, n, rhs_window, operand_rows[1]),
+    ):
+        if window is None:
+            fits = (
+                fits
+                and tensor.ndim == 2
+                and tensor.size(1) == features
+                and tensor.size(0) >= rows
+                and tensor.stride(1) == 1
+                # Separate rows, as the bind admits them.
+                and int(tensor.stride(0)) >= features
+                # The elements in front of the last row the kernel reads,
+                # at the row stride, are counted in 32 bits (the bind's
+                # bound).
+                and rows * int(tensor.stride(0)) < 1 << 31
+            )
+            pitches.append(int(tensor.stride(0)) if tensor.ndim == 2 else 0)
+        else:
+            _field, _index, pitch, elements = window
+            fits = (
+                fits
+                and tensor.ndim == 1
+                and tensor.stride(0) == 1
+                and features <= pitch < 1 << 31
+                and tensor.numel() >= elements >= features
+            )
+            pitches.append(pitch)
+    if (
+        not fits
+        or rhs.dtype != lhs.dtype
+        or output.dtype != lhs.dtype
+        or output.shape != (m_total, n)
+        or output.stride() != (n, 1)
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands must be feature-contiguous [rows, m] and "
+            "[rows, n] matrices of separate rows (or flat buffers of such rows) "
+            "with 32-bit row starts and a dense [G * m, n] output, in the "
+            "FP16/BF16 element type the kernel was compiled for",
+        )
+    if any(
+        int(tensor.data_ptr()) % 16 or int(stride) * tensor.element_size() % 16
+        for tensor, stride in zip((lhs, rhs, output), (*pitches, n), strict=True)
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands require 16-byte-aligned bases and row strides",
+        )
+    # A matrix's descriptor is built for the tensor of this launch and starts
+    # at its first element for every group.  One built for rows that span the
+    # device's fetch window reads inside that window behind the matrix's
+    # first element (``tensormap_fetch_window``; the span decides, not the
+    # elements held): a matrix of rows that lie apart may span the window and
+    # end before the window does, and is refused, as the bind refuses it.  A
+    # flat buffer's descriptor is the plan's own.
+    window_bytes = fetch_window_elements(lhs.element_size()) * lhs.element_size()
+    for name, tensor, features, window in (
+        ("A", lhs, m_total // groups, lhs_window),
+        ("B", rhs, n, rhs_window),
+    ):
+        if window is not None:
+            continue
+        stride, itemsize = int(tensor.stride(0)), tensor.element_size()
+        ends = ((tensor.size(0) - 1) * stride + features) * itemsize
+        if tensor.size(0) * stride * itemsize >= window_bytes > ends:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"ragged-K grouped operand {name} spans the device's fetch window "
+                f"of {window_bytes} bytes by the distance of its rows and ends "
+                f"{ends} bytes behind its first element",
+            )
+
+
 def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     plan: dict[str, object],
     args: tuple[object, ...],
@@ -2761,6 +2941,9 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     program store has no descriptor: the launch keeps the layout the plan
     records for it, behind the guard as without it
     (``_validate_tcgen05_grouped_program_tensors``)."""
+    if plan.get("ragged_k_rows") is not None:
+        _validate_tcgen05_ragged_k_operands(plan, args)
+        return
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     rank = _tcgen05_grouped_dynamic_ab_tensormap_rank(plan)
@@ -4358,13 +4541,22 @@ def _build_cute_schema_and_args(
             _validate_tcgen05_grouped_device_split_sizes(plan, layout)
             append_grouped_tensormap_workspace(plan, layout)
             # (a group of a device layout may start at any of the plan's rows
-            # and be any of its groups)
+            # and be any of its groups; a ragged-K plan's are the packed
+            # template's, and the base of its kernel's maps, the same for
+            # every group, lies in an operand's first row, from where the
+            # kernel reaches the operand's last one: the rows the plan names
+            # for each operand, left and right)
+            ragged_k_rows = cast("tuple[int, int] | None", plan.get("ragged_k_rows"))
             _validate_tcgen05_grouped_dynamic_ab_base_offsets(
                 cute_kernel,
                 plan,
                 args,
-                _plan_int_value(plan, "m_size") - 1,
-                _plan_int_value(plan, "group_count") - 1,
+                _plan_int_value(plan, "m_size") - 1
+                if ragged_k_rows is None
+                else ragged_k_rows[0] - 1,
+                _plan_int_value(plan, "group_count") - 1
+                if ragged_k_rows is None
+                else ragged_k_rows[1] - 1,
             )
             total_name = _plan_str_value(plan, "total_clusters_arg")
             schema.append(("wrapper_host_scalar", total_name, "int"))

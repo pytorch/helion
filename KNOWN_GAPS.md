@@ -443,6 +443,40 @@ these labelled lines.
   behind the view; `out[tile] = x[tile.index + 1]` reads that element.
   Reference mode does not follow: it stores the elements in range only, and
   a load returns the edge element.
+
+  CuTe also checks an index as the kernel's index type holds it, after the
+  arithmetic that made it. Under the default 32-bit index type a flat index
+  far outside a tensor wraps and can land on elements the tensor holds: the
+  load passes `index < size` and returns them. Reference mode forms the
+  index in the same type and reads the same elements.
+
+  ```python
+  for g, tm, tn in hl.tile([groups, m, n], block_size=[1, bm, bn]):
+      start = offsets[g.begin]
+      count = offsets[g.begin + 1] - start
+      base = (position[0] // 16) * 8
+      acc = hl.zeros([tm, tn], dtype=torch.float32)
+      for r in hl.tile(count, block_size=bk):
+          row = start + r.index
+          right = buffer[base + row[:, None] * n + tn.index[None, :]]
+          acc = torch.addmm(acc, lhs[row, tm].T, right)
+      out[g.begin, tm, tn] = acc.to(out.dtype)
+  ```
+
+  With `n` 256, a two-row `lhs`, a `buffer` of three rows whose first row
+  holds NaN, a `position` of zero and `offsets` `[2**24, 2**24 + 1, ...]`,
+  the group's one row is row 2**24. Its flat index `2**24 * 256` is
+  `2**32`, element 0 in 32 bits: the ordinary lowering reads the buffer's
+  first row there, beside zeros of `lhs` (a row index past a matrix is
+  checked as it is), and stores NaN. Reference mode wraps the same way,
+  reads that row beside the edge row of `lhs`, and stores NaN too.
+
+  Beside the gap, not part of it: CuTe's ragged-K grouped GEMM, where a
+  config selects it for this program (`cute_ragged_k_gemm=True`), names a
+  group's rows by their numbers. Row 2**24 is by its number a row of
+  neither operand, so the group has no row and its plane is zeros, where
+  the two readers above store NaN. That is the lowering's documented choice
+  for a row outside both operands; nothing of it is deferred here.
 - Since: on `main` when this entry was added.
 - Why deferred: a fix decides what an index out of range means in device
   code (eager PyTorch raises) and adds a mask or a check to every indexed
@@ -451,7 +485,105 @@ these labelled lines.
   in
   `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`;
   the placed worklist's rows in
-  `test/test_cute_grouped_row_placement.py::test_placed_rows_are_the_rows_of_the_source`.
+  `test/test_cute_grouped_row_placement.py::test_placed_rows_are_the_rows_of_the_source`;
+  the wrapped flat index in
+  `test/test_cute_ragged_k_gemm.py::test_a_row_reached_through_a_wrapped_index_is_no_row_of_a_group`
+  (the ordinary lowering's bound and the interpreted source, beside the
+  ragged-K lowering's statements) and, on the device,
+  `test_a_row_reached_through_a_wrapped_index_on_device` (the three
+  kernels).
+
+## non-boolean-extra-mask
+
+- Area: `hl.load` and `hl.store` with an `extra_mask` whose type is not
+  boolean: reference mode, Triton and CuTe.
+- What is wrong: the readers of one mask read it four ways, and the
+  docstrings of `hl.load` and `hl.store` do not say which type a mask has.
+  With `x` of shape (4, 3) and a mask of one value a row,
+
+      for g in hl.grid(4):
+          flag = keep[g]
+          for t in hl.tile(3):
+              out[g, t] = hl.load(x, [g, t], extra_mask=flag)
+
+  and the same loop with `hl.store(out, [g, t], x[g, t], extra_mask=flag)`:
+  - The reference load (`RefMode.EAGER`) joins the mask to its bounds masks
+    by `&` and hands the result to `torch.where`. An int64 mask raises
+    "where expected condition to be a boolean tensor". A uint8 mask is read
+    by its low bit, under a deprecation warning of torch: [2, 3, 1, 0]
+    loads rows 1 and 2. A float mask raises `NotImplementedError` in the
+    `&`.
+  - The reference store converts the mask (`extra_mask.to(torch.bool)`)
+    and reads its truth: an int64 mask [2, 3, 3, 3] stores all four rows,
+    [0, 1, 2, 3] rows 1 to 3.
+  - The Triton load joins the mask to the tile masks by `&` and reads the
+    low bit: under `TRITON_INTERPRET=1` an int64 mask [2, 3, 3, 3] zeros
+    row 0 and loads rows 1 to 3, and [0, 1, 2, 3] loads rows 1 and 3.
+  - The Triton store refuses the mask, under the same interpreter: "Mask
+    must have boolean scalar type".
+  - CuTe reads the mask's truth in both: the generated load is
+    `... .load() if flag and mask_1 else cutlass.Float32(0)`, and the
+    store stands under `if flag and mask_1:`.
+- Since: on `main` when this entry was added (each line above reproduced
+  on `6972d8c3b`, on a CPU).
+- Why deferred: which reading is the language's is a decision about public
+  behaviour. Any choice alters generated Triton code and the results of
+  programs that compile today, or what reference mode accepts, in
+  subsystems that the commit which added this entry does not touch.
+- Pinned by: none. `test_a_masked_load_keeps_the_ordinary_lowering` in
+  `test/test_cute_ragged_k_gemm.py` binds two kernels with an int64 mask
+  and renders them under CuTe, to show that a lowering declines a masked
+  load; it runs them neither in reference mode nor on a device.
+
+## cute-ragged-k-gemm-reads-a-cut-row-as-zeros
+
+- Area: CuTe backend, a config that names `cute_ragged_k_gemm=True` for a
+  per-group row contraction with an operand in a flat buffer whose rows a
+  position may cut (`ragged_k_gemm.window_can_cut_a_row`, a conservative
+  test: the position is no whole number of rows, the rows lie no power of
+  two elements apart, or the buffer ends inside a row's features; some
+  buffers that it names have no row that a position cuts). The autotuner
+  does not reach it: such a bind gets no seed, no coverage group and no
+  search field of the lowering, its default is the ordinary lowering, and
+  AOT tuning data collected on another shape of the kernel is not
+  measured, reused or exported there with the lowering. A buffer of whole
+  rows at a position in rows, and two matrix operands, do not reach it.
+- What is wrong: the key has a precondition, that every row of a group
+  lies whole in the buffer. A row of a group that the buffer's first or
+  last element cuts is read as zeros, where the source reads the elements
+  of the row that the buffer holds. With the right operand's rows of 256
+  elements in a buffer of 80 rows,
+
+      base = (position[0] // 16) * 8
+      for r in hl.tile(count, block_size=bk):
+          row = start + r.index
+          right = buffer[base + row[:, None] * n + tn.index[None, :]]
+          acc = torch.addmm(acc, lhs[row, tm].T, right)
+
+  a position of 16 (element 8) and a group of rows 78 and 79: the buffer
+  holds row 78 whole and 248 elements of row 79. The source's index reads
+  those 248, so columns 0 to 247 of the group's plane sum two rows; the
+  kernel's statements, run on integers on a CPU, read row 78 alone. On a
+  GB300 the kernel stores the plane of the whole rows for a buffer that
+  ends inside row 199. The source's plane for such a row was not launched.
+- Since: the change that adds the lowering, "[cutedsl] Lower a per-group
+  row contraction to an in-place ragged-K grouped GEMM".
+- Why deferred: which row is cut is device data, which neither a bind nor
+  a launch reads (a compiled function replayed in a CUDA graph runs no
+  host code), and a TMA box holds whole rows. A fix adds the cut row's
+  product in the epilogue of the group that has it, from masked scalar
+  loads, which changes the tcgen05 epilogue of the lowering and needs
+  device work of its own. Declining such buffers instead takes the
+  lowering from the kernel it was written for (saved rows in an arena at a
+  byte position), whose stored configs then ran 90 to 1,900 times slower
+  on a GB300.
+- Pinned by: `test/test_cute_ragged_k_gemm.py`:
+  `test_a_cut_capable_buffer_takes_the_lowering_by_name_only`
+  (no seed, coverage group or search field; the named config renders),
+  `test_window_statements_address_what_the_source_reads` (the case
+  `(False, 16, BUFFER_ROWS - 2, 2, (0, 1))`) and, on the device,
+  `test_flat_buffer_window_matches_the_reference_on_device` (the two
+  cases of 199 kept rows).
 
 ## cute-grouped-launch-reads-offsets-of-another-integer-type
 
@@ -487,7 +619,9 @@ these labelled lines.
   above 128 rows on a buffer whose row tile the worklist heuristic
   reopened, and an M,N worklist of a held bind with static shapes whose
   worklist owns its root loop and has no fresh-output proof
-  (`cute_mma._worklist_names_layout_type`). A worklist on the 64-row
+  (`cute_mma._worklist_names_layout_type`), and every config of a
+  ragged-K grouped GEMM, whose rewritten launch plan names the type
+  (`ragged_k_gemm_codegen.rewrite_plans`). A worklist on the 64-row
   source tile does not reach it either: its launch takes an int32 layout
   alone ("source64 device offsets require the proved Int32 layout
   dtype"). Every other worklist config reaches it, the default and the

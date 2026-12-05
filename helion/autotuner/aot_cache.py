@@ -780,6 +780,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     and tc.cute_structural_policy
                     == bound_structural_policy(self.kernel)
                     and self._can_reuse(tc.config)
+                    # Not a config that only the caller may name here: the
+                    # shape is tuned instead.
+                    and self._tuner_may_apply(tc.config)
                 ):
                     log.info(f"AOT collect: Using existing config for {kernel_name}")
                     return (
@@ -823,7 +826,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def _usable_or_default(self, config: Config) -> Config:
         # The compile mode keeps a slot's config whether or not it binds: an
-        # export holds each slot to its config.
+        # export holds each slot to its config.  No mode applies a config
+        # that the backend leaves to the caller on this binding
+        # (``_tuner_may_apply``); an export replaces it likewise
+        # (``_left_to_the_tuner``).
+        applied = self._left_to_the_tuner(config)
+        if applied is not config:
+            return applied
         if self._can_reuse(config) and (
             self.mode == "compile" or self._binds_here(config)
         ):
@@ -831,6 +840,32 @@ class AOTAutotuneCache(AutotuneCacheBase):
         log.warning("AOT heuristic unavailable on this host; using a compatible config")
         spec = self.autotuner.config_spec
         return spec.backend.aot_fallback_config(spec, config)
+
+    def _tuner_may_apply(self, config: Config) -> bool:
+        """Whether a config that tuning collected may be applied to this
+        binding without the caller naming it
+        (``Backend.config_is_left_to_the_caller``): a config that normalizes
+        here can still select a lowering that holds on this binding only
+        under a precondition on the caller's data, which no search offers
+        here.  Tuning data collected on one shape of a kernel is measured
+        and reused on its other shapes, so the screen stands in front of
+        both."""
+        spec = self.autotuner.config_spec
+        return not spec.backend.config_is_left_to_the_caller(spec, config)
+
+    def _left_to_the_tuner(self, config: Config) -> Config:
+        """``config`` of the tuning data as a tuner may apply it to this
+        binding: itself, or the backend's fallback for it where the backend
+        leaves what it selects to the caller (``_tuner_may_apply``).  ``get``
+        and the exports of the compile mode replace such a config alike, so
+        an export holds the program that the kernel runs."""
+        if self._tuner_may_apply(config):
+            return config
+        spec = self.autotuner.config_spec
+        fallback = spec.backend.aot_fallback_config(spec, config)
+        if not self._tuner_may_apply(fallback):
+            fallback = spec.default_config()
+        return fallback
 
     def _binds_here(self, config: Config) -> bool:
         """Whether this binding takes the heuristic's ``config``:
@@ -1021,6 +1056,11 @@ class AOTAutotuneCache(AutotuneCacheBase):
         try:
             benchmark_provider.setup()
             for i, config in enumerate(all_configs):
+                if not self._tuner_may_apply(config):
+                    # Collected on another shape of the kernel, and left to
+                    # the caller on this one: not measured here, so no
+                    # heuristic learns it for this shape.
+                    continue
                 try:
                     # Collected tuning data: no search under the kernel's
                     # overrides need have written it, so the config is timed
@@ -1625,7 +1665,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             if policy is not None
             else Config(**config_dict)  # pyrefly: ignore [bad-argument-type]
         )
-        return self.kernel._unsearched_config(config)
+        return self.kernel._unsearched_config(self._left_to_the_tuner(config))
 
     def _exported_config(
         self, config: Config, policy: StructuralPolicy | None
@@ -1859,7 +1899,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
         # search under the kernel's overrides produced it: it is exported as
         # the kernel compiles it, in an entry of the overrides the backend
         # holds it to (``_maybe_run_compile``, ``_selected_config``).
-        config = self._bundle_config(config)
+        config = self._left_to_the_tuner(self._bundle_config(config))
         config = self.kernel._unsearched_config(config)
         held = self.kernel._unsearched_overrides_identity() or ""
 
@@ -2158,6 +2198,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
             for config in all_configs:
                 try:
                     bound = self.kernel.kernel.bind(input_args)
+                    spec = bound.config_spec
+                    if spec.backend.config_is_left_to_the_caller(spec, config):
+                        # As ``measure_all_configs``: not measured here.
+                        continue
                     self._hold_to_exported_code(bound)
                     # Timed as this binding compiles it, and saved under the
                     # stored config (``measure_all_configs``).

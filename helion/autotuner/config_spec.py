@@ -1841,6 +1841,13 @@ class ConfigSpec:
         # reduction is an atomic add into an output kept in a dtype with a
         # packed atomic add (``split_k_workspace.atomic_epilogue_admissible``).
         self.cute_split_k_atomic_epilogue_available: bool = False
+        # A proved per-group row contraction and the tiles its in-place
+        # ``cute_ragged_k_gemm`` lowering has for it (the backend's
+        # ``RaggedKFacts``, read through its ``ragged_k_facts_of``).
+        self.cute_ragged_k_gemm_facts: object | None = None
+        # The reason that lowering refuses a contraction it proved, as a
+        # sentence for the error of a config that asks for it.
+        self.cute_ragged_k_gemm_refusal: str | None = None
         # ``cute_split_k_partials="output"`` (16-bit partials) is offered when
         # a proved plain GEMM store's 16-bit output may take them
         # (``split_k_workspace.partials_admissible``).
