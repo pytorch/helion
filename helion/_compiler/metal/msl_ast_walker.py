@@ -1129,11 +1129,12 @@ def _emit_for(
 
         tile_store = _coop_tile_store(stmt, root, state)
         stmts = stmt.body if tile_store is None else stmt.body[:-1]
-        run_store = (
-            None
-            if tile_store is not None or root in state.fragments or rows_loop
-            else _run_store(stmt, root, state)
-        )
+        if tile_store is not None or rows_loop:
+            run_store = None
+        elif root in state.fragments:
+            run_store = _fragment_run_store(stmt, root, state)
+        else:
+            run_store = _run_store(stmt, root, state)
 
         def body(ind: int, captured: bool = False) -> list[str]:
             """The loop's statements at indent ``ind``; ``captured``, a run
@@ -1153,7 +1154,9 @@ def _emit_for(
             return lines
 
         if root in state.fragments:
-            parts.extend(fragment_elements(coop, root, pad, state, body))
+            parts.extend(
+                fragment_elements(coop, root, pad, state, body, runs=run_store)
+            )
         else:
             if tile_store is not None:
                 parts.append(f"{pad}{tile_store.declaration()}")
@@ -1445,7 +1448,22 @@ class _RunStore:
         ]
 
 
-def _run_store(stmt: ast.For, root: str, state: EmitState) -> _RunStore | None:
+def _fragment_run_store(stmt: ast.For, root: str, state: EmitState) -> _RunStore | None:
+    """The store that ends a fragment group's element loop as runs of four
+    elements (:class:`_RunStore`, ``fragment_mma.fragment_elements``): on the
+    16x16 atom, whose lane holds four adjacent columns of one row at elements
+    ``4 q`` to ``4 q + 3`` of an untransposed grid; else None.  Writing them
+    as one vector made the 6-bit 6656 x 19968 GEMM at 508 rows (M5 Max) 0.9%
+    faster."""
+    rows, cols, flipped = state.fragments[root]
+    if not state.nax or flipped or (2 * rows * cols) % _STORE_RUN:
+        return None
+    return _run_store(stmt, root, state, fragment=True)
+
+
+def _run_store(
+    stmt: ast.For, root: str, state: EmitState, fragment: bool = False
+) -> _RunStore | None:
     """The store that ends element loop ``stmt`` over ``root`` as runs of
     slots (:class:`_RunStore`): a ``tl.store`` to ``base + offset``, ``base``
     a tensor argument's ``device`` buffer, in a loop whose unrolled slots
@@ -1465,7 +1483,7 @@ def _run_store(stmt: ast.For, root: str, state: EmitState) -> _RunStore | None:
         and ptr.left.id in state.tensor_types
     ):
         return None
-    if _element_slots(root, state) % _STORE_RUN:
+    if not fragment and _element_slots(root, state) % _STORE_RUN:
         return None
     mask = call.args[2] if len(call.args) >= 3 else None
     if isinstance(mask, ast.Constant) and mask.value is None:
