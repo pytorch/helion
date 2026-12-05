@@ -826,8 +826,10 @@ class TestMppChainedAccumulators(unittest.TestCase):
                     torch.randn(32, 64, dtype=h),
                     torch.randn(64, 32, dtype=h),
                 ),
-                "chained on one accumulator whose operands differ in element "
-                "type, staging",
+                (
+                    "chained on one accumulator whose operands differ in element "
+                    "type, staging"
+                ),
             ),
             (
                 chained_int8,
