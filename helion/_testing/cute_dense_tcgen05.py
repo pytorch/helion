@@ -117,15 +117,20 @@ def gb300_target() -> Generator[None, None, None]:
         yield
 
 
+def _wrapper_plan_assignments(
+    source: str,
+) -> Generator[list[dict[str, object]], None, None]:
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Attribute) and t.attr == "_helion_cute_wrapper_plans"
+            for t in node.targets
+        ):
+            yield ast.literal_eval(node.value)
+
+
 def wrapper_plans(source: str) -> list[dict[str, object]]:
     """Return the host launcher descriptors recorded in generated source."""
-    return next(
-        ast.literal_eval(node.value)
-        for node in ast.parse(source).body
-        if isinstance(node, ast.Assign)
-        and isinstance(node.targets[0], ast.Attribute)
-        and node.targets[0].attr == "_helion_cute_wrapper_plans"
-    )
+    return next(_wrapper_plan_assignments(source))
 
 
 def scaled_args(
@@ -790,3 +795,10 @@ def matmul_residual_transposed(
             out_t.dtype
         )
     return out
+
+
+def sole_block_scaled_plan(source: str) -> dict[str, object]:
+    (plans,) = _wrapper_plan_assignments(source)
+    (plan,) = plans
+    assert plan["kind"] == "block_scaled_mma"
+    return plan

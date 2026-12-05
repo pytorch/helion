@@ -91,6 +91,15 @@ class CuteTcgen05Config:
     def __init__(self, config_spec: ConfigSpec) -> None:
         self.config_spec = config_spec
         self.search_enabled: bool = False
+        # Set by the scaled-contraction rewrite: the root stores a rounded
+        # eight-column gate, so the lane-paired block-scaled store is a choice.
+        self.gated_lane_pairs_available: bool = False
+        # Set by the scaled-contraction rewrite: the kernel has one root and
+        # no statement with an effect that the contraction does not own
+        # (``block_scaled_mma.batch_offered``), so a contraction under a
+        # leading batch index is offered the batched forms.
+        # ``batched_block_scaled_grid`` is zero without it.
+        self.batched_scaled_offered: bool = False
         # ``register_search_surface`` has planned the search: from then on
         # ``search_enabled`` and ``matmul_block_ids`` name the GEMM it took,
         # and a batched fp32 dot it did not take gets no operand analysis

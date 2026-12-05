@@ -37,10 +37,16 @@ from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
 from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from ..bf16_kv_attention_config import normalize_bf16_kv_attention_config
+from ..block_scaled_config import ACCUMULATOR_STAGES
+from ..block_scaled_config import GATED_LANE_PAIRS_KEY
+from ..block_scaled_config import RETAIN_RHS_KEY
+from ..block_scaled_config import ROW_SCALE_REUSE_KEY
+from ..block_scaled_config import batched_block_scaled_grid
 from ..block_scaled_config import block_scaled_choices
 from ..block_scaled_config import check_sm120_scaled_mma
 from ..block_scaled_config import default_scaled_mma
 from ..block_scaled_config import normalize_block_scaled_config
+from ..block_scaled_config import possible_row_placement
 from ..block_scaled_config import sm120_block_scaled_choices
 from ..block_scaled_config import sm120_native_only_pid_type
 from ..block_scaled_config import sm120_search_choices
@@ -6637,6 +6643,16 @@ def normalize_after_defaults(
         capability=config_spec.target_device_capability,
         fix_invalid=fix_invalid,
         mxfp8=config_spec.cute_mxfp8_mma_available,
+        batched=batched_block_scaled_grid(config_spec),
+        gated_lane_pairs=config_spec.tcgen05.gated_lane_pairs_available,
+        placement=possible_row_placement(config_spec),
+        owned_rows=config_spec.cute_scaled_owned_rows,
+        owned_row_extents=(
+            config_spec.cute_scaled_owned_row_extents
+            if (config_spec.num_sm or 1) >= 2
+            else None
+        ),
+        single_output=len(config_spec.store_indices) == 1,
         fused_scales_available=config_spec.cute_mxfp8_fused_scales_available,
         sf_tma_available=config_spec.cute_mxfp8_sf_tma_available,
         tma_output_available=config_spec.cute_mxfp8_tma_output_available,
@@ -8189,6 +8205,11 @@ def cute_flat_fields(
                     choices=(False,)
                     if key == "cute_scaled_fused_scales"
                     and not config_spec.cute_mxfp8_fused_scales_available
+                    # The reduced scale team is a search choice of the batched
+                    # grid only; elsewhere it stays an explicit request.
+                    else tuple(v for v in choices if v != "fused_active")
+                    if key == "cute_scaled_prepare"
+                    and not batched_block_scaled_grid(config_spec)
                     else (False,)
                     if key in ("cute_scaled_sf_tma", "cute_scaled_sf_inplace")
                     and not config_spec.cute_mxfp8_sf_tma_available
@@ -8202,7 +8223,11 @@ def cute_flat_fields(
                 ),
             )
             for key, choices in block_scaled_choices(
-                mxfp8=config_spec.cute_mxfp8_mma_available
+                mxfp8=config_spec.cute_mxfp8_mma_available,
+                batched=batched_block_scaled_grid(config_spec),
+                gated_lane_pairs=config_spec.tcgen05.gated_lane_pairs_available,
+                placement=possible_row_placement(config_spec),
+                single_output=len(config_spec.store_indices) == 1,
             ).items()
         )
     elif (
@@ -8285,6 +8310,8 @@ def flatten_missing_field_default(
 ) -> tuple[bool, object]:
     if key == CUTE_COMPILER_PIPELINE_KEY:
         return True, CUTE_COMPILER_PIPELINE_CHOICES[0]
+    if key == ACCUMULATOR_STAGES:
+        return True, 1
     if key == RADIX_ALGORITHM_KEY:
         return True, "legacy"
     if key == RADIX_HISTOGRAM_KEY:
@@ -8302,6 +8329,9 @@ def flatten_missing_field_default(
     if key == STAGED_GRID_KEY:
         return True, 1
     if key in (
+        GATED_LANE_PAIRS_KEY,
+        RETAIN_RHS_KEY,
+        ROW_SCALE_REUSE_KEY,
         "cute_fragment_private_scalar_loops",
         GRID_INIT_KEY,
         "cute_warp_row_reductions",

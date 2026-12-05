@@ -22,7 +22,9 @@ from ...language import tile_ops
 from ...language import view_ops
 from ...language.quantized_ops import float4_e2m1fn_x2_to_float32
 from ..compile_environment import CompileEnvironment
+from ..host_function import HostFunction
 from ..indexing_strategy import subscript_tile_info
+from ..variable_origin import TileBeginOrigin
 
 if TYPE_CHECKING:
     from torch.fx import Node
@@ -66,7 +68,12 @@ def operand_fingerprint(
     """Seal the successful arithmetic proof across later FX graph copies.
 
     Number dependencies once in postorder rather than expanding shared DAGs.
-    Any later arithmetic, index, mask or dtype edit invalidates provenance.
+    Any later arithmetic, index, mask or dtype edit invalidates provenance,
+    but for the one edit that lowering itself makes between the proof and
+    the plan: ``remove_unnecessary_tile_index`` turns a ``tile.index`` that
+    is a whole subscript of a load into the tile, in a list of subscripts.
+    The seal reads a load's subscripts as lowering leaves them, so that
+    ``a[m.index, k, byte]`` keeps the proof of ``a[m, k, byte]``.
     """
     memo: dict[torch.fx.Node, int] = {}
     definitions: list[object] = []
@@ -81,7 +88,16 @@ def operand_fingerprint(
             return None
         if isinstance(value, torch.fx.Node):
             if value not in memo:
-                arguments = visit(value.args, depth + 1)
+                arguments = value.args
+                if value.target is memory_ops.load:
+                    subscripts = arguments[1]
+                    assert isinstance(subscripts, (list, tuple))
+                    arguments = (
+                        arguments[0],
+                        [subscript_tile(index) for index in subscripts],
+                        *arguments[2:],
+                    )
+                arguments = visit(arguments, depth + 1)
                 keywords = visit(dict(value.kwargs), depth + 1)
                 metadata = value.meta.get("val")
                 typed = (
@@ -163,6 +179,84 @@ def _size_axis(value: object, env: CompileEnvironment) -> int | None:
     return None
 
 
+def packed_subscript_coordinate(
+    value: object, env: CompileEnvironment
+) -> IntegerRecipe | None:
+    """A tile element and a tile's scalar begin are different addresses.
+
+    subscript_tile_info reports the owning axis for tile.begin/end/id/count
+    as well as an actual tile slice. Only the latter represents the complete
+    range of row or group indices. A scalar begin can instead identify a
+    proved unit batch, but must not be silently rendered as a row range.
+    """
+    if not isinstance(value, torch.fx.Node):
+        return None
+    info = subscript_tile_info(env, value)
+    if (
+        info is None
+        or not env.known_equal(info.offset, 0)
+        or info.block_size is not None
+    ):
+        return None
+    axis = env.canonical_block_id(info.block_id)
+    bits = 32 if env.index_dtype == torch.int32 else 64
+    if _size_axis(value, env) == axis and value.target in (
+        _tracing_ops._get_symnode,
+        torch.ops.aten.sym_size.int,
+    ):
+        return IntegerRecipe("coordinate", value=axis, bits=bits)
+    val = value.meta.get("val")
+    if not isinstance(val, torch.SymInt):
+        return None
+    origin = HostFunction.current().expr_to_origin.get(val._sympy_())
+    if (
+        origin is not None
+        and isinstance(origin.origin, TileBeginOrigin)
+        and env.canonical_block_id(origin.origin.block_id) == axis
+        and value.target in (_tracing_ops._get_symnode, tile_ops.tile_begin)
+    ):
+        return IntegerRecipe("tile_begin", value=axis, bits=bits)
+    return None
+
+
+def packed_store_axis(value: object, env: CompileEnvironment) -> int | None:
+    """Recognize a full output axis, including its explicit index tensor plus zero."""
+    # subscript_tile_info alone also ascribes an axis to a scalar ID, count
+    # or end. For pointwise expressions require tile_index as the actual root;
+    # peel only literal integer zero, with no view, broadcast, cast or reshape.
+    for _ in range(16):
+        if not isinstance(value, torch.fx.Node):
+            return None
+        coordinate = packed_subscript_coordinate(value, env)
+        if coordinate is not None:
+            if coordinate.operation == "coordinate" and isinstance(
+                coordinate.value, int
+            ):
+                return coordinate.value
+            return None
+        if _integer_bits(value) is None or not isinstance(
+            value.meta.get("val"), torch.Tensor
+        ):
+            return None
+        if (
+            value.target is tile_ops.tile_index
+            and len(value.args) == 1
+            and not value.kwargs
+        ):
+            return _size_axis(value.args[0], env)
+        if len(value.args) != 2 or value.kwargs:
+            return None
+        lhs, rhs = value.args
+        operation = _INTEGER_BINARY.get(value.target)
+        if operation in ("add", "sub") and type(rhs) is int and rhs == 0:
+            value = lhs
+        elif operation == "add" and type(lhs) is int and lhs == 0:
+            value = rhs
+        else:
+            return None
+    return None
+
+
 def integer_recipe(
     node: object,
     env: CompileEnvironment,
@@ -183,15 +277,16 @@ def integer_recipe(
         if type(value) is int:
             return IntegerRecipe("constant", value=value)
         if as_subscript:
-            info = subscript_tile_info(env, value)
-            if info is not None:
-                if not env.known_equal(info.offset, 0) or info.block_size is not None:
+            coordinate = packed_subscript_coordinate(value, env)
+            if coordinate is not None:
+                return coordinate
+            if subscript_tile_info(env, value) is not None:
+                # Non-element scalar facts cannot stand for an address; a
+                # torch tensor of explicit indices is handled below.
+                if not isinstance(value, torch.fx.Node) or not isinstance(
+                    value.meta.get("val"), torch.Tensor
+                ):
                     return None
-                return IntegerRecipe(
-                    "coordinate",
-                    value=env.canonical_block_id(info.block_id),
-                    bits=32 if env.index_dtype == torch.int32 else 64,
-                )
         if not isinstance(value, torch.fx.Node) or value.op != "call_function":
             return None
         if value in memo:
@@ -267,6 +362,24 @@ def integer_recipe(
         return None
 
     return visit(node, subscript)
+
+
+def subscript_tile(index: object) -> object:
+    """The tile a load's or a store's subscript names.
+
+    ``tile.index`` written as a whole subscript is the tile itself once
+    lowering has run (``remove_unnecessary_tile_index``), and a node of its
+    own in the traced graph. A matcher that compares a subscript with a
+    tile reads it through this, so that it answers alike on both graphs.
+    """
+    if (
+        isinstance(index, torch.fx.Node)
+        and index.target is tile_ops.tile_index
+        and len(index.args) == 1
+        and not index.kwargs
+    ):
+        return index.args[0]
+    return index
 
 
 def _plain_load(node: object, dtype: torch.dtype) -> Node | None:

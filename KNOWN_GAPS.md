@@ -3917,37 +3917,6 @@ these labelled lines.
     failing), would still be generated in the parent.
 - Pinned by: none.
 
-## fused-nvfp4-layout-compared-on-samples
-
-- Area: CuTe native NVFP4 contraction with `cute_scaled_prepare="fused"`
-  (`helion/_compiler/cute/block_scaled_fused.py`), which reads the packed
-  operands and their swizzled scales in place.
-- What is wrong: `fused_geometry` takes the kernel's byte and scale
-  addresses for the layouts its consumer reads when the two agree on
-  sample points (`_sample`: rows 0 to 383, `rows - 129` and `rows - 1`; K
-  groups 0 to 11, `groups - 5` and `groups - 1`). An address that differs
-  elsewhere is accepted, and the consumer then reads the plain layout. In
-  the kernel of `examples/nvfp4_gemm.py`, add
-  `(tile_k.index[:, None] // 12) % 2` to `w_scale_offsets`: with K = 512
-  (32 groups) the kernel reads the next scale byte for groups 12 to 23.
-  Bound on a CPU target at 256 x 256, with a weight scale tensor one byte
-  longer, and rendered with `helion.Config(block_sizes=[64, 32, 2],
-  cute_scaled_mma=True, cute_scaled_prepare="fused",
-  cute_scaled_cluster_m=1, cute_scaled_tile_n=128, cute_scaled_tile_k=128,
-  cute_scaled_stages=2)`, the plan in the generated code is
-  `prepare="fused"` for a row-contiguous and for a K-contiguous weight:
-  products of groups 12 to 23 use the wrong scale byte wherever
-  neighbouring bytes differ. (Without `cute_scaled_cluster_m=1`, and for
-  the row-contiguous weight on 256-column tiles, the plan is the tiled
-  preparation.) `_side_mode` compares the operands' byte addresses on the
-  same samples.
-- Since: on `main` when the entry was added (`6972d8c3b`).
-- Why deferred: a comparison at every row and group is too slow at real
-  shapes, so a sound proof compares the address recipes themselves. The
-  planner hands this module rendered expressions, not recipes: the fix
-  replaces the eligibility check and the form its inputs take.
-- Pinned by: none.
-
 ## poison-claims-under-configured-allocator
 
 - Area: autotuner accuracy check, `poison_cached_device_memory` in
@@ -5226,18 +5195,20 @@ these labelled lines.
     rendered), a floating-point tensor that a gate reads (by reading the
     gated writer, a gate loads floating-point elements as well as
     integer ones), and the auxiliary buffers of a flex kernel;
-  - the tensors of the kernels of ten other plan kinds: eight of the 26
-    in the registry of host wrapper emitters (`HOST_WRAPPER_EMITTERS`)
-    when this entry was written, and the two that the SM120
+  - the tensors of the kernels of eleven other plan kinds: eight of the
+    26 in the registry of host wrapper emitters (`HOST_WRAPPER_EMITTERS`)
+    when this entry was written, and the three that the SM120
     block-scaled and attention lowerings have added since,
-    `block_scaled_warp_mma_sm120` and `nvfp4_attention_sm120`. Those two
-    are in none of the kind sets whose tensors a launch compares
-    (`TCGEN05_OPERAND_PLAN_KINDS`, `ATTENTION_PLAN_KINDS` and
-    `ATTENTION_BACKWARD_PLAN_KINDS` of
+    `block_scaled_warp_mma_sm120`, `nvfp4_attention_sm120` and
+    `bf16_kv_attention_sm120`. Those three are in none of the kind sets
+    whose tensors a launch compares (`TCGEN05_OPERAND_PLAN_KINDS`,
+    `ATTENTION_PLAN_KINDS` and `ATTENTION_BACKWARD_PLAN_KINDS` of
     `helion/runtime/cute/launch_descriptor.py`), so the gap reaches
-    their tensors by the code; no kernel of either was rendered for
-    this entry. The plans of the eight name tensors and no type, or no
-    tensor. Each of the eight, with
+    their tensors by the code; no kernel of any of them was rendered
+    for this entry. The plans of the eight name tensors and no type, or no
+    tensor, but for the layouts that the block-scaled plans named below
+    record and the types that the guard of a grouped output names (the
+    `helion_mma_dag_alias` item). Each of the eight, with
     the function under `helion/_compiler/cute/` that writes its plan,
     and among the tensors that the plan names:
     - the two operands and the output: `helion_warp_mma_gemm`
@@ -5246,7 +5217,13 @@ these labelled lines.
       (`emit_gathered_mma_region`);
     - operands, scales, output and workspace, and the types that the
       kernel rounds in (`round_dtypes`): `block_scaled_mma`
-      (`to_wrapper_dict`);
+      (`to_wrapper_dict`). A batched plan of this kind also records the
+      element type and the layout of every tensor of the caller's that
+      it names (`batch_operand_layouts`; not its workspace, which the
+      host allocates), and so does the plan of one NVFP4 product
+      (`operand_layouts`); the wrapper refuses a launch in which one of
+      them differs. The tensors of one MXFP8 product, whose plan records
+      no layout, are what is still launched in another element type;
     - the tensors of its TensorMaps: `helion_paged_attention`
       (`codegen_paged_attention`) and `helion_mma_dag_tma`
       (`tma_wrapper_plan`), the second with each element's size in
@@ -5322,7 +5299,8 @@ these labelled lines.
     N and K sizes that a grouped plan names. By reading the launcher's
     marshalling and the host wrapper emitters of the eight kinds,
     neither compares a tensor's element type, but for the guard of a
-    grouped output's plan named above (`_check_compiled_layout`).
+    grouped output's plan named above (`_check_compiled_layout`) and the
+    block-scaled emitter's comparisons named above.
   - Not part of the gap: two kinds of the tcgen05 family that name no
     type of their own (`tcgen05_grouped_static_persistent`,
     `helion_tcgen05_split_k`). The operands and outputs of their kernels

@@ -51,6 +51,8 @@ from .aux_tensor import host_function_has_tcgen05_exact_shape_aux_kernel_pattern
 from .aux_tensor import host_function_matmul_has_non_tcgen05_operand
 from .aux_tensor import host_function_tcgen05_aux_loads_on_every_store
 from .aux_tensor import host_function_tcgen05_rowvec_aux_facts
+from .block_scaled_config import batched_projection_shape
+from .block_scaled_config import possible_row_placement
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
 
@@ -112,7 +114,43 @@ def record_host_structural_facts(
     the aux facts), so they are recorded before ``compiler_seed_configs``
     runs; they depend only on the traced host function, not on the runtime
     arguments.
+
+    A batched block-scaled root with two routed destinations also records
+    whether its stores are proved row placements (``cute_scaled_owned_rows``)
+    and the extents the binding proves for them: config normalization
+    repairs a sampled native schedule to one the placement supports (two CTAs
+    only where the extents hold whole pairs of the tile it asks for), and
+    the seeds add the wide cooperative tile. The extents are the binding's
+    under the key of its exact input metadata, as the planner reads them:
+    the literal ones of a static-shape program, and the keyed sizes of a
+    binding with dynamic shapes.
     """
+    if possible_row_placement(config_spec):
+        # The planner and the seeds import the code generator: resolve them
+        # here.
+        from .autotune.heuristics.cute_block_scaled import CuteBlockScaledMmaHeuristic
+        from .block_scaled_mma import proved_owned_rows
+
+        env = CompileEnvironment.current()
+        config_spec.cute_scaled_owned_rows = proved_owned_rows(host_function, env)
+        # ``compiler_seed_configs`` runs right after this hook and registers,
+        # for every binding, the facts its block-scaled seeds key: the exact
+        # input metadata among them. The extents are read under the facts as
+        # they will be, or a binding with dynamic shapes would have none here
+        # and its config would be normalized without them.
+        registered = env.compiler_fact_specialization_facts
+        env.compiler_fact_specialization_facts = (
+            registered
+            | CuteBlockScaledMmaHeuristic.register_facts(env, host_function.device_ir)
+        )
+        if config_spec.cute_scaled_owned_rows:
+            shape = batched_projection_shape(
+                env, host_function.device_ir, allow_static=True
+            )
+            config_spec.cute_scaled_owned_row_extents = (
+                None if shape is None else shape[1:]
+            )
+        env.compiler_fact_specialization_facts = registered
     config_spec.tcgen05.aux_kernel_detected = (
         host_function_has_tcgen05_aux_kernel_pattern(host_function)
     )

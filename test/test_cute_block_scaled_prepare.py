@@ -12,14 +12,13 @@ import pytest
 import torch
 from torch._inductor.codecache import PyCodeCache
 
-from test.test_cute_block_scaled_mma import _bind_native
-from test.test_cute_block_scaled_mma import _native_config
-from test.test_cute_block_scaled_mma import _wrapper_plan
-
 from helion._compiler.cute.block_scaled_prepare import preparation_source
 from helion._testing import pairwise
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
+from helion._testing.cute_nvfp4 import bind_native as _bind_native
+from helion._testing.cute_nvfp4 import native_config as _native_config
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 

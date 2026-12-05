@@ -1466,6 +1466,12 @@ class ConfigSpec:
         # without a matmul.
         self.cute_loaded_index_gather_sites = False
         self.cute_scaled_mma_available = False
+        # Set by the CuTe host-structure hook: a batched block-scaled root
+        # whose two stores are proved row placements through a forward and
+        # an inverse owner table, and the extents (M, N, K) the binding
+        # proves for it, which decide the tiles two CTAs can place.
+        self.cute_scaled_owned_rows = False
+        self.cute_scaled_owned_row_extents: tuple[int, int, int] | None = None
         self.cute_mxfp8_fused_scales_available = False
         self.cute_mxfp8_sf_tma_available = False
         self.cute_mxfp8_problem_shape: tuple[int, int, int] | None = None

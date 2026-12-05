@@ -5489,6 +5489,18 @@ class CuteBackend(Backend):
                 "split_alias_cpc"
             ):
                 ptxas_options.append("--override-directive-values --maxrregcount=48")
+            from .block_scaled_mma import BlockScaledMmaPlan
+
+            scaled_plan = device_function.cute_state.root_plans.block_scaled_plan
+            if (
+                isinstance(scaled_plan, BlockScaledMmaPlan)
+                and scaled_plan.register_cap is not None
+            ):
+                # Extra epilogue teams add threads to every CTA.
+                ptxas_options.append(
+                    "--override-directive-values "
+                    f"--maxrregcount={scaled_plan.register_cap}"
+                )
             # ``--enable-tvm-ffi`` is emitted in codegen only when the
             # autotune flag is True so the generated code reflects which
             # configs deliberately requested FFI. The runtime

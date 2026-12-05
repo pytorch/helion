@@ -8,17 +8,16 @@ import re
 import pytest
 import torch
 
-from test.test_cute_block_scaled_mma import _bind_native
-from test.test_cute_block_scaled_mma import _native_config
-from test.test_cute_block_scaled_mma import _wrapper_plan
-
 import helion
 from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
 from helion._compiler.cute.block_scaled_fused import fused_geometry
-from helion._compiler.cute.block_scaled_prepare import preparation_source
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
+from helion._testing.cute_nvfp4 import bind_native as _bind_native
+from helion._testing.cute_nvfp4 import fused_plan as _fused_plan
+from helion._testing.cute_nvfp4 import native_config as _native_config
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 
@@ -32,50 +31,16 @@ swizzle_fp8_scales = _examples_nvfp4_gemm.swizzle_fp8_scales
 swizzled_scale_offsets = _examples_nvfp4_gemm.swizzled_scale_offsets
 
 
-def _fused_plan(shape: tuple[int, int, int], **config: object) -> dict[str, object]:
-    bound, _inputs = _bind_native(shape)
-    settings: dict[str, object] = {
-        "cute_scaled_tile_k": 256,
-        "cute_scaled_tile_n": 64,
-        "cute_scaled_cluster_m": 1,
-        "cute_scaled_prepare": "fused",
-        **config,
-    }
-    with cpu_target():
-        return _wrapper_plan(bound.to_code(_native_config(**settings)))
+def _consumer_source() -> str:
+    """Source of the consumer's device code: the kernel entry, which bounds the
+    live rows, and the tile loop it calls."""
+    # Imported here: the module needs the CuTe DSL, which the test's backend
+    # skip does not guard at collection time.
+    from helion._compiler.cute.block_scaled_runtime import Sm100BlockScaledGemm
 
-
-def test_w4a4_sources_are_read_directly() -> None:
-    """K-major activations, a row-contiguous weight and swizzled scales: the
-    consumer takes the sources, no preparation kernel is emitted."""
-    plan = _fused_plan((1024, 128, 1024))
-    assert plan["prepare"] == "fused"
-    assert plan["fused"] == {"lhs": ("direct", 1024), "rhs": ("transpose", 1024)}
-    source = preparation_source(plan)
-    assert "_prepare" not in source
-    assert "_consumer.fused_entry(a, b, sa, sb, output, alpha, stream)" in source
-
-
-def test_fused_falls_back_to_the_tiled_preparation() -> None:
-    # Strides that are not multiples of 16 bytes (n = 9) cannot be TMA'd.
-    plan = _fused_plan((7, 5, 9))
-    assert plan["prepare"] == "tiled" and plan["fused"] is None
-    # K padded to the K tile differs from the scale layout's padding.
-    plan = _fused_plan((128, 5, 128))
-    assert plan["prepare"] == "tiled" and plan["fused"] is None
-    # The 2-CTA pair keeps the preparation kernel.
-    plan = _fused_plan((1024, 128, 1024), cute_scaled_cluster_m=2)
-    assert plan["prepare"] == "tiled" and plan["fused"] is None
-    # A transposed 256-row N tile exceeds the TMA swizzle width, and 64 rows
-    # by a 64-wide K tile leave the eight transform warps half idle.
-    plan = _fused_plan(
-        (1024, 128, 1024), cute_scaled_tile_n=256, cute_scaled_tile_k=128
+    return inspect.getsource(Sm100BlockScaledGemm.kernel) + inspect.getsource(
+        Sm100BlockScaledGemm._tile_loop
     )
-    assert plan["prepare"] == "tiled" and plan["fused"] is None
-    plan = _fused_plan((1024, 128, 1024), cute_scaled_tile_k=64)
-    assert plan["prepare"] == "tiled" and plan["fused"] is None
-    plan = _fused_plan((1024, 128, 1024), cute_scaled_tile_n=128, cute_scaled_tile_k=64)
-    assert plan["prepare"] == "fused"
 
 
 @pytest.mark.cpu_only
@@ -83,15 +48,16 @@ def test_weight_scales_cover_a_whole_tile_of_the_consumer() -> None:
     """The consumer's descriptor of the weight scales spans whole 128-row
     chunks and at least one N tile: a 128-column weight under a 256-column
     tile needs 256 rows of scales, and takes the preparation kernel where its
-    scale tensor holds 128. Rows the weight does not have are loaded, not
-    compared with the swizzle."""
+    scale tensor holds 128. The address is compared as a recipe: one that is
+    the swizzle only on the rows the weight has takes the preparation kernel
+    as well."""
     data = tuple(f"row * 32 + group * 8 + {i}" for i in range(8))
     scales = (
         "(row // 128 + group // 4) * 512 + row % 32 * 16"
         " + row % 128 // 32 * 4 + group % 4"
     )
     # The swizzle's positions of rows below 32 and groups below 4, and no
-    # other row's.
+    # other row's: every byte a 32-column weight reads, under another recipe.
     live_rows_only = "row * 16 + group"
     for n, bn, address, span, allowed in (
         (128, 256, scales, 512, False),
@@ -102,10 +68,11 @@ def test_weight_scales_cover_a_whole_tile_of_the_consumer() -> None:
         # Three chunks hold 320 rows; they need not be two whole tiles.
         (320, 256, scales, 1535, False),
         (320, 256, scales, 1536, True),
-        (32, 64, live_rows_only, 512, True),
-        (32, 128, live_rows_only, 512, True),
-        (32, 256, live_rows_only, 512, False),
-        (32, 256, live_rows_only, 1024, True),
+        (32, 128, scales, 512, True),
+        (32, 256, scales, 1024, True),
+        (32, 64, live_rows_only, 512, False),
+        (32, 128, live_rows_only, 512, False),
+        (32, 256, live_rows_only, 1024, False),
     ):
         result = fused_geometry(
             lhs_byte_addresses=data,
@@ -155,55 +122,6 @@ def test_weight_scales_cover_a_whole_tile_of_the_consumer() -> None:
             plan = _wrapper_plan(kernel.bind(args).to_code(cfg))
         assert plan["prepare"] == prepare, scale_rows
         assert (plan["fused"] is not None) == (prepare == "fused")
-
-
-def test_geometry_requires_the_plain_affine_recipes() -> None:
-    direct = tuple(
-        f"(cutlass.Int64(cutlass.Int32(row)) * 512 + cutlass.Int64(cutlass.Int32(group)) * 8 + cutlass.Int64({b}) * 1)"
-        for b in range(8)
-    )
-    transposed = tuple(
-        f"(cutlass.Int64(cutlass.Int32(group)) * 2048 + cutlass.Int64({b}) * 256 + cutlass.Int64(cutlass.Int32(row)) * 1)"
-        for b in range(8)
-    )
-    swizzled = (
-        "(cutlass.Int64(cutlass.Int32((cutlass.Int32((cutlass.Int32((cutlass.Int32(row) // 128)) * 16)) "
-        "+ cutlass.Int32((cutlass.Int32(group) // 4)))) * 512 + cutlass.Int32((cutlass.Int32(row) % 32)) * 16 "
-        "+ cutlass.Int32((cutlass.Int32((cutlass.Int32(row) % 128)) // 32)) * 4 + cutlass.Int32(group) % 4) * 1)"
-    )
-    common = {
-        "lhs_scale_address": swizzled,
-        "rhs_scale_address": swizzled,
-        "lhs_scale_span": 256 * 64,
-        "rhs_scale_span": 256 * 64,
-        "m": 200,
-        "n": 256,
-        "k": 1024,
-        "bn": 128,
-        "bk": 256,
-        "cluster_m": 1,
-    }
-    assert fused_geometry(
-        lhs_byte_addresses=direct, rhs_byte_addresses=transposed, **common
-    ) == {"lhs": ("direct", 512), "rhs": ("transpose", 256)}
-    # A plain (unswizzled) scale recipe is not the consumer's layout.
-    plain = dict(
-        common, lhs_scale_address="(cutlass.Int64(row) * 64 + cutlass.Int64(group))"
-    )
-    assert (
-        fused_geometry(
-            lhs_byte_addresses=direct, rhs_byte_addresses=transposed, **plain
-        )
-        is None
-    )
-    # A scale span short of the padded extents.
-    short = dict(common, rhs_scale_span=256 * 64 - 1)
-    assert (
-        fused_geometry(
-            lhs_byte_addresses=direct, rhs_byte_addresses=transposed, **short
-        )
-        is None
-    )
 
 
 def test_fused_is_an_nvfp4_only_choice() -> None:
@@ -305,11 +223,9 @@ def test_fused_consumer_waits_for_the_preceding_grid_under_pdl() -> None:
     form; its TMA producer must execute griddepcontrol.wait before the first
     source load (the preceding grid in the stream may still be writing the
     packed operands or scales), not only when a preparation kernel exists."""
-    # Imported here: the module needs the CuTe DSL, which the test's backend
-    # skip does not guard at collection time.
     from helion._compiler.cute.block_scaled_runtime import Sm100BlockScaledGemm
 
-    source = inspect.getsource(Sm100BlockScaledGemm.kernel)
+    source = _consumer_source()
     assert "self.pdl and not self.fused" not in source
     assert re.search(
         r"if cutlass\.const_expr\(self\.pdl\):\n(?:[ \t]*#[^\n]*\n)*"
@@ -457,8 +373,7 @@ def test_transform_warps_spin_before_their_pipeline_waits() -> None:
         "ab_pipe.producer_acquire(",
     ]
     # The MMA warp keeps the pipeline wait alone (spinning there cost 0.16 us).
-    kernel_source = inspect.getsource(runtime.Sm100BlockScaledGemm.kernel)
-    assert "_spin_wait" not in kernel_source
+    assert "_spin_wait" not in _consumer_source()
 
 
 def test_transform_warps_wait_for_the_preceding_grid_under_pdl() -> None:
@@ -467,17 +382,15 @@ def test_transform_warps_wait_for_the_preceding_grid_under_pdl() -> None:
     after warp 5's own wait returns, i.e. after the preceding grid, and the
     spin never suspends: without the wait, eight warps per CTA would spin
     through the predecessor's remaining runtime while co-resident with it."""
-    from helion._compiler.cute.block_scaled_runtime import Sm100BlockScaledGemm
-
-    source = inspect.getsource(Sm100BlockScaledGemm.kernel)
-    start = source.index("if warp >= 6:")
+    source = _consumer_source()
+    start = source.index("if fold_warp:")
     branch = source[start : source.index("ab_pipe.producer_tail(ab_state)", start)]
     assert re.search(
         r"if cutlass\.const_expr\(self\.pdl\):\n(?:[ \t]*#[^\n]*\n)*"
         r"\s*cute\.arch\.griddepcontrol_wait\(\)",
         branch,
     )
-    assert branch.index("griddepcontrol_wait()") < branch.index("_transform_stage(")
+    assert branch.index("griddepcontrol_wait()") < branch.index("fold_stage(")
 
 
 def test_fused_consumer_triggers_its_dependents_early() -> None:
@@ -489,9 +402,7 @@ def test_fused_consumer_triggers_its_dependents_early() -> None:
     grid's CTA could take the TMEM columns a CTA of the grid it waits for has
     not allocated yet, and the chain would hang.  The two-kernel form keeps
     the implicit release at grid completion."""
-    from helion._compiler.cute.block_scaled_runtime import Sm100BlockScaledGemm
-
-    source = inspect.getsource(Sm100BlockScaledGemm.kernel)
+    source = _consumer_source()
     triggers = re.findall(
         r"if cutlass\.const_expr\(([^)]*)\):\n(?:[ \t]*#[^\n]*\n)*"
         r"\s*cute\.arch\.griddepcontrol_launch_dependents\(\)",
@@ -661,12 +572,19 @@ def test_cuda_fused_masks_the_sources_padding_scales(bn: int, bk: int) -> None:
     )
 
 
-@pytest.mark.parametrize(("prepare", "offset"), [("linear", 4), ("fused", 8)])
-def test_cuda_under_aligned_source_is_staged(prepare: str, offset: int) -> None:
-    """A K-contiguous side read as 8-byte words (linear preparation) or by
-    TMA (fused) from a storage offset below its alignment: the launcher
-    clones it into an aligned buffer and the result matches the aligned
-    call bit for bit."""
+@pytest.mark.parametrize(
+    ("prepare", "offset", "padding"),
+    [
+        ("linear", 4, 0),
+        ("linear", 8, 0),
+        ("fused", 8, 0),
+        ("fused", 8, 16),
+    ],
+)
+def test_cuda_under_aligned_source_is_staged(
+    prepare: str, offset: int, padding: int
+) -> None:
+    """Linear qword and fused TMA reads preserve values and row pitches."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100-family native NVFP4 required")
     m, k, n = 128, 512, 256
@@ -674,8 +592,9 @@ def test_cuda_under_aligned_source_is_staged(prepare: str, offset: int) -> None:
     a_packed = pack_fp4_last_dim(
         quantize_fp4_e2m1(torch.randn(m, k, dtype=torch.bfloat16, device=DEVICE))
     ).view(torch.float4_e2m1fn_x2)
-    storage = torch.zeros(m * k // 2 + 16, dtype=torch.uint8, device=DEVICE)
-    shifted = storage[offset : offset + m * k // 2].view(m, k // 2)
+    pitch = k // 2 + padding
+    storage = torch.full((m * pitch + 16,), 0xFF, dtype=torch.uint8, device=DEVICE)
+    shifted = storage.as_strided((m, k // 2), (pitch, 1), offset)
     shifted.copy_(a_packed.view(torch.uint8))
     assert shifted.data_ptr() % 16 == offset
     a_shifted = shifted.view(torch.float4_e2m1fn_x2)
@@ -715,7 +634,7 @@ def test_cuda_under_aligned_source_is_staged(prepare: str, offset: int) -> None:
     plan = _wrapper_plan(
         kernel.bind(
             (
-                a_packed.view(m, k // 16, 8),
+                a_shifted.view(m, k // 16, 8),
                 w_packed.view(k // 16, 8, n),
                 act_scale.reshape(-1),
                 weight_scale.reshape(-1),
@@ -727,6 +646,8 @@ def test_cuda_under_aligned_source_is_staged(prepare: str, offset: int) -> None:
     assert plan["prepare"] == prepare
     if prepare == "linear":
         assert plan["lhs_qword_address"] is not None
+    else:
+        assert plan["fused"]["lhs"] == ("direct", pitch)
     torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
 
 
@@ -763,19 +684,24 @@ def test_cuda_direct_bn256_folds_both_scale_chunks_and_masks_the_k_tail(
 
     expected = (16 * (sa @ sw.T)).to(torch.bfloat16)
     assert not torch.equal(expected[:, :128], expected[:, 128:])
-    output = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=DEVICE)
+    output = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
     args = (a, b, atoms(sa), atoms(sw), output, 1.0)
-    cfg = _native_config(
-        cute_scaled_prepare="fused",
-        cute_scaled_tile_n=n,
-        cute_scaled_tile_k=bk,
-        cute_scaled_cluster_m=1,
-        cute_scaled_stages=2,
-    )
-    kernel = helion.kernel(
-        _nvfp4_w4a4_matmul_kernel.fn, backend="cute", static_shapes=True, config=cfg
-    )
-    plan = _wrapper_plan(kernel.bind(args).to_code(cfg))
-    assert plan["fused"] == {"lhs": ("direct", k // 2), "rhs": ("direct", k // 2)}
-    kernel(*args)
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    for prepare in ("fused", "fused_active"):
+        cfg = _native_config(
+            cute_scaled_prepare=prepare,
+            cute_scaled_tile_n=n,
+            cute_scaled_tile_k=bk,
+            cute_scaled_cluster_m=1,
+            cute_scaled_stages=2,
+        )
+        kernel = helion.kernel(
+            _nvfp4_w4a4_matmul_kernel.fn, backend="cute", static_shapes=True, config=cfg
+        )
+        plan = _wrapper_plan(kernel.bind(args).to_code(cfg))
+        assert plan["fused"] == {"lhs": ("direct", k // 2), "rhs": ("direct", k // 2)}
+        assert plan.get("scale_fold_threads", 256) == (
+            128 if prepare == "fused_active" and bk == 64 else 256
+        )
+        output.fill_(float("nan"))
+        kernel(*args)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)

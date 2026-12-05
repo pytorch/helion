@@ -424,6 +424,21 @@ def _compiled_dtypes(
     return tuple((index, tuple(sorted(dtypes))) for index, dtypes in compiled.items())
 
 
+def _staged_strided_reads(plans: Sequence[dict[str, object]]) -> frozenset[int]:
+    """Staged inputs copied element by element through their own strides: the
+    physically indexed NVFP4 reads, whose view may leave gaps between rows or
+    read one byte through several overlapping windows."""
+    indices: set[int] = set()
+    for plan in plans:
+        if plan.get("kind") != "block_scaled_mma" or plan.get("format") == "mxfp8":
+            continue
+        for key in block_scaled_aligned_inputs(plan):
+            index = plan.get(key)
+            if isinstance(index, int):
+                indices.add(index)
+    return frozenset(indices)
+
+
 def _singleton(
     plans: Sequence[dict[str, object]], kind: str, message: str
 ) -> dict[str, object] | None:
@@ -431,6 +446,41 @@ def _singleton(
     if len(matching) > 1:
         raise exc.BackendUnsupported("cute", message)
     return matching[0] if matching else None
+
+
+def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
+    for plan in plans:
+        if (
+            plan.get("kind") == "block_scaled_mma"
+            and plan.get("format") != "mxfp8"
+            and all(
+                key in plan
+                for key in (
+                    "lhs_idx",
+                    "rhs_idx",
+                    "lhs_scale_idx",
+                    "rhs_scale_idx",
+                    "out_idx",
+                )
+            )
+        ):
+            # Source-specialized single-root plans still need to check the
+            # caller's writable byte interval against every actual read.
+            roles = ["lhs", "rhs", "lhs_scale", "rhs_scale"]
+            if "row_prefix_idx" in plan:
+                roles.append("row_prefix")
+            if "row_multiplier_idx" in plan:
+                roles.extend(("row_multiplier", "post_multiplier"))
+            if "row_placement_slots" in plan:
+                roles.extend(("route_index", "inverse_owner", "other_out"))
+            roles.append("out")
+            return {
+                "family": "block-scaled contraction",
+                "tensor_idx": [plan[name + "_idx"] for name in roles],
+                "tensor_names": roles,
+                "stored": [name in ("out", "other_out") for name in roles],
+            }
+    return _singleton(plans, "helion_mma_dag_alias", "multiple mma_dag alias plans")
 
 
 @dataclass(frozen=True)
@@ -472,6 +522,8 @@ class CuteLaunchDescriptor:
     # it: the launcher compares the tensors of a launch with them.
     compiled_dtypes: tuple[tuple[int, tuple[str, ...]], ...]
     staged_operands: tuple[tuple[int, bool], ...]
+    staged_strided_reads: frozenset[int]
+    staged_input_alignment: int
     fastpath_excluded: bool
     static_tensor_maps: tuple[Tcgen05StaticTensorMap, ...]
 
@@ -517,9 +569,7 @@ class CuteLaunchDescriptor:
             gdn_recurrence_plan=_singleton(
                 plans, "gdn_recurrence_sm100", "multiple gdn recurrence plans"
             ),
-            alias_plan=_singleton(
-                plans, "helion_mma_dag_alias", "multiple mma_dag alias plans"
-            ),
+            alias_plan=_alias_plan(plans),
             held_layouts=tuple(
                 (
                     cast("int", plan["layout_idx"]),
@@ -557,6 +607,17 @@ class CuteLaunchDescriptor:
             ),
             compiled_dtypes=_compiled_dtypes(plans, stated_dtypes),
             staged_operands=_staged_operands(plans),
+            staged_strided_reads=_staged_strided_reads(plans),
+            # Only the Uint64 qword inputs of the standalone preparation
+            # require 8 bytes. Fused TMA operands and outputs need 16.
+            staged_input_alignment=(
+                8
+                if len(plans) == 1
+                and plans[0].get("kind") == "block_scaled_mma"
+                and plans[0].get("format") != "mxfp8"
+                and plans[0].get("prepare") in ("tiled", "linear")
+                else STAGED_OPERAND_ALIGNMENT
+            ),
             fastpath_excluded=any(
                 plan.get("kind") in FASTPATH_EXCLUDED_KINDS for plan in plans
             ),
