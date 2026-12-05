@@ -13327,12 +13327,15 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         self, kernel: helion.Kernel, args: tuple[torch.Tensor, ...]
     ) -> tuple[helion.runtime.kernel.BoundKernel, list[helion.Config]]:
         """Bind ``kernel`` and return the heuristic's seeds, checking that the
-        registry planted exactly those at bind."""
+        registry planted exactly those at bind, ahead of the search surface's
+        own (``MetalSearchSurface.seed_configs``: a lane-walk seed for a row
+        wider than its threads)."""
         bound = kernel.bind(args)
         seeds = _heuristic_seeds(bound)
         self.assertLessEqual(len(seeds), 2)
         spec = bound.config_spec
-        self.assertEqual(spec.compiler_seed_configs, seeds)
+        surface = [s for s in spec.autotune_seed_configs() if s not in seeds]
+        self.assertEqual(spec.compiler_seed_configs, [*seeds, *surface])
         self.assertEqual(
             spec.autotuner_heuristics,
             [MetalRowReductionHeuristic.name] if seeds else [],

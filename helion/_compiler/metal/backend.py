@@ -111,6 +111,40 @@ def _reduction_contracted(block_id: int, contracted: set[int]) -> bool:
     return not contracted.isdisjoint((block_id, *padded_twins(block_id)))
 
 
+def _lane_walk_rows(device_ir: DeviceIR, config_spec: ConfigSpec) -> frozenset[int]:
+    """``MetalKernelFacts.lane_walk_rows``: the ``reduction_loops`` dims a
+    persistent strategy can walk in lanes.  ``create_reduction_strategy``
+    refuses a dim of runtime extent, and ``fold_lanes`` one a reduction
+    contracts, itself or through a padded twin, beside another reduction
+    dim.  Read at bind from the lowered graphs' reductions
+    (``_contracted_reduction_blocks`` adds the reduction facts, built
+    later), and without telling a padded twin from another dim
+    (``padded_twin_owner`` reads the device IR, which bind hasn't published
+    yet): a dim beside other reduction dims walks only when none of them is
+    contracted."""
+    from ..compile_environment import CompileEnvironment
+    from ..inductor_lowering import ReductionLowering
+
+    env = CompileEnvironment.current()
+    contracted = {
+        lowering.block_index
+        for graph in device_ir.graphs
+        for node in graph.graph.nodes
+        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    }
+    reductions = [info.block_id for info in env.block_sizes if info.reduction]
+    rows = set()
+    for spec in config_spec.reduction_loops:
+        block_id = spec.block_id
+        if static_extent(env.block_sizes[block_id].size) is None:
+            continue
+        others = [b for b in reductions if b != block_id]
+        if others and not contracted.isdisjoint((block_id, *others)):
+            continue
+        rows.add(block_id)
+    return frozenset(rows)
+
+
 def _widen_k(config: Config, block: int) -> bool:
     """Whether a fragment K loop over ``block`` may run a few-row matmul's
     transposed form (``mpp_matmul._widen``): its tiles are whole, the K
@@ -964,6 +998,11 @@ class MetalBackend(Backend):
         if [list(phase.roots) for phase in device_ir.phases] == [[0], [1]]:
             config_spec.backend_facts = dataclasses.replace(
                 kernel_facts(config_spec), tile_barrier=True
+            )
+        lane_walk_rows = _lane_walk_rows(device_ir, config_spec)
+        if lane_walk_rows:
+            config_spec.backend_facts = dataclasses.replace(
+                kernel_facts(config_spec), lane_walk_rows=lane_walk_rows
             )
 
     def _register_search_surface(
@@ -1968,7 +2007,8 @@ class MetalBackend(Backend):
           wide for a threadgroup are normally rolled by the config spec, but
           one the roller rejected (e.g. fused with a matmul) stays persistent,
           and so does one an override's ``reduction_loops`` entry of None
-          keeps (``walks_wide_persistent_reductions``).
+          keeps (``walks_wide_persistent_reductions``), or a config's under
+          ``metal_lane_walk`` (``MetalSearchSurface.keeps_wide_persistent_reduction``).
         - Looped covers one rolled chunk per iteration.  The chunk is sized
           from ``reduction_loops``, then ``adjust_reduction_thread_count``
           shrinks the span to fit whatever the tile axes left over -- and can
