@@ -20,6 +20,7 @@ from .tile_dependency import Incidence
 from .tile_dependency import KeyPartition
 from .tile_dependency import TileDependencyGraph
 from .tile_dependency import TileDependencyRelation
+from .tile_dependency import coarser_incidence
 from .tile_dependency import consumer_to_preceding_site_relation
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import forget_memoized
@@ -48,6 +49,14 @@ _MAX_SYMBOLIC_RELATION_WORK = 2_000_000
 # Why an exact all-to-all dependency gets a root barrier and no counter.
 _ALL_TO_ALL = "every consumer task waits for every producer task (exact)"
 _OUT_OF_BUDGET = "the scheduler's work budget ran out"
+# Root barriers the scheduler prefers to a counter it has (no coarser relation
+# changes them, unlike a relation whose form has no counter).
+_CHEAPER = (
+    "a root barrier is cheaper (fewer releases, or its producer root fits in one wave)"
+)
+_NOT_PROGRESS_SAFE = "the schedule with its counter is not progress-safe"
+_NO_DISPATCH = "the {} dispatch admits no schedule with its counter"
+_CHOSEN_BARRIERS = (_ALL_TO_ALL, _OUT_OF_BUDGET, _CHEAPER, _NOT_PROGRESS_SAFE)
 
 
 def _new_relation_work_budget() -> Callable[[int], bool]:
@@ -1051,6 +1060,11 @@ class StaticPipelinePlan:
     barrier_reasons: Mapping[DependencyObligation, str] = dataclasses.field(
         default_factory=dict, compare=False
     )
+    # The obligations of barrier_reasons whose relation's form found no
+    # counter (none of their reasons is a choice: _CHOSEN_BARRIERS, dispatch).
+    form_failures: frozenset[DependencyObligation] = dataclasses.field(
+        default=frozenset(), compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.dispatch_mode not in ("static", "claimed", "dynamic"):
@@ -2026,17 +2040,24 @@ def _build_readiness_events(
     charge: Callable[[int], bool],
     fallback_reasons: dict[DependencyObligation, str] | None = None,
     unkeyed: set[DependencyObligation] | None = None,
+    symbolic_dependencies: tuple[TileDependencyRelation, ...] | None = None,
+    coarsened: frozenset[DependencyObligation] = frozenset(),
 ) -> tuple[ReadinessEvent, ...]:
-    """Build canonical readiness events from the dependency graph; records in
-    ``fallback_reasons`` why an obligation lost a keyed relation (for those only a
-    whole-root event covers, why they have no keyed one) and in ``unkeyed`` the
-    obligations only a whole-root event covers."""
-    symbolic_dependencies = instantiate_symbolic_dependencies(
-        dependency_graph,
-        root_domains=root_domains,
-        site_domains=site_domains,
-        prove_nonnegative=prove_nonnegative,
-    )
+    """Build canonical readiness events from the dependency graph (or from its
+    given ``symbolic_dependencies``); records in ``fallback_reasons`` why an
+    obligation lost a keyed relation (for those only a whole-root event covers,
+    why they have no keyed one) and in ``unkeyed`` the obligations only a
+    whole-root event covers.  A producer with a ``coarsened`` obligation (the
+    ladder's) forms its own consumer quotient: joined with another producer's,
+    its wait would move to that producer's first read, ahead of the barrier
+    wait it replaces."""
+    if symbolic_dependencies is None:
+        symbolic_dependencies = instantiate_symbolic_dependencies(
+            dependency_graph,
+            root_domains=root_domains,
+            site_domains=site_domains,
+            prove_nonnegative=prove_nonnegative,
+        )
     site_by_id = {site.site_id: site for site in dependency_graph.execution_sites}
     reasons: dict[DependencyObligation, str] = {}
     exact: list[TileDependencyRelation] = []
@@ -2161,9 +2182,10 @@ def _build_readiness_events(
                 )
 
     # Consumer keys carry a fallback flag: root-entry projections of nested
-    # consumers stay out of direct root events so a nested counter can drop them.
+    # consumers stay out of direct root events so a nested counter can drop them;
+    # and the producer root a coarsened relation keeps apart (else -1).
     exact_relations: dict[
-        tuple[int, int | None, CoordinateDomain, bool],
+        tuple[int, int | None, CoordinateDomain, bool, int],
         dict[
             tuple[int, int | None, CoordinateDomain],
             list[tuple[Incidence, DependencyObligation]],
@@ -2181,7 +2203,14 @@ def _build_readiness_events(
         fallback: bool = False,
     ) -> None:
         relation = incidence.items_by_key
-        consumer = (consumer_root, consumer_site_id, relation.source_domain, fallback)
+        apart = producer_root if covered_obligations & coarsened else -1
+        consumer = (
+            consumer_root,
+            consumer_site_id,
+            relation.source_domain,
+            fallback,
+            apart,
+        )
         producer = (producer_root, producer_site_id, relation.target_domain)
         exact_relations.setdefault(consumer, {}).setdefault(producer, []).extend(
             (incidence, obligation) for obligation in covered_obligations
@@ -2340,9 +2369,10 @@ def _build_readiness_events(
             item[0][0],
             -1 if item[0][1] is None else item[0][1],
             item[0][3],
+            item[0][4],
         ),
     ):
-        consumer_root, consumer_site_id, consumer_domain, _fallback = consumer
+        consumer_root, consumer_site_id, consumer_domain, _fallback, _apart = consumer
         merged_relations: list[
             tuple[
                 tuple[int, int | None, CoordinateDomain],
@@ -3424,221 +3454,317 @@ def build_static_pipeline_plan(
             )
         ),
     )
-    fallback_reasons: dict[DependencyObligation, str] = {}
-    unkeyed: set[DependencyObligation] = set()
-    events = _build_readiness_events(
-        dependency_graph,
-        root_domains=root_domains,
-        site_domains=site_domains,
-        publishable_site_ids=publishable_site_ids,
-        prove_nonnegative=prove_nonnegative,
-        charge=charge,
-        fallback_reasons=fallback_reasons,
-        unkeyed=unkeyed,
-    )
-    readiness_graph = ReadinessGraph(root_domains, events)
-    # Why the obligations of events no counter takes have none.
-    skipped: dict[DependencyObligation, str] = {}
-    obligations_by_root_pair = dependency_graph.obligations_by_root_pair()
 
-    def try_plan(
-        counters: tuple[ReadinessCounterPlan, ...],
-        barriers: frozenset[tuple[int, int]],
-        dispatch_mode: CrossLoopDispatchMode = "static",
-    ) -> StaticPipelinePlan | None:
-        return _try_finalize_pipeline_proposal(
-            readiness_graph=readiness_graph,
-            obligations_by_root_pair=obligations_by_root_pair,
-            configured_orders=root_task_orders,
-            worker_count=worker_count,
-            readiness_counters=counters,
-            root_barrier_edges=barriers,
-            dispatch_mode=dispatch_mode,
-            trailing_roots=trailing_roots,
+    def plan_for(
+        symbolic_dependencies: tuple[TileDependencyRelation, ...],
+        coarsened: frozenset[DependencyObligation] = frozenset(),
+    ) -> StaticPipelinePlan:
+        charge = _new_relation_work_budget()
+        fallback_reasons: dict[DependencyObligation, str] = {}
+        unkeyed: set[DependencyObligation] = set()
+        events = _build_readiness_events(
+            dependency_graph,
+            root_domains=root_domains,
+            site_domains=site_domains,
+            publishable_site_ids=publishable_site_ids,
+            prove_nonnegative=prove_nonnegative,
             charge=charge,
-            pre_wait_roots=pre_wait_roots,
+            fallback_reasons=fallback_reasons,
+            unkeyed=unkeyed,
+            symbolic_dependencies=symbolic_dependencies,
+            coarsened=coarsened,
         )
+        readiness_graph = ReadinessGraph(root_domains, events)
+        # Why the obligations of events no counter takes have none.
+        skipped: dict[DependencyObligation, str] = {}
+        obligations_by_root_pair = dependency_graph.obligations_by_root_pair()
 
-    def finalize_plan(
-        counters: tuple[ReadinessCounterPlan, ...],
-        dispatch_mode: CrossLoopDispatchMode = "static",
-    ) -> tuple[
-        tuple[ReadinessCounterPlan, ...],
-        frozenset[tuple[int, int]],
-        StaticPipelinePlan | None,
-    ]:
-        counters, barriers = _finalize_emitted_synchronization(
-            readiness_graph=readiness_graph,
-            obligations_by_root_pair=obligations_by_root_pair,
-            readiness_counters=counters,
+        def try_plan(
+            counters: tuple[ReadinessCounterPlan, ...],
+            barriers: frozenset[tuple[int, int]],
+            dispatch_mode: CrossLoopDispatchMode = "static",
+        ) -> StaticPipelinePlan | None:
+            return _try_finalize_pipeline_proposal(
+                readiness_graph=readiness_graph,
+                obligations_by_root_pair=obligations_by_root_pair,
+                configured_orders=root_task_orders,
+                worker_count=worker_count,
+                readiness_counters=counters,
+                root_barrier_edges=barriers,
+                dispatch_mode=dispatch_mode,
+                trailing_roots=trailing_roots,
+                charge=charge,
+                pre_wait_roots=pre_wait_roots,
+            )
+
+        def finalize_plan(
+            counters: tuple[ReadinessCounterPlan, ...],
+            dispatch_mode: CrossLoopDispatchMode = "static",
+        ) -> tuple[
+            tuple[ReadinessCounterPlan, ...],
+            frozenset[tuple[int, int]],
+            StaticPipelinePlan | None,
+        ]:
+            counters, barriers = _finalize_emitted_synchronization(
+                readiness_graph=readiness_graph,
+                obligations_by_root_pair=obligations_by_root_pair,
+                readiness_counters=counters,
+            )
+            return counters, barriers, try_plan(counters, barriers, dispatch_mode)
+
+        nested_loop_counters = collect_nested_loop_scheduling_counters(
+            readiness_graph, charge, skipped
         )
-        return counters, barriers, try_plan(counters, barriers, dispatch_mode)
+        nested_loop_obligations = _covered_obligations(nested_loop_counters)
 
-    nested_loop_counters = collect_nested_loop_scheduling_counters(
-        readiness_graph, charge, skipped
-    )
-    nested_loop_obligations = _covered_obligations(nested_loop_counters)
+        all_resident_candidate_counters = (
+            *choose_readiness_counters(
+                readiness_graph,
+                (),
+                excluded_obligations=nested_loop_obligations,
+                charge=charge,
+                skipped=skipped,
+            ),
+            *nested_loop_counters,
+        )
+        candidate_obligations = _covered_obligations(all_resident_candidate_counters)
+        # A path that failed before another covered the obligation leaves no reason.
+        for obligation in candidate_obligations:
+            skipped.pop(obligation, None)
+        try:
+            all_resident_counters, all_resident_barriers, all_resident_plan = (
+                finalize_plan(all_resident_candidate_counters)
+            )
+        except (ValueError, exc.CrossLoopSchedulingError) as error:
+            raise exc.InvalidConfig(
+                f"the num_sm_multiplier grid of {worker_count} workers does not "
+                "admit complete cross-loop synchronization"
+            ) from error
+        if all_resident_plan is None and all_resident_counters:
+            with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
+                (
+                    all_resident_counters,
+                    all_resident_barriers,
+                    all_resident_plan,
+                ) = finalize_plan(())
+                for obligation in candidate_obligations:
+                    skipped.setdefault(obligation, _NOT_PROGRESS_SAFE)
+        if all_resident_plan is None:
+            raise exc.InvalidConfig(
+                f"the num_sm_multiplier grid of {worker_count} workers does not "
+                "admit a progress-safe all-resident cross-loop schedule"
+            )
 
-    all_resident_candidate_counters = (
-        *choose_readiness_counters(
+        cheaper_counters = _without_wave_dominated_nested_counters(
+            all_resident_plan, cross_loop_dispatch_mode
+        )
+        if cheaper_counters != all_resident_plan.readiness_counters:
+            with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
+                dropped = _covered_obligations(
+                    all_resident_plan.readiness_counters
+                ) - _covered_obligations(cheaper_counters)
+                cheaper_counters, cheaper_barriers, cheaper_plan = finalize_plan(
+                    cheaper_counters
+                )
+                if cheaper_plan is not None:
+                    all_resident_counters = cheaper_counters
+                    all_resident_barriers = cheaper_barriers
+                    all_resident_plan = cheaper_plan
+                    for obligation in dropped:
+                        skipped.setdefault(
+                            obligation,
+                            _CHEAPER,
+                        )
+
+        continuation_candidates = derive_final_arrival_continuations(
+            readiness_graph, all_resident_counters
+        )
+        causal_relations = dict(
+            _root_causal_prerequisite_relations(readiness_graph, charge)
+            if continuation_candidates
+            else ()
+        )
+        continuations = choose_final_arrival_continuations(
             readiness_graph,
-            (),
-            excluded_obligations=nested_loop_obligations,
+            continuation_candidates,
+            all_resident_plan,
+            excluded_roots=continuation_ineligible_roots,
+            causal_relations=causal_relations,
             charge=charge,
-            skipped=skipped,
-        ),
-        *nested_loop_counters,
-    )
-    candidate_obligations = _covered_obligations(all_resident_candidate_counters)
-    # A path that failed before another covered the obligation leaves no reason.
-    for obligation in candidate_obligations:
-        skipped.pop(obligation, None)
-    try:
-        all_resident_counters, all_resident_barriers, all_resident_plan = finalize_plan(
-            all_resident_candidate_counters
         )
-    except (ValueError, exc.CrossLoopSchedulingError) as error:
-        raise exc.InvalidConfig(
-            f"the num_sm_multiplier grid of {worker_count} workers does not "
-            "admit complete cross-loop synchronization"
-        ) from error
-    if all_resident_plan is None and all_resident_counters:
-        with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
-            (
+        continuation_counters = _assign_final_arrival_continuations(
+            readiness_graph,
+            all_resident_counters,
+            continuations,
+        )
+        proposal = all_resident_plan
+        if cross_loop_dispatch_mode != "static" or (
+            continuations and continuation_counters is not None
+        ):
+            candidate_counters = (
+                continuation_counters
+                if continuations and continuation_counters is not None
+                else all_resident_counters
+            )
+            candidate = try_plan(
+                candidate_counters,
+                all_resident_barriers,
+                cross_loop_dispatch_mode,
+            )
+            final_continuations = (
+                None
+                if candidate is None
+                else _emitted_final_arrival_continuations(
+                    readiness_graph, candidate.readiness_counters
+                )
+            )
+            if (
+                candidate is not None
+                and final_continuations is not None
+                and choose_final_arrival_continuations(
+                    readiness_graph,
+                    final_continuations,
+                    candidate,
+                    excluded_roots=continuation_ineligible_roots,
+                    causal_relations=causal_relations,
+                    charge=charge,
+                )
+                == final_continuations
+            ):
+                proposal = candidate
+        if proposal.dispatch_mode != cross_loop_dispatch_mode:
+            # Continuation ownership is optional. Retry the identical claimed or
+            # dynamic dispatch with every root resident before rejecting the mode.
+            proposal = try_plan(
                 all_resident_counters,
                 all_resident_barriers,
-                all_resident_plan,
-            ) = finalize_plan(())
-            for obligation in candidate_obligations:
-                skipped.setdefault(
-                    obligation, "the schedule with its counter is not progress-safe"
-                )
-    if all_resident_plan is None:
-        raise exc.InvalidConfig(
-            f"the num_sm_multiplier grid of {worker_count} workers does not "
-            "admit a progress-safe all-resident cross-loop schedule"
-        )
-
-    cheaper_counters = _without_wave_dominated_nested_counters(
-        all_resident_plan, cross_loop_dispatch_mode
-    )
-    if cheaper_counters != all_resident_plan.readiness_counters:
-        with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
-            dropped = _covered_obligations(
-                all_resident_plan.readiness_counters
-            ) - _covered_obligations(cheaper_counters)
-            cheaper_counters, cheaper_barriers, cheaper_plan = finalize_plan(
-                cheaper_counters
+                cross_loop_dispatch_mode,
             )
-            if cheaper_plan is not None:
-                all_resident_counters = cheaper_counters
-                all_resident_barriers = cheaper_barriers
-                all_resident_plan = cheaper_plan
-                for obligation in dropped:
+            if proposal is None:
+                with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
+                    _, _, proposal = finalize_plan((), cross_loop_dispatch_mode)
+                for obligation in candidate_obligations:
                     skipped.setdefault(
                         obligation,
-                        "a root barrier is cheaper (its producer root fits in one wave)",
+                        _NO_DISPATCH.format(cross_loop_dispatch_mode),
                     )
-
-    continuation_candidates = derive_final_arrival_continuations(
-        readiness_graph, all_resident_counters
-    )
-    causal_relations = dict(
-        _root_causal_prerequisite_relations(readiness_graph, charge)
-        if continuation_candidates
-        else ()
-    )
-    continuations = choose_final_arrival_continuations(
-        readiness_graph,
-        continuation_candidates,
-        all_resident_plan,
-        excluded_roots=continuation_ineligible_roots,
-        causal_relations=causal_relations,
-        charge=charge,
-    )
-    continuation_counters = _assign_final_arrival_continuations(
-        readiness_graph,
-        all_resident_counters,
-        continuations,
-    )
-    proposal = all_resident_plan
-    if cross_loop_dispatch_mode != "static" or (
-        continuations and continuation_counters is not None
-    ):
-        candidate_counters = (
-            continuation_counters
-            if continuations and continuation_counters is not None
-            else all_resident_counters
-        )
-        candidate = try_plan(
-            candidate_counters,
-            all_resident_barriers,
-            cross_loop_dispatch_mode,
-        )
-        final_continuations = (
-            None
-            if candidate is None
-            else _emitted_final_arrival_continuations(
-                readiness_graph, candidate.readiness_counters
-            )
-        )
-        if (
-            candidate is not None
-            and final_continuations is not None
-            and choose_final_arrival_continuations(
-                readiness_graph,
-                final_continuations,
-                candidate,
-                excluded_roots=continuation_ineligible_roots,
-                causal_relations=causal_relations,
-                charge=charge,
-            )
-            == final_continuations
-        ):
-            proposal = candidate
-    if proposal.dispatch_mode != cross_loop_dispatch_mode:
-        # Continuation ownership is optional. Retry the identical claimed or
-        # dynamic dispatch with every root resident before rejecting the mode.
-        proposal = try_plan(
-            all_resident_counters,
-            all_resident_barriers,
-            cross_loop_dispatch_mode,
-        )
-        if proposal is None:
-            with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
-                _, _, proposal = finalize_plan((), cross_loop_dispatch_mode)
-            for obligation in candidate_obligations:
-                skipped.setdefault(
-                    obligation,
-                    f"the {cross_loop_dispatch_mode} dispatch admits no schedule "
-                    "with its counter",
+            if proposal is None:
+                raise exc.InvalidConfig(
+                    "the requested dynamic cross-loop pipeline does not admit a "
+                    "progress-safe cross-loop schedule"
                 )
-        if proposal is None:
-            raise exc.InvalidConfig(
-                "the requested dynamic cross-loop pipeline does not admit a "
-                "progress-safe cross-loop schedule"
-            )
-    return dataclasses.replace(
-        proposal,
-        barrier_reasons=_barrier_reasons(
+        barrier_reasons, form_failures = _barrier_reasons(
             proposal,
             obligations_by_root_pair,
             candidate_obligations,
             skipped,
             fallback_reasons,
             frozenset(unkeyed),
-        ),
-        peer_edges=peer_edges,
-        # Parity and credit already keep in-band roots from reusing live buffers.
-        done_roots=_unordered_reuse_roots(
-            tuple(pair for pair, _ in peer_pairs),
-            peer_edges,
-            peer_counters,
-            dependency_graph.inband_read_roots,
-            proposal.root_barrier_edges,
-        ),
-        peer_counters=peer_counters,
+            (*_CHOSEN_BARRIERS, _NO_DISPATCH.format(cross_loop_dispatch_mode)),
+        )
+        return dataclasses.replace(
+            proposal,
+            barrier_reasons=barrier_reasons,
+            form_failures=form_failures,
+            peer_edges=peer_edges,
+            # Parity and credit already keep in-band roots from reusing live buffers.
+            done_roots=_unordered_reuse_roots(
+                tuple(pair for pair, _ in peer_pairs),
+                peer_edges,
+                peer_counters,
+                dependency_graph.inband_read_roots,
+                proposal.root_barrier_edges,
+            ),
+            peer_counters=peer_counters,
+        )
+
+    symbolic_dependencies = instantiate_symbolic_dependencies(
+        dependency_graph,
+        root_domains=root_domains,
+        site_domains=site_domains,
+        prove_nonnegative=prove_nonnegative,
     )
+    plan = plan_for(symbolic_dependencies)
+    # The ladder: an obligation a root barrier orders because its relation's
+    # form found no counter (StaticPipelinePlan.form_failures) retries one rung
+    # coarser (coarser_incidence) while that leaves fewer obligations to root
+    # barriers, so a finer relation never ends on a barrier a coarser one
+    # avoids.  Only root pairs every such obligation of which may retry can
+    # lose their barrier; an obligation that lost its counter only to its
+    # pair's barrier (no cause) keeps its relation.  A trial keeps the
+    # coarsenings of the obligations it covers and reverts the others (they
+    # bought nothing), and is taken only if no obligation loses a counter.  A
+    # coarsened relation's producer keeps a consumer quotient of its own, so
+    # its wait stays at its own reads.
+    pairs = dependency_graph.obligations_by_root_pair()
+    obligations = frozenset().union(*(o for _pair, o in pairs))
+    incidences = {
+        (d.dependency_id, d.producer_site_id, d.consumer_site_id): d
+        for d in symbolic_dependencies
+    }
+    rungs: dict[DependencyObligation, int] = {}
+    coarsened: frozenset[DependencyObligation] = frozenset()
+    while True:
+        uncovered = obligations - _covered_obligations(plan.readiness_counters)
+        coarser: dict[DependencyObligation, tuple[int, TileDependencyRelation]] = {}
+        for _pair, pair_obligations in pairs:
+            trials = {}
+            for obligation in pair_obligations & uncovered:
+                if obligation not in plan.barrier_reasons:
+                    continue
+                # (A site with no static extent has no relation.)
+                dependency = incidences.get(obligation)
+                if (
+                    dependency is None
+                    or dependency.incidence is None
+                    or obligation not in plan.form_failures
+                ):
+                    break
+                for rung in range(rungs.get(obligation, 0) + 1, 3):
+                    incidence = coarser_incidence(
+                        dependency.incidence,
+                        rung,
+                        consumer_root=root_domains[dependency.consumer_root],
+                        producer_root=root_domains[dependency.producer_root],
+                    )
+                    if incidence is not None:
+                        trials[obligation] = (
+                            rung,
+                            dataclasses.replace(dependency, incidence=incidence),
+                        )
+                        break
+                else:
+                    break
+            else:
+                coarser.update(trials)
+        tried = {obligation: rung for obligation, (rung, _d) in coarser.items()}
+        trial = None
+        while coarser:
+            trial_incidences = {
+                **incidences,
+                **{obligation: d for obligation, (_rung, d) in coarser.items()},
+            }
+            try:
+                trial = plan_for(
+                    tuple(trial_incidences.values()), coarsened | frozenset(coarser)
+                )
+            except (exc.InvalidConfig, exc.CrossLoopSchedulingError):
+                return plan
+            kept = {
+                obligation: trial_rung
+                for obligation, trial_rung in coarser.items()
+                if obligation in _covered_obligations(trial.readiness_counters)
+            }
+            if kept == coarser:
+                break
+            coarser, trial = kept, None
+        if trial is None or not (
+            obligations - _covered_obligations(trial.readiness_counters) < uncovered
+        ):
+            return plan
+        plan, incidences = trial, trial_incidences
+        coarsened |= frozenset(coarser)
+        rungs.update(tried)
 
 
 def _unordered_reuse_roots(
@@ -3719,10 +3845,13 @@ def _barrier_reasons(
     skipped: Mapping[DependencyObligation, str],
     fallback_reasons: Mapping[DependencyObligation, str],
     unkeyed: frozenset[DependencyObligation],
-) -> dict[DependencyObligation, str]:
-    """Why each obligation a root barrier of ``plan`` orders has no counter.  An
-    obligation a candidate counter covered with no skip recorded lost it only to
-    a barrier that orders it anyway: no cause, left out."""
+    chosen: tuple[str, ...],
+) -> tuple[dict[DependencyObligation, str], frozenset[DependencyObligation]]:
+    """Why each obligation a root barrier of ``plan`` orders has no counter,
+    and those of them whose relation's form found none (no reason in
+    ``chosen``, the scheduler's deliberate barriers).  An obligation a
+    candidate counter covered with no skip recorded lost it only to a barrier
+    that orders it anyway: no cause, left out."""
     covered = _covered_obligations(plan.readiness_counters)
     ordered = _root_barrier_reachability(plan.root_barrier_edges)
 
@@ -3734,8 +3863,8 @@ def _barrier_reasons(
             return None
         return reason
 
-    return {
-        obligation: "; ".join(
+    causes = {
+        obligation: tuple(
             dict.fromkeys(
                 reason
                 for reason in (
@@ -3745,12 +3874,22 @@ def _barrier_reasons(
                 if reason is not None
             )
         )
-        or "no readiness counter was selected"
         for pair, obligations in obligations_by_root_pair
         if pair in ordered
         for obligation in obligations - covered
         if obligation in skipped or obligation not in candidate_obligations
     }
+    return (
+        {
+            obligation: "; ".join(reasons) or "no readiness counter was selected"
+            for obligation, reasons in causes.items()
+        },
+        frozenset(
+            obligation
+            for obligation, reasons in causes.items()
+            if reasons and not any(reason in chosen for reason in reasons)
+        ),
+    )
 
 
 def _select_root_barrier_edges(

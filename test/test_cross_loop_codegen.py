@@ -5872,6 +5872,14 @@ def test_relations_contain_the_truth(
         key += "/" + "x".join(map(str, shape))
     expected = _ORACLE_INEXACT.get(key, (report.exact, 0, 0))
     assert report.precision == expected, (key, report.precision)
+    if static:
+        # The scheduler's ladder only adds pairs: coarser rungs stay sound.
+        for rung in (1, 2):
+            with tile_dependency_oracle.coarsened(rung), cuda_metadata_trace():
+                coarse = tile_dependency_oracle.check(
+                    kernel, args, tile_dependency_oracle.uniform_config(kernel, args)
+                )
+            coarse.assert_sound(unchecked=reasons)
 
 
 @pytest.mark.cpu_only

@@ -16,10 +16,17 @@ and the verify megakernels run the oracle in their own modules.
 from __future__ import annotations
 
 import dataclasses
+import random
+from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
+import numpy as np
 import pytest
+import sympy
 import torch
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import PythonMod
 
 import helion
 from helion._compiler import tile_dependency as td
@@ -480,6 +487,21 @@ def _update_then_copy(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@_kernel
+def nested_windows(x: torch.Tensor) -> torch.Tensor:
+    """Each consumer task's nested iterations read consecutive windows."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for g in hl.tile(n // 64, block_size=1):
+        for k in hl.tile(4, block_size=1):
+            base = g.begin * 64 + k.begin * 16
+            out[base + hl.arange(16)] = hl.load(tmp, [base + hl.arange(16)]) * 2
+    return out
+
+
 def _reads_the_upper_half(x: torch.Tensor) -> torch.Tensor:
     """A view at a symbolic offset under dynamic shapes."""
     rows, width = x.size()
@@ -569,6 +591,7 @@ CASES = {
     ),
     "offset_begin": (offset_begin, _f32(64, 128), (0, 0, 1), ()),
     "split_k_partials": (split_k_partials, _f32(64, 128), (1, 0, 0), ()),
+    "nested_windows": (nested_windows, _f32(256), (0, 1, 0), ()),
     "dynamic_upper_half": (
         _dynamic(_reads_the_upper_half),
         _f32(64, 128),
@@ -622,6 +645,151 @@ def test_an_input_updated_in_place_under_dynamic_shapes() -> None:
     report = _check(kernel, (contiguous,), runtime_args=(expanded,))
     report.assert_sound()
     assert report.precision == (0, 0, 3) and report.ordered == 3, report
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("rung", [1, 2])
+def test_coarser_rungs_contain_the_truth(rung: int) -> None:
+    """The scheduler's ladder only adds pairs: every case's relations on a
+    coarser rung are sound, counts and orders too."""
+    with oracle.coarsened(rung):
+        for kernel, args, _precision, unchecked in CASES.values():
+            _check(kernel, args).assert_sound(unchecked=unchecked)
+
+
+def _random_relation(
+    rng: random.Random,
+) -> tuple[td.CoordinateRelation, td.CoordinateDomain, td.CoordinateDomain]:
+    """1-3 pieces from consumer (g [, nested k]) to producer (p [, nested q]):
+    affine, quotient, remainder, decreasing, clipped, constant bounds; some
+    strided."""
+    g_axis, k_axis, p_axis, q_axis = 10, 11, 20, 21
+    g, k = td.coordinate_axis_symbol(g_axis), td.coordinate_axis_symbol(k_axis)
+    ng, nk, np_, nq = (rng.randint(1, 5), rng.randint(1, 4), rng.randint(2, 16), 2)
+    nested_consumer, nested_producer = rng.random() < 0.75, rng.random() < 0.3
+    consumer_axes = ((g_axis, ng), (k_axis, nk))[: 2 if nested_consumer else 1]
+    producer_axes = ((p_axis, np_), (q_axis, nq))[: 2 if nested_producer else 1]
+    kk = k if nested_consumer else sympy.Integer(0)
+    pieces = []
+    for _ in range(rng.randint(1, 3)):
+        bounds = []
+        for axis, count in consumer_axes:
+            lo = rng.randint(0, count - 1)
+            bounds.append(
+                (axis, lo, rng.randint(lo + 1, count), 2 if rng.random() < 0.15 else 1)
+            )
+        a, b, c, w = (
+            rng.randint(0, 4),
+            rng.randint(0, 3),
+            rng.randint(0, 3),
+            rng.randint(1, 4),
+        )
+        begin, end = {
+            "affine": (a * g + b * kk + c, a * g + b * kk + c + w),
+            "quotient": (
+                a * g + b * FloorDiv(kk + c, 2),
+                a * g + b * FloorDiv(kk + c, 2) + w,
+            ),
+            "remainder": (
+                PythonMod(a * g + kk + c, np_),
+                PythonMod(a * g + kk + c, np_) + 1,
+            ),
+            "decreasing": (np_ - w - a * g - b * kk, np_ - a * g - b * kk),
+            "clipped": (a * g + b * kk, sympy.Min(a * g + b * kk + w + c, np_)),
+            "constant": (sympy.Integer(c), sympy.Integer(c + w)),
+        }[
+            rng.choice(
+                [
+                    "affine",
+                    "affine",
+                    "quotient",
+                    "remainder",
+                    "decreasing",
+                    "clipped",
+                    "constant",
+                ]
+            )
+        ]
+        targets = [(p_axis, begin, end, 2 if rng.random() < 0.15 else 1)]
+        if nested_producer:
+            targets.append((q_axis, sympy.Integer(0), sympy.Integer(nq), 1))
+        pieces.append(td._CoordinateRelationPiece(tuple(bounds), tuple(targets)))
+    consumer = td.CoordinateDomain(tuple(a for a, _ in consumer_axes), consumer_axes)
+    producer = td.CoordinateDomain(tuple(a for a, _ in producer_axes), producer_axes)
+    roots = (
+        td.CoordinateDomain((g_axis,), ((g_axis, ng),)),
+        td.CoordinateDomain((p_axis,), ((p_axis, np_),)),
+    )
+    return td.CoordinateRelation(consumer, producer, tuple(pieces)), *roots
+
+
+def _targets_in_domain(relation: td.CoordinateRelation, source: oracle.Points) -> bool:
+    """Every nonempty target range of each source point inside its axis."""
+    env = source.symbols()
+    counts = dict(relation.target_domain.axis_counts_items)
+    for piece in relation.pieces:
+        guard = oracle._guard(piece, source, env)
+        for axis, begin, end, _step in piece.target_ranges:
+            low, high = (
+                np.broadcast_to(
+                    np.asarray(oracle.evaluate(bound, env)), (source.count,)
+                )
+                for bound in (begin, end)
+            )
+            nonempty = guard & (high > low)
+            if (low[nonempty] < 0).any() or (high[nonempty] > counts[axis]).any():
+                return False
+    return True
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("seed", range(4))
+def test_coarser_rungs_contain_random_relations(seed: int) -> None:
+    """Each rung of coarser_incidence contains its relation, keeps its targets
+    in the producer domain, pairs its keys with its items, counts and orders
+    them, and rung 2 is one key (random relations, enumerated)."""
+    rng = random.Random(seed)
+    checked = 0
+    while checked < 200:
+        relation, consumer_root, producer_root = _random_relation(rng)
+        consumer = oracle.Points.of(relation.source_domain, {})
+        producer = oracle.Points.of(relation.target_domain, {})
+        try:
+            original = oracle.relation_matrix(relation, consumer, producer, {})
+        except oracle.Skip:
+            continue
+        if not original.any():
+            continue
+        checked += 1
+        incidence = td.Incidence.from_fibers(relation)
+        for rung in (1, 2):
+            coarse = td.coarser_incidence(
+                incidence,
+                rung,
+                consumer_root=consumer_root,
+                producer_root=producer_root,
+            )
+            if coarse is None:
+                continue
+            items = oracle.relation_matrix(coarse.items_by_key, consumer, producer, {})
+            assert not (original & ~items).any(), (seed, rung, relation, coarse)
+            # (relation_matrix drops targets outside the producer domain.)
+            assert not _targets_in_domain(relation, consumer) or _targets_in_domain(
+                coarse.items_by_key, consumer
+            ), (seed, rung, relation, coarse)
+            assert coarse.keys_by_item is not None
+            keys = oracle.relation_matrix(coarse.keys_by_item, producer, consumer, {})
+            assert (keys == items.T).all(), (seed, rung, relation, coarse)
+            report = oracle.Report()
+            fake = cast("oracle._Oracle", SimpleNamespace(report=report, hints={}))
+            oracle._Oracle.check_counts(fake, "rung", coarse, items, consumer, producer)
+            assert not report.findings, report.findings
+            if rung == 2:
+                assert (items == items[0]).all(), (seed, relation, coarse)
 
 
 @skipUnlessBackends(["triton"])
