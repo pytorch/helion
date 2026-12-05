@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -581,3 +583,50 @@ def test_device_fill_matches_the_reference(
         result = kernel(x)
         assert result.dtype == expected.dtype and result.shape == expected.shape
         assert torch.equal(result, expected)
+
+
+def test_the_fill_helper_computes_its_addresses_in_64_bits() -> None:
+    # The region's first element, an element's offset and a thread's index
+    # among the grid's threads are sizes of the tensor and of the launch:
+    # they need not fit 32 bits where the kernel's indices do.  The helper
+    # is DSL code that only a device runs, so its text is read here; the
+    # one 32-bit value left is the constant an integer fill stores.
+    spec = importlib.util.find_spec("helion._compiler.cute.remainder_fill_runtime")
+    assert spec is not None and spec.origin is not None
+    source = Path(spec.origin).read_text()
+    narrow = [line.strip() for line in source.splitlines() if "cutlass.Int32(" in line]
+    assert narrow == ["fill = tensor.element_type(cutlass.Int32(value))"]
+    assert "cutlass.Int64(tensor.stride[i])" in source
+
+
+@skipIfRefEager("generates code")
+@pytest.mark.slow
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_device_fill_of_a_row_past_32_bit_offsets() -> None:
+    # The last row of the output starts at element 2**31: two tensors of
+    # 4 GiB, so the slow tier, and only on a device with room for them.
+    # ``index_dtype=None``: the kernel picks the 64-bit indices its input
+    # needs whatever HELION_INDEX_DTYPE says.
+    rows, width = 65536, 32768
+    free, _total = torch.cuda.mem_get_info()
+    if free < 16 * 2**30:
+        pytest.skip("needs 16 GiB of free device memory")
+    x = torch.zeros((rows, width), dtype=torch.float16, device=DEVICE)
+    x[::4099, ::257] = 2.0
+    kernel = _kernel(_rows_plus_one_sevens, autotune_effort="none", index_dtype=None)
+    bound = kernel.bind((x,))
+    # The fill is the kernel's: the host's statement would pass this test
+    # without the helper.
+    assert (
+        "_cute_remainder_fill(out, dim=0, remainder=1, value=7, is_float=True)"
+        in bound.to_code(bound.config_spec.default_config())
+    )
+    result = kernel(x)
+    assert result.shape == (rows + 1, width)
+    assert torch.equal(result[-1], torch.full_like(result[-1], 7))
+    # In chunks of rows: a comparison of the whole tensors would take
+    # several times their size.
+    chunk = 4096
+    for start in range(0, rows, chunk):
+        assert torch.equal(result[start : start + chunk], x[start : start + chunk] + 1)
