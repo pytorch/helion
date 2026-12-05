@@ -3257,8 +3257,17 @@ class CuteBackend(Backend):
         rewrite_ast: bool,
     ) -> None:
         from . import runtime_hooks
+        from .host_values import remember_the_bind
 
+        remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
+
+    def guard_launches(
+        self, bound: BoundKernel[Any], run: Callable[..., Any]
+    ) -> Callable[..., Any]:
+        from .host_values import refuse_unheld_launches
+
+        return refuse_unheld_launches(bound, run)
 
     def host_structural_facts(
         self, host_function: HostFunction, config_spec: ConfigSpec
@@ -3724,7 +3733,11 @@ class CuteBackend(Backend):
         **kwargs: object,
     ) -> Config:
         from . import runtime_hooks
+        from .host_values import refuse_an_unheld_search
 
+        # A held bind launches only the calls that its proof is of, a
+        # search's among them; asked ahead of everything the search sets up.
+        refuse_an_unheld_search(bound_kernel, args)
         # Ahead of the budget below: a start that raises leaves the settings
         # as they are.
         runtime_hooks.begin_search(bound_kernel)

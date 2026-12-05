@@ -105,6 +105,7 @@ pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
 
 _STANDALONE_KEY_LIMIT = 3
 
@@ -1028,6 +1029,7 @@ def _stub_export_cache(
             wide_empty_grid=False,
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
+            without_per_call_facts=contextlib.nullcontext,
         ),
         kernel=helion.kernel(namespace["demo"], static_shapes=static),
         _normalized_config_copy=lambda config: config,
@@ -1958,6 +1960,7 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
             wide_empty_grid=False,
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
+            without_per_call_facts=contextlib.nullcontext,
         ),
         kernel=SimpleNamespace(
             name="demo",
@@ -2104,7 +2107,9 @@ def _bind_static_export_inputs(cache: AOTAutotuneCache, *args: object) -> None:
     cache.args = args
     if not hasattr(cache.kernel, "env"):
         cache.kernel.env = SimpleNamespace(
-            specialized_vars=set(), without_storage_facts=contextlib.nullcontext
+            specialized_vars=set(),
+            without_storage_facts=contextlib.nullcontext,
+            without_per_call_facts=contextlib.nullcontext,
         )
         cache.kernel.host_function = None
     kernel = cache.kernel.kernel
@@ -4159,6 +4164,41 @@ def test_fresh_aot_binding_preserves_explicit_selection_mode(
         ):
             assert cache.autotune() == selected
         assert compile_entry.call_count == int(mode == "compile")
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_a_standalone_module_is_generated_without_per_call_facts(
+    tmp_path: Path, static: bool
+) -> None:
+    # The standalone module selects a config, or under static shapes a
+    # variant, by the arguments' metadata and holds no cache key: its code is
+    # generated inside the binding's ``without_per_call_facts()``, as the
+    # code of a dependency-free export is.
+    inside: list[int] = []
+    depth = [0]
+
+    @contextlib.contextmanager
+    def without_per_call_facts() -> Iterator[None]:
+        depth[0] += 1
+        try:
+            yield
+        finally:
+            depth[0] -= 1
+
+    def to_triton_code(config: Config) -> str:
+        inside.append(depth[0])
+        return _stub_code("x")
+
+    cache = _stub_export_cache(tmp_path, static=static)
+    cache.kernel.env.without_per_call_facts = without_per_call_facts
+    cache.kernel.to_triton_code = to_triton_code
+    AOTAutotuneCache.clear_caches()
+    try:
+        cache._maybe_run_compile()
+        assert inside == [1]
+        assert depth[0] == 0
+    finally:
+        AOTAutotuneCache.clear_caches()
 
 
 if __name__ == "__main__":

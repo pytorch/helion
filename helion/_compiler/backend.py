@@ -3242,6 +3242,16 @@ class Backend(abc.ABC):
         is handed out (fresh or from the in-memory cache)."""
         return None
 
+    def guard_launches(
+        self, bound: BoundKernel[Any], run: Callable[..., Any]
+    ) -> Callable[..., Any]:
+        """Runs in ``BoundKernel.set_config`` on the compiled callable that
+        the bound kernel is about to launch its calls by: the callable that
+        it launches them by instead. A backend returns ``run`` behind what it
+        asks of every call of this bind; the generated code is not its to
+        change here."""
+        return run
+
     def after_failed_search(
         self, bound: BoundKernel[Any], args: Sequence[object]
     ) -> None:

@@ -4294,6 +4294,15 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """
         return self.kernel.settings
 
+    def _keyed_argument(self, position: int) -> Hashable:
+        """What the base specialization key of this binding holds of the
+        argument at ``position``: ``Kernel._base_specialization_key`` writes
+        one entry an argument, in the arguments' order, behind the entry of
+        the kernel's structural policy where it has one."""
+        return self._base_spec_key[
+            position + (self.kernel.cute_structural_policy is not None)
+        ]
+
     @property
     def config_spec(self) -> ConfigSpec:
         """
@@ -4459,6 +4468,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self.env.backend.check_export(self, options)
             with (
                 self._runtime_arg_values_for_codegen(),
+                # The module's own launcher validates the arguments' metadata
+                # and holds no cache key.
+                self.env.without_per_call_facts()
+                if dependency_free
+                else contextlib.nullcontext(),
                 measure("BoundKernel.generate_ast"),
             ):
 
@@ -5157,7 +5171,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """
         requested_config = config
         config = self._normalize_config(config)
-        self._run = self.compile_config(config)
+        self._run = self.env.backend.guard_launches(self, self.compile_config(config))
         self._config = config
         repro_config = (
             requested_config

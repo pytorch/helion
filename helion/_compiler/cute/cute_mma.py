@@ -35,6 +35,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch._prims_common import compute_required_storage_length
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.node import Node
 from torch.utils._sympy.functions import FloorDiv
@@ -5478,6 +5479,146 @@ def worklist_schedule_reads_layout(
         and not names_d_shift
         and not names_full_coverage
         and counts_fit_int32
+    )
+
+
+def _reach_tensors(env: CompileEnvironment) -> set[torch.Tensor]:
+    """The tensors whose elements the reach of the row indices is asked of:
+    the kernel's inputs and the tensors of its host code that a device loop
+    can address (``HostFunction.tensor_to_origin``, which takes in the
+    host's tensors where a device loop begins), its output among them. A
+    tensor that the host code makes behind its last device loop is addressed
+    by no device code, and is not asked."""
+    return {*env.input_sources, *HostFunction.current().tensor_to_origin}
+
+
+def _proven_span(env: CompileEnvironment, tensor: torch.Tensor) -> int | None:
+    """The offset of the last element of a tensor of the kernel from its
+    first, where the sizes and strides that give it are proven, or None.
+
+    The offset is one less than the storage length the sizes and strides
+    require (``compute_required_storage_length``, which Triton's refusal of a
+    far tensor reads too: ``SubscriptIndexing._needs_int64``). A concrete
+    size or stride is the trace's, and holds where the tensor's traced
+    strides do (``CompileEnvironment.traced_strides_hold``: not for an input
+    whose strides Inductor's graph keeps symbolic, which its placeholder has
+    as 1). A symbolic one is not proven, whatever its value at the bind.
+    (The strides of a tensor that the host code selects among tensors of
+    several layouts are symbols with the values of the one the trace took,
+    which is a tensor of the kernel itself.)
+
+    The trace's sizes and strides are those of a launch only where the
+    tensor as it is launched comes from what the bind's key holds, the
+    sizes and strides of the kernel's arguments
+    (``Kernel._specialization_key``), or from an allocation of the kernel's
+    own. One kind of tensor is not proven for that reason, however concrete
+    the trace holds it: one that the trace took from a real tensor
+    (``CompileEnvironment.input_sources``) which no argument supplies
+    (``CompileEnvironment.tensor_input_source``), a module global that a
+    device loop reads. The dispatch guards no global, and the generated code
+    reads the tensor behind the name at each launch, at whatever sizes and
+    strides it has then.
+
+    What the host code does with its tensors and the values that it lays
+    them out by are asked of the bind as a whole (``unheld_host_value``):
+    the host code of a proven bind names no global, calls nothing that the
+    compiler does not know and restrides no tensor in place."""
+    if tensor in env.input_sources and env.tensor_input_source(tensor) is None:
+        return None
+    concrete_holds = env.traced_strides_hold(tensor)
+    extents: list[list[int]] = []
+    for symbolic in (tensor.shape, tensor.stride()):
+        values: list[int] = []
+        for extent in symbolic:
+            if not isinstance(extent, int) or not concrete_holds:
+                return None
+            values.append(extent)
+        extents.append(values)
+    return compute_required_storage_length(extents[0], extents[1], 0) - 1
+
+
+def _index_reach_limit(env: CompileEnvironment) -> int | None:
+    """The furthest offset of an element from the first element of its
+    tensor that the generic lowering addresses under the kernel's row
+    indices, or None under 64-bit ones, which reach every element.
+
+    The generic lowering addresses an element by products of an index and a
+    stride in the row indices' type (``_cute_scalar_pointer_expr``), and the
+    index type is chosen from the elements each argument has
+    (``_resolve_index_widths``): not from how far apart they lie (a view of
+    few elements in a large storage is addressed outside it), and not from a
+    tensor the kernel allocates, which can have more elements than any
+    argument. The reach is the signed range of that type's width, for
+    unsigned row indices too: the DSL adds an offset to a pointer as a signed
+    number (under uint32 row indices the PTX extends the product by
+    ``cvt.s64.s32``, as under int32). KNOWN_GAPS.md records the three under
+    ``index-type-chosen-from-element-count``."""
+    rows = env.backend.tile_index_dtype(env.index_dtype)
+    return None if rows.itemsize >= 8 else 2 ** (8 * rows.itemsize - 1) - 1
+
+
+def _index_reach_proven(env: CompileEnvironment) -> bool:
+    """Whether every tensor of the kernel (``_reach_tensors``) is proven to
+    lie within the reach of the row indices (``_index_reach_limit``) in every
+    call that the bind's code serves. A bind has one of three answers:
+
+    - Proven, True: 64-bit row indices, which reach every element; or static
+      shapes under which every size and stride of every tensor is a concrete
+      integer of the trace that holds at every launch (``_proven_span``) and
+      every span lies within the limit.
+    - Out of reach, False: a tensor's proven span exceeds the limit.
+    - Not proven, False: neither. No tensor is known to lie out of reach,
+      and a size or stride of one is not proven.
+
+    Whoever plans by this answer gives the last two one plan: a proven bind
+    alone may be handed code that addresses its elements in the row indices'
+    type where it had none. No plan reads the answer yet. A bind of the
+    kernels that ``ir_passes.index_reach_is_asked`` names is asked about the
+    caller of the call that it is made for, ahead of the first plan that
+    reads the answer, and where it is held it asks every call again before
+    it launches and refuses one that it is not proven for
+    (``host_values.refuse_unheld_launches``): no key of a bind holds the
+    caller. A bind of any other kernel under row indices with a limit is
+    not proven.
+
+    A proof is of what the bind's key holds, and a bind as a whole is not
+    proven where its host code is written in anything but the constructs
+    that the key holds (``unheld_host_value``, a closed list): a size or
+    stride that the host code lays out by anything else is the trace's and
+    no launch's. The next two are said of row indices with a limit, as the
+    rest of this paragraph is: 64-bit ones are proven whoever asks. Asked
+    where no host function is being compiled (a check of a config that is
+    called on its own), there is no host code to hold, and nothing is
+    proven. Nor is anything proven for code that is launched without the
+    bind's dispatch, an export or what Inductor renders of the bind into a
+    graph (``CompileEnvironment.per_call_facts_enforced``): no key holds a
+    call of such code, and the bind asks nothing of it.
+
+    Under static shapes the bind's key holds the sizes and strides of its
+    inputs, and Inductor's lowering refuses a graph that keeps one of them
+    symbolic (``lower_helion_kernel``). Without static shapes nothing is
+    proven under 32-bit row indices. Such a bind fixes the sizes and strides
+    of its own launches at most, where it keys the exact input metadata, and
+    its default config is rendered again for sizes and strides that the bind
+    never saw: Inductor's lowering binds a kernel without static shapes to
+    placeholders and renders the bind's default for every size and stride
+    its graph accepts. Under static shapes a size or stride that the trace
+    holds as a symbolic integer is not proven either, whatever its value
+    there: an input from an outer trace has that trace's symbols; a tensor
+    that the kernel allocates has one where a size or stride is computed
+    from an integer argument, which a bind traces as a symbol and serves at
+    every value; and the strides of a tensor that the host code selects
+    among tensors of several layouts are symbols too."""
+    limit = _index_reach_limit(env)
+    return limit is None or (
+        env.settings.static_shapes
+        and HostFunction.has_current()
+        and cute_env_state(env).unheld_host_value is None
+        and env.per_call_facts_enforced
+        and all(
+            (span := _proven_span(env, tensor)) is not None and span <= limit
+            for tensor in _reach_tensors(env)
+        )
     )
 
 

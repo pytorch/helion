@@ -122,6 +122,25 @@ function's buffers, so there a launch also runs the comparison where the
 output is neither a tensor that the kernel allocates nor a copy that the
 compiled function makes of an argument for the call.
 
+A CuTe kernel with a grouped layout, bound under static shapes with 32-bit
+row indices, can be planned from the sizes and strides of its trace. Where a
+binding is, it checks every call that it launches, in host code, before the
+kernel starts: a call under a torch function or dispatch mode of the caller's
+(a stock `with torch.device(...)` is none), a call with an instance of a
+`torch.Tensor` subclass, and a call with a tensor of another element type,
+sizes or strides than the binding was made for raise
+`helion.exc.BackendUnsupported`, which names the fact and the argument. Call
+the kernel outside the mode, or pass plain tensors
+(`x.as_subclass(torch.Tensor)`). Whether a call is checked depends on the call
+that made the cached binding: a binding that was made under such a mode or
+with a subclass is planned without those facts and checks nothing. The check
+runs where the bound kernel launches its calls and where a search begins; a
+replay of a CUDA graph runs no host code, a callable from
+`BoundKernel.compile_config` that is called directly is not checked, and
+neither is code launched without the binding (a dependency-free export, a
+kernel inside a function compiled by `torch.compile`), which is planned
+without those facts.
+
 When disjointness cannot be proved, optional optimizations are disabled. A
 lowering that requires independent buffers instead raises
 `helion.exc.BackendUnsupported` during binding or code generation. Unsafe or

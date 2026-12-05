@@ -22,6 +22,9 @@ from . import search_surface
 from .atomic_output_promotions import collect_cute_half_atomic_output_promotions
 from .atomic_output_promotions import promote_cute_root_graph_host_tensors
 from .atomic_output_promotions import rewrite_cute_half_atomic_output_allocations
+from .host_values import CALLER_NOT_KEYED
+from .host_values import key_the_caller
+from .host_values import unheld_host_value
 from .state import cute_env_state
 
 if TYPE_CHECKING:
@@ -34,6 +37,95 @@ if TYPE_CHECKING:
     from ..host_function import HostFunction
 
     StagePass = Callable[[HostFunction | None, DeviceIR, DeviceIRAnalysis | None], None]
+
+
+def judge_host_values_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Ask once whether the host code is written in the constructs that the
+    bind's key holds (``host_values.unheld_host_value``) and keep the answer
+    on the bind, for the index reach proof
+    (``cute_mma._index_reach_proven``), which ``key_host_values_pass``
+    settles once the graphs are lowered. It runs ahead of every other pass:
+    the list is about the code that the user wrote as the trace typed it,
+    and a pass may rewrite that code in place. The half-precision atomic
+    output promotion below turns an allocation's ``dtype=`` into a
+    ``torch.float32`` that the trace never typed, which is no construct of
+    the list."""
+    cute_env_state(
+        CompileEnvironment.current()
+    ).unlisted_host_code = unheld_host_value()
+
+
+def key_host_values_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Settle whether the index reach proof
+    (``cute_mma._index_reach_proven``) may rest on the bind's host code.
+
+    The proof rests on the caller of the bind's call too: the classes of
+    its tensors and its torch modes, which the trace does not show
+    (``host_values.key_the_caller``). That is asked here, of every bind
+    that a planner can hand the proof to: a kernel of the kind that
+    ``index_reach_is_asked`` names, with static shapes and row indices with
+    a limit, without either of which the proof does not rest on host code,
+    and with host code of the list (``judge_host_values_pass``). Whether
+    its tensors lie within reach is not asked here, nor whether the kernel
+    is a tcgen05 candidate: the search gate makes a kernel one by proofs
+    that ask this answer. Any other bind has no proof
+    (``host_values.CALLER_NOT_KEYED``). No key of a bind changes here, and
+    no planner asks the proof yet.
+
+    It runs where the device IR is complete, ahead of everything that plans
+    by it; asked before it, the proof holds nothing."""
+    from .cute_mma import _index_reach_limit
+
+    env = CompileEnvironment.current()
+    state = cute_env_state(env)
+    state.unheld_host_value = state.unlisted_host_code
+    if state.unheld_host_value is None:
+        state.unheld_host_value = (
+            key_the_caller()
+            if env.settings.static_shapes
+            and _index_reach_limit(env) is not None
+            and index_reach_is_asked(device_ir)
+            else CALLER_NOT_KEYED
+        )
+
+
+def index_reach_is_asked(device_ir: DeviceIR) -> bool:
+    """Whether this kernel is of the kind whose plans are to ask if its
+    tensors lie within the reach of its row indices
+    (``cute_mma._index_reach_proven``): the kernels whose binds
+    ``key_host_values_pass`` asks about their caller. No kernel's key
+    changes by it.
+
+    No planner asks the proof yet: the kind is named here ahead of the
+    first plan that reads the proof. The kind is a
+    kernel with a grouped layout: a contraction whose right operand is
+    grouped, the weights of a segment group of a host worklist or of a
+    packed group of a device layout, or a matrix that the groups share. It
+    is read from the graphs as the search gate reads it
+    (``analyze_cute_mma_node``: the grouped reading,
+    ``_analyze_rank3_rhs_grouped_search_operands``, of operands that the
+    plain reading does not take), ahead of every proof and of no answer of
+    one. Whoever asks the proof for another kind of kernel names that kind
+    here."""
+    from .cute_mma import _analyze_mma_operands
+    from .cute_mma import _analyze_rank3_rhs_grouped_search_operands
+    from .cute_mma import _decode_cute_mma_target
+
+    env = CompileEnvironment.current()
+    return any(
+        (target := _decode_cute_mma_target(node, device_ir=device_ir)) is not None
+        and _analyze_mma_operands(target.lhs, target.rhs, env) is None
+        and _analyze_rank3_rhs_grouped_search_operands(
+            target.lhs, target.rhs, env, device_ir
+        )
+        is not None
+        for graph_info in device_ir.graphs
+        for node in graph_info.graph.nodes
+    )
 
 
 def select_random_stream_pass(
@@ -288,10 +380,16 @@ def mark_rolled_graph_nodes_pass(
 
 # One entry per stage, in pipeline order; a stage runs its passes in order.
 _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
-    DeviceIRStage.BEFORE_RANDOM_OPS: (select_random_stream_pass,),
+    DeviceIRStage.BEFORE_RANDOM_OPS: (
+        judge_host_values_pass,
+        select_random_stream_pass,
+    ),
     DeviceIRStage.BEFORE_GRAPH_LOWERINGS: (canonicalize_traced_graphs_pass,),
     DeviceIRStage.AFTER_GRAPH_LOWERINGS: (),
-    DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (promote_partitioned_outputs_pass,),
+    DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (
+        key_host_values_pass,
+        promote_partitioned_outputs_pass,
+    ),
     DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION: (
         search_surface.detect_collective_knobs,
         cse_device_graphs_pass,

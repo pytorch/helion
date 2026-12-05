@@ -887,6 +887,12 @@ class CompileEnvironment:
         # keeps what was generated from those (KNOWN_GAPS.md,
         # aot-export-serves-other-input-classes).
         self.guard_facts_enforced: bool = True
+        self._per_call_facts_enforced: contextvars.ContextVar[bool] = (
+            contextvars.ContextVar(
+                f"helion_per_call_facts_enforced_{id(self)}",
+                default=True,
+            )
+        )
         self._input_alignment_limit: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
                 f"helion_input_alignment_limit_{id(self)}",
@@ -1289,6 +1295,42 @@ class CompileEnvironment:
         finally:
             self._symbolic_stride_sources.reset(strides_token)
             self._dispatch_guards_enforced.reset(token)
+
+    @property
+    def per_call_facts_enforced(self) -> bool:
+        """Whether every call the code being generated serves comes through
+        this binding's dispatch, which holds each call to the binding's
+        cache key.
+
+        True for the bound kernel's own launches.  False while code is
+        generated that is launched without this binding's dispatch
+        (``without_per_call_facts``): a dependency-free export and an
+        ahead-of-time standalone module select by the arguments' metadata
+        and hold no cache key, and Inductor launches what it renders of the
+        binding from its graph (``inductor_call_facts``), so nothing that
+        rests on the key, or on what the binding asks of a call that it
+        launches, holds of their calls.
+
+        One of three switches, each for other facts of a call.
+        ``dispatch_guards_enforced`` holds the sizes and strides that the
+        key fixes, and is off while Inductor renders the kernel into a
+        dynamic-shape graph.  ``guard_facts_enforced`` holds the guard
+        facts on input sizes, and an ahead-of-time cache turns it off for
+        good in a binding without static shapes.  This one is off around
+        the generation of such a module alone: the binding's own launches
+        keep what rests on the key.
+        """
+        return self._per_call_facts_enforced.get()
+
+    @contextlib.contextmanager
+    def without_per_call_facts(self) -> typing.Iterator[None]:
+        """Generate code for a module that is launched without this
+        binding's dispatch (``per_call_facts_enforced``)."""
+        token = self._per_call_facts_enforced.set(False)
+        try:
+            yield
+        finally:
+            self._per_call_facts_enforced.reset(token)
 
     @contextlib.contextmanager
     def binding_call_facts(self) -> typing.Iterator[None]:
