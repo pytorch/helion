@@ -38,6 +38,7 @@ from .msl_phases import REPEATED_READS_GLOBAL
 from .store_disjoint import StoreOffsets
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -93,7 +94,8 @@ def axis_max(layouts: Sequence[tuple[int, int, int]]) -> tuple[int, int, int]:
 
 @dataclasses.dataclass
 class StoreReads:
-    """What a ``tl.store`` depends on (:func:`store_reads`)."""
+    """What a device-memory write (a ``tl.store``, or what ``store_reads``'s
+    ``find`` selects) depends on (:func:`store_reads`)."""
 
     node: ast.Call
     #: The axes of ``tid`` it reads.
@@ -134,10 +136,13 @@ def store_reads(
     renames: Mapping[str, str],
     *,
     prove_values: bool = False,
+    find: Callable[[ast.AST], bool] = is_store,
 ) -> list[StoreReads]:
-    """Each ``tl.store`` of ``body`` and what it depends on: what its pointer,
-    value and mask read, the tests and loop ranges it runs under, and the
-    definitions of the names in those, transitively.  It depends on
+    """Memory writes selected by ``find`` and their transitive dependencies.
+
+    By default this inspects each ``tl.store`` of ``body``. The writes
+    provide pointer, value and mask in their first three positional slots.
+    The tests and loop ranges they run under are counted too. A write depends on
     ``tid[a]`` for each axis ``a`` read, and on every axis for any other
     read of ``tid``.  Outside MPP and fragment matmuls, a thread learns its
     position only from ``tid``, and a collective takes all of it
@@ -185,7 +190,7 @@ def store_reads(
                 continue
             for node in ast.walk(stmt):
                 if found is not None:
-                    if is_store(node):
+                    if isinstance(node, ast.Call) and find(node):
                         found.append((node, control))
                     continue
                 # A name, or the base of a subscript, the statement writes.

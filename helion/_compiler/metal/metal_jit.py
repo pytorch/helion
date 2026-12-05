@@ -74,6 +74,7 @@ from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import names_in
 from .lane_fold import pointer_base
+from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
@@ -110,6 +111,7 @@ from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
 from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
+from .msl_expr import is_atomic_add
 from .msl_phases import PHASE_ACCESS_GLOBAL
 from .msl_phases import PHASE_PREAMBLE
 from .msl_phases import PHASE_STATE_GLOBAL
@@ -258,6 +260,10 @@ class _MetalKernel:
         key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
         if self._keys_lane_relations:
             key = (*key, lane_arg_relations(args))
+        if self._has_atomic_add:
+            # The atomic alias check runs when a plan is made: a plan cached
+            # for disjoint arguments must not serve overlapping ones.
+            key = (*key, _atomic_overlaps(args))
         if self._completes_tiles():
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         plan = self._plans.get(key)
@@ -278,6 +284,10 @@ class _MetalKernel:
             "tuple[tuple[str, str, bool], ...]",
             self._fn.__globals__.get(f"{ALIAS_CHECKS_PREFIX}{self._name}", ()),
         )
+
+    @functools.cached_property
+    def _has_atomic_add(self) -> bool:
+        return any(is_atomic_add(node) for node in ast.walk(self._fn_def()))
 
     @functools.cached_property
     def _keys_lane_relations(self) -> bool:
@@ -479,20 +489,20 @@ def _buffer_access(
     code writes one (``msl_ast_walker``) but for a phased launch's ticket
     counters, which its atomics update (:meth:`_MetalKernel.capture` marks
     those); a run's alignment check names it without an access, and any
-    other use of its name reads it."""
+    other use of its name reads it.  An atomic add reads and writes its
+    buffer."""
     params = set(param_names)
     stores: Counter[str] = Counter()
     unread: Counter[str] = Counter()
     named: Counter[str] = Counter()
+    atomics: set[str] = set()
     for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
         if isinstance(node, ast.Name) and node.id in params:
             named[node.id] += 1
         elif (store := tl_store(node)) is not None:
-            ptr = store.args[0]
-            while isinstance(ptr, ast.BinOp):
-                ptr = ptr.left
-            if isinstance(ptr, ast.Name) and ptr.id in params:
-                stores[ptr.id] += 1
+            if (base := pointer_base(store.args[0])) in params:
+                assert base is not None
+                stores[base] += 1
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -501,7 +511,11 @@ def _buffer_access(
             and base.id in params
         ):
             (stores if node.func.id == VECTOR_STORE else unread)[base.id] += 1
-    return set(stores), {
+        elif is_atomic_add(node):
+            if (base := pointer_base(node.args[0])) in params:
+                assert base is not None
+                atomics.add(base)
+    return set(stores) | atomics, {
         name for name in named if named[name] > stores[name] + unread[name]
     }
 
@@ -633,6 +647,21 @@ def _overlap(a: tuple[int, int, int], b: tuple[int, int, int]) -> bool:
     return a[0] == b[0] and a[1] < b[2] and b[1] < a[2]
 
 
+def _atomic_overlaps(args: tuple[object, ...]) -> tuple[tuple[int, int], ...]:
+    """The pairs of tensor argument positions that an atomic target must not
+    share with an ordinary access: pairs whose bytes intersect, by address on
+    the host (distinct ``torch.frombuffer`` storages can wrap one allocation)
+    and within one storage elsewhere (:func:`_overlapping`), and pairs that
+    :func:`lane_arg_relations` cannot prove apart where torch can check which
+    MPS buffers its allocator owns (a foreign DLPack buffer).  Without that
+    check (supported Torch such as 2.9 has no ``_mps_host_alias_storage``)
+    no two MPS buffers are proven apart, and distinct ones count as
+    disjoint: refusing them would refuse nearly every scatter."""
+    ownership = getattr(torch._C, "_mps_host_alias_storage", None) is not None
+    pairs = {(i, j) for i, j, proven in lane_arg_relations(args) if proven or ownership}
+    return tuple(sorted({*pairs, *_overlapping(args)}))
+
+
 class _DropTritonHints(ast.NodeTransformer):
     """Replace Triton's value hints, ``tl.max_contiguous(x, ...)`` and
     ``tl.multiple_of(x, ...)``, with ``x``.  The shared indexing code wraps
@@ -686,6 +715,44 @@ def _generate_msl_kernel(
     for dtype in tensor_dtypes.values():
         if dtype not in DTYPE_TO_METAL:
             raise ValueError(f"Unsupported Metal dtype: {dtype}")
+    atomic_targets: Counter[str] = Counter()
+    for stmt in body_stmts:
+        for node in ast.walk(stmt):
+            if is_atomic_add(node):
+                target = pointer_base(node.args[0])
+                if target is None or tensor_dtypes.get(target) != torch.float32:
+                    raise exc.BackendUnsupported(
+                        "metal", "hl.atomic_add requires a float32 buffer"
+                    )
+                atomic_targets[target] += 1
+    if atomic_targets:
+        if any(_matmul_kinds(body_stmts)):
+            raise exc.BackendUnsupported(
+                "metal", "hl.atomic_add beside a cooperative matmul"
+            )
+        # This lowering does not order ordinary accesses against atomic RMWs.
+        # Resolve through real launch storage, not just formal parameter names.
+        nodes = ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
+        mentions: Counter[str] = Counter()
+        for node in nodes:
+            if isinstance(node, ast.Name) and node.id in tensor_dtypes:
+                mentions[node.id] += 1
+            elif (access := tl_load(node) or tl_store(node)) is not None:
+                if pointer_base(access.args[0]) is None:
+                    raise exc.BackendUnsupported(
+                        "metal", "hl.atomic_add beside an unknown pointer"
+                    )
+        # Each atomic's base-pointer mention is its own RMW. Every other use
+        # is ordinary memory, including direct scalar tensor reads (idx[0]).
+        ordinary = {name for name, n in mentions.items() if n > atomic_targets[name]}
+        if atomic_targets.keys() & ordinary or any(
+            (names := {param_names[i], param_names[j]}) & atomic_targets.keys()
+            and names & ordinary
+            for i, j in _atomic_overlaps(args)
+        ):
+            raise exc.BackendUnsupported(
+                "metal", "hl.atomic_add target aliases an ordinary memory access"
+            )
     hints = _DropTritonHints()
     body_stmts = [hints.visit(s) for s in body_stmts]
     # The non-tensor arguments are baked in (``scalar_preamble``): a

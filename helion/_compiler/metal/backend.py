@@ -1894,6 +1894,7 @@ class MetalBackend(Backend):
         self, codegen: GenerateAST, host: HostFunction, config: Config
     ) -> None:
         from ..device_function import TensorArg
+        from .atomic_ops import guard_atomic_adds
         from .lane_reduction import add_alias_check
         from .multi_root import guard_root
         from .multi_root import guard_roots
@@ -1909,6 +1910,7 @@ class MetalBackend(Backend):
         if len(self._root_dims) == 1:
             # An in-place update that the root's own threads repeat lands once.
             function = codegen.device_function
+            guard_atomic_adds(function, launch)
             prove_store_owners = any(
                 isinstance(strategy, MetalPersistentReductionStrategy)
                 and strategy.folds_beside_slices
