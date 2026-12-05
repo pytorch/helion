@@ -9,7 +9,11 @@ import helion
 from helion._compiler.metal.partial_reduction_heuristic import (
     MetalThreadedPartialReductionHeuristic,
 )
+from helion._compiler.metal.strided_reduction_heuristic import (
+    MetalStridedReductionHeuristic,
+)
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import render_msl
 import helion.language as hl
 
@@ -30,16 +34,19 @@ def partials(x: torch.Tensor, out: torch.Tensor, take_max: hl.constexpr) -> None
         out[row, col] = acc
 
 
-def test_threads_long_partial_pass_without_changing_default() -> None:
+def test_threads_long_partial_pass_beside_the_column_default() -> None:
     x = torch.empty(65, 1089, 128, dtype=torch.bfloat16)
     out = torch.empty(65, 128)
     args = (x, out, False)
-    spec = partials.bind(args).config_spec
+    bound = partials.bind(args)
+    spec = bound.config_spec
     assert MetalThreadedPartialReductionHeuristic.name in spec.autotuner_heuristics
-    assert spec.compiler_default_config is None
     reference = spec.autotune_reference_config()
-    assert spec.default_config() == reference
-    (seed,) = spec.compiler_seed_configs
+    (seed,) = heuristic_seeds(MetalThreadedPartialReductionHeuristic, bound)
+    # Beside the coalesced column layouts, the first of which is the default.
+    columns = heuristic_seeds(MetalStridedReductionHeuristic, bound)
+    assert spec.compiler_seed_configs == [*columns, seed]
+    assert spec.compiler_default_config == columns[0]
     assert seed.config == reference.config | {
         "block_sizes": [16, 16, 8],
         "num_threads": [1, 0, 0],
