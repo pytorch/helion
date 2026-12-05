@@ -62,9 +62,31 @@ from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from typing_extensions import Self
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _bounded_threads() -> Iterator[None]:
+    # The gates' checks run here on CPU tensors of up to millions of elements
+    # (the RNG checks read their draws back in float64), and on a busy host
+    # their time grows with torch's intra-op thread count: on a 184-core host
+    # running other jobs, the three test_two_random_ops_must_draw_independently
+    # cases took 1.2, 1.1 and 0.8 s with 8 threads but 50, 47 and 25 s with
+    # torch's default of 184. conftest.py's share of the CPUs per xdist worker
+    # does not bound them on CI's MI350X runners, pods that share a node's
+    # CPUs, and there two of the cases ran past the 180 s per-test timeout
+    # (pytest-timeout ends the worker with os._exit(1), which xdist reports as
+    # a crashed worker with no traceback). The bound is this module's: other
+    # modules' timings depend on the thread count too, and bounding the whole
+    # suite is a separate decision.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(min(8, threads))
+    yield
+    torch.set_num_threads(threads)
+
 
 # Process trees, job markers and the owners of GPU processes come from /proc,
 # as on the Linux machines the harness runs on (campaign.py looks for what a
