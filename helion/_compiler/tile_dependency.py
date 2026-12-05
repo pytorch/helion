@@ -3068,8 +3068,9 @@ def coarser_incidence(
     producer loops (every coordinate of a producer axis outside
     ``producer_root``), the hull of what the task's nested iterations read
     (the targets no longer move with a consumer axis outside
-    ``consumer_root``), and the hull of a source box's pieces and steps, when
-    that box still has keys.  Rung 2 waits for one box of producer tasks, the
+    ``consumer_root``), the hull of a remainder of consumer coordinates over
+    its period, and the hull of a source box's pieces and steps, when that
+    box still has keys.  Rung 2 waits for one box of producer tasks, the
     hull over every consumer task: a single readiness key.  A bound with no
     monotone hull widens to the whole axis.  Each rung contains the previous
     one, so a wait on it is still sufficient.
@@ -3083,22 +3084,44 @@ def coarser_incidence(
     )
     whole = frozenset(producer_domain.axis_order) - frozenset(producer_root.axis_order)
     producer_counts = producer_domain.axis_count_expressions
+    coordinates = {coordinate_axis_symbol(axis) for axis in consumer_domain.axis_order}
     pieces = []
     for piece in items.pieces:
         extremes = _source_extremes(piece, consumer_domain, dropped)
         if extremes is None:
             return None
+        # A remainder of consumer coordinates, which no converse inverts,
+        # runs over its whole period: [0, m) for ``x mod m``.
+        remainders = {
+            remainder: sympy.Dummy("remainder", integer=True)
+            for _axis, begin, end, _step in piece.target_ranges
+            for remainder in (
+                begin.atoms(sympy.Mod, PythonMod) | end.atoms(sympy.Mod, PythonMod)
+            )
+            if remainder.args[0].free_symbols & coordinates
+            and remainder.args[1].is_Integer
+            and remainder.args[1] > 0
+        }
+        for remainder, symbol in remainders.items():
+            extremes[symbol] = (
+                sympy.Integer(0),
+                sympy.Integer(int(remainder.args[1]) - 1),
+            )
         ranges: list[tuple[int, sympy.Expr, sympy.Expr, int]] = []
         for axis, begin, end, _step in piece.target_ranges:
             if axis in whole:
                 ranges.append((axis, sympy.Integer(0), producer_counts[axis], 1))
                 continue
+            begin, end = begin.xreplace(remainders), end.xreplace(remainders)
             if not (begin.free_symbols | end.free_symbols) & extremes.keys():
                 ranges.append((axis, begin, end, 1))
                 continue
             # A bound with no monotone hull widens to the whole axis.
             low = _hull_over(begin, extremes, upper=False)
             high = _hull_over(end, extremes, upper=True)
+            if high is not None and (end.free_symbols & set(remainders.values())):
+                # A remainder's whole period may reach past the axis.
+                high = sympy.Min(producer_counts[axis], high)
             ranges.append(
                 (
                     axis,
