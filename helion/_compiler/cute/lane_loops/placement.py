@@ -122,6 +122,7 @@ from .statements import _conflicts
 from .statements import _conjuncts
 from .statements import _depends
 from .statements import _is_atomic_call
+from .statements import _iterates_device_range
 from .statements import _pointer_strategy_tensor
 from .statements import _propagate_dataflow_lanes
 from .statements import _propagate_dependence
@@ -580,7 +581,10 @@ def _repeat_inside(
 ) -> bool:
     """Move ``statement`` and the ``trail`` statements it depends on into the
     lane loop ``lane_var`` when every one of them is ``_repeatable`` and no
-    statement left outside the loop reads a name they define.
+    statement left outside the loop reads a name they define, with the
+    earlier definitions of any name a moved statement reads before assigning
+    it (a loop's accumulator and its initial value), so that every pass
+    starts it again.
 
     Returns ``False``, moving nothing, otherwise.  ``_place`` restarts the
     scope's placement with the enlarged inside (each move strictly grows it,
@@ -609,6 +613,18 @@ def _repeat_inside(
         moved.append(current)
         pending.extend(
             other for other in trail if other not in moved and _depends(other, current)
+        )
+        # A name the statement reads before assigning it (a loop's carry)
+        # must start again in every pass: its earlier definitions outside the
+        # loop move with it.
+        carried = (current.exposed_reads & current.writes) - current.subscripted
+        pending.extend(
+            other
+            for other in statements
+            if other not in moved
+            and other.index < current.index
+            and lane_var not in other.lanes
+            and other.writes & carried
         )
     defined = frozenset().union(*(other.writes for other in moved))
     for other in universe:
@@ -690,6 +706,47 @@ def _place(
                     positions,
                 )
                 return None
+    # A load after one of the loop's device loops, within the loop's span,
+    # stays after it, run once per lane, when it can repeat
+    # (``_repeat_inside``): hoisted before the loop, its value would be held
+    # in a register across that device loop in every lane, which the loop
+    # doesn't read (a row scale the epilogue reads after a K loop).  The
+    # later statements there that compute from it move with it, a loop or
+    # branch among them (Metal's device loops sat in the lane loop whole
+    # before ``device_range_calls``).  A loop or branch never starts a move,
+    # and a statement that feeds the load (its address) or reads neither a
+    # tensor nor such a load (a constant) keeps its place.
+    loops = [t.index for t in inside if _iterates_device_range(t.node)]
+    if loops:
+        span = [
+            s
+            for s in outside
+            if min(loops) < s.index < whole[1] and s.index not in after
+        ]
+        chosen = [
+            s
+            for s in span
+            if s.tensors_read and not isinstance(s.node, (ast.For, ast.While, ast.If))
+        ]
+        grew = bool(chosen)
+        while grew:
+            grew = False
+            for s in span:
+                if s not in chosen and any(
+                    s.index > c.index and c.writes & s.reads for c in chosen
+                ):
+                    chosen.append(s)
+                    grew = True
+        # Readers first: a statement moves only once no reader of it is
+        # left outside the loop (``_repeat_inside``).
+        moved = False
+        for statement in sorted(chosen, key=lambda s: -s.index):
+            if _repeat_inside(
+                statement, [], statements, scope.lane_var, attached, universe
+            ):
+                moved = True
+        if moved:
+            return _place(statements, scopes, attached, universe)
     # A statement with no dependence on the loop keeps its side of the loop's
     # last statement; one that depends on a statement already placed after
     # the loop follows it there.
@@ -1152,10 +1209,13 @@ def _inexact_nest(
     mask or that the loop of a packet load it reads dragged in, an attached
     statement of an inner loop nested in the loop's instance that reads none
     of the loop's values.  A loop of the body (a device loop or a ``while``
-    loop) whose values depend on the lane loop, or that a barrier or a call
-    of unknown effects inside it pins, still repeats the accesses inside it
-    that do not, with every iteration of it between two repetitions and
-    between the loop list's statements around it (``_inexact_repeated_loop``);
+    loop) whose values depend on the lane loop, that a barrier or a call
+    of unknown effects inside it pins, or that iterates over a backend
+    device-loop call (``_iterates_device_range``: it runs whole in every pass,
+    its accumulators started again by the pass), still repeats the accesses
+    inside it that do not, with every iteration of it between two
+    repetitions and between the loop list's statements around it
+    (``_inexact_repeated_loop``);
     so does a branch whose values depend on the lane loop, with its sides'
     statements (``_inexact_repeated_branch``).  Any other statement
     with unknown effects stays where the structure pins it and is not
@@ -1170,7 +1230,15 @@ def _inexact_nest(
         inside = [s for s in statements if full_nest or lane_var in s.lanes]
         inner = {other.lane_var for other in scopes[depth + 1 :]}
         nested = inner if full_nest else _used_inner(inside, inner)
-        executed = [(s, s.pinned or lane_var in s.dataflow_lanes) for s in inside]
+        executed = [
+            (
+                s,
+                s.pinned
+                or lane_var in s.dataflow_lanes
+                or _iterates_device_range(s.node),
+            )
+            for s in inside
+        ]
         executed.extend((s, True) for s in attached[lane_var])
         body = [s for s in inside if s.index >= 0]
         carried = dict(
