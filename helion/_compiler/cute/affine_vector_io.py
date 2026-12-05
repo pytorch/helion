@@ -72,6 +72,31 @@ is of the index type, and the pass takes a pointer offset of the 32-bit one
 only (``_i32_offset``).  The condition is the kernel's index type as it is
 bound, not the type of the offsets: a narrower index type, which the backend
 widens to 32 bits in generated code, does not get the knob.
+
+Inline assembly (``cute_asm_packets``).  A call this pass does not know to
+be free of effects leaves its loop alone, and ``hl.inline_asm_elementwise``
+was such a call whatever its text: one explicitly rounded sum in a lane's
+arithmetic (``add.rn.f32``, which the assembler may not contract into a
+fused multiply-add) kept the loads and stores of a loop that reaches this
+pass at one element.  (Every lane loop reaches it that ``pure_lane_packets``
+does not take ahead of it.  That staging runs only in a kernel of pointwise
+facts and takes only a loop of 4, 8 or 16 lanes with ordinary loads, one
+store apart from them and no packed call; what it takes, it takes around
+unpacked pure assembly with or without the knob.  Rows of a stack tensor,
+a packed call, two lanes, a kernel without pointwise facts: those loops,
+among the others it declines, come here.)  With the knob on, a
+call whose assembly is proven scalar arithmetic
+(``pure_lane_packets.is_pure_inline_asm_call``: declared pure, and every
+instruction an arithmetic one on registers, with no memory operand, branch
+or special register) is one more pure operation on the lane's values, as a
+``cute.math`` call is.  The call itself is unchanged and stays per lane.
+A loop with such a call keeps every mask as the run-time value it is: the
+arm of complete fragments, which elsewhere folds the masks it has proven to
+Python constants, folds none there, and neither does the path of a fragment
+proven inactive.  Assembly asks each operand for its IR value, which a
+Python constant does not have, and what the kernel's own arithmetic makes
+of a folded mask may be such a constant too.  The selects on a proven mask
+stay in the arm and choose the loaded value.
 """
 
 from __future__ import annotations
@@ -135,6 +160,9 @@ _LANE = re.compile(r"(?:vec_lane_|synthetic_lane_)(\d+(?:_\d+)*)(?:_v)?")
 # ``_cute_store_u16_vec``): an append is no memory access, and the vector path
 # keeps the loop's statements, so it appends the same values in the same order.
 _STORE_LIST = re.compile(r"_tile_store_vals_\d+_\d+")
+# Set on the loops of what the plain packet staging emitted (its packet arm
+# and the element loop it keeps for the fragments its guard turns away).
+_PLAIN_STAGED = "_helion_plain_staged"
 # The name (a prefix: fresh names append underscores) of each packet the
 # vectorizer loads in place of a V-loop's element loads.  The loads-first lane
 # unroll counts such packets as the element loads they replace: not at all
@@ -773,6 +801,18 @@ def _specialize_fragment_mask(
     return result
 
 
+def _calls_lane_assembly(loop: ast.For) -> bool:
+    """Whether ``loop`` calls inline assembly a lane loop may hold
+    (``cute_asm_packets``)."""
+    # ``pure_lane_packets`` builds on this module.
+    from .pure_lane_packets import is_pure_inline_asm_call
+
+    return any(
+        isinstance(node, ast.Call) and is_pure_inline_asm_call(node)
+        for node in ast.walk(loop)
+    )
+
+
 def _accesses(
     body: list[ast.stmt],
     extra_pure_call: Callable[[ast.Call], bool] | None = None,
@@ -923,6 +963,7 @@ class _Vectorizer:
         divided: Mapping[int, ast.For] | None = None,
         packet_policies: Mapping[str, CachePolicy | None] | None = None,
         device_pointers: bool = False,
+        inline_asm: bool = False,
     ) -> None:
         self.store_tiers = store_tiers
         # ``CuteDeviceFunctionState.element_packet_policies``: the hint of a
@@ -932,6 +973,9 @@ class _Vectorizer:
         # vector loop whose lane quotients and remainders divide the lane
         # base, by the ``id`` of the loop, tried where the loop declines.
         self.divided = dict(divided or {})
+        # ``cute_asm_packets``: inline assembly proven to be scalar arithmetic
+        # is a pure call of the lane loop (see the module docstring).
+        self.inline_asm = inline_asm
         # ``cute_pointer_packets``: packets through device pointers too, their
         # alignment and their distance from the other accesses checked at run
         # time (see the module docstring).
@@ -999,12 +1043,22 @@ class _Vectorizer:
         return name
 
     def accesses(self, body: list[ast.stmt]) -> list[_Access]:
-        if not (self.private_accesses or self.register_accesses or self.unshadowed_abs):
+        if not (
+            self.private_accesses
+            or self.register_accesses
+            or self.unshadowed_abs
+            or self.inline_asm
+        ):
             return _accesses(body)
+        # ``pure_lane_packets`` builds on this module.
+        from .pure_lane_packets import is_pure_inline_asm_call
+
         return _accesses(
             body,
             extra_pure_call=lambda call: (
-                self.unshadowed_abs
+                self.inline_asm
+                and is_pure_inline_asm_call(call)
+                or self.unshadowed_abs
                 and isinstance(call.func, ast.Name)
                 and call.func.id == "abs"
                 and len(call.args) == 1
@@ -1321,6 +1375,16 @@ class _Vectorizer:
         multiples: dict[str, int],
         int32_names: frozenset[str],
     ) -> list[ast.stmt] | None:
+        if (
+            self.inline_asm
+            and getattr(original, _PLAIN_STAGED, False)
+            and _calls_lane_assembly(original)
+        ):
+            # What the plain staging took is the staging's with or without
+            # ``cute_asm_packets``: without it the assembly declines this
+            # loop (the element loop the staging keeps for the fragments
+            # its guard turns away), and so it does here.
+            return None
         return self._emit(original, outer, multiples, int32_names, 0)
 
     @staticmethod
@@ -1840,13 +1904,22 @@ class _Vectorizer:
                         return [self.visit(node.body[0])]
                     return self.generic_visit(node)
 
+            # The folds below put Python constants where the masks stand.
+            # Assembly asks each operand for its IR value, which a constant
+            # does not have, and the kernel's arithmetic can make one of a
+            # folded mask in ways this pass does not model (``not`` of a
+            # constant Boolean is a Python ``bool``).  A loop with assembly
+            # keeps every mask as the run-time value it is: no fold, in the
+            # arm or in the inactive path.
+            fold_masks = not (self.inline_asm and _calls_lane_assembly(loop))
             # When every access has the same lane-uniform predicate, a false
             # guard means all lanes are inactive, not a partially active tail.
             # Fold that predicate in the inactive path, retaining every scalar
             # live-out and the original zero arithmetic.
             fallback = original
             if (
-                inactive_proven
+                fold_masks
+                and inactive_proven
                 and not prefix_guards
                 and len(
                     {ast.dump(mask, include_attributes=False) for mask in uniform_masks}
@@ -1863,8 +1936,9 @@ class _Vectorizer:
             # The vector guard has checked every memory predicate for every
             # finite lane, even when the predicate is not lane-uniform. Inside
             # this branch each is true, so remove redundant scalar selects.
-            for mask in uniform_masks:
-                rewritten = self.specialize_mask(rewritten, mask, lane, True)
+            if fold_masks:
+                for mask in uniform_masks:
+                    rewritten = self.specialize_mask(rewritten, mask, lane, True)
             fast = [*before, rewritten, *after]
             # Two pieces of memory are apart when the first one starts at or
             # past the end of the second or ends at or before its start; the
@@ -2255,6 +2329,7 @@ def vectorize_affine_tile_lanes(
     store_tiers: bool = False,
     launch: LaunchExtents | None = None,
     device_pointers: bool = False,
+    inline_asm: bool = False,
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
@@ -2262,7 +2337,9 @@ def vectorize_affine_tile_lanes(
     which bound the lane offsets ``uniform_load_predicates`` proves
     nonnegative.  ``device_pointers`` (``cute_pointer_packets``): the
     accesses through a device pointer take packets too, guarded at run time
-    (see the module docstring)."""
+    (see the module docstring).  ``inline_asm`` (``cute_asm_packets``):
+    inline assembly proven to be scalar arithmetic does not keep a loop
+    from its packets (see the module docstring)."""
     from ..device_function import TensorArg
     from ..device_function import TensorPropertyArg
 
@@ -2294,7 +2371,21 @@ def vectorize_affine_tile_lanes(
             constexpr=constexpr_values,
             packet_policies=packet_policies,
         )
+        unstaged = {
+            id(node)
+            for statement in body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.If)
+        }
         body = packetizer.body(body)
+        if inline_asm:
+            # The staging's guards are the branches it added.
+            for statement in body:
+                for guard in ast.walk(statement):
+                    if isinstance(guard, ast.If) and id(guard) not in unstaged:
+                        for node in ast.walk(guard):
+                            if isinstance(node, ast.For):
+                                setattr(node, _PLAIN_STAGED, True)
     if not any(
         isinstance(stmt, ast.For) and _affine_loop_candidate(stmt)
         for stmt in iter_statements(body)
@@ -2397,6 +2488,7 @@ def vectorize_affine_tile_lanes(
             launch=launch,
         ),
         device_pointers=device_pointers,
+        inline_asm=inline_asm,
     )
     result = vectorizer.body(body)
     _unsplit_chunked_lanes(result, originals)

@@ -44,6 +44,7 @@
  "test/test_cute_arange_axis_leader_guard.py": 17.0,
  "test/test_cute_arange_index_atomics.py": 11.9,
  "test/test_cute_argreduce_bounds.py": 11.5,
+ "test/test_cute_asm_packets.py": 15.4,
  "test/test_cute_atomic_leader_axes.py": 0.9,
  "test/test_cute_atomic_output_promotions.py": 25.0,
  "test/test_cute_atomic_privatization.py": 1.1,

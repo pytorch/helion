@@ -441,6 +441,15 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         and not config_spec.matmul_facts
         and has_device_pointer_accesses(device_ir)
     )
+    # Inline assembly that is proven scalar arithmetic and that the lane
+    # passes take (not the stream of ``hl.rand``): a lane loop with it keeps
+    # its packets under ``cute_asm_packets``, which the search sets on the
+    # configs it decodes.
+    from .asm_packets import has_scalar_arithmetic_assembly
+
+    config_spec.cute_asm_packet_sites = (
+        not config_spec.matmul_facts and has_scalar_arithmetic_assembly(device_ir)
+    )
     # A scan over a tile axis: how it carries between its warps is
     # ``cute_scan_warp_totals``, which the search sets on the configs it
     # decodes.  Not under dynamic shapes: there every scan folds its warp
