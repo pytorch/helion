@@ -331,7 +331,7 @@ def _plan_class(
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
     """Refining a relation never weakens its plan (keyed < single key < every
-    producer before every consumer; two known exceptions below): a relation
+    producer before every consumer; one known exception below): a relation
     the scheduler cannot key steps
     down its ladder (one box per consumer task: the hull over a nested loop,
     over a source box's pieces and steps, its aligned blocks; then one key
@@ -376,18 +376,15 @@ def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
         ("root two_points", "root block"),
         ("root first_three", "root block"),
         ("root block", "root everything"),
+        ("root first_ten", "root first_ten_and_window"),
         ("root first_ten_and_window", "root everything"),
     ):
         assert classes[fine] <= classes[coarse], classes
-    # Known exceptions, from representation gaps the ladder inherits:
-    # - a PythonMod bound that never wraps has no monotone hull and widens to
-    #   the whole axis, so "wrapped" (the set of "point") takes the plan of
-    #   "everything";
-    # - a constant partial box has no inverse (Incidence.from_fibers), and
-    #   coarser_incidence offers no rung for a relation it would not change,
-    #   so "first_ten" takes a barrier where its superset keeps a counter.
+    # A known exception, from a representation gap the ladder inherits: a
+    # PythonMod bound that never wraps has no monotone hull and widens to the
+    # whole axis, so "wrapped" (the set of "point") takes the plan of
+    # "everything".
     assert classes["nested wrapped"] > classes["nested point"], classes
-    assert classes["root first_ten"] > classes["root first_ten_and_window"], classes
     assert classes == {
         "nested point": 0,
         "nested floor_point": 0,
@@ -399,7 +396,7 @@ def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
         "root first_three": 0,
         "root block": 0,
         "root everything": 2,
-        "root first_ten": 2,
+        "root first_ten": 1,
         "root first_ten_and_window": 1,
     }, classes
 

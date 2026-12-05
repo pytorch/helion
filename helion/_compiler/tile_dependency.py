@@ -3087,7 +3087,10 @@ def coarser_incidence(
                     for piece in pieces
                 ),
             )
-    if coarse == items:
+    if coarse == items and (keys is None or incidence.keys_by_item is not None):
+        # No coarser relation, and no keys the relation lacks: no rung.  (A
+        # constant box the relation is already, e.g. every consumer task
+        # reading producers 0..9, has none of its own: its rung is its keys.)
         return None
     result = Incidence.from_fibers(coarse, keys_by_item=keys)
     return None if result.keys_by_item is None else result
