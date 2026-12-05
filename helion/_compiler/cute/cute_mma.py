@@ -5435,6 +5435,10 @@ def _analyze_rank3_rhs_grouped_mma(
         if not isinstance(layout_tensor, torch.Tensor):
             return None
 
+    if worklist_lhs is not None and _worklist_stores_into_a_loaded_tensor(
+        cg, lhs_info, rhs_info, layout_tensor, worklist_store
+    ):
+        return None
     return _Rank3RhsGroupedProof(
         lhs=lhs_info,
         rhs=rhs_info,
@@ -14386,6 +14390,186 @@ def _grouped_static_persistent_wrapper_plan(
     }
 
 
+def _host_tensor_loads_and_stores(
+    cg: GenerateAST,
+) -> tuple[list[tuple[Node, torch.Tensor]], list[tuple[Node, torch.Tensor]]]:
+    """The kernel's loads of host tensors and its stores into host tensors,
+    atomic updates among the stores, each with its node.  A tensor counts
+    under each name that the kernel gives it (``dst = weights`` in a tile).
+    An access also loads the host tensors of no dimension among its indices
+    (``lookup[position]`` reads ``position`` for its address)."""
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from .view_ops import _host_tensor_node
+
+    loads: list[tuple[Node, torch.Tensor]] = []
+    stores: list[tuple[Node, torch.Tensor]] = []
+    for graph in cg.codegen_graphs:
+        for node in graph.graph.nodes:
+            if node.op != "call_function" or node.target not in (
+                memory_ops.load,
+                memory_ops.store,
+                *ATOMIC_OPS,
+            ):
+                continue
+            indices = node.args[1]
+            for index in indices if isinstance(indices, (list, tuple)) else ():
+                holder = _host_tensor_node(index)
+                position = None if holder is None else holder.meta.get("val")
+                if isinstance(position, torch.Tensor) and position.ndim == 0:
+                    loads.append((node, position))
+            base = _host_tensor_node(node.args[0])
+            if base is None:
+                continue
+            tensor = base.meta.get("val")
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            if node.target is memory_ops.load:
+                loads.append((node, tensor))
+            else:
+                stores.append((node, tensor))
+    return loads, stores
+
+
+def _worklist_stores_into_a_loaded_tensor(
+    cg: GenerateAST,
+    lhs: _MmaOperandInfo,
+    rhs: _MmaOperandInfo,
+    layout_tensor: torch.Tensor,
+    worklist_store: _Rank3RhsWorklistStoreInfo | None,
+) -> bool:
+    """Whether a kernel that would run as a grouped worklist stores into a
+    tensor that its tile loads (a store or an atomic update), other than by
+    the product's store into a left operand that only the product loads.
+
+    A worklist runs one tile of the program as several work items with no
+    order between them, where the tile's statements load ahead of its
+    stores: a later work item would load what an earlier one stored.  The
+    launch guard (``_grouped_worklist_alias_plan``) compares the launch's
+    arguments and has nothing to compare one argument with, so this is
+    decided at the proof, and such a kernel has no worklist.  The product's
+    own store into its left operand is taken where the operand's load is
+    the kernel's one load of that tensor: a work item stores the rows that
+    it loaded, and the columns of a tile that a work item holds are whole
+    column tiles of the program.  Any other load of the tensor (a row read
+    ahead of the product, the product's epilogue reading the output back)
+    is one that another work item's store can reach."""
+    loads, stores = _host_tensor_loads_and_stores(cg)
+    loaded = [
+        lhs.source_fake,
+        rhs.source_fake,
+        layout_tensor,
+        *(tensor for _node, tensor in loads),
+    ]
+    product = None if worklist_store is None else worklist_store.store_node
+    only_the_product_loads_its_left = all(
+        node is lhs.load for node, tensor in loads if tensor is lhs.source_fake
+    )
+    return any(
+        any(tensor is other for other in loaded)
+        and not (
+            node is product
+            and tensor is lhs.source_fake
+            and only_the_product_loads_its_left
+        )
+        for node, tensor in stores
+    )
+
+
+def _grouped_worklist_alias_plan(
+    cg: GenerateAST, plan: Tcgen05PipelinePlan
+) -> dict[str, object] | None:
+    """The launcher's alias guard (``MmaDagAliasGuard``) for a grouped
+    worklist whose stored tensor the bind does not prove apart from every
+    tensor the kernel loads; ``None`` otherwise.
+
+    A worklist runs one tile of the program as several work items, each with
+    a store of its own, where the tile's statements load ahead of its store:
+    with the output in a loaded tensor's memory a later item loads what an
+    earlier item stored.  The bind tells two tensors apart by their origins
+    and whole storages (``tensors_have_proven_disjoint_storage``): a tensor
+    that the kernel allocates is apart from every tensor of the caller, and
+    two arguments are apart where they lie in separate allocations.  A host
+    view counts as the tensor it views, so a view of an argument with memory
+    of its own is proved apart, and a view of an argument in the allocation
+    of a loaded tensor, or of a loaded tensor itself, is not.  A tensor that
+    a host branch picks is proved apart only when every tensor it may pick
+    is, and behind a host call that the compiler does not know no argument
+    is proved apart.  Code that a graph runs on its own buffers (Inductor's
+    render, ``CompileEnvironment.inputs_are_graph_buffers``) is bound on
+    example tensors, whose storages prove nothing of the graph's buffers:
+    there a stored tensor counts as apart only where the graph gives it
+    memory of its own (``graph_gives_own_memory``): a copy that the lowering
+    makes of an argument for the call (``torch.compile`` copies the
+    arguments that its capture names as mutated) or a tensor that the
+    kernel allocates.  Code for a module that asks no call which of its
+    arguments share memory (``CompileEnvironment.storage_facts_enforced``:
+    the ahead-of-time cache's standalone module without a structural policy)
+    proves no two arguments apart, whatever the bind proved.  Where the
+    proof fails the launch has the views: the
+    guard compares the byte spans of the launch's tensor arguments and
+    refuses a stored one whose span overlaps another's.  The plan names
+    every host tensor that the kernel loads and every one that it stores
+    into or updates atomically.  A kernel whose stored tensors are all proved apart carries no
+    plan: its launch is the one it had.  One tensor that the kernel both
+    loads and stores is one argument of the launch, which the guard does not
+    compare with itself: the one such store that a worklist has is the
+    product's into its left operand
+    (``_worklist_stores_into_a_loaded_tensor``).
+    """
+    from .cute_mma_dag_codegen import ALIAS_KIND
+    from .view_ops import _no_call_is_asked
+
+    proof = plan.rhs_rank3_grouped_proof
+    if proof is None or not proof.is_worklist:
+        return None
+    env = CompileEnvironment.current()
+    loads, stores = _host_tensor_loads_and_stores(cg)
+    loaded: list[torch.Tensor] = [
+        proof.lhs.source_fake,
+        proof.rhs.source_fake,
+        proof.layout_tensor,
+        *(tensor for _node, tensor in loads),
+    ]
+    stored = [tensor for _node, tensor in stores]
+    # What the bind proved of two arguments holds for the calls that are asked
+    # which of their tensors share memory.
+    runtime_proof = None if env.storage_facts_enforced else _no_call_is_asked
+    if all(
+        output is tensor
+        or tensors_have_proven_disjoint_storage(
+            env, output, tensor, runtime_proof=runtime_proof
+        )
+        for output in stored
+        for tensor in loaded
+    ) and (
+        not env.inputs_are_graph_buffers
+        or all(env.graph_gives_own_memory(output) for output in stored)
+    ):
+        return None
+    df = cg.device_function
+    names: list[str] = []
+    is_stored: list[bool] = []
+    for tensors, stores in ((loaded, False), (stored, True)):
+        for tensor in tensors:
+            name = df.tensor_arg(tensor).name
+            if name in names:
+                index = names.index(name)
+                is_stored[index] = is_stored[index] or stores
+            else:
+                names.append(name)
+                is_stored.append(stores)
+    # The guard reads the launch's arguments, so each named tensor stays one
+    # where the device code no longer names it.
+    df.placeholder_args.update(names)
+    return {
+        "kind": ALIAS_KIND,
+        "family": "grouped worklist",
+        "tensor_names": names,
+        "stored": is_stored,
+    }
+
+
 def _fallback_cluster_refusal(
     plan: Tcgen05PipelinePlan, matmul_plan: CuteTcgen05MatmulPlan
 ) -> str | None:
@@ -18559,6 +18743,9 @@ def _emit_mma_pipeline(
                     grouped_wrapper_params.append(grouped_plan.runtime_total_clusters)
                 grouped_wrapper_params.extend(grouped_plan.static_group_quota_args)
                 df.wrapper_only_params.extend(grouped_wrapper_params)
+                grouped_alias_plan = _grouped_worklist_alias_plan(cg, plan)
+                if grouped_alias_plan is not None:
+                    cute_codegen_state(cg).wrapper_plans.append(grouped_alias_plan)
                 source64_profile: dict[str, object] = {}
                 if (
                     grouped_plan.source_m_tile

@@ -3695,6 +3695,170 @@ these labelled lines.
   two lengths, with no store in between and no mask, and compares the result
   with PyTorch's.
 
+## host-subscript-short-of-the-tensors-rank-is-an-internal-error
+
+- Area: type propagation of a kernel's host code, every backend that binds
+  through it (measured under Triton and CuTe): a host statement that
+  subscripts a tensor by a lone `...`, whatever the tensor's rank, or by
+  one index that is no written tuple or slice (an int, `None`, a tensor,
+  a written list, a name that holds a tuple or a list) where the tensor
+  has more dimensions than the index takes; a list takes one for each of
+  its elements other than a literal `None`.
+- What is wrong: binding
+
+  ```python
+  import torch
+
+  import helion
+  import helion.language as hl
+
+
+  @helion.kernel(backend="triton")
+  def first_row(x: torch.Tensor) -> torch.Tensor:
+      first = x[0]
+      out = torch.empty_like(first)
+      for tile in hl.tile(out.size(0)):
+          out[tile] = first[tile] + 1
+      return out
+
+
+  try:
+      first_row.bind((torch.zeros([4, 8]),))
+  except helion.exc.InternalError as error:
+      print(type(error).__name__, str(error).split()[0])
+  ```
+
+  prints `InternalError AssertionError:` (run on a CPU): a valid program
+  ends in an internal error. Type propagation pads such a subscript to the
+  tensor's rank (`_pad_trailing_dims`, and `_expand_ellipsis_in_subscript`
+  for a lone `...`) and gives the tuple that it builds a plain `ast.Load()`
+  for its context; the walk that lowers the host code then visits a node
+  that is none of the compiler's and asserts. The same error ends
+  `whole = x[...]` and a store through `out = x[0]`, for a tensor of two
+  and of three dimensions, under Triton and under CuTe. `x[0, ...]`, which
+  names the other dimensions, binds. So do a written tuple short of the
+  rank, which is padded in place (`x[0, 1]` for an `x` of `[2, 4, 8]`),
+  and a slice, which is never padded (`x[:2]` for an `x` of `[4, 8]`).
+  Of the written lists `x[[0, 1]]` binds for that `x` and `x[[0]]` ends in
+  the error. A
+  lone `...` ends in the error for a tensor of one dimension as well, where
+  it leaves no dimension out. A root loop's header is host code
+  that this walk does not visit (`WalkHostAST.visit_For`), so there the
+  padded subscript binds, and for a value that holds a tuple it binds
+  with another meaning than PyTorch's: with `pos = (0,)` and an `x` of
+  `[8, 16]`, `for tile in hl.tile(x[pos].size(0))` takes the extent 1,
+  where `x[pos].size(0)` is 16, and the kernel, called under Triton's
+  interpreter, does not return PyTorch's result.
+- Since: the padding of one index since "Support tensor value assignment
+  in subscript indexing (#3324)"; the lone-`...` rewrite since "Add
+  ellipsis indexing support in normal mode (#3198)", by `git log -S`;
+  reproduced on `main` at `be6510b7b` and at `30e50c6cd`.
+- Why deferred: the block's own form, an integer for one index, has a
+  local correction, the second below; it is kept out with the other forms
+  of this entry, whose fix is a redesign of how type propagation walks a
+  host subscript and alters the generated code of kernels that bind today,
+  in code that every backend binds through. The error has two local
+  corrections; measured on a CPU, under Triton and under CuTe, neither
+  fixes those forms:
+  - a context node of the compiler's on the two tuples. The padding then
+    also binds a subscript by a value that holds a tuple (`pos = (0,)`,
+    `first = x[pos]`), which ends in this error today, as
+    `first = x[pos, :]`, the header's meaning above: PyTorch reads that
+    as an index by a sequence (shape `[1, 16]` for an `x` of `[8, 16]`,
+    where `x[pos]` has `[16]`).
+  - no padding outside a device loop for a subscript that is no tuple, a
+    condition in `_expand_ellipsis_in_subscript` and one in
+    `_pad_trailing_dims`. The block above then binds, the header above
+    takes the extent 16, and other subscripts that end in this error
+    today reach what the walk does with a host index:
+    `_pad_trailing_dims` and `visit_Subscript` each type it, `_assign`
+    types a store's target and then its index again, and
+    `visit_AugAssign` first types a load that shares the target's index
+    node. For an `x` of `[3, 5]` and an `idx` of two elements,
+    `created = x[idx.unsqueeze_(0)]`, `created[idx.unsqueeze_(0)] = 0`
+    and `created[idx.unsqueeze_(0)] += 1` then end in
+    `TorchOpTracingError`, which that load ends in on `main` for an `x`
+    of `[5]`, and `created = x[mask]` for a bool mask over the rows ends
+    in another internal error (PyTorch's `PendingUnbackedSymbolNotFound`),
+    which `created = x[mask, ...]` ends in on `main`.
+
+  What a fix takes beyond those two conditions was measured with a host
+  subscript typed as written and its index visited once in a load and in
+  a plain store. That load and that store then bind, and the augmented
+  store binds with an `idx` of three dimensions in the trace where the
+  program's has two: each kind of statement that holds a host index needs
+  its own change, in `visit_Subscript`, `_assign` and `visit_AugAssign`,
+  which type every device subscript as well. A host subscript by a mask
+  needs an answer: refused as device code refuses it
+  (`DataDependentOutputShapeNotSupported`), `sel = x[mask, :]` for an `x`
+  of `[0, 5]` and an empty mask, which binds today, is refused too. And
+  a kernel that binds today gets another wrapper: for the `x` of
+  `[3, 5]`, `created = x[..., None]` stays as written, where today's
+  wrapper has `created = x[:, :, None]`. A fix has to be judged by the
+  lanes of every backend, those of Pallas on a TPU and of Metal on MPS
+  among them.
+- Pinned by: `test/test_cute_output_in_operand_memory.py::
+  test_a_host_subscript_short_of_the_tensors_rank_is_an_internal_error`
+  (the bind under CuTe). No test holds the header's extent.
+
+## torch-compile-names-no-argument-for-a-host-branchs-pick
+
+- Area: `torch.compile` of a kernel call, every backend whose calls are
+  captured as the kernel's higher-order op: the arguments that the capture
+  reports as mutated (`mutated_inputs`,
+  `helion/_compiler/_dynamo/variables.py`).
+- What is wrong: a kernel whose host code picks, in a branch, the tensor
+  that it stores into:
+
+  ```python
+  import torch
+
+  import helion
+  from helion._compiler._dynamo.variables import infer_output_spec
+  from helion._testing import cpu_render_target
+  import helion.language as hl
+
+
+  @helion.kernel(backend="triton")
+  def into_a_branch(
+      x: torch.Tensor, given: torch.Tensor, fresh: bool
+  ) -> torch.Tensor:
+      out = torch.empty_like(given) if fresh else given
+      for tile in hl.tile(out.size(0)):
+          out[tile] = x[tile] + 1
+      return out
+
+
+  x = torch.zeros([8])
+  with cpu_render_target():
+      spec = infer_output_spec(into_a_branch, (x, x.clone(), False))
+  print(spec["mutated_inputs"])
+  ```
+
+  prints `[]` (run on a CPU) for a call that stores into `given`. The
+  capture finds the argument behind a written host tensor by the identity
+  of its traced storage, and a branch's pick is traced with a storage of
+  its own. Functionalization clones the arguments that the capture names
+  and takes a call that names none for free of effects. So a compiled
+  function that calls such a kernel for its store alone holds no call of
+  the kernel after functionalization, and one that reads the kernel's
+  result runs the kernel on the graph's own buffer for `given`, with no
+  clone: the store goes into the caller's tensor without the graph knowing
+  (both measured on a CPU, in the graph that is handed to Inductor).
+- Since: on `main` when the entry was added; reproduced at `be6510b7b`.
+- Why deferred: naming every argument that a pick may be makes each of
+  them a written argument at every call. The kernel then runs on clones
+  that are copied back also where the call's branch picks another tensor,
+  a returned pick is no longer the caller's tensor, and a pick between two
+  arguments in one storage has to be refused. That alters the results and
+  the copies of compiled functions that work today, in the `torch.compile`
+  integration, and has to be judged there.
+- Pinned by: `test/test_cute_output_in_operand_memory.py::
+  test_inductors_render_of_an_output_that_a_host_branch_picks_carries_the_guard`
+  (the empty `mutated_inputs` of a grouped worklist kernel; CuTe's render
+  of such a kernel for Inductor does not take the pick for apart from the
+  tensors it loads).
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

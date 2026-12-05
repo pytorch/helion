@@ -51,6 +51,10 @@ class MmaDagAliasGuard:
     overlap any other tensor argument's.  Two loads may alias freely (the
     engine passes views of one tensor and the same tensor twice).
 
+    A grouped worklist whose bind does not prove its stored tensors apart
+    from the tensors it loads carries the same guard, and its plan names
+    its own ``family`` for the refusal's words.
+
     The spans follow from the pinned tensor metadata, so a guard built for
     one launch holds for the fast relaunches that share that metadata; the
     per-launch work is the pointers, and a launch repeating a pointer set
@@ -61,7 +65,7 @@ class MmaDagAliasGuard:
     sorted begins and ends; only a failure names the pair.
     """
 
-    __slots__ = ("indices", "names", "passed", "pick", "spans", "stores")
+    __slots__ = ("family", "indices", "names", "passed", "pick", "spans", "stores")
 
     def __init__(self, plan: dict[str, object], args: tuple[object, ...]) -> None:
         indices = plan.get("tensor_idx")
@@ -95,6 +99,8 @@ class MmaDagAliasGuard:
             kept.append(index)
             kept_names.append(name)
             spans.append(span)
+        # The kernel family that the refusal names (a plan may state its own).
+        self.family = str(plan.get("family", "cute_mma_dag"))
         self.indices = tuple(kept)
         self.names = tuple(kept_names)
         self.spans = tuple(spans)
@@ -143,7 +149,7 @@ class MmaDagAliasGuard:
         first, second = sorted((store, other))
         raise exc.BackendUnsupported(
             "cute",
-            f"cute_mma_dag arguments {self.names[first]!r} and "
+            f"{self.family} arguments {self.names[first]!r} and "
             f"{self.names[second]!r} alias (their storage overlaps); the "
             "kernel reads and writes them as distinct tensors",
         )

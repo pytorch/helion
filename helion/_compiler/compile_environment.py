@@ -863,6 +863,15 @@ class CompileEnvironment:
                 default=True,
             )
         )
+        # The storages of the inputs that a graph copies for each call of the
+        # code being generated (``graph_buffer_inputs``); None for the
+        # binding's own launches.
+        self._graph_cloned_inputs: contextvars.ContextVar[
+            frozenset[torch.UntypedStorage] | None
+        ] = contextvars.ContextVar(
+            f"helion_graph_cloned_inputs_{id(self)}",
+            default=None,
+        )
         # Whether every call that this binding's code serves passed the
         # binding's guard facts on input sizes (``keyed_size_equalities`` and
         # the other relations that ``BoundKernel._guarded_input_facts`` keys).
@@ -1291,10 +1300,12 @@ class CompileEnvironment:
             self._dispatch_guards_enforced.set(True),
             self._symbolic_stride_sources.set(frozenset()),
             self._input_alignment_limit.set(None),
+            self._graph_cloned_inputs.set(None),
         )
         try:
             yield
         finally:
+            self._graph_cloned_inputs.reset(tokens[3])
             self._input_alignment_limit.reset(tokens[2])
             self._symbolic_stride_sources.reset(tokens[1])
             self._dispatch_guards_enforced.reset(tokens[0])
@@ -1328,9 +1339,11 @@ class CompileEnvironment:
 
         Inductor's render of a kernel into a ``torch.compile`` graph does
         not enter it, though no dispatch of the binding holds the graph's
-        calls: the one rule that reads the flag is asked only of a kernel
-        that stores through a stack tensor by ``hl.store`` under an
-        ``extra_mask``, which a capture refuses.
+        calls.  Of the two rules that read the flag, one is asked only of a
+        kernel that stores through a stack tensor by ``hl.store`` under an
+        ``extra_mask``, which a capture refuses, and the other, a grouped
+        worklist's alias plan, judges a graph's code by the graph's own fact
+        (``inputs_are_graph_buffers``).
         """
         return self._storage_facts_enforced.get()
 
@@ -1374,6 +1387,54 @@ class CompileEnvironment:
             yield
         finally:
             self._input_alignment_limit.reset(token)
+
+    @property
+    def inputs_are_graph_buffers(self) -> bool:
+        """Whether the code being generated runs on the buffers of a graph
+        that calls it (``graph_buffer_inputs``), not on the tensors of the
+        calls that dispatch routes to this binding.
+
+        Inductor binds the kernel to example tensors, each in an allocation
+        of its own, and runs the code on its graph's buffers, which may
+        share memory whatever the examples' storages say
+        (``graph_gives_own_memory``).
+        """
+        return self._graph_cloned_inputs.get() is not None
+
+    def graph_gives_own_memory(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` has memory of its own at every call of the
+        code being generated for a graph (``inputs_are_graph_buffers``):
+        each storage that it may have (``tensor_storage_provenance``) is a
+        fresh allocation of the kernel's or that of an input that the graph
+        copies for the call.  Any other tensor is a buffer of the graph's,
+        or may be one; so is a tensor whose storage facts a host call
+        voided."""
+        cloned = self._graph_cloned_inputs.get()
+        assert cloned is not None, "not generating code for a graph"
+        provenance = self.tensor_storage_provenance(tensor)
+        return provenance is not None and all(
+            fresh or origin in cloned for origin, fresh in provenance
+        )
+
+    @contextlib.contextmanager
+    def graph_buffer_inputs(
+        self, cloned: typing.Iterable[torch.Tensor]
+    ) -> typing.Iterator[None]:
+        """Generate code that a graph runs on its own buffers, where the
+        graph hands the kernel a copy, made for the call, of each of its
+        inputs in ``cloned``.
+
+        What the code reads of this adds a check to a launch and refuses no
+        config, so the caches of tuned configs do not key by it
+        (``BoundKernel.extra_cache_key``).
+        """
+        token = self._graph_cloned_inputs.set(
+            frozenset(tensor.untyped_storage() for tensor in cloned)
+        )
+        try:
+            yield
+        finally:
+            self._graph_cloned_inputs.reset(token)
 
     @property
     def active_debug_shape_renames(self) -> dict[sympy.Basic, sympy.Basic]:
