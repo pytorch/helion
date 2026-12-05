@@ -1791,6 +1791,9 @@ TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
 # additionally admit source128 on ONE and TWO; source64 remains admitted only
 # by the dense-local proof.
 TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE = 64
+# The compute capabilities that the grouped worklist heuristic seeds
+# (``CuteTcgen05GroupedWorklistHeuristic``): both Blackwell datacenter ones.
+TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = frozenset({"sm100", "sm103"})
 TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES = (
     8,
     16,

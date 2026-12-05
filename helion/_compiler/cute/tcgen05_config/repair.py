@@ -3512,6 +3512,17 @@ def _normalize_grouped_d_shift(
     if value is False or value is None:
         config.pop(key, None)
         return
+    if value is True and state.grouped_operand_row_view:
+        # A kernel that reads its weights through a view of their rows had
+        # no worklist to shift: the shift stays with the stored order.
+        if fix_invalid:
+            config.pop(key, None)
+            return
+        raise InvalidConfig(
+            f"{key}=True is refused for a worklist that reads its weights "
+            "through a view of their rows: the bounded output shift is taken "
+            "by a worklist over the stored order alone"
+        )
     view = facts._matmul_config_view(
         state,
         _grouped_worklist_search_projection(state, config) if sampled else config,

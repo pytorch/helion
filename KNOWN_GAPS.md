@@ -479,8 +479,11 @@ these labelled lines.
   refused by name: a worklist that stores a program of its accumulator
   (`grouped_worklist_program`; behind the launch's guard it names none
   and is held to the bound layout of every read, as above), a worklist
-  whose rows are placed through a table
-  (`grouped_row_placement`), an N,M ring past seven stages, a row tile
+  whose rows are placed through a table (`grouped_row_placement`), a
+  worklist whose weights are read through a permuted view of their rows
+  (behind the launch's guard of a caller's output it is held to the
+  bound layouts instead, as the kind above), an N,M ring past seven
+  stages, a row tile
   above 128 rows on a buffer whose row tile the worklist heuristic
   reopened, and an M,N worklist of a held bind with static shapes whose
   worklist owns its root loop and has no fresh-output proof
@@ -562,8 +565,12 @@ these labelled lines.
   and do not decrease, a narrower signed one whose own arithmetic does
   not wrap. Where a launch
   is refused that way, it is one of a worklist that no bind has for its
-  default or among its seeds without the commit that added this entry, or
-  one of a row union whose output the launch guards: a launch into memory
+  default or among its seeds without the commit that added this entry, one
+  of the worklist over a view of the weights' rows, whose kernel had no
+  worklist before the commit that took the view (the generic lowering,
+  or, where the view's worklist runs a program of its accumulator, no
+  lowering at all; that commit names the refusal), or one of a row union whose output the launch guards: a launch
+  into memory
   that the kernel does not own, where the guard holds each tensor to the
   layout that the kernel addresses, the offsets' type with the rest. Here
   the launches would be those of the default and the seeds of every bind
@@ -5713,3 +5720,86 @@ these labelled lines.
   timer's behavior in the autotuner, and judging it takes repeated GPU runs
   under load.
 - Pinned by: none; the test above fails when a trace comes back short.
+
+## cute-declined-row-view-bind-is-held
+
+- Area: which CuTe binds the index reach proof asks about their caller
+  (`ir_passes.index_reach_is_asked`, `helion/_compiler/cute/ir_passes.py`),
+  for a kernel that reads its grouped weights through a view of their
+  rows, under static shapes and 32-bit row indices.
+- What is wrong: the kind of kernel whose binds are held is read from
+  the operands (`_analyze_rank3_rhs_grouped_search_operands`), which
+  recognize a view of the weights' rows before the view's gate
+  (`cute_mma._row_view_worklist_store`) decides whether its bind is a
+  tcgen05 candidate. A bind that the gate declines keeps its generic
+  lowering and is held all the same, so a later call under a torch mode
+  that runs Python of its own inside a torch call, or with an instance
+  of a tensor subclass, is refused
+  (`host_values.refuse_unheld_launches`) where the generic lowering ran
+  it without the view's recognition:
+
+  ```python
+  for group, tm, tn in hl.tile([experts, a.size(0), width], block_size=[1, bm, bn]):
+      ...
+      stored = (tn.index // 8 % 2) * half + (tn.index // 16) * 8 + tn.index % 8
+      for tk in hl.tile(reduction, block_size=bk):
+          x = hl.load(a, [row, tk], extra_mask=active[:, None])
+          acc = torch.addmm(acc, x, weight[expert, stored, tk].T)
+  ```
+
+  with 160 columns (no whole tiles of 128, so the gate declines), bound
+  by a plain call and then called under a `TorchFunctionMode` that
+  passes every call on. What was measured, on a CPU under the GB300
+  model with a stand-in for the compiled callable: the bind is no
+  candidate, its default is `[16, 16, 16]`, it is held, the plain call
+  reaches the launch and the call under the mode raises
+  `BackendUnsupported`; without the view's recognition the same bind is
+  not held and both calls reach the launch.
+- Since: the commit that reads a worklist's weights through a view of
+  their rows.
+- Why deferred: by the user's decision on this change's last review
+  round. Counting a view only where its gate admits it was tried: at
+  the pass where the kind is read, two of the gate's conditions
+  (`_row_view_bind_is_seeded` and `_row_view_destination_proven`) answer
+  False for a bind that they admit later, so a view that is a candidate
+  lost its worklist. A fix makes those two answerable at that pass, or
+  drops the hold where the gate declines, and either changes the order
+  in which the proof and the search gate are settled.
+- Pinned by: `test/test_cute_operand_row_view.py`,
+  `test_a_declined_view_is_held_all_the_same`.
+
+## cute-placed-rows-fact-refused-by-structural-export
+
+- Area: the structural AOT exporter
+  (`export_runtime_guards`, `helion/autotuner/aot_structural_export.py`)
+  over a CuTe bind whose worklist stores placed rows
+  (`helion/_compiler/cute/grouped_row_placement.py`).
+- What is wrong: a placed bind's key holds whether its packed rows, its
+  tables and its destinations are on one device (`PlacedRowsOneDevice`,
+  registered by `cute_mma._placed_rows_on_one_device`). The exporter
+  relocates a key fact that declares the tensor properties it reads and
+  whose classifier is an importable function; this fact declares none
+  and its classifier is an instance, so the exporter raises
+  `StructuralPolicyError` ("Standalone AOT cannot relocate
+  tensor-content specialization classifiers; retain runtime AOT for
+  this kernel") for the bind, under every config, its generic ones too.
+  Without the placement the same kernel has the generic lowering, two
+  key facts, and an export. What was measured, on a CPU under the GB300
+  model: `export_runtime_guards` raises for the placed bind of the
+  stored order (`_kernel()` of `test/test_cute_grouped_row_placement.py`
+  under `"idiom"`) and for the placed bind of a view of the weights'
+  rows (`_placed_view` of `test/test_cute_operand_row_view.py`), and
+  returns two guards for the view's kernel where the view is not
+  recognized. The export without Helion
+  (`helion/_compiler/cute/standalone.py`) writes the fact as a check
+  and is not refused.
+- Since: the commit that stores a grouped worklist's rows at
+  owner-checked destinations, for the stored order; the commit that
+  reads a worklist's weights through a view of their rows, for a view.
+- Why deferred: by the user's decision on this change's last review
+  round. The exporter's contract names three tensor properties
+  (`data_ptr`, `storage_span`, `int_value`), and a tensor's device is
+  none of them: a fix adds the property and its export, or keys the
+  device agreement by other means.
+- Pinned by: `test/test_cute_operand_row_view.py`,
+  `test_a_placed_view_is_refused_by_the_structural_exporter`.

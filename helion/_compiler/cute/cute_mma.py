@@ -185,6 +185,8 @@ from .tcgen05.knobs import cluster_m_knob
 from .tcgen05.knobs import cluster_n_knob
 from .tcgen05.knobs import epi_subtile_n_knob
 from .tcgen05.knobs import int_knob
+from .tcgen05.operand_row_view import OperandRowView
+from .tcgen05.operand_row_view import operand_row_view
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
@@ -245,7 +247,9 @@ from .tcgen05_constants import TCGEN05_GROUPED_STATIC_COMMON_K_BLOCK_PAIRS
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_SPECIALIZATION_MAX_GROUPS
+from .tcgen05_constants import TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CHOICES
@@ -475,6 +479,10 @@ class _MmaOperandInfo:
     rhs_safe_group: _Rank3RhsSafeGroupInfo | None = None
     rhs_n_block_id: int | None = None
     rhs_k_block_id: int | None = None
+    # The rows of a grouped RHS as a permuted view of the stored rows
+    # (``weight[group, f(tile_n.index), tile_k]``, ``operand_row_view``), or
+    # None for the stored rows themselves.
+    rhs_row_view: OperandRowView | None = None
     rhs_rank3_grouped_nt: bool = False
     rhs_shared_group_count: int | None = None
     rhs_segment_group: _Rank3RhsSegmentGroupInfo | None = None
@@ -839,6 +847,15 @@ class Tcgen05GroupedWorklistAnalysis:
     dense_row_union_paired_clc_supported: bool = False
     ab_k_fusion_supported: bool = False
     d_shift_supported: bool = False
+    # Whether the worklist reads its weights through a view of their rows
+    # (``_MmaOperandInfo.rhs_row_view``). Such a kernel had no worklist
+    # before the view's, so it takes no bounded output shift: normalization
+    # refuses a config that names one, no search proposes it, and the
+    # prefix-adaptive recipes, which carry it, are not offered
+    # (``CuteTcgen05Config.grouped_operand_row_view``). The proof behind
+    # ``d_shift_supported`` stays what it is for its other readers: the
+    # seeds on immutable input descriptors and the M,N seeds.
+    operand_row_view: bool = False
     # False when a tensor of the kernel is not proven to lie within the reach
     # of its row indices (``_index_reach_proven``): a tensor known to lie out
     # of it, a size or stride that the bind holds as a symbol, and every
@@ -3452,6 +3469,46 @@ def _trace_rank3_grouped_rhs_nt_operand(
                 return None
     rhs_n_block_id = _rank3_rhs_exact_index_block_id(indices[1], reduction=False)
     rhs_k_block_id = _rank3_rhs_exact_index_block_id(indices[2], reduction=None)
+    rhs_row_view = None
+    stored_rows = source_fake.shape[1]
+    row_stride = source_fake.stride(1)
+    # A view is taken only in a kernel with static shapes.  Without them a
+    # row count may be a symbol of the kernel (taking its number here would
+    # bake it into a kernel that is bound for every size of the weight), and
+    # a graph that marks every size static may keep a stride symbolic behind
+    # the number its placeholder has (an Inductor lowering): the worklist's
+    # descriptors are not built for such an operand, so the kernel keeps the
+    # generic lowering and the default config it has without the view.
+    # Every digit of a view is a dimension of the descriptor, whose stride
+    # is a whole number of stored rows: the rows are a multiple of 16 bytes
+    # apart, as a TensorMap's strides are.  And the worklist that reads the
+    # view is planned only over contiguous K-major [G, N, K] weights
+    # (``plan_tcgen05_pipeline``'s ``contiguous_b_grouped``): weights whose
+    # rows are the contiguous axis, or whose rows are padded, keep the
+    # generic lowering.  (The sizes are numbers before the plan's predicate
+    # reads them: it would take the number of a symbol.)
+    if (
+        rhs_n_block_id is None
+        and packed_group_info is not None
+        and CompileEnvironment.current().settings.static_shapes
+        and all(
+            type(extent) is int
+            for extent in (*source_fake.shape, *source_fake.stride())
+        )
+        and row_stride * source_fake.element_size() % 16 == 0
+        and _is_contiguous_grouped_rhs_source_fake(source_fake, k_major=True)
+    ):
+        # Rows the program computed from the tile's own index: a permuted
+        # view of the stored rows, which the descriptor of the operand reads.
+        # Only the device-offset worklist (the packed group index) builds its
+        # descriptors that way; every other form keeps the generic lowering
+        # such an index always had.
+        rhs_row_view = operand_row_view(
+            _trace_to_outer_graph_arg(cg, indices[1]),
+            stored_rows=stored_rows,
+        )
+        if rhs_row_view is not None:
+            rhs_n_block_id = rhs_row_view.block_id
     if rhs_n_block_id is None or rhs_k_block_id is None:
         return None
     grouped_k_mask = None
@@ -3498,6 +3555,7 @@ def _trace_rank3_grouped_rhs_nt_operand(
         rhs_safe_group=safe_group_info,
         rhs_n_block_id=rhs_n_block_id,
         rhs_k_block_id=rhs_k_block_id,
+        rhs_row_view=rhs_row_view,
         rhs_rank3_grouped_nt=True,
         rhs_segment_group=segment_group_info,
         rhs_packed_group=packed_group_info,
@@ -5703,6 +5761,340 @@ def _rank3_grouped_root_axes(
     )
 
 
+def _row_view_worklist_store(
+    node: Node,
+    operands: _MmaOperandAnalysis,
+    device_ir: DeviceIR,
+) -> _Rank3RhsWorklistStoreInfo | None:
+    """The store of the device-offset worklist that the grouped MMA ``node``
+    is proven to be, or None.  The weights of ``node`` are read through a
+    permuted view of their rows (``operand_row_view``).
+
+    Only that worklist's operand descriptors read a view, and the trace takes
+    one from the index alone.  The search gate admits every other grouped
+    operand by its axes and leaves the proof to the later phases; a view the
+    proof declines (rows computed inside the reduction loop, rows another
+    statement reads again) has no tcgen05 schedule to fall back on, so its
+    kernel is no candidate: it keeps the lowering, the default config and the
+    config space it has without the view.  So does a kernel
+
+    - one of whose tensors is not proven to lie within the reach of its row
+      indices (``_index_reach_proven``): a bind without that proof is
+      offered nothing that is added to the plan it had, and a worklist over
+      a view is added to the generic lowering such a kernel has;
+    - whose row indices are of a type the worklist's schedule does not read
+      its layout in (``worklist_schedule_reads_layout``: it reads rows of the
+      layout's own type, and 32-bit rows over int64 offsets; not 64-bit rows
+      over int32 offsets, and no unsigned rows), every worklist config of
+      which the planner refuses;
+    - whose bind the worklist heuristic gives no worklist that compiles
+      (``_row_view_bind_is_seeded``: rows, columns or a depth that the seeds'
+      256 by 128 by 64 tile does not divide, block sizes registered in
+      another order, operands that are not compact rows of one 16-bit float
+      type under a TensorMap, more groups than the bound of a plain
+      worklist's default admits), which left a candidate that started from
+      a tcgen05 tile on the generic lowering, or from a worklist the
+      planner refuses;
+    - that stores no program and has a tensor on another device than the
+      rest when the bind is created (``_row_view_tensors_on_one_device``;
+      a conservative exclusion: the launch of a device worklist refuses
+      such a tensor where it is given it);
+    - with an effect the worklist does not own
+      (``_grouped_worklist_owns_every_write``), whose worklist would be
+      refused or would run that statement once a thread;
+    - that stores through a TensorMap into a destination none is proven to
+      address, or whose rows overlap (``_row_view_destination_proven``): the
+      planner refuses its worklists.
+
+    Those conditions hold the entries of the planner's static checks that no
+    config decides (``plan_tcgen05_pipeline``'s ``worklist_nm_static_checks``):
+    whole tiles are whole 32-column stores and whole K tiles, the bind's
+    operands are FP16 or BF16 and compact, and the proof takes no operands
+    of two depths and no accumulator that does not start at zero.  The
+    store's type is asked beside this gate, by the store analysis of the
+    search, which reads the store returned here
+    (``_analyze_packed_split_mma_output_store``).
+    """
+    env = CompileEnvironment.current()
+    axes = _rank3_grouped_root_axes(
+        env,
+        device_ir,
+        m_block_id=operands.m_block_id,
+        n_block_id=operands.n_block_id,
+        k_block_id=operands.k_block_id,
+    )
+    if axes is None:
+        return None
+    graph_view = cast("GenerateAST", _MmaSearchGraphView.of(device_ir))
+    proof = _analyze_rank3_rhs_grouped_mma(
+        graph_view, node, axes=axes, device_ir=device_ir
+    )
+    if proof is None or proof.packed_split is None:
+        return None
+    store = proof.worklist_store
+    if (
+        store is None
+        or not _index_reach_proven(env)
+        or not worklist_schedule_reads_layout(env, proof.layout_tensor.dtype)
+        or not _row_view_bind_is_seeded(
+            env,
+            proof,
+            store,
+            (operands.m_block_id, operands.n_block_id, operands.k_block_id),
+        )
+        or not _grouped_worklist_owns_every_write(graph_view, proof)
+        or not _row_view_destination_proven(env, store)
+        # (a program has no generic lowering to keep, and is not asked)
+        or (store.program is None and not _row_view_tensors_on_one_device(env))
+    ):
+        return None
+    return store
+
+
+# The shallowest operand ring at which the worklist heuristic lists the seed
+# that a plain worklist's default config is promoted from.
+_ROW_VIEW_DEFAULT_RING_STAGES = 3
+
+
+def _plain_worklist_destination(
+    store: _Rank3RhsWorklistStoreInfo,
+) -> torch.Tensor | None:
+    """The tensor a plain worklist stores its accumulator to through a
+    TensorMap, or None: for a worklist of placed rows or of a program, whose
+    lanes store, and for a destination that is no tensor of the trace."""
+    if store.row_placement is not None or store.program is not None:
+        return None
+    base = store.store_node.args[0]
+    destination = base.meta.get("val") if isinstance(base, Node) else None
+    return destination if isinstance(destination, torch.Tensor) else None
+
+
+def _plain_worklist_default_smem_bytes(
+    groups: int, operand_bytes: int, output_bytes: int
+) -> int:
+    """An upper bound of the shared memory the default config of a plain
+    device worklist allocates in a CTA, for ``groups`` groups.
+
+    A device worklist keeps its groups' layout in shared memory, 20 bytes a
+    group, beside its rings.  The worklist heuristic's first seed for a
+    device layout, which becomes the default config, is an N,M worklist on
+    a pair of CTAs and 64 of K with a ring of seven operand stages (also
+    where the kernel's K tile reaches 128: the first family of a device
+    layout lists its K64 seeds first), and the heuristic lists it on the
+    deepest ring that fits beside the layout, down to
+    ``_ROW_VIEW_DEFAULT_RING_STAGES``; where those do not fit, its families
+    rank no seed and it promotes no default
+    (``_grouped_worklist_families_within_footprint``).  The bound is that
+    last ring with two accumulator stages and the output ring of two stages
+    of the store's type, on a tile of 256 rows of the group, the widest a
+    seed family takes.  The default's own tile takes 224, which is 6,144
+    bytes less on three stages, so the bound is no footprint the planner
+    refuses: it ends at 5,857 groups with a 16-bit store and at 5,037 with
+    a 32-bit one, where the default itself fits through 6,164 and 5,345.
+    It prices the default alone: a seed on a tile or a ring the bind does
+    not hold is refused, as any such config is, when it is normalized or
+    compiled.
+    """
+    return tcgen05_grouped_worklist_smem_bytes(
+        group_count=groups,
+        device_split_sizes=True,
+        sched_stage_count=1,
+        bm=TCGEN05_TWO_CTA_BLOCK_M,
+        bn=TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+        bk=_WORKLIST_SEED_CARRIER_TILE[2],
+        dtype_bytes=operand_bytes,
+        output_dtype_bytes=output_bytes,
+        ab_stages=_ROW_VIEW_DEFAULT_RING_STAGES,
+        acc_stages=2,
+        c_stages=2,
+        cluster_m=2,
+    )
+
+
+def _row_view_bind_is_seeded(
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    store: _Rank3RhsWorklistStoreInfo,
+    block_ids: tuple[int, int, int],
+) -> bool:
+    """Whether the worklist heuristic gives this bind of a kernel that names
+    its weights' rows a worklist that compiles
+    (``CuteTcgen05GroupedWorklistHeuristic``), by the tiles and the groups of
+    the bind.
+
+    The view is taken before the search surface, as a worklist of placed
+    rows or of a program is, and the search it starts is not withdrawn: a
+    bind the heuristic does not seed would be left a candidate whose default
+    config is a tcgen05 tile on the generic lowering, with neither a
+    worklist nor the default config and the seeds it had.  So the gate asks
+    of the bind what those proofs ask (``_worklist_bind_unseeded``: the
+    block sizes every worklist seed carries in whole tiles of the static
+    extents, as the kernel's three block sizes in that order, within the
+    ranges they were registered with; compact operands of one 16-bit float
+    type under a TensorMap).
+
+    And it asks, ahead of the heuristic, what the heuristic asks of the
+    seed that leads its families: that it fits the device's shared memory,
+    by a bound priced on the widest tile of a seed family
+    (``_plain_worklist_default_smem_bytes``).  Some hundreds of groups past
+    the bound's cutoff the heuristic promotes no default for a plain
+    worklist, and a kernel that names its rows would be the candidate
+    without one described above, where its generic lowering compiles.
+    Between the cutoff and that count the gate declines a kernel whose
+    default would compile, and it keeps its generic lowering.
+
+    A worklist of placed rows starts from M,N tiles, which its own proof
+    prices (``_placed_rows_bind_is_seeded``).  A program is not priced
+    here: the planner takes one only from a kernel that no other lowering
+    compiles (``_ordinary_epilogue_decline``), so its bind has no generic
+    lowering to keep, and its worklist is what the program of the stored
+    order has on the same bind, at any number of groups: the same seeds,
+    and the default that is promoted from the first of them.
+
+    The heuristic seeds the two Blackwell datacenter capabilities alone
+    (``TCGEN05_GROUPED_SUPPORTED_CAPABILITIES``); on another target whose
+    DSL has the tcgen05 atom the view is no candidate either.
+
+    And of a plain store it asks a bound on the bind's sizes: a grid of no
+    more clusters than an Int32 counts, which the launch of a device
+    worklist asks of the tile it is launched on before it reads an offset
+    (``launcher._tcgen05_grouped_device_split_total_clusters``), taken
+    here at the tile of the most clusters that a worklist launch takes, 8
+    rows by 128 columns.  This is a conservative exclusion made when the
+    bind is created, not a launch that would be refused: past the bound
+    some worklist tile of the bind's search is refused at its launch, and
+    a larger tile, the default's among them, can still be within the
+    count.  The bind that is excluded keeps its generic lowering.  So the
+    bound is not asked of a program, which has no generic lowering to
+    keep: its kernel stays the candidate that the program of the stored
+    order is, and a launch of more clusters than the count is refused by
+    the launcher, as that kernel's is.  (The tensors' devices are asked
+    of a plain store too: ``_row_view_tensors_on_one_device``.)
+    """
+    capability = env.config_spec.target_device_capability
+    if (
+        capability is None
+        or f"sm{capability[0]}{capability[1]}"
+        not in TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
+    ):
+        return False
+    if (
+        _worklist_bind_unseeded(proof.lhs.source_fake, proof.rhs, block_ids=block_ids)
+        is not None
+    ):
+        return False
+    if store.row_placement is not None or store.program is not None:
+        return True
+    # (the extents are whole tiles of the bind's static sizes, asked above)
+    rows, columns = (
+        env.block_sizes[env.canonical_block_id(block_id)].size
+        for block_id in block_ids[:2]
+    )
+    if (
+        proof.rhs.rhs_group_count
+        * -(-cast("int", rows) // 8)
+        * -(-cast("int", columns) // 128)
+        > (1 << 31) - 1
+    ):
+        return False
+    destination = _plain_worklist_destination(store)
+    return destination is not None and _plain_worklist_default_smem_bytes(
+        proof.rhs.rhs_group_count,
+        proof.lhs.source_fake.dtype.itemsize,
+        destination.dtype.itemsize,
+    ) <= target_facts.per_cta_smem_capacity_bytes(env.device)
+
+
+def _row_view_tensors_on_one_device(env: CompileEnvironment) -> bool:
+    """Whether every tensor of the bind is on one device: the tensor
+    arguments of the kernel and the tensors its host code forms.  Asked of
+    a view that stores no program, which has a generic lowering to keep.
+
+    A conservative exclusion made when the bind is created.  The launch of
+    a device worklist refuses a tensor that it is given on another device
+    than its layout (``launcher._validate_tcgen05_grouped_tensor_devices``),
+    and it is given the tensors that the device function reads or stores:
+    a bind with such a tensor would get a default that its launch
+    refuses, where the generic lowering compiles.  The tensors asked here
+    are more than those: a bind with an argument on another device that
+    the kernel does not read, which no launch would refuse, is excluded
+    too and keeps its generic lowering.
+
+    The answer is that of the call that creates the bind.  A kernel's key
+    holds the type and the capability of one device of a call and no
+    tensor's device index (``_device_specialization_key``), so one bind
+    serves the calls of either kind that have its key, in both orders
+    (but for a view with placed rows, whose key holds whether its packed
+    rows, its tables and its destinations are on one device,
+    ``_placed_rows_on_one_device``: a call with one of those on another
+    device has a bind of its own, in either order):
+
+    - a bind created by a call with its tensors on one device is the
+      view's worklist, and a later call with a tensor on another device is
+      served by it: the launch refuses that call, as the launch of the
+      stored order's worklist does;
+    - a bind created by a call with a tensor on another device keeps the
+      generic lowering, and a later call with its tensors on one device is
+      served by it: that call runs the generic lowering, with the result
+      it had without the view, and not the worklist.
+
+    A program is not asked: its bind has no generic lowering, so an
+    excluded bind would leave the later one-device calls without any.  It
+    stays the candidate that the stored order's program is, in both
+    orders (a call with a tensor on another device is refused at its
+    launch, and the next one-device call runs)."""
+    devices = {tensor.device for tensor in env.input_sources}
+    devices.update(tensor.device for tensor in HostFunction.current().tensor_to_origin)
+    return len(devices) == 1
+
+
+def _row_view_destination_proven(
+    env: CompileEnvironment, store: _Rank3RhsWorklistStoreInfo
+) -> bool:
+    """Whether the worklist of a view stores to its destination at every
+    launch, where it stores through a TensorMap (the lanes store placed rows
+    and a program's values).  Its operands' TensorMaps are among what
+    ``_worklist_bind_unseeded`` asks.
+
+    A TensorMap is proven over the destination by the pipeline's own proof
+    (``_tcgen05_tma_tensor_is_aligned``): a kernel argument whose bound base
+    and outer strides are 16-byte multiples, a fresh allocation, or a view
+    of one input.  A tensor off a boundary, a tensor the host selects
+    between two, a view of such a selection and a tensor the host restrides
+    fail it.  And nothing is known of the destination that the worklist's
+    store cannot address (``tcgen05_tma_store_destination_problems`` of a
+    device worklist, which the worklist heuristic reads of it too).  The
+    worklist starts a group's descriptor
+    at the group's first row, so the columns are the unit-stride axis (an
+    output stored along M has its rows one element apart) and no two rows
+    overlap (the rows of an expanded output are one row).  The planner
+    refuses every worklist config over a destination with such a fact.
+
+    The launcher refuses, at every launch, a destination whose last row
+    lies past the bind's index type.  The gate asks the reach of every
+    tensor of the kernel before this (``_index_reach_proven``), which holds
+    the offset of that row among them.
+
+    The search gate runs before the runtime records the bound alignment
+    facts: the proofs read them over the active runtime arguments
+    (``_host_function_tma_proof_scope``), as ``batched_ab_tma_provable``
+    does.
+    """
+    if store.row_placement is not None or store.program is not None:
+        return True
+    destination = _plain_worklist_destination(store)
+    if destination is None:
+        return False
+    from .tcgen05.store_epilogue import tcgen05_tma_store_destination_problems
+
+    with _host_function_tma_proof_scope(env, HostFunction.current()):
+        return _tcgen05_tma_tensor_is_aligned(
+            env, destination
+        ) and not tcgen05_tma_store_destination_problems(
+            env, destination, grouped_worklist=True, device_worklist=True
+        )
+
+
 def is_mma_compatible_aten(
     node: Node,
     with_acc: bool,
@@ -6046,6 +6438,7 @@ def analyze_cute_mma_node(
         CompileEnvironment.current(),
         allow_integer_casts=allow_integer_casts,
     )
+    row_view_store = None
     if operands is None and device_ir is not None:
         operands = _analyze_rank3_rhs_grouped_search_operands(
             target.lhs,
@@ -6053,6 +6446,10 @@ def analyze_cute_mma_node(
             CompileEnvironment.current(),
             device_ir,
         )
+        if operands is not None and operands.rhs.rhs_row_view is not None:
+            row_view_store = _row_view_worklist_store(node, operands, device_ir)
+            if row_view_store is None:
+                return None
     if operands is None:
         return None
     if not _mma_result_can_be_deferred(node) or not _mma_loop_is_exclusive(node):
@@ -6070,7 +6467,15 @@ def analyze_cute_mma_node(
     # writing through a column-major view.
     if needs_output_store_analysis or device_ir is not None:
         if device_ir is not None:
-            if operands.rhs.rhs_packed_group is not None:
+            if row_view_store is not None:
+                # (the store of the view's proof, found above)
+                output_store_analysis = _analyze_packed_split_mma_output_store(
+                    node,
+                    operands,
+                    row_view_store,
+                    graphs=device_ir.graphs,
+                )
+            elif operands.rhs.rhs_packed_group is not None:
                 graph_view = cast(
                     "GenerateAST",
                     _MmaSearchGraphView.of(device_ir),
@@ -7656,6 +8061,7 @@ def analyze_tcgen05_grouped_worklist(
                         proof,
                         static_k=fact.static_k,
                     ),
+                    operand_row_view=proof.rhs.rhs_row_view is not None,
                     d_shift_supported=not row_placement
                     and not program
                     and _grouped_ab_k_loop_supported(
@@ -13169,6 +13575,12 @@ def _rank3_rhs_packed_split_consumers_are_exclusive(
         lhs_info.row_index: row_users,
         lhs_info.valid_m: valid_users,
     }
+    if rhs_info.rhs_row_view is not None:
+        # The rows of the weights' view are read by the operand's descriptor:
+        # the index tensor feeds the load in the MMA loop and nothing else,
+        # and the arithmetic behind it feeds that tensor alone.
+        scaffold_nodes |= set(rhs_info.rhs_row_view.nodes)
+        allowed_external_users[rhs_info.rhs_row_view.root] = {mma_loop}
     return all(
         set(node.users) - scaffold_nodes - placed_nodes
         == allowed_external_users.get(node, set())
@@ -14091,6 +14503,39 @@ class SimtGemmPlan:
         )
 
 
+def _static_int(value: object) -> int | None:
+    with contextlib.suppress(TypeError, ValueError):
+        return int(cast("Any", value))
+    return None
+
+
+def _is_contiguous_grouped_rhs_source_fake(
+    source_fake: torch.Tensor,
+    *,
+    k_major: bool,
+) -> bool:
+    """Recognize contiguous physical [G,N,K] or [G,K,N] storage."""
+    if source_fake.ndim != 3:
+        return False
+    source_n = _static_int(source_fake.shape[1])
+    source_k = _static_int(source_fake.shape[2])
+    stride_g = _static_int(source_fake.stride(0))
+    contiguous_axis = 2 if k_major else 1
+    outer_axis = 1 if k_major else 2
+    contiguous_extent = source_k if k_major else source_n
+    stride_outer = _static_int(source_fake.stride(outer_axis))
+    return (
+        source_n is not None
+        and source_k is not None
+        and stride_g is not None
+        and contiguous_extent is not None
+        and stride_outer is not None
+        and _static_int(source_fake.stride(contiguous_axis)) == 1
+        and stride_outer == contiguous_extent
+        and stride_g == source_n * source_k
+    )
+
+
 def plan_tcgen05_pipeline(
     cg: GenerateAST,
     mma: _CuteMmaNode | Node,
@@ -14141,11 +14586,6 @@ def plan_tcgen05_pipeline(
             )
         return Declined(reason)
 
-    def _static_int(value: object) -> int | None:
-        with contextlib.suppress(TypeError, ValueError):
-            return int(cast("Any", value))
-        return None
-
     def _is_contiguous_mk_source_fake(source_fake: torch.Tensor) -> bool:
         if source_fake.ndim != 2:
             return False
@@ -14156,32 +14596,6 @@ def plan_tcgen05_pipeline(
             and stride_m is not None
             and _static_int(source_fake.stride(1)) == 1
             and stride_m == source_k
-        )
-
-    def _is_contiguous_grouped_rhs_source_fake(
-        source_fake: torch.Tensor,
-        *,
-        k_major: bool,
-    ) -> bool:
-        """Recognize contiguous physical [G,N,K] or [G,K,N] storage."""
-        if source_fake.ndim != 3:
-            return False
-        source_n = _static_int(source_fake.shape[1])
-        source_k = _static_int(source_fake.shape[2])
-        stride_g = _static_int(source_fake.stride(0))
-        contiguous_axis = 2 if k_major else 1
-        outer_axis = 1 if k_major else 2
-        contiguous_extent = source_k if k_major else source_n
-        stride_outer = _static_int(source_fake.stride(outer_axis))
-        return (
-            source_n is not None
-            and source_k is not None
-            and stride_g is not None
-            and contiguous_extent is not None
-            and stride_outer is not None
-            and _static_int(source_fake.stride(contiguous_axis)) == 1
-            and stride_outer == contiguous_extent
-            and stride_g == source_n * source_k
         )
 
     tcgen05_grouped_static_persistent_requested = grouped_mode is not None
@@ -17279,12 +17693,52 @@ def plan_tcgen05_pipeline(
                 "tiles, and a pure contraction into a fresh or proven-disjoint output",
             )
         )
+    if rhs_info.rhs_row_view is not None:
+        # Rows of the weights that are a permuted view of the stored rows are
+        # read by a descriptor with a dimension per mode.  Only the per-group
+        # descriptors of the device-offset worklist are built that way; every
+        # other form addresses stored rows.
+        # The weights are physical A in the N,M orientation and physical B
+        # in M,N.  Their descriptor is rewritten for every group, or is one
+        # immutable descriptor over all groups, whose group axis is then a
+        # dimension beside the view's modes (at most three: five dimensions
+        # with the reduction axis).
+        row_view_immutable = (
+            tcgen05_grouped_fixed_tensormaps or tcgen05_grouped_full_allocation_a
+            if tcgen05_nm_orientation
+            else tcgen05_grouped_full_allocation_b
+        )
+        row_view_decline = (
+            "the device-offset worklist, with its operand descriptors"
+            if (
+                not tcgen05_grouped_static_persistent
+                or rhs_info.rhs_packed_group is None
+                or tcgen05_grouped_direct_pointer_metadata
+                or tcgen05_shared_rhs
+                or not (tcgen05_grouped_dynamic_ab_tensormaps or row_view_immutable)
+            )
+            else rhs_info.rhs_row_view.tile_decline(
+                tcgen05_mma_bm if tcgen05_nm_orientation else tcgen05_mma_bn
+            )
+        )
+        if row_view_decline is not None:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "an operand whose rows are a permuted view of the stored "
+                    f"rows needs {row_view_decline}",
+                )
+            )
     tcgen05_grouped_d_shift = knobs.grouped_d_shift is True
     if tcgen05_grouped_d_shift:
         if (
             tcgen05_grouped_plan is None
             or rhs_rank3_grouped_proof is None
             or fx_node is None
+            # A kernel that reads its weights through a view of their rows
+            # had no worklist to shift: the shift stays with the worklists
+            # that had it (KNOWN_GAPS.md, grouped-d-shift-store-below-output).
+            or rhs_info.rhs_row_view is not None
             # placed rows have no output descriptor to shift
             or (
                 rhs_rank3_worklist_store_info is not None
@@ -18026,9 +18480,9 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
     the source's arithmetic runs, which changes an entry that the bind's
     type does not hold (KNOWN_GAPS.md,
     ``cute-grouped-launch-reads-offsets-of-another-integer-type``). A
-    worklist of the five kinds that a bind is offered beyond the
-    kinds it had names the type, and its launch on a layout of another type
-    is refused:
+    worklist of the six kinds that a bind is offered beyond the kinds it
+    had names the type, and its launch on a layout of another type is
+    refused:
 
     - a worklist that stores a program of its accumulator
       (``grouped_worklist_program``), at any tile and ring: its kernel had
@@ -18050,7 +18504,13 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
       output where the bind has one, and a search that starts from those
       samples the mutable descriptors too. These are the facts it lists
       them by, which it registers with the bind: none holds of a bind
-      whose worklist it has not analyzed.
+      whose worklist it has not analyzed;
+    - a worklist whose weights are read through a permuted view of their
+      rows (``operand_row_view``): without the view's worklist such a
+      kernel has the generic lowering, which reads each entry of the
+      layout in its own type, or, where the worklist runs a program of
+      its accumulator, no lowering at all; neither had a worklist whose
+      launch is turned away.
 
     A guarded caller's output needs no name: its launch is held to the bound
     layout of every read (``borrowed_read_layouts``). Any other worklist
@@ -18066,6 +18526,8 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
         return True
     state = CompileEnvironment.current().config_spec.tcgen05
     if state.grouped_offset_m_pair_reopened and plan.bm > 128:
+        return True
+    if plan.rhs_operand.rhs_row_view is not None:
         return True
     if plan.requested_schedule is Tcgen05Orientation.NM:
         return (
@@ -18744,6 +19206,16 @@ def _ab_tma_wrapper_plan(
     if plan.rhs_rank3_group_expr is not None:
         grouped_operand = "lhs" if plan.tcgen05_nm_orientation else "rhs"
         ab_tma_plan[f"{grouped_operand}_rank3_grouped_nt"] = True
+        if (
+            plan.rhs_operand.rhs_row_view is not None
+            and not plan.rhs_operand.rhs_row_view.stored_order
+        ):
+            # The weights' rows are a permuted view of the stored rows: the
+            # host's atom has a dimension per mode, as the device's
+            # per-group descriptor has.
+            ab_tma_plan[f"{grouped_operand}_tma_row_modes"] = [
+                list(mode) for mode in plan.rhs_operand.rhs_row_view.modes
+            ]
     if plan.tcgen05_grouped_dynamic_ab_tensormaps:
         ab_tma_plan["dynamic_ab_tensormaps"] = True
         if plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2:
@@ -22625,9 +23097,27 @@ def _emit_mma_pipeline(
             f"{grouped_tensormap_index_dtype}({plan.rhs_arg_name}.layout.stride[0])"
         )
     )
+    # The rows of the grouped weights: the stored ones, or the modes of the
+    # view the program reads them through (``operand_row_view``), each a
+    # dimension of the weights' descriptor.
+    rhs_row_view = plan.rhs_operand.rhs_row_view
+    if rhs_row_view is not None and rhs_row_view.stored_order:
+        # The stored rows spelled with an index: the plain descriptor.
+        rhs_row_view = None
+
+    def _weight_rows(rows: str) -> str:
+        if rhs_row_view is None:
+            return rows
+        return rhs_row_view.shape_expr(rows, grouped_tensormap_index_dtype)
+
+    def _weight_row_stride(stride: str) -> str:
+        if rhs_row_view is None:
+            return stride
+        return rhs_row_view.stride_expr(stride, grouped_tensormap_index_dtype)
+
     if grouped_plan is not None:
         grouped_tensormap_real_a_shape_expr = _grouped_dynamic_ab_shape_expr(
-            grouped_plan.problem_n
+            _weight_rows(grouped_plan.problem_n)
             if plan.tcgen05_nm_orientation
             else _grouped_row_extent_expr(grouped_plan.problem_m),
             grouped_plan.problem_k,
@@ -22635,7 +23125,7 @@ def _emit_mma_pipeline(
         grouped_tensormap_real_b_shape_expr = _grouped_dynamic_ab_shape_expr(
             _grouped_row_extent_expr(grouped_plan.problem_m)
             if plan.tcgen05_nm_orientation
-            else grouped_plan.problem_n,
+            else _weight_rows(grouped_plan.problem_n),
             grouped_plan.problem_k,
         )
         grouped_tensormap_real_a_stride_expr = (
@@ -22645,7 +23135,7 @@ def _emit_mma_pipeline(
             )
             if grouped_plan.direct_pointers is not None
             else _grouped_dynamic_ab_stride_expr(
-                f"{plan.rhs_arg_name}.layout.stride[1]"
+                _weight_row_stride(f"{plan.rhs_arg_name}.layout.stride[1]")
                 if plan.tcgen05_nm_orientation
                 else f"{plan.lhs_arg_name}.layout.stride[0]",
                 f"{plan.rhs_arg_name}.layout.stride[2]"
@@ -22662,7 +23152,7 @@ def _emit_mma_pipeline(
             else _grouped_dynamic_ab_stride_expr(
                 f"{plan.lhs_arg_name}.layout.stride[0]"
                 if plan.tcgen05_nm_orientation
-                else f"{plan.rhs_arg_name}.layout.stride[1]",
+                else _weight_row_stride(f"{plan.rhs_arg_name}.layout.stride[1]"),
                 f"{plan.lhs_arg_name}.layout.stride[1]"
                 if plan.tcgen05_nm_orientation
                 else f"{plan.rhs_arg_name}.layout.stride[2]",

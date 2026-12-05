@@ -1583,7 +1583,9 @@ def optional_fragments(
         )
     if not for_search or state.grouped_ab_k_fusion_supported:
         fragments[TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY] = EnumFragment((None, 128))
-    if not for_search or state.grouped_d_shift_supported:
+    if not for_search or (
+        state.grouped_d_shift_supported and not state.grouped_operand_row_view
+    ):
         fragments[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.grouped_retire_idle_supported:
         worker_choices: tuple[object, ...] = (False, True, "retire_idle")

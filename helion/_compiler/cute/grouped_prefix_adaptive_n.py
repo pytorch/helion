@@ -248,6 +248,9 @@ def grouped_prefix_adaptive_n_analysis_eligible(
     left, right = analysis.packed_tensor, analysis.grouped_tensor
     if not (
         analysis.d_shift_supported
+        # (its recipes carry the bounded output shift, which a worklist
+        # over a view of the weights' rows does not take)
+        and not analysis.operand_row_view
         and analysis.device_layout_kind == "offsets"
         and analysis.seed_facts.device_split_sizes
         and matmul_operands_tma_provable

@@ -6540,6 +6540,242 @@ def test_gate_in_the_epilogue_is_the_two_kernel_form_on_device(
             )
 
 
+@functools.cache
+def _view_kernels(orientation: str) -> tuple[helion.Kernel, ...]:
+    """``plain_view`` and ``gated_view`` of one orientation: one compile of
+    each per module."""
+    config = wp.worklist_config(orientation)
+    return (
+        helion.kernel(wp.plain_view.fn, config=config, **_SETTINGS),
+        helion.kernel(wp.gated_view.fn, config=config, **_SETTINGS),
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("orientation", ORIENTATIONS)
+def test_weight_read_as_stored_is_its_copy_in_the_views_order_on_device(
+    orientation: str,
+) -> None:
+    """A weight read through ``paired_rows`` gives, bit for bit, what a copy
+    of it in that order gives: the plain product and the gate the lanes
+    store, on every row a group owns, and nothing on the other rows.  The
+    descriptor of the view is a box over (K, 8 rows, half, block) of the
+    stored weight; 640 rows end in a partial tile in both orientations,
+    where the box runs past the view's last block.  The plain product is
+    also torch's on the stored weight, column for column."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 640, 128
+    plain, gated, _gate_rows = _device_kernels(orientation)
+    plain_view, gated_view = _view_kernels(orientation)
+    generator = torch.Generator(device=DEVICE).manual_seed(11)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    weight = torch.randn((4, n, k), generator=generator, device=DEVICE) * 0.25
+    weight = weight.bfloat16()
+    copy = wp.paired(weight)
+    stored = wp.paired_rows(torch.arange(n, device=DEVICE), n // 2)
+    offsets = torch.tensor(_OFFSETS[0], device=DEVICE)
+    products = [torch.empty((rows, n), dtype=a.dtype, device=DEVICE) for _ in "ab"]
+    gates = [torch.empty((rows, n // 2), dtype=a.dtype, device=DEVICE) for _ in "ab"]
+
+    def launch() -> None:
+        plain(a, copy, offsets, products[0])
+        plain_view(a, weight, offsets, products[1])
+        gated(a, copy, offsets, gates[0], "swiglu")
+        gated_view(a, weight, offsets, gates[1], "swiglu")
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for table in _OFFSETS:
+        offsets.copy_(torch.tensor(table, device=DEVICE))
+        a.neg_()
+        for tensor in (*products, *gates):
+            tensor.fill_(_SENTINEL)
+        graph.replay()
+        owned = torch.zeros(rows, dtype=torch.bool, device=DEVICE)
+        owned[table[0] : table[-1]] = True
+        for expected, actual in (products, gates):
+            assert torch.equal(
+                actual[owned].view(torch.int16), expected[owned].view(torch.int16)
+            )
+            assert (actual[~owned] == _SENTINEL).all()
+        for group in range(4):
+            live = slice(table[group], table[group + 1])
+            reference = (a[live].float() @ weight[group].float().T)[:, stored]
+            torch.testing.assert_close(
+                products[1][live].float(),
+                reference.to(a.dtype).float(),
+                rtol=2.0**-6,
+                atol=2.0**-6,
+            )
+
+
+@functools.cache
+def _immutable_kernels(orientation: str, mma_n: int) -> tuple[helion.Kernel, ...]:
+    """``plain_fresh`` and ``plain_fresh_view`` of one orientation (in M,N
+    on ``mma_n`` columns a tile) with the weights behind one descriptor for
+    every group: one compile of each per module."""
+    overrides = {"tcgen05_grouped_worklist_mma_n": mma_n} if mma_n else {}
+    config = wp.worklist_config(
+        orientation, tcgen05_grouped_full_allocation_a=True, **overrides
+    )
+    return (
+        helion.kernel(wp.plain_fresh.fn, config=config, **_SETTINGS),
+        helion.kernel(wp.plain_fresh_view.fn, config=config, **_SETTINGS),
+    )
+
+
+# 3 cases: the two forms of a descriptor over every group, and the two
+# operands the flattened one is laid over (N,M's rows, and M,N's columns on
+# the 256-column tile, whose tiles are whole in the weight's 512 rows).
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("orientation", "mma_n"), [("nm", 0), ("mn", 224), ("mn", 256)]
+)
+def test_view_under_one_descriptor_for_every_group_is_its_copy_on_device(
+    orientation: str, mma_n: int
+) -> None:
+    """A worklist that allocates its output may read its weights through one
+    immutable descriptor: all groups' rows in one axis where every tile is
+    whole (N,M, and M,N on 256-column tiles), a group axis beside the rows
+    where a tile ends inside a group's (M,N on 224).  The view's digits are
+    dimensions of it beside the groups, five with the reduction axis, and
+    the product of a weight read as stored is bit for bit the product of its
+    copy in the view's order."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 512, 128
+    plain_fresh, plain_fresh_view = _immutable_kernels(orientation, mma_n)
+    generator = torch.Generator(device=DEVICE).manual_seed(13)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    weight = torch.randn((4, n, k), generator=generator, device=DEVICE) * 0.25
+    weight = weight.bfloat16()
+    copy = wp.paired(weight)
+    stored = wp.paired_rows(torch.arange(n, device=DEVICE), n // 2)
+    for table in _OFFSETS:
+        offsets = torch.tensor(table, device=DEVICE)
+        a.neg_()
+        expected = plain_fresh(a, copy, offsets)
+        actual = plain_fresh_view(a, weight, offsets)
+        owned = slice(table[0], table[-1])
+        assert torch.equal(
+            actual[owned].view(torch.int16), expected[owned].view(torch.int16)
+        )
+        for group in range(4):
+            live = slice(table[group], table[group + 1])
+            reference = (a[live].float() @ weight[group].float().T)[:, stored]
+            torch.testing.assert_close(
+                actual[live].float(),
+                reference.to(a.dtype).float(),
+                rtol=2.0**-6,
+                atol=2.0**-6,
+            )
+
+
+# 3 cases: the other views of ``wp.VIEW_ROWS``, each in one orientation.
+# With the stored order's digits A, B, C from the fastest, the paired rows
+# above read A C B; "strands" read B A in two digits, "quads" A C B again
+# with a fastest digit of four rows, and "reversed" C B A, every stride
+# smaller than the one before.
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("form", "orientation"),
+    [("strands", "mn"), ("quads", "nm"), ("reversed", "mn")],
+)
+def test_other_orders_of_a_views_digits_are_their_copies_on_device(
+    form: str, orientation: str
+) -> None:
+    """The strides of a view's digits come in any order.  A weight read
+    through each of three other views (two more orders of the digits, and
+    the paired rows' order on other extents) gives, bit for bit, what a
+    copy of it in the view's order gives, on every row a group owns, and
+    nothing on the other rows; the product is also torch's on the stored
+    weight, column for column.  640 rows end in a partial tile in both
+    orientations."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 640, 128
+    plain, _gated, _gate_rows = _device_kernels(orientation)
+    view = helion.kernel(
+        wp.plain_rows.fn, config=wp.worklist_config(orientation), **_SETTINGS
+    )
+    generator = torch.Generator(device=DEVICE).manual_seed(17)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    weight = torch.randn((4, n, k), generator=generator, device=DEVICE) * 0.25
+    weight = weight.bfloat16()
+    stored = wp.VIEW_ROWS[form](torch.arange(n, device=DEVICE), n // 2)
+    assert stored.sort().values.equal(torch.arange(n, device=DEVICE))
+    copy = weight[:, stored].contiguous()
+    products = [torch.empty((rows, n), dtype=a.dtype, device=DEVICE) for _ in "ab"]
+    for table in _OFFSETS:
+        offsets = torch.tensor(table, device=DEVICE)
+        a.neg_()
+        for tensor in products:
+            tensor.fill_(_SENTINEL)
+        plain(a, copy, offsets, products[0])
+        view(a, weight, offsets, products[1], form)
+        owned = torch.zeros(rows, dtype=torch.bool, device=DEVICE)
+        owned[table[0] : table[-1]] = True
+        expected, actual = products
+        assert torch.equal(
+            actual[owned].view(torch.int16), expected[owned].view(torch.int16)
+        )
+        assert (actual[~owned] == _SENTINEL).all()
+        for group in range(4):
+            live = slice(table[group], table[group + 1])
+            reference = (a[live].float() @ weight[group].float().T)[:, stored]
+            torch.testing.assert_close(
+                actual[live].float(),
+                reference.to(a.dtype).float(),
+                rtol=2.0**-6,
+                atol=2.0**-6,
+            )
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("orientation", ORIENTATIONS)
+def test_view_stores_the_rows_its_row_loop_names_on_device(orientation: str) -> None:
+    """One group whose int64 offsets are ``[0, 2**32 + 1]``: the source's row
+    loop compares its 32-bit indices with a size that narrows to 1, and
+    names row 0 alone.  A kernel that names its weights' rows ran that loop
+    under every config before a view made a worklist of it; its worklist
+    stores row 0, torch's product on the stored weight, and no other row."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 512, 128
+    (plain_view, _gated_view) = _view_kernels(orientation)
+    generator = torch.Generator(device=DEVICE).manual_seed(19)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    weight = torch.randn((1, n, k), generator=generator, device=DEVICE) * 0.25
+    weight = weight.bfloat16()
+    stored = wp.paired_rows(torch.arange(n, device=DEVICE), n // 2)
+    offsets = torch.tensor([0, 2**32 + 1], device=DEVICE)
+    out = torch.full((rows, n), _SENTINEL, dtype=a.dtype, device=DEVICE)
+    plain_view(a, weight, offsets, out)
+    assert (out[1:] == _SENTINEL).all()
+    reference = (a[:1].float() @ weight[0].float().T)[:, stored]
+    torch.testing.assert_close(
+        out[:1].float(),
+        reference.to(a.dtype).float(),
+        rtol=2.0**-6,
+        atol=2.0**-6,
+    )
+
+
 @pytest.mark.cuda
 def test_instruction_of_the_gate_is_the_two_kernel_form_on_device() -> None:
     """An instruction in the lanes' program stores what the gate as a kernel
