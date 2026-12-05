@@ -9,8 +9,9 @@ synthetic model). The GPT-OSS decode and verify layers' pinned ring configs are
 checked against ``ring_config_fields`` of the bound kernels, the Qwen3.5 TP4
 kernels' pinned pointer slots and enabled DSMEM transports against theirs, the
 GLM-5.3 TP4 verify and MTP draft kernels' pinned configs at every served window,
-and the GLM-5.3 Flash TP4 kernels' ring tensors (their configs derived at bind
-time). Their checks run on GPUs in ``test_pretuned_kernels``."""
+the GLM-5.3 Flash TP4 kernels' ring tensors (their configs derived at bind time),
+and the verify layers' tile dependencies against the enumeration oracle. Their
+checks run on GPUs in ``test_pretuned_kernels``."""
 
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from helion._compat import gluon_api_available
 from helion._testing import skipIfRefEagerMark
+from helion._testing import tile_dependency_oracle
 from helion._testing.triton_codegen import SM100_DEVICE_PROPERTIES
 from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion.runtime.settings import _get_backend
@@ -167,6 +169,30 @@ def test_verify_layer_generates_code(name: str) -> None:
         inputs = module._make_inputs(tokens=8, init=False, device=_CPU)
         code = _generate(kernel, module._kernel_args(inputs))
     assert _ring_tensors(code) == _VERIFY_LAYER_RING_TENSORS[name]
+
+
+# Each verify layer's relations (exact, superset, failed) against the oracle
+# (helion._testing.tile_dependency_oracle).  Left unchecked: weight regions
+# too large to enumerate and the attention loops' runtime bounds (no domain).
+_VERIFY_LAYER_PRECISION = {
+    "llama32_1b_decode_layer_bf16.llama32_1b_verify_layer_bf16": (14, 0, 11),
+    "qwen3_8b.qwen3_verify_layer_bf16": (16, 0, 11),
+}
+
+
+@_needs_gluon
+@pytest.mark.slow  # binds and enumerates in 1.5-3.5 min per layer
+@pytest.mark.parametrize("name", list(_VERIFY_LAYER_PRECISION))
+def test_verify_layer_dependencies_contain_the_truth(name: str) -> None:
+    module = importlib.import_module(f"pretuned_kernels.megakernels.{name}")
+    kernel = getattr(module, name.rpartition(".")[2])
+    with _modelled_b200():
+        inputs = module._make_inputs(tokens=8, init=False, device=_CPU)
+        report = tile_dependency_oracle.check(
+            kernel, module._kernel_args(inputs), kernel.configs[0]
+        )
+    report.assert_sound(unchecked=("too large to enumerate", "no domain for site"))
+    assert report.precision == _VERIFY_LAYER_PRECISION[name], report.failures
 
 
 @_needs_gluon
