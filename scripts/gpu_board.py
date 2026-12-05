@@ -133,6 +133,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 import unicodedata
+import weakref
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -144,7 +145,7 @@ if TYPE_CHECKING:
 # The script's version: an ISO date, with ".N" for later changes on the same
 # day. Bump it with every change: the published copy is only replaced by a
 # strictly newer version.
-VERSION = "2026-12-02.2"
+VERSION = "2026-12-04"
 # The version of the file formats; see "Compatibility" above.
 PROTOCOL = 1
 DEFAULT_BOARD = Path("/tmp/gpu-board")
@@ -775,19 +776,19 @@ class BoardDir:
         # The root is opened read-only first and made world-writable only
         # after its subdirectories exist, so no other account can create them
         # (and own them) first.
-        self.fd = self._open_dir(str(root), None, fix_mode=False)
-        info = os.fstat(self.fd)
-        self.owner = owner_of(info)
-        self.claims_fd = self._subdir("claims")
-        self.chat_fd = self._subdir("chat")
-        if self.owner == self.me and stat.S_IMODE(info.st_mode) != 0o1777:
-            os.fchmod(self.fd, 0o1777)
-        self.raise_alerts()
+        with contextlib.ExitStack() as fds:
+            self.fd = self._open_dir(fds, str(root), None, fix_mode=False)
+            info = os.fstat(self.fd)
+            self.owner = owner_of(info)
+            self.claims_fd = self._subdir(fds, "claims")
+            self.chat_fd = self._subdir(fds, "chat")
+            if self.owner == self.me and stat.S_IMODE(info.st_mode) != 0o1777:
+                os.fchmod(self.fd, 0o1777)
+            self.raise_alerts()
+            self._release = weakref.finalize(self, fds.pop_all().close)
 
     def close(self) -> None:
-        for fd in (self.fd, self.claims_fd, self.chat_fd):
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        self._release()
 
     def mine(self, name: str) -> bool:
         """Whether an entry name is one of this account's: its chat file or a
@@ -805,7 +806,13 @@ class BoardDir:
     def finding(self, mine: bool, text: str) -> None:
         (self.alerts if mine else self.notices).append(text)
 
-    def _open_dir(self, name: str, dir_fd: int | None, fix_mode: bool = True) -> int:
+    def _open_dir(
+        self,
+        fds: contextlib.ExitStack,
+        name: str,
+        dir_fd: int | None,
+        fix_mode: bool = True,
+    ) -> int:
         label = name if dir_fd is None else f"{self.root}/{name}"
         try:
             fd = os.open(
@@ -819,6 +826,7 @@ class BoardDir:
                     self.root, [f"{label} is a symlink or not a directory"]
                 ) from None
             raise BoardError(f"cannot open {label}: {e}") from None
+        fds.callback(os.close, fd)
         info = os.fstat(fd)
         owner = owner_of(info)
         mode = stat.S_IMODE(info.st_mode)
@@ -838,7 +846,7 @@ class BoardDir:
             )
         return fd
 
-    def _subdir(self, name: str) -> int:
+    def _subdir(self, fds: contextlib.ExitStack, name: str) -> int:
         """A subdirectory, created only by the board's owner (its owner could
         delete or swap everyone's entries, so it must be the board's)."""
         if self.owner == self.me:
@@ -852,7 +860,7 @@ class BoardDir:
                     f"{self.root} has no {name}/ directory; its owner "
                     f"({self.owner}) creates it by running gpu_board.py once"
                 ) from None
-        fd = self._open_dir(name, self.fd)
+        fd = self._open_dir(fds, name, self.fd)
         owner = owner_of(os.fstat(fd))
         if owner != self.owner:
             self.alerts.append(
