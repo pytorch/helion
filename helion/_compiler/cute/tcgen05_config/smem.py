@@ -17,6 +17,7 @@ from typing import Any
 from typing import cast
 
 from .. import target_facts
+from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..grouped_ab_k import physical_grouped_ab_k
@@ -1803,8 +1804,10 @@ def epi_tma_ab_stage_limit(
 ) -> int | None:
     """Deepest AB ring that fits beside the epilogue-issued aux rings.
 
-    The paired pipeline's complete allocation proof where it applies
-    (``_paired_pipeline_stage_limit``), otherwise the DEFAULT-layout arena
+    An aligned-N config's plan, which prices its physical width
+    (``dense_aligned_n_plan``); the paired pipeline's complete allocation
+    proof where it applies (``_paired_pipeline_stage_limit``), otherwise the
+    DEFAULT-layout arena
     model with the staged rings charged (``default_layout_smem_fits``).
     ``None`` where no SMEM budget is recorded (nothing is proved and the
     config is left alone, as for the other budget gates), and on a
@@ -1814,6 +1817,15 @@ def epi_tma_ab_stage_limit(
     """
     if state.materialized_matmul_block_ids:
         return None
+    if config.get(TILE_N_KEY):
+        # An aligned-N tile allocates its physical width, not the carrier
+        # its block size names, and its plan prices the aux rings beside
+        # the AB and C rings (``dense_aligned_n_plan``): bf16
+        # 4096x4032x4096 with a bf16 residual on the 256x224 pair fits six
+        # AB stages beside two aux stages, where the carrier's 256-wide
+        # ring would fit five.
+        plan = facts._dense_aligned_n_plan(state, config)
+        return None if plan is None else plan.max_ab_stages
     limit = _paired_pipeline_stage_limit(state, config)
     if limit is not None:
         return limit

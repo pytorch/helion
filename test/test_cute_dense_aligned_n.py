@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
+import functools
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -59,6 +60,7 @@ from helion._compiler.cute.tcgen05.search_plan import (
 from helion._compiler.cute.tcgen05_config import facts
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
+from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
 from helion._compiler.cute.tcgen05_constants import tcgen05_last_wave_idle_sms
@@ -84,6 +86,7 @@ from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 from helion._testing.cute_dense_tcgen05 import scaled_mm
 from helion._testing.cute_dense_tcgen05 import scaled_mm_into
 from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
+from helion._testing.cute_dense_tcgen05 import unsupported_epilogue_mm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import BackendUnsupported
@@ -3379,10 +3382,11 @@ def test_a_row_major_pair_under_a_128_row_ceiling_runs_128_rows() -> None:
 
 def test_the_default_skips_power_of_two_tiles_wider_than_n() -> None:
     # bf16 32768x192x192: N's 256-wide aligned carrier also puts the plain
-    # (256, 256) pair in the search. With a bias row (no aligned plan) its N
-    # tile is wider than N, so its TMA store gives way to predicated SIMT
-    # rows (GB300: 73.3 us against the flat (128, 16) default's 24.0); the
-    # autotune-off default keeps the flat tile. The plain GEMM takes the
+    # (256, 256) pair in the search. With a bias row its N tile is wider
+    # than N, so its TMA store gives way to predicated SIMT rows (GB300:
+    # 73.3 us against the flat (128, 16) default's 24.0); the autotune-off
+    # default keeps the flat tile (a bias row's aligned widths are the
+    # search's, ``DenseGemmFacts.additive_aux``). The plain GEMM takes the
     # 256x192 aligned pair (7.0 us against the flat tile's 23.4).
     x, y, out = bf16_mm_args(32768, 192, 192)
     bias = torch.empty((192,), dtype=torch.bfloat16)
@@ -3418,3 +3422,168 @@ def test_a_transposed_double_edge_off_the_pairs_keeps_the_model_neutral() -> Non
     assert not transposed_double_edge_without_pairs(256, 2496)
     assert not transposed_double_edge_without_pairs(264, 2560)
     assert transposed_pair_tile_gain(16384, 1024, 4096, sm_pairs=76) > 1.1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _residual_mm(
+    a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor
+) -> torch.Tensor:
+    """A residual of the output's shape added to the FP32 accumulator."""
+    m, k = a.shape
+    n = b.shape[1]
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc + residual[rows, cols].to(torch.float32)).to(out.dtype)
+    return out
+
+
+@functools.cache
+def _additive_bind(kind: str, m: int, n: int, k: int):
+    a, b, out = _empty_bf16_mm_args(m, n, k)
+    with patch_target_facts(num_sm=152):
+        if kind == "residual":
+            return _residual_mm._bind_isolated((a, b, torch.empty_like(out)))
+        return bias_mm_into._bind_isolated(
+            (a, b, torch.empty((n,), dtype=torch.bfloat16), out)
+        )
+
+
+@pytest.mark.parametrize("kind", ("residual", "bias"))
+def test_additive_epilogues_take_the_aligned_pair(kind):
+    # bf16 4096x4096x4096 with a residual or (Inductor's addmm order) a bias
+    # row: the dense facts admit the sum, so the search seeds the 256x224
+    # pair as it does for the plain product, and its epilogue reads the
+    # auxiliary operand at the physical width (the residual's register
+    # reads, the family's default load mode, tile (256, 224) of it).
+    bound = _additive_bind(kind, 4096, 4096, 4096)
+    state = bound.config_spec._cute_tcgen05_config
+    assert state.dense_gemm_facts is not None
+    assert not state.dense_gemm_facts.plain_epilogue
+    assert 224 in _search_seed_widths(bound)
+    # (the M-paired tile stays a plain product's: its two accumulator
+    # stages become its subtiles, so an epilogue with auxiliary reads no
+    # longer overlaps the next tile)
+    assert not facts._dense_aligned_n_m_pair_envelope(state)
+    # (the autotune-off default keeps its own tile, ``additive_aux``)
+    assert state.dense_gemm_facts.additive_aux
+    assert not bound.config_spec.default_config().config.get("tcgen05_tile_n")
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224, tcgen05_ab_stages=6, pid_type="persistent_interleaved"
+    )
+    code = bound.to_code(config)
+    assert "CtaGroup.TWO, (256, 224)" in code
+    if kind == "residual":
+        assert "cute.local_tile(residual, (256, 224)," in code
+    with pytest.raises(InvalidConfig, match="permits AB stages 1..6"):
+        bound.to_code(
+            aligned_n_bf16_config(**{**config.config, "tcgen05_ab_stages": 7})
+        )
+
+
+def test_epi_tma_residual_ring_is_priced_at_the_physical_width():
+    # bf16 4096x4032x4096 with a bf16 residual: 224 tiles N whole, so the
+    # epilogue-issued residual ring takes the 256x224 pair. Its two stages
+    # of CuTe's epilogue tile fit beside six 224-wide AB stages; priced at
+    # the 256-wide carrier the ring would leave room for five.
+    bound = _additive_bind("residual", 4096, 4032, 4096)
+    state = bound.config_spec._cute_tcgen05_config
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=6,
+        pid_type="persistent_interleaved",
+        tcgen05_aux_load_mode="epi_tma",
+    )
+    assert smem.epi_tma_ab_stage_limit(state, dict(config.config)) == 6
+    code = bound.to_code(config)
+    assert "tcgen05_aux_smem_layout_0 = " in code
+    with pytest.raises(InvalidConfig, match="permits AB stages 1..6"):
+        bound.to_code(
+            aligned_n_bf16_config(**{**config.config, "tcgen05_ab_stages": 7})
+        )
+    # Over a clipped last N tile (4096 = 18 x 224 + 64) the ring is the
+    # epilogue's own to refuse: it loads whole output tiles only.
+    clipped = _additive_bind("residual", 4096, 4096, 4096)
+    with pytest.raises(InvalidConfig, match="requires static full output tiles"):
+        clipped.to_code(config)
+
+
+def test_epi_tma_residual_ring_keeps_a_sampled_depth():
+    # A search sample on the ring keeps it, and its depth: four aux stages
+    # beside five AB stages fit the 256x224 pair at 4096x4032x4096 (the
+    # epilogue-issued ring's own depths, ``TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES``).
+    bound = _additive_bind("residual", 4096, 4032, 4096)
+    state = bound.config_spec._cute_tcgen05_config
+    sample = dict(
+        aligned_n_bf16_config(
+            tcgen05_tile_n=224,
+            tcgen05_ab_stages=5,
+            pid_type="persistent_interleaved",
+            tcgen05_aux_load_mode="epi_tma",
+            tcgen05_aux_stages=4,
+        ).config
+    )
+    assert smem.epi_tma_ab_stage_limit(state, dict(sample)) == 5
+    bound.config_spec.normalize(sample, _fix_invalid=True)
+    assert sample["tcgen05_tile_n"] == 224
+    assert sample["tcgen05_aux_load_mode"] == "epi_tma"
+    assert sample["tcgen05_aux_stages"] == 4
+    assert sample["tcgen05_ab_stages"] == 5
+    code = bound.to_code(helion.Config(**sample))
+    assert "LayoutEnum.ROW_MAJOR, tcgen05_epi_tile, 4)" in code
+
+
+def test_additive_epilogues_keep_the_normal_store():
+    # An added operand is read beside the normal (TMA) store only: an
+    # explicit direct (R2G) store is refused, a search sample's is repaired.
+    bound = _additive_bind("residual", 4096, 4096, 4096)
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=6,
+        pid_type="persistent_interleaved",
+        tcgen05_c_store_mode="direct",
+    )
+    with pytest.raises(InvalidConfig, match="the normal .TMA. store for an epilogue"):
+        bound.to_code(config)
+    sample = dict(config.config)
+    bound.config_spec.normalize(sample, _fix_invalid=True)
+    assert sample["tcgen05_tile_n"] == 224
+    assert sample["tcgen05_c_store_mode"] == "normal"
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp8_bias_mm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    m, k = a.shape
+    n = b.shape[1]
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = hl.dot(a[rows, inner], b[inner, cols], acc=acc)
+        out[rows, cols] = (acc + bias[cols]).to(torch.bfloat16)
+    return out
+
+
+@pytest.mark.parametrize("kind", ("sub", "residual", "square", "fp8_add"))
+def test_epilogues_outside_the_chain_keep_no_dense_facts(kind):
+    # A subtraction, an exact-shape product, a product of loads and an FP8
+    # GEMM's added row (the FP8 pair was measured with scales alone) stay
+    # outside the dense facts, so no aligned width reaches them.
+    if kind == "fp8_add":
+        a, b = scaled_args(256, 4096, 4096)[:2]
+        bound = _fp8_bias_mm._bind_isolated(
+            (a, b, torch.empty((4096,), dtype=torch.float32))
+        )
+    else:
+        a, b, out = _empty_bf16_mm_args(256, 4096, 4096)
+        aux = (
+            torch.empty_like(out, dtype=torch.float32)
+            if kind == "residual"
+            else torch.empty((4096,), dtype=torch.float32)
+        )
+        bound = unsupported_epilogue_mm._bind_isolated((a, b, aux, kind))
+    state = bound.config_spec._cute_tcgen05_config
+    assert state.dense_gemm_facts is None
+    assert not seeds.dense_aligned_n_seed_configs(state)

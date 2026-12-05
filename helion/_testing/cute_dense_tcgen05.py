@@ -551,7 +551,8 @@ def user_bound_mm(a: torch.Tensor, b: torch.Tensor, maximum: int) -> torch.Tenso
 def unsupported_epilogue_mm(
     a: torch.Tensor, b: torch.Tensor, aux: torch.Tensor, kind: hl.constexpr
 ) -> torch.Tensor:
-    """Epilogues outside the proved sequential-scale chain."""
+    """Epilogues outside the proved chain of scales and additive auxiliary
+    operands (``dense_gemm.prove_dense_gemm_facts``)."""
     m, k = a.shape
     n = b.shape[1]
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
@@ -559,8 +560,8 @@ def unsupported_epilogue_mm(
         acc = hl.zeros((rows, cols), dtype=torch.float32)
         for inner in hl.tile(k):
             acc = hl.dot(a[rows, inner], b[inner, cols], acc=acc)
-        if kind == "add":
-            result = acc + aux[cols]
+        if kind == "sub":
+            result = acc - aux[cols]
         elif kind == "residual":
             result = acc * aux[rows, cols]
         else:
