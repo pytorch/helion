@@ -37,6 +37,7 @@ from helion._compiler.tile_dependency import _simplify_logical_expression
 from helion._compiler.tile_dependency import _symbolic_access_map
 from helion._compiler.tile_dependency import allocation_regions_may_overlap
 from helion._compiler.tile_dependency import build_tile_dependency_graph
+from helion._compiler.tile_dependency import coarser_incidence
 from helion._compiler.tile_dependency import coordinate_axis_symbol
 from helion._compiler.tile_dependency import instantiate_coordinate_domains
 from helion._compiler.tile_dependency import instantiate_symbolic_dependencies
@@ -3122,6 +3123,43 @@ class TestTileDependency(TestCase):
                     ),
                 )
                 self.assertTrue(relation.is_single_valued())
+
+    def test_a_remainder_coarsens_to_its_period(self) -> None:
+        # Consumer (c, k) reads producer head c mod 12 and kind k: no converse
+        # inverts the remainder, so rung 1 reads every head of kind k (the
+        # remainder over its period), which has keys.
+        consumers = CoordinateDomain((1, 2), ((1, 192), (2, 3)))
+        producers = CoordinateDomain((3, 4), ((3, 12), (4, 4)))
+        c, k = coordinate_axis_symbol(1), coordinate_axis_symbol(2)
+        incidence = Incidence.from_fibers(
+            CoordinateRelation(
+                consumers,
+                producers,
+                (
+                    _CoordinateRelationPiece(
+                        ((1, 0, 192, 1), (2, 0, 3, 1)),
+                        (
+                            (3, sympy.Mod(c, 12), sympy.Mod(c, 12) + 1, 1),
+                            (4, k, k + 1, 1),
+                        ),
+                    ),
+                ),
+            )
+        )
+        self.assertIsNone(incidence.keys_by_item)
+        coarse = coarser_incidence(
+            incidence, 1, consumer_root=consumers, producer_root=producers
+        )
+        assert coarse is not None
+        self.assertEqual(
+            coarse.items_by_key.pieces,
+            (
+                _CoordinateRelationPiece(
+                    ((1, 0, 192, 1), (2, 0, 3, 1)), ((3, 0, 12, 1), (4, k, k + 1, 1))
+                ),
+            ),
+        )
+        self.assertIsNotNone(coarse.keys_by_item)
 
     def test_fiber_counts_are_the_fiber_sizes(self) -> None:
         keys = CoordinateDomain.scalar(1, kind="event")
