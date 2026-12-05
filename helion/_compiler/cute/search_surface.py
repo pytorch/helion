@@ -433,19 +433,24 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # elsewhere the knob is read as off (``_vectorize_affine_tile_lanes``),
     # so the configs and the code of such a kernel are the ones it had
     # before the knob.
-    from .pointer_packets import device_pointer_itemsize
+    from .pointer_packets import device_pointer_accesses
 
-    itemsize = (
-        device_pointer_itemsize(device_ir)
-        if env.settings.static_shapes
-        and env.index_dtype == torch.int32
-        and not config_spec.matmul_facts
-        else 0
+    itemsize, masked = (
+        device_pointer_accesses(device_ir)
+        if env.settings.static_shapes and not config_spec.matmul_facts
+        else (0, False)
     )
-    config_spec.cute_pointer_packet_sites = itemsize > 0
-    # ... and the widest element among those accesses, which no tensor of the
-    # kernel shows.
-    config_spec.cute_pointer_packet_itemsize = itemsize
+    packets = env.index_dtype == torch.int32
+    config_spec.cute_pointer_packet_sites = packets and itemsize > 0
+    config_spec.cute_pointer_packet_itemsize = itemsize if packets else 0
+    # ... one of them under an ``extra_mask``: ``cute_masked_packets`` is then
+    # a field of the search, under every index type.  A kernel that leaves
+    # its index type automatic takes it from the shapes it is bound with, and
+    # the bindings of one ``autotune_multi`` call must have one flat layout
+    # (``ConfigSpec.structural_fingerprint``), so the field cannot follow
+    # the index type as the sites above do.  Where those are off the search
+    # leaves the field at its default (``close_masked_packets``).
+    config_spec.cute_masked_packet_sites = masked
     # Inline assembly that is proven scalar arithmetic and that the lane
     # passes take (not the stream of ``hl.rand``): a lane loop with it keeps
     # its packets under ``cute_asm_packets``, which the search sets on the

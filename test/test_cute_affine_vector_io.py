@@ -214,6 +214,44 @@ def test_pointwise_packet_pass_handles_synthetic_lanes_and_scalar_tails(
     assert stats["vector_loads"] == stats["vector_stores"] == (4 if start == 0 else 0)
 
 
+@pytest.mark.parametrize("pointwise", [True, False])
+def test_a_value_carried_under_another_name_keeps_the_element_loop(
+    pointwise: bool,
+) -> None:
+    # Each lane updates ``total`` under another name of its rename group and
+    # stores under ``total > 0``: once the kernel's final rename makes the
+    # two names one, the store's mask changes from lane to lane.  Both the
+    # pointwise packet pass and the lane vectorizer behind it judge what the
+    # loop writes by variables and leave it alone; read as two variables,
+    # the same text takes its packets under a guard evaluated once.
+    lane_loop = "            for vec_lane_1 in cutlass.range_constexpr(4):"
+    address = "                address = cutlass.Int32(0) + indices_1\n"
+    source = _SOURCE.replace("cutlass.Int32(start)", "cutlass.Int32(0)")
+    assert source.count(lane_loop) == source.count(address) == 1
+    assert source.count("                if mask_1:\n") == 1
+    source = (
+        source.replace(lane_loop, f"            total = 2\n{lane_loop}")
+        .replace(address, f"{address}                total_1 = total - 1\n")
+        .replace(
+            "                if mask_1:\n", "                if mask_1 and total > 0:\n"
+        )
+        .replace("vec_lane_1", "synthetic_lane_1")
+    )
+    env = SimpleNamespace(
+        input_sources=(),
+        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
+        config_spec=SimpleNamespace(pointwise_facts=pointwise),
+    )
+    for group, unchanged in (({"total_1": ["total"]}, True), ({}, False)):
+        module = ast.parse(source)
+        function = module.body[0]
+        generated = _generated_function()
+        generated._variable_renames = group
+        with patch.object(CompileEnvironment, "current", return_value=env):
+            function.body = vectorize_affine_tile_lanes(function.body, generated, {})
+        assert (ast.dump(module) == ast.dump(ast.parse(source))) is unchanged, group
+
+
 # A sixteen-lane loop of a 4-byte dtype: four sixteen-byte packets per access
 # site (``cute_vector_widths`` 16 on fp32, or 16 bf16 lanes as two packets).
 _WIDE_SOURCE = (
@@ -536,13 +574,29 @@ def test_final_offset_alignment_retains_original_mask_protection(
             f"cutlass.Int32(address) * cutlass.Int32({name}.layout.stride[0])",
             f"(cutlass.Int32(8 {operation} cutlass.Int32(start)) + cutlass.Int32(indices_1))",
         )
+    # The fast arm's guard would check the offset's alignment beside the
+    # mask, and the device evaluates every term of a dynamic ``and`` (this
+    # module's ``_execute`` runs the guard as Python, whose ``and`` stops
+    # at a false mask): the division would run at a ``start`` of zero.  A
+    # masked access whose pointer divides by anything but a positive
+    # literal keeps the element loop, where the mask is in front of it.
     original = ast.parse(source)
     before_ast = ast.dump(original)
     tree, changed = _rewrite(source)
+    assert ast.dump(original) == before_ast
+    assert changed == 0
+    assert ast.dump(tree) == before_ast
     expected, before = _execute(original, start, 4)
     actual, after = _execute(tree, start, 4)
-    assert ast.dump(original) == before_ast
+    assert actual == expected and after == before
+    # The same offset over a literal divisor is defined for every value:
+    # the loop moves in packets.
+    literal = source.replace("cutlass.Int32(start))", "cutlass.Int32(2))")
+    assert literal != source
+    tree, changed = _rewrite(literal)
     assert changed == 1
+    expected, before = _execute(ast.parse(literal), start, 4)
+    actual, after = _execute(tree, start, 4)
     assert actual == expected
     if start == 0:
         assert not any(before.values())
@@ -550,6 +604,35 @@ def test_final_offset_alignment_retains_original_mask_protection(
     else:
         assert before["scalar_loads"] == before["scalar_stores"] == 4
         assert after["vector_loads"] == after["vector_stores"] == 1
+
+
+@pytest.mark.parametrize("operation", ["//", "%"])
+def test_a_pointer_prefix_that_divides_under_its_mask_keeps_the_element_loop(
+    operation: str,
+):
+    # The same in front of the lane's offset: the guard would check the
+    # alignment of the pointer's prefix beside the mask.
+    source = _SOURCE.replace(
+        "indices_1 < cutlass.Int32(length)",
+        "indices_1 < cutlass.Int32(length) and start != 0",
+    )
+    for name in ("src", "out"):
+        pointer = (
+            f"{name}.iterator + cutlass.Int32(address)"
+            f" * cutlass.Int32({name}.layout.stride[0])"
+        )
+        assert pointer in source
+        source = source.replace(
+            pointer,
+            f"({name}.iterator + cutlass.Int32(8 {operation} cutlass.Int32(start)))"
+            " + cutlass.Int32(indices_1)",
+        )
+    tree, changed = _rewrite(source)
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(source))
+    literal = source.replace("cutlass.Int32(start)))", "cutlass.Int32(2)))")
+    assert literal != source
+    assert _rewrite(literal)[1] == 1
 
 
 @pytest.mark.parametrize("start", [float("nan"), float("inf"), -float("inf"), 0.0])

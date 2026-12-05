@@ -298,6 +298,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_asm_packets",
     "cute_scan_warp_totals",
     "cute_mixed_tile_order",
+    "cute_masked_packets",
 )
 # The knobs that carry ``load_eviction_policies`` onto load forms which
 # dropped them before the knob existed: the L2 policies on 32-byte packets
@@ -329,6 +330,10 @@ CUTE_SCAN_WARP_TOTALS_KEY = "cute_scan_warp_totals"
 # one (the only one before the knob existed) or a mixed one
 # (``mixed_tile_order``).
 CUTE_MIXED_TILE_ORDER_KEY = "cute_mixed_tile_order"
+# What a mask that is one value for all lanes of a packet decides: whether
+# the fragment takes its packets at all (the form before the knob existed)
+# or whether that one access moves (``affine_vector_io``).
+CUTE_MASKED_PACKETS_KEY = "cute_masked_packets"
 # Launch geometry knobs: never implicit defaults (a pinned config keeps them).
 CUTE_LAUNCH_KEYS: tuple[str, ...] = (
     "cute_cluster_n",

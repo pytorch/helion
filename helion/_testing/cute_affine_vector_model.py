@@ -22,10 +22,14 @@ from typing import Any
 
 from .._compiler.cute.affine_vector_io import _register_tensor_accesses
 from .._compiler.cute.affine_vector_io import _Vectorizer
+from .._compiler.cute.affine_vector_io import integer_element_load_names
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
     from collections.abc import Sequence
+
+    from .._compiler.cute.cache_policy_loads import CachePolicy
 
 
 class Float32(float):
@@ -90,6 +94,18 @@ def vector_load(
     ]
 
 
+def predicated_vector_load(
+    pointer: Pointer, predicate: object, vector_type: tuple[list[int], object]
+) -> list[Uint32]:
+    """The predicated packet loads (``_cute_load_v16b_if`` and its widths):
+    the packet where ``predicate`` holds, and zeros without touching memory,
+    wherever the pointer is, where it does not."""
+    if predicate:
+        return vector_load(pointer, vector_type)
+    pointer.stats["predicated_off"] = pointer.stats.get("predicated_off", 0) + 1
+    return [Uint32(0)] * vector_type[0][0]
+
+
 def vector_store(pointer: Pointer, values: Sequence[Uint32]) -> None:
     pointer.stats["vector_stores"] += 1
     assert pointer.offset >= 0 and pointer.offset + len(values) <= len(pointer.values)
@@ -129,7 +145,15 @@ def rewrite(
     register_tensors: bool = False,
     device_pointers: bool = False,
     inline_asm: bool = False,
+    masked_packets: bool = False,
+    integer_parameters: frozenset[str] = frozenset(),
+    renames: dict[str, str] | None = None,
+    packet_policies: Mapping[str, CachePolicy | None] | None = None,
 ) -> tuple[ast.Module, int]:
+    """``integer_parameters``: the kernel's parameters that hold integers
+    (the device function's integer arguments); ``renames``: its rename
+    groups, each name to the one its group becomes; ``packet_policies``: the
+    hint the packets of a tensor take."""
     tree = ast.parse(source)
     function = tree.body[0]
     assert isinstance(function, ast.FunctionDef)
@@ -140,6 +164,7 @@ def rewrite(
         dtypes={"src": "cutlass.Float32", "out": "cutlass.Float32"},
         disjoint={frozenset(("src", "out"))} if disjoint else set(),
         constexpr={},
+        integer_parameters=integer_parameters,
         integer_tensors=integer_tensors,
         unshadowed_abs=builtin_abs
         and all(arg.arg != "abs" for arg in function.args.args),
@@ -153,6 +178,12 @@ def rewrite(
         else frozenset(),
         device_pointers=device_pointers,
         inline_asm=inline_asm,
+        masked_packets=masked_packets,
+        renames=renames,
+        packet_policies=packet_policies,
+        integer_loads=integer_element_load_names(
+            function.body, (arg.arg for arg in function.args.args), renames
+        ),
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed

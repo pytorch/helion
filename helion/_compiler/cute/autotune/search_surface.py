@@ -258,6 +258,7 @@ from .config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
 from .config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
 from .config_keys import CUTE_IMPLICIT_DEFAULT_KEYS
 from .config_keys import CUTE_LOAD_HINT_FORM_KEYS
+from .config_keys import CUTE_MASKED_PACKETS_KEY
 from .config_keys import CUTE_MIXED_TILE_ORDER_KEY
 from .config_keys import CUTE_POINTER_PACKETS_KEY
 from .config_keys import CUTE_SCAN_WARP_TOTALS_KEY
@@ -3542,6 +3543,21 @@ def open_load_hint_forms(config: dict[str, object]) -> None:
             config[key] = True
 
 
+def _normalize_boolean_knob(
+    config: dict[str, object], key: str, *, fix_invalid: bool
+) -> None:
+    """A knob that is a boolean where a config names it and is left out
+    where it does not: any other value is refused, or repaired to False."""
+    if key not in config:
+        return
+    value = config[key]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{key} must be a boolean")
+        value = False
+    config[key] = value
+
+
 def _normalize_cute_pointer_packets(
     config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -3552,14 +3568,7 @@ def _normalize_cute_pointer_packets(
     which the packets replace wherever they apply, so a searched boolean
     would only repeat slower code.  ``open_pointer_packets`` sets it on the
     configs the search decodes."""
-    if CUTE_POINTER_PACKETS_KEY not in config:
-        return
-    value = config[CUTE_POINTER_PACKETS_KEY]
-    if type(value) is not bool:
-        if not fix_invalid:
-            raise InvalidConfig(f"{CUTE_POINTER_PACKETS_KEY} must be a boolean")
-        value = False
-    config[CUTE_POINTER_PACKETS_KEY] = value
+    _normalize_boolean_knob(config, CUTE_POINTER_PACKETS_KEY, fix_invalid=fix_invalid)
 
 
 def has_vector_lanes(config: Mapping[str, object]) -> bool:
@@ -3764,6 +3773,46 @@ def _normalize_cute_mixed_tile_order(
             )
         value = False
     config[CUTE_MIXED_TILE_ORDER_KEY] = value
+
+
+def _normalize_cute_masked_packets(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_masked_packets`` is a boolean, absent meaning False: a config
+    saved before the knob existed sends a fragment with a false mask through
+    the element loop it was tuned with.  It picks no layout of its own; what
+    it changes is the time of the fragments a mask turns off, which a search
+    sees where the operands it times have such fragments.  It is a field of
+    the search where a kernel with static shapes and no matmul has a masked
+    access through a device pointer (``ConfigSpec.cute_masked_packet_sites``),
+    off unless a seed or a draw sets it.  Where the kernel's index type
+    gives those accesses no packets (any but ``torch.int32``) the search
+    leaves the field at its default (``close_masked_packets``).  A config
+    names the knob for any kernel, and a named value is kept."""
+    _normalize_boolean_knob(config, CUTE_MASKED_PACKETS_KEY, fix_invalid=fix_invalid)
+
+
+def close_masked_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Leave ``cute_masked_packets`` at its default in a config decoded
+    from the flat search layout where the kernel's masked accesses through
+    device pointers take no packets (``ConfigSpec.cute_masked_packet_sites``
+    without ``cute_pointer_packet_sites``: an index type other than
+    ``torch.int32``).
+
+    The field is in the flat layout of such a kernel all the same.  A kernel
+    that leaves its index type automatic takes it from the shapes it is
+    bound with, and ``autotune_multi`` asks one layout of all its bindings
+    (``ConfigSpec.structural_fingerprint``): a field that came and went with
+    the index type would refuse two shapes of one kernel.  The search draws
+    the option only for bindings whose device pointers take packets; for
+    every other binding it leaves the field off.  Only decoded configs are
+    touched: a config given to ``normalize`` (a saved or pinned one, a
+    kernel's ``autotune_config_overrides``) keeps what it names."""
+    if (
+        config_spec.cute_masked_packet_sites
+        and not config_spec.cute_pointer_packet_sites
+    ):
+        config[CUTE_MASKED_PACKETS_KEY] = False
 
 
 def reopen_load_hint_forms(
@@ -5805,6 +5854,7 @@ def normalize_knobs(
     _normalize_cute_asm_packets(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_scan_warp_totals(config, fix_invalid=fix_invalid)
     _normalize_cute_mixed_tile_order(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_masked_packets(config, fix_invalid=fix_invalid)
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
@@ -7809,6 +7859,12 @@ def cute_flat_fields(
                 )
         if config_spec.cute_proven_bounds_enabled:
             fields["cute_proven_bounds"] = BooleanFragment()
+        if config_spec.cute_masked_packet_sites:
+            # The kernel's structure opens it: a masked access through a
+            # device pointer, whatever index type the binding resolved (the
+            # bindings of one ``autotune_multi`` call share this layout).
+            # Off in a config that does not name it.
+            fields[CUTE_MASKED_PACKETS_KEY] = BooleanFragment()
         if config_spec.cute_warp_aggregated_atomics_enabled:
             fields["cute_warp_aggregated_atomics"] = BooleanFragment()
         if config_spec.cute_privatize_atomics_enabled:
@@ -8336,6 +8392,8 @@ def flatten_missing_field_default(
         return True, RADIX_HISTOGRAM_MODES[0]
     if key in RADIX_GEOMETRY_CHOICES:
         return True, RADIX_GEOMETRY_CHOICES[key][0]
+    if key == CUTE_MASKED_PACKETS_KEY:
+        return True, False
     if key == "cute_materialized_schedule":
         return True, "off"
     if key == "cute_materialized_operand_schedule":
@@ -8477,6 +8535,7 @@ def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> N
     open_pointer_packets(config_spec, config)
     open_asm_packets(config_spec, config)
     open_scan_warp_totals(config_spec, config)
+    close_masked_packets(config_spec, config)
 
 
 # ``load_eviction_policies`` values of the CuTe loads.  "first"/"last" lower to

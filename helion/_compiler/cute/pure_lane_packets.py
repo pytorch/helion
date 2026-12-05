@@ -283,6 +283,7 @@ class _PacketVectorizer(_Vectorizer):
         disjoint: set[frozenset[str]],
         constexpr: dict[str, int],
         packet_policies: Mapping[str, CachePolicy | None] | None = None,
+        renames: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(
             body,
@@ -292,6 +293,7 @@ class _PacketVectorizer(_Vectorizer):
             disjoint=disjoint,
             constexpr=constexpr,
             packet_policies=packet_policies,
+            renames=renames,
         )
         self.read_counts = Counter(
             node.id
@@ -340,7 +342,10 @@ class _PacketVectorizer(_Vectorizer):
         width: int,
         writes: set[str],
         int32_names: frozenset[str],
+        own: list[ast.expr] | None = None,
     ) -> tuple[list[ast.expr], bool]:
+        # ``own`` (``cute_masked_packets``) takes nothing here: every term of
+        # a mask is a predicate of each lane and stays with the arm's guards.
         if mask is None:
             return [], False
         expression = _expand(mask, local, lane)
