@@ -2097,10 +2097,11 @@ Classify a module by grep before moving it.
 
 One helper edits a structure the driver owns:
 `tensormap_alloc_class.select_small_alloc_class` (and its
-`_every_lane` form, which the flat grouped kernel uses) clears the
-allocation-class selector of a TensorMap template a kernel rewrites per
-group, so that no group keeps the large class of the operand it is cut
-from.  NVIDIA's documentation does not say which bit that is; the code of
+`_every_lane` form, which the flat grouped kernel uses at a template's
+copy) clears the allocation-class selector of a TensorMap template a kernel
+rewrites per group, so that no group keeps the large class of the operand it
+is cut from, unless its map holds that class's fetch window (the next
+paragraph).  NVIDIA's documentation does not say which bit that is; the code of
 CuTe DSL 4.8.1 does: its experimental `tensormap_replace` clears it on every
 device, without asking the driver, when it replaces an extent or a stride.
 That is not the rewrite the kernels use (`update_tensormap`, which leaves
@@ -2110,6 +2111,27 @@ does on every device: `ALLOC_CLASS_QWORD` and `ALLOC_CLASS_LARGE`, which
 a cleared bit is the small class on the hardware was measured on a B200;
 the page-touch tests (`helion._testing.cuda_page_touch`) check it on the
 device they run on.
+
+A rewritten template keeps the large class where the kernel can show that
+every map cut from it holds the class's fetch window
+(`tensormap_fetch_window`): the rows of a grouped worklist under a rank-2
+map and the row operand of the flat grouped kernel, where the map of a group
+shorter than the window starts in front of the group, inside the operand.
+The class is kept because a small-class box that sticks out of its map costs
+time, which a group that does not fill its row tile pays in every tile
+(measured on a GB300).  The proof rests on the window's size, the 128 KiB
+that the large class asks for: where it cannot be made, the template takes
+the small class.  The weights' template of such a worklist takes the small
+class too: its class was measured beside the rows' and is worth no such
+time.  A template that kept its class may still take the clear later: the
+flat grouped kernel clears its row template, with the elected form, before
+the map of a group behind whose base the window would leave the operand,
+and again at every later such group (the helper's module says why a later or
+repeated clear is sound).  The window is counted for the operand the kernel
+is compiled for.  A compiled worklist kernel that is handed fewer rows than
+the window has an operand smaller than the window, whose template the
+host's encoder gives the small class, and the kernel leaves that class as
+it was encoded.
 
 The helper covers the descriptors a kernel rewrites.  One static descriptor
 is outside it and outside what PTX ISA 9.5 defines: the store descriptor of

@@ -284,7 +284,10 @@ def test_two_ordinary_inputs_load_inside_the_packed_rows() -> None:
     Each expert's TensorMap is the template of the whole 160 KiB operand with
     its address and extents rewritten. It kept that operand's large allocation
     class, so loads that leave a short expert issued their out-of-bounds
-    requests up to 128 KiB past the packed rows.
+    requests up to 128 KiB past the packed rows. The rows' template still
+    keeps the class: the kernel starts a short expert's map far enough in
+    front of the expert that those 128 KiB are packed rows
+    (``tensormap_fetch_window``).
     """
     _require_runtime_cuda13_sm100()
     groups, rows, columns, reduction = 8, 640, 512, 128
@@ -309,6 +312,13 @@ def test_two_ordinary_inputs_load_inside_the_packed_rows() -> None:
     source = bound.to_code(config)
     for operand in ("a", "b"):
         assert f"init_tensormap_from_atom(tma_atom_{operand}" in source
+    # The kernel under test shifts its row maps and keeps their template's
+    # class (the rows are physical B); the weights' template takes the small
+    # class, and the output's has a clear of its own.
+    assert "tcgen05_grouped_tensormap_row_shift = " in source
+    rows_clear = "_cute_select_small_alloc_class(tcgen05_grouped_tensormap_b_smem_ptr, "
+    assert rows_clear not in source
+    assert rows_clear.replace("_b_smem_ptr", "_a_smem_ptr") in source
     bound.set_config(config)
     reference = torch.empty((rows, columns), dtype=torch.float64)
     for expert, (start, end) in enumerate(itertools.pairwise(routing)):

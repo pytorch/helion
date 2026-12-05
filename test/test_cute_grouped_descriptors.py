@@ -142,10 +142,16 @@ def _expression_statements(source: str) -> list[str]:
     ]
 
 
+# 128 FP32 a row: 273 rows hold the 131072 bytes a large-class descriptor may
+# reach from its address, 255 rows do not.
 @pytest.mark.parametrize("tma_rn", [False, True])
-def test_dynamic_templates_take_the_small_allocation_class(tma_rn: bool) -> None:
+@pytest.mark.parametrize("rows,windowed", [(273, True), (255, False)])
+def test_dynamic_templates_take_the_small_class_or_hold_the_window(
+    tma_rn: bool, rows: int, windowed: bool
+) -> None:
+    assert (ELEMENT_BYTES * rows * 128 >= LARGE_ALLOC_MIN_BYTES) is windowed
     with cuda_binding(
-        static=True, original=True, groups=3, rows=273, k=128, n=128
+        static=True, original=True, groups=3, rows=rows, k=128, n=128
     ) as bound:
         proof = prove_flat_grouped_rna(bound.env, _host(bound).device_ir)
         assert proof is not None
@@ -159,26 +165,33 @@ def test_dynamic_templates_take_the_small_allocation_class(tma_rn: bool) -> None
             tma_rn=tma_rn,
         )
         assert schedule is not None and schedule.descriptors is None
-    statements = _expression_statements(flat_grouped_kernel_module(schedule))
+    source = flat_grouped_kernel_module(schedule)
+    statements = _expression_statements(source)
+    operand = "tcgen05_grouped_tensormap_b_smem_ptr"
     # The templates of the row-packed operand and of the output are encoded
-    # for all rows and rewritten to one group's: the small class, right after
-    # the copy and before any rewrite.
-    for manager, atom, template, warp, barrier in (
-        (
-            "tcgen05_grouped_tensormap_manager",
-            "tma_atom_b",
-            "tcgen05_grouped_tensormap_b_smem_ptr",
-            5,
-            "cute.arch.sync_warp()",
-        ),
+    # for all rows and rewritten to one group's. The output's takes the small
+    # class right after the copy and before any rewrite, and so does the
+    # operand's where the operand is below the large class's fetch window.
+    templates = [
         (
             "tcgen05_grouped_d_tensormap_manager",
             "tcgen05_tma_store_atom",
             "tcgen05_grouped_d_tensormap_smem_ptr",
             0,
             "cute.arch.sync_threads()",
-        ),
-    ):
+        )
+    ]
+    if not windowed:
+        templates.append(
+            (
+                "tcgen05_grouped_tensormap_manager",
+                "tma_atom_b",
+                operand,
+                5,
+                "cute.arch.sync_warp()",
+            )
+        )
+    for manager, atom, template, warp, barrier in templates:
         copied = statements.index(
             f"{manager}.init_tensormap_from_atom({atom}, {template}, {warp})"
         )
@@ -199,18 +212,38 @@ def test_dynamic_templates_take_the_small_allocation_class(tma_rn: bool) -> None
         assert barrier in statements[copied + 2 : rewrite]
         if warp == 5:
             assert statements[copied + 2] == barrier
-    # The dense template describes one group's block and only ever another
-    # block of that extent: it keeps the class the driver encoded.
     selections = [text for text in statements if "select_small_alloc_class" in text]
     assert len(selections) == 2
+    # An operand that holds the window keeps the large class: its template is
+    # copied and left as encoded, the map of a short group starts in front of
+    # the group (``tensormap_fetch_window``), and the template takes the small
+    # class only ahead of a map the window does not fit behind, by one
+    # elected lane of the warp that then rewrites it.
+    assert ("tcgen05_grouped_tensormap_row_shift = " in source) is windowed
+    if windowed:
+        copied = statements.index(
+            "tcgen05_grouped_tensormap_manager.init_tensormap_from_atom("
+            f"tma_atom_b, {operand}, 5)"
+        )
+        assert "select_small_alloc_class" not in statements[copied + 1]
+        fallback = statements.index(f"select_small_alloc_class({operand}, 5)")
+        assert statements[fallback + 1].startswith(
+            "tcgen05_grouped_tensormap_manager.update_tensormap("
+        )
+    # The dense template describes one group's block and only ever another
+    # block of that extent: it keeps the class the driver encoded.
     assert not any("_a_smem_ptr" in text for text in selections)
 
 
-def test_two_ordinary_inputs_clear_every_template_they_rewrite() -> None:
+def test_two_ordinary_inputs_clear_the_templates_that_hold_no_window() -> None:
     # The general grouped path: packed rows routed to one weight matrix per
     # group by device offsets, both operands and the output through
     # TensorMaps the kernel rewrites per group. One lane of the owning warp
-    # clears each template's class right behind its copy.
+    # clears a template's class right behind its copy. The output's template
+    # and the weights' (physical A here) are cleared. The worklist's rows keep
+    # the large class and hold its fetch window by a shifted map. (The kernels
+    # whose rows' template is cleared as well are those of
+    # test_cute_grouped_short_group_maps.py.)
     args = (
         torch.empty((640, 128), dtype=torch.bfloat16),
         torch.empty((4, 512, 128), dtype=torch.bfloat16),
@@ -252,14 +285,22 @@ def test_two_ordinary_inputs_clear_every_template_they_rewrite() -> None:
     ]
     # Both operands' templates and the output's.
     assert len(copies) == 3
+    cleared = []
     for index in copies:
         _atom, template, warp = (
             statements[index].split("init_tensormap_from_atom(")[1][:-1].split(", ")
         )
-        assert statements[index + 1] == (
-            f"_cute_select_small_alloc_class({template}, {warp})"
-        )
-    assert source.count("_cute_select_small_alloc_class(") == 3
+        if (
+            statements[index + 1]
+            == f"_cute_select_small_alloc_class({template}, {warp})"
+        ):
+            cleared.append(template)
+    assert sorted(cleared) == [
+        "tcgen05_grouped_d_tensormap_smem_ptr",
+        "tcgen05_grouped_tensormap_a_smem_ptr",
+    ]
+    assert source.count("_cute_select_small_alloc_class(") == 2
+    assert "tcgen05_grouped_tensormap_row_shift = " in source
 
 
 def test_the_helper_clears_the_bit_the_dsl_fix_up_clears() -> None:

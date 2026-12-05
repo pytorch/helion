@@ -145,6 +145,10 @@ _HELPER_IMPORT = (
 _OPERAND_CLEAR = (
     "select_small_alloc_class_every_lane(tcgen05_grouped_tensormap_b_smem_ptr, 5)"
 )
+# Where the row-packed operand holds the large class's fetch window, the
+# kernel keeps the class and starts a short group's map this far in front of
+# the group instead (``tensormap_fetch_window``).
+_ROW_SHIFT = "tcgen05_grouped_tensormap_row_shift = "
 
 
 def _require_grouped_native_device() -> None:
@@ -311,9 +315,12 @@ def test_grouped_fp32_loads_stay_inside_the_row_packed_operand(mode: str) -> Non
     The dynamic policy published that group's TensorMap with the large
     allocation class of the whole operand, and the out-of-bounds requests of
     its loads went up to 128 KiB past the operand: an illegal memory access
-    when the allocator had unmapped what follows. Its kernel now clears the
-    class in the template it rewrites. The wrapped policy is admitted
-    because its operand spans that window.
+    when the allocator had unmapped what follows. Where the operand holds
+    that window, as here, its kernel now starts the map of a short group far
+    enough in front of the group that the window lies inside the operand,
+    and the template keeps its class; a smaller operand's template takes the
+    small class. The wrapped policy is admitted because its operand spans
+    that window.
     """
     _require_grouped_native_device()
     selection, reduction, columns, groups, offset_dtype = _MODES[mode]
@@ -323,8 +330,11 @@ def test_grouped_fp32_loads_stay_inside_the_row_packed_operand(mode: str) -> Non
     touches, native = _touches_around_the_row_packed_operand(
         selection, lengths, reduction, columns, offset_dtype, mode=mode
     )
-    # The kernel under test clears the operand's template.
-    assert (_OPERAND_CLEAR in native) is (selection.get(DESCRIPTOR_KEY) != WRAPPED)
+    # The dynamic policy's kernel under test shifts its row maps and leaves
+    # the operand's template as encoded.
+    dynamic = selection.get(DESCRIPTOR_KEY) != WRAPPED
+    assert (_ROW_SHIFT in native) is dynamic
+    assert _OPERAND_CLEAR not in native
     touches.require_inside("the row-packed operand")
 
 
@@ -332,20 +342,27 @@ def test_grouped_fp32_loads_stay_inside_the_row_packed_operand(mode: str) -> Non
 def test_rewritten_template_keeps_the_large_class_without_the_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Why the kernels clear the selector themselves, and the positive
-    control of the observation above: the rewrite (``update_tensormap``)
-    leaves the class as the template was encoded, under CuTe DSL 4.8.1 too.
-    The same kernel, rendered with a helper that emits nothing in place of
-    the clear, loads the one-row group at the end of the operand through a
-    large-class TensorMap, and its out-of-bounds requests are seen behind
-    the operand. A driver whose encoder does not select the large class for
-    this operand leaves nothing to observe, and the test skips there.
+    """Why the kernels shift a short group's map or clear the selector
+    themselves, and the positive control of the observation above: the
+    rewrite (``update_tensormap``) leaves the class as the template was
+    encoded, under CuTe DSL 4.8.1 too. The same kernel, rendered without
+    the shift and with a helper that emits nothing in place of the clear,
+    loads the one-row group at the end of the operand through a large-class
+    TensorMap at the group's own rows, and its out-of-bounds requests are
+    seen behind the operand. A driver whose encoder does not select the
+    large class for this operand leaves nothing to observe, and the test
+    skips there.
     """
     _require_grouped_native_device()
     mode = "rna-dynamic-tail-ring-wrap"
     selection, reduction, columns, groups, offset_dtype = _MODES[mode]
     template = tcgen05_flat_grouped_kernel._KERNEL
     assert template.count(_HELPER_IMPORT) == 1
+    # No row holds the window: the kernel takes the clear, as it does for
+    # an operand below the window, and the clear is the helper replaced below.
+    monkeypatch.setattr(
+        tcgen05_flat_grouped_kernel, "fetch_window_rows", lambda *sizes: None
+    )
     # Another source than the mode's own, so nothing compiled for one
     # serves the other.
     monkeypatch.setattr(

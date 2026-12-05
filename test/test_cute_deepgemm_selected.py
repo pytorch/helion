@@ -1786,7 +1786,12 @@ def test_grouped_worklist_nm_legacy_bk64_codegen() -> None:
     assert "(256, 224, 64)" in code
     assert "cute.local_tile(tma_tensor_a, (256, 64)" in code
     assert "tcgen05_tma_tensor_b_tail" not in code
-    assert "cute.local_tile(tma_tensor_b, (224, 64)" in code
+    # The rows are 2**16 elements and more: a group's row map holds the
+    # device's fetch window, and the tile starts behind the rows in front.
+    assert (
+        "cute.local_tile(cute.domain_offset("
+        "(tcgen05_grouped_tensormap_row_shift, 0), tma_tensor_b), (224, 64)" in code
+    )
     plan = next(
         plan
         for plan in _wrapper_plans(code)
