@@ -8,6 +8,7 @@ together with the raw V ring counted in tiles and the reversed walk."""
 from __future__ import annotations
 
 import ast
+from collections import Counter
 
 import pytest
 
@@ -23,6 +24,7 @@ from helion._compiler.cute.cute_mma_dag import (
 )
 from helion._compiler.cute.cute_mma_dag import paged_attention_boundary_prefetch_choices
 from helion._compiler.cute.cute_mma_dag_seeds import VALUE_RING_TILES_SEED
+from helion._compiler.cute.cutedsl_compat import hinted_cp_async_available
 from helion._compiler.cute.paged_attention_config import (
     paged_attention_boundary_prefetch_ahead_reason,
 )
@@ -652,12 +654,24 @@ def test_a_fixed_distance_moves_every_paired_candidate_onto_the_balanced_partiti
             assert moved.config.get(RING) == seed.config.get(RING)
             assert moved.config.get(TILES) == seed.config.get(TILES)
             assert moved.config.get(ORDER) == seed.config.get(ORDER)
-        # The seeds of the other schedules have no such prefetch: the search
-        # rejects them, and only them.
+        # Each other schedule must reject the distance. The ordinary warp
+        # schedule gains a third, L2-hinted seed when nvdisasm can verify it.
+        rejected_schedules = Counter()
+        for seed, moved in moves:
+            schedule = seed.config["cute_mma_dag_pass_warps"]
+            if schedule != PAIRED:
+                assert moved is None, seed
+                rejected_schedules[schedule] += 1
+        assert rejected_schedules == {
+            "off": 2 + int(hinted_cp_async_available()),
+            "attention": 6,
+            "attention_scoped": 3,
+        }
         forced, failures = transferred_seeds(spec, {KEY: 96})
-        assert len(failures) == len(moves) - len(paired) == 12
+        assert len(failures) == rejected_schedules.total()
         assert all(KEY in failure for failure in failures)
-        assert forced[0] == paired[0][1]
+        assert len(forced) == 46
+        assert forced == list(dict.fromkeys(moved for _seed, moved in paired))
         # A fixed page count moves every paired seed to one unit per CTA,
         # the four range-ahead seeds and the look's twenty among them: their
         # distance and their tile count name nothing there and go.

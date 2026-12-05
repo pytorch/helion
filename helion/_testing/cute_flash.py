@@ -64,11 +64,25 @@ __all__ = [
     "flash_config_spec",
     "frozen_overrides",
     "gated_attention_match",
+    "local_tma_kv160_config",
     "memoized_flash_fragments",
     "render_flash_config",
     "seeds_per_codegen_branch",
     "shared_flash_generation",
 ]
+
+
+def local_tma_kv160_config() -> dict[str, object]:
+    """A persistent local-TMA config with a partial KV tile at 256 keys."""
+    return {
+        "block_sizes": [1, 128, 128],
+        "cute_flash_pipeline_family": "fa4_local_tma",
+        "cute_flash_persistent": True,
+        "cute_flash_kv_tile_n": 160,
+        "cute_flash_kv_order": "descending",
+        "cute_flash_softmax_disc": False,
+    }
+
 
 # A fused gated-attention body's gate division: the ``/`` of the plain path
 # (``div.full.f32``, or the IEEE divide under ``cute_exact_division``), and
