@@ -114,6 +114,14 @@ def block_scaled_refusal(
             "into the caller's storage: the launch needs the alias guard, "
             "whose barriers a block-scaled grid does not keep"
         )
+    if facts.windows:
+        # A window is a store of a worklist's program, and the launch that
+        # compares two of them is one with the alias guard.
+        return (
+            "a producer and the consumer store windows of one tensor: the "
+            "launch needs the alias guard, whose barriers a block-scaled "
+            "grid does not keep"
+        )
     if k_prefix:
         return (
             "the block-scaled consumer contracts a K prefix, a form the joined "

@@ -127,15 +127,19 @@ class CuteCompanionPipelineHeuristic(AutotunerHeuristic):
         # comparison of those addresses with the stored tensors keeps the
         # two apart (``companion_device.py``, Alias guard), and it compares
         # virtual addresses: one buffer the caller mapped at two of them
-        # compares apart.  The barrier form is right for such a call too, so
-        # a search keeps it unless the kernel's settings name the pipeline;
-        # a config that names it is taken as given.
+        # compares apart.  Every launch with the guard, that of two roots'
+        # windows of one tensor too, waits for all of its blocks before a
+        # root stores, so two of them at once on a device may wait for each
+        # other.  The barrier form is right for such calls too, so a search
+        # keeps it unless the kernel's settings name the pipeline; a config
+        # that names it is taken as given.
         # Nor does a search for the original AOT bundle take it: that
         # bundle's standalone module asks no call which of its tensors
         # share memory, and the join is refused there
         # (``generate_companion_pipeline``).
+        guarded = bool(facts.addresses or facts.windows)
         state.unsearched = spec.unversioned_aot_bundle or (
-            bool(facts.addresses) and not _asked_for(env)
+            guarded and not _asked_for(env)
         )
         if state.roots is not None:
             fragment = spec.cross_loop_pipeline

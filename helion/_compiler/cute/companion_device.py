@@ -72,6 +72,26 @@ computes:
     and so on; behind its share of the last producer's a warp counts its
     arrival and draws the tickets, with no task left to run.
 
+  Two roots may also store into one flat tensor of the caller, each rows
+  from a base the launch reads (``GuardWindows``: a producer that saves its
+  rows and a worklist that stores a window of its program).  Neither loads
+  the tensor, so the stores need no order where the two windows are apart,
+  and nothing but the two bases says whether they are.  The check compares
+  them with the tables: windows that meet, a field of the worklist that is
+  negative or whose rows would end past the tensor (the worklist stores
+  what lies inside the tensor of them, not a whole window), or a base of the
+  producer that is negative or whose rows would not end inside the tensor
+  (its store places them in the kernel's index type, which holds the
+  tensor's elements; an Int32 one wraps past them) raise the alias word as
+  an address inside a store does.
+  A window is the rows its root can store: where every store of a root is
+  masked by a row count the launch reads (``GuardRows``: a producer's tasks
+  below an integer, a worklist's rows below its layout's largest), the
+  check reads that too, so a tensor laid out for the rows of the call takes
+  both.  An integer of a worklist's layout that is negative or past the
+  worklist's rows raises the alias word as well: its group has rows
+  outside the window.
+
   A consumer's first tile (and its first store) stands behind the answer:
   ahead of its tiles the TMA warp waits for the arrivals of the check and,
   where an address names the storage, for those of the last producer, which
@@ -182,6 +202,60 @@ class AddressTable:
     nbytes: int
     # The storage: an ``Int64`` expression of its first byte, and its bytes.
     stored: tuple[tuple[str, int], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class GuardBase:
+    """The first element of a root's rows in a flat tensor, as the joined
+    kernel reads it: ``(value // divisor) * scale`` of the integer at
+    ``address``.  A producer's base counts elements: its ``scale`` is 1."""
+
+    # ``Int64`` expression of the joined kernel: where the integer lies, and
+    # its bytes (4 or 8).
+    address: str
+    itemsize: int
+    divisor: int
+    scale: int
+
+
+@dataclasses.dataclass(frozen=True)
+class GuardRows:
+    """The rows of its window a root can store, as the joined kernel reads
+    them: those below the largest of ``count`` consecutive integers from
+    ``address`` on.  A producer's limit that is negative reads as zero; an
+    integer of a worklist's layout that is negative, or past the worklist's
+    rows, raises the hit."""
+
+    # ``Int64`` expression of the joined kernel: where the first integer
+    # lies, and the bytes of one (4 or 8).
+    address: str
+    itemsize: int
+    count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class GuardWindows:
+    """The windows of one flat tensor that a producer and the consumer
+    store (module docstring, Alias guard), in elements of the tensor."""
+
+    # The producer's rows: from its base, this many elements, which end
+    # inside the tensor's ``elements`` or the check raises the hit.
+    mover: GuardBase
+    mover_elements: int
+    # The worklist's rows: from its base, this many elements, which end
+    # inside the tensor's ``elements`` or the check raises the hit.
+    worklist: GuardBase
+    worklist_elements: int
+    elements: int
+    # The rows each root can store, where its stores say (None: every row):
+    # the producer's are ``mover_rows`` of ``mover_pitch`` elements, the
+    # worklist's ``worklist_rows`` of ``worklist_pitch``.
+    mover_rows: int = 0
+    mover_pitch: int = 0
+    mover_live: GuardRows | None = None
+    worklist_rows: int = 0
+    worklist_pitch: int = 0
+    worklist_live: GuardRows | None = None
 
 
 def producer_module(index: int) -> str:
@@ -375,12 +449,14 @@ def _guard_lines(
     producers: list[list[str]],
     rows: int,
     guard: Sequence[AddressTable],
+    windows: Sequence[GuardWindows] = (),
 ) -> list[str]:
     """The alias guard of the companion role (module docstring), ahead of its
-    first claim: the check of the address tables, the barrier behind it and,
-    where an address names what another root stores, the producers' tasks in
-    the order of the source.  ``companion_guard_aliased`` says which launch
-    it is."""
+    first claim: the check of the address tables and of the ``windows`` two
+    roots store, the barrier behind it and, where an address names what
+    another root stores or two windows meet, the producers' tasks in the
+    order of the source.  ``companion_guard_aliased`` says which launch it
+    is."""
     body = _guard_words_lines(
         "companion", "companion_addr", warps=warps, stages=len(producers)
     )
@@ -426,6 +502,8 @@ def _guard_lines(
             first=table.first,
             inside=inside,
         )
+    for index, pair in enumerate(windows):
+        body += _window_lines(index, pair)
     body += _lines(
         """
         companion_guard_found = cute.arch.vote_any_sync(companion_guard_hit)
@@ -476,6 +554,136 @@ def _guard_lines(
         "if companion_guard_aliased:",
         *("    " + line for line in stages),
     ]
+
+
+def _window_lines(index: int, pair: GuardWindows) -> list[str]:
+    """The check of two windows of one flat tensor (``GuardWindows``): every
+    lane reads the two bases and raises ``companion_guard_hit`` unless the
+    producer's rows and the worklist's lie apart, the worklist's where its
+    field says.
+
+    Where a root's stores say which rows it can store (``GuardRows``) the
+    check compares those: the producer's to the end of the last task below
+    its integer, the worklist's to the end of the row below the largest of
+    its integers.  A window grows with its integer, so the largest decides,
+    and the lanes share the integers as they share an address table: each
+    checks the window of its own."""
+
+    def value(address: str, itemsize: int) -> str:
+        if itemsize == 8:
+            return f"cute.arch.load(cute.make_ptr({_I64}, {address}, {_GMEM}), {_I64})"
+        assert itemsize == 4, itemsize
+        return (
+            f"{_I64}(cute.arch.load(cute.make_ptr({_I32}, {address}, {_GMEM}), {_I32}))"
+        )
+
+    p = f"companion_guard_window_{index}"
+    # The worklist places the rows of every group at the one position its
+    # field names (``worklist_program_store._window_position``) and stores
+    # the elements of them that lie inside the tensor.  A negative field, or
+    # one whose rows would end past the tensor, names no window of the
+    # tensor that holds every row: it raises the hit by itself.
+    # The producer places its rows in the index type of its store, which
+    # holds the tensor's elements; an Int32 one wraps past them.  Rows that
+    # would not end inside the tensor are stored wherever that arithmetic
+    # lands, if anywhere, and raise the hit by themselves, as a negative
+    # base does.
+    # The two integers may be any 64 bits, and nothing below leaves 64 bits:
+    # a base of the producer's counts elements (no scale) and a negative one
+    # compares as zero; a field is cut to the unit behind the tensor's last,
+    # where its rows are past the end whatever they are; and the windows are
+    # compared by differences of these, never by the sum of a base and a
+    # window.
+    assert pair.mover.scale == 1, pair
+    past = pair.elements // pair.worklist.scale + 1
+    lines = _lines(
+        """
+        {p}_saved = {mover}
+        {p}_save = max({p}_saved, {i64}(0)) // {i64}({unit})
+        {p}_field = {worklist}
+        {p}_rows = min(max({p}_field, {i64}(0)) // {i64}({divisor}), {i64}({past})) * {i64}({scale})
+        """,
+        p=p,
+        i64=_I64,
+        mover=value(pair.mover.address, pair.mover.itemsize),
+        unit=pair.mover.divisor,
+        worklist=value(pair.worklist.address, pair.worklist.itemsize),
+        divisor=pair.worklist.divisor,
+        past=past,
+        scale=pair.worklist.scale,
+    )
+    # The producer's elements, whether it stores any, and whether its rows
+    # end past the tensor.
+    kept, keeps = f"{_I64}({pair.mover_elements})", ""
+    past_end = f"({p}_save > {_I64}({pair.elements - pair.mover_elements}))"
+    if pair.mover_live is not None:
+        assert pair.mover_live.count == 1, pair
+        gap = pair.mover_rows * pair.mover_pitch - pair.mover_elements
+        lines += _lines(
+            """
+            {p}_tasks = min(max({live}, {i64}(0)), {i64}({rows}))
+            {p}_kept = min({p}_tasks, {i64}(1)) * max({p}_tasks * {i64}({pitch}) - {i64}({gap}), {i64}(0))
+            """,
+            p=p,
+            i64=_I64,
+            live=value(pair.mover_live.address, pair.mover_live.itemsize),
+            rows=pair.mover_rows,
+            pitch=pair.mover_pitch,
+            gap=gap,
+        )
+        kept, keeps = f"{p}_kept", f"({p}_kept > {_I64}(0)) & "
+        past_end = f"({keeps}({p}_save > {_I64}({pair.elements}) - {p}_kept))"
+    if pair.worklist_live is None:
+        # Windows without the worklist's row counts: the analysis names none
+        # (``companion_pipeline._stored_windows``), the model tests do.
+        return lines + _lines(
+            """
+            {p}_moved = {p}_rows > {i64}({room})
+            {p}_meet = {keeps}({p}_save - {p}_rows < {i64}({taken})) & ({p}_rows - {p}_save < {kept})
+            companion_guard_hit = companion_guard_hit | ({p}_saved < {i64}(0)) | ({p}_field < {i64}(0)) | {past_end} | {p}_moved | {p}_meet
+            """,
+            p=p,
+            i64=_I64,
+            taken=pair.worklist_elements,
+            kept=kept,
+            keeps=keeps,
+            past_end=past_end,
+            room=pair.elements - pair.worklist_elements,
+        )
+    # A lane past the integers' end reads the last one and drops it.
+    # An integer of the layout that is negative or past the worklist's rows
+    # raises the hit by itself: a group that starts or ends there has rows
+    # ahead of the window's first or behind its last, which the worklist
+    # stores wherever their index lies inside the tensor.
+    live = pair.worklist_live
+    return lines + _lines(
+        """
+        companion_guard_hit = companion_guard_hit | ({p}_saved < {i64}(0)) | ({p}_field < {i64}(0)) | {past_end}
+        for {p}_turn in range({i32}(({i64}({count}) + companion_guard_slots - {i64}(1)) // companion_guard_slots)):
+            {p}_entry = companion_guard_slot + {i64}({p}_turn) * companion_guard_slots
+            {p}_end = {end}
+            {p}_outside = ({p}_end < {i64}(0)) | ({p}_end > {i64}({rows}))
+            {p}_taken = min(max({p}_end, {i64}(0)), {i64}({rows})) * {i64}({pitch})
+            {p}_moved = {p}_rows > {i64}({elements}) - {p}_taken
+            {p}_meet = {keeps}({p}_taken > {i64}(0)) & ({p}_save - {p}_rows < {p}_taken) & ({p}_rows - {p}_save < {kept})
+            companion_guard_hit = companion_guard_hit | (({p}_entry < {i64}({count})) & ({p}_outside | {p}_moved | {p}_meet))
+        """,
+        p=p,
+        i32=_I32,
+        i64=_I64,
+        count=live.count,
+        end=value(
+            f"{live.address} + min({p}_entry, {_I64}({live.count - 1})) * "
+            f"{_I64}({live.itemsize})",
+            live.itemsize,
+        ),
+        rows=pair.worklist_rows,
+        pitch=pair.worklist_pitch,
+        kept=kept,
+        keeps=keeps,
+        past_end=past_end,
+        elements=pair.elements,
+    )
 
 
 def _gate_lines(root: str, address: str, *, warps: int, stages: int) -> list[str]:
@@ -534,6 +742,7 @@ def companion_lines(
     dependent: bool,
     rows: int = 1,
     guard: Sequence[AddressTable] = (),
+    windows: Sequence[GuardWindows] = (),
     idle: bool = False,
 ) -> list[str]:
     """The companion role: warps ``first_warp`` and up claim tickets, run the
@@ -542,9 +751,10 @@ def companion_lines(
     each producer's launch arguments, in the order their tasks run for a row.
     ``rows`` is the number of consecutive tasks
     one call of a producer's task runs: it divides the chunk and the tasks.
-    With a ``guard`` the role checks its address tables first, and runs the
-    producers in the order of the source where an address names what another
-    root stores (module docstring, Alias guard).  ``idle`` says that every
+    With a ``guard`` (address tables) or ``windows`` (of a flat tensor two
+    roots store) the role checks them first, and runs the producers in the
+    order of the source where an address names what another root stores or
+    two windows meet (module docstring, Alias guard).  ``idle`` says that every
     producer's task module defines ``PRODUCER_IDLE_END``: the role then
     passes the tickets of tasks that store nothing (module docstring, Idle
     tails)."""
@@ -570,7 +780,8 @@ def companion_lines(
         warps=warps,
     )
     claim = f"{_I32}({claim} - companion_base)"
-    if guard:
+    guarded = bool(guard) or bool(windows)
+    if guarded:
         body += _guard_lines(
             first_warp=first_warp,
             warps=warps,
@@ -578,6 +789,7 @@ def companion_lines(
             producers=producers,
             rows=rows,
             guard=guard,
+            windows=windows,
         )
     # A ticket's work: its tasks, the fences behind their stores, its count
     # and the warp's next claim.
@@ -638,7 +850,7 @@ def companion_lines(
         "    " + _task_call(index, arguments)
         for index, arguments in enumerate(producers)
     ]
-    if guard:
+    if guarded:
         # The launch that runs the source order has run every task.
         calls = ["if not companion_guard_aliased:", *("    " + line for line in calls)]
     at, pad = next(
@@ -647,7 +859,7 @@ def companion_lines(
         if line.lstrip() == "{calls}"
     )
     body[at : at + 1] = [pad + line for line in calls]
-    if guard:
+    if guarded:
         # Every launch adds the same arrivals to the guard word: the launch
         # that ran no producer on its own adds theirs here.
         body += _lines(

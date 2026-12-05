@@ -13,9 +13,10 @@ configs), then joined:
   register split (the launch has more warps than the split was sized for),
   waits in its TMA warp for the rows a work tile reads, and ends with the
   companion role (``companion_device.py``); with address tables
-  (``CompanionFacts.addresses``) the launch has the alias guard: the role
-  checks the tables first and the TMA warp stands at the guard's gate ahead
-  of its tiles;
+  (``CompanionFacts.addresses``) or a flat tensor two roots store
+  (``CompanionFacts.windows``) the launch has the alias guard: the role
+  checks them first and the TMA warp stands at the guard's gate ahead of its
+  tiles;
 * the host function calls each producer's host wrapper to collect its launch
   arguments and the consumer's to launch (``runtime/cute/companion_launch``).
 
@@ -68,6 +69,9 @@ if TYPE_CHECKING:
     from .companion_pipeline import ArgumentPath
     from .companion_pipeline import CompanionAddresses
     from .companion_pipeline import CompanionFacts
+    from .companion_pipeline import CompanionWindowBase
+    from .companion_pipeline import CompanionWindowRows
+    from .companion_pipeline import CompanionWindows
 
 ENTRY = "_helion_companion_entry"
 # Wrapper-plan keys naming the launch argument of the worklist's A / B operand.
@@ -419,6 +423,63 @@ def guard_tables(
     return list(tables.values())
 
 
+def guard_windows(
+    windows: Sequence[CompanionWindows],
+    names: Sequence[Sequence[str | None]],
+    parameters: Sequence[Sequence[str]],
+) -> list[device.GuardWindows]:
+    """The windows of the launch's alias guard as the joined kernel names
+    them (``guard_tables`` describes ``names`` and ``parameters``)."""
+
+    def parameter(root: int, table: str) -> str:
+        if table not in names[root]:
+            raise _fail(
+                f"the alias guard needs {table!r} as a launch argument of the "
+                "root that reads it"
+            )
+        return parameters[root][names[root].index(table)]
+
+    def base(root: int, item: CompanionWindowBase) -> device.GuardBase:
+        return device.GuardBase(
+            address=(
+                f"cutlass.Int64({parameter(root, item.table)}.iterator.toint()) + "
+                f"cutlass.Int64({item.index * item.itemsize})"
+            ),
+            itemsize=item.itemsize,
+            divisor=item.divisor,
+            scale=item.scale,
+        )
+
+    def rows(root: int, item: CompanionWindowRows | None) -> device.GuardRows | None:
+        if item is None:
+            return None
+        return device.GuardRows(
+            address=(
+                f"cutlass.Int64({parameter(root, item.table)}.iterator.toint()) + "
+                f"cutlass.Int64({item.first * item.itemsize})"
+            ),
+            itemsize=item.itemsize,
+            count=item.count,
+        )
+
+    return [
+        device.GuardWindows(
+            mover=base(item.producer, item.mover),
+            mover_elements=item.mover_elements,
+            worklist=base(len(names) - 1, item.worklist),
+            worklist_elements=item.worklist_elements,
+            elements=item.elements,
+            mover_rows=item.mover_rows,
+            mover_pitch=item.mover_pitch,
+            mover_live=rows(item.producer, item.mover_live),
+            worklist_rows=item.worklist_rows,
+            worklist_pitch=item.worklist_pitch,
+            worklist_live=rows(len(names) - 1, item.worklist_live),
+        )
+        for item in windows
+    ]
+
+
 def _sole(nodes: Sequence[ast.stmt], what: str) -> ast.stmt:
     if len(nodes) != 1:
         raise _fail(f"the consumer's kernel holds {len(nodes)} of {what}")
@@ -515,13 +576,15 @@ def join_roots(
     chunk: int,
     rows: int = 1,
     addresses: Sequence[CompanionAddresses] = (),
+    windows: Sequence[CompanionWindows] = (),
 ) -> tuple[str, str, list[dict[str, object]]]:
     """The consumer's module with the companion pipeline joined in: its
     source, the name of its kernel and its wrapper plans.  ``producers`` holds
     each producer's task module and number of launch arguments
     (``producer_task_module``); ``shared`` is the tensor whose rows the
     consumer waits for; ``addresses`` are the address tables of the launch's
-    alias guard (``CompanionFacts.addresses``)."""
+    alias guard (``CompanionFacts.addresses``) and ``windows`` the flat
+    tensors two roots store, which it compares (``CompanionFacts.windows``)."""
     root = _parse_root(consumer_source, name, "consumer")
     kernel, lines = root.kernel, root.lines
     block = root.block
@@ -642,7 +705,7 @@ def join_roots(
             tasks=tasks,
             dependent=dependent and not _waits_before(kernel, loop),
             warps=warps,
-            guard=len(producers) if addresses else 0,
+            guard=len(producers) if addresses or windows else 0,
         ),
         loop.col_offset,
     )
@@ -669,8 +732,7 @@ def join_roots(
     ]
 
     arguments_by_producer = producer_parameters([count for _, count in producers])
-    guard = guard_tables(
-        addresses,
+    launch_names = (
         [
             *(_launch_names(source, name) for source, _ in producers),
             [
@@ -678,9 +740,12 @@ def join_roots(
                 for argument in arguments
             ],
         ]
-        if addresses
-        else [],
-        [*arguments_by_producer, parameters],
+        if addresses or windows
+        else []
+    )
+    guard = guard_tables(addresses, launch_names, [*arguments_by_producer, parameters])
+    compared = guard_windows(
+        windows, launch_names, [*arguments_by_producer, parameters]
     )
     role = device.companion_lines(
         first_warp=block[1],
@@ -691,6 +756,7 @@ def join_roots(
         dependent=dependent,
         rows=rows,
         guard=guard,
+        windows=compared,
         idle=idle_tails([source for source, _ in producers]),
     )
 
@@ -701,7 +767,7 @@ def join_roots(
         (loop.lineno - 1, loop.lineno - 1, setup),
     ]
     plans = root.plans
-    if addresses:
+    if addresses or windows:
         plans = _resident_grid_plans(plans)
         assert root.plans_node is not None and root.plans_node.end_lineno is not None
         edits.append(
@@ -863,6 +929,7 @@ def generate_companion_pipeline(
             chunk=chunk,
             rows=rows,
             addresses=facts.addresses,
+            windows=facts.windows,
         )
 
     parameters = [
@@ -889,6 +956,9 @@ def generate_companion_pipeline(
     if facts.addresses:
         # The address tables the launch checks before any root stores.
         metadata["guard"] = sorted({item.table for item in facts.addresses})
+    if facts.windows:
+        # The flat tensors two roots store, whose windows it compares.
+        metadata["windows"] = sorted(item.name for item in facts.windows)
     result = ast.Module(
         body=[
             *func.codegen_imports(),

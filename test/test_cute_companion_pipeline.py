@@ -10,6 +10,7 @@ import dataclasses
 import functools
 import inspect
 import itertools
+import operator
 import os
 import random
 import re
@@ -19,6 +20,7 @@ from typing import Any
 from typing import cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -32,6 +34,7 @@ from helion._compiler.cute.autotune.config_keys import GRID_INIT_KEY
 from helion._compiler.cute.autotune.heuristics.cute_companion_pipeline import (
     CuteCompanionPipelineHeuristic,
 )
+from helion._compiler.cute.companion_block_scaled import block_scaled_refusal
 from helion._compiler.cute.companion_codegen import idle_tails
 from helion._compiler.cute.companion_codegen import producer_task_module
 from helion._compiler.cute.companion_codegen import worklist_refusal
@@ -49,16 +52,23 @@ from helion._compiler.cute.companion_pipeline import CompanionFacts
 from helion._compiler.cute.companion_pipeline import CompanionProducer
 from helion._compiler.cute.companion_pipeline import CompanionRows
 from helion._compiler.cute.companion_pipeline import CompanionShared
+from helion._compiler.cute.companion_pipeline import CompanionWindowBase
+from helion._compiler.cute.companion_pipeline import CompanionWindowRows
+from helion._compiler.cute.companion_pipeline import CompanionWindows
 from helion._compiler.cute.companion_task_loads import idle_end_function
 from helion._compiler.cute.companion_task_loads import issue_guarded_loads_first
 from helion._compiler.cute.companion_task_loads import keep_rows_in_flight
 from helion._compiler.cute.companion_task_loads import rows_in_flight_refusal
 from helion._compiler.cute.companion_task_loads import skip_rows_that_store_nothing
+from helion._compiler.cute.fragment_epilogue import Tcgen05WorklistWindow
 from helion._compiler.cute.state import cute_env_state
+from helion._compiler.cute.tcgen05.worklist_program_store import _window_position
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import default_cute_mma_support
+from helion._testing.cute_batched_mxfp8 import gathered_mxfp8
+from helion._testing.cute_batched_mxfp8 import gathered_mxfp8_operands
 from helion._testing.cute_codegen import priced_smem_allocations
 from helion._testing.cute_codegen import smem_allocations
 from helion._testing.cute_codegen import stage_sources
@@ -74,6 +84,8 @@ from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
+from helion.language import memory_ops
+from helion.language import tile_ops
 from helion.runtime.cute import companion_launch
 from helion.runtime.cute.host_wrappers import tcgen05 as tcgen05_wrappers
 from helion.runtime.cute.host_wrappers.context import HostWrapperContext
@@ -106,6 +118,11 @@ ROWS, FEATURES, GROUPS, WIDTH = 640, 256, 4, 512
 CAPACITY = 603
 # The planes of ``_slab_gather_project_fn``'s rows.
 SLAB_PLANES = 4
+# The flat buffer of ``_gather_save_gate_fn``: a row of the mover's and a row
+# of the worklist's for every row, and a gap.
+# Its rows: whole tiles of 256, which a worklist that stores a program asks.
+SAVE_ROWS = 768
+SAVE_ELEMENTS = SAVE_ROWS * (FEATURES + WIDTH) + 64
 # A shape whose worklist the compiler seeds: (rows, features, groups, width).
 SEEDED = (1024, 512, 4, 1024)
 # ``hl.register_block_size`` under a name that does not say so.
@@ -242,6 +259,180 @@ def _gather_gate_fn(
             out,
             [rows[:, None], cols],
             gate(x, y, activation).to(torch.bfloat16),
+            extra_mask=active[:, None],
+        )
+    return out
+
+
+def _gather_save_gate_fn(
+    dense: torch.Tensor,
+    template: torch.Tensor,
+    ptrs: torch.Tensor,
+    offsets: torch.Tensor,
+    weight: torch.Tensor,
+    buffer: torch.Tensor,
+    byte_offset: torch.Tensor,
+    field: torch.Tensor,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """Two loops that store into one flat tensor.  The mover of
+    ``_gather_project_fn`` also saves each row to ``buffer``, from element
+    ``byte_offset[0] // 2`` on; the worklist of ``_gather_gate_fn`` also
+    stores the rounded product it gates, rows of ``width`` elements of
+    ``buffer`` from element ``(field[0] // 16) * 8`` on.  Neither loads the
+    buffer, and each stores the rows below the layout's last offset only.
+    ``form`` selects the idiom or one departure from it."""
+    out = torch.empty(
+        (dense.size(0), weight.size(1) // 2), dtype=dense.dtype, device=dense.device
+    )
+    groups, width, features = weight.shape
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for r, d in hl.tile([dense.size(0), dense.size(1)], block_size=[1, None]):
+        row = r.begin
+        live = row < offsets[offsets.size(0) - 1]
+        base = byte_offset[0]
+        slot = base // 2 + (base * 0 + row) * dense.size(1)
+        if form == "placed by the row":
+            # A base that is no value of the launch.
+            slot = hl.load(ptrs, [row]) + (base * 0 + row) * dense.size(1)
+        if form == "row of 32 bits":
+            # A product of 32 bits, which wraps where the launch's does not.
+            slot = base // 2 + (base.to(torch.int32) * 0 + row) * dense.size(1)
+        if form == "rows past 64 bits":
+            # Rows whose ends the launch could not hold in 64 bits.
+            slot = base // 2 + (base * 0 + row) * (1 << 54)
+        if form == "rows of a tensor":
+            # No address the launch could compare: the windows alone.
+            value = hl.load(template, [d], extra_mask=live)
+        else:
+            address = hl.load(ptrs, [row], extra_mask=live)
+            source = hl.stacktensor_like(template, address.to(torch.uint64))
+            value = hl.load(source, [d], extra_mask=live & (address != 0))
+        if form == "read back":
+            value = value + hl.load(buffer, [slot + d.index.to(torch.int64)])
+        hl.store(dense, [row, d], value, extra_mask=live)
+        if form == "every task saves":
+            hl.store(buffer, [slot + d.index.to(torch.int64)], value)
+        elif form == "column of 32 bits":
+            # A sum in the column's 32 bits, which wraps where the launch's
+            # does not.
+            hl.store(buffer, [slot + d.index], value, extra_mask=live)
+        elif form == "base of 32 bits, rows of 64":
+            # The base's quotient is one of 32 bits, the place one of 64.
+            wide = base // 2 + (base.to(torch.int64) * 0 + row) * dense.size(1)
+            hl.store(buffer, [wide + d.index.to(torch.int64)], value, extra_mask=live)
+        elif form == "divisor past 32 bits":
+            # A divisor the base's 32 bits do not hold: the division is by
+            # what is left of it there, which is 1.
+            wide = base // ((1 << 32) + 1) + (
+                base.to(torch.int64) * 0 + row
+            ) * dense.size(1)
+            hl.store(buffer, [wide + d.index.to(torch.int64)], value, extra_mask=live)
+        else:
+            hl.store(buffer, [slot + d.index.to(torch.int64)], value, extra_mask=live)
+        if form == "moved base":
+            hl.store(byte_offset, [row * 0], base, extra_mask=live)
+    hl.barrier()
+    for group, tm, tn in hl.tile(
+        [groups, dense.size(0), width], block_size=[1, bm, bn]
+    ):
+        index = group.index.sum()
+        start = offsets[index]
+        size = offsets[index + 1] - start
+        rows = start + tm.index
+        active = tm.index < size
+        saved = (field[0] // 16) * 8
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(features, block_size=bk):
+            x = hl.load(dense, [rows, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[index, tn, tk].T)
+        product = acc.to(torch.bfloat16)
+        panels = product.reshape(tm.block_size, tn.block_size // 16, 2, 8)
+        x, y = hl.split(panels.permute(0, 1, 3, 2))
+        x = x.reshape(tm.block_size, tn.block_size // 2)
+        y = y.reshape(tm.block_size, tn.block_size // 2)
+        cols = tn.begin // 2 + hl.arange(tn.block_size // 2)
+        hl.store(
+            out,
+            [rows[:, None], cols],
+            gate(x.float(), y.float(), "swiglu").to(torch.bfloat16),
+            extra_mask=active[:, None],
+        )
+        if form == "every row gates":
+            # No mask of a group's rows: nothing the launch reads says which
+            # rows the worklist stores.
+            hl.store(buffer, [saved + rows[:, None] * width + cols], x)
+            hl.store(buffer, [saved + rows[:, None] * width + (cols + width // 2)], y)
+        else:
+            hl.store(
+                buffer,
+                [saved + rows[:, None] * width + cols],
+                x,
+                extra_mask=active[:, None],
+            )
+            hl.store(
+                buffer,
+                [saved + rows[:, None] * width + (cols + width // 2)],
+                y,
+                extra_mask=active[:, None],
+            )
+    return out
+
+
+def _gate_save_fn(
+    dense: torch.Tensor,
+    offsets: torch.Tensor,
+    weight: torch.Tensor,
+    buffer: torch.Tensor,
+    field: torch.Tensor,
+) -> torch.Tensor:
+    """The worklist of ``_gather_save_gate_fn`` in a launch of its own, over
+    rows its caller wrote: what the source's order leaves in ``buffer`` once
+    the mover's rows lie there."""
+    out = torch.empty(
+        (dense.size(0), weight.size(1) // 2), dtype=dense.dtype, device=dense.device
+    )
+    groups, width, features = weight.shape
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for group, tm, tn in hl.tile(
+        [groups, dense.size(0), width], block_size=[1, bm, bn]
+    ):
+        index = group.index.sum()
+        start = offsets[index]
+        size = offsets[index + 1] - start
+        rows = start + tm.index
+        active = tm.index < size
+        saved = (field[0] // 16) * 8
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(features, block_size=bk):
+            x = hl.load(dense, [rows, tk], extra_mask=active[:, None])
+            acc = torch.addmm(acc, x, weight[index, tn, tk].T)
+        product = acc.to(torch.bfloat16)
+        panels = product.reshape(tm.block_size, tn.block_size // 16, 2, 8)
+        x, y = hl.split(panels.permute(0, 1, 3, 2))
+        x = x.reshape(tm.block_size, tn.block_size // 2)
+        y = y.reshape(tm.block_size, tn.block_size // 2)
+        cols = tn.begin // 2 + hl.arange(tn.block_size // 2)
+        hl.store(
+            out,
+            [rows[:, None], cols],
+            gate(x.float(), y.float(), "swiglu").to(torch.bfloat16),
+            extra_mask=active[:, None],
+        )
+        hl.store(
+            buffer,
+            [saved + rows[:, None] * width + cols],
+            x,
+            extra_mask=active[:, None],
+        )
+        hl.store(
+            buffer,
+            [saved + rows[:, None] * width + (cols + width // 2)],
+            y,
             extra_mask=active[:, None],
         )
     return out
@@ -1272,6 +1463,34 @@ def _args(
     )
 
 
+def _save_gate_args(form: str = "idiom") -> tuple[object, ...]:
+    """``_gather_save_gate_fn``'s: a buffer that holds the mover's rows and
+    the worklist's side by side, and the two integers that place them."""
+    dense, template, ptrs, offsets, weight = _args((SAVE_ROWS, FEATURES, GROUPS, WIDTH))
+    return (
+        dense,
+        template,
+        ptrs,
+        offsets,
+        weight,
+        torch.empty(SAVE_ELEMENTS, dtype=torch.bfloat16),
+        # The mover's base; of 32 bits, the idiom's product is one of 32.
+        torch.zeros(
+            1,
+            dtype=torch.int32
+            if form
+            in (
+                "base of 32 bits",
+                "base of 32 bits, rows of 64",
+                "divisor past 32 bits",
+            )
+            else torch.int64,
+        ),
+        torch.zeros(2, dtype=torch.int64),
+        form,
+    )
+
+
 def _slab_args() -> tuple[torch.Tensor, ...]:
     """``_slab_gather_project_fn``'s: the rows are four planes."""
     dense, template, ptrs, offsets, weight = _args()
@@ -1747,6 +1966,29 @@ def test_a_search_takes_an_alias_guard_only_where_it_is_told() -> None:
     assert state is not None and not state.facts.addresses
     assert plain.cross_loop_pipeline is not None
     assert plain.cross_loop_pipeline.search_choices is None
+    # Two roots' windows of one tensor have the guard without an address
+    # (the mover's rows come from a tensor): a search is told there too.
+    for overrides, unsearched in (
+        ({}, True),
+        ({"cross_loop_pipeline": "companion"}, False),
+    ):
+        kernel = helion.kernel(
+            _gather_save_gate_fn,
+            backend="cute",
+            static_shapes=True,
+            index_dtype=torch.int32,
+            autotune_config_overrides=overrides,
+        )
+        spec = _bind(kernel, _save_gate_args("rows of a tensor")).config_spec
+        state = companion_state_of(spec)
+        assert state is not None and state.roots is not None
+        assert state.facts.windows and not state.facts.addresses
+        assert state.unsearched is unsearched
+        assert spec.cross_loop_pipeline is not None
+        assert spec.cross_loop_pipeline.choices == ("barrier", "companion")
+        if unsearched:
+            assert spec.cross_loop_pipeline.search_choices == ("barrier",)
+            assert CONFIGS_KEY not in spec._flat_fields()
 
 
 @cpu_render
@@ -3785,6 +4027,341 @@ def test_worklist_waits_for_the_rows_of_one_producer() -> None:
 
 
 @cpu_render
+def test_a_block_scaled_consumer_takes_no_windows() -> None:
+    """A launch whose roots store windows of one tensor is a launch with the
+    alias guard, whose barriers the grid of a batched block-scaled
+    contraction does not keep: such a consumer refuses facts with windows,
+    as it refuses those with address tables."""
+    operands = gathered_mxfp8_operands("cpu", e=3, m=137, k=512, columns=128)
+    state = companion_state_of(_bind(gathered_mxfp8, operands[:-1]).config_spec)
+    assert state is not None and state.roots is not None and state.declined is None
+    assert block_scaled_refusal(state.facts) is None
+    windows = dataclasses.replace(state.facts, windows=(_window_facts(_WINDOWS[0]),))
+    refusal = block_scaled_refusal(windows)
+    assert refusal is not None and "store windows of one tensor" in refusal
+
+
+@cpu_render
+def test_no_root_stores_into_the_memory_of_a_window_integer() -> None:
+    """The guard reads the integers that place and bound the windows ahead
+    of every root.  A root that stores into the memory of one, under another
+    tensor, could move its window behind the guard: the storage facts are
+    asked for each table against every root's stores, those of the root
+    that loads it too.  The mover's base inside the storage of the rows it
+    writes keeps the barrier."""
+    dense, template, ptrs, offsets, weight, buffer, _base, field, form = (
+        _save_gate_args()
+    )
+    held = torch.empty(2 * SAVE_ROWS * FEATURES, dtype=torch.uint8)
+    rows = held.view(torch.bfloat16).view(SAVE_ROWS, FEATURES)
+    base = held[:8].view(torch.int64)
+    assert base.untyped_storage()._cdata == rows.untyped_storage()._cdata
+    refused = _bind(
+        _kernel(_gather_save_gate_fn),
+        (rows, template, ptrs, offsets, weight, buffer, base, field, form),
+    )
+    assert companion_state_of(refused.config_spec) is None
+    fragment = refused.config_spec.cross_loop_pipeline
+    assert fragment is None or "companion" not in fragment.choices
+
+
+@cpu_render
+@pytest.mark.parametrize(
+    "form",
+    [
+        "placed by the row",
+        "read back",
+        "moved base",
+        "base of 32 bits",
+        "row of 32 bits",
+        "column of 32 bits",
+        "divisor past 32 bits",
+        "rows past 64 bits",
+        "every row gates",
+    ],
+)
+def test_windows_the_launch_cannot_compare_keep_the_barrier(form: str) -> None:
+    """Two roots that store into one flat tensor keep their loops apart
+    where the launch could not tell their rows apart: a base that is no
+    value of the launch, a tensor a root reads back, or a base a root
+    stores.  The launch compares in 64 bits: a mover that places its rows by
+    a product of 32 bits (a base of 32 bits makes the idiom's product one),
+    or adds a column of 32 bits to their place, stores where that wraps to,
+    which is not where the launch would look; a divisor the base's integers
+    do not hold is another number in the mover's division than in the
+    launch's; and rows whose ends 64 bits do not hold are none it could
+    compare.  A worklist whose stores no group's row count masks may store
+    rows ahead of its window or behind it, and nothing the launch reads
+    says so."""
+    refused = _bind(_kernel(_gather_save_gate_fn), _save_gate_args(form))
+    assert companion_state_of(refused.config_spec) is None
+    fragment = refused.config_spec.cross_loop_pipeline
+    assert fragment is None or "companion" not in fragment.choices
+
+
+@cpu_render
+def test_an_axis_without_an_extent_names_no_windows() -> None:
+    """A block size that is used over two extents leaves its task axes none
+    (``TaskAxis.extent`` is None).  The analysis runs for every kernel when
+    its heuristics are registered: it finds no windows there, and no
+    producer over such a row axis, and it does not fail the bind."""
+    bound = _bind(_kernel(_gather_save_gate_fn), _save_gate_args())
+    env, host = bound.env, bound.host_function
+    graph = host.device_ir.tile_dependency_graph
+    families = graph.task_families
+    with companion_pipeline.entered(env), host:
+        found = companion_pipeline.analyze_companion_roots(env, host)
+        assert found is not None and found.windows
+        # The mover's columns, its rows, and the worklist's rows.
+        for root, at in ((0, 1), (0, 0), (1, 1)):
+            axes = list(families[root].axes)
+            axes[at] = dataclasses.replace(axes[at], extent=None)
+            changed = list(families)
+            changed[root] = dataclasses.replace(families[root], axes=tuple(axes))
+            other = dataclasses.replace(graph, task_families=type(families)(changed))
+            with patch.object(host.device_ir, "tile_dependency_graph", other):
+                found = companion_pipeline.analyze_companion_roots(env, host)
+            assert found is None or not found.windows, (root, at)
+
+
+@cpu_render
+def test_a_base_of_32_bits_places_rows_of_64_bits() -> None:
+    """The base may be an integer of 32 bits where the place is one of 64:
+    its quotient by a divisor it holds cannot wrap, and the launch reads the
+    base as the mover does, four bytes of it."""
+    bound = _bind(
+        _kernel(_gather_save_gate_fn), _save_gate_args("base of 32 bits, rows of 64")
+    )
+    state = companion_state_of(bound.config_spec)
+    assert state is not None and state.declined is None
+    (pair,) = state.facts.windows
+    assert pair.mover == CompanionWindowBase("byte_offset", 0, 2, 1, 4)
+
+
+def test_a_rows_expression_is_walked_once() -> None:
+    """The analysis follows the expression of a worklist's row to the tiles
+    it is computed from, each value once: sixty sums deep, every sum of the
+    last one twice, the walk ends at once and names the tile once.  A value
+    the worklist loads (a group's first row) is no tile's."""
+    graph = torch.fx.Graph()
+    tile = graph.call_function(tile_ops.tile_index, (graph.placeholder("tile"),))
+    loaded = graph.call_function(
+        memory_ops.load, (graph.placeholder("offsets"), [tile], None, None)
+    )
+    value = graph.call_function(operator.add, (loaded, tile))
+    for _ in range(60):
+        value = graph.call_function(operator.add, (value, value))
+    assert companion_pipeline._row_tiles(value) == [tile]
+    assert companion_pipeline._row_tiles(loaded) == []
+
+
+@cpu_render
+def test_two_roots_store_windows_of_one_flat_tensor() -> None:
+    """A mover saves its rows into a flat tensor the worklist also stores
+    rows of, each from a base the launch reads, and neither loads it.  The
+    loops share the launch: the stores need no order where the windows lie
+    apart, and the launch's guard compares the two bases before any root
+    stores.
+
+    A window is the rows its root can store.  Every store of the mover is
+    masked by the layout's last offset and every row of the worklist lies
+    below an offset of its layout, so the guard reads the offsets too: a
+    buffer laid out for the rows of the call takes both loops."""
+    # Kernels outside this repository read the markers by module and name.
+    assert vars(companion_pipeline)["COMPANION_WINDOWS_ABI"] == 1
+    assert vars(companion_pipeline)["COMPANION_LIVE_WINDOWS_ABI"] == 1
+    bound = _bind(_kernel(_gather_save_gate_fn), _save_gate_args())
+    state = companion_state_of(bound.config_spec)
+    assert state is not None and state.roots is not None and state.declined is None
+    facts = state.facts
+    # The worklist waits for the rows of ``dense`` alone: the buffer is no
+    # tensor it reads of the mover.
+    assert [producer.shared for producer in facts.producers] == [
+        (CompanionShared("dense", by_row=True),)
+    ]
+    pair = CompanionWindows(
+        name="buffer",
+        elements=SAVE_ELEMENTS,
+        producer=0,
+        # A row a task from element ``byte_offset[0] // 2`` on, to the end
+        # of the last row's columns; the tasks below ``offsets[4]`` store.
+        mover=CompanionWindowBase("byte_offset", 0, 2, 1, 8),
+        mover_elements=SAVE_ROWS * FEATURES,
+        mover_rows=SAVE_ROWS,
+        mover_pitch=FEATURES,
+        mover_live=CompanionWindowRows("offsets", GROUPS, 1, 8),
+        # A row of ``WIDTH`` elements for every row of the worklist, from
+        # element ``(field[0] // 16) * 8`` on; a group's rows end below an
+        # offset of the layout.
+        worklist=CompanionWindowBase("field", 0, 16, 8, 8),
+        worklist_elements=SAVE_ROWS * WIDTH,
+        worklist_rows=SAVE_ROWS,
+        worklist_pitch=WIDTH,
+        worklist_live=CompanionWindowRows("offsets", 0, GROUPS + 1, 8),
+    )
+    assert facts.windows == (pair,)
+    # The host's answer for a buffer laid out for the rows of a call: the
+    # worklist's rows right behind the mover's.  With every row it holds
+    # both; with 480 rows of 768 the worklist's field lies inside the rows
+    # the mover could store, and apart from the rows it can.
+    behind = 2 * 480 * FEATURES
+    assert pair.apart(0, 2 * SAVE_ROWS * FEATURES)
+    assert not pair.apart(0, behind)
+    assert not pair.apart(0, behind, mover_limit=SAVE_ROWS, worklist_end=SAVE_ROWS)
+    assert pair.apart(0, behind, mover_limit=480, worklist_end=480)
+    assert not pair.apart(0, behind - 16, mover_limit=480, worklist_end=480)
+    # The other order, and rows past the buffer's end.
+    assert pair.apart(2 * 480 * WIDTH, 0, mover_limit=480, worklist_end=480)
+    assert not pair.apart(2 * 480 * WIDTH - 2, 0, mover_limit=480, worklist_end=480)
+    last = 2 * (SAVE_ELEMENTS - 480 * WIDTH)
+    assert pair.apart(0, last, mover_limit=0, worklist_end=480)
+    assert not pair.apart(0, last + 16, mover_limit=0, worklist_end=480)
+    # A root that stores no row meets nothing; a limit outside the mover's
+    # tasks reads as none and as all of them.
+    assert pair.apart(0, 0, mover_limit=0, worklist_end=SAVE_ROWS)
+    assert pair.apart(0, 0, mover_limit=SAVE_ROWS, worklist_end=0)
+    assert pair.apart(0, 0, mover_limit=-3, worklist_end=SAVE_ROWS)
+    assert not pair.apart(0, behind, mover_limit=SAVE_ROWS + 9, worklist_end=480)
+    assert not pair.apart(-2, 0, mover_limit=0, worklist_end=0)
+    # An offset past the worklist's rows, or a negative one, is a group with
+    # rows outside the window: no layout of the buffer holds both loops.
+    apart = 2 * SAVE_ROWS * FEATURES
+    assert pair.apart(0, apart, mover_limit=480, worklist_end=SAVE_ROWS)
+    assert not pair.apart(0, apart, mover_limit=480, worklist_end=SAVE_ROWS + 1)
+    assert not pair.apart(
+        0, apart, mover_limit=480, worklist_end=480, worklist_begin=-16
+    )
+    # An address the mover reads at may name the buffer, which the worklist
+    # stores: the tables stand beside the windows.
+    (table,) = facts.addresses
+    assert table.stored == ((1, "buffer", 2 * SAVE_ELEMENTS),)
+    # A save without the mask: every task may store, whatever the layout
+    # says, and the launch compares all of the mover's rows.
+    unmasked = _bind(_kernel(_gather_save_gate_fn), _save_gate_args("every task saves"))
+    other = companion_state_of(unmasked.config_spec)
+    assert other is not None and other.declined is None
+    assert other.facts.windows == (dataclasses.replace(pair, mover_live=None),)
+    (every,) = other.facts.windows
+    assert not every.apart(0, behind, mover_limit=480, worklist_end=480)
+    assert every.apart(0, 2 * SAVE_ROWS * FEATURES, mover_limit=480, worklist_end=480)
+
+    consumer = CONSUMER_MN_GROUPS | {
+        "tcgen05_grouped_worklist_mma_n": 192,
+        "tcgen05_ab_stages": 8,
+    }
+    code = bound.to_code(_config(consumer=consumer))
+    assert "'guard': ['ptrs'], 'windows': ['buffer']" in code
+    (joined,) = stage_sources(code)
+    body = ast.unparse(_kernel_def(joined))
+    # The mover's launch arguments are offsets, byte_offset, ptrs, dense,
+    # buffer; the field is the worklist's.
+    w = "companion_guard_window_0"
+    saved = (
+        f"{w}_saved = cute.arch.load(cute.make_ptr(cutlass.Int64, "
+        "cutlass.Int64(companion_arg_1.iterator.toint()) + cutlass.Int64(0), "
+        "cute.AddressSpace.gmem), cutlass.Int64)"
+    )
+    field = (
+        f"{w}_field = cute.arch.load(cute.make_ptr(cutlass.Int64, "
+        "cutlass.Int64(field.iterator.toint()) + cutlass.Int64(0), "
+        "cute.AddressSpace.gmem), cutlass.Int64)"
+    )
+    assert saved in body and field in body
+    assert f"{w}_save = max({w}_saved, cutlass.Int64(0)) // cutlass.Int64(2)" in body
+    # A field of any size is cut to the unit behind the buffer's last.
+    assert (
+        f"{w}_rows = min(max({w}_field, cutlass.Int64(0)) // cutlass.Int64(16), "
+        f"cutlass.Int64({SAVE_ELEMENTS // 8 + 1})) * cutlass.Int64(8)" in body
+    )
+    # The mover's tasks below the layout's last offset store: its elements
+    # end with the last of them.
+    limit = (
+        "cute.arch.load(cute.make_ptr(cutlass.Int64, "
+        f"cutlass.Int64(companion_arg_0.iterator.toint()) + cutlass.Int64({8 * GROUPS}), "
+        "cute.AddressSpace.gmem), cutlass.Int64)"
+    )
+    assert (
+        f"{w}_tasks = min(max({limit}, cutlass.Int64(0)), cutlass.Int64({SAVE_ROWS}))"
+        in body
+    )
+    assert (
+        f"{w}_kept = min({w}_tasks, cutlass.Int64(1)) * max({w}_tasks * "
+        f"cutlass.Int64({FEATURES}) - cutlass.Int64(0), cutlass.Int64(0))" in body
+    )
+    # The worklist's rows end below the largest offset of its layout: the
+    # lanes share the offsets, each checks the window of its own.
+    assert (
+        f"for {w}_turn in range(cutlass.Int32((cutlass.Int64({GROUPS + 1}) + "
+        "companion_guard_slots - cutlass.Int64(1)) // companion_guard_slots)):" in body
+    )
+    assert (
+        f"{w}_end = cute.arch.load(cute.make_ptr(cutlass.Int64, "
+        "cutlass.Int64(offsets.iterator.toint()) + cutlass.Int64(0) + "
+        f"min({w}_entry, cutlass.Int64({GROUPS})) * cutlass.Int64(8), "
+        "cute.AddressSpace.gmem), cutlass.Int64)" in body
+    )
+    assert (
+        f"{w}_taken = min(max({w}_end, cutlass.Int64(0)), cutlass.Int64({SAVE_ROWS})) * "
+        f"cutlass.Int64({WIDTH})" in body
+    )
+    # The rows the mover can store end inside the buffer, or the launch
+    # keeps the order of the source: the mover's store places them in the
+    # kernel's index type, which holds the buffer's elements, and an Int32
+    # one wraps past them.
+    # So it does for a negative field, which names no window of the buffer.
+    assert (
+        f"companion_guard_hit = companion_guard_hit | ({w}_saved < cutlass.Int64(0)) | "
+        f"({w}_field < cutlass.Int64(0)) | "
+        f"({w}_kept > cutlass.Int64(0)) & ({w}_save > cutlass.Int64({SAVE_ELEMENTS}) "
+        f"- {w}_kept)" in body
+    )
+    # The worklist's rows end inside the buffer, or it stores only what lies
+    # inside of them.  The comparisons are of differences, which 64 bits
+    # hold whatever the two integers are.
+    assert f"{w}_moved = {w}_rows > cutlass.Int64({SAVE_ELEMENTS}) - {w}_taken" in body
+    # An offset of the layout that is negative or past the worklist's rows
+    # gives a group rows outside the window.
+    assert (
+        f"{w}_outside = ({w}_end < cutlass.Int64(0)) | "
+        f"({w}_end > cutlass.Int64({SAVE_ROWS}))" in body
+    )
+    assert f"& ({w}_outside | {w}_moved | {w}_meet)" in body
+    assert (
+        f"{w}_meet = ({w}_kept > cutlass.Int64(0)) & ({w}_taken > cutlass.Int64(0)) & "
+        f"({w}_save - {w}_rows < {w}_taken) & ({w}_rows - {w}_save < {w}_kept)" in body
+    )
+    # The check stands with the tables' ahead of the first claim, and the
+    # TMA warp at the guard's gate ahead of its tiles.
+    order = [
+        body.index(marker)
+        for marker in (
+            "companion_wait_guard_open = cute.arch.vote_all_sync(",
+            "companion_wait_first = ",
+            "companion_guard_at = ",
+            f"{w}_meet = ",
+            "companion_guard_found = ",
+            "if companion_guard_aliased:",
+            "companion_ticket = cutlass.Int32(0)",
+        )
+    ]
+    assert order == sorted(order)
+    # The worklist in a launch of its own, which the device test compares
+    # with, compiles under the root's config and stores the same two windows.
+    dense, _template, _ptrs, offsets, weight, buffer, _saved, field, _form = (
+        _save_gate_args()
+    )
+    alone = _bind(_kernel(_gate_save_fn), (dense, offsets, weight, buffer, field))
+    assert companion_state_of(alone.config_spec) is None
+    worklist = ast.unparse(ast.parse(alone.to_code(helion.Config.from_dict(consumer))))
+    stores = [
+        line.strip()
+        for line in body.splitlines()
+        if "buffer" in line and "companion_" not in line
+    ]
+    assert stores and all(line in worklist for line in stores)
+
+
+@cpu_render
 def test_roots_that_cannot_share_a_launch_are_refused() -> None:
     bound = _bind(_gather_project, _args())
     # Four warps per task.
@@ -4432,20 +5009,22 @@ def _model_launch(
     kept: bool,
     tiles: list[tuple[int, int]],
     guard: tuple[companion_device.AddressTable, ...] = (),
+    windows: tuple[companion_device.GuardWindows, ...] = (),
     ordered: bool = False,
     idle: bool = False,
 ) -> list[int]:
     """One launch of ``companion_device``'s lines on ``launches``: every CTA
     counts its arrival, then runs a consumer warp over its share of ``tiles``
     and ``warps`` companion warps, in the schedule's order.  A consumer
-    checks behind each wait that its tile's rows are written.  With a ``guard`` the launch has the alias guard of those
-    address tables; ``ordered`` says that it must run the source order: a
-    consumer then checks behind each wait that every task has run.  ``idle``
-    says that the producers tell where their idle tasks end
-    (``launches.idle_end``).  Returns the count words as the roles leave
+    checks behind each wait that its tile's rows are written.  With a
+    ``guard`` (address tables) or ``windows`` (of a flat tensor two roots
+    store) the launch has the alias guard; ``ordered`` says that it must run
+    the source order: a consumer then checks behind each wait that every task
+    has run.  ``idle`` says that the producers tell where their idle tasks
+    end (``launches.idle_end``).  Returns the count words as the roles leave
     them."""
     tasks, ctas = launches.tasks, launches.ctas
-    stages = launches.producers if guard else 0
+    stages = launches.producers if guard or windows else 0
     role = companion_device.companion_lines(
         first_warp=1,
         warps=warps,
@@ -4454,6 +5033,7 @@ def _model_launch(
         producers=[[] for _ in range(launches.producers)],
         dependent=False,
         guard=guard,
+        windows=windows,
         idle=idle,
     )
     if kept:
@@ -4464,7 +5044,7 @@ def _model_launch(
             warps=warps,
             guard=stages,
         )
-    elif guard:
+    elif stages:
         setup = companion_device.gate_lines(
             warps=warps, producers=stages, dependent=False
         )
@@ -4828,6 +5408,657 @@ def test_alias_guard_finds_the_addresses_that_reach_a_store(
         assert launches.word(companion_device.ALIAS_WORD, model_int64) == (
             launch + 1 if inside else 0
         )
+
+
+# Where the modelled launches keep the two integers that place the windows
+# of a flat tensor of 1,000 elements: a producer's 100 elements from element
+# ``saved // 2`` on, a worklist's 300 from element ``(field // 16) * 8`` on.
+_SAVED_AT, _FIELD_AT = 1 << 14, (1 << 14) + 8
+_WINDOWS = (
+    companion_device.GuardWindows(
+        mover=companion_device.GuardBase(
+            address=f"cutlass.Int64({_SAVED_AT})", itemsize=8, divisor=2, scale=1
+        ),
+        mover_elements=100,
+        worklist=companion_device.GuardBase(
+            address=f"cutlass.Int64({_FIELD_AT})", itemsize=8, divisor=16, scale=8
+        ),
+        worklist_elements=300,
+        elements=1000,
+    ),
+)
+# (the producer's integer, the worklist's, whether the windows lie apart).
+_PLACES = [
+    # The worklist's rows first, the producer's from their end on: at the
+    # element behind them (also from an odd byte), and one element into them.
+    (600, 0, True),
+    (601, 0, True),
+    (599, 0, False),
+    # The producer's rows first: the worklist's base is whole units of eight
+    # elements, behind the producer's end or inside its rows.
+    (0, 208, True),
+    (0, 223, True),
+    (0, 207, False),
+    (0, 0, False),
+    # A field whose rows end inside the tensor, and one a unit further:
+    # the worklist stores only what lies inside the tensor of those rows.
+    (0, 1400, True),
+    (0, 1416, False),
+    (1900, 1416, False),
+    # A negative field names no window of the tensor: the launch keeps the
+    # order of the source.
+    (600, -5, False),
+    (0, -5, False),
+    # A negative integer of the producer names no rows of the tensor.
+    (-2, 1400, False),
+    # Rows of the producer's end inside the tensor (the last base, also from
+    # an odd byte) or the launch keeps the order of the source: past the end
+    # the index type of the producer's store says where they land, if anywhere.
+    (1800, 0, True),
+    (1801, 0, True),
+    (1802, 0, False),
+    (4000, 0, False),
+    # Integers of any size: a field far past the tensor's end names no
+    # window of it; a base of the producer's there is one whose rows an
+    # index of 32 bits stores from element 0 on (2**32 elements), or anywhere.
+    (0, (1 << 63) - 8, False),
+    (1 << 33, 0, False),
+    ((1 << 63) - 1, 0, False),
+]
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_alias_guard_tells_the_windows_of_two_roots_apart(kept: bool) -> None:
+    """Two roots store rows of one flat tensor, each from a base the launch
+    reads.  Under random schedules, over launches that share a state: where
+    the windows lie apart the launch runs as an unguarded one; where they
+    meet, where the worklist's field is negative or its rows are not where
+    the field says, or where the producer's base is negative or its rows end
+    past the tensor, it runs every task of the producers ahead of the
+    consumers' first tiles, the order of the source."""
+    ctas, warps, tasks, chunk, producers = 2, 2, 96, 4, 2
+    tiles = [(0, 32), (32, 96)]
+    launches = Launches(ctas=ctas, tasks=tasks, chunk=chunk, producers=producers)
+    schedule = random.Random(f"windows {kept}")
+    # The facts these device records come from answer the same on the host.
+    (pair,) = _WINDOWS
+    facts = CompanionWindows(
+        name="buffer",
+        elements=pair.elements,
+        producer=0,
+        mover=CompanionWindowBase("saved", 0, pair.mover.divisor, pair.mover.scale, 8),
+        mover_elements=pair.mover_elements,
+        mover_rows=10,
+        mover_pitch=10,
+        mover_live=None,
+        worklist=CompanionWindowBase(
+            "field", 0, pair.worklist.divisor, pair.worklist.scale, 8
+        ),
+        worklist_elements=pair.worklist_elements,
+        worklist_rows=30,
+        worklist_pitch=10,
+        worklist_live=None,
+    )
+    found = 0
+    for launch, (saved, field, apart) in enumerate(_PLACES):
+        assert facts.apart(saved, field) is apart, (saved, field)
+        # Roots that say nothing of their rows: a count changes no answer.
+        assert facts.apart(saved, field, 0, 0) is apart, (saved, field)
+        launches.next_launch()
+        launches.outside[_SAVED_AT] = saved
+        launches.outside[_FIELD_AT] = field
+        _model_launch(
+            launches,
+            schedule,
+            chunk=chunk,
+            warps=warps,
+            kept=kept,
+            tiles=tiles,
+            windows=_WINDOWS,
+            ordered=not apart,
+        )
+        ran = [producer for producer, _row in launches.order]
+        if apart:
+            # The producers take turns row by row.
+            assert ran != sorted(ran), (saved, field)
+        else:
+            found = launch + 1
+            assert ran == sorted(ran), (saved, field)
+        assert launches.word(companion_device.ALIAS_WORD, model_int64) == found
+        assert launches.word(companion_device.GUARD_WORD, model_int64) == (
+            (launch + 1) * ctas * warps * (1 + producers)
+        )
+
+
+def test_alias_guard_checks_windows_beside_address_tables() -> None:
+    """A launch with address tables and windows runs the source order where
+    either finds what another root stores, and reads a base of 32 bits as
+    it reads one of 64."""
+    ctas, warps, tasks, chunk = 2, 1, 8, 4
+    launches = Launches(ctas=ctas, tasks=tasks, chunk=chunk)
+    schedule = random.Random("windows and tables")
+    cases = [
+        # (an address inside the stored bytes or none, the producer's
+        # integer, whether the launch keeps the order of the source)
+        (None, 600, False),
+        (_STORED + 40, 600, True),
+        (None, 0, True),
+        (_STORED + 40, 0, True),
+    ]
+    found = 0
+    for launch, (address, saved, aliased) in enumerate(cases):
+        launches.next_launch()
+        _fill_table(launches, {} if address is None else {3: address})
+        launches.outside[_SAVED_AT] = saved
+        launches.outside[_FIELD_AT] = 0
+        _model_launch(
+            launches,
+            schedule,
+            chunk=chunk,
+            warps=warps,
+            kept=True,
+            tiles=[(0, 8)],
+            guard=_GUARD,
+            windows=_WINDOWS,
+            ordered=aliased,
+        )
+        found = launch + 1 if aliased else found
+        assert launches.word(companion_device.ALIAS_WORD, model_int64) == found
+    narrow = dataclasses.replace(
+        _WINDOWS[0], mover=dataclasses.replace(_WINDOWS[0].mover, itemsize=4)
+    )
+    lines = companion_device.companion_lines(
+        first_warp=1,
+        warps=1,
+        chunk=4,
+        tasks=8,
+        producers=[[]],
+        dependent=False,
+        windows=(narrow,),
+    )
+    (read,) = [line for line in lines if "companion_guard_window_0_saved = " in line]
+    assert read.strip() == (
+        "companion_guard_window_0_saved = cutlass.Int64(cute.arch.load("
+        f"cute.make_ptr(cutlass.Int32, cutlass.Int64({_SAVED_AT}), "
+        "cute.AddressSpace.gmem), cutlass.Int32))"
+    )
+
+
+# The modelled launches whose roots say which rows they can store: the
+# producer's ten tasks, a row of one element every eleven, below the integer
+# at ``_LIMIT_AT``; the worklist's thirty rows of ten elements below the
+# largest of the layout's integers from ``_LAYOUT_AT`` on.
+_LIMIT_AT, _LAYOUT_AT = (1 << 14) + 16, (1 << 14) + 64
+
+
+def _live_windows(entries: int) -> companion_device.GuardWindows:
+    return dataclasses.replace(
+        _WINDOWS[0],
+        mover_rows=10,
+        mover_pitch=11,
+        mover_live=companion_device.GuardRows(
+            address=f"cutlass.Int64({_LIMIT_AT})", itemsize=8, count=1
+        ),
+        worklist_rows=30,
+        worklist_pitch=10,
+        worklist_live=companion_device.GuardRows(
+            address=f"cutlass.Int64({_LAYOUT_AT})", itemsize=8, count=entries
+        ),
+    )
+
+
+# (the producer's base, the worklist's, the producer's row limit, the
+# worklist's layout, whether the rows the two can store lie apart).
+_LIVE_PLACES = [
+    # Every row: the windows of ``_PLACES``.
+    (600, 0, 10, [0, 5, 12, 30, 30, 30], True),
+    (599, 0, 10, [0, 5, 12, 30, 30, 30], False),
+    (0, 80, 10, [0, 5, 12, 30, 30, 30], False),
+    # Four tasks store 34 elements, twelve rows 120: the worklist's base
+    # inside the producer's ten rows, behind the four and inside them.
+    (0, 80, 4, [0, 5, 12, 12, 12, 12], True),
+    (0, 64, 4, [0, 5, 12, 12, 12, 12], False),
+    # The producer's rows behind the worklist's twelve, and one element in.
+    (240, 0, 4, [0, 5, 12, 12, 12, 12], True),
+    (238, 0, 4, [0, 5, 12, 12, 12, 12], False),
+    # The layout's largest integer decides, wherever it stands.
+    (0, 80, 4, [0, 20, 7, 3, 0, 1], True),
+    (0, 80, 10, [0, 20, 7, 3, 0, 1], False),
+    (400, 0, 10, [0, 20, 7, 3, 0, 1], True),
+    (398, 0, 10, [0, 20, 7, 3, 0, 1], False),
+    # A root that stores no row meets nothing: no task below a limit of zero
+    # or less, no row below a layout of zeros.
+    (0, 0, 0, [0, 5, 12, 30, 30, 30], True),
+    (0, 0, -7, [0, 5, 12, 30, 30, 30], True),
+    (0, 0, 10, [0, 0, 0, 0, 0, 0], True),
+    # A negative integer of the layout gives a group rows ahead of row 0
+    # (here rows -4 to -1 of the group that starts there), which lie ahead
+    # of the window: the order of the source, wherever the producer's rows
+    # are, and for a producer that stores none.
+    (0, 0, 10, [0, 0, 0, -4, 0, 0], False),
+    (0, 208, 10, [-4, 5, 12, 30, 30, 30], False),
+    (0, 0, 0, [-4, 5, 12, 30, 30, 30], False),
+    # So does one past the worklist's thirty rows: rows 30 to 39 lie behind
+    # the window, on the producer's rows from element 600 on.
+    (600, 0, 10, [0, 5, 12, 30, 40, 40], False),
+    # Rows the worklist can store end inside the tensor, or it stores only
+    # what lies inside of them: thirty rows from element 704 do not, twelve
+    # do.
+    (0, 1416, 4, [0, 5, 12, 30, 30, 30], False),
+    (0, 1416, 4, [0, 5, 12, 12, 12, 12], True),
+    # A limit past the producer's tasks reads as all of them; an integer of
+    # the layout past the worklist's rows is rows behind the window.
+    (0, 80, 99, [0, 5, 12, 12, 12, 12], False),
+    (0, 80, 4, [0, 99, 12, 12, 12, 12], False),
+    (0, 1416, 4, [0, 99, 12, 12, 12, 12], False),
+    # A negative base of the producer names no rows of the tensor.
+    (-2, 1400, 0, [0, 0, 0, 0, 0, 0], False),
+    # The rows the producer can store end inside the tensor (four tasks' 34
+    # elements from element 966) or the launch keeps the order of the source,
+    # also for a base whose rows an index of 32 bits wraps to element 0; a
+    # producer that stores no row has none past the end.
+    (1932, 0, 4, [0, 5, 12, 12, 12, 12], True),
+    (1934, 0, 4, [0, 5, 12, 12, 12, 12], False),
+    (1 << 33, 0, 4, [0, 5, 12, 12, 12, 12], False),
+    (1 << 33, 0, 0, [0, 5, 12, 12, 12, 12], True),
+    # A field of any size is rows past the tensor's end, whatever the layout.
+    (0, (1 << 63) - 8, 4, [1, 5, 12, 12, 12, 12], False),
+]
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_alias_guard_compares_the_rows_two_roots_can_store(kept: bool) -> None:
+    """Where every store of a root is masked by a row count the launch
+    reads, the windows the guard compares are the rows the roots can store:
+    the producer's tasks below its limit, the worklist's rows below the
+    largest integer of its layout.  Under random schedules, over launches
+    that share a state, the launch keeps the order of the source exactly
+    where the facts' answer on the host says the two meet."""
+    ctas, warps, tasks, chunk, producers = 2, 2, 96, 4, 2
+    tiles = [(0, 32), (32, 96)]
+    launches = Launches(ctas=ctas, tasks=tasks, chunk=chunk, producers=producers)
+    schedule = random.Random(f"live windows {kept}")
+    pair = _live_windows(6)
+    facts = CompanionWindows(
+        name="buffer",
+        elements=pair.elements,
+        producer=0,
+        mover=CompanionWindowBase("saved", 0, pair.mover.divisor, pair.mover.scale, 8),
+        mover_elements=pair.mover_elements,
+        mover_rows=pair.mover_rows,
+        mover_pitch=pair.mover_pitch,
+        mover_live=CompanionWindowRows("limit", 0, 1, 8),
+        worklist=CompanionWindowBase(
+            "field", 0, pair.worklist.divisor, pair.worklist.scale, 8
+        ),
+        worklist_elements=pair.worklist_elements,
+        worklist_rows=pair.worklist_rows,
+        worklist_pitch=pair.worklist_pitch,
+        worklist_live=CompanionWindowRows("layout", 0, 6, 8),
+    )
+    found = 0
+    for launch, (saved, field, limit, layout, apart) in enumerate(_LIVE_PLACES):
+        case = (saved, field, limit, layout)
+        assert facts.apart(saved, field, limit, max(layout), min(layout)) is apart, case
+        launches.next_launch()
+        launches.outside[_SAVED_AT] = saved
+        launches.outside[_FIELD_AT] = field
+        launches.outside[_LIMIT_AT] = limit
+        for entry, value in enumerate(layout):
+            launches.outside[_LAYOUT_AT + 8 * entry] = value
+        _model_launch(
+            launches,
+            schedule,
+            chunk=chunk,
+            warps=warps,
+            kept=kept,
+            tiles=tiles,
+            windows=(pair,),
+            ordered=not apart,
+        )
+        ran = [producer for producer, _row in launches.order]
+        if apart:
+            assert ran != sorted(ran), case
+        else:
+            found = launch + 1
+            assert ran == sorted(ran), case
+        assert launches.word(companion_device.ALIAS_WORD, model_int64) == found
+
+
+def test_alias_guard_shares_a_layout_between_its_lanes() -> None:
+    """A layout with more integers than the launch has companion lanes: a
+    lane reads every thirty-second from its own, and the largest decides
+    wherever it stands.  Integers of 32 bits are read as those of 64, and a
+    pair whose roots say nothing compares every row as before."""
+    ctas, warps, tasks, chunk = 1, 1, 8, 4
+    launches = Launches(ctas=ctas, tasks=tasks, chunk=chunk)
+    schedule = random.Random("layout shares")
+    entries = 70
+    pair = _live_windows(entries)
+    found = 0
+    # The producer's hundred elements from element 50 on.  Three rows of the
+    # worklist end at element 30 and thirty at 300: the two meet where one
+    # integer of the layout is thirty, whichever lane reads it in whichever
+    # of its three turns.
+    for launch, largest in enumerate([None, 69, 37, 0, None]):
+        launches.next_launch()
+        launches.outside[_SAVED_AT] = 100
+        launches.outside[_FIELD_AT] = 0
+        launches.outside[_LIMIT_AT] = 10
+        for entry in range(entries):
+            launches.outside[_LAYOUT_AT + 8 * entry] = 30 if entry == largest else 3
+        aliased = largest is not None
+        _model_launch(
+            launches,
+            schedule,
+            chunk=chunk,
+            warps=warps,
+            kept=True,
+            tiles=[(0, 8)],
+            windows=(pair,),
+            ordered=aliased,
+        )
+        found = launch + 1 if aliased else found
+        assert launches.word(companion_device.ALIAS_WORD, model_int64) == found
+
+    def lines(windows: companion_device.GuardWindows) -> list[str]:
+        return [
+            line.strip()
+            for line in companion_device.companion_lines(
+                first_warp=1,
+                warps=1,
+                chunk=4,
+                tasks=8,
+                producers=[[]],
+                dependent=False,
+                windows=(windows,),
+            )
+        ]
+
+    w = "companion_guard_window_0"
+    narrow = dataclasses.replace(
+        pair,
+        mover_live=dataclasses.replace(pair.mover_live, itemsize=4),
+        worklist_live=dataclasses.replace(pair.worklist_live, itemsize=4),
+    )
+    text = lines(narrow)
+    assert (
+        f"{w}_tasks = min(max(cutlass.Int64(cute.arch.load(cute.make_ptr("
+        f"cutlass.Int32, cutlass.Int64({_LIMIT_AT}), cute.AddressSpace.gmem), "
+        "cutlass.Int32)), cutlass.Int64(0)), cutlass.Int64(10))" in text
+    )
+    assert (
+        f"{w}_kept = min({w}_tasks, cutlass.Int64(1)) * max({w}_tasks * "
+        "cutlass.Int64(11) - cutlass.Int64(10), cutlass.Int64(0))" in text
+    )
+    assert (
+        f"{w}_end = cutlass.Int64(cute.arch.load(cute.make_ptr(cutlass.Int32, "
+        f"cutlass.Int64({_LAYOUT_AT}) + min({w}_entry, cutlass.Int64({entries - 1})) * "
+        "cutlass.Int64(4), cute.AddressSpace.gmem), cutlass.Int32))" in text
+    )
+    # Roots that say nothing: every row, against constants.
+    text = lines(_WINDOWS[0])
+    assert (
+        f"{w}_rows = min(max({w}_field, cutlass.Int64(0)) // cutlass.Int64(16), "
+        "cutlass.Int64(126)) * cutlass.Int64(8)" in text
+    )
+    assert f"{w}_moved = {w}_rows > cutlass.Int64(700)" in text
+    assert (
+        f"{w}_meet = ({w}_save - {w}_rows < cutlass.Int64(300)) & "
+        f"({w}_rows - {w}_save < cutlass.Int64(100))" in text
+    )
+    # The producer's hundred elements end inside the thousand from element
+    # 900 or below.
+    assert (
+        f"companion_guard_hit = companion_guard_hit | ({w}_saved < cutlass.Int64(0)) | "
+        f"({w}_field < cutlass.Int64(0)) | "
+        f"({w}_save > cutlass.Int64(900)) | {w}_moved | {w}_meet" in text
+    )
+    assert not any("_turn in range" in line and w in line for line in text)
+    # One root says: the producer's rows against every row of the worklist.
+    text = lines(dataclasses.replace(pair, worklist_live=None))
+    assert (
+        f"{w}_meet = ({w}_kept > cutlass.Int64(0)) & ({w}_save - {w}_rows < "
+        f"cutlass.Int64(300)) & ({w}_rows - {w}_save < {w}_kept)" in text
+    )
+
+
+def _window_facts(pair: companion_device.GuardWindows) -> CompanionWindows:
+    """The facts whose device record is ``pair``."""
+
+    def rows(live: companion_device.GuardRows | None) -> CompanionWindowRows | None:
+        if live is None:
+            return None
+        return CompanionWindowRows("integers", 0, live.count, live.itemsize)
+
+    return CompanionWindows(
+        name="buffer",
+        elements=pair.elements,
+        producer=0,
+        mover=CompanionWindowBase("saved", 0, pair.mover.divisor, pair.mover.scale, 8),
+        mover_elements=pair.mover_elements,
+        mover_rows=pair.mover_rows,
+        mover_pitch=pair.mover_pitch,
+        mover_live=rows(pair.mover_live),
+        worklist=CompanionWindowBase(
+            "field", 0, pair.worklist.divisor, pair.worklist.scale, 8
+        ),
+        worklist_elements=pair.worklist_elements,
+        worklist_rows=pair.worklist_rows,
+        worklist_pitch=pair.worklist_pitch,
+        worklist_live=rows(pair.worklist_live),
+    )
+
+
+def _window_hit(pair: companion_device.GuardWindows) -> Any:
+    """The guard's check of ``pair`` as one lane computes it on the device,
+    every value an integer of 64 or of 32 bits: a function of the integers
+    the lane reads (by address) that says whether the lane raises the hit,
+    and fails where an operation leaves its bits."""
+    code = compile(
+        "\n".join(companion_device._window_lines(0, pair)), "<window guard>", "exec"
+    )
+
+    def hit(integers: dict[int, int]) -> bool:
+        def load(address: np.int64, dtype: Any) -> Any:
+            return dtype(integers[int(address)])
+
+        names: dict[str, object] = {
+            "cutlass": SimpleNamespace(Int64=np.int64, Int32=np.int32),
+            "cute": SimpleNamespace(
+                arch=SimpleNamespace(load=load),
+                make_ptr=lambda dtype, address, space: address,
+                AddressSpace=SimpleNamespace(gmem=None),
+            ),
+            # One lane that takes every turn at a layout's integers.
+            "companion_guard_hit": np.False_,
+            "companion_guard_slot": np.int64(0),
+            "companion_guard_slots": np.int64(1),
+        }
+        with np.errstate(over="raise"):
+            exec(code, names)
+        return bool(names["companion_guard_hit"])
+
+    return hit
+
+
+def test_alias_guard_compares_windows_inside_64_bits() -> None:
+    """The integers that place and bound two windows may be any 64 bits.
+    The guard's check, computed in 64 bits as on the device, forms no value
+    outside them and answers as the facts do on the host in exact integers:
+    a field near the largest integer is rows past the tensor's end, not a
+    sum that wraps to rows inside it.  A producer whose rows overlap each
+    other (more columns than its pitch) meets nothing where it stores no
+    row."""
+    largest = (1 << 63) - 1
+    (static,) = _WINDOWS
+    # A field in units of its scale, where the largest fields are the
+    # largest rows; one in elements, where its rows are eight times the
+    # field; and a producer whose base counts elements.
+    units = dataclasses.replace(
+        static, worklist=dataclasses.replace(static.worklist, divisor=8)
+    )
+    scaled = dataclasses.replace(
+        _live_windows(2),
+        mover=dataclasses.replace(static.mover, divisor=1),
+        worklist=dataclasses.replace(static.worklist, divisor=1),
+    )
+    # Ten rows of fourteen elements, one every eleven: no task, no element;
+    # one task, its fourteen.
+    wide = dataclasses.replace(_live_windows(2), mover_elements=9 * 11 + 14)
+    assert _window_facts(wide).apart(0, 0, 0, 30)
+    assert not _window_facts(wide).apart(0, 0, 1, 30)
+    assert not _window_facts(wide).apart(0, 16, 1, 30)
+    assert _window_facts(wide).apart(0, 32, 1, 30)
+    # Bases whose rows end past the tensor among them: by one element, and
+    # by 2**32 elements, which an index of 32 bits takes for element 0.
+    bases = [-largest - 1, -2, 0, 160, 1200, 1802, 1 << 33, largest]
+    fields = [-largest - 1, -5, 0, 207, 208, 1400, 1416, largest - 7, largest]
+    counts = [-largest - 1, 0, 4, 30, largest]
+    checked = 0
+    for pair in (static, units, _live_windows(2), scaled, wide):
+        facts = _window_facts(pair)
+        hit = _window_hit(pair)
+        says = pair.mover_live is not None
+        for saved, field, limit, end in itertools.product(
+            bases, fields, counts if says else [0], counts if says else [0]
+        ):
+            integers = {
+                _SAVED_AT: saved,
+                _FIELD_AT: field,
+                _LIMIT_AT: limit,
+                # The largest integer of the layout decides.
+                _LAYOUT_AT: min(end, 1),
+                _LAYOUT_AT + 8: end,
+            }
+            case = (pair, saved, field, limit, end)
+            assert hit(integers) is not facts.apart(saved, field, limit, end), case
+            checked += 1
+    assert checked == 2 * 72 + 3 * 72 * 25
+
+
+@dataclasses.dataclass(frozen=True)
+class _WindowField:
+    """The field a window's position reads: an iterator that takes the
+    integer's place in its tensor and loads it."""
+
+    value: int
+
+    def __add__(self, place: int) -> _WindowField:
+        assert place == 0
+        return self
+
+    def load(self) -> int:
+        return self.value
+
+
+def _group_positions(
+    pair: companion_device.GuardWindows | CompanionWindows,
+    field: int,
+    layout: list[int],
+) -> list[tuple[int, int, int]]:
+    """Where the worklist places the groups of ``layout`` that have rows, as
+    (position, first row, end row): the statements of its window's position
+    (``worklist_program_store._window_position``) in exact integers, a group
+    at a time."""
+    window = Tcgen05WorklistWindow(
+        field=torch.fx.Graph().placeholder("field"),
+        index=0,
+        divisor=pair.worklist.divisor,
+        scale=pair.worklist.scale,
+        pitch=pair.worklist_pitch,
+        row=None,
+        column=None,
+        flat=frozenset(),
+        position=frozenset(),
+        # Exact integers: no sum of the rows or the columns wraps.
+        row_bits=64,
+        index_bits=64,
+    )
+    statements = "\n".join(
+        _window_position(
+            window,
+            "field",
+            name="position",
+            start="start",
+            end="end",
+            elements=pair.elements,
+            # Whole rows.
+            columns=(0, pair.worklist_pitch - 1),
+        )
+    )
+    places: list[tuple[int, int, int]] = []
+    for start, end in itertools.pairwise(layout):
+        if end > start:
+            names: dict[str, Any] = {
+                "cutlass": SimpleNamespace(Int64=int),
+                "field": SimpleNamespace(
+                    iterator=_WindowField(field),
+                    layout=SimpleNamespace(stride=(1,)),
+                ),
+                "start": start,
+                "end": end,
+            }
+            exec(statements, names)
+            places.append((names["position"], start, end))
+    return places
+
+
+def test_a_field_the_guard_passes_places_every_group_at_one_base() -> None:
+    """The guard compares the worklist's rows from one base, ``(field //
+    divisor) * scale``, and the worklist places the rows of every group from
+    the position its statements compute
+    (``worklist_program_store._window_position``).  Over fields from
+    ahead of the tensor to past its end and five layouts, for a producer
+    that stores nothing: wherever the guard raises no hit, the rows of
+    every group lie inside the window the guard compared, the rows below
+    the layout's largest integer from that base on, and inside the tensor.
+    A negative field raises the hit, and so does a layout with a group
+    that starts ahead of row 0 or ends past the worklist's rows: its rows
+    lie outside that window."""
+    pair = _live_windows(6)
+    facts, hit = _window_facts(pair), _window_hit(pair)
+    divisor, scale = pair.worklist.divisor, pair.worklist.scale
+    pitch = pair.worklist_pitch
+    # The smallest integer of the layout decides by itself, with or without
+    # the largest: rows -4 to -1 lie ahead of a window that is apart from
+    # the producer's rows.
+    assert facts.apart(0, 208, mover_limit=10)
+    assert not facts.apart(0, 208, mover_limit=10, worklist_begin=-4)
+    # And a smallest integer past the worklist's rows, where the guard
+    # raises the hit whatever the field is.
+    past = facts.worklist_rows + 1
+    assert facts.apart(620, 0, mover_limit=10)
+    assert facts.apart(620, 0, mover_limit=10, worklist_begin=facts.worklist_rows)
+    assert not facts.apart(620, 0, mover_limit=10, worklist_begin=past)
+    assert not facts.apart(0, 208, mover_limit=10, worklist_end=-1)
+    passed = hits = 0
+    for layout, inside in (
+        ([0, 5, 12, 30, 30, 30], True),
+        ([0, 5, 12, 12, 12, 12], True),
+        ([0, 0, 7, 7, 21, 21], True),
+        # Rows 30 to 39, behind the worklist's thirty, and rows -4 to -1.
+        ([0, 5, 12, 30, 40, 40], False),
+        ([-4, 5, 12, 30, 30, 30], False),
+    ):
+        for field in range(-640, 1760, 7):
+            integers = {_SAVED_AT: 0, _FIELD_AT: field, _LIMIT_AT: 0}
+            integers |= {_LAYOUT_AT + 8 * i: end for i, end in enumerate(layout)}
+            passes = facts.apart(0, field, 0, max(layout), min(layout))
+            assert hit(integers) is not passes, (layout, field)
+            if passes:
+                assert inside and field >= 0, (layout, field)
+                base = field // divisor * scale
+                taken = max(layout) * pitch
+                assert base + taken <= pair.elements, (layout, field)
+                for position, start, end in _group_positions(pair, field, layout):
+                    first, last = position + start * pitch, position + end * pitch
+                    assert base <= first <= last <= base + taken, (layout, field)
+                passed += 1
+            else:
+                hits += 1
+    # Both happen: fields that pass, and fields that raise the hit.
+    assert passed and hits
 
 
 def test_wait_is_one_turn_and_none_behind_the_last_claim() -> None:
@@ -5831,6 +7062,194 @@ def _long_gather_on_device(
 
     for names in (False, True, True, False):
         launch(names, 2, replay)
+
+
+# Where the two loops of ``_gather_save_gate_fn`` lay their rows in the
+# buffer on a device: (the mover's byte offset, the worklist's field).
+_DEVICE_PLACES = (
+    # The mover's rows first, the worklist's from their end on.
+    (0, 2 * SAVE_ROWS * FEATURES),
+    # The worklist's rows first; the mover's from an odd byte behind them,
+    # and behind a gap, to the buffer's last element.
+    (2 * SAVE_ROWS * WIDTH + 1, 0),
+    (2 * (SAVE_ROWS * WIDTH + 64), 0),
+    # A negative field names no window of the buffer: the launch keeps the
+    # order of the source.
+    (2 * SAVE_ROWS * WIDTH, -100),
+    # The worklist's rows from eight elements inside the mover's on, and
+    # from the same element: the order of the source.
+    (0, 2 * (SAVE_ROWS * FEATURES - 8)),
+    (0, 0),
+    # A field past the buffer: none of the worklist's rows lies inside it,
+    # and the launch keeps the order of the source.
+    (2 * (SAVE_ELEMENTS - SAVE_ROWS * FEATURES), 2 * SAVE_ELEMENTS),
+)
+
+
+# Two worklist kernels compile here, the joined launch and the worklist in a
+# launch of its own: about 20 s on a device, so it runs in the slow tier.
+@pytest.mark.cuda
+@pytest.mark.slow
+def test_two_roots_store_windows_of_one_tensor_on_device() -> None:
+    """A mover saves its rows into a flat buffer the worklist also stores
+    rows of, each from a base the launch reads.  Bit-exact against the
+    source's order, buffer, rows and result (the mover's rows copied on the
+    host, then the worklist in a launch of its own): where the windows lie
+    apart, where they meet (the worklist's stores stand) and where the
+    worklist's field names no window of the buffer, for every row layout,
+    and in the replays of one graph whose bases change between them.
+
+    The launch decides by the rows the two loops can store: it keeps the
+    order of the source exactly where the facts' answer on the host says
+    those meet (the launch's alias word says which launch did), so a buffer
+    that holds the worklist's rows right behind the rows of the layout takes
+    both loops side by side, also where the layout has fewer rows than the
+    mover has tasks.
+
+    A field that is negative, or whose rows would end past the buffer,
+    places every group's rows from the one position it names, and the
+    worklist stores what lies inside the buffer of them: the launch keeps
+    the order of the source there, and the buffer is the source's bit for
+    bit."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires SM100-family")
+    generator = torch.Generator(device=DEVICE).manual_seed(29)
+
+    def small(*shape: int) -> torch.Tensor:
+        values = torch.randint(-3, 4, shape, generator=generator, device=DEVICE)
+        return values.to(torch.bfloat16)
+
+    source, weight = small(SAVE_ROWS, FEATURES), small(GROUPS, WIDTH, FEATURES)
+    before = small(SAVE_ELEMENTS)
+    offsets = torch.zeros(GROUPS + 1, dtype=torch.int64, device=DEVICE)
+    ptrs = source.data_ptr() + torch.arange(SAVE_ROWS, device=DEVICE) * (2 * FEATURES)
+    dense = _row_operand(SAVE_ROWS, FEATURES)
+    mine = (
+        dense,
+        dense[0],
+        ptrs,
+        offsets,
+        weight,
+        before.clone(),
+        torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        torch.zeros(2, dtype=torch.int64, device=DEVICE),
+        "idiom",
+    )
+    kernel = _kernel(_gather_save_gate_fn)
+    bound = kernel.bind(mine)
+    bound.set_config(_config(warps=2, chunk=4, consumer=CONSUMER_MN_GROUPS))
+    state = companion_state_of(bound.config_spec)
+    assert state is not None
+    (pair,) = state.facts.windows
+    assert pair.mover_live is not None and pair.worklist_live is not None
+    # The launch states, as the launches take them (the replays of a graph
+    # run on the state of its capture): a launch that keeps the order of the
+    # source writes its number, the largest so far, into its state's alias
+    # word.
+    states: list[torch.Tensor] = []
+    words: dict[int, int] = {}
+    launch_state = companion_launch.companion_state
+
+    def recorded(*args: Any, **kwargs: Any) -> torch.Tensor:
+        states.append(launch_state(*args, **kwargs))
+        return states[-1]
+
+    def side_by_side(place: tuple[int, int], layout: list[int]) -> bool:
+        """Whether the launch just run ran its loops side by side: exactly
+        where the rows the two can store lie apart."""
+        torch.cuda.synchronize()
+        state = states[-1]
+        word = int(state.view(torch.int64)[companion_device.ALIAS_WORD // 2])
+        kept = word == words.get(id(state), 0)
+        words[id(state)] = word
+        assert kept is pair.apart(place[0], place[1], layout[-1], max(layout)), (
+            place,
+            layout,
+        )
+        return kept
+
+    # The function has no config that keeps its loops apart (a worklist that
+    # stores a program is no root of the barrier pipeline's), so the source's
+    # order is the mover's rows written here and the worklist by itself.
+    moved = _row_operand(SAVE_ROWS, FEATURES)
+    theirs = (
+        moved,
+        offsets,
+        weight,
+        before.clone(),
+        torch.zeros(2, dtype=torch.int64, device=DEVICE),
+    )
+    worklist = _kernel(_gate_save_fn)
+    worklist.bind(theirs).set_config(helion.Config.from_dict(CONSUMER_MN_GROUPS))
+    sentinel = float("nan")
+
+    def start(place: tuple[int, int], live: int) -> None:
+        dense.fill_(sentinel)
+        mine[5].copy_(before)
+        mine[6][0], mine[7][0] = place
+        moved.fill_(sentinel)
+        moved[:live] = source[:live]
+        saved = place[0] // 2
+        theirs[3].copy_(before)
+        theirs[3][saved : saved + live * FEATURES] = source[:live].reshape(-1)
+        theirs[4][0] = place[1]
+
+    def same(results: tuple[torch.Tensor, torch.Tensor], live: int) -> None:
+        torch.cuda.synchronize()
+        assert torch.equal(
+            dense[:live].view(torch.int16), moved[:live].view(torch.int16)
+        )
+        assert torch.equal(
+            results[0][:live].view(torch.int16), results[1][:live].view(torch.int16)
+        )
+        # Every group's rows lie at the one position the field names, so no
+        # two groups store one element: the whole buffer is the source's.
+        assert torch.equal(mine[5].view(torch.int16), theirs[3].view(torch.int16))
+
+    joined = 0
+    for layout in _DEVICE_LAYOUTS:
+        offsets.copy_(torch.tensor(layout, device=DEVICE))
+        live = layout[-1]
+        # A buffer laid out for the rows of the layout: the worklist's rows
+        # right behind the mover's, and the other order.
+        places = (
+            *_DEVICE_PLACES,
+            (0, 2 * live * FEATURES),
+            (2 * live * WIDTH, 0),
+        )
+        with patch.object(companion_launch, "companion_state", recorded):
+            for place in places:
+                start(place, live)
+                mine_result = kernel(*mine)
+                joined += side_by_side(place, layout)
+                same((mine_result, worklist(*theirs)), live)
+                if layout is _DEVICE_LAYOUTS[0] and place == _DEVICE_PLACES[0]:
+                    # Both loops stored: the rows the mover stored lie at the
+                    # buffer's start, and the worklist changed its rows behind
+                    # the mover's.
+                    saved = mine[5][: live * FEATURES].view(live, FEATURES)
+                    assert torch.equal(
+                        saved.view(torch.int16), source[:live].view(torch.int16)
+                    )
+                    first = SAVE_ROWS * FEATURES
+                    behind = slice(first, first + live * WIDTH)
+                    assert not torch.equal(
+                        mine[5][behind].view(torch.int16),
+                        before[behind].view(torch.int16),
+                    )
+            # One graph: the integers a replay finds decide.
+            start(places[0], live)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = kernel(*mine)
+            for place in (*places, places[0]):
+                start(place, live)
+                graph.replay()
+                side_by_side(place, layout)
+                same((result, worklist(*theirs)), live)
+            del graph
+    # Launches of both kinds ran.
+    assert 0 < joined < len(_DEVICE_LAYOUTS) * (len(_DEVICE_PLACES) + 2)
 
 
 @pytest.mark.cuda
