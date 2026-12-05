@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import inspect
 import os
 import tempfile
 import textwrap
@@ -57,6 +58,7 @@ from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCudaBuilt
 from helion._testing import skipUnlessTensorDescriptor
+from helion._testing import tile_dependency_oracle
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.distributed_kernels import fake_group as fake_group
@@ -5611,3 +5613,203 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         self.assertNotIn("tile_dependency_root_barrier", code)
         self.assertUsesExactReadiness(code)
         self.assertIn("tile_dependency_nested_loop_wait", code)
+
+
+def _live(rows: int, live: int) -> torch.Tensor:
+    return (torch.arange(rows) < live).to(torch.int32)
+
+
+def _half(*shape: int) -> torch.Tensor:
+    return torch.randn(shape).half()
+
+
+_BOUNDS = (
+    torch.tensor([0, 1, 5, 0, 3, 8, 2, 4]),
+    torch.tensor([0, 2, 9, 16, 3, 15, 16, 11]),
+)
+# CPU arguments for the oracle: the kernels of one tensor by its rank (1-D
+# and 3-D listed, the rest 2-D), every other kernel its own.
+_ORACLE_RANK = {
+    "direct_nested_continuation": 1,
+    "fixed_block_dense_span_chain": 1,
+    "offset_affine_chain": 1,
+    "partial_prefix_continuation": 1,
+    "partial_prefix_in_place_chain": 1,
+    "single_root_add": 1,
+    "fixed_index_view_chain": 3,
+    "fixed_index_view_halves": 3,
+    "row_block_beside_whole_rows": 3,
+    "split_norm_then_scale": 3,
+}
+_ORACLE_ARGS = {
+    "barrier_after_weight_load": lambda: (torch.randn(256), torch.randn(64, 256)),
+    "_two_roots_reading": lambda: (torch.randn(64, 128), torch.randn(64, 128)),
+    "coalesced_multi_producer_join": lambda: (torch.randn(8, 4), torch.randn(8)),
+    "computed_bound_chain": lambda: (torch.randn(16, 256), _live(16, 5)),
+    "conditional_payload_completion_chain": lambda: (
+        torch.randn(2, 4, 32),
+        torch.tensor([4, 2], dtype=torch.int32),
+    ),
+    "conditional_split_merge_chain": lambda: (torch.randn(2, 3, 8), _live(1, 1) * 5, 5),
+    "counter_read_before_barrier": lambda: (
+        torch.randn(256),
+        torch.randn(256),
+        torch.randn(64, 256),
+        torch.tensor([64], dtype=torch.int32),
+        torch.randn(256, 16).bfloat16(),
+        torch.randn(16, 16).bfloat16(),
+    ),
+    "fan_in_and_split_keyed_consumers": lambda: (torch.randn(4, 2, 256), 1),
+    "flat_load_after_store": lambda: (
+        torch.randn(4096).bfloat16(),
+        torch.randperm(256),
+    ),
+    "grouped_affine_chain": lambda: (
+        _half(2, 64),
+        _half(64, 256),
+        _half(128, 64),
+        32,
+        False,
+    ),
+    "guarded_barrier_consumer": lambda: (
+        torch.randn(256),
+        torch.randn(32, 256),
+        _live(32, 5),
+    ),
+    "guarded_dot_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+        _live(128, 40),
+    ),
+    "guarded_prefix_chain": lambda: (torch.randn(16, 64), _live(16, 5)),
+    "guarded_readiness_fanout": lambda: (torch.randn(16, 64), _live(16, 5)),
+    "guarded_row_pair": lambda: (torch.randn(40, 64), _live(40, 5), _live(40, 30)),
+    "guarded_scan_gather": lambda: (torch.randn(16, 64), _live(16, 3)),
+    "masked_rows_chain": lambda: (torch.randn(1024), _live(1024, 300)),
+    "multi_producer_join": lambda: (torch.randn(128), torch.randn(128)),
+    "overwritten_bound_chain": lambda: (torch.randn(16, 256), _live(16, 5)),
+    "regrouped_view_of_whole_rows": lambda: (torch.randn(2, 16, 16), 1),
+    "runtime_bound_loop_chain": lambda: (torch.randn(8, 16), *_BOUNDS),
+    "runtime_bound_store_chain": lambda: (torch.randn(8, 16), *_BOUNDS),
+    "scaled_then_guarded_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+        _live(128, 40),
+    ),
+    "scaled_then_self_guarded_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+    ),
+    "shard_of_whole_rows": lambda: (torch.randn(2, 8, 16), 1),
+    "source_ordered_reader": lambda: (
+        torch.randn(16, 64),
+        torch.randn(140, 64),
+        torch.randn(8, 64),
+        torch.randn(140, 64),
+        torch.randint(0, 8, (140,), dtype=torch.int32),
+        False,
+    ),
+    "specialized_quotient_chain": lambda: (torch.arange(4.0), 8, 2),
+    "split_independent_merge": lambda: (torch.randn(2, 3), torch.randn(5)),
+    "split_keyed_and_fan_in_consumers": lambda: (torch.randn(4, 2, 256), 1),
+    "split_merge_then_independent": lambda: (
+        torch.randn(2, 3),
+        torch.randn(147),
+        torch.randn(5),
+    ),
+    "zeroed_then_guarded_chain": lambda: (
+        _half(128, 64),
+        _half(64, 32),
+        _half(32, 32),
+        _live(128, 40),
+    ),
+}
+_ORACLE_SHAPES = {1: (200,), 2: (48, 80), 3: (8, 6, 80)}
+# Kernels that allocate or unroll by input sizes bind only at static shapes.
+_ORACLE_STATIC_ONLY = {
+    "conditional_split_merge_chain",
+    "guarded_dot_chain",
+    "guarded_scan_gather",
+    "scaled_then_guarded_chain",
+    "scaled_then_self_guarded_chain",
+    "zeroed_then_guarded_chain",
+}
+# What the oracle cannot check today: task counts without a closed form at
+# dynamic shapes (no root domain), loops with runtime bounds (no site
+# domain), a flat load's data-dependent offsets, a kernel without dependencies.
+_ORACLE_UNCHECKED = {
+    "no domain for roots": {
+        "computed_index_view_chain/dynamic",
+        "grouped_affine_chain/dynamic",
+        "offset_affine_chain/dynamic",
+        "partial_prefix_continuation/dynamic",
+        "partial_prefix_in_place_chain/dynamic",
+        "readiness_counter_chain/dynamic",
+        "three_way_affine_chain/dynamic",
+    },
+    "no domain for site": {
+        "counter_read_before_barrier/static",
+        "counter_read_before_barrier/dynamic",
+        "runtime_bound_loop_chain/static",
+        "runtime_bound_store_chain/static",
+        "runtime_bound_store_chain/dynamic",
+    },
+    "data-dependent": {"flat_load_after_store/static"},
+    "no tile dependency graph": {"single_root_add/static", "single_root_add/dynamic"},
+}
+
+
+def _binds_a_process_group(kernel: helion.Kernel) -> bool:
+    """A distributed kernel: the oracle enumerates one rank's accesses."""
+    parameters = inspect.signature(kernel.fn, eval_str=True).parameters.values()
+    return any(parameter.annotation is hl.ProcessGroupName for parameter in parameters)
+
+
+def _oracle_cases() -> list[tuple[str, bool, tuple[int, ...] | None]]:
+    """Every chain kernel at static and dynamic shapes; the 2-D kernels of one
+    tensor also at a shape their 16-blocks do not divide."""
+    cases = []
+    for name, value in sorted(globals().items()):
+        if not isinstance(value, helion.Kernel) or _binds_a_process_group(value):
+            continue
+        shape = (
+            None if name in _ORACLE_ARGS else _ORACLE_SHAPES[_ORACLE_RANK.get(name, 2)]
+        )
+        cases.append((name, True, shape))
+        if name not in _ORACLE_STATIC_ONLY:
+            cases.append((name, False, shape))
+        # computed_index_view_chain splits its width into 16-element groups.
+        if (
+            shape is not None
+            and len(shape) == 2
+            and name != "computed_index_view_chain"
+        ):
+            cases.append((name, True, (40, 72)))
+    return cases
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+# Kernel x shape mode: each kernel is one dependency pattern; dynamic shapes
+# take the symbolic paths, the non-divisible shape the clipped tiles.
+@pytest.mark.parametrize("name,static,shape", _oracle_cases())
+def test_relations_contain_the_truth(
+    name: str, static: bool, shape: tuple[int, ...] | None
+) -> None:
+    kernel = helion.kernel(
+        globals()[name].fn, static_shapes=static, autotune_effort="none"
+    )
+    args = (torch.randn(shape),) if shape is not None else _ORACLE_ARGS[name]()
+    with cuda_metadata_trace():
+        report = tile_dependency_oracle.check(
+            kernel, args, tile_dependency_oracle.uniform_config(kernel, args)
+        )
+    key = f"{name}/{'static' if static else 'dynamic'}"
+    reasons = tuple(r for r, keys in _ORACLE_UNCHECKED.items() if key in keys)
+    report.assert_sound(unchecked=reasons)
+    assert report.ordered > 0 or reasons, report
