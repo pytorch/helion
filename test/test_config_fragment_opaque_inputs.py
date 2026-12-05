@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler import fragment_call
 from helion._compiler.fragment_call import _fragment_call_input
 from helion._compiler.fragment_call import _fragment_call_inputs
 from helion._testing import cpu_render_target
@@ -251,6 +252,104 @@ def test_opaque_input_classifier_handles_cycles_and_never_calls_functions():
     assert not _fragment_call_inputs((empty_cell,))[1]
     empty_cell.__closure__[0].cell_contents = hl.constexpr(ANCHOR)
     assert _fragment_call_inputs((empty_cell,))[1]
+
+
+def test_opaque_input_classifier_enters_shared_holders_once():
+    """Holders that share their items are walked per holder, not per path.
+    Under ``level = [level, level]`` sixteen times over (65,536 paths), the
+    walk reads the field of one dataclass a few dozen times before it keeps
+    its memo, and once with the memo from the start. A list that holds
+    itself beside the dataclass is no different: coming back to itself is
+    the same cut by every path. A holder that holds a fragment, or whose
+    walk came back to a holder above it, is walked by every path that
+    reaches it: each is an occurrence of the fragment."""
+    reads = []
+
+    @dataclass
+    class Counted:
+        item: object = None
+
+        def __getattribute__(self, name):
+            if name == "item":
+                reads.append(name)
+            return object.__getattribute__(self, name)
+
+    def shared(leaf, levels=16):
+        for _ in range(levels):
+            leaf = [leaf, leaf]
+        return leaf
+
+    def found(*values):
+        return [item.value for item in _fragment_call_input(values)]
+
+    other = BooleanFragment()
+    knot = [Counted()]
+    knot.append(knot)
+    for leaf in ([Counted()], knot):
+        reads.clear()
+        assert found(shared(leaf), ANCHOR) == [ANCHOR]
+        assert len(reads) < 256
+
+    # The memo from the first holder that the walk enters again.
+    again = [1]
+    with patch.object(fragment_call, "_PLAIN_WALK_HOLDERS", 0):
+        for leaf in ([Counted()], knot):
+            reads.clear()
+            assert found(again, again, shared(leaf), ANCHOR) == [ANCHOR]
+            assert len(reads) == 1
+        # A fragment that two paths reach is two occurrences, beside holders
+        # that are not walked again.
+        holder = [ANCHOR]
+        quiet = shared([1.5], 3)
+        assert found(again, again, [quiet, holder, quiet, holder, other]) == [
+            ANCHOR,
+            ANCHOR,
+            other,
+        ]
+        # A holder whose walk came back to one above it found less than it
+        # holds: met again outside that holder, it is walked. So is the
+        # holder between the two.
+        top = []
+        inner = [top]
+        middle = [inner]
+        top.extend([middle, ANCHOR])
+        assert found(again, again, top, middle, inner, middle) == [ANCHOR] * 4
+        # The same when what the walk came back to is a constexpr.
+        held = []
+        wrapped = hl.constexpr(held)
+        under = [wrapped]
+        held.extend([under, other])
+        assert found(again, again, wrapped, under) == [other, other]
+        # A constexpr under a holder that is not walked again was seen.
+        behind = [hl.constexpr(3)]
+        assert _fragment_call_inputs((again, again, [behind, behind])) == ((), True)
+
+
+def test_opaque_input_classifier_result_does_not_depend_on_where_the_memo_starts():
+    """The walk enters ``_PLAIN_WALK_HOLDERS`` holders as it always did, then
+    notes which holders it enters, and keeps its memo once it has entered
+    holders again that many times. It goes on with the same stack and the
+    same fragments: nothing is walked twice for the change, and nothing found
+    before it is dropped. Around both counts, with a fragment under the
+    holder that is entered again or without one, the result has an entry for
+    every path to a fragment."""
+
+    def found(values):
+        return [item.value for item in _fragment_call_input(values)]
+
+    count = fragment_call._PLAIN_WALK_HOLDERS
+    other = BooleanFragment()
+    # A holder whose walk comes back to the one above it, entered at both.
+    outer = []
+    child = [outer]
+    outer.extend([child, other])
+    for plain in (count - 1, count, count + 1):
+        flat = [[index] for index in range(plain)]
+        for again in (count - 1, count, count + 1, count + 2):
+            values = (*flat, *[[1.5]] * (again + 1), outer, child)
+            assert found(values) == [other, other]
+            values = (*flat, *[[ANCHOR]] * (again + 1), outer, child)
+            assert found(values) == [*[ANCHOR] * (again + 1), other, other]
 
 
 def _plain_offset():

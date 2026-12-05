@@ -50,6 +50,8 @@ from ..runtime.cute.structural_config import CuteStructuralConfig
 from ..runtime.cute.structural_config import config_artifact_json
 from ..runtime.cute.structural_config import decode_structural_policy
 from ..runtime.kernel import _BoolValueKey
+from ..runtime.kernel import _DefaultNode
+from ..runtime.kernel import _EqualityKey
 from ..runtime.kernel import _FloatValueKey
 from ..runtime.kernel import _FragmentSetValueKey
 from ..runtime.kernel import _FragmentValueKey
@@ -2208,7 +2210,14 @@ def _serialize_value(val: object) -> object:
 
     Supports: None, bool, int, float, str, type, tuple, frozenset, set,
     torch.dtype, torch.device, list, dict, code, bytes, ellipsis, complex,
-    and the runtime's typed boolean, float and fragment specialization keys.
+    the runtime's typed boolean, float and fragment specialization keys, and
+    the key of a function argument's default that keys by its equality
+    (``_EqualityKey``), as the type and the value.
+
+    Of a default that holds something (``_DefaultNode``) the own key alone
+    is written, which is what was written before: the nodes beside it
+    follow the order in which the process reads a set, and this form
+    outlives the process.
     """
     if val is None:
         return None
@@ -2227,6 +2236,13 @@ def _serialize_value(val: object) -> object:
         }
     if isinstance(val, _FragmentSetValueKey):
         return {"__fragment_set_value_key__": _serialize_value(val.entries)}
+    if isinstance(val, _DefaultNode):
+        # The default's own key, without the nodes of what it holds.
+        return _serialize_value(val[0])
+    if isinstance(val, _EqualityKey):
+        # The pair of the type and the value that this key stands for, as
+        # the key of such a default was written before.
+        return _serialize_value((type(val.value), val.value))
     if isinstance(val, type):
         return {"__type__": f"{val.__module__}.{val.__qualname__}"}
     if isinstance(val, tuple):
