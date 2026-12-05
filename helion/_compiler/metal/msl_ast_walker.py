@@ -188,6 +188,10 @@ class EmitState:
     #: Each accumulator root of a grid run (``mpp_registers._grid_run``) to
     #: the names of its SIMD group's sub-tile's first row and column.
     coop_grid: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
+    #: Each fresh accumulator (``mpp_matmul._acc_expr``'s ``fresh``) of an op
+    #: in multiply mode, which its run writes, to the fill its elements take
+    #: where the run's views are empty (:func:`_emit_coop_run`).
+    coop_fresh: dict[str, str] = dataclasses.field(default_factory=dict)
     #: Whether the kernel runs on the GPU here, which the register operands'
     #: layouts are then probed on (``coop_layout``).
     on_gpu: bool = False
@@ -529,7 +533,9 @@ def _emit_coop_acc(
     name: str, call: ast.Call, parts: list[str], pad: str, state: EmitState
 ) -> None:
     """Declare an MPP group's ``matmul2d`` op and its cooperative accumulator,
-    filled with the seed value (``mpp_matmul``'s ``_helion_mpp_acc``).
+    filled with the seed value (``mpp_matmul``'s ``_helion_mpp_acc``), or,
+    for a fresh accumulator, which its op's run writes, with no fill
+    (:func:`_emit_coop_run` fills it where the run's views are empty).
 
     The op's scope is every SIMD group the launch dispatches, built from the
     launch's own constants; ``check_mpp_launch`` rejects launches that are not
@@ -556,11 +562,21 @@ def _emit_coop_acc(
     scope = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z) / 32"
     flags = f"{str(bool(lhs_t)).lower()}, {str(bool(rhs_t)).lower()}"
     desc = f"_mpp_desc_{gid}"
+    # The op's mode (``mpp_matmul._op_mode``), and whether its run writes
+    # this tensor, which then takes no fill.
+    mode = (
+        "multiply"
+        if any(k.arg == "multiply" for k in call.keywords)
+        else "multiply_accumulate"
+    )
+    fresh = any(k.arg == "fresh" for k in call.keywords)
+    assert not fresh or mode == "multiply"
     dest_op = DestinationOp.of_acc(
         (tm, tn, tk),
         dtypes,
         (bool(lhs_t), bool(rhs_t)),
         (bool(lhs_staged), bool(rhs_staged)),
+        mode,
     )
     lhs, rhs, acc_dtype = dest_op.left, dest_op.right, dest_op.acc
     atom = register_atom(call)
@@ -585,7 +601,7 @@ def _emit_coop_acc(
                 (
                     f"{pad}constexpr auto {desc} = matmul2d_descriptor({tm}, {tn}, "
                     f"{tk}, {flags}, false, "
-                    "matmul2d_descriptor::mode::multiply_accumulate);"
+                    f"matmul2d_descriptor::mode::{mode});"
                 ),
                 f"{pad}matmul2d<{desc}, execution_simdgroups<{scope}>> _mpp_op_{gid};",
                 (
@@ -615,16 +631,21 @@ def _emit_coop_acc(
             # SIMD groups split its K loop (``mpp_registers.register_split``):
             # the others add their tiles to 0.
             value = f"({SIMDGROUP} == 0 ? {value} : 0.0f)"
-        # Indexed by constants only, as its element loops are
-        # (:func:`_unrolled_elements`): one loop over its iterator keeps the
-        # accumulator out of registers for the whole kernel.
-        parts += [
-            f"{pad}#pragma clang loop unroll(full)",
-            (
-                f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
-                f"{name}[_e] = {value};"
-            ),
-        ]
+        if fresh and atom is None:
+            # The run writes it, or the fill where its views are empty.
+            assert bits is None and not float(fill), (bits, fill)
+            state.coop_fresh[name] = value
+        else:
+            # Indexed by constants only, as its element loops are
+            # (:func:`_unrolled_elements`): one loop over its iterator keeps
+            # the accumulator out of registers for the whole kernel.
+            parts += [
+                f"{pad}#pragma clang loop unroll(full)",
+                (
+                    f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
+                    f"{name}[_e] = {value};"
+                ),
+            ]
     else:
         # The staged seed (``mpp_matmul``'s ``_mpp_coop``): every thread's
         # writes are visible before any element reads them, and every element
@@ -875,6 +896,7 @@ def _emit_coop_run(
     parts.append(f"{pad}{{")
     parts.extend(inner + line for line in a_decls + b_decls)
     live = a_live + b_live
+    fill = state.coop_fresh.get(root)
     if live:
         # An empty view adds nothing to the accumulator, and MPP reads real
         # rows for one at 64-row descriptors.  Every term is a tile offset, a
@@ -882,6 +904,16 @@ def _emit_coop_run(
         # takes the same branch.
         parts.append(f"{inner}if ({' && '.join(live)}) {{")
         parts.extend(f"{inner}    {line}" for line in body)
+        if fill is not None:
+            # A fresh accumulator holds the product of empty views: its fill.
+            parts += [
+                f"{inner}}} else {{",
+                f"{inner}    #pragma clang loop unroll(full)",
+                (
+                    f"{inner}    for (ushort _e = 0; _e < {src.id}.get_capacity(); "
+                    f"_e++) {src.id}[_e] = {fill};"
+                ),
+            ]
         parts.append(f"{inner}}}")
     else:
         parts.extend(inner + line for line in body)
