@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import itertools
 from types import SimpleNamespace
@@ -48,10 +49,26 @@ def pointwise_bound():
         return helion.kernel(_pointwise).bind((torch.empty(2048),))
 
 
+@contextlib.contextmanager
+def _metal_gpu_cores(backend_name):
+    """A GPU core count for the Metal backend's grid budget off a Mac.
+
+    The refinement asks the backend whether a config is viable, and Metal
+    answers by the cores of this Mac's GPU (``grid_budget.gpu_cores``). A
+    torch built without MPS has none to report, so the CPU-only run of this
+    module gets an M4 Pro's 16."""
+    if backend_name != "metal" or torch.backends.mps.is_built():
+        yield
+        return
+    with patch("helion._compiler.metal.grid_budget.gpu_cores", return_value=16):
+        yield
+
+
 @pytest.fixture
 def bound(pointwise_bound):
     with (
         cpu_render_target(),
+        _metal_gpu_cores(pointwise_bound.config_spec.backend_name),
         pointwise_bound.env,
         patch.dict(
             pointwise_bound.config_spec.user_defined_tunables,

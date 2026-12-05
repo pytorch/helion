@@ -706,13 +706,23 @@ def test_a_range_on_another_axis_does_not_pin_the_row() -> None:
 @helion._testing.onlyOn(["cuda", "xpu"])
 @onlyBackends(["triton", "cute"])
 def test_a_range_on_another_axis_reduces_in_chunks_of_the_row() -> None:
-    x = torch.randn(4, 256, device=helion._testing.DEVICE)
+    # A fixed input, one of whose rows nearly cancels: the 256 columns of
+    # its third row add up to -0.0055.
+    x = torch.randn(4, 256, generator=torch.Generator().manual_seed(10))
+    x = x.to(helion._testing.DEVICE)
     _, out = helion._testing.code_and_output(
         helion.kernel(_range_outer_product_sums, static_shapes=True),
         (x,),
         reduction_loops=[32],
     )
-    torch.testing.assert_close(out, 19900.0 * x.sum(-1), rtol=1e-4, atol=1e-2)
+    # The kernel adds the 200 * 256 products in fp32 and in an order of its
+    # own, so its error follows the size of the products, 19900 * |x| a row,
+    # not the size of their sum: a tolerance relative to the sum allows
+    # nothing where the row cancels.
+    exact = 19900.0 * x.double().sum(-1)
+    products = 19900.0 * x.double().abs().sum(-1)
+    error = (out.double() - exact).abs()
+    assert bool((error <= 1e-6 * products).all()), (out, exact)
 
 
 def _tile_range_rows_amax(x: torch.Tensor) -> torch.Tensor:
