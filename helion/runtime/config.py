@@ -128,7 +128,7 @@ CuteAffineScanScheduleLiteral = Literal[
 ]
 CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
 CutePdlReleaseLiteral = Literal[
-    "auto", "entry", "none", "exit", "last_wave", "loader_tail"
+    "auto", "entry", "none", "exit", "last_wave", "loader_tail", "launch"
 ]
 NumSmMultiplierLiteral = int
 MaxnregLiteral = int | None
@@ -778,13 +778,23 @@ class Config(Mapping[str, object]):
                 leave the SMs a partial last wave frees idle until that
                 wave's loaders finish. Its waits and
                 ancestor-storage proof are unchanged. It is the placement of
-                the default capture overlap policy above. Every placement
-                reads the same data: a dependent's own wait blocks until this
-                grid has completed and flushed. On the tcgen05 GEMM kernels,
-                whose lowering waits in its warp roles and releases after the
-                last MMA, ``entry`` and ``last_wave`` add the release right
-                after each of those waits and ``exit`` / ``none`` keep the
-                late release alone. Inert when ``cute_pdl`` is off.
+                the default capture overlap policy above. ``launch``
+                releases right ahead of the kernel's own wait, so the
+                dependents launch once this grid's CTAs are all resident,
+                while its own predecessor may still run: a small kernel
+                between two large ones lets the second launch while the
+                first finishes, but a chain of small kernels that all release
+                this way parks the CTAs of every later kernel, so no default
+                takes it and only a search timed in back-to-back cycles
+                behind a prelude (``autotune_prelude_regime="cycle"``)
+                samples it; paged attention kernels take ``entry`` for it.
+                Every placement reads the same data: a dependent's own wait
+                blocks until this grid has completed and flushed. On the
+                tcgen05 GEMM kernels, whose lowering waits in its warp roles
+                and releases after the last MMA, ``entry``, ``last_wave``
+                and ``launch`` add the release right after each of those
+                waits and ``exit`` / ``none`` keep the late release alone.
+                Inert when ``cute_pdl`` is off.
             cute_pdl_spread: Pad a ``cute_pdl`` kernel's shared memory so that
                 at most ``ceil(CTAs / SMs)`` of its CTAs fit on one SM, its
                 density on an idle device. A programmatic dependent launches

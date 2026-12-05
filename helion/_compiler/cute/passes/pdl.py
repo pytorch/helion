@@ -53,12 +53,15 @@ if TYPE_CHECKING:
 @dataclasses.dataclass
 class LateWait:
     """A ``cute_pdl`` wait held back for ``place_late_wait``: the wait, the
-    entry release statements it precedes and the kernel-argument names whose
-    first mention bounds it."""
+    release statements of the kernel's own dependents, the kernel-argument
+    names whose first mention bounds it, and whether the release comes before
+    the wait in the plain form too (``launch``, ``_pdl_release_placement``);
+    otherwise it follows the wait there."""
 
     wait: ast.stmt
     release: list[ast.stmt]
     names: set[str]
+    release_first: bool = False
 
 
 def prepare_device_body(
@@ -92,15 +95,16 @@ def prepare_device_body(
         # after which a dependent starts later than a plain stream edge
         # would have launched it, ``last_wave`` releases at entry in the
         # CTAs of the launch's last wave only (``_last_wave_release``),
-        # and ``auto`` (the default) picks ``entry`` while the grid fits
+        # ``auto`` (the default) picks ``entry`` while the grid fits
         # in one wave and ``last_wave`` past it, ``entry`` again for one
-        # paired attention unit per CTA (``_implicit_pdl_release``).
-        # The dependents still wait for this grid's completion and memory
-        # flush at their own wait, so the placement never changes what
-        # they read.  A tcgen05 kernel on the entry-wait path
-        # (``cute_pdl_entry_wait``) gets only the wait here: its early
-        # release follows every wait of the body, this one included
-        # (``_tcgen05_early_pdl_release``, below).
+        # paired attention unit per CTA (``_implicit_pdl_release``), and
+        # ``launch`` releases right ahead of the wait
+        # (``_pdl_release_placement``).  The dependents still wait for
+        # this grid's completion and memory flush at their own wait, so
+        # the placement never changes what they read after it.  A tcgen05
+        # kernel on the entry-wait path (``cute_pdl_entry_wait``) gets
+        # only the wait here: its early release follows every wait of the
+        # body, this one included (``_tcgen05_early_pdl_release``, below).
         with SyntheticLocation():
             wait = statement_from_string("cute.arch.griddepcontrol_wait()")
             dependent_launch = [wait]
@@ -136,6 +140,8 @@ def prepare_device_body(
             )
             if placement == "entry":
                 dependent_launch.append(release)
+            elif placement == "launch":
+                dependent_launch.insert(0, release)
             elif placement == "exit":
                 dependent_release = [release]
             elif placement == "last_wave":
@@ -145,7 +151,12 @@ def prepare_device_body(
                 # anchor waits before inputs; a late call waits before stores.
                 assert capture_mode is not None
             if late_wait_names:
-                late = LateWait(wait, list(dependent_launch), late_wait_names)
+                late = LateWait(
+                    wait,
+                    list(dependent_launch),
+                    late_wait_names,
+                    release_first=placement == "launch",
+                )
     body = [
         *dependent_launch,
         *body[:body_start],
@@ -162,7 +173,38 @@ def _pdl_release_placement(fn: DeviceFunction) -> str:
     """Where a kernel ``cute_pdl`` shapes releases its own dependents:
     ``cute_pdl_release`` with ``auto`` resolved for this launch
     (``_implicit_pdl_release``).  The tcgen05 entry-wait path places its
-    releases itself (``_tcgen05_early_pdl_release``): ``none`` here."""
+    releases itself (``_tcgen05_early_pdl_release``): ``none`` here.
+
+    ``launch`` puts the release right ahead of the kernel's own wait.  The
+    dependent grid launches once every CTA of this grid has issued the
+    release or exited, so a grid that fits in one wave launches it as soon
+    as its CTAs are all resident, while its own primary may still run; past
+    the wait the dependent launches only once that primary has completed.
+    A small kernel between two large ones then no longer holds back the
+    second: a row-max fold of 64 CTAs behind a 4096 x 128256 x 4096 GEMM,
+    resident beside the GEMM's last wave, lets the next GEMM's launch and
+    prologue overlap that wave as it would behind the GEMM itself (back to
+    back on a GB300: 2126 us a call against 2166 with the fold's release
+    after its wait, and 2115 for the GEMM alone).  Behind a chain of small
+    kernels that all release that way the dependents' dependents launch as
+    well, a cascade of parked CTAs (32 back-to-back calls, us a call with
+    ``launch`` against ``entry``: the 64-CTA fold 3.13 against 2.37, a
+    128-CTA row sum 3.21 against 2.05), so the placement is no default and
+    only a search that sees the next kernel's launch samples it
+    (``search_surface.pdl_fields``).
+
+    The dependents still wait for this grid's completion, which waits for
+    its own primary, so what they read after their wait is unchanged.  A
+    dependent that reads ahead of its wait relies on its primary's
+    predecessors having completed, and none of those reads sits behind a
+    ``launch`` kernel: the audited capture kernel trusts audited
+    predecessors alone (``runtime.cute.capture_pdl.CaptureGuard``), the
+    fission consumer's producer is an ordinary launch (``pdl_applies``),
+    and the late wait behind a fill kernel relies on that kernel's own
+    source, which waits before it releases (``host_zero_fill_launches``).
+    The paged attention schedule takes ``entry`` for ``launch``: its
+    capture contract needs every trigger after its wait (``LaunchEffects``),
+    and its placements were measured on its own catalogue."""
     placement = "none"
     if not fn.cute_state.tcgen05.pdl_entry_wait:
         placement = cast(
@@ -179,7 +221,18 @@ def _pdl_release_placement(fn: DeviceFunction) -> str:
         placement = "auto"
     if placement == "auto":
         placement = _implicit_pdl_release(fn, "entry")
+    if placement == "launch" and _paged_attention(fn):
+        placement = "entry"
     return placement
+
+
+def _paged_attention(fn: DeviceFunction) -> bool:
+    """Whether a wrapper plan of the kernel is a paged attention plan
+    (every one of them, paired or not, keeps its trigger after its wait)."""
+    return any(
+        plan.get("kind") == "helion_paged_attention"
+        for plan in cute_codegen_state(fn.codegen).wrapper_plans
+    )
 
 
 def exit_release_applies(fn: DeviceFunction) -> bool:
@@ -201,7 +254,9 @@ def exit_release_applies(fn: DeviceFunction) -> bool:
 
 def place_late_wait(body: list[ast.stmt], late: LateWait) -> list[ast.stmt]:
     """``body`` (after the device-body passes) with the held-back wait placed."""
-    return _place_late_pdl_wait(body, late.wait, late.release, late.names)
+    return _place_late_pdl_wait(
+        body, late.wait, late.release, late.names, release_first=late.release_first
+    )
 
 
 def insert_spread_pad(
@@ -274,7 +329,9 @@ def _tcgen05_early_pdl_release(
     to a steady 1.44 us, cuBLAS 1.49 us.  A release ahead of the waits
     (the kernel's first statement) launches the dependents' dependents
     too, a cascade of parked CTAs that measured 1.54-1.68 us on the same
-    nodes, so the release follows the wait as on the generic path.  ``last_wave`` guards that release to the last
+    nodes, so the release follows the wait, and ``launch`` (the generic
+    path's release ahead of its wait, ``_pdl_release_placement``) takes
+    it there too.  ``last_wave`` guards that release to the last
     wave's CTAs, ``exit`` and ``none`` leave the family's late release as
     the only trigger (a second trigger from a CTA is a no-op, so the late
     one stays on every placement).
@@ -282,6 +339,8 @@ def _tcgen05_early_pdl_release(
     placement = fn.config.config.get("cute_pdl_release", CUTE_PDL_RELEASE_DEFAULT)
     if placement == "auto":
         placement = _implicit_pdl_release(fn, "entry")
+    if placement == "launch":
+        placement = "entry"
     if placement not in ("entry", "last_wave"):
         return body
     release_call = "cute.arch.griddepcontrol_launch_dependents()"
@@ -385,13 +444,16 @@ def _place_late_pdl_wait(
     wait: ast.stmt,
     release: list[ast.stmt],
     names: set[str],
+    *,
+    release_first: bool = False,
 ) -> list[ast.stmt]:
     """Put the ``cute_pdl`` wait of a kernel whose zero fills launch as
     fill kernels before the first top-level statement of the lowered body
     that mentions a filled tensor, when a statement touching memory (a
     subscript, a load / store / copy / barrier call: a split-K kernel's
     operand pipeline) precedes it; otherwise the kernel keeps the plain
-    form, the wait first and the entry release right after it."""
+    form, the wait first and the entry release right after it, or the
+    release first when it goes ahead of the wait (``release_first``)."""
 
     def mentions(statement: ast.AST) -> bool:
         return any(
@@ -431,6 +493,8 @@ def _place_late_pdl_wait(
         isinstance(s, (ast.For, ast.While)) and touches_memory(s) for s in rest[:first]
     ):
         return [*release, *rest[:first], wait, *rest[first:]]
+    if release_first:
+        return [*release, wait, *rest]
     return [wait, *release, *rest]
 
 
@@ -747,7 +811,8 @@ def _pdl_spread_index(body: Sequence[ast.AST]) -> int:
     kernel's own wait and release (the plain release, or the
     ``last_wave`` CTA index and guard), which the final selection reads
     as the two statements after the wait (``generic_release_rendered``);
-    after the wait alone when the kernel does not release early."""
+    after the wait alone when the kernel releases ahead of it
+    (``launch``) or does not release early."""
     statements = [ast.unparse(statement) for statement in body]
     index = statements.index("cute.arch.griddepcontrol_wait()") + 1
     if index < len(statements) and statements[index] == (
@@ -792,11 +857,14 @@ def pdl_applies(fn: DeviceFunction) -> bool:
     (``_tcgen05_early_pdl_release``).  It stays out of kernels
     that already take part in dependent launch, which generate exactly
     the knob-off code: native plans launched with ``use_pdl``, and
-    bodies that wait on or release their dependents themselves.  A release ahead of the knob's wait
-    would let the dependents start before this kernel's predecessors
-    finish; the materialized-fission producer gets its release inserted
-    after this function runs, so ``_stage_config`` keeps the knob away
-    from it.  ``griddepcontrol`` needs sm_90, so older targets are left
+    bodies that wait on or release their dependents themselves.  A release
+    ahead of the knob's wait (``launch``) lets the dependents start before
+    this kernel's predecessors finish, which a dependent that waits before
+    it reads never sees; the materialized-fission consumer loads an operand
+    ahead of its wait, relying on its producer having started after
+    everything ahead of it, and the producer gets its entry release inserted
+    after this function runs, so ``_stage_config`` keeps the knob away from
+    it.  ``griddepcontrol`` needs sm_90, so older targets are left
     alone as well, and so are kernels a whole-root plan replaces
     (``whole_root_host_call``).
     """
