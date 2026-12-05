@@ -10,6 +10,11 @@ preparation and its GEMM), and ``compile_entry_sm120_offline`` a hand-built
 host entry. ``partition_bound`` is the paged attention partition fixture's
 kernel bound for the modelled device, which the CPU tests of the paired
 schedule's options render and compile.
+``offline_cubins`` compiles every launch of a generated module for a named
+architecture, under the render target of the device it was generated for,
+and returns the cubins themselves: a test reads what ptxas emitted for a
+kernel no local device runs (``sass_check.disassemble``,
+``cute_sass.cubin_frame_sizes``).
 """
 
 from __future__ import annotations
@@ -31,10 +36,12 @@ import cuda.bindings.driver as cuda
 from cutlass.base_dsl.compiler import DumpDir
 from cutlass.base_dsl.compiler import KeepPTX
 import cutlass.cute as cute
+from cutlass.cutlass_dsl import CuTeDSL
 
 from . import cpu_render_target
 from .cute_codegen import cpu_bind
 from .cute_codegen import cpu_target
+from .cute_codegen import forbid_cuda_work
 from .cute_codegen import load_generated_module
 from .cute_paged_partition import partition_attention_args
 from .cute_paged_partition import partition_attention_kernel
@@ -44,9 +51,11 @@ import helion
 from helion.runtime.cute import launcher
 from helion.runtime.cute import sass_check
 from helion.runtime.cute.compile_cache import compile_with_options
+from helion.runtime.cute.compile_cache import merge_default_compile_options
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
     from contextlib import AbstractContextManager
 
     from helion.runtime.kernel import BoundKernel
@@ -308,3 +317,76 @@ def partition_bound() -> tuple[BoundKernel[object], tuple[object, ...]]:
             cast("Kernel[object]", partition_attention_kernel()), args, num_sm=148
         )
     return bound, args
+
+
+def offline_cubins(
+    source: Path,
+    entry: str,
+    args: Sequence[object],
+    *,
+    target: Callable[..., AbstractContextManager[None]],
+    arch: str,
+    num_sm: int,
+) -> list[bytes]:
+    """The cubins of every kernel ``entry(*args)`` of the module ``source``
+    launches, compiled for ``arch`` without a JIT engine or a CUDA context.
+
+    ``target(forbid_native=...)`` is the CPU render target the source was
+    generated under (``cpu_render_target`` and its facts); it must not be
+    active already, since an enclosing one forbids the compile.  ``args`` are
+    the CPU operands the kernel was bound with.
+    """
+    module = load_generated_module(source)
+    launches: list[
+        tuple[object, tuple[int, ...], tuple[object, ...], tuple[int, ...], str | None]
+    ] = []
+
+    def record(
+        kernel: object,
+        grid: tuple[int, ...],
+        *tensors: object,
+        block: tuple[int, ...],
+        cute_compile_options: str | None = None,
+    ) -> None:
+        launches.append((kernel, grid, tensors, block, cute_compile_options))
+
+    with target():
+        getattr(module, entry)(*args, _launcher=record)
+
+    compile_ = cute.compile
+
+    class Offline:
+        def __getitem__(self, options: object) -> Callable[..., object]:
+            return lambda function, *values: compile_[options](
+                function, *values, no_jit_engine=True, no_cache=True
+            )
+
+    cubins: list[bytes] = []
+    for kernel, grid, tensors, block, options in launches:
+        grid3 = cast("tuple[int, int, int]", (*grid, *(1,) * (3 - len(grid))))
+        block3 = cast("tuple[int, int, int]", (*block, *(1,) * (3 - len(block))))
+        with (
+            target(forbid_native=False),
+            patch("helion._compat._supports_tensor_descriptor", return_value=True),
+            patch.object(CuTeDSL._get_dsl().envar, "_arch", arch),
+        ):
+            pack = launcher._build_cute_schema_and_args(
+                kernel,
+                tensors,
+                grid3,
+                signature=launcher._cute_arg_signature(kernel, tensors, validate=False),
+            )
+            wrapper = launcher._create_cute_wrapper(
+                kernel, pack.schema, block3, num_sm=num_sm
+            )
+            with (
+                forbid_cuda_work(forbid_native=False),
+                patch.object(cute, "compile", Offline()),
+            ):
+                executable = compile_with_options(
+                    wrapper,
+                    (*pack.launch_args, cuda.CUstream(0)),
+                    merge_default_compile_options(options),
+                )
+        cubins.extend(sass_check._cubin_blobs(cast("Any", executable).ir_module))
+    return cubins

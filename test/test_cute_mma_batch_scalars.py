@@ -21,8 +21,9 @@ tcgen05.
 A stored value that reads one entry of a table at a scalar of a tile,
 ``(acc * scale[batch.end]).to(out.dtype)``, ends the bind with an error of
 its own, and a load at an integer that is no scalar of a tile,
-``scale[batch.begin + 1]``, stays in the fragment epilogue's region, whose
-plan refuses it under each config.
+``scale[batch.begin + 1]``, leaves its kernel a candidate that is refused
+under each config: the fragment epilogue takes either load from a kernel
+that no other lowering compiles alone, and the kernels here are none.
 
 The rows named ``_pin`` hold what KNOWN_GAPS.md records for these kernels:
 a contraction under a device branch
@@ -210,8 +211,8 @@ def _scaled_by_a_table(
     the operands, and ``e`` the batch tile's ``begin`` or its ``end``.  The
     stored value reads the table at a computed address, which the epilogue's
     store chains do not take: the store analysis asks the fragment
-    epilogue's region, whose plans read accumulators of rank 3 and refuse
-    this one of rank 2."""
+    epilogue's region, whose plans store into a destination of the
+    contraction's batches and refuse this one of a batch more."""
     batches, m, k = a.shape
     n = w.shape[2]
     groups = scale.numel() // m
@@ -263,7 +264,7 @@ def _dot_of_rank_three(
     """``out[batch] = hl.dot(a[e], w[batch], acc) * exp(scale[row, column
     group])``: a broadcasting ``hl.dot`` whose left operand names its batch
     by a scalar of the batch tile, the tile's ``begin`` or its ``end``, over
-    an accumulator of rank 3, the rank that the fragment epilogue plans.
+    an accumulator of rank 3, a rank that the fragment epilogue plans.
     At the end the last tile reads behind ``a``: bound and rendered, never
     run."""
     batches, k, n = w.shape
@@ -432,7 +433,8 @@ def _table_scaled(
     over an accumulator of rank 3, the value that the fragment epilogue
     plans, into an output the kernel allocates.  ``form`` names the store:
     ``the tile`` stores at the batch tile by assignment and ``a call at the
-    tile`` by ``hl.store``.  ``a call at the end`` is ``hl.store(out,
+    tile`` by ``hl.store``, as ``a call at the id`` does at ``batch.id``,
+    the begin of a tile one batch wide.  ``a call at the end`` is ``hl.store(out,
     [batch.end, tile_m, tile_n], value)``, which takes the value of rank 3
     (an assignment there is a rank mismatch); the output has the operands'
     batches, so the last tile stores behind it: bound and rendered, never
@@ -452,6 +454,8 @@ def _table_scaled(
         value = (acc3 * torch.exp(scale[address])[None]).to(out.dtype)
         if form == "a call at the tile":
             hl.store(out, [batch, tile_m, tile_n], value)
+        elif form == "a call at the id":
+            hl.store(out, [batch.id, tile_m, tile_n], value)
         elif form == "a call at the end":
             hl.store(out, [batch.end, tile_m, tile_n], value)
         else:
@@ -575,6 +579,11 @@ _CASES: dict[str, tuple[helion.Kernel, str | None, int]] = {
     "table-scaled, stored by a call at the tile": (
         _table_scaled,
         "a call at the tile",
+        BATCHES,
+    ),
+    "table-scaled, stored by a call at the id": (
+        _table_scaled,
+        "a call at the id",
         BATCHES,
     ),
     "table-scaled, stored by a call at the end": (
@@ -785,23 +794,29 @@ def test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin(case: str) 
     at the tile's begin and at its end into an output of a batch more, and
     loaded and stored at the end of a tile over a root from one batch below
     zero.  Each is a candidate of the tcgen05 search by the fragment
-    epilogue's region, on ``main`` as here, and the region's plan, which
-    reads accumulators of rank 3, refuses its default config and a flat
-    config of a pipeline's tile."""
+    epilogue's region, on ``main`` as here, and the region's plan refuses
+    its default config and a flat config of a pipeline's tile: on ``main``
+    it reads accumulators of rank 3 alone, and here it stores at a tile's
+    begin, into a destination of the contraction's batches."""
     _assert_a_candidate_that_the_plan_refuses(case)
 
 
 @pytest.mark.parametrize(
     "case",
-    ["table-scaled at the tile", "table-scaled, stored by a call at the tile"],
-    ids=["by assignment", "by a call"],
+    [
+        "table-scaled at the tile",
+        "table-scaled, stored by a call at the tile",
+        "table-scaled, stored by a call at the id",
+    ],
+    ids=["by assignment", "by a call", "by a call at the id"],
 )
 def test_a_region_stored_at_its_batch_tile_keeps_the_fused_epilogue(case: str) -> None:
     """The table-scaled value of rank 3, stored at the batch tile by
-    assignment and by ``hl.store``, keeps the fragment epilogue: the kernel
-    is a candidate and its default config renders the pipeline.  The store
-    of the region is asked for a scalar off its tile's begin, and the batch
-    tile is none."""
+    assignment and by ``hl.store``, and by ``hl.store`` at the tile's id,
+    keeps the fragment epilogue: the kernel is a candidate and its default
+    config renders the pipeline.  The store of the region is asked for a
+    scalar off its tile's begin, and neither the batch tile nor the id of a
+    tile one batch wide is one."""
     candidate, code = _default(case)
     assert candidate
     assert "nvgpu.tcgen05" in code
@@ -970,11 +985,12 @@ def test_a_load_of_one_entry_at_a_tiles_scalar_ends_the_bind_pin(case: str) -> N
     """KNOWN_GAPS.md, cute-batch-tile-scalars-refused: a stored value
     that reads one entry of a table at a scalar of the batch tile,
     ``(acc * scale[batch.end]).to(out.dtype)``, at the tile's begin as at
-    its end.  The fragment epilogue's region matches the tile of each
-    subscript of a load with a dimension of the load's result, and this
-    result has none: the bind ends in ``BackendUnsupported`` with the load's
-    own text, where ``main`` ends it in an IndexError, on a target with
-    tcgen05 as on one without tensor cores."""
+    its end.  The fragment epilogue takes such a load at the tile's begin
+    from a kernel that no other lowering compiles alone, and at the tile's
+    end from none; this kernel is no such kernel: the bind ends in
+    ``BackendUnsupported`` with the load's own text, where ``main`` ends it
+    in an IndexError, on a target with tcgen05 as on one without tensor
+    cores."""
     require_cute_codegen()
     for support in (tcgen05_mma_support(), _WITHOUT_TCGEN05["no MMA"]):
         with (
@@ -992,9 +1008,10 @@ def test_a_load_at_no_scalar_of_a_tile_is_refused_by_the_plan_pin() -> None:
     the batch tile scaled by the entry at ``batch.begin + 1``, an integer
     that is no tile and no scalar of one.  The kernel is a candidate of the
     tcgen05 search, as on ``main``, where rendering its default config ends
-    in ``list index out of range``.  Here the load stays in the fragment
-    epilogue's region, and the region's plan refuses the default config and
-    a flat config of a pipeline's tile."""
+    in ``list index out of range``.  Here the fragment epilogue takes such a
+    load from a kernel that no other lowering compiles alone: this kernel
+    stays the candidate it is, and its default config and a flat config of
+    a pipeline's tile are refused with the plan's text."""
     require_cute_codegen()
     a, w = _operands()
     with cpu_render_target(mma_support=tcgen05_mma_support()):

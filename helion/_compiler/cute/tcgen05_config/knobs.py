@@ -427,6 +427,21 @@ def parse_tcgen05_grouped_static_problem_signature(
 CUTE_TCGEN05_STRATEGY_CONFIG_KEYS: frozenset[str] = frozenset(
     TCGEN05_STRATEGY_CONFIG_KEYS
 )
+# The option names of the tcgen05 pipeline: the ``tcgen05_`` keys of the key
+# tables the backend's search surface registers.  A kernel's own tunable may
+# be named ``tcgen05_...`` as well (``hl.register_tunable`` refuses the
+# registered keys and their singulars) and is none of them.
+CUTE_TCGEN05_OPTION_KEYS: frozenset[str] = frozenset(
+    key
+    for key in (
+        *CUTE_TCGEN05_TUNABLE_KEYS,
+        *CUTE_TCGEN05_GROUPED_CONFIG_KEYS,
+        *CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS,
+        *CUTE_TCGEN05_STRATEGY_CONFIG_KEYS,
+        *CUTE_TCGEN05_DIAGNOSTIC_CONFIG_KEYS,
+    )
+    if key.startswith("tcgen05_")
+)
 # Ownership key: proved schedules may lift only this CuTe-owned pid veto.
 _TWO_CTA_PERSISTENT_PID_VETO = (
     "tcgen05 two-CTA launch-grid contract does not allow persistent pid types here"

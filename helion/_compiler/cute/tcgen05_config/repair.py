@@ -6651,7 +6651,7 @@ def normalize_pre_pid_type(
         else:
             raise InvalidConfig(
                 f"{reserved_sms_key} is only supported for tcgen05-enabled "
-                "CuTe matmul kernels"
+                "CuTe matmul kernels" + state.epilogue_decline_note()
             )
     optional_fragments = surface.optional_fragments(state)
     optional_search_fragments = surface.optional_fragments(state, for_search=True)
@@ -6707,6 +6707,7 @@ def normalize_pre_pid_type(
             else:
                 raise InvalidConfig(
                     f"{key} is only supported for tcgen05-enabled CuTe matmul kernels"
+                    + state.epilogue_decline_note()
                 )
 
     strategy_validation_fragments = surface.strategy_validation_fragments(state)
@@ -6730,6 +6731,7 @@ def normalize_pre_pid_type(
             else:
                 raise InvalidConfig(
                     f"{key} is only supported for tcgen05-enabled CuTe matmul kernels"
+                    + state.epilogue_decline_note()
                 )
 
     _validate_enum_config(

@@ -1611,6 +1611,114 @@ def is_cute_thread_moving_reshape_value(cg: GenerateAST, node: Node) -> bool:
     return not in_place[node]
 
 
+# Shape views that hand a consumer the values of their input, one for one.
+_SPLIT_PASS_THROUGH_TARGETS = frozenset(
+    {
+        torch.ops.aten.permute.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.clone.default,
+        _new_var,
+    }
+)
+
+
+def thread_moving_split(node: Node) -> Node | None:
+    """The ``hl.split`` that no config's lowering of the view ``node``
+    survives, or None.
+
+    The split reads ``node`` through shape views alone (permutes, unit
+    dimensions, expands, copies).  ``node`` turns one dimension of its
+    input, a block's, into three or more of which two are static and larger
+    than one (``h.reshape(m, n // 16, 2, 8)`` of an ``[m, n]`` tile), and
+    its input is a value its threads hold, not a shape chain: through the
+    copies that hand a chain on (``_new_var``, a clone) it is no view,
+    permute, expand or stack.  ``codegen_cute_reshape`` refuses such a view
+    under every config:
+
+    * the extents other than one differ between its input and its output,
+      where two static dimensions stand for one;
+    * it carries no coordinates of its own
+      (``_reshape_keeps_thread_elements``): the pass that annotates split
+      views gives them to a view that adds exactly one dimension
+      (``view_subtile._split_subtile_coord_meta``);
+    * its fused chain is not proven to keep the elements in place
+      (``_reshape_keeps_thread_elements_through_chain``): a static
+      dimension reads the whole of a block of its size
+      (``_node_thread_coord``), so the split dimension of the input is
+      reached at a coordinate of two digits or more, and the input holds
+      its elements at a coordinate of one (``_chain_keeps_thread_elements``
+      compares them where the chain ends);
+    * the split reads the values at their reshaped positions
+      (``_reshape_value_consumer``).
+
+    The third reason is why the input may not be a chain: the proof follows
+    a chain to its leaves, and a leaf of one element, a scalar that an
+    expand broadcasts, is held by every thread at every coordinate.  Such a
+    view compiles where the static dimensions find their blocks, and this
+    function does not name it.
+
+    The planner of the thread-local epilogue asks this function: a kernel
+    with such a split has no other lowering to keep
+    (``cute_mma._ordinary_epilogue_decline``).  ``codegen_cute_reshape``
+    does not: it judges every view by the tests above.
+    """
+    source = node.args[0] if node.args else None
+    value = node.meta.get("val")
+    source_value = source.meta.get("val") if isinstance(source, Node) else None
+    if (
+        node.op != "call_function"
+        or node.target not in VIEW_TARGETS
+        or not isinstance(value, torch.Tensor)
+        or not isinstance(source_value, torch.Tensor)
+        or CUTE_DIM_LOCAL_COORD_META in node.meta
+    ):
+        return None
+    added = value.ndim - source_value.ndim
+    if added < 2:
+        return None
+    assert isinstance(source, Node)
+    held = source
+    while held.target in (_new_var, torch.ops.aten.clone.default) and isinstance(
+        copied := held.args[0], Node
+    ):
+        held = copied
+    if (
+        held.target in _CHAIN_PROOF_VIEW_TARGETS
+        or held.target is torch.ops.aten.stack.default
+    ):
+        return None
+    env = CompileEnvironment.current()
+    before, after = source_value.shape, value.shape
+    for dim, size in enumerate(before):
+        if (
+            env.get_block_id(size) is not None
+            and all(map(env.known_equal, before[:dim], after[:dim]))
+            and all(map(env.known_equal, before[dim + 1 :], after[dim + 1 + added :]))
+            and sum(
+                isinstance(part, int) and part > 1
+                for part in after[dim : dim + 1 + added]
+            )
+            >= 2
+        ):
+            break
+    else:
+        return None
+    pending = [node]
+    seen = {node}
+    while pending:
+        for user in pending.pop().users:
+            if user.op != "call_function" or user in seen:
+                continue
+            if user.target is split:
+                return user
+            if user.target in _SPLIT_PASS_THROUGH_TARGETS:
+                seen.add(user)
+                pending.append(user)
+    return None
+
+
 def _thread_moving_reshape_error(
     input_shape: list[int], output_shape: list[int], consumer: str
 ) -> exc.BackendUnsupported:

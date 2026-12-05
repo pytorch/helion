@@ -127,6 +127,8 @@ from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
 from ...tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
@@ -11547,7 +11549,9 @@ class CuteTcgen05ThreadLocalEpilogueHeuristic(AutotunerHeuristic):
         )
         if block_sizes is None:
             return None
-        return Config(
+        from ...cute_mma import tcgen05_fragment_epilogue_masked
+
+        seed = Config(
             block_sizes=block_sizes,
             num_stages=2,
             num_warps=8,
@@ -11559,6 +11563,11 @@ class CuteTcgen05ThreadLocalEpilogueHeuristic(AutotunerHeuristic):
             tcgen05_c_stages=2,
             tcgen05_num_epi_warps=4,
         )
+        if tcgen05_fragment_epilogue_masked(device_ir.graphs):
+            # A row-masked store is predicated per lane, which only the
+            # register-direct store does: the TMA store is refused for it.
+            seed.config[TCGEN05_C_STORE_MODE_CONFIG_KEY] = TCGEN05_C_STORE_MODE_DIRECT
+        return seed
 
 
 class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):

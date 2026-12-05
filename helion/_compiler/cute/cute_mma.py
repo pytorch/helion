@@ -46,6 +46,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
+from ..compile_environment import LoopSpecBlockSizeSource
 from ..compile_environment import _symint_expr
 from ..compile_environment import _to_sympy
 from ..dtype_utils import cast_ast
@@ -57,6 +58,7 @@ from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import subscript_tile_info
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..tile_strategy import DeviceLoopState
+from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileEndOrigin
@@ -74,6 +76,7 @@ from .cp_async_operand import tcgen05_cp_async_a_operand_layout
 from .cute_epilogue import _ZERO_ARG_TARGETS
 from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
 from .cute_epilogue import find_tcgen05_grouped_tail_epilogue_for_mma
+from .cute_reshape import thread_moving_split
 from .cutedsl_compat import CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION
 from .cutedsl_compat import emit_pipeline_advance
 from .cutedsl_compat import tcgen05_runtime_n_ptx_compatible
@@ -92,12 +95,15 @@ from .execution_plans import node_matmul_plan
 from .fallback_cluster import enable_fallback_cluster
 from .fallback_cluster import fallback_cluster_select
 from .fallback_cluster import physical_cluster_rank_expr
+from .fragment_epilogue import Tcgen05EpilogueDecline
 from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
 from .fragment_epilogue import _tcgen05_fragment_dtype_supported
 from .fragment_epilogue import _tcgen05_fragment_source_layout_reachable
 from .fragment_epilogue import _tcgen05_fragment_source_layout_supported
+from .fragment_epilogue import _UnsupportedFragment
 from .fragment_epilogue import analyze_tcgen05_fragment_epilogue_candidate
 from .fragment_epilogue import analyze_tcgen05_fragment_epilogue_plan
+from .fragment_epilogue import unplanned_load_refusal
 from .grouped_ab_k import physical_grouped_ab_k
 from .grouped_ab_k import prove_grouped_ab_k_loop
 from .grouped_balanced_workers import GroupedBalancedWorkersPlan
@@ -3768,6 +3774,17 @@ class _MmaOutputStoreAnalysis:
     # of a batched contraction at its tile refuse such a kernel:
     # ``plan_tcgen05_pipeline`` and ``detect_warp_mma_gemm``.
     batch_off_its_begin: bool = False
+    # The fragment epilogue applies a row mask to its store, which only the
+    # register-direct store can predicate.
+    fragment_epilogue_masked: bool = False
+    # The planner declines the fragment epilogue's program, and the kernel
+    # stays the candidate it was before the planner's later forms
+    # (``fragment_epilogue._extract_region_before_the_forms``): each config
+    # that asks for the plan is refused for this reason.
+    fragment_epilogue_unplanned: Tcgen05EpilogueDecline | None = None
+    # The planner took the fragment epilogue's program before its later
+    # forms (``fragment_epilogue._planned_before_the_forms``).
+    fragment_epilogue_planned_before: bool = False
 
 
 def _mma_tiles_are_static_full(
@@ -3933,9 +3950,33 @@ def ensure_tcgen05_fragment_epilogue_plan(
         node, bm=bm, bn=bn, bk=bk
     ):
         return False
+    output_store = candidate.output_store_analysis
+    unplanned = (
+        None if output_store is None else output_store.fragment_epilogue_unplanned
+    )
+    if unplanned is not None:
+        # The planner declined the program at bind, and the kernel stayed the
+        # candidate it was (``_analyze_mma_output_stores``): the config is
+        # refused for the decline's reason.
+        cute_state.reject_tcgen05_fragment_epilogue_plan(
+            node, bm=bm, bn=bn, bk=bk, decline=unplanned
+        )
+        return False
 
-    def reject() -> bool:
-        cute_state.reject_tcgen05_fragment_epilogue_plan(node, bm=bm, bn=bn, bk=bk)
+    def reject(code: str | None = None, message: str = "", where: Node = node) -> bool:
+        # A refusal names the node it is about: the contraction, or the store
+        # of the plan once there is one.
+        cute_state.reject_tcgen05_fragment_epilogue_plan(
+            node,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            decline=(
+                None
+                if code is None
+                else _UnsupportedFragment(code, message, where).decline()
+            ),
+        )
         return False
 
     analysis = candidate.operands
@@ -3947,7 +3988,9 @@ def ensure_tcgen05_fragment_epilogue_plan(
         is not None
     ]
     if anchors != [node]:
-        return reject()
+        return reject(
+            "E-REGION", f"the kernel has {len(anchors)} contractions, not one"
+        )
     if not (
         _tcgen05_fragment_epilogue_operands_supported(analysis)
         and _tcgen05_fragment_source_layout_supported(
@@ -3956,11 +3999,19 @@ def ensure_tcgen05_fragment_epilogue_plan(
             input_dtype=analysis.lhs.source_fake.dtype,
         )
         and _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
-        and cluster_m_knob(config) == 1
-        and cluster_n_knob(config) == 1
-        and config.get(
-            TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL
+    ):
+        return reject(
+            "C-RESIDENCY",
+            f"no thread-local ownership layout for {bm}x{bn}x{bk} tiles of this "
+            "contraction (whole 128x64 or 128x128 tiles of a batched FP16/BF16 "
+            "product)",
         )
+    if not (cluster_m_knob(config) == 1 and cluster_n_knob(config) == 1):
+        return reject(
+            "C-RESIDENCY", "the thread-local epilogue runs on one-CTA tiles only"
+        )
+    if not (
+        config.get(TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL)
         == TCGEN05_EPILOGUE_LAYOUT_NORMAL
         and config.get(
             TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY,
@@ -3969,7 +4020,12 @@ def ensure_tcgen05_fragment_epilogue_plan(
         == Tcgen05LayoutStrategy.DEFAULT.value
         and warp_spec_from_config(config).store_warps == 0
     ):
-        return reject()
+        return reject(
+            "C-SINK",
+            "the thread-local epilogue needs the default epilogue layout and "
+            "layout strategy and no dedicated store warp",
+        )
+    declines: list[Tcgen05EpilogueDecline] = []
     plan = analyze_tcgen05_fragment_epilogue_plan(
         fn.codegen.codegen_graphs,
         node,
@@ -3980,13 +4036,51 @@ def ensure_tcgen05_fragment_epilogue_plan(
         bk=bk,
         input_dtype=analysis.lhs.source_fake.dtype,
         source_global_shape=_tcgen05_fragment_epilogue_source_global_shape(analysis),
+        declines=declines,
     )
     if plan is None:
-        return reject()
-    if not _tcgen05_fragment_epilogue_plan_output_supported(plan) or any(
-        "codegen" in owned.meta for owned in plan.owned_nodes
+        cute_state.reject_tcgen05_fragment_epilogue_plan(
+            node, bm=bm, bn=bn, bk=bk, decline=declines[0] if declines else None
+        )
+        return False
+    if plan.new_in_no_form:
+        # A program in the later source forms is asked this at bind
+        # (``_ordinary_epilogue_decline``), where a decline leaves its kernel
+        # the lowering it had.  This is the new program that names none of
+        # them: its kernel was a candidate all along, refused under every
+        # config, so its bind stays and each config answers.
+        decline = _new_program_decline(
+            fn.codegen.codegen_graphs,
+            shifted_loops=bool(
+                HostFunction.current().device_ir.noncanonical_task_origin_block_ids
+            ),
+            stores=(plan.store_node,),
+        )
+        if decline is not None:
+            cute_state.reject_tcgen05_fragment_epilogue_plan(
+                node, bm=bm, bn=bn, bk=bk, decline=decline
+            )
+            return False
+    if not _tcgen05_fragment_epilogue_plan_output_supported(plan):
+        return reject("E-STORE", "the destination is not row-major", plan.store_node)
+    if plan.mask_node is not None and (
+        config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        != TCGEN05_C_STORE_MODE_DIRECT
     ):
-        return reject()
+        # The TMA store writes whole tiles; only the register-direct store
+        # predicates the rows a lane writes.
+        return reject(
+            "C-SINK",
+            "a row-masked store needs the register-direct store "
+            f"({TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_DIRECT!r})",
+            plan.store_node,
+        )
+    if any("codegen" in owned.meta for owned in plan.owned_nodes):
+        return reject(
+            "E-REGION",
+            "a program value was generated before the plan was committed",
+            plan.store_node,
+        )
     cute_state.register_tcgen05_fragment_epilogue_plan(plan)
     return True
 
@@ -5112,6 +5206,19 @@ def tcgen05_fragment_epilogue_present(graphs: list[GraphInfo]) -> bool:
     )
 
 
+def tcgen05_fragment_epilogue_masked(graphs: list[GraphInfo]) -> bool:
+    """Whether a thread-local epilogue region applies a row mask to its store."""
+    return any(
+        isinstance(
+            output_analysis := node.meta.get(_MMA_OUTPUT_STORE_ANALYSIS_META_KEY),
+            _MmaOutputStoreAnalysis,
+        )
+        and output_analysis.fragment_epilogue_masked
+        for graph_info in graphs
+        for node in graph_info.graph.nodes
+    )
+
+
 def can_codegen_cute_mma_aten(
     node: Node,
     with_acc: bool,
@@ -5281,6 +5388,7 @@ def analyze_cute_mma_node(
                     node,
                     operands,
                     graphs=device_ir.graphs,
+                    shifted_loops=bool(device_ir.noncanonical_task_origin_block_ids),
                 )
             node.meta[_MMA_OUTPUT_STORE_ANALYSIS_META_KEY] = output_store_analysis
         if needs_output_store_analysis and output_store_analysis is None:
@@ -10196,14 +10304,295 @@ def _analyze_packed_split_mma_output_store(
     )
 
 
+def write_beside_collective_matmul(
+    graphs: Sequence[GraphInfo], owned: Collection[Node]
+) -> Node | None:
+    """An effect that stands beside a collective matmul: a node with a side
+    effect under the root loop of ``owned``, the matmul's own effects (its
+    fused epilogue's store, or the stores of its worklist), that is none of
+    them.
+
+    The proofs that make a kernel a tcgen05 candidate look at the contraction
+    and at what reads its nodes.  A statement beside it that reads none of
+    them is outside every such proof, and the collective path runs the rest
+    of the root's body once a thread, not once an element: it refuses a
+    store or an atomic that reads per-element tile coordinates when it
+    generates the code (``kept[tile_n] = other[tile_n]``), and it renders a
+    print or an impure instruction with a zero in place of the element.  A
+    source form that makes new tcgen05 candidates asks this first: a kernel
+    with such an effect is none, and keeps the default config and the
+    configs it had.
+
+    What counts is what the device IR's dead-code elimination keeps
+    (``fx_side_effects.is_impure_node``: a store, a prefetch, an atomic, a
+    device print, a breakpoint, an assertion, inline assembly that is not
+    declared pure, a remote copy), less the tracing ops, which are the
+    kernel's structure and no effect of their own.  The graphs read are the
+    root loop's, every graph nested under it, the bodies of its ``if``,
+    ``for`` and ``while`` statements, and after them the combine functions
+    of the ``hl.reduce`` and ``hl.associative_scan`` calls in these graphs:
+    an impure node of a combine function is an effect of the statement
+    that reduces with it.  A random draw counts only as an operation that
+    ``rewrite_implicit_random_ops`` has left (``Node.is_impure`` takes one
+    for impure).  The draws it lowers are, when the planner reads the
+    kernel, arithmetic on a seed and on positions, in a combine function
+    as in the root loop, and one that nothing reads has left no node: such
+    a value reaches memory through an effect or not at all.  Another root
+    loop of the kernel is a grid of its own, which the generic lowering
+    emits whatever the matmul's loop becomes: a row mover in front of
+    ``hl.barrier()`` stores there and stands beside nothing.
+    """
+    from ...language import _tracing_ops
+    from ...language import reduce_ops
+    from ...language import scan_ops
+    from ..device_ir import RootGraphInfo
+    from ..fx_side_effects import is_impure_node
+    from .local_atomic import _reachable_graphs
+
+    structure = (
+        _tracing_ops._for_loop,
+        _tracing_ops._for_loop_step,
+        _tracing_ops._while_loop,
+        _tracing_ops._if,
+        _tracing_ops._phi,
+    )
+    combined = (reduce_ops._reduce, scan_ops._associative_scan)
+    by_id = {info.graph_id: info for info in graphs}
+    nested = [info for info in graphs if not isinstance(info, RootGraphInfo)]
+    for root in graphs:
+        if not isinstance(root, RootGraphInfo):
+            continue
+        read = {info.graph_id: info for info in _reachable_graphs([root, *nested])}
+        # The combine functions follow the statements' graphs, each once.
+        pending = list(read.values())
+        while pending:
+            for node in pending.pop(0).graph.nodes:
+                if node.target in combined:
+                    combine = by_id[cast("int", node.args[0])]
+                    if combine.graph_id not in read:
+                        read[combine.graph_id] = combine
+                        pending.append(combine)
+        nodes = [node for info in read.values() for node in info.graph.nodes]
+        if not any(node in owned for node in nodes):
+            continue
+        for node in nodes:
+            if (
+                node.op == "call_function"
+                and node not in owned
+                and node.target not in structure
+                and is_impure_node(node)
+            ):
+                return node
+    return None
+
+
+def _config_picks_the_side(if_node: Node) -> bool:
+    """Whether a config, not the device, picks the side of ``if_node`` that
+    runs, under every config: its test is a constant, or it reads nothing but
+    block sizes that every config makes integers (a searched block, a fixed
+    one written as an integer).  Codegen folds such a test and emits one side
+    inline (``DeviceFunction.evaluate_constexpr_condition``).  A test on
+    loaded data, on a tile's position or on a block whose size is no integer
+    is the device's."""
+    test = if_node.args[0]
+    value = test.meta["val"] if isinstance(test, Node) else test
+    if isinstance(value, (bool, int)):
+        return True
+    if not isinstance(value, torch.SymBool):
+        return False
+    expr = value._sympy_()
+    if not isinstance(expr, sympy.Basic):
+        return False
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+    for symbol in expr.free_symbols:
+        info = origins.get(symbol)
+        if info is None or not isinstance(info.origin, BlockSizeOrigin):
+            return False
+        source = env.block_sizes[info.origin.block_id].block_size_source
+        if isinstance(source, FixedBlockSizeSource):
+            if not isinstance(source.value, int):
+                return False
+        elif not isinstance(source, LoopSpecBlockSizeSource):
+            return False
+    return True
+
+
+def _ifs_over(graphs: Sequence[GraphInfo], nodes: Collection[Node]) -> list[Node]:
+    """The ``if`` statements that a node of ``nodes`` runs under, each once,
+    from a node's innermost one outwards.
+
+    A graph can stand under several ids, and an id can have several callers:
+    reduction rolling appends a rolled graph under a new id and points the
+    original entry at the same graph object, and it gives a caller's sweep
+    copies of the bodies the sweep owns, beside their standalone entries.
+    The walk follows every entry of a graph and every caller of an entry, so
+    an ``if`` over any of them counts."""
+    from ...language import _tracing_ops
+    from ..device_ir import control_flow_child_graph_ids
+
+    entries: dict[int, list[int]] = {}
+    for info in graphs:
+        entries.setdefault(id(info.graph), []).append(info.graph_id)
+    callers: dict[int, dict[Node, None]] = {}
+    for info in graphs:
+        for node in info.graph.nodes:
+            for child in control_flow_child_graph_ids(node):
+                callers.setdefault(child, {})[node] = None
+    over: dict[Node, None] = {}
+    walked: set[int] = set()
+    pending = [node.graph for node in nodes]
+    while pending:
+        graph = pending.pop(0)
+        if id(graph) in walked:
+            continue
+        walked.add(id(graph))
+        for graph_id in entries.get(id(graph), ()):
+            for call in callers.get(graph_id, ()):
+                if call.target is _tracing_ops._if:
+                    over[call] = None
+                pending.append(call.graph)
+    return list(over)
+
+
+def _new_program_decline(
+    graphs: Sequence[GraphInfo],
+    *,
+    shifted_loops: bool,
+    stores: Collection[Node],
+) -> Tcgen05EpilogueDecline | None:
+    """What the kernel of a program that is new to the thread-local planner
+    must hold: a program the planner did not take before its later source
+    forms (``fragment_epilogue._planned_before_the_forms``), in one of them
+    or in none.
+
+    * No effect beside the program's ``stores``
+      (``write_beside_collective_matmul``): the collective path refuses a
+      per-element store beside the contraction and prints a zero for a
+      per-element value.
+    * No ``shifted_loops``, a loop of the kernel that is not written to
+      begin at 0 in unit steps (``DeviceIR.noncanonical_task_origin_block_ids``):
+      the planner's proofs for these programs take a tile's begin from 0 up
+      to its loop's extent (``fragment_epilogue._begin_variable``).
+    * No store under an ``if`` whose side the device picks (``_ifs_over``,
+      less the ones a config decides, ``_config_picks_the_side``): the
+      tcgen05 pipeline is planned for a contraction that every tile of the
+      grid runs, and its role partitioner does not enter a branch.  The
+      region check alone does not see this branch: it refuses one that
+      hands a program value on, and a branch that binds the accumulator
+      again after the store hands on none.
+    """
+    beside = write_beside_collective_matmul(graphs, stores)
+    if beside is not None:
+        return _UnsupportedFragment(
+            "E-REGION",
+            "the kernel has an effect of its own beside the contraction's store "
+            "(a statement beside a collective matmul runs once a thread, not "
+            "once an element)",
+            beside,
+        ).decline()
+    if shifted_loops:
+        return Tcgen05EpilogueDecline(
+            "E-LIMIT",
+            "a loop of the kernel is not written to begin at 0 in unit steps "
+            "(tile begins of such a loop are not modelled in the bounds proofs)",
+        )
+    for branch in _ifs_over(graphs, stores):
+        if not _config_picks_the_side(branch):
+            return _UnsupportedFragment(
+                "E-REGION",
+                "the program's store runs under an `if` that the device decides "
+                "(the tcgen05 pipeline is planned for a contraction that every "
+                "tile of the grid runs)",
+                branch,
+            ).decline()
+    return None
+
+
+def _ordinary_epilogue_decline(
+    graphs: list[GraphInfo],
+    *,
+    shifted_loops: bool,
+    stores: Collection[Node],
+    owned: Collection[Node],
+    kept: bool = False,
+) -> Tcgen05EpilogueDecline | None:
+    """Why a program in the planner's later source forms is not planned.
+
+    The forms of ``fragment_epilogue._ordinary_forms`` were admitted into
+    kernels that existed before the planner took them.  A config of such a
+    kernel, saved or written then, must mean what it meant, so the planner
+    takes a program in these forms only from a kernel that no other
+    lowering compiles: one whose program (``owned``) splits, with
+    ``hl.split``, a view that the generic lowering refuses under every
+    config (``cute_reshape.thread_moving_split``: the gate of interleaved
+    panels, ``value.reshape(m, n // 16, 2, 8)``), and stands under no ``if``
+    that a config decides (``_config_picks_the_side``): a branch on block
+    sizes leaves the program out under some configs, and the generic
+    lowering compiles what is left.  Every other kernel keeps the lowering
+    it had in full, with its default config, its seeds and the meaning of
+    each of its configs.
+
+    A kernel with such a split is not planned either, and stays the kernel
+    the generic lowering refuses:
+
+    * with several contractions, where the plan, which needs the kernel's
+      only one, could not own the region under any config, and candidacy
+      would only take the tcgen05 search from the other contractions;
+    * where it fails what every new program is asked
+      (``_new_program_decline``): an effect beside the program's
+      ``stores``, ``shifted_loops``, or a store under an ``if`` that the
+      device decides.
+
+    ``kept`` says that the kernel had no lowering to keep: it was a candidate
+    of the tcgen05 search before these forms, and no config planned it
+    (``Tcgen05FragmentEpilogueCandidate.kept``).
+    """
+    stays = (
+        "this kernel stays the candidate it was, which no config plans"
+        if kept
+        else "this kernel keeps its lowering"
+    )
+    if not any(thread_moving_split(node) is not None for node in owned):
+        return Tcgen05EpilogueDecline(
+            "E-LIMIT",
+            "a program in these source forms is planned only for a kernel that "
+            "no other lowering compiles (one that splits, with hl.split, a view "
+            "which turns a dimension of the accumulator's tile into three or "
+            f"more); {stays}",
+        )
+    for branch in _ifs_over(graphs, [*stores, *owned]):
+        if _config_picks_the_side(branch):
+            return _UnsupportedFragment(
+                "E-LIMIT",
+                "a program in these source forms is planned only for a kernel "
+                "that no other lowering compiles, and a config decides this "
+                "`if` over the program (the generic lowering compiles the "
+                f"kernel where the config leaves the program out); {stays}",
+                branch,
+            ).decline()
+    contractions = sum(
+        _decode_cute_mma_target(node, graphs=graphs) is not None
+        for graph_info in graphs
+        for node in graph_info.graph.nodes
+    )
+    if contractions != 1:
+        return Tcgen05EpilogueDecline(
+            "E-REGION", f"the kernel has {contractions} contractions, not one"
+        )
+    return _new_program_decline(graphs, shifted_loops=shifted_loops, stores=stores)
+
+
 def _analyze_mma_output_stores(
     mma_node: Node,
     analysis: _MmaOperandAnalysis,
     *,
     graphs: list[GraphInfo],
+    shifted_loops: bool,
 ) -> _MmaOutputStoreAnalysis | None:
     from ..compile_environment import CompileEnvironment
 
+    env = CompileEnvironment.current()
     # A batched contraction that names a batch off its tile's begin, in an
     # operand's load (``a[batch.end]``) or in a store of its value
     # (``out[batch.end]``): the block ids read the scalar as the batch tile,
@@ -10216,37 +10605,77 @@ def _analyze_mma_output_stores(
     off_its_begin = _names_a_batch_off_its_begin(
         analysis.lhs
     ) or _names_a_batch_off_its_begin(analysis.rhs)
-    analyzed_stores = analyze_tcgen05_matmul_store_chains(graphs, mma_node)
-    if analyzed_stores is None:
-        region_store = analyze_tcgen05_fragment_epilogue_candidate(
+
+    def fragment_epilogue() -> _MmaOutputStoreAnalysis | None:
+        """The thread-local epilogue planner's answer for this accumulator.
+
+        Asked when the code after the contraction is no whitelisted chain, and
+        when it is one whose store the chain path cannot emit: the planner
+        owns such a region, or its reason is what the kernel's user is told.
+
+        A kernel that the preflight held before the planner's later forms,
+        and that compiled under no config then, is not handed to the generic
+        lowering by a decline of the planner's
+        (``analyze_tcgen05_fragment_epilogue_candidate``): a candidate whose
+        program no plan took stays one, refused with each config for the
+        decline's reason (``fragment_epilogue_unplanned``), and a bind that
+        ended at a load of one entry at a scalar of a tile ends the same way.
+        """
+        if tcgen05_sinks_only(graphs, mma_node):
+            # Row-reduction sinks alone: no output tile, so neither an
+            # explicit epilogue tile nor the TMA-store direct-entry path.
+            # Asked ahead of the planner, which has no tile store to plan
+            # and whose decline or refusal would take the sinks' lowering
+            # from the kernel.
+            return _MmaOutputStoreAnalysis(
+                explicit_epi_tile_compatible=False, output_column_major=False
+            )
+        candidate = analyze_tcgen05_fragment_epilogue_candidate(
             graphs,
             mma_node,
             expected_output_block_ids=analysis.output_block_ids,
         )
-        if region_store is not None:
+        decline, unplanned = candidate.decline, candidate.unplanned
+        if decline is None and unplanned is None and candidate.ordinary_forms:
+            gate = _ordinary_epilogue_decline(
+                graphs,
+                shifted_loops=shifted_loops,
+                stores=candidate.stores,
+                owned=candidate.owned,
+                kept=candidate.kept,
+            )
+            if gate is not None:
+                if candidate.ends_the_bind:
+                    raise unplanned_load_refusal()
+                if candidate.kept:
+                    unplanned = gate
+                else:
+                    decline = gate
+        if decline is None:
             return _MmaOutputStoreAnalysis(
                 explicit_epi_tile_compatible=False,
                 output_column_major=False,
                 requires_fragment_epilogue=True,
-                # The store of the fragment epilogue's region is asked as the
-                # chains' stores are: ``hl.store(out, [batch.end, tile_m,
-                # tile_n], value)`` takes a value of rank 3, which the
-                # region's plans would store at the batch tile.
+                # The stores of the fragment epilogue's region are asked as
+                # the chains' stores are: ``hl.store(out, [batch.end, tile_m,
+                # tile_n], value)`` takes a value of rank 3, a store that the
+                # region's plans emit at the batch tile's begin or refuse.
                 batch_off_its_begin=off_its_begin
-                or _stores_a_batch_off_its_begin(analysis, [region_store]),
+                or _stores_a_batch_off_its_begin(analysis, list(candidate.stores)),
+                fragment_epilogue_masked=candidate.masked,
+                fragment_epilogue_unplanned=unplanned,
+                fragment_epilogue_planned_before=candidate.planned_before,
             )
-        if tcgen05_sinks_only(graphs, mma_node):
-            # Row-reduction sinks alone: no output tile, so neither an
-            # explicit epilogue tile nor the TMA-store direct-entry path.
-            return _MmaOutputStoreAnalysis(
-                explicit_epi_tile_compatible=False, output_column_major=False
-            )
+        env.config_spec.tcgen05.note_epilogue_decline(decline)
         return None
+
+    analyzed_stores = analyze_tcgen05_matmul_store_chains(graphs, mma_node)
+    if analyzed_stores is None:
+        return fragment_epilogue()
     # Asked are the stores of the epilogue's chains, with the stores it adopts.
     off_its_begin = off_its_begin or _stores_a_batch_off_its_begin(
         analysis, [store for store, _chain in analyzed_stores]
     )
-    env = CompileEnvironment.current()
     explicit_epi_tile_compatible = True
     output_column_major: bool | None = None
     radix_layout: RadixStoreLayout | None = None
@@ -10256,16 +10685,21 @@ def _analyze_mma_output_stores(
         tensor_fake = (
             tensor_node.meta.get("val") if isinstance(tensor_node, Node) else None
         )
+        # A chain whose store this path cannot emit for a reason the
+        # thread-local planner may lift (the destination's dtype, the
+        # subscript form, a mask, several stores) is the planner's to judge.
+        # A refused hierarchical layout or store major below is a fact about
+        # the destination, which keeps the generic store lowering.
         if (
             not isinstance(tensor_fake, torch.Tensor)
             or tensor_fake.dtype not in _MMA_SUPPORTED_DTYPES
         ):
-            return None
+            return fragment_epilogue()
         subscripts = store.args[1] if len(store.args) > 1 else None
         if not isinstance(subscripts, (list, tuple)):
-            return None
+            return fragment_epilogue()
         if len(store.args) > 3 and store.args[3] is not None:
-            return None
+            return fragment_epilogue()
         if exact_tile_block_ids(env, subscripts) != analysis.output_block_ids:
             # A fused view/permute store (the only store of the accumulator)
             # whose address separates into hierarchical row and column
@@ -10273,7 +10707,7 @@ def _analyze_mma_output_stores(
             # chain runs on the accumulator's registers as for any store; only
             # the TMA store addresses the destination.
             if len(analyzed_stores) != 1:
-                return None
+                return fragment_epilogue()
             radix_layout = _mma_output_radix_layout(store, analysis)
             if radix_layout is None:
                 return None
@@ -12280,13 +12714,32 @@ def plan_tcgen05_pipeline(
     )
     if unplanned_fragment_candidate is not None:
         if env.config_spec.tcgen05.search_enabled:
+            output_store = unplanned_fragment_candidate.output_store_analysis
+            if (
+                output_store is not None
+                and output_store.batch_off_its_begin
+                and output_store.fragment_epilogue_planned_before
+            ):
+                # A program that the planner took before its later forms, in
+                # a kernel that names a batch off its tile's begin: where the
+                # plan was committed then, a store at ``out[batch.end]`` with
+                # it, the batch's refusal answered the config.  The plan
+                # proves a store's subscripts now and refuses that one; the
+                # kernel keeps the batch's refusal.
+                return refused(
+                    exc.BackendUnsupported("cute", _BATCH_OFF_ITS_BEGIN_REFUSAL)
+                )
             # A thread-local tcgen05 config suppresses root lane loops on the
             # promise that the exhaustive plan can rendezvous all demanded values.
             # Refuse that config if the plan was not committed.
+            decline = df.cute_state.tcgen05_fragment_epilogue_decline()
+            if decline is not None:
+                env.config_spec.tcgen05.epilogue_plan_decline = decline
             return refused(
                 exc.BackendUnsupported(
                     "cute",
-                    "tcgen05 thread-local epilogue ownership proof rejected this config",
+                    "tcgen05 thread-local epilogue ownership proof rejected this "
+                    "config" + ("" if decline is None else f": {decline}"),
                 )
             )
         if mma_impl == "tcgen05":
@@ -15443,6 +15896,119 @@ def _grouped_worklist_alias_plan(
         "tensor_names": names,
         "stored": is_stored,
     }
+
+
+def _fused_epilogue_alias_plan(
+    cg: GenerateAST, fragment_plan: Tcgen05FragmentEpiloguePlan
+) -> dict[str, object] | None:
+    """The launcher's alias guard (``MmaDagAliasGuard``) for a fused tcgen05
+    epilogue whose calls are not checked against the bind's storage facts;
+    ``None`` otherwise.
+
+    The fused epilogue loads a program's host tensors with each subtile of a
+    tile, behind the stores of the tile's earlier subtiles, where the source
+    loads them ahead of the tile's store: with a loaded tensor in the
+    destination's memory a later subtile loads what an earlier one stored.
+    For a kernel's own launches the planner proves the loaded tensors apart
+    from the destination on the bound tensors and declines the kernel
+    otherwise (``fragment_epilogue._extract_store_region``), and the launch
+    carries no guard.  That proof says nothing of the calls of code that a
+    graph runs on its own buffers (``inputs_are_graph_buffers``), unless the
+    graph gives the destination memory of its own (``graph_gives_own_memory``),
+    nor of the calls of a module that asks none which of its arguments share
+    memory (``storage_facts_enforced``): there the launch has the views, and
+    the guard compares the byte spans of the destination and of the loaded
+    tensors and refuses a call whose destination overlaps one of them.  The
+    conditions are those of ``_grouped_worklist_alias_plan``.
+    """
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+    from .cute_mma_dag_codegen import ALIAS_KIND
+    from .view_ops import _no_call_is_asked
+
+    def host_tensor(node: object) -> torch.Tensor | None:
+        if not (
+            isinstance(node, Node)
+            and node.op == "call_function"
+            and node.target is _tracing_ops._host_tensor
+        ):
+            return None
+        tensor = node.meta.get("val")
+        return tensor if isinstance(tensor, torch.Tensor) else None
+
+    env = CompileEnvironment.current()
+    output = host_tensor(fragment_plan.store_node.args[0])
+    if output is None:
+        return None
+    # In the graphs' order: the plan's nodes are a set.
+    loaded: list[torch.Tensor] = []
+    for graph in cg.codegen_graphs:
+        for node in graph.graph.nodes:
+            if (
+                node not in fragment_plan.owned_nodes
+                or node.target is not memory_ops.load
+                or not node.args
+            ):
+                continue
+            tensor = host_tensor(node.args[0])
+            if tensor is not None and all(tensor is not other for other in loaded):
+                loaded.append(tensor)
+    if not loaded:
+        return None
+    runtime_proof = None if env.storage_facts_enforced else _no_call_is_asked
+    if all(
+        output is tensor
+        or tensors_have_proven_disjoint_storage(
+            env, output, tensor, runtime_proof=runtime_proof
+        )
+        for tensor in loaded
+    ) and (not env.inputs_are_graph_buffers or env.graph_gives_own_memory(output)):
+        return None
+    df = cg.device_function
+    # The destination is named ahead of the loaded tensors, as the code that
+    # follows names them: the device function keeps its arguments' order.
+    stored_name = df.tensor_arg(output).name
+    names = [
+        name
+        for name in dict.fromkeys(df.tensor_arg(tensor).name for tensor in loaded)
+        if name != stored_name
+    ]
+    names.append(stored_name)
+    # The guard reads the launch's arguments, so each named tensor stays one
+    # where the device code no longer names it.
+    df.placeholder_args.update(names)
+    return {
+        "kind": ALIAS_KIND,
+        "family": "fused tcgen05 epilogue",
+        "tensor_names": names,
+        "stored": [name == stored_name for name in names],
+    }
+
+
+def _add_alias_plan(
+    plans: list[dict[str, object]], alias_plan: dict[str, object]
+) -> None:
+    """Add ``alias_plan`` to a kernel's wrapper plans.  A launch has one
+    alias guard: where the plans hold one already, it takes the new plan's
+    tensors, a tensor stored in either stored."""
+    for plan in plans:
+        if plan.get("kind") != alias_plan["kind"]:
+            continue
+        names = cast("list[str]", plan["tensor_names"])
+        stored = cast("list[bool]", plan["stored"])
+        for name, is_stored in zip(
+            cast("list[str]", alias_plan["tensor_names"]),
+            cast("list[bool]", alias_plan["stored"]),
+            strict=True,
+        ):
+            if name in names:
+                index = names.index(name)
+                stored[index] = stored[index] or is_stored
+            else:
+                names.append(name)
+                stored.append(is_stored)
+        return
+    plans.append(alias_plan)
 
 
 def _fallback_cluster_refusal(
@@ -19734,6 +20300,18 @@ def _emit_mma_pipeline(
                     tcgen05_deferred_init_warps.add(0)
                 else:
                     prefix.append(statement_from_string(d_prefetch_src))
+        # With TMA operands or without: the guard is the epilogue's, and a
+        # grouped worklist's alias plan, where the kernel has one, is in the
+        # wrapper plans by now.
+        fused_plan = (
+            None
+            if fx_node is None
+            else df.cute_state.tcgen05_fragment_epilogue_plan_for_anchor(fx_node)
+        )
+        if fused_plan is not None:
+            fused_alias_plan = _fused_epilogue_alias_plan(cg, fused_plan)
+            if fused_alias_plan is not None:
+                _add_alias_plan(cute_codegen_state(cg).wrapper_plans, fused_alias_plan)
         prefix.append(
             statement_from_string(
                 f"{smem_a_ptr} = cute.arch.alloc_smem("

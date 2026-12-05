@@ -53,7 +53,9 @@ class MmaDagAliasGuard:
 
     A grouped worklist whose bind does not prove its stored tensors apart
     from the tensors it loads carries the same guard, and its plan names
-    its own ``family`` for the refusal's words.
+    its own ``family`` for the refusal's words.  So does a fused tcgen05
+    epilogue whose calls are not checked against the bind's storage facts,
+    over its destination and the tensors that its program loads.
 
     The spans follow from the pinned tensor metadata, so a guard built for
     one launch holds for the fast relaunches that share that metadata; the

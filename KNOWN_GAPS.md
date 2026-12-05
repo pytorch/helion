@@ -1052,21 +1052,27 @@ these labelled lines.
   that runs its contraction under `if batch.end < batches:`.
   The second loads one entry of a table at a scalar of the batch tile
   under the stored value, `(acc * scale[batch.end]).to(out.dtype)`, at
-  the tile's begin as at its end: the epilogue's region matches the tile
-  of each subscript of a load with a dimension of the load's result, this
-  result has none, and the bind ends in `BackendUnsupported` ("a load of
-  one entry at a scalar of a tile").
+  the tile's begin as at its end. At the tile's begin the epilogue takes
+  such a load from a kernel that no other lowering compiles alone (one
+  whose program splits a view that moves elements between threads,
+  `_ordinary_epilogue_decline` in `helion/_compiler/cute/cute_mma.py`);
+  at the tile's end it takes the load from no kernel. The bind of every
+  other kernel ends in `BackendUnsupported` ("a load of one entry at a
+  scalar of a tile").
   The third loads the entry at `batch.begin + 1`, an integer that is no
   tile and no scalar of one, under the value of an accumulator of rank 3:
-  the load stays in the epilogue's region, and the region's plan refuses
-  each config ("tcgen05 thread-local epilogue ownership proof rejected
-  this config").
-  The fourth stores at a scalar of the batch tile, its begin or its end,
-  a value of an accumulator of rank 2 that the epilogue's region takes,
-  such as the table-scaled `(acc * torch.exp(scale[address])).to(out.dtype)`:
-  with its operands at a scalar of the batch tile the accumulator has no
-  batch dimension, and the region's plan, which reads accumulators of
-  rank 3, refuses each config with the same text.
+  a kernel that the epilogue takes no such load from (the second kind's
+  condition) stays a candidate of the search, and each of its configs is
+  refused ("tcgen05 thread-local epilogue ownership proof rejected this
+  config").
+  The fourth stores a value of an accumulator of rank 2 that the
+  epilogue's region takes, such as the table-scaled
+  `(acc * torch.exp(scale[address])).to(out.dtype)`, at the end of the
+  batch tile, or at its begin into an output of a batch more than the
+  operands: the region's plan emits the store at the tile's begin, into
+  a destination of the contraction's batches, and refuses each config
+  with the same text. Stored at the tile's begin into an output of the
+  operands' batches, the value is planned.
   Bound without a device for a B200 (BF16 operands of 4 x 512 x 256 and
   4 x 256 x 512) over a batch tile of one batch. For the first kind the
   default config, the first seed of the search and a flat config of a
@@ -1120,10 +1126,13 @@ these labelled lines.
   loop that begins at an outer tile's scalar and a root that begins below
   zero among them; and the branches around the contraction
   (`if batch.end < batches:`). The backend has no range analysis of a
-  kernel's subscripts today: the matchers (`_analyze_mma_output_stores` in
-  `helion/_compiler/cute/cute_mma.py`,
+  kernel's subscripts today, apart from the bounds that the thread-local
+  epilogue proves for a tile-uniform index of a load that it takes
+  (`_prove_uniform_index_in_bounds` in
+  `helion/_compiler/cute/fragment_epilogue.py`): the matchers
+  (`_analyze_mma_output_stores` in `helion/_compiler/cute/cute_mma.py`,
   `analyze_tcgen05_fragment_epilogue_candidate` in
-  `helion/_compiler/cute/fragment_epilogue.py`) read the tiles of the
+  `helion/_compiler/cute/fragment_epilogue.py`) otherwise read the tiles of the
   subscripts and static extents alone. For the second and the third kind
   the lowering that would take the load over is also the one of
   tile-block-size-subscript-read-as-the-tile: with the stored value scaled

@@ -4078,6 +4078,15 @@ def _(state: CodegenState) -> ast.AST:
     assert isinstance(ast_subscript, (list, tuple))
     raw_value = state.ast_args[2]
     extra_mask = state.ast_args[3]
+    if (
+        state.device_function.cute_state.tcgen05_fragment_epilogue_plan_for_store(
+            state.fx_node
+        )
+        is not None
+    ):
+        # The committed thread-local epilogue owns its store's mask: the plan
+        # renders the row predicate itself.
+        extra_mask = None
     assert isinstance(extra_mask, (type(None), ast.AST))
     value_node = None
     if state.fx_node is not None and len(state.fx_node.args) > 2:

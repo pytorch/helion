@@ -6368,10 +6368,15 @@ def normalize_reduction_threads(
                     # or one whose tile could not shrink far enough, so the
                     # autotuner skips it.
                     if available < 2:
+                        # A tcgen05 config on a kernel the thread-local
+                        # epilogue planner declined is judged as a generic
+                        # one, and ends here when its tile is a GEMM tile:
+                        # say why it is not a tcgen05 config.
                         raise InvalidConfig(
                             f"cute backend: reduction axis {i} has no thread "
                             f"budget left (non-reduction axes use "
                             f"{other_threads} of {budget} threads)."
+                            + config_spec.tcgen05.epilogue_decline_note(config)
                         )
                     forms_register_tile = (
                         register_tiles
