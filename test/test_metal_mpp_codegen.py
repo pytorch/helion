@@ -434,8 +434,9 @@ class TestMppCodegen(unittest.TestCase):
         ):
             with self.subTest(dtype=x.dtype, signed=signed):
                 msl = render_msl(codes_by_k, (x, wpt, signed), config)
+                # Every tile whole: the view's extents are static.
                 self.assertIn(
-                    f"tensor<device {fmt}, dextents<int32_t, 2>, tensor_inline>("
+                    f"tensor<device {fmt}, extents<int32_t, 64, 64>, tensor_inline>("
                     "(device uchar*)(wpt) + ",
                     msl,
                 )
@@ -713,6 +714,43 @@ class TestMppElementRuns(unittest.TestCase):
         msl = self._msl(torch.float16)
         self.assertIn("_mpp_store0.store(_mpp_store0_view);", msl)
         self.assertNotIn("_rs_", msl)
+
+
+class TestMppStaticViews(unittest.TestCase):
+    """A device view whose tiles are all whole takes static extents
+    (``mpp_matmul.whole_dims``)."""
+
+    def _views(self, m: int, n: int, k: int) -> list[str]:
+        h = torch.float16
+        x, y = torch.randn(m, k, dtype=h), torch.randn(k, n, dtype=h)
+        msl = render_msl(
+            mm_store,
+            (x, y, torch.empty(m, n, dtype=h)),
+            helion.Config(block_sizes=[32, 32, 32], num_warps=4, metal_matmul="mpp"),
+        )
+        return re.findall(r"auto _mpp_[ab] = tensor<device [^;]*;", msl)
+
+    def test_whole_tiles(self) -> None:
+        lhs, rhs = self._views(64, 96, 128)
+        for view in (lhs, rhs):
+            self.assertIn("extents<int32_t, 32, 32>, tensor_inline>", view)
+            self.assertIn("extents<int32_t, 32, 32>(), metal::array<int32_t, 2>", view)
+            self.assertNotIn("metal::min", view)
+
+    def test_partial_tiles(self) -> None:
+        """80 rows over 32-row tiles: the lhs's M dim keeps its clamped
+        extent and the handle its run-time extents, beside a whole K; the
+        rhs, whole, is static."""
+        lhs, rhs = self._views(80, 96, 128)
+        self.assertIn("dextents<int32_t, 2>(32, (int)metal::min((long)(80)", lhs)
+        self.assertIn("extents<int32_t, 32, 32>(), metal::array<int32_t, 2>", rhs)
+
+    def test_partial_k(self) -> None:
+        """A K of 100 over 32-wide K tiles: the last K tile is partial, so
+        both views keep their K dim's clamped extent and run-time extents."""
+        for view in self._views(64, 96, 100):
+            self.assertIn("dextents<int32_t, 2>", view)
+            self.assertIn("metal::min((long)(100)", view)
 
 
 class TestMppFreshResults(unittest.TestCase):
