@@ -19,6 +19,7 @@ import torch
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max as SymbolicMax
 from torch.utils._sympy.functions import Min as SymbolicMin
+from torch.utils._sympy.functions import PythonMod
 
 from .. import exc
 
@@ -403,7 +404,7 @@ def _analyze_integer_expression(
             return sympy.sympify(begin), sympy.sympify(
                 begin + (end - begin - 1) // step * step
             )
-        if isinstance(value, sympy.Mod) and len(value.args) == 2:
+        if isinstance(value, (sympy.Mod, PythonMod)) and len(value.args) == 2:
             dividend, modulus = value.args
             if not isinstance(modulus, sympy.Integer) or modulus <= 0:
                 return None
@@ -531,7 +532,7 @@ def _analyze_integer_expression(
         interval = bounds(rebuilt)
         if interval is not None and sympy.simplify(interval[1] - interval[0]) == 0:  # pyrefly: ignore[unsupported-operation]
             return sympy.simplify(interval[0])
-        if rebuilt.func is sympy.Mod and len(children) == 2:
+        if rebuilt.func in (sympy.Mod, PythonMod) and len(children) == 2:
             child = bounds(cast("sympy.Expr", children[0]))
             in_range = (
                 child is not None
@@ -543,7 +544,7 @@ def _analyze_integer_expression(
                 )
             )
             return cast("sympy.Expr", children[0]) if in_range else rebuilt
-        if rebuilt.has(sympy.Mod):
+        if rebuilt.has(sympy.Mod, PythonMod):
             return rebuilt
         if rebuilt.func not in (sympy.Min, sympy.Max):
             return sympy.simplify(rebuilt)
@@ -551,13 +552,18 @@ def _analyze_integer_expression(
         if None in intervals:
             return rebuilt
         concrete = cast("tuple[tuple[sympy.Expr, sympy.Expr], ...]", intervals)
-        side, operation = (
-            (1, operator.le) if rebuilt.func == sympy.Min else (0, operator.ge)
-        )
+        smaller = rebuilt.func == sympy.Min
         for index, child in enumerate(children):
+            # A symbolic comparison has no truth value: prove it instead.
             if all(
-                # pyrefly: ignore [bad-argument-type]
-                operation(concrete[index][side], other[1 - side])
+                _is_provably_nonnegative(
+                    # pyrefly: ignore [unsupported-operation]
+                    other[0] - concrete[index][1]
+                    if smaller
+                    # pyrefly: ignore [unsupported-operation]
+                    else concrete[index][0] - other[1],
+                    None,
+                )
                 for other_index, other in enumerate(concrete)
                 if other_index != index
             ):
@@ -840,8 +846,9 @@ def _canonical_piece(
     piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
 ) -> _CoordinateRelationPiece:
     """Equal pieces spelled alike: a strided range of one element has step 1,
-    and a Min/Max, whole bound or inside one, drops the arguments the source
-    box proves never win."""
+    a Min/Max, whole bound or inside one, drops the arguments the source box
+    proves never win, and a quotient or remainder whose value the source box
+    fixes (or, for a remainder, keeps below its modulus) folds."""
 
     def one_element(
         ranges: tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...],
@@ -894,15 +901,21 @@ def _canonical_piece(
             source_bounds, one_element(piece.target_ranges)
         )
     if not any(
-        bound.has(*clips)
+        bound.has(*clips, FloorDiv, sympy.Mod, PythonMod)
         for _axis, begin, end, _step in piece.target_ranges
         for bound in (begin, end)
     ):
         return piece
 
     def bounded(bound: sympy.Expr) -> sympy.Expr:
-        # A clip inside a sum folds as a whole bound does: else one point's
-        # begin and end spell differently (4 and Min(4, 64 - 4 t) + 1).
+        # A quotient or remainder the source box fixes folds (the interval
+        # analysis of the scheduler's proofs); a clip inside a sum folds as a
+        # whole bound does: else one point's begin and end spell differently
+        # (4 and Min(4, 64 - 4 t) + 1).
+        if bound.has(FloorDiv, sympy.Mod, PythonMod):
+            bound = _simplify_logical_expression(
+                bound, source_domain, cast("ConcreteRelationBounds", source_bounds)
+            )
         return cast("sympy.Expr", bound.replace(lambda e: e.func in clips, unclipped))
 
     return _CoordinateRelationPiece(
