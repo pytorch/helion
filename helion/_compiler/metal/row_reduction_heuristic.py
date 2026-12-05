@@ -38,6 +38,7 @@ from ..inductor_lowering import ReductionLowering
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
 from .backend import MetalBackend
+from .loop_counter import steps_fit_int
 
 if TYPE_CHECKING:
     from ...autotuner.config_fragment import BlockSizeFragment
@@ -200,3 +201,79 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 )
             )
         return seeds
+
+
+class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
+    """Use a group per outer element for very long contiguous streaming passes.
+
+    Serializing an entire inner extent in one thread gives adjacent lanes the
+    stride of the outer dimension. Keep the existing four-SIMD contiguous
+    lane seed as the no-search schedule when there is enough outer work.
+    The seed's 1024-element pass block is 128 threads of 8 lanes, the 16-byte
+    width ``metal_row_reduction`` gives a 2-byte load, so only rows whose
+    passes load nothing but 2-byte elements qualify, and only where the
+    passes' ``int`` counters cannot step past ``INT_MAX``
+    (``steps_fit_int``).
+    """
+
+    name = "metal_streaming_reduction"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        if not env.settings.static_shapes:
+            return []
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        outer, passes = plan
+        spec = env.config_spec
+        blocks = {b.block_id: b.size_hint for b in spec.block_sizes}
+        # Require at least 128 iterations of the 1024-element streaming tile and
+        # 256 independent groups; outside this region retain normal search.
+        if blocks.get(outer, 0) < 256 or any(
+            blocks.get(p, 0) < 128 * 1024 for p in passes
+        ):
+            return []
+        # The seed's 8 lanes a thread are one 16-byte load of 2-byte elements:
+        # every load the passes index must be one.
+        loads = [
+            m
+            for m in spec.memory_op_facts
+            if m.kind == "load"
+            and {*m.subscript_block_ids, *m.subscript_affine_block_ids} & set(passes)
+        ]
+        if (
+            not loads
+            or any(m.dtype is None or m.dtype.itemsize != 2 for m in loads)
+            or not steps_fit_int(device_ir, dict.fromkeys(passes, 1024))
+        ):
+            return []
+        stores = [m for m in spec.memory_op_facts if m.kind == "store"]
+        if len(stores) != 1 or stores[0].subscript_block_ids not in {
+            (outer, p) for p in passes
+        }:
+            return []
+        for m in spec.memory_op_facts:
+            if m.row_gather is not None or m.gather_numel is not None:
+                return []
+            for bid, stride, scale in zip(
+                m.subscript_affine_block_ids,
+                m.subscript_strides,
+                m.subscript_index_scales,
+                strict=True,
+            ):
+                if bid in passes and stride * scale not in (0, 1):
+                    return []
+        # Reuse the established row candidate, not a parallel second tiler:
+        # its 1024-element pass blocks of 128 threads.
+        return [
+            config
+            for config in super().get_seed_configs(env, device_ir)
+            if config.block_sizes
+            == [1 if b.block_id == outer else 1024 for b in spec.block_sizes]
+            and config.num_threads
+            == [0 if b.block_id == outer else 128 for b in spec.num_threads]
+        ]

@@ -712,11 +712,13 @@ class MetalBackend(Backend):
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
+        from .row_reduction_heuristic import MetalStreamingReductionHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
 
         return (
             MetalRowReductionHeuristic,
+            MetalStreamingReductionHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
