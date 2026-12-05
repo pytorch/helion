@@ -275,6 +275,7 @@
  "test/test_cute_ordered_mma.py": 3.0,
  "test/test_cute_ordered_phase_views.py": 2.8,
  "test/test_cute_ordered_reference.py": 3.7,
+ "test/test_cute_output_freshness_gpu.py": 2.0,
  "test/test_cute_paged_attention_base2_gpu.py": 14.1,
  "test/test_cute_paged_attention_boundaries_gpu.py": 4.3,
  "test/test_cute_paged_attention_cache_gpu.py": 17.9,
