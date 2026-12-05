@@ -38,6 +38,9 @@ Per rank: 16 heads. The roots:
   of 16 (the MoE quant root's math: E4M3 block scales at the MoE's input
   global scale, E2M1 pairs, low nibble first).
   The MoE kernel then starts routed, on a quantized input.
+  ``route=False`` (a dense layer: no MoE follows) drops the router fold, the
+  routing and the NVFP4 input (their roots run empty); the outputs are the
+  same.
 
 It serves the target's verify window and the MTP draft's attention (one row a
 decode step: 32-pick splits; the window in the draft extend). The splits are
@@ -135,13 +138,22 @@ def mk_config(bound) -> helion.Config:
     first loop's) takes one slot, not ``num_stages - 1`` (no next task to
     prefetch), which leaves shared memory for the gathered latent rows (read
     in place until the P V product)."""
-    stages = [0] * len(bound.config_spec.default_config().config["range_num_stages"])
+    default = bound.config_spec.default_config().config
+    stages = [0] * len(default["range_num_stages"])
     stages[0] = 2
     tails = TAIL_TILES.get(
         tuple(map(int, bound.fake_args[0].shape[:2])), [8, 8, 8, 8, 0]
     )
+    config = dict(CONFIG)
+    if len(default["block_sizes"]) < len(CONFIG["block_sizes"]):
+        # ``route=False``: the router fold's roots are empty, so their K loops
+        # (block sizes 8 and 10) and its attention term's prefetch are gone.
+        config["block_sizes"] = [
+            b for i, b in enumerate(CONFIG["block_sizes"]) if i not in (8, 10)
+        ]
+        tails = tails[:-1]
     return helion.Config(
-        **CONFIG,
+        **config,
         **ring_config_fields(bound, RING_LOADS, gathers=GATHER_LOADS),
         range_num_stages=stages,
         cross_loop_tmem_prefetch=tails,
@@ -176,6 +188,7 @@ def glm5_3_attn_out_tp4(
     input_scale,  # [T, 6144 / 16] e4m3 out: its linear block scales
     rank: int,  # this rank's index in the group: its residual slice r
     group_name: hl.ProcessGroupName,
+    route: hl.constexpr = True,  # False: a dense layer (no fold, routing, NVFP4)
 ):
     hl.specialize(q.size())
     hl.specialize(q.stride())
@@ -399,41 +412,44 @@ def glm5_3_attn_out_tp4(
     for rr_e, rr_c, rr_t in hl.tile(
         [2 * experts, residual_chunks, rows], block_size=[128, 1, None]
     ):
-        rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
-        for rr_k in hl.tile(v_head):
-            rr_acc = hl.dot(
-                router_chunks[rr_e, heads + rr_c.begin, rr_k],
-                residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
-                acc=rr_acc,
+        if route:
+            rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
+            for rr_k in hl.tile(v_head):
+                rr_acc = hl.dot(
+                    router_chunks[rr_e, heads + rr_c.begin, rr_k],
+                    residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
+                    acc=rr_acc,
+                )
+            # hi + lo of the tile's 64 experts
+            rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
+            router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
+                rr_sum.T
             )
-        # hi + lo of the tile's 64 experts
-        rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
-        router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
-            rr_sum.T
-        )
 
     # The router fold's attention term per (64 experts, head): Q_r over the
     # head's value rows.
     for rq_e, rq_h, rq_t in hl.tile(
         [2 * experts, heads, rows], block_size=[128, 1, None]
     ):
-        rq_acc = hl.zeros([rq_e, rq_t], dtype=torch.float32)
-        for rq_k in hl.tile(v_head):
-            rq_acc = hl.dot(
-                router_chunks[rq_e, rq_h.begin, rq_k],
-                attn_v[rq_t, rq_h.begin, rq_k].T,
-                acc=rq_acc,
-            )
-        rq_sum = torch.sum(rq_acc.reshape(2, 64, rq_acc.size(1)), dim=0)
-        router_parts[rq_h.begin, rq_t, rq_e.begin // 2 + hl.arange(64)] = rq_sum.T
+        if route:
+            rq_acc = hl.zeros([rq_e, rq_t], dtype=torch.float32)
+            for rq_k in hl.tile(v_head):
+                rq_acc = hl.dot(
+                    router_chunks[rq_e, rq_h.begin, rq_k],
+                    attn_v[rq_t, rq_h.begin, rq_k].T,
+                    acc=rq_acc,
+                )
+            rq_sum = torch.sum(rq_acc.reshape(2, 64, rq_acc.size(1)), dim=0)
+            router_parts[rq_h.begin, rq_t, rq_e.begin // 2 + hl.arange(64)] = rq_sum.T
 
     # This rank's router term per token: the chunks in K order.
     for rp_t in hl.tile(rows, block_size=1):
-        rp_token = rp_t.begin
-        rp_sum = router_parts[0, rp_token, :]
-        for rp_c in hl.static_range(1, k_chunks):
-            rp_sum = rp_sum + router_parts[rp_c, rp_token, :]
-        symmetric_router[rp_token, :] = rp_sum
+        if route:
+            rp_token = rp_t.begin
+            rp_sum = router_parts[0, rp_token, :]
+            for rp_c in hl.static_range(1, k_chunks):
+                rp_sum = rp_sum + router_parts[rp_c, rp_token, :]
+            symmetric_router[rp_token, :] = rp_sum
 
     hl.pdl_launch_dependents()
     # Each token's sum over ranks (in rank order), then the residual.
@@ -464,45 +480,48 @@ def glm5_3_attn_out_tp4(
             torch.bfloat16
         )
         output[norm_token, norm_tile_n] = norm_out
-        # The next MoE's input in NVFP4: E4M3 block scales of the groups' maxima
-        # at the global scale, then each value over its scale in E2M1.
-        nq_global = torch.sum(input_global_scale[:])
-        nq_lo, nq_hi = hl.split(norm_out.to(torch.float32).reshape(quant_groups, 8, 2))
-        nq_scale = (
-            torch.maximum(
-                torch.amax(torch.abs(nq_lo), dim=-1),
-                torch.amax(torch.abs(nq_hi), dim=-1),
+        if route:
+            # The next MoE's input in NVFP4: E4M3 block scales of the groups' maxima
+            # at the global scale, then each value over its scale in E2M1.
+            nq_global = torch.sum(input_global_scale[:])
+            nq_lo, nq_hi = hl.split(
+                norm_out.to(torch.float32).reshape(quant_groups, 8, 2)
             )
-            * nq_global
-            / FP4_MAX
-        ).to(torch.float8_e4m3fn)
-        nq_f = nq_scale.to(torch.float32)
-        nq_div = torch.where(nq_f > 0, nq_f, 1.0)
-        nq_groups = norm_tile_n.id * quant_groups + hl.arange(quant_groups)
-        input_q_groups[norm_token, nq_groups, :] = (
-            fp4_nibble(nq_lo * nq_global / nq_div[:, None])
-            | fp4_nibble(nq_hi * nq_global / nq_div[:, None]) << 4
-        ).to(torch.uint8)
-        input_scale[norm_token, nq_groups] = nq_scale
-        # The router logits from the token's first column block: the ranks'
-        # terms in rank order times the same rstd; then the next MoE's routing
-        # from them, in this task.
-        if norm_tile_n.begin == 0:
-            lg_total = hl.zeros([experts], dtype=torch.float32)
-            for remote_router in remote_routers:
-                lg_total = lg_total + remote_router[norm_token, :]
-            lg_total = lg_total * norm_scale
-            router_logits[norm_token, :] = lg_total
-            rt_ids, rt_weights, rt_bits = _route(
-                lg_total,
-                correction_bias[:],
-                hl.arange(8) * 0 + norm_token < rows,
-                experts,
-                routed_scale,
-            )
-            topk_ids[norm_tile_t, :] = rt_ids[None, :]
-            topk_weights[norm_tile_t, :] = rt_weights[None, :]
-            token_experts[norm_tile_t, :] = rt_bits[None, :]
+            nq_scale = (
+                torch.maximum(
+                    torch.amax(torch.abs(nq_lo), dim=-1),
+                    torch.amax(torch.abs(nq_hi), dim=-1),
+                )
+                * nq_global
+                / FP4_MAX
+            ).to(torch.float8_e4m3fn)
+            nq_f = nq_scale.to(torch.float32)
+            nq_div = torch.where(nq_f > 0, nq_f, 1.0)
+            nq_groups = norm_tile_n.id * quant_groups + hl.arange(quant_groups)
+            input_q_groups[norm_token, nq_groups, :] = (
+                fp4_nibble(nq_lo * nq_global / nq_div[:, None])
+                | fp4_nibble(nq_hi * nq_global / nq_div[:, None]) << 4
+            ).to(torch.uint8)
+            input_scale[norm_token, nq_groups] = nq_scale
+            # The router logits from the token's first column block: the ranks'
+            # terms in rank order times the same rstd; then the next MoE's routing
+            # from them, in this task.
+            if norm_tile_n.begin == 0:
+                lg_total = hl.zeros([experts], dtype=torch.float32)
+                for remote_router in remote_routers:
+                    lg_total = lg_total + remote_router[norm_token, :]
+                lg_total = lg_total * norm_scale
+                router_logits[norm_token, :] = lg_total
+                rt_ids, rt_weights, rt_bits = _route(
+                    lg_total,
+                    correction_bias[:],
+                    hl.arange(8) * 0 + norm_token < rows,
+                    experts,
+                    routed_scale,
+                )
+                topk_ids[norm_tile_t, :] = rt_ids[None, :]
+                topk_weights[norm_tile_t, :] = rt_weights[None, :]
+                token_experts[norm_tile_t, :] = rt_bits[None, :]
     return output, residual_output, attn_v, router_logits
 
 
@@ -630,7 +649,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     router on the reference's normed output (stock's MoE gate) within 1e-2,
     the picks equal to a stable sort of the kernel's own logits (their bitmap
     and weights from them), the NVFP4 input equal to the exact quantization of
-    the kernel's normed output, and a second launch bitwise equal."""
+    the kernel's normed output, a second launch bitwise equal, and the dense
+    image (``route=False``) giving the same outputs bitwise."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     shape = _setup.AttnShape()
@@ -706,6 +726,24 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 f"{'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
             )
             ok &= deterministic
+            # A dense layer's image (route=False): the same residual output and
+            # normed output, bitwise.
+            dense = (
+                *args,
+                residual,
+                norm_weight,
+                partials[0],
+                *fold,
+                group.group_name,
+                False,
+            )
+            plain = compile_kernel(dense)(*dense)
+            same = torch.equal(plain[0], out[0]) and torch.equal(plain[1], out[1])
+            rows.append(
+                f"  {'route=False outputs':<22} "
+                f"{'bitwise' if same else 'DIFFER  <-- FAIL'}"
+            )
+            ok &= same
             if verbose or not ok:
                 say(f"rank{rank} T={tokens} context {context}\n" + "\n".join(rows))
     verdict(ok, group, "glm5_3_attn_out_tp4")
