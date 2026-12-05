@@ -907,20 +907,37 @@ def _uniform_block_ids(value: object, node: Node | None) -> set[int]:
     """The blocks whose tile begin a tile-uniform integer reads."""
     block_ids: set[int] = set()
 
-    def begin(block_id: int) -> _Index:
-        block_ids.add(block_id)
-        return _Index.variable(f"begin_{block_id}", 0)
+    def record(
+        current: sympy.Expr, origin: BlockSizeOrigin | GridOrigin | None
+    ) -> None:
+        if isinstance(origin, BlockSizeOrigin):
+            _uniform_block_extent(origin.block_id, node)
+        elif isinstance(origin, GridOrigin):
+            block_ids.add(
+                CompileEnvironment.current().canonical_block_id(origin.block_id)
+            )
 
-    _uniform_index(value, node, begin=begin)
+    # Provenance needs only the leaves. Evaluating the arithmetic with a
+    # fabricated tile begin can turn a valid divisor into zero.
+    _walk_uniform_index(value, node, record)
     return block_ids
 
 
-def _tile_index_block_ids(node: Node, *, before_the_forms: bool = False) -> set[int]:
+def _tile_index_block_ids(
+    node: Node, *, before_the_forms: bool = False, seen: set[Node] | None = None
+) -> set[int]:
     """Return tile-index provenance, rejecting data-derived indices.
 
     ``before_the_forms`` also rejects the later forms of index algebra, an
     ``hl.arange`` and a scalar operand (``_extract_region_before_the_forms``).
     """
+    # The caller unions every leaf of the DAG. A second path to a node
+    # contributes no new block and need not walk its operands again.
+    if seen is None:
+        seen = set()
+    if node in seen:
+        return set()
+    seen.add(node)
     if node.target is tile_index:
         size_node = node.args[0] if node.args else None
         size = size_node.meta.get("val") if isinstance(size_node, Node) else size_node
@@ -946,14 +963,16 @@ def _tile_index_block_ids(node: Node, *, before_the_forms: bool = False) -> set[
         shape_target or (node.target is memory_ops.load and not _is_host_tensor(source))
     ):
         if node.target is not view_ops.subscript or _shape_only_subscript(node):
-            return _tile_index_block_ids(source, before_the_forms=before_the_forms)
+            return _tile_index_block_ids(
+                source, before_the_forms=before_the_forms, seen=seen
+            )
     if _is_split_getitem(node):
         split = node.args[0]
         assert isinstance(split, Node)
         split_source = split.args[0]
         if isinstance(split_source, Node):
             return _tile_index_block_ids(
-                split_source, before_the_forms=before_the_forms
+                split_source, before_the_forms=before_the_forms, seen=seen
             )
     if (operands := _pointwise_operands(node)) is not None and (
         not before_the_forms
@@ -964,25 +983,35 @@ def _tile_index_block_ids(node: Node, *, before_the_forms: bool = False) -> set[
         # Index arithmetic remains rooted exclusively in tile coordinates.
         # The committed renderer evaluates the owned arithmetic independently
         # for each logical lane; this step only rejects host/data provenance.
-        return set().union(
-            *(
-                _tile_index_block_ids(operand, before_the_forms=before_the_forms)
-                if isinstance(operand.meta.get("val"), torch.Tensor)
-                else _uniform_block_ids(operand.meta.get("val"), operand)
-                for operand in operands
-            )
-        )
+        block_ids: set[int] = set()
+        for operand in operands:
+            value = operand.meta.get("val")
+            if isinstance(value, torch.Tensor):
+                block_ids.update(
+                    _tile_index_block_ids(
+                        operand, before_the_forms=before_the_forms, seen=seen
+                    )
+                )
+            elif operand not in seen:
+                seen.add(operand)
+                block_ids.update(_uniform_block_ids(value, operand))
+        return block_ids
     raise _UnsupportedFragment(
         "E-NODE", "index is not derived from tile coordinates", node
     )
 
 
-def _tile_index_roots(node: Node) -> set[Node]:
+def _tile_index_roots(node: Node, *, seen: set[Node] | None = None) -> set[Node]:
     """The ``tile.index`` nodes an index expression reads.
 
     Each read of a tile's index is a node of its own: ``i // 2 * 2 + i % 2``
     written with ``tile.index`` twice has two.
     """
+    if seen is None:
+        seen = set()
+    if node in seen:
+        return set()
+    seen.add(node)
     if node.target is tile_index:
         return {node}
     source = node.args[0] if node.args else None
@@ -996,15 +1025,17 @@ def _tile_index_roots(node: Node) -> set[Node]:
         shape_target or (node.target is memory_ops.load and not _is_host_tensor(source))
     ):
         if node.target is not view_ops.subscript or _shape_only_subscript(node):
-            return _tile_index_roots(source)
+            return _tile_index_roots(source, seen=seen)
     if _is_split_getitem(node):
         split = node.args[0]
         assert isinstance(split, Node)
         split_source = split.args[0]
         if isinstance(split_source, Node):
-            return _tile_index_roots(split_source)
+            return _tile_index_roots(split_source, seen=seen)
     if (pointwise_inputs := _pointwise_inputs(node)) is not None:
-        return set().union(*map(_tile_index_roots, pointwise_inputs))
+        return set().union(
+            *(_tile_index_roots(arg, seen=seen) for arg in pointwise_inputs)
+        )
     raise _UnsupportedFragment(
         "E-NODE", "index is not derived from tile coordinates", node
     )
@@ -1734,7 +1765,6 @@ def _node_inputs(
     ):
         for operand in operands:
             if not isinstance(operand.meta.get("val"), torch.Tensor):
-                _uniform_block_ids(operand.meta.get("val"), operand)
                 _int32_range(
                     _uniform_index(
                         operand.meta.get("val"), operand, begin=_begin_variable
@@ -1749,8 +1779,6 @@ def _node_inputs(
     if node.target is tile_index:
         return ()
     if _is_iota(node) and not before_the_forms:
-        for term in _iota_terms(node):
-            _uniform_block_ids(term, node)
         _prove_iota_in_int32(node)
         return ()
     if node.target is memory_ops.load:
@@ -3213,6 +3241,13 @@ def _simplify_semantic(
 def _binary(op: str, left: _Index | int, right: _Index | int) -> _Index:
     left = left if isinstance(left, _Index) else _Index.constant(left)
     right = right if isinstance(right, _Index) else _Index.constant(right)
+    if op in ("floordiv", "mod") and right.semantic == 0:
+        # A bounds proof can simplify a divisor to zero before its final
+        # range check. SymPy's remainder would raise, and its quotient
+        # would produce a noninteger.
+        raise _UnsupportedFragment(
+            "E-LIMIT", "index arithmetic divides by a value that can be zero"
+        )
     bounds = _merge_bounds(left, right)
     if op == "add":
         semantic = sympy.Add(left.semantic, right.semantic)
@@ -3306,23 +3341,27 @@ def _begin_variable(block_id: int) -> _Index:
     return _Index.variable(f"begin_{canonical}", extent - 1)
 
 
-def _uniform_index(
+def _uniform_block_extent(block_id: int, node: Node | None) -> int:
+    env = CompileEnvironment.current()
+    extent = env.block_sizes[env.canonical_block_id(block_id)].size
+    if not isinstance(extent, int) or extent <= 0:
+        raise _UnsupportedFragment(
+            "E-NODE", f"the size of block {block_id} is not static", node
+        )
+    return extent
+
+
+def _walk_uniform_index(
     value: object,
     node: Node | None,
-    *,
-    begin: Callable[[int], _Index],
-    config: Config | None = None,
-) -> _Index:
-    """Interpret an integer that is uniform over a tile.
+    consume: Callable[[sympy.Expr, BlockSizeOrigin | GridOrigin | None], None],
+) -> sympy.Expr:
+    """Visit each term of a tile-uniform integer once, after its operands.
 
-    The grammar is integer constants, block sizes, tile begins
-    (``tile.begin``, an ``hl.grid`` index) and their sums, products, floor
-    divisions and remainders.  ``begin`` gives the meaning of a block's tile
-    begin: a tile origin in the store-identity proof, a bounded variable in
-    bounds proofs and in rendering.  A block size is its value under
-    ``config``, or without one any size up to the block's extent.
+    The leaves are integer constants, block sizes and tile begins (including
+    an ``hl.grid`` index). Sums, products, floor divisions and remainders
+    combine them.
     """
-    env = CompileEnvironment.current()
     origins = HostFunction.current().expr_to_origin
     if isinstance(value, torch.SymInt):
         expr = _symint_expr(value)
@@ -3335,42 +3374,93 @@ def _uniform_index(
             "E-NODE", f"{value!r} is not a tile-uniform integer", node
         )
 
-    def block_size(block_id: int) -> _Index:
-        if config is not None:
-            size = env.block_sizes[block_id].from_config(config)
-            if isinstance(size, int):
-                return _Index.constant(size)
-        extent = env.block_sizes[env.canonical_block_id(block_id)].size
-        if not isinstance(extent, int) or extent <= 0:
-            raise _UnsupportedFragment(
-                "E-NODE", f"the size of block {block_id} is not static", node
-            )
-        symbol = sympy.Symbol(f"size_{block_id}", integer=True, positive=True)
-        return _Index(symbol, ((symbol, 1, extent),))
+    seen: set[sympy.Expr] = set()
 
-    def visit(current: sympy.Expr) -> _Index:
-        if isinstance(current, sympy.Integer):
-            return _Index.constant(int(current))
+    def visit(current: sympy.Expr) -> None:
+        if current in seen:
+            return
+        seen.add(current)
         if isinstance(current, sympy.Symbol):
             info = origins.get(current)
             origin = None if info is None else info.origin
-            if isinstance(origin, BlockSizeOrigin):
-                return block_size(origin.block_id)
-            if isinstance(origin, TileBeginOrigin) or type(origin) is GridOrigin:
-                return begin(env.canonical_block_id(origin.block_id))
-        elif current.is_Add or current.is_Mul:
-            terms = [visit(cast("sympy.Expr", arg)) for arg in current.args]
-            return functools.reduce(_add if current.is_Add else _mul, terms)
-        elif isinstance(current, (FloorDiv, Mod, PythonMod)):
-            left, right = (visit(cast("sympy.Expr", arg)) for arg in current.args)
-            return (_floordiv if isinstance(current, FloorDiv) else _mod)(left, right)
+            if (
+                isinstance(origin, (BlockSizeOrigin, TileBeginOrigin))
+                or type(origin) is GridOrigin
+            ):
+                consume(current, origin)
+                return
+        elif isinstance(current, sympy.Integer):
+            consume(current, None)
+            return
+        elif (
+            current.is_Add
+            or current.is_Mul
+            or isinstance(current, (FloorDiv, Mod, PythonMod))
+        ):
+            for arg in current.args:
+                visit(cast("sympy.Expr", arg))
+            consume(current, None)
+            return
         raise _UnsupportedFragment(
             "E-NODE",
             f"{current} is not built from tile begins, block sizes and constants",
             node,
         )
 
-    return visit(expr)
+    visit(expr)
+    return expr
+
+
+def _uniform_index(
+    value: object,
+    node: Node | None,
+    *,
+    begin: Callable[[int], _Index],
+    config: Config | None = None,
+) -> _Index:
+    """Interpret an integer that is uniform over a tile.
+
+    ``begin`` gives the meaning of a block's tile begin: a tile origin in
+    the store-identity proof, a bounded variable in bounds proofs and in
+    rendering. A block size is its value under ``config``, or without one
+    any size up to the block's extent.
+    """
+    env = CompileEnvironment.current()
+    indices: dict[sympy.Expr, _Index] = {}
+
+    def convert(
+        current: sympy.Expr, origin: BlockSizeOrigin | GridOrigin | None
+    ) -> None:
+        if isinstance(origin, GridOrigin):
+            result = begin(env.canonical_block_id(origin.block_id))
+        elif isinstance(origin, BlockSizeOrigin):
+            block_id = origin.block_id
+            size = (
+                None
+                if config is None
+                else env.block_sizes[block_id].from_config(config)
+            )
+            if isinstance(size, int):
+                result = _Index.constant(size)
+            else:
+                extent = _uniform_block_extent(block_id, node)
+                symbol = sympy.Symbol(f"size_{block_id}", integer=True, positive=True)
+                result = _Index(symbol, ((symbol, 1, extent),))
+        elif isinstance(current, sympy.Integer):
+            result = _Index.constant(int(current))
+        else:
+            terms = [indices[cast("sympy.Expr", arg)] for arg in current.args]
+            if current.is_Add or current.is_Mul:
+                result = functools.reduce(_add if current.is_Add else _mul, terms)
+            else:
+                left, right = terms
+                result = (_floordiv if isinstance(current, FloorDiv) else _mod)(
+                    left, right
+                )
+        indices[current] = result
+
+    expr = _walk_uniform_index(value, node, convert)
+    return indices[expr]
 
 
 def _shape(node: Node, config: Config) -> list[int]:

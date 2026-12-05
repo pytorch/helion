@@ -1431,6 +1431,26 @@ def test_rereads_and_lone_loads_are_no_taps() -> None:
     assert not spec.cute_window_tap_sites and _KNOB not in spec._flat_fields()
 
 
+def test_lone_loads_do_not_build_symbolic_window_subscripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def gather_once(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            i = tile.begin % 3 + tile.begin // 5
+            out[tile] = x[i] + y[tile]
+        return out
+
+    def unexpected(self: _IndexForms, value: object) -> None:
+        pytest.fail("a tensor with one load cannot have a pair of window taps")
+
+    monkeypatch.setattr(_IndexForms, "subscript", unexpected)
+    with mock_cuda_unavailable():
+        args = (torch.empty(128), torch.empty(128))
+        assert not cpu_bind(gather_once, args).config_spec.cute_window_tap_sites
+
+
 def test_pointwise_window_taps_keep_the_pointwise_offer() -> None:
     """A pointwise 2 x 2 window written over tile coordinates (``x[p, 2 * h
     + i, 2 * w + j]``) has taps, but keeps the offer #4613 measured: no knob
