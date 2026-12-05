@@ -3809,12 +3809,10 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                     )
                     torch.testing.assert_close(out, ((x + launch) + 1) * 2)
                 self.assertNotIn("tile_dependency_task_wait", code)
-                if producer_width < consumer_width:
-                    self.assertNotIn("tile_dependency_root_barrier", code)
-                    self.assertUsesExactReadiness(code)
-                else:
-                    self.assertIn("tile_dependency_root_barrier_wait", code)
-                    self.assertNotIn("tile_dependency_readiness_wait", code)
+                # A consumer tile inside a producer tile waits for that one task
+                # (key c // 2 when the producer's are twice as wide).
+                self.assertNotIn("tile_dependency_root_barrier", code)
+                self.assertUsesExactReadiness(code)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")

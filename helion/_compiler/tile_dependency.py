@@ -801,6 +801,84 @@ class _CoordinateRelationPiece:
         )
 
 
+def _canonical_piece(
+    piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
+) -> _CoordinateRelationPiece:
+    """Equal pieces spelled alike: a strided range of one element has step 1,
+    and a Min/Max, whole bound or inside one, drops the arguments the source
+    box proves never win."""
+
+    def one_element(
+        ranges: tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...],
+    ) -> tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...]:
+        return tuple(
+            (axis, begin, begin + 1, 1)  # pyrefly: ignore [unsupported-operation]
+            if step != 1
+            and (width := end - begin).is_Integer  # pyrefly: ignore [unsupported-operation]
+            and 0 < width <= step
+            else (axis, begin, end, step)
+            for axis, begin, end, step in ranges
+        )
+
+    clips = (sympy.Min, sympy.Max, SymbolicMin, SymbolicMax)
+
+    def unclipped(expression: sympy.Expr) -> sympy.Expr:
+        if expression.func not in clips:
+            return expression
+        smaller = expression.func in (sympy.Min, SymbolicMin)
+        arguments = cast("tuple[sympy.Expr, ...]", expression.args)
+        intervals = [
+            _logical_expression_bounds(argument, source_domain, source_bounds)
+            for argument in arguments
+        ]
+        kept = [
+            argument
+            for index, (argument, interval) in enumerate(
+                zip(arguments, intervals, strict=True)
+            )
+            if interval is None
+            or not any(
+                other is not None
+                and other_index != index
+                and _is_provably_nonnegative(
+                    # pyrefly: ignore [unsupported-operation]
+                    interval[0] - other[1] if smaller else other[0] - interval[1],
+                    None,
+                )
+                and (other_index < index or other != interval)
+                for other_index, other in enumerate(intervals)
+            )
+        ]
+        return kept[0] if len(kept) == 1 else cast("sympy.Expr", expression.func(*kept))
+
+    source_bounds = one_element(piece.source_bounds_items)
+    if source_bounds != piece.source_bounds_items or any(
+        step != 1 for *_bounds, step in piece.target_ranges
+    ):
+        piece = _CoordinateRelationPiece(
+            source_bounds, one_element(piece.target_ranges)
+        )
+    if not any(
+        bound.has(*clips)
+        for _axis, begin, end, _step in piece.target_ranges
+        for bound in (begin, end)
+    ):
+        return piece
+
+    def bounded(bound: sympy.Expr) -> sympy.Expr:
+        # A clip inside a sum folds as a whole bound does: else one point's
+        # begin and end spell differently (4 and Min(4, 64 - 4 t) + 1).
+        return cast("sympy.Expr", bound.replace(lambda e: e.func in clips, unclipped))
+
+    return _CoordinateRelationPiece(
+        source_bounds,
+        tuple(
+            (axis, bounded(begin), bounded(end), step)
+            for axis, begin, end, step in piece.target_ranges
+        ),
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class CoordinateRelation:
     """A bounded symbolic relation between typed Cartesian domains."""
@@ -810,10 +888,19 @@ class CoordinateRelation:
     pieces: tuple[_CoordinateRelationPiece, ...]
 
     def __post_init__(self) -> None:
-        # A relation denotes a set, so repeated pieces carry no information.
-        # Canonicalize them here instead of requiring every producer and every
-        # proof to account for duplicate union paths independently.
-        object.__setattr__(self, "pieces", tuple(dict.fromkeys(self.pieces)))
+        # A relation denotes a set, so repeated pieces carry no information,
+        # and one set has one form (_canonical_piece).  Canonicalize here
+        # instead of requiring every producer and every proof to account for
+        # duplicate union paths and spellings independently.
+        object.__setattr__(
+            self,
+            "pieces",
+            tuple(
+                dict.fromkeys(
+                    _canonical_piece(piece, self.source_domain) for piece in self.pieces
+                )
+            ),
+        )
         for piece in self.pieces:
             if (
                 tuple(axis for axis, _begin, _end, _step in piece.source_bounds_items)
