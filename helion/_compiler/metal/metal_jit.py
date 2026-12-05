@@ -53,6 +53,7 @@ from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import SIMD_WIDTH
+from .buffer_overlap import lane_arg_relations
 from .c10_helpers import c10_source
 from .deferred_reduction import defer_group_reductions
 from .export import MetalArgument
@@ -76,6 +77,7 @@ from .lane_fold import pointer_base
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
+from .lane_reduction import ALIAS_CHECKS_PREFIX
 from .lane_vectors import VECTOR_ALIGNED
 from .lane_vectors import VECTOR_LOADS
 from .lane_vectors import VECTOR_PREAMBLE
@@ -133,6 +135,7 @@ from .reduction import RED_SITE_GLOBAL_PREFIX
 from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
+from .slice_epilogue import distribute_slice_epilogue
 from .ticketed_phases import serialize_tiles
 from .tile_completion import TILE_COMPLETION_GLOBAL
 from .tile_sharing import share_tiles
@@ -155,6 +158,7 @@ if TYPE_CHECKING:
 #: Python int as 8 bytes and a float as 4.
 _RUNTIME_SCALAR_TYPES: dict[type, str] = {int: "long", float: "float"}
 _NO_SCALARS: Mapping[str, str] = types.MappingProxyType({})
+_NOTHING_APART: Mapping[str, frozenset[str]] = types.MappingProxyType({})
 
 
 def metal_jit(fn: Callable[..., object]) -> _MetalKernel:
@@ -252,6 +256,8 @@ class _MetalKernel:
         """
         gx, gy, gz = _grid_dims(grid)
         key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
+        if self._keys_lane_relations:
+            key = (*key, lane_arg_relations(args))
         if self._completes_tiles():
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         plan = self._plans.get(key)
@@ -265,12 +271,29 @@ class _MetalKernel:
             group_size=block_dims,
         )
 
+    @functools.cached_property
+    def _lane_alias_checks(self) -> tuple[tuple[str, str, bool], ...]:
+        """The pairs the launch checks (``lane_reduction.record_alias_checks``)."""
+        return cast(
+            "tuple[tuple[str, str, bool], ...]",
+            self._fn.__globals__.get(f"{ALIAS_CHECKS_PREFIX}{self._name}", ()),
+        )
+
+    @functools.cached_property
+    def _keys_lane_relations(self) -> bool:
+        """Whether the shader depends on which buffers the call proves apart
+        (``buffer_overlap.lane_arg_relations``): it checks pairs at launch,
+        or may hand a slice epilogue's positions to thread owners
+        (:func:`distribute_slice_epilogue`, only on a ``slice_lane_`` loop)."""
+        return bool(self._lane_alias_checks) or any(
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and node.target.id.startswith("slice_lane_")
+            for node in ast.walk(self._fn_def())
+        )
+
     def _overlaps_matter(self) -> bool:
-        """Whether the shader depends on which tensor arguments overlap in
-        memory: a kernel whose repeated updates metal_jit checks at the call
-        (``REPEATED_READS_GLOBAL``, :func:`_reject_aliased_updates`).  Other
-        kernels compile the same shader either way, so their plan key leaves
-        the overlaps out."""
+        """Whether legacy repeated-update checks use storage-relative overlap."""
         if self._keys_overlaps is None:
             self._keys_overlaps = REPEATED_READS_GLOBAL in self._fn.__globals__
         return self._keys_overlaps
@@ -353,6 +376,51 @@ class _MetalKernel:
     ) -> MSLKernel:
         """Translate the function body to MSL for ``args``."""
         param_names = self._param_names
+        apart: dict[str, frozenset[str]] = {}
+        if self._keys_lane_relations:
+            # The relation binding and the plan key use: a pair the call
+            # proves apart is absent, one whose bytes overlap maps to True,
+            # one it can't tell apart (MPS storage the allocator does not
+            # vouch for) to False.
+            relations = {
+                frozenset((param_names[i], param_names[j])): proven
+                for i, j, proven in lane_arg_relations(args)
+            }
+            for written, other, strict in self._lane_alias_checks:
+                proven = relations.get(frozenset((written, other)))
+                if proven:
+                    raise exc.BackendUnsupported(
+                        "metal",
+                        f"{written} overlaps {other} in memory, which this "
+                        "shader's schedule needs apart; pass disjoint tensors",
+                    )
+                if proven is not None and strict:
+                    raise exc.BackendUnsupported(
+                        "metal",
+                        f"{written} may share memory with {other}, which this "
+                        "shader's schedule needs apart: "
+                        + (
+                            "their MPS storage is not one PyTorch's allocator "
+                            "owns; pass tensors PyTorch allocated"
+                            if getattr(torch._C, "_mps_host_alias_storage", None)
+                            is not None
+                            else "this Torch has no check of which MPS storage "
+                            "PyTorch's allocator owns"
+                        ),
+                    )
+            tensors = [
+                name
+                for name, arg in zip(param_names, args, strict=True)
+                if isinstance(arg, torch.Tensor)
+            ]
+            apart = {
+                name: frozenset(
+                    other
+                    for other in tensors
+                    if other != name and frozenset((name, other)) not in relations
+                )
+                for name in tensors
+            }
         return _generate_msl_kernel(
             kernel_name=self._name,
             body_stmts=self._fn_def().body,
@@ -363,6 +431,7 @@ class _MetalKernel:
             by_value={
                 param_names[i]: _RUNTIME_SCALAR_TYPES[type(args[i])] for i in by_value
             },
+            apart=apart,
         )
 
     def _fn_def(self) -> ast.FunctionDef:
@@ -591,12 +660,15 @@ def _generate_msl_kernel(
     fn_globals: dict[str, object],
     required_threads_per_threadgroup: tuple[int, int, int] | None = None,
     by_value: Mapping[str, str] = _NO_SCALARS,
+    apart: Mapping[str, frozenset[str]] = _NOTHING_APART,
 ) -> MSLKernel:
     """Generate a kernel's MSL from Python AST body and actual args.
 
     Infers Metal dtypes and scalar vs tensor distinction directly from
     the args, apart from the ``by_value`` parameters: runtime scalars, each
     mapped to the MSL type it binds as.  Reads block sizes from fn_globals.
+    ``apart`` maps each tensor parameter to those the call's buffers prove
+    apart from it (:meth:`_MetalKernel._msl`).
     """
     from .lane_fold import BF16_CAST
     from .lane_fold import round_bf16_scalar_casts
@@ -679,6 +751,8 @@ def _generate_msl_kernel(
             if isinstance(arg, torch.Tensor) and arg.ndim == 0
         ),
     )
+    if simdgroups == 1 and not uses_phases(body_stmts):
+        body_stmts = distribute_slice_epilogue(body_stmts, layout, apart)
     msl_parts: list[str] = [
         "#include <metal_stdlib>",
         # The c10 helpers the kernel uses, once the rest is known

@@ -401,6 +401,24 @@ def pointer_base(ptr: ast.expr) -> str | None:
     return ptr.id if isinstance(ptr, ast.Name) else None
 
 
+#: The thread-position arrays a subscript reads without device memory.
+_POSITIONS = frozenset({"tid", "tgid"})
+
+
+def subscript_read(node: ast.AST) -> str | None:
+    """The buffer *node* reads if it is a subscript load, ``idx[0]``: how a
+    scalar tensor's element is read (``MetalBackend.scalar_tensor_index_expr``),
+    a read of device memory like ``tl.load``."""
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Load)
+        and isinstance(node.value, ast.Name)
+        and node.value.id not in _POSITIONS
+    ):
+        return node.value.id
+    return None
+
+
 def names_in(stmts: list[ast.stmt]) -> set[str]:
     """Every name ``stmts`` mention, read or written."""
     return {

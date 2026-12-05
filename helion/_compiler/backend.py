@@ -2925,6 +2925,22 @@ class Backend(abc.ABC):
         ``state.lane_loops``.  The default unrolls none."""
         return body
 
+    def lane_repeat_read_proof(
+        self, renames: Mapping[str, str]
+    ) -> (
+        Callable[[ast.AST, frozenset[str], frozenset[str], frozenset[str]], bool] | None
+    ):
+        """Optional proof that a structurally pinned peer records all its effects.
+
+        A backend that needs an active function must check for it itself:
+        lane placement also runs without a device function in scope.
+
+        The callback sees the peer, its read and write tensor names, and the
+        surrounding program's addressed tensors. It must preserve all real
+        conflicts, including aliases, and enforce any launch-time assumptions.
+        """
+        return None
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,
