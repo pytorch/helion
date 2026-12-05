@@ -769,6 +769,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "tma_store_commit_group",
     ),
     "partial_sum_runtime": ("ldcg_f32", "ldcg_v4_f32"),
+    "sm120_bf16_kv_attention_runtime": ("stg_lo_b16",),
     # Rows generated kernels import from ``device.ptx`` itself
     # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them), and
     # the rows the SM120 W4A8 host entry calls as ``ptx.<row>``
@@ -1416,6 +1417,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
     ),
     "stg_b32": (
         "st.global.b32 [$0], $1;",
+        "l,r,~{memory}",
+        True,
+        ("i64", "i32"),
+        None,
+        None,
+    ),
+    "stg_lo_b16": (
+        "{ .reg .b16 h; cvt.u16.u32 h, $1; st.global.b16 [$0], h; }",
         "l,r,~{memory}",
         True,
         ("i64", "i32"),

@@ -90,7 +90,9 @@ _BAKING_PLAN_KINDS = frozenset(
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
         # a whole-root plan whose wrapper passes addresses to a standalone launch compiled for the exact input
-        # metadata the plan requires: the kernel's (empty) device body reads no layout
+        # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
+        # which takes the query's length and the query's and output's strides as arguments, never bakes:
+        # ``can_bake_tensor_shapes``)
         "bf16_kv_attention_sm120",
     }
 )
@@ -190,6 +192,13 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
     schema: no matmul lowering, wrapper plans that all bake, a completely
     lowered collective register chain, or complete static collectives."""
     state = cute_codegen_state(cg)
+    if any(
+        plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("lq") is None
+        for plan in state.wrapper_plans
+    ):
+        # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
+        # strides from the wrapper's runtime layout parameters
+        return False
     if not state.uses_matmul:
         return True
     if state.wrapper_plans:

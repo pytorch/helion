@@ -25,7 +25,7 @@ def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> 
         ctx.plan_int("bn") not in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_bn"]
         or ctx.plan_int("warps")
         not in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_warps"]
-        or ctx.plan_int("lq") % ctx.plan_int("warps")
+        or (ctx.plan_optional_int("lq") or 0) % ctx.plan_int("warps")
         or ctx.plan_int("ctas")
         not in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_ctas"]
         or ctx.plan_int("ctas") * ctx.plan_int("warps") > MAX_WARPS_PER_SM
@@ -48,8 +48,9 @@ def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> 
 def bf16_kv_attention_namespace(plan: dict[str, object]) -> dict[str, object]:
     from ...._compiler.cute.sm120_bf16_kv_attention_runtime import make_kernel
 
+    lq = None if plan["lq"] is None else int(plan["lq"])  # type: ignore[arg-type]
     launch = make_kernel(
-        int(plan["window"]), int(plan["lk"]), int(plan["columns"]), int(plan["hkv"]), int(plan["lq"]),  # type: ignore[arg-type]
+        int(plan["window"]), int(plan["lk"]), int(plan["columns"]), int(plan["hkv"]), lq,  # type: ignore[arg-type]
         P=int(plan["warps"]), BN=int(plan["bn"]), REV=bool(plan["rev"]), FAST_MATH=bool(plan["fast_math"]),  # type: ignore[arg-type]
         CTAS=int(plan["ctas"]), TAIL=int(plan["tail"]),  # type: ignore[arg-type]
     )  # fmt: skip
@@ -67,11 +68,23 @@ def bf16_kv_attention_host_call(body: list[str], plan: dict[str, object]) -> Non
         if "scale" in plan
         else f"cutlass.Float32(arg{plan['attn_scale_idx']})"
     )
+    layout: list[str] = []
+    if plan["lq"] is None:
+        # a runtime length: the [Hkv, G, Lq, D] query's length, and the query's and output's q-head (dim 1) and row
+        # (dim 2) strides in elements
+        q, out = plan["attn_q_idx"], plan["attn_out_idx"]
+        layout = [
+            f"cutlass.Int32(arg{q}_shape2)",
+            f"cutlass.Int64(arg{q}_stride1)",
+            f"cutlass.Int64(arg{q}_stride2)",
+            f"cutlass.Int64(arg{out}_stride1)",
+            f"cutlass.Int64(arg{out}_stride2)",
+        ]
     body.extend(
         [
             "    _helion_cute_kernel_tag = 'bf16_kv_attention_sm120'",
             "    _helion_bf16_kv_attention_launch("
-            + ", ".join([*pointers, scale, "stream"])
+            + ", ".join([*pointers, scale, *layout, "stream"])
             + ")",
         ]
     )

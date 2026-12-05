@@ -103,6 +103,7 @@ from .selection.ordered_selection import is_ordered_selection
 from .selection.ordered_selection import ordered_selection_args
 from .selection.ordered_selection import topk_outputs_keep_sort_lanes
 from .split_weighted_merge import emit_split_weighted_merge
+from .state import cute_env_state
 from .static_indexing import shape_only_indices
 from .static_indexing import static_tensor_index
 
@@ -2006,6 +2007,12 @@ def computed_fragment_specialization_facts(
 ) -> frozenset[CompilerHeuristicSpecializationFact]:
     """Guard shape hints used as capacities before bound-cache publication."""
     if env.settings.static_shapes or ir.host_function is None:
+        return frozenset()
+    attention = cute_env_state(env).bf16_kv_attention_match
+    if attention is not None and attention.lq is None:
+        # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``); its
+        # runtime-length launch reads the query length at run time and no fragment capacity is generated.  The
+        # plan's own layout facts are the source's specializations.
         return frozenset()
     with ir.host_function:
         if computed_fragment_supported(

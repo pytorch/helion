@@ -751,19 +751,36 @@ def contiguous(x: torch.Tensor, resolve: Callable[[object], int | None]) -> bool
 
 
 def canonical_kv_grid(
-    device_ir: DeviceIR, hkv: int, lq: int, resolve: Callable[[object], int | None]
+    device_ir: DeviceIR,
+    hkv: int,
+    lq: int | torch.SymInt,
+    resolve: Callable[[object], int | None],
 ) -> bool:
     """The root grid covers kv heads x query positions from 0, ``[hkv, lq]``, with one kv head per program
-    (``kvh = tile_h.begin``)."""
+    (``kvh = tile_h.begin``).  A symbolic ``lq`` (a runtime query length) must be the query axis' extent itself."""
     env = CompileEnvironment.current()
     head_axis, query_axis = device_ir.grid_block_ids[0]
     head_block = env.block_sizes[head_axis]
+    query_numel = env.block_sizes[query_axis].numel
+    if isinstance(lq, torch.SymInt):
+        # the axis' extent may be recorded as a SymInt or as its sympy expression
+        numel = (
+            query_numel._sympy_()
+            if isinstance(query_numel, torch.SymInt)
+            else query_numel
+        )
+        replace = env.shape_env.replace
+        query_ok = isinstance(numel, sympy.Expr) and bool(
+            replace(numel) == replace(lq._sympy_())
+        )
+    else:
+        query_ok = resolve(query_numel) == lq
     return bool(
         root_grid_origin_is_canonical(device_ir)
         and isinstance(head_block.block_size_source, FixedBlockSizeSource)
         and head_block.block_size_source.value == 1
         and resolve(head_block.numel) == hkv
-        and resolve(env.block_sizes[query_axis].numel) == lq
+        and query_ok
     )
 
 

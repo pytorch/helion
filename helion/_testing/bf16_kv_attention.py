@@ -45,9 +45,17 @@ def bf16_kv_prefill_attention(
     (a global layer's flat history holds ``rows`` of them), back to
     ``window - 1`` positions earlier on a sliding layer, whose ring of ``rows``
     keeps key ``p`` at row ``p % rows``.  Rows ``r >= q_len`` give zeros.
-    ``window`` is a compile-time constant (one kernel per layer kind)."""
+    ``window`` is a compile-time constant (one kernel per layer kind).  Everything but the query length is
+    specialized, so under ``static_shapes=False`` one binding serves every ``lq`` of a pool."""
     hq, lq, d = q.size()
-    rows, columns, hkv, _ = k_cache.size()
+    rows, columns, hkv, _ = hl.specialize(k_cache.shape)
+    hl.specialize(k_cache.stride())
+    hl.specialize(v_cache.shape)
+    hl.specialize(v_cache.stride())
+    hl.specialize(seq_info.shape)
+    hl.specialize(seq_info.stride())
+    hl.specialize(q.stride(2))
+    hq = hl.specialize(hq)
     d = hl.specialize(d)
     groups = hl.specialize(hq // hkv)
     window = hl.specialize(window)

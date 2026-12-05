@@ -416,6 +416,15 @@ stg_b32 = ptx_op(
     doc="``st.global.b32``: one 4-byte word (a packed 16-bit pair).",
 )
 
+stg_lo_b16 = ptx_op(
+    "stg_lo_b16",
+    "{ .reg .b16 h; cvt.u16.u32 h, $1; st.global.b16 [$0], h; }",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc="The low 16 bits of a word stored (2-byte aligned).",
+)
+
 stg_f32 = ptx_op(
     "stg_f32",
     "st.global.f32 [$0], $1;",

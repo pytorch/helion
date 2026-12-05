@@ -32,12 +32,21 @@ with one launch of the standalone CuTe-DSL kernel (``sm120_bf16_kv_attention_run
 heads of a kv head as the M rows, one query position per warp, the K and V rows of a CTA's positions' key blocks
 staged through shared memory, each row computed over exactly its visible keys.
 
-Limits of the runtime, checked by the matcher: ``G = H_q / H_kv = 16``, head dim 128, ``Lq`` a multiple of 8,
-``(Lq / 4 + 3 * min(64, Lq / 4)) * H_kv`` below 2^31 (the most CTAs of the launch's one-dimensional grid at any knob
-setting: 4 warps and the largest tail split; head and byte offsets are 64-bit), ``LK * C`` below 2^31 (the source's
-int32 pool row ``slot * C + col`` does not overflow; the runtime's byte offsets are 64-bit). The caller keeps the
-positions below 2^30, ``col`` in ``[0, C)`` and ``q_len`` at most ``Lq`` (``sdpa_varlen``'s contract: the runtime
-writes such a ``seq_info``).
+Limits of the runtime, checked by the matcher: ``G = H_q / H_kv = 16``, head dim 128, ``LK * C`` below 2^31 (the
+source's int32 pool row ``slot * C + col`` does not overflow; the runtime's byte offsets are 64-bit), and:
+
+- with ``static_shapes=True`` (a launch per query length), ``Lq`` a multiple of 8, ``(Lq / 4 + 3 * min(64, Lq / 4)) *
+  H_kv`` below 2^31 (the most CTAs of the launch's one-dimensional grid at any knob setting: 4 warps and the largest
+  tail split; head and byte offsets are 64-bit) and every tensor contiguous, the binding's exact input metadata held;
+- with ``static_shapes=False`` (one launch that takes ``Lq`` at run time, any length of at least 1, also a fixed
+  one, which takes the static plan instead when these do not hold), int32 indexing (every input under 2^31
+  elements, which bounds ``Lq`` and the grid the launch computes from it), the pool's, ``seq_info``'s and the
+  query's head-dim layouts the source's specializations, a fresh output, and the query and the output with a unit
+  head-dim stride and a kv-head stride 16 times their q-head stride; the launch takes ``Lq`` and their q-head and row
+  strides as arguments (``_dynamic_layout_keyed``).
+
+The caller keeps the positions below 2^30, ``col`` in ``[0, C)`` and ``q_len`` at most ``Lq`` (``sdpa_varlen``'s
+contract: the runtime writes such a ``seq_info``).
 Other shapes, and other spellings of the source, are not proved (the generic lowering does not compile this kernel).
 
 Autotuner knobs (``BF16_KV_ATTENTION_CHOICES``): ``cute_bf16_kv_attn_bn`` (keys per block), ``cute_bf16_kv_attn_rev``
@@ -54,7 +63,9 @@ import logging
 from typing import TYPE_CHECKING
 from typing import cast
 
+import sympy
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from ...language import matmul_ops
 from ...language import memory_ops
@@ -81,6 +92,7 @@ from .state import cute_codegen_state
 from .state import cute_env_state
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -103,6 +115,7 @@ _MAX_POOL_ROWS = 1 << 31
 # units take 4 CTAs each); CUDA caps grid X at 2^31 - 1. The matcher bounds it for every knob setting: 4 warps, the
 # largest tail.
 _MAX_GRID_X = (1 << 31) - 1
+_INT32_MAX = (1 << 31) - 1
 _MAX_TAIL = max(
     cast("int", t) for t in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_tail"]
 )
@@ -221,7 +234,9 @@ class Bf16KvAttentionMatch:
     lk: int  # storage rows: the ring's slots on a sliding layer, the flat history's positions on a global one
     columns: int  # storage columns (C)
     hkv: int
-    lq: int
+    # the query positions; None for a runtime length (``static_shapes=False``): the launch reads the length and the
+    # query's and the output's head and row strides at run time (``_dynamic_layout_keyed``)
+    lq: int | None
 
     def tensors(self) -> dict[str, torch.Tensor]:
         """The match's tensors by role."""
@@ -251,21 +266,35 @@ def match_bf16_kv_attention_sm120(
     def shape(x: torch.Tensor) -> tuple[int | None, ...]:
         return tuple(resolve(s) for s in x.shape)
 
-    qs = shape(t["q"])
-    if (
-        len(qs) != 4
-        or None in qs
-        or qs[1] != _GROUPS
-        or qs[3] != _HEAD_DIM
-        or shape(t["out"]) != qs
+    lq_dim: int | torch.SymInt = t["q"].shape[2]
+    # With dynamic shapes the launch takes the query's length at run time, also a fixed length of at least 1 (size 1
+    # binds as a constant, and a caller may specialize the length), which then need not be a multiple of 8.  A fixed
+    # length whose runtime-length conditions fail takes the static plan's.
+    dynamic = False
+    if not env.settings.static_shapes and (
+        isinstance(lq_dim, torch.SymInt) or (isinstance(lq_dim, int) and lq_dim >= 1)
     ):
+        dynamic = _runtime_length_holds(env, t, resolve, lq_dim)
+        if not dynamic and isinstance(lq_dim, torch.SymInt):
+            return None
+    if dynamic:
+        qs = tuple(None if i == 2 else resolve(s) for i, s in enumerate(t["q"].shape))
+    else:
+        qs = shape(t["q"])
+        if None in qs or shape(t["out"]) != qs:
+            return None
+    if len(qs) != 4 or qs[1] != _GROUPS or qs[3] != _HEAD_DIM:
         return None
-    hkv, groups, lq, d = cast("tuple[int, int, int, int]", qs)
-    if lq <= 0 or lq % 8:
-        return None
-    if (lq // 4 + 3 * min(_MAX_TAIL, lq // 4)) * hkv > _MAX_GRID_X:
-        log.debug("%d kv heads of %d query rows exceed the launch's grid X", hkv, lq)
-        return None
+    hkv, groups, _, d = cast("tuple[int, int, int | None, int]", qs)
+    lq = None if dynamic else cast("int", qs[2])
+    if lq is not None:
+        if lq <= 0 or lq % 8:
+            return None
+        if (lq // 4 + 3 * min(_MAX_TAIL, lq // 4)) * hkv > _MAX_GRID_X:
+            log.debug(
+                "%d kv heads of %d query rows exceed the launch's grid X", hkv, lq
+            )
+            return None
     lk, columns = proof.constants["LK"], proof.constants["C"]
     if lk <= 0 or columns <= 0 or lk * columns >= _MAX_POOL_ROWS:
         return None
@@ -284,10 +313,10 @@ def match_bf16_kv_attention_sm120(
     if any(t[r].dtype != dtypes[r] for r in _ROLES):
         log.debug("tensor dtypes differ")
         return None
-    if not all(contiguous(x, resolve) for x in t.values()):
+    if lq is not None and not all(contiguous(x, resolve) for x in t.values()):
         log.debug("non-contiguous tensor")
         return None
-    if not canonical_kv_grid(device_ir, hkv, lq, resolve):
+    if not canonical_kv_grid(device_ir, hkv, lq_dim if lq is None else lq, resolve):
         log.debug("root grid is not [Hkv, Lq] with one kv head per program")
         return None
     window = proof.constants.get("W", 0)
@@ -295,6 +324,160 @@ def match_bf16_kv_attention_sm120(
         return None
     return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
                                 lq)  # fmt: skip
+
+
+def _keyed(env: CompileEnvironment, value: object) -> bool:
+    """``value``, a traced size or stride, is the same in every call the binding serves: a literal, or an expression
+    in specialized symbols only (``hl.specialize``)."""
+    if type(value) is int:
+        return True
+    if isinstance(value, torch.SymInt):
+        expr = env.shape_env.replace(value._sympy_())
+        return expr.free_symbols <= env.specialized_vars
+    return False
+
+
+def _same_value(env: CompileEnvironment, a: object, b: object) -> bool:
+    """Two traced sizes or strides (ints or SymInts) are equal in every call: their difference simplifies to 0."""
+
+    def expr(value: object) -> sympy.Expr | None:
+        if isinstance(value, torch.SymInt):
+            return env.shape_env.replace(value._sympy_())
+        if type(value) is int:
+            return sympy.Integer(value)
+        return None
+
+    ea, eb = expr(a), expr(b)
+    return (
+        ea is not None
+        and eb is not None
+        and sympy.expand(sympy.Add(ea, sympy.Mul(-1, eb))) == 0
+    )
+
+
+def _storage_owners(env: CompileEnvironment, x: torch.Tensor) -> list[torch.Tensor]:
+    """The kernel inputs whose storage ``x`` (an input, a host view of one, or a host allocation: none) uses."""
+    ref = StorageWeakRef(x.untyped_storage())
+    return [t for t in env.input_sources if StorageWeakRef(t.untyped_storage()) == ref]
+
+
+def _input_of(env: CompileEnvironment, x: torch.Tensor) -> torch.Tensor | None:
+    """The one kernel input whose storage ``x`` (an input or a host view of one) uses, or None; also None when host
+    code changed the storage's layout at run time (``tensor_has_runtime_layout``)."""
+    if env.tensor_has_runtime_layout(x):
+        return None
+    owners = _storage_owners(env, x)
+    return owners[0] if len(owners) == 1 else None
+
+
+def _runtime_length_holds(
+    env: CompileEnvironment,
+    t: Mapping[str, torch.Tensor],
+    resolve: Callable[[object], int | None],
+    lq_dim: int | torch.SymInt,
+) -> bool:
+    """The runtime-length launch serves the binding: the query's and the output's dims but the length keyed and
+    equal, the output's length the query's, int32 indexing, and the layouts the launch bakes in keyed
+    (``_dynamic_layout_keyed``)."""
+    q_shape, out_shape = t["q"].shape, t["out"].shape
+    if (
+        len(q_shape) != 4
+        or len(out_shape) != 4
+        or not all(_keyed(env, s) for i, s in enumerate(q_shape) if i != 2)
+        or not all(_keyed(env, s) for i, s in enumerate(out_shape) if i != 2)
+        or any(resolve(a) != resolve(b) for i, (a, b) in enumerate(zip(q_shape, out_shape, strict=True)) if i != 2)
+        or not _same_value(env, out_shape[2], lq_dim)
+    ):  # fmt: skip
+        return False
+    hkv = resolve(q_shape[0])
+    if hkv is None or hkv < 1:
+        return False
+    # Every input of an int32-indexed binding holds at most 2^31 - 1 elements (a wider one binds with int64 indexing,
+    # ``_resolve_index_widths``), so the query's length is at most most_lq and the launch's grid X, computed at
+    # launch from it, within its bound.
+    most_lq = _INT32_MAX // (_GROUPS * hkv * _HEAD_DIM)
+    if (
+        env.index_dtype != torch.int32
+        or ((most_lq + 3) // 4 + 3 * _MAX_TAIL) * hkv > _MAX_GRID_X
+    ):
+        log.debug(
+            "a runtime query length needs int32 indexing within the launch's grid X"
+        )
+        return False
+    return _dynamic_layout_keyed(env, t, resolve)
+
+
+def _dynamic_layout_keyed(
+    env: CompileEnvironment,
+    t: Mapping[str, torch.Tensor],
+    resolve: Callable[[object], int | None],
+) -> bool:
+    """A runtime-length binding's layouts: what the launch bakes in holds in every call the binding serves.
+
+    The K and V storage and ``seq_info`` are inputs whose sizes are specialized and whose strides are keyed
+    (``CompileEnvironment.known_stride``), their views dense row-major; the query is an input whose head count and
+    head dim are specialized and whose head dim is contiguous in every call (a known stride of 1).  The launch reads
+    the query's length and the query's and the output's q-head and row strides at run time, and addresses q head
+    ``16 * kvh + g`` of the ``[H_kv, 16, Lq, D]`` views at the q-head stride: so both views must have a kv-head
+    stride 16 times their q-head stride, and a head-dim stride of 1, in every call (the source's
+    ``q.view(hkv, groups, lq, d)`` of a query with a contiguous head dim, and the same view of its
+    ``torch.empty_like(q)``).  The output must be a host allocation, whose layout the host code computes from the
+    keyed sizes in every call: a caller's output tensor of the same sizes could come with other strides, which no
+    key fixes."""
+    for role in ("k", "v", "info"):
+        base = _input_of(env, t[role])
+        if (
+            base is None
+            or not all(_keyed(env, s) for s in base.shape)
+            or any(env.known_stride(base, i) is None for i in range(base.dim()))
+            or not all(_keyed(env, s) for s in (*t[role].shape, *t[role].stride()))
+            or not contiguous(t[role], resolve)
+        ):
+            log.debug("the %s layout is not keyed in every call", role)
+            return False
+    q = _input_of(env, t["q"])
+    if (
+        q is None
+        or q.dim() != 3
+        or not (_keyed(env, q.shape[0]) and _keyed(env, q.shape[2]))
+        or env.known_stride(q, 2) != 1
+    ):
+        log.debug("the query's head dim is not contiguous in every call")
+        return False
+    if _storage_owners(env, t["out"]):
+        log.debug("a runtime-length launch needs a fresh output")
+        return False
+    for role in ("q", "out"):
+        view = t[role]
+        if not (
+            _same_value(env, view.stride(3), 1)
+            and _same_value(env, view.stride(0), 16 * view.stride(1))
+        ):
+            log.debug(
+                "the %s view's heads are not where the launch addresses them", role
+            )
+            return False
+    # These are the source's specializations, constants of the generated code, so they hold without the binding's
+    # dispatch guards: a caller that renders the code without them, and checks each call's sizes and strides itself
+    # (ExecuTorch's dynamic CuTe launch does), gets the plan too.  An input whose strides such a caller declares
+    # symbolic is refused when the plan renders (``_layouts_fixed_at_render``).
+    return not env._binds_outer_trace_inputs
+
+
+def _layouts_fixed_at_render(
+    env: CompileEnvironment, match: Bf16KvAttentionMatch
+) -> bool:
+    """A runtime-length launch bakes the K, V and seq_info layouts and the query's head-dim stride, so none of
+    their inputs may be one whose strides the code being rendered takes at run time
+    (``CompileEnvironment.without_dispatch_guards``' ``symbolic_strides``)."""
+    symbolic = env.symbolic_stride_sources
+    if not symbolic:
+        return True
+    for x in (match.q, match.k, match.v, match.info):
+        base = _input_of(env, x)
+        if base is None or env.input_sources.get(base) in symbolic:
+            return False
+    return True
 
 
 def _private_outputs(match: Bf16KvAttentionMatch, *, bound: bool) -> bool:
@@ -337,15 +520,18 @@ def plan_bf16_kv_attention_sm120(
     graphs: Sequence[GraphInfo],
 ) -> Bf16KvAttentionPlan | None:
     """The whole-root plan of a proved attention, when the binding's exact input sizes and strides hold in every
-    call (``env.exact_input_metadata_holds()``: the proof read them); else None.  The generic lowering cannot
-    compile the kernel, so a proved kernel bound without exact input metadata does not compile.  The launcher
-    stages an operand whose base is not 16-byte aligned (``STAGED_PLAN_OPERANDS``) for the runtime's vector
-    accesses."""
+    call (``env.exact_input_metadata_holds()``: the proof read them), or, for a runtime query length, when every
+    layout the launch bakes in does (``_dynamic_layout_keyed``, checked by the match, and none of those inputs' strides
+    declared symbolic where the code renders: ``_layouts_fixed_at_render``); else None.  The generic
+    lowering cannot compile the kernel, so a proved kernel bound without them does not compile.  The launcher stages
+    an operand whose base is not 16-byte aligned (``STAGED_PLAN_OPERANDS``) for the runtime's vector accesses; a
+    runtime-length launch reads the query and writes the output in 16-bit units, so only K and V are staged."""
     env, df = CompileEnvironment.current(), DeviceFunction.current()
     match = cute_env_state(env).bf16_kv_attention_match
     if (
         match is None
-        or not env.exact_input_metadata_holds()
+        or (match.lq is not None and not env.exact_input_metadata_holds())
+        or (match.lq is None and not _layouts_fixed_at_render(env, match))
         or not _private_outputs(match, bound=True)
     ):
         return None
