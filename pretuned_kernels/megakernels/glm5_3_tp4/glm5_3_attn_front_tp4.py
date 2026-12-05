@@ -444,10 +444,19 @@ def glm5_3_attn_front_tp4(
         if not is_replicated:
             front_publish_q_a(qa_parts, qa_chunks, symmetric_q_a, qs_t, qs_n)
 
-    # q norm per token: q_lora, the indexer's input (split q_a only; else q_b
-    # writes it).
+    # q norm per token: q_lora, the indexer's input. Replicated: one task over
+    # the window's rows from the q_a tasks' sums of squares (q_b's RMS and
+    # operand, so q_b's tasks carry no store of their own).
     for ql_t in hl.tile(rows, block_size=empty_rows):
-        if not is_replicated:
+        if is_replicated:
+            ql_rstd = torch.rsqrt(torch.sum(qa_ss[:, ql_t], dim=0) / q_lora_n + eps)
+            for ql_k in hl.tile(q_lora_n, block_size=512):
+                q_lora[ql_t, ql_k] = (
+                    qa_rows[ql_t, ql_k].to(torch.float32)
+                    * ql_rstd[:, None]
+                    * q_a_norm[ql_k].to(torch.float32)[None, :]
+                ).to(torch.bfloat16)
+        else:
             # Every rank's published q_a in rank order. (A loop over the remote
             # buffers stays in the kernel: a helper's loop would see plain
             # tensors, not the kernel's per-rank arguments.)
@@ -467,9 +476,9 @@ def glm5_3_attn_front_tp4(
 
     # q_b. Replicated: whole K a 16-row task over the q_a rows, the q norm
     # folded in (each task normalizes the rows it streams by the RMS of the q_a
-    # tasks' sums of squares, in BF16: the MMA's operand and, from the first
-    # task, q_lora). Else FP32 partials of 4 K chunks of q_lora, K
-    # chunks first: a head's tasks are consecutive, so its absorb starts early.
+    # tasks' sums of squares, in BF16: the MMA's operand). Else FP32 partials
+    # of 4 K chunks of q_lora, K chunks first: a head's tasks are consecutive,
+    # so its absorb starts early.
     for qb_c, qb_n, qb_t in hl.tile(
         [b_chunks, heads * qk_head, rows], block_size=[1, b_tile, None]
     ):
@@ -492,8 +501,6 @@ def glm5_3_attn_front_tp4(
                     * qb_rstd[:, None]
                     * q_a_norm[qb_k].to(torch.float32)[None, :]
                 ).to(torch.bfloat16)
-                if qb_n.begin == 0:
-                    q_lora[qb_t, qb_k] = qb_x
             else:
                 qb_x = q_lora_chunked[qb_t, qb_c.begin, qb_k]
             qb_acc = hl.dot(qb_wt, qb_x.T, acc=qb_acc)
