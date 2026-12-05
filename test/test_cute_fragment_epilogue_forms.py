@@ -1621,8 +1621,8 @@ def caller_printed(
 def test_effect_beside_a_program_without_a_later_form_is_refused() -> None:
     # The planner made a candidate of this kernel all along and planned it
     # under no config (a rank-2 value).  It is still a candidate, and no
-    # config is planned: the collective path would print a zero for the
-    # row's value, once a thread.
+    # config is planned: the fragment ownership check refuses the separate
+    # effect, which requires real row coordinates for the printed value.
     scale = torch.empty([OPS.out.shape[1]], dtype=torch.bfloat16)
     bound = caller_printed._bind_isolated((OPS.a, OPS.w, scale, OPS.out))
     assert bound.config_spec.tcgen05.search_enabled

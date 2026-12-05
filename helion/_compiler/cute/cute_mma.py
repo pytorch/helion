@@ -927,7 +927,7 @@ class Tcgen05GroupedWorklistAnalysis:
     # atomic, a print, a prefetch, an impure instruction): a statement beside
     # the contraction, which no proof above looks at and which the collective
     # path runs once a thread. It refuses a store that reads per-element
-    # tile coordinates and prints a zero in place of an element.
+    # tile coordinates or a print of a per-element load.
     owns_every_write: bool = True
     # True for a worklist over a table of records whose store has the mask of
     # its loads (``_worklist_stores_unloaded_rows``): it stores zero into the
@@ -1732,8 +1732,8 @@ def _grouped_worklist_owns_every_write(
 
     No proof of the worklist looks at such a statement, and the collective
     path runs it once a thread, not once an element: it refuses a store that
-    reads per-element tile coordinates and prints a zero in place of an
-    element. A worklist beside one keeps the configs it had; a ring past
+    reads per-element tile coordinates and an effect that consumes a
+    per-element load. A worklist beside one keeps the configs it had; a ring past
     ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, the launch guard of
     a caller's output and what stands behind it (``_guarded_grouped_output``)
     ask this fact, at bind time for what is offered and here again for the
@@ -7944,6 +7944,7 @@ def _per_element_statement_beside_the_product(
         load not in owned_loads
         and _cute_value_reaches_beyond_matmul_epilogue(
             load,
+            graphs=cg.codegen_graphs,
             depends_on_matmul=computed_from_the_product,
             is_output_store=owned.__contains__,
         )
@@ -7987,13 +7988,9 @@ def _per_element_device_prints(
     :func:`_per_element_statement_beside_the_product` finds such a value
     leaving the product.
 
-    A worklist's body runs once a thread.  It would print such a value once,
-    a load as the placeholder that code generation makes of it
-    (``memory_ops._cute_load_has_placeholder_value``, which follows a load
-    into a print), and a value made at the tile's shape as one constant; no
-    check of the emitted text refuses either.  The worklist's schedule asks
-    here and refuses the config that names it, as it refuses its scaffolding
-    in a statement beside the product."""
+    The collective body runs once per thread. The load lowering rejects
+    a placeholder that reaches a print. The worklist also checks
+    constructed per-element values and names the offending print here."""
     from ...language.device_print import device_print
 
     values, _stores, loads = _root_tile_statements(cg, device_ir, block_ids, config)
@@ -12108,8 +12105,8 @@ def write_beside_collective_matmul(
     them is outside every such proof, and the collective path runs the rest
     of the root's body once a thread, not once an element: it refuses a
     store or an atomic that reads per-element tile coordinates when it
-    generates the code (``kept[tile_n] = other[tile_n]``), and it renders a
-    print or an impure instruction with a zero in place of the element.  A
+    generates the code (``kept[tile_n] = other[tile_n]``), and it refuses
+    an impure instruction that would receive a load placeholder.  A
     source form that makes new tcgen05 candidates asks this first: a kernel
     with such an effect is none, and keeps the default config and the
     configs it had.
@@ -12259,8 +12256,8 @@ def _new_program_decline(
 
     * No effect beside the program's ``stores``
       (``write_beside_collective_matmul``): the collective path refuses a
-      per-element store beside the contraction and prints a zero for a
-      per-element value.
+      per-element store beside the contraction and an effect consuming a
+      per-element load.
     * No ``shifted_loops``, a loop of the kernel that is not written to
       begin at 0 in unit steps (``DeviceIR.noncanonical_task_origin_block_ids``):
       the planner's proofs for these programs take a tile's begin from 0 up

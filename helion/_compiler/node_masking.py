@@ -80,13 +80,13 @@ PALLAS_DEFERRED_MASK_CONSUMERS_META = "pallas_deferred_mask_consumers"
 
 # On a ``_for_loop`` node, for each carry with a dim on the loop's own blocks
 # (by its index), those of the blocks along which its update reads the tile's
-# lanes (``_LaneReads``), in all of it or in a branch of a runtime ``if``, as
+# lanes (``LaneReads``), in all of it or in a branch of a runtime ``if``, as
 # ``mask_loop_carries`` records them.  Only the CuTe lane-merged carry check
 # reads it; the other backends ignore it.
 CARRIES_READING_TILE_LANES_META = "carries_reading_tile_lanes"
 # On a ``_for_loop`` node, the indices of the carries ``mask_loop_carries``
 # leaves unmasked because a select of a whole update would drop what a
-# branch adds to the padded lanes (``_LaneReads.select_drops_a_branch``).
+# branch adds to the padded lanes (``LaneReads.select_drops_a_branch``).
 # Only the CuTe lane-merged carry check reads it.
 CARRIES_LEFT_UNMASKED_META = "carries_left_unmasked"
 
@@ -645,8 +645,8 @@ def mask_loop_carries(graphs: Sequence[GraphInfo]) -> None:
     adds ``exp(0)``).  Nothing after the loop can take that back: the loop's
     mask does not exist there, and those lanes also hold the earlier
     iterations' valid values.  So in an update of such a carry that reads
-    the tile's lanes (``_LaneReads``), each operand that reads them takes its
-    op's identity in the padded lanes (``_LaneReads.mask_tile_operands``):
+    the tile's lanes (``LaneReads``), each operand that reads them takes its
+    op's identity in the padded lanes (``LaneReads.mask_tile_operands``):
     ``acc + torch.exp(x[tile_m, tile_n])`` adds 0 there (``acc + x[tile_m,
     tile_n]`` already adds the load's 0), and the rest of the update still
     reaches them, so ``acc * s + torch.exp(v)`` with a factor ``s`` the same
@@ -665,7 +665,7 @@ def mask_loop_carries(graphs: Sequence[GraphInfo]) -> None:
     1``, ``acc + x[tile_m, tile_n].sum(1, keepdim=True)``) still reaches
     every lane, as it always has.  Where the update merges the branches of a
     runtime ``if`` given the carry, each branch's update is judged on its own
-    (``_LaneReads.updates``): only one of them runs, so in ``if flag: acc =
+    (``LaneReads.updates``): only one of them runs, so in ``if flag: acc =
     acc + torch.exp(x[tile_m, tile_n]) else: acc = acc + 1`` the first masks
     its operand and the second still reaches every lane.  An update that
     also changes the carry outside such an ``if`` is judged as a whole, and
@@ -675,7 +675,7 @@ def mask_loop_carries(graphs: Sequence[GraphInfo]) -> None:
     is merged into the update and nothing outside the ``if`` reads them
     either (``acc + 1.0`` in a branch, then ``acc = acc + 1.0`` after the
     ``if``), what that path adds would not reach them, so such an update is
-    left as it is (``_LaneReads.select_drops_a_branch``): its padded lanes
+    left as it is (``LaneReads.select_drops_a_branch``): its padded lanes
     take what the program computes there, its loads' fill values included.
 
     A carry dim of a literal size (``hl.zeros([tile_m, 16])`` for ``hl.tile(n,
@@ -693,7 +693,7 @@ def mask_loop_carries(graphs: Sequence[GraphInfo]) -> None:
     env = CompileEnvironment.current()
     if not env.backend.lowers_mask_select:
         return
-    lanes = _LaneReads(graphs)
+    lanes = LaneReads(graphs)
     for loop in lanes.loops:
         if not is_for_loop_target(loop.target):
             continue
@@ -775,7 +775,7 @@ def skip_copies(value: object) -> object:
     return value
 
 
-class _LaneReads:
+class LaneReads:
     """What a value of a loop body reads along the loop's blocks, through
     the branches and loops nested in the body."""
 
@@ -836,10 +836,12 @@ class _LaneReads:
             ):
                 leaves.append(node)
             else:
-                pending.extend(self._reads(node))
+                pending.extend(self.read_inputs(node))
         return leaves
 
-    def _reads(self, node: torch.fx.Node) -> list[torch.fx.Node]:
+    def read_inputs(
+        self, node: torch.fx.Node, *, while_condition_updates: bool = False
+    ) -> list[torch.fx.Node]:
         """The values ``node`` reads: its inputs, but for an input of a
         nested graph the value the graph is given (and for a carry of a
         nested loop, also its update), and for a result of a nested loop or
@@ -848,13 +850,33 @@ class _LaneReads:
 
         if node.op == "placeholder":
             info = self.info_of[node.graph]
-            assert isinstance(info, NodeArgsGraphInfo)
+            if not isinstance(info, NodeArgsGraphInfo):
+                return []
             reads = [info.placeholder_to_outer_arg(node)]
-            if (loop := self.loop_of.get(info.graph_id)) is not None:
+            body = info.graph
+            placeholder = node
+            loop = self.loop_of.get(info.graph_id)
+            if loop is None and while_condition_updates:
+                # While tests run again after the body. Its matching input
+                # can now hold the update, not only the initial argument.
+                loop = next(
+                    (
+                        owner
+                        for owner in self.loops
+                        if owner.target is _while_loop
+                        and owner.args[0] == info.graph_id
+                    ),
+                    None,
+                )
+                if loop is not None:
+                    body = self.graphs[cast("int", loop.args[1])].graph
+                    slot = list(info.graph.find_nodes(op="placeholder")).index(node)
+                    placeholder = body.find_nodes(op="placeholder")[slot]
+            if loop is not None:
                 reads.extend(
                     carry.update
-                    for carry in loop_carries(loop, info.graph)
-                    if carry.placeholder is node
+                    for carry in loop_carries(loop, body)
+                    if carry.placeholder is placeholder
                     and isinstance(carry.update, torch.fx.Node)
                 )
             return reads
@@ -867,7 +889,7 @@ class _LaneReads:
             if source.target is _while_loop:
                 return self._output(cast("int", source.args[1]), index)
             if source.target is _if:
-                origin = if_result_source(source, index)
+                origin = if_result_source(source, index, self.graphs)
                 if isinstance(origin, tuple):
                     return self._output(*origin)
                 return [origin] if origin is not None else []
@@ -1166,7 +1188,7 @@ class _LaneReads:
 
 def _merges_if_results(phi: torch.fx.Node) -> bool:
     """Whether the ``_phi`` node ``phi`` merges a result of a runtime ``if``
-    (as ``_LaneReads._branches`` reads it), rather than a loop's result with
+    (as ``LaneReads._branches`` reads it), rather than a loop's result with
     the value before the loop."""
     return any(
         isinstance(arg, torch.fx.Node)
@@ -1246,7 +1268,7 @@ def _adds_to(node: torch.fx.Node, link: torch.fx.Node) -> bool:
 
 class _Sum:
     """Values added to a carry update's chain one after another, as in ``acc
-    + x + 1.0`` (``_LaneReads.mask_tile_operands``), down to ``base``, the
+    + x + 1.0`` (``LaneReads.mask_tile_operands``), down to ``base``, the
     chain value the first one is added to."""
 
     def __init__(
@@ -1272,7 +1294,7 @@ def _mask_operand(
 ) -> None:
     """Make operand ``position`` of ``node`` take ``identity``, a value of
     its op's identity or of the carry's chain, in the masked lanes of
-    ``blocks``' tiles (``_LaneReads.mask_tile_operands``)."""
+    ``blocks``' tiles (``LaneReads.mask_tile_operands``)."""
     from .inductor_lowering import APIFuncLowering
 
     operand = node.args[position]

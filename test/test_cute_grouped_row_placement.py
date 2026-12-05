@@ -625,13 +625,12 @@ def test_a_statement_beside_the_contraction_is_not_placed(beside: str) -> None:
     """A statement beside the contraction with an effect of its own is
     outside the placement's proof, and the collective path runs the rest of
     the root's body once a thread: it refuses a statement that reads
-    per-element tile coordinates when it generates the code, or runs it on a
-    value that is not the element's (the print of a column's element would
-    print a zero). A placed worklist is planned only where the two placed
-    stores are the kernel's every statement that dead-code elimination
-    keeps for its effect: here a copy of the column tile, a store of its
-    index, a print of its elements, a prefetch, an atomic and inline
-    assembly that is not declared pure are each one more. With such a
+    per-element tile coordinates when it generates the code, including
+    a print that consumes a column load. A placed worklist is planned only
+    where the two placed stores are the kernel's every statement that
+    dead-code elimination keeps for its effect: here a copy of the column
+    tile, a store of its index, a print of its elements, a prefetch, an
+    atomic and inline assembly that is not declared pure are each one more. With such a
     statement the kernel is not placed: it has the generic lowering with
     the collective heuristic's seeds and default, renders, and refuses a
     worklist config. The printed value is the element the statement
