@@ -215,6 +215,30 @@ def codes_by_k(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def codes_by_k_steps(
+    x: torch.Tensor, wks: torch.Tensor, signed: hl.constexpr, tile: hl.constexpr
+) -> torch.Tensor:
+    """codes_by_k over K-step-major bytes wks [K / S, N, S / 2], each S-code
+    K step's rows contiguous: a K tile of ``tile`` codes reads its step's
+    bytes from the step's start."""
+    m, k = x.size()
+    _, n, half = wks.size()
+    step = 2 * half
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32 if x.dtype != torch.int8 else I32)
+        for tile_k in hl.tile(k, block_size=tile):
+            local = tile_k.index - tile_k.begin
+            byte = wks[tile_k.begin // step, tile_n, local // 2].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
+            if signed:
+                c = (c ^ 8) - 8
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype).T, acc=acc)
+        out[tile_m, tile_n] = acc.to(F32)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def codes_by_rows(x: torch.Tensor, wkn: torch.Tensor) -> torch.Tensor:
     """Codes unpacked as [K, N] from [K / 2, N] bytes whose K dim has unit
     stride."""
@@ -503,6 +527,51 @@ class TestMppCodegen(unittest.TestCase):
         msl = render_msl(codes_by_rows, (x16, one), config)
         self.assertNotIn("4b_format", msl)
         self.assertIn("threadgroup_barrier", msl)
+
+    def test_four_bit_codes_by_k_steps(self) -> None:
+        """K-step-major bytes [K / S, N, S / 2] (``codes_by_k_steps``) are the
+        op's 4-bit view of one step when each K tile is a whole step: the
+        step index, uniform, moves the handle's base by the step's stride in
+        codes (two to a byte), and a step's rows lie S codes apart."""
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        wks = torch.randint(0, 256, (2, 64, 32), dtype=torch.uint8)
+        x8 = torch.randint(-127, 128, (32, 128), dtype=torch.int8)
+        x16 = torch.randn(32, 128).half()
+        for x, signed, fmt in (
+            (x8, True, "int4b_format"),
+            (x16, True, "int4b_format"),
+            (x16, False, "uint4b_format"),
+        ):
+            with self.subTest(dtype=x.dtype, signed=signed):
+                msl = render_msl(codes_by_k_steps, (x, wks, signed, 64), config)
+                handle = re.search(
+                    rf"tensor<device {fmt}, extents<int32_t, 64, 64>, tensor_inline>\("
+                    r"\(device uchar\*\)\(wks\) \+ \(\((.*?)\) / 2\), "
+                    r"extents<int32_t, 64, 64>\(\), metal::array<int32_t, 2>\(\{1, 64\}\)\);",
+                    msl,
+                )
+                assert handle is not None, msl
+                # The step's stride, 64 rows of 32 bytes, counted in codes
+                # (doubled at compile time: no int product in the MSL).
+                self.assertIn(" * 4096", handle.group(1))
+                self.assertIn("matmul2d_descriptor(32, 64, 64, false, true,", msl)
+                self.assertNotIn("_mpp_tile", msl)
+                self.assertNotIn("threadgroup_barrier", msl)
+
+    def test_four_bit_codes_by_k_steps_need_whole_steps(self) -> None:
+        """A K tile that is less than its step, or a K loop whose last tile
+        ends inside one, reads less than the step's codes, which a view of
+        the whole step would sum: the codes stay a computed, staged
+        operand."""
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        x16 = torch.randn(32, 128).half()
+        wks = torch.randint(0, 256, (2, 64, 32), dtype=torch.uint8)
+        tail = torch.randn(32, 96).half()
+        for x, tile in ((x16, 32), (tail, 64)):
+            with self.subTest(k=x.size(1), tile=tile):
+                msl = render_msl(codes_by_k_steps, (x, wks, True, tile), config)
+                self.assertNotIn("4b_format", msl)
+                self.assertIn("threadgroup_barrier", msl)
 
     def test_four_bit_codes_past_an_int32_span_stay_staged(self) -> None:
         """Bytes whose N stride takes an op tile's codes past 2**31 elements,
