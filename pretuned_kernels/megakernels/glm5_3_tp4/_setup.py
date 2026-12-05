@@ -170,9 +170,10 @@ def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> di
 
 
 def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
-    """The MoE weights in kernel order, ``router_weight`` .. ``routed_scale`` (the
-    kernel takes the router logits in the router weight's place:
-    ``moe_kernel_weight_args``)."""
+    """The MoE weights in order, ``router_weight``, ``correction_bias``, then the
+    kernel's ``w13`` .. ``routed_scale`` (the kernel takes the picks the attention
+    side routes in place of the router and its bias: ``moe_kernel_weight_args``,
+    ``moe_picks``)."""
     E, H, N = shape.num_experts, shape.hidden, shape.intermediate
     return (
         w["router"],
@@ -193,10 +194,26 @@ def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
 
 
 def moe_kernel_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
-    """The MoE kernel's weight arguments after ``router_logits``
-    (``correction_bias`` .. ``routed_scale``): the attention side folds the router
-    weight into the logits."""
-    return moe_weight_args(w, shape)[1:]
+    """The MoE kernel's weight arguments after the picks (``w13`` ..
+    ``routed_scale``): the attention side routes."""
+    return moe_weight_args(w, shape)[2:]
+
+
+def moe_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
+    """The MoE kernel's routing inputs from FP32 router logits [T, E] and the
+    correction bias (``route_reference``'s rule): ``topk_ids`` [8, top_k] int32
+    in pick order (rows past T: E, none), ``topk_weights`` [8, top_k] FP32 (rows
+    past T: 0) and ``token_experts`` [8, E // 32] int32, the picks as a bitmap
+    (bit b of word w: expert 32 w + b; rows past T: 0)."""
+    T, E, K = logits.size(0), shape.num_experts, shape.top_k
+    ids, wts = _route_picks(logits.float(), bias, shape)
+    topk_ids = torch.full((8, K), E, dtype=torch.int32, device=logits.device)
+    topk_weights = torch.zeros((8, K), dtype=torch.float32, device=logits.device)
+    topk_ids[:T], topk_weights[:T] = ids.int(), wts
+    bits = torch.zeros((8, E // 32), dtype=torch.int64, device=logits.device)
+    bits[:T].scatter_add_(1, ids // 32, 1 << (ids % 32))
+    token_experts = torch.where(bits >= 2**31, bits - 2**32, bits).int()
+    return topk_ids, topk_weights, token_experts
 
 
 def moe_benchmark_weights(
@@ -245,13 +262,19 @@ def route_reference(x: torch.Tensor, w: dict, shape: MoeShape = MOE_SHAPE):
     sigmoid scores, the top-k of score + bias (higher first, then the lower
     index), the picks' scores renormalized times the routed scale."""
     logits = x.float() @ w["router"].float().T
+    ids, wts = _route_picks(logits, w["bias"], shape)
+    return logits, ids, wts
+
+
+def _route_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
+    """``route_reference``'s picks of FP32 logits: ids [T, top_k] and weights."""
     scores = torch.sigmoid(logits)
-    keyed = scores + w["bias"][None, :]
+    keyed = scores + bias[None, :]
     _, ids = torch.sort(keyed, dim=-1, descending=True, stable=True)
     ids = ids[:, : shape.top_k]
     picked = torch.gather(scores, 1, ids)
     wts = picked / picked.sum(-1, keepdim=True) * shape.routed_scale
-    return logits, ids, wts
+    return ids, wts
 
 
 def routed_rows(
