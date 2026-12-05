@@ -612,6 +612,75 @@ def test_a_rung_that_buys_nothing_is_reverted() -> None:
     ], plan.barrier_reasons
 
 
+def _window_and_prefix(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    tmp, tmp2, out = torch.empty_like(x), torch.empty_like(x), torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=16):
+        tmp2[t] = x[t] + 2
+    for c in hl.tile(n // 64, block_size=1):
+        base = c.begin * 64
+        window = hl.load(tmp, [base + hl.arange(64)])
+        out[base + hl.arange(64)] = window + hl.load(tmp2, [base + hl.arange(64)])
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_relation_apart_from_a_failing_one_keeps_its_counter() -> None:
+    """Root task c of 4 reads root 0's tasks 4c..4c+3 (keyed) and, here, root
+    1's tasks 0..4c+3: a prefix, whose producer tasks publish to no fixed
+    number of keys.  Joined in one consumer quotient, the prefix fails both;
+    planned apart, root 0's relation keeps its keyed counter and only root 1's
+    pair takes a barrier."""
+    original = cross_loop_scheduler.instantiate_symbolic_dependencies
+    plans = []
+
+    def relations(graph: TileDependencyGraph, **kwargs: Any) -> Any:
+        result = []
+        for dependency in original(graph, **kwargs):
+            assert dependency.incidence is not None
+            items = dependency.incidence.items_by_key
+            (c,) = (coordinate_axis_symbol(a) for a in items.source_domain.axis_order)
+            (axis,) = items.target_domain.axis_order
+            begin = 4 * c if dependency.producer_root == 0 else sympy.Integer(0)
+            bounds = tuple(
+                (a, 0, n, 1) for a, n in items.source_domain.axis_counts_items
+            )
+            relation = CoordinateRelation(
+                items.source_domain,
+                items.target_domain,
+                (_CoordinateRelationPiece(bounds, ((axis, begin, 4 * c + 4, 1),)),),
+            )
+            result.append(
+                dataclasses.replace(
+                    dependency, incidence=Incidence.from_fibers(relation)
+                )
+            )
+        return tuple(result)
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with (
+        mock.patch.object(
+            cross_loop_scheduler, "instantiate_symbolic_dependencies", relations
+        ),
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_window_and_prefix, static_shapes=True)
+        kernel.bind((torch.empty(256),)).to_triton_code(config)
+    assert plans[0].root_barrier_edges == {(1, 2)}, plans[0]
+    ((producer,),) = [counter.producers for counter in plans[0].readiness_counters]
+    assert producer.producer_root == 0, plans[0]
+    assert plans[0].readiness_counters[0].readiness_key_domain.size == 4, plans[0]
+
+
 def _merge_then_gemv(
     att: torch.Tensor, o: torch.Tensor, w: torch.Tensor
 ) -> torch.Tensor:

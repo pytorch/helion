@@ -2041,16 +2041,17 @@ def _build_readiness_events(
     fallback_reasons: dict[DependencyObligation, str] | None = None,
     unkeyed: set[DependencyObligation] | None = None,
     symbolic_dependencies: tuple[TileDependencyRelation, ...] | None = None,
-    coarsened: frozenset[DependencyObligation] = frozenset(),
+    apart: frozenset[DependencyObligation] = frozenset(),
 ) -> tuple[ReadinessEvent, ...]:
     """Build canonical readiness events from the dependency graph (or from its
     given ``symbolic_dependencies``); records in ``fallback_reasons`` why an
     obligation lost a keyed relation (for those only a whole-root event covers,
     why they have no keyed one) and in ``unkeyed`` the obligations only a
-    whole-root event covers.  A producer with a ``coarsened`` obligation (the
-    ladder's) forms its own consumer quotient: joined with another producer's,
-    its wait would move to that producer's first read, ahead of the barrier
-    wait it replaces."""
+    whole-root event covers.  A producer with an obligation the ladder plans
+    ``apart`` forms its own consumer quotient: a failure of the joined one does
+    not reach it, and joined with another producer's, a coarsened wait would
+    move to that producer's first read, ahead of the barrier wait it
+    replaces."""
     if symbolic_dependencies is None:
         symbolic_dependencies = instantiate_symbolic_dependencies(
             dependency_graph,
@@ -2183,7 +2184,7 @@ def _build_readiness_events(
 
     # Consumer keys carry a fallback flag: root-entry projections of nested
     # consumers stay out of direct root events so a nested counter can drop them;
-    # and the producer root a coarsened relation keeps apart (else -1).
+    # and the producer root the ladder plans apart (else -1).
     exact_relations: dict[
         tuple[int, int | None, CoordinateDomain, bool, int],
         dict[
@@ -2203,13 +2204,13 @@ def _build_readiness_events(
         fallback: bool = False,
     ) -> None:
         relation = incidence.items_by_key
-        apart = producer_root if covered_obligations & coarsened else -1
+        apart_root = producer_root if covered_obligations & apart else -1
         consumer = (
             consumer_root,
             consumer_site_id,
             relation.source_domain,
             fallback,
-            apart,
+            apart_root,
         )
         producer = (producer_root, producer_site_id, relation.target_domain)
         exact_relations.setdefault(consumer, {}).setdefault(producer, []).extend(
@@ -3457,7 +3458,7 @@ def build_static_pipeline_plan(
 
     def plan_for(
         symbolic_dependencies: tuple[TileDependencyRelation, ...],
-        coarsened: frozenset[DependencyObligation] = frozenset(),
+        apart: frozenset[DependencyObligation] = frozenset(),
     ) -> StaticPipelinePlan:
         charge = _new_relation_work_budget()
         fallback_reasons: dict[DependencyObligation, str] = {}
@@ -3472,7 +3473,7 @@ def build_static_pipeline_plan(
             fallback_reasons=fallback_reasons,
             unkeyed=unkeyed,
             symbolic_dependencies=symbolic_dependencies,
-            coarsened=coarsened,
+            apart=apart,
         )
         readiness_graph = ReadinessGraph(root_domains, events)
         # Why the obligations of events no counter takes have none.
@@ -3687,15 +3688,17 @@ def build_static_pipeline_plan(
     plan = plan_for(symbolic_dependencies)
     # The ladder: an obligation a root barrier orders because its relation's
     # form found no counter (StaticPipelinePlan.form_failures) retries one rung
-    # coarser (coarser_incidence) while that leaves fewer obligations to root
-    # barriers, so a finer relation never ends on a barrier a coarser one
-    # avoids.  Only root pairs every such obligation of which may retry can
-    # lose their barrier; an obligation that lost its counter only to its
-    # pair's barrier (no cause) keeps its relation.  A trial keeps the
-    # coarsenings of the obligations it covers and reverts the others (they
-    # bought nothing), and is taken only if no obligation loses a counter.  A
-    # coarsened relation's producer keeps a consumer quotient of its own, so
-    # its wait stays at its own reads.
+    # further while that leaves fewer obligations to root barriers, so a finer
+    # relation never ends on a barrier a coarser one avoids.  Rung 1 keeps the
+    # relation but plans its producer apart: a consumer quotient of its own,
+    # which a failure of the joined quotient (other producers' relations at
+    # the site) does not reach; rungs 2 and 3 are coarser_incidence's 1 and 2,
+    # also apart, so a coarsened wait stays at its own reads.  Only root pairs
+    # every such obligation of which may retry can lose their barrier; an
+    # obligation that lost its counter only to its pair's barrier (no cause)
+    # keeps its relation.  A trial keeps the rungs of the obligations it
+    # covers and reverts the others (they bought nothing; the next round tries
+    # their next rungs), and is taken only if no obligation loses a counter.
     pairs = dependency_graph.obligations_by_root_pair()
     obligations = frozenset().union(*(o for _pair, o in pairs))
     incidences = {
@@ -3703,7 +3706,7 @@ def build_static_pipeline_plan(
         for d in symbolic_dependencies
     }
     rungs: dict[DependencyObligation, int] = {}
-    coarsened: frozenset[DependencyObligation] = frozenset()
+    apart: frozenset[DependencyObligation] = frozenset()
     while True:
         uncovered = obligations - _covered_obligations(plan.readiness_counters)
         coarser: dict[DependencyObligation, tuple[int, TileDependencyRelation]] = {}
@@ -3720,12 +3723,17 @@ def build_static_pipeline_plan(
                     or obligation not in plan.form_failures
                 ):
                     break
-                for rung in range(rungs.get(obligation, 0) + 1, 3):
-                    incidence = coarser_incidence(
-                        dependency.incidence,
-                        rung,
-                        consumer_root=root_domains[dependency.consumer_root],
-                        producer_root=root_domains[dependency.producer_root],
+                for rung in range(rungs.get(obligation, 0) + 1, 4):
+                    # Rung 1 keeps the relation, apart from other producers'.
+                    incidence = (
+                        dependency.incidence
+                        if rung == 1
+                        else coarser_incidence(
+                            dependency.incidence,
+                            rung - 1,
+                            consumer_root=root_domains[dependency.consumer_root],
+                            producer_root=root_domains[dependency.producer_root],
+                        )
                     )
                     if incidence is not None:
                         trials[obligation] = (
@@ -3746,7 +3754,7 @@ def build_static_pipeline_plan(
             }
             try:
                 trial = plan_for(
-                    tuple(trial_incidences.values()), coarsened | frozenset(coarser)
+                    tuple(trial_incidences.values()), apart | frozenset(coarser)
                 )
             except (exc.InvalidConfig, exc.CrossLoopSchedulingError):
                 return plan
@@ -3758,13 +3766,16 @@ def build_static_pipeline_plan(
             if kept == coarser:
                 break
             coarser, trial = kept, None
+        rungs.update(tried)
         if trial is None or not (
             obligations - _covered_obligations(trial.readiness_counters) < uncovered
         ):
-            return plan
+            if not tried:
+                return plan
+            # Nothing bought on these rungs: the next ones.
+            continue
         plan, incidences = trial, trial_incidences
-        coarsened |= frozenset(coarser)
-        rungs.update(tried)
+        apart |= frozenset(coarser)
 
 
 def _unordered_reuse_roots(
