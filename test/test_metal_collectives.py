@@ -7,9 +7,14 @@ import unittest
 import pytest
 import torch
 
+import helion
 from helion._compiler.metal.msl_reduction import REDUCTION_PREAMBLE
 from helion._compiler.metal.reduction import group_path
 from helion._compiler.metal.reduction import group_scratch_slots
+from helion._testing import skipUnlessBackends
+from helion._testing.metal import run_with_msl
+from helion._testing.metal_bool_reduction import row_flags
+from helion._testing.metal_bool_reduction import tile_flags
 
 # Metal runs on macOS only: CI's Linux jobs skip the whole file.
 pytestmark = pytest.mark.skipif(
@@ -129,3 +134,63 @@ kernel void collect(device const float* x, device float* out, device long* idx,
             for special in ("negative_inf", "positive_inf", "nan"):
                 with self.subTest(dims=dims, axis=axis, special=special):
                     self._check(dims, axis, 8, special)
+
+
+def _metal_mps(test):
+    # Helion's Metal votes on a Metal GPU.
+    return skipUnlessBackends(["metal"])(
+        pytest.mark.skipif(
+            not torch.backends.mps.is_available(), reason="requires MPS"
+        )(test)
+    )
+
+
+@_metal_mps
+@pytest.mark.parametrize(
+    ("n", "chunk"),
+    [(5, None), (32, None), (79, None), (137, 64)],
+    ids=["masked-segment", "simd", "lane-fold-multi-simd", "rolled-tail"],
+)
+def test_row_any_all(n: int, chunk: int | None) -> None:
+    # Include both uniform cases and isolate the deciding element in the
+    # first or last column (in the last chunk of the rolled reduction).
+    x = torch.ones(7, n)
+    x[1] = 0
+    x[2, -1] = 0
+    x[3, 0] = 0
+    x[4:6] = 0
+    x[4, -1] = 1
+    x[5, 0] = 1
+    x[6, ::2] = 0
+    config = helion.Config(block_sizes=[2], num_warps=4, reduction_loops=[chunk])
+    result, _, _ = run_with_msl(row_flags, (x.to("mps"),), config)
+    assert isinstance(result, tuple)
+    actual_any, actual_all = result
+    pred = x < 0.5
+    torch.testing.assert_close(actual_any.cpu(), pred.any(-1))
+    torch.testing.assert_close(actual_all.cpu(), pred.all(-1))
+
+
+@_metal_mps
+def test_tiled_any_all() -> None:
+    # Each device-loop trip runs two multi-SIMD collectives; compare a
+    # truncated last tile as well as tiles whose answers differ across trips.
+    x = torch.zeros(7, 139, dtype=torch.bool)
+    x[0, 63] = True
+    x[1, 64] = True
+    x[2, -1] = True
+    x[3:5] = True
+    x[4, 127] = False
+    x[5, 128:] = True
+    x[6, 64:128] = True
+    config = helion.Config(block_sizes=[64, 2], num_threads=[64, 2])
+    result, _, _ = run_with_msl(tile_flags, (x.to("mps"),), config)
+    assert isinstance(result, tuple)
+    actual_any, actual_all = result
+    tiles = x.split(64, dim=-1)
+    torch.testing.assert_close(
+        actual_any.cpu(), torch.stack([tile.any(-1) for tile in tiles], dim=-1)
+    )
+    torch.testing.assert_close(
+        actual_all.cpu(), torch.stack([tile.all(-1) for tile in tiles], dim=-1)
+    )

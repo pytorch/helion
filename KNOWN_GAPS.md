@@ -5942,3 +5942,34 @@ these labelled lines.
   and `test_unmarked_global_result_keeps_python_identity` (identity),
   and `test_unmarked_offset_selected_dtype_matches_eager` (offset-
   dependent dtype), all in `test/test_device_host_tensor_alias.py`.
+
+## augmented-assignment-does-not-reach-a-views-aliases
+
+- Area: device tracing of augmented assignment
+  (`WalkDeviceAST.visit_AugAssign`, `helion/_compiler/device_ir.py`), on
+  every backend.
+- What is wrong: device code traces `alias += y` as `alias = alias + y`,
+  which rebinds the name, where eager's `Tensor.__iadd__` updates `alias` in
+  place, and so the tensor it views and that tensor's other views. The
+  update never reaches them:
+  ```python
+  for t in hl.tile(x.size(0)):
+      base = x[t]
+      alias = base.view([t, 1])
+      alias += alias
+      out[t] = base
+  ```
+  stores `x` where eager stores `2 * x` (Metal on an M4 Pro). The add, whose
+  result nothing reads, is dropped before lowering, and the view with it
+  when nothing else consumes it. Where a backend lowers the view and a later
+  statement reads the base or another alias, that read gets the old value:
+  Triton's and CuTe's `view` and `reshape` (by reading; it needs a CUDA host
+  to run), and Metal's `unsqueeze`, `squeeze` and `permute` pass-throughs.
+  Metal's singleton-axis `view` and `reshape` refuse a kernel with an
+  augmented assignment to a name, a helper it defines included, whenever
+  such a view survives to lowering.
+- Since: on `main` when the entry was added.
+- Why deferred: device tracing would have to carry storage aliasing through
+  augmented assignment, and through loop and branch bodies, which trace
+  copies of their tensors: a redesign of how device code binds names.
+- Pinned by: none.

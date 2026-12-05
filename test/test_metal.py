@@ -6192,6 +6192,41 @@ class TestMetalSqueeze(unittest.TestCase):
                 torch.testing.assert_close(kernel(x), x.amax(-1))
 
 
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def reshape_reduction_broadcast(x: torch.Tensor) -> torch.Tensor:
+    m, _, n = x.shape
+    out = torch.empty_like(x)
+    for tm, tn in hl.tile([m, n]):
+        v = x[tm, :, tn]
+        reduced = v.sum(1)
+        out[tm, :, tn] = v - reduced.reshape([tm, 1, tn])
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def view_reposition_singletons(x: torch.Tensor) -> torch.Tensor:
+    m, _, n = x.shape
+    out = torch.empty([1, m, n, 1], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[:, tm, tn, :] = x[tm, :, tn].view([1, tm, tn, 1]) + 1
+    return out
+
+
+@_requires_darwin
+class TestMetalSingletonView(unittest.TestCase):
+    def test_broadcast_reduction_after_reshape(self) -> None:
+        x = torch.randn(29, 7, 21, device=DEVICE).transpose(0, 2)
+        torch.testing.assert_close(
+            reshape_reduction_broadcast(x), x - x.sum(1, keepdim=True)
+        )
+
+    def test_reposition_literal_extents(self) -> None:
+        x = torch.arange(13 * 21, device=DEVICE, dtype=torch.int32).view(13, 1, 21)
+        torch.testing.assert_close(
+            view_reposition_singletons(x), x.view(1, 13, 21, 1) + 1
+        )
+
+
 # ---------------------------------------------------------------------------
 # aten.permute: a per-thread relabel, and the positional merges it rejects
 # ---------------------------------------------------------------------------
@@ -8457,16 +8492,6 @@ def nested_argmax(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal")
-def nested_any(x: torch.Tensor) -> torch.Tensor:
-    m_block = hl.register_block_size(x.size(0))
-    out = x.new_empty([x.size(0)], dtype=torch.bool)
-    for tile_c in hl.tile(x.size(0), block_size=m_block):
-        for tile_m in hl.tile(tile_c.begin, tile_c.end):
-            out[tile_m] = torch.any(x[tile_m, :] > 2.5, dim=-1)
-    return out
-
-
-@helion.kernel(backend="metal")
 def tile16_rowsum(x: torch.Tensor) -> torch.Tensor:
     """An explicit 16-row tile, charged 16 threads of the budget, beside a
     row sum."""
@@ -8991,19 +9016,14 @@ class TestMetalLaneFold(unittest.TestCase):
                 helion.Config(block_sizes=[16, 16], num_threads=[4, 16])
             )
 
-    def test_unfoldable_reduction_types_reject(self) -> None:
-        """Rejected at codegen, including on one thread, where no
-        cross-thread combine would check the type."""
+    def test_unfoldable_argmax_rejects(self) -> None:
+        """There is no lane fold carrying the value and its index."""
         with self.assertRaisesRegex(
             exc.BackendUnsupported,
             "argmax over a persistent dim walked in a lane loop",
         ):
             nested_argmax.bind((torch.randn(64, 2048, device=DEVICE),)).to_code(
                 helion.Config(block_sizes=[32, 32], num_warps=4)
-            )
-        with self.assertRaisesRegex(exc.BackendUnsupported, "reduction 'any'"):
-            nested_any.bind((torch.randn(64, 12, device=DEVICE),)).to_code(
-                helion.Config(block_sizes=[32, 32], num_threads=[32, 32])
             )
 
 
@@ -15405,7 +15425,7 @@ class TestMetalFactoredDims(unittest.TestCase):
         self._assert_rejected(
             flattening_view,
             (torch.randn(8, 4),),
-            "Metal lowers a view only where it merges a stacked dim",
+            "non-singleton thread layout",
         )
         merge = "Metal only merges the stacked dim into a block dim right before it"
         self._assert_rejected(stack_merged_past_block, (x, y), merge)
