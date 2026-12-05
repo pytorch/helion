@@ -473,16 +473,28 @@ def test_worklist_that_stores_a_program_names_its_panel():
         ):
             with pytest.raises(InvalidConfig):
                 bound.to_code(refused)
-        # A caller's output is not proved disjoint from what the tiles read.
+        # A caller's output is not proved disjoint from what the tiles read:
+        # no panel policy is searched for it, and a config that names a panel
+        # takes it behind the launch guard, which the own order does not need.
         caller = program.gated._bind_isolated(
             (*program.operands(n=512, width=256), "swiglu")
         )
-        assert caller.config_spec._cute_tcgen05_config.grouped_worklist_program
-        assert not (
-            caller.config_spec._cute_tcgen05_config.grouped_program_mn_panel_supported
+        guarded = caller.config_spec._cute_tcgen05_config
+        assert guarded.grouped_worklist_program
+        assert not guarded.grouped_program_mn_panel_supported
+        assert guarded.grouped_named_mn_panel_supported
+        own, named = (
+            caller.to_code(
+                program.worklist_config("mn", **options), output_origin_lines=False
+            )
+            for options in ({}, {"tcgen05_l2_swizzle_size": 32})
         )
-        with pytest.raises(InvalidConfig, match="tcgen05_l2_swizzle_size>1"):
-            caller.to_code(program.worklist_config("mn", tcgen05_l2_swizzle_size=32))
+        assert local in named and local not in own
+        alias = [
+            [plan for plan in _plans(code) if plan["kind"] == "helion_mma_dag_alias"]
+            for code in (named, own)
+        ]
+        assert [len(plans) for plans in alias] == [1, 0]
     assert program.WORKLIST_PROGRAM in default
     assert local not in default
     row, column = [line.strip() for line in panel.splitlines() if local in line][-2:]

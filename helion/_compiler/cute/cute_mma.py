@@ -975,10 +975,12 @@ class Tcgen05GroupedWorklistAnalysis:
     # (``mn_full_allocation_supported``) and the K tile of two MMA steps
     # (``ab_k_fusion_supported``) rest on the proof with one store.
     program_k64_supported: bool = False
-    # The same K64 proof with a caller's output, or the two destinations of
-    # placed rows, behind the launch guard (``_guarded_grouped_output``): the
-    # tiles are then as independent as the pure worklist's, and their order
-    # as free (``grouped_named_mn_panel_supported``).
+    # The same K64 proof with a caller's output, the two destinations of
+    # placed rows, or the callers' tensors a program stores into, behind the
+    # launch guard (``_guarded_grouped_output``,
+    # ``_guarded_program_buffers``): the tiles are then as independent as
+    # the pure worklist's, and their order as free
+    # (``grouped_named_mn_panel_supported``).
     guarded_k64_supported: bool = False
     # The weights are the transposed view of stored ones, and this bind is
     # offered the M,N device worklist on them
@@ -1374,7 +1376,7 @@ def _shared_rhs_region_is_exclusive(
     epilogue renders with ``store`` as one store of each row.
     ``program_stores`` are the stores of a worklist's program, which its
     epilogue renders together; the caller has shown each of their
-    destinations fresh, as ``store``'s.
+    destinations fresh or behind the launch guard, as ``store``'s.
     """
     from ...language import _tracing_ops
     from ...language import creation_ops
@@ -1885,13 +1887,22 @@ _MN_MAJOR_B_BESIDE_A_STATEMENT = (
 @dataclass(frozen=True)
 class _BorrowedGroupedOutput:
     output: torch.Tensor
-    # Dtype and exact bound strides, in logical A, weights, layout order.
+    # Dtype and exact bound strides, in logical A, weights, layout order
+    # (none for a program's ``buffers``, which borrow no descriptor).
     reads: tuple[tuple[str, tuple[int, ...]], ...]
     layout_alignment: int
     # A placed worklist (``grouped_row_placement``): ``output`` is its first
     # destination, and the guard also covers the second destination and the
     # two tables.
     placement: GroupedRowPlacement | None = None
+    # A worklist program (``worklist_program``) with stores into callers'
+    # tensors (a destination, a window of a flat buffer): all of those
+    # tensors, ``output`` the first of them, and the tensors its lanes load
+    # beside the three reads (a window's place, side loads).  The guard
+    # covers them all; there is no output descriptor
+    # (``_guarded_program_buffers``).
+    buffers: tuple[torch.Tensor, ...] = ()
+    buffer_reads: tuple[torch.Tensor, ...] = ()
 
 
 def _guarded_grouped_output(
@@ -1981,6 +1992,95 @@ def _guarded_grouped_output(
     return _BorrowedGroupedOutput(output, tuple(layouts), alignment, placement)
 
 
+def _guarded_program_buffers(
+    cg: GenerateAST,
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    *,
+    registering: bool = False,
+) -> _BorrowedGroupedOutput | None:
+    """The callers' tensors a worklist program stores into, behind the launch guard.
+
+    A program stores rows of its tile: into storage the kernel allocates,
+    into a caller's destination, or into a window of a caller's flat buffer
+    at a place the device reads.  A caller's tensor cannot be proved fresh,
+    but the launch guard keeps each of them disjoint from everything the
+    lanes and the contraction load (the rows, the weights, the layout, a
+    window's place, side loads) and from one another.  No tile's store then
+    reaches another tile's reads, as with stores that are all fresh: the
+    tiles are independent and their order is free.  (A window's stores lie
+    inside its buffer whatever place the device reads, so the buffer's span
+    is all the guard has to know of it.)
+
+    None for a worklist that stores no program, or that is not the worklist
+    the guard is built for (groups the device splits, each with weights of
+    its own, no tail epilogue and no K mask); when every store is fresh
+    (nothing to guard); when a tensor is not one the guard can name; and
+    when the binding does not prove a stored tensor's bytes apart from those
+    of another tensor the guard names (arguments that overlap bind without
+    that proof; ``registering`` asks before a call has bound them).  The
+    guard cannot name a destination that is no argument of the kernel, that
+    is not contiguous or that the kernel uses outside the program's stores
+    (it also loads from it, say), nor a loaded tensor that is no argument.
+    A value the device computes counts among the last where the source
+    indexes it (a tile's index under a new axis is a load to this
+    analysis).  The guard records no layout of the reads: a program borrows
+    no descriptor, and its inputs keep the worklist's.
+    """
+    store = proof.worklist_store
+    if (
+        store is None
+        or store.program is None
+        or proof.packed_split is None
+        or proof.rhs.rhs_shared_group_count is not None
+        or proof.tail_epilogue is not None
+        or proof.k_mask is not None
+    ):
+        return None
+    stores = store.program.stores
+    buffers: list[torch.Tensor] = []
+    for node in stores:
+        base = node.args[0]
+        if not isinstance(base, Node):
+            return None
+        tensor = base.meta.get("val")
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        if env.tensor_storage_is_compiler_allocated(tensor):
+            # (the worklist proof asks of it what it asks of a fresh output)
+            continue
+        if (
+            tensor not in env.input_sources
+            or not tensor.is_contiguous()
+            or any(user not in stores for user in base.users)
+        ):
+            return None
+        if all(tensor is not seen for seen in buffers):
+            buffers.append(tensor)
+    if not buffers:
+        return None
+    reads = (proof.lhs.source_fake, proof.rhs.source_fake, proof.layout_tensor)
+    loaded: list[torch.Tensor] = []
+    for read in _grouped_worklist_load_bases(cg):
+        if read is None:
+            return None
+        if all(read is not seen for seen in (*reads, *loaded)):
+            loaded.append(read)
+    if not all(tensor in env.input_sources for tensor in (*reads, *loaded)):
+        return None
+    if not all(
+        tensors_have_proven_disjoint_storage(
+            env, buffer, other, allow_unbound=registering
+        )
+        for index, buffer in enumerate(buffers)
+        for other in (*reads, *loaded, *buffers[index + 1 :])
+    ):
+        return None
+    return _BorrowedGroupedOutput(
+        buffers[0], (), 1, buffers=tuple(buffers), buffer_reads=tuple(loaded)
+    )
+
+
 def _grouped_ab_k_loop_supported(
     cg: GenerateAST,
     mma: Node,
@@ -1995,8 +2095,10 @@ def _grouped_ab_k_loop_supported(
 
     A worklist that stores a program holds the proof with one store, as the
     worklist without a program does. ``program_stores`` admits its other
-    stores, each into storage of the kernel's own: the proof that the order
-    of a group's tiles is free (a named panel). The immutable input
+    stores, each into storage of the kernel's own or into a caller's tensor
+    that ``borrowed`` holds behind the launch guard
+    (``_guarded_program_buffers``): the proof that the order of a group's
+    tiles is free (a named panel). The immutable input
     descriptors and the K tile of two MMA steps are checked by their plans
     against one store, so their facts stay on the proof without it.
     """
@@ -2048,6 +2150,13 @@ def _grouped_ab_k_loop_supported(
             )
         )
 
+    def guarded(tensor: object) -> bool:
+        # A caller's tensor of a program behind the launch guard
+        # (``_guarded_program_buffers``).
+        return borrowed is not None and any(
+            tensor is buffer for buffer in borrowed.buffers
+        )
+
     if not (
         isinstance(output, torch.Tensor)
         and output.is_contiguous()
@@ -2059,7 +2168,8 @@ def _grouped_ab_k_loop_supported(
     ):
         return False
     # The other stores of a worklist's program: each into storage of the
-    # kernel's own, so that no tile's store reaches another tile's reads.
+    # kernel's own, or into a caller's tensor behind the launch guard, so
+    # that no tile's store reaches another tile's reads.
     # Without ``program_stores`` they are left to the region check below,
     # which knows one store and refuses the rest.
     owned_stores = (
@@ -2068,7 +2178,8 @@ def _grouped_ab_k_loop_supported(
         else ()
     )
     if not all(
-        isinstance(base := owned.args[0], Node) and fresh(base.meta.get("val"))
+        isinstance(base := owned.args[0], Node)
+        and (fresh(value := base.meta.get("val")) or guarded(value))
         for owned in owned_stores
     ):
         return False
@@ -8157,6 +8268,26 @@ def analyze_tcgen05_grouped_worklist(
                         borrowed=borrowed,
                     )
                 )
+                # A program that stores into callers' tensors holds the
+                # proof behind the same guard, for the order of its tiles
+                # (it has no output descriptor and keeps its inputs').
+                guarded_program_proof = False
+                if program:
+                    guarded_buffers = _guarded_program_buffers(
+                        cast("GenerateAST", graph_view), env, proof, registering=True
+                    )
+                    guarded_program_proof = (
+                        guarded_buffers is not None
+                        and _grouped_ab_k_loop_supported(
+                            cast("GenerateAST", graph_view),
+                            node,
+                            proof,
+                            static_k=fact.static_k,
+                            k_multiple=64,
+                            borrowed=guarded_buffers,
+                            program_stores=True,
+                        )
+                    )
                 # Placed rows have no output descriptor: the guarded proof
                 # admits their immutable inputs alone.
                 guarded_d_shift_supported = guarded_worklist_proof and not row_placement
@@ -8262,7 +8393,9 @@ def analyze_tcgen05_grouped_worklist(
                     program=program,
                     program_window=program_window,
                     program_k64_supported=k64_worklist_proof and program,
-                    guarded_k64_supported=guarded_worklist_proof,
+                    guarded_k64_supported=(
+                        guarded_worklist_proof or guarded_program_proof
+                    ),
                     mn_major_b_offered=b_major == "n"
                     and _mn_major_b_worklist_offered(
                         env,
@@ -16892,9 +17025,10 @@ def plan_tcgen05_pipeline(
             knobs.int_or(knobs.l2_swizzle_size, 1) > 1
             or knobs.grouped_panel_alternate is not None
         ):
-            # A caller's output, or the destinations of placed rows, hold the
-            # proof behind the launch guard, which this plan then emits. Only
-            # a named panel takes it: the alternate width stays with the pure
+            # A caller's output, the destinations of placed rows, or the
+            # callers' tensors a program stores into hold the proof behind
+            # the launch guard, which this plan then emits. Only a named
+            # panel takes it: the alternate width stays with the pure
             # worklist.  And only in a kernel with static shapes at a bind
             # that is held, both of
             # which the guarded proof asks itself: any other bind names the
@@ -16925,9 +17059,11 @@ def plan_tcgen05_pipeline(
                     program_stores=True,
                 )
             ):
-                panel_guarded_output = _guarded_grouped_output(
+                # (a program's callers' tensors first: it borrows no
+                # output descriptor)
+                panel_guarded_output = _guarded_program_buffers(
                     cg, env, rhs_rank3_grouped_proof
-                )
+                ) or _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
             if (
                 rhs_rank3_grouped_proof is None
                 or rhs_rank3_grouped_proof.packed_split is None
@@ -18698,8 +18834,9 @@ def plan_tcgen05_pipeline(
         if tcgen05_grouped_full_allocation_a
         or tcgen05_grouped_full_allocation_b
         or retire_idle
-        # The panel order of a worklist whose output is a caller's, or whose
-        # rows are placed, rests on the guard as well.
+        # The panel order of a worklist whose output is a caller's, whose
+        # rows are placed, or whose program stores into callers' tensors
+        # rests on the guard as well.
         else panel_guarded_output,
         tcgen05_grouped_full_allocation_a=tcgen05_grouped_full_allocation_a,
         tcgen05_grouped_two_cta_full_allocation_b=tcgen05_grouped_two_cta_full_allocation_b,
@@ -18776,11 +18913,14 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
       launch is turned away.
 
     A guarded caller's output needs no name: its launch is held to the bound
-    layout of every read (``borrowed_read_layouts``). Any other worklist
-    names none and is launched on an int32 or an int64 layout, as it was:
-    the launcher's own check of a worklist's layout takes those two types
-    (int32 alone on the 64-row source tile)."""
-    if plan.tcgen05_guarded_output is not None:
+    layout of every read (``borrowed_read_layouts``). The guard of a program's
+    stored tensors (``_guarded_program_buffers``) borrows no descriptor and
+    holds no read layout, so its worklist is named as it is in its own order.
+    Any other worklist names none and is launched on an int32 or an int64
+    layout, as it was: the launcher's own check of a worklist's layout takes
+    those two types (int32 alone on the 64-row source tile)."""
+    guarded = plan.tcgen05_guarded_output
+    if guarded is not None and not guarded.buffers:
         return False
     store = plan.rhs_rank3_worklist_store_info
     if store is not None and (
@@ -23673,7 +23813,35 @@ def _emit_mma_pipeline(
                     source64_profile=source64_profile,
                     l2_swizzle_size=tcgen05_l2_swizzle_size_value,
                 )
-                if plan.tcgen05_guarded_output is not None:
+                if (
+                    plan.tcgen05_guarded_output is not None
+                    and plan.tcgen05_guarded_output.buffers
+                ):
+                    from .cute_mma_dag_codegen import ALIAS_KIND
+
+                    # A program's stores into callers' tensors: the guard
+                    # keeps each disjoint from what the launch loads and
+                    # from the others.  The lanes address them; no output
+                    # descriptor is borrowed.
+                    guarded = plan.tcgen05_guarded_output
+                    read_names = [
+                        plan.lhs_arg_name,
+                        plan.rhs_arg_name,
+                        grouped_plan.layout,
+                        *(df.tensor_arg(t).name for t in guarded.buffer_reads),
+                    ]
+                    stored_names = [df.tensor_arg(t).name for t in guarded.buffers]
+                    cute_codegen_state(cg).wrapper_plans.append(
+                        {
+                            "kind": ALIAS_KIND,
+                            "tensor_names": [*read_names, *stored_names],
+                            "stored": [
+                                *([False] * len(read_names)),
+                                *([True] * len(stored_names)),
+                            ],
+                        }
+                    )
+                elif plan.tcgen05_guarded_output is not None:
                     from .cute_mma_dag_codegen import ALIAS_KIND
 
                     guarded = plan.tcgen05_guarded_output

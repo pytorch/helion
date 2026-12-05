@@ -381,8 +381,9 @@ class CuteTcgen05Config:
         # unsearched and unseeded for it.
         self.grouped_program_mn_panel_supported: bool = False
         # Every worklist a config may name a panel for: the two above, the
-        # worklist whose output is a caller's or whose rows are placed,
-        # behind the launch guard, and each of them on transposed weights.
+        # worklist whose output is a caller's, whose rows are placed or whose
+        # program stores into callers' tensors, behind the launch guard, and
+        # each of them on transposed weights.
         self.grouped_named_mn_panel_supported: bool = False
         # (groups, rows, columns) of the device worklist at this binding,
         # where all three are known: what the raster of a panel is bounded

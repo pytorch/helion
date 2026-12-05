@@ -56,6 +56,7 @@ from helion._compiler.cute.fragment_epilogue import Tcgen05WorklistWindow
 from helion._compiler.cute.fragment_epilogue import _Index
 from helion._compiler.cute.fragment_epilogue import _SourceSubtileProgram
 from helion._compiler.cute.fragment_epilogue import _UnsupportedFragment
+from helion._compiler.cute.grouped_panel_raster import grouped_mixed_row_tile
 from helion._compiler.cute.target_facts import GB300
 from helion._compiler.cute.tcgen05 import search_plan
 from helion._compiler.cute.tcgen05 import worklist_program as planner
@@ -107,6 +108,7 @@ from helion._testing.far_tensors import apart
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 from helion.runtime.cute import launcher
+from helion.runtime.cute.host_wrappers.mma_dag import MmaDagAliasGuard
 from helion.runtime.cute.host_wrappers.mma_dag import tensor_byte_span
 from helion.runtime.cute.launch_descriptor import CuteLaunchDescriptor
 
@@ -2543,6 +2545,7 @@ def test_capability_marker_keeps_its_module_name_and_value() -> None:
     assert vars(planner)["GROUPED_WORKLIST_WINDOW_ABI"] == 1
     assert vars(planner)["GROUPED_WORKLIST_PROGRAM_WARP_GROUPS"] == 1
     assert vars(planner)["GROUPED_WORKLIST_PROGRAM_SUBTILES"] == 1
+    assert vars(planner)["GROUPED_WORKLIST_GUARDED_PROGRAM"] == 1
 
 
 def test_program_needs_the_device_worklist_with_static_columns() -> None:
@@ -7180,9 +7183,12 @@ def test_program_into_fresh_tensors_takes_a_named_panel(
     to storage the kernel allocates: no tile's store reaches what another
     reads (its rows, the weights).  A config may then name a panel of
     column tiles for the M,N worklist, on the transposed view of stored
-    weights too.  One caller's destination, and the order stays the
-    worklist's own.  The panel is all the several stores add: the seeds are
-    those of the mutable descriptors."""
+    weights too.  A caller's destination holds that only behind the launch
+    guard, whose plan then names it (the next test has a window too), and
+    the guard names arguments of the kernel alone: the tensor that a host
+    ``if`` selects is none, so the order of ``gated_selected`` stays the
+    worklist's own (the end of the next test).  The panel is all the several
+    stores add: the seeds are those of the mutable descriptors."""
     rows, n, k = 1024, 512, 128
     a = torch.empty((rows, k), dtype=torch.bfloat16)
     weight = torch.empty((4, k, n) if transposed else (4, n, k), dtype=a.dtype)
@@ -7203,15 +7209,21 @@ def test_program_into_fresh_tensors_takes_a_named_panel(
         bound = helion.kernel(kernel.fn, **_SETTINGS)._bind_isolated(operands)
         facts = bound.config_spec.tcgen05
         assert facts.grouped_worklist_program
-        assert facts.grouped_named_mn_panel_supported is fresh
-        if not fresh:
-            assert not facts.grouped_program_mn_panel_supported
+        assert facts.grouped_named_mn_panel_supported
         panel = wp.worklist_config("mn", tcgen05_l2_swizzle_size=8)
-        if not fresh:
-            with pytest.raises(exc.InvalidConfig, match="tcgen05_l2_swizzle_size"):
-                bound.config_spec.normalized_config(panel)
-            return
         code = bound.to_code(panel, output_origin_lines=False)
+        if not fresh:
+            # Callers' destinations: no panel policy is searched for them,
+            # and the panel a config names rests on the guard, whose plan
+            # names both.
+            assert not facts.grouped_program_mn_panel_supported
+            (guard,) = _alias_guards(code)
+            assert guard["tensor_names"] == ["a", "weight", "offsets", "saved", "out"]
+            assert guard["stored"] == [False, False, False, True, True]
+            assert wp.WORKLIST_PROGRAM in code and "tcgen05_grouped_panel" in code
+            assert ("cute.nvgpu.OperandMajorMode.MN" in code) is transposed
+            return
+        assert _alias_guards(code) == []
         # The immutable inputs and the K tile of two MMA steps stay with the
         # programs of one store: this one's seeds ask for neither, and its
         # M,N seeds render on the descriptors the worklist rewrites.
@@ -7236,6 +7248,413 @@ def test_program_into_fresh_tensors_takes_a_named_panel(
     assert ("cute.nvgpu.OperandMajorMode.MN" in code) is transposed
     # The panel policies a search walks stay those of stored weights.
     assert facts.grouped_program_mn_panel_supported is not transposed
+
+
+def _alias_guards(text: str) -> list[dict[str, object]]:
+    """The plans of the launch's alias guard in a rendered module."""
+    return [
+        plan for plan in wrapper_plans(text) if plan["kind"] == "helion_mma_dag_alias"
+    ]
+
+
+def test_program_into_callers_tensors_takes_a_named_panel_behind_the_guard() -> None:
+    """A caller's destination and a window of a caller's flat buffer cannot
+    be proved fresh, but the launch guard keeps each apart from everything
+    the launch loads and from the other: no tile's store reaches what
+    another reads, as with fresh stores, and a config may name the panel of
+    the M,N worklist.  The guard's plan lists what the launch loads (the
+    rows, the weights, the offsets, the field) and the two tensors it
+    stores; the worklist's own order needs none.  What the guard cannot
+    name stays outside (the tensor that a host ``if`` selects, at the end),
+    and so do arguments that overlap
+    (``test_arguments_that_overlap_are_a_binding_without_the_guarded_panel``)."""
+    require_cute_codegen()
+    bound = _window("gated_saved_window")
+    facts = bound.config_spec.tcgen05
+    assert facts.grouped_worklist_program and facts.grouped_named_mn_panel_supported
+    # The panel policies a search walks stay those of fresh stores.
+    assert not facts.grouped_program_mn_panel_supported
+    code = _guarded_window_code("gb300")
+    own = _window_code("gated_saved_window", "mn")
+    assert "tcgen05_grouped_panel" in code and "tcgen05_grouped_panel" not in own
+    assert wp.WORKLIST_PROGRAM in code
+
+    # The guard holds no layout of a read, so the panel's launch stays held
+    # to the type of the bind's layout, as the worklist's own order is.
+    for text in (code, own):
+        (plan,) = (p for p in wrapper_plans(text) if "layout_idx" in p)
+        assert plan["device_layout_dtype"] == "torch.int64"
+
+    (guard,) = _alias_guards(code)
+    assert guard["tensor_names"] == ["a", "weight", "offsets", "field", "out", "buffer"]
+    assert guard["stored"] == [False, False, False, False, True, True]
+    assert _alias_guards(own) == []
+    # No seed names a panel on stored weights (transposed ones: below).
+    assert not any(
+        seed.get("tcgen05_l2_swizzle_size", 1) > 1
+        for seed in bound.config_spec.compiler_seed_configs
+    )
+
+    # What the launch does with the plan: tensors of the bound shapes at the
+    # plan's argument positions pass; a buffer or a destination that shares
+    # bytes with anything else is refused by name; two tensors the launch
+    # only loads may be one.
+    a, weight, offsets, out = wp.operands(n=512, width=256)
+    named = {
+        "a": a,
+        "weight": weight,
+        "offsets": offsets,
+        "field": torch.empty([2], dtype=torch.int64),
+        "out": out,
+        "buffer": torch.empty([4 * 1024 * 512], dtype=a.dtype),
+    }
+
+    def launch(**replaced: torch.Tensor) -> None:
+        args: list[object] = [None] * (max(guard["tensor_idx"]) + 1)
+        for index, name in zip(guard["tensor_idx"], guard["tensor_names"], strict=True):
+            args[index] = replaced.get(name, named[name])
+        MmaDagAliasGuard(guard, tuple(args)).check(tuple(args))
+
+    launch()
+    launch(field=offsets)
+    joint = torch.empty(a.numel() + named["buffer"].numel(), dtype=a.dtype)
+    rows_of = joint[: a.numel()].view_as(a)
+    for name, twin, other in (
+        ("buffer", joint[a.numel() - 64 :][: named["buffer"].numel()], "a"),
+        ("out", joint[a.numel() - 64 :][: out.numel()].view_as(out), "a"),
+        ("buffer", named["out"].view(-1), "out"),
+    ):
+        with pytest.raises(exc.BackendUnsupported, match="alias") as refused:
+            launch(a=rows_of, **{name: twin})
+        assert repr(name) in str(refused.value) and repr(other) in str(refused.value)
+
+    # Outside the guard: the tensor that a host ``if`` selects is no argument
+    # of the kernel, so the guard cannot name the destination of
+    # ``gated_selected``, and a config that names a panel for it is refused.
+    kernel, args = _selected_bind()
+    with cute_epilogue.gb300_render_target():
+        selected = kernel._bind_isolated(args).config_spec
+        assert selected.tcgen05.grouped_worklist_program
+        assert not selected.tcgen05.grouped_named_mn_panel_supported
+        with pytest.raises(exc.InvalidConfig, match="tcgen05_l2_swizzle_size"):
+            selected.normalized_config(
+                wp.worklist_config("mn", tcgen05_l2_swizzle_size=8)
+            )
+
+
+@functools.cache
+def _guarded_window_code(model: str) -> str:
+    """``gated_saved_window`` in M,N with a panel of eight column tiles, the
+    program behind the launch guard: one render of each device model per
+    module, the GB300 one on the module's bind (``_window``)."""
+    require_cute_codegen()
+    panel = wp.worklist_config("mn", tcgen05_l2_swizzle_size=8)
+    if model == "gb300":
+        with cute_epilogue.gb300_render_target():
+            return _window("gated_saved_window").to_code(
+                panel, output_origin_lines=False
+            )
+    with _device_model(model):
+        return wp.gated_saved_window._bind_isolated(_window_args()).to_code(
+            panel, output_origin_lines=False
+        )
+
+
+@pytest.mark.parametrize("model", ["gb300", "b200"])
+def test_guarded_panel_launch_keeps_the_tensors_its_guard_measures(model: str) -> None:
+    """The guard measures the tensors a launch passes, and the kernel
+    addresses them from sizes it was compiled with: a span says what the
+    kernel touches only for a tensor whose layout the launch has compared
+    with the bound one.  The launcher does that ahead of the guard for every
+    tensor the guard names: for the operands and the layout as for every
+    device worklist, and for the destination, the buffer and the field by
+    the lanes' record (``test_launch_keeps_the_tensors_the_lanes_address``).
+    So a shortened buffer is refused as that, by name, also where its bytes
+    are some of the rows', and so are a destination of another element type
+    or of other strides and a field of another shape.  A buffer of the bound
+    layout over bytes of the rows is refused by the lanes' own check of the
+    operands, which stands ahead of the guard and compares every pair the
+    guard does (a stored tensor with the operands, the layout, the field and
+    the other stored tensor): what the guard says of that launch when it is
+    asked alone is in
+    ``test_program_into_callers_tensors_takes_a_named_panel_behind_the_guard``.
+
+    The plan holds both the guard's list and the lanes' record, and a launch
+    refuses a plan whose guard names a tensor it does not keep: one the
+    lanes are not recorded to address, or one the guard takes for stored and
+    the record for loaded."""
+    code = _guarded_window_code(model)
+    plans: list[dict[str, Any]] = wrapper_plans(code)
+    (group,) = [
+        plan for plan in plans if plan["kind"] == "tcgen05_grouped_static_persistent"
+    ]
+    (guard,) = _alias_guards(code)
+    assert guard["tensor_names"] == ["a", "weight", "offsets", "field", "out", "buffer"]
+    assert group["program_tensor_names"] == ["out", "buffer", "field"]
+    # Each tensor of the guard is an operand, the layout, or a tensor of the
+    # lanes' record that is stored where the guard stores it.
+    lanes = dict(
+        zip(group["program_tensor_idx"], group["program_tensor_roles"], strict=True)
+    )
+    kept = {group[key]: "load" for key in ("lhs_idx", "rhs_idx", "layout_idx")} | lanes
+    assert [kept[index] == "store" for index in guard["tensor_idx"]] == guard["stored"]
+
+    a, weight, offsets, out = wp.operands(n=512, width=256)
+    buffer = torch.empty([4 * 1024 * 512], dtype=a.dtype)
+    field = torch.empty([2], dtype=torch.int64)
+    named = {
+        "a": a,
+        "weight": weight,
+        "offsets": offsets,
+        "out": out,
+        "buffer": buffer,
+        "field": field,
+    }
+    _relaunch(code, **named)
+    joint = torch.empty(a.numel() + buffer.numel(), dtype=a.dtype)
+    rows_of = joint[: a.numel()].view_as(a)
+    shared = joint[a.numel() - 64 :]
+    for name, other, rows in (
+        ("buffer", buffer[:64], a),
+        # (the same 64 elements inside the bytes of the rows)
+        ("buffer", shared[:64], rows_of),
+        ("out", out.float(), a),
+        ("out", torch.empty((1024, 512), dtype=a.dtype)[:, ::2], a),
+        ("field", field[:1], a),
+    ):
+        with pytest.raises(
+            exc.BackendUnsupported, match=f"{name!r} is not one"
+        ) as refused:
+            _relaunch(code, **{**named, "a": rows, name: other})
+        assert "alias" not in str(refused.value)
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match="'buffer' overlaps the contraction's packed rows",
+    ):
+        _relaunch(code, **{**named, "a": rows_of, "buffer": shared[: buffer.numel()]})
+
+    # A record without the field, and one in which the lanes load the buffer.
+    record = (
+        "program_tensor_names",
+        "program_tensor_idx",
+        "program_tensor_roles",
+        "program_tensor_layouts",
+    )
+    without_field = {key: group[key][:2] for key in record}
+    buffer_loaded = {"program_tensor_roles": ["store", "load", "load"]}
+    args = [
+        named[name]
+        for _index, name in sorted(
+            zip(guard["tensor_idx"], guard["tensor_names"], strict=True)
+        )
+    ]
+    for changed in (without_field, buffer_loaded):
+        altered = [{**plan, **changed} if plan is group else plan for plan in plans]
+        with pytest.raises(
+            exc.BackendUnsupported, match="invalid worklist program plan"
+        ):
+            marshal_grouped_raw_launch(altered, args)
+
+
+def test_guarded_panel_takes_the_mixed_rows() -> None:
+    """The mixed order of a group's row tiles goes wherever the panel it
+    reorders goes, so a program into callers' tensors takes it behind the
+    same guard.  A config that names it with the panel renders the panel's
+    code with the two statements of the mixed order and the guard's plan of
+    the panel alone, and launches on the bound tensors; without a panel it
+    is refused, as for every worklist.  No default and no seed names it."""
+    require_cute_codegen()
+    bound = _window("gated_saved_window")
+    panel = _guarded_window_code("gb300")
+    config = wp.worklist_config(
+        "mn", tcgen05_l2_swizzle_size=8, tcgen05_grouped_mixed_rows=True
+    )
+    with cute_epilogue.gb300_render_target():
+        code = bound.to_code(config, output_origin_lines=False)
+        with pytest.raises(exc.InvalidConfig, match="names a panel"):
+            bound.config_spec.normalized_config(
+                wp.worklist_config("mn", tcgen05_grouped_mixed_rows=True)
+            )
+    added = [line for line in code.splitlines() if line not in panel.splitlines()]
+    assert len(added) == 2 and "tcgen05_grouped_mixed_m_clusters" in added[0]
+    assert [line for line in panel.splitlines() if line not in code.splitlines()] == []
+    assert _alias_guards(code) == _alias_guards(panel) != []
+    a, weight, offsets, out = wp.operands(n=512, width=256)
+    _relaunch(
+        code,
+        a=a,
+        weight=weight,
+        offsets=offsets,
+        out=out,
+        buffer=torch.empty([4 * 1024 * 512], dtype=a.dtype),
+        field=torch.empty([2], dtype=torch.int64),
+    )
+    spec = bound.config_spec
+    assert not any(
+        "tcgen05_grouped_mixed_rows" in seed.config
+        for seed in (spec.default_config(), *spec.compiler_seed_configs)
+    )
+
+
+def test_guarded_panel_is_named_where_the_reach_is_proven(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The panel behind the guard is added to a bind whose tensors are all
+    proven to lie within the reach of its row indices, like every panel the
+    commit below adds.  With the field's two elements 2**31 apart the bind
+    is the one it had: the program stays (an N,M lane holds it) on N,M seeds
+    alone, no fact offers a panel, and a config that names one, with or
+    without the mixed rows, is refused where it is normalized by the text
+    such a config had; handed to the planner as if normalization had passed
+    it, it is refused where it is compiled.  The worklist's own order keeps
+    its program there, in both orientations."""
+    require_cute_codegen()
+    panel = wp.worklist_config("mn", tcgen05_l2_swizzle_size=8)
+    mixed = wp.worklist_config(
+        "mn", tcgen05_l2_swizzle_size=8, tcgen05_grouped_mixed_rows=True
+    )
+    near = _window("gated_saved_window").config_spec.tcgen05
+    assert near.grouped_worklist_index_reach_proven
+    assert near.grouped_named_mn_panel_supported
+    # The field reports its two elements 2**31 apart: a tensor of the kernel
+    # past the reach of 32-bit row indices.
+    args = list(_window_args())
+    args[5] = apart(torch.empty([2], dtype=torch.int64), 1 << 31)
+    with cute_epilogue.gb300_render_target():
+        bound = wp.gated_saved_window._bind_isolated(tuple(args))
+        spec = bound.config_spec
+        facts = spec.tcgen05
+        assert facts.grouped_worklist_program
+        assert not facts.grouped_worklist_index_reach_proven
+        assert not facts.grouped_named_mn_panel_supported
+        assert not facts.grouped_program_mn_panel_supported
+        assert {
+            seed.config.get("tcgen05_grouped_worklist_orientation", "nm")
+            for seed in spec.compiler_seed_configs
+        } == {"nm"}
+        for config in (panel, mixed):
+            with pytest.raises(exc.InvalidConfig, match="tcgen05_l2_swizzle_size>1"):
+                spec.normalized_config(config)
+        for orientation in ("nm", "mn"):
+            code = bound.to_code(
+                wp.worklist_config(orientation), output_origin_lines=False
+            )
+            assert wp.WORKLIST_PROGRAM in code
+            assert "tcgen05_grouped_panel" not in code and _alias_guards(code) == []
+        monkeypatch.setattr(facts, "grouped_worklist_index_reach_proven", True)
+        monkeypatch.setattr(facts, "grouped_named_mn_panel_supported", True)
+        with pytest.raises(exc.BackendUnsupported, match="device MN panel raster"):
+            bound.to_code(spec.normalized_config(panel))
+        with pytest.raises(exc.BackendUnsupported, match="reach of its row indices"):
+            bound.to_code(spec.normalized_config(mixed))
+
+
+def test_guarded_program_on_transposed_weights_gains_the_panel_seeds() -> None:
+    """On the transposed view of stored weights a worklist with a panel to
+    name is seeded one config in panels of eight column tiles for each of
+    its M,N tiles (level with the pure worklist there).  A program into
+    callers' tensors has that panel behind the guard, so it gains those
+    seeds, and such a seed renders with the guard's plan."""
+    require_cute_codegen()
+    a, _, offsets, out = wp.operands(n=512, width=256)
+    weight = torch.empty((4, 128, 512), dtype=a.dtype).transpose(1, 2)
+    operands = (
+        a,
+        weight,
+        offsets,
+        out,
+        torch.empty([4 * 1024 * 512], dtype=a.dtype),
+        torch.empty([2], dtype=torch.int64),
+        "swiglu",
+        "idiom",
+    )
+
+    def tile(seed: helion.Config) -> tuple[object, object]:
+        return (
+            seed.get("tcgen05_grouped_worklist_source_m_tile"),
+            seed.get("tcgen05_grouped_worklist_mma_n"),
+        )
+
+    with cute_epilogue.gb300_render_target():
+        bound = wp.gated_saved_window._bind_isolated(operands)
+        seeds = bound.config_spec.compiler_seed_configs
+        panelled = [
+            seed for seed in seeds if seed.get("tcgen05_l2_swizzle_size", 1) > 1
+        ]
+        assert {seed["tcgen05_l2_swizzle_size"] for seed in panelled} == {8}
+        assert sorted(map(tile, panelled)) == sorted(
+            {
+                tile(seed)
+                for seed in seeds
+                if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            }
+        )
+        # Where they stand: each directly behind the ``cluster_n=1`` seeds of
+        # its tile, ahead of the tile's other variants and of the later
+        # tiles.  The seeds without a panel keep their order around them: the
+        # first seed of every M,N tile still leads the M,N seeds, in front of
+        # every panel, and the default names none.
+        mn = [
+            seed
+            for seed in seeds
+            if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        ]
+        leaders = mn[: len(panelled)]
+        assert sorted(map(tile, leaders)) == sorted(map(tile, panelled))
+        assert not any(seed in panelled for seed in leaders)
+        for seed in panelled:
+            ahead = seeds[seeds.index(seed) - 1]
+            assert tile(ahead) == tile(seed)
+            assert (ahead["tcgen05_cluster_n"], ahead["tcgen05_c_stages"]) == (1, 2)
+        default = bound.config_spec.default_config()
+        assert default.get("tcgen05_l2_swizzle_size", 1) == 1
+        code = bound.to_code(panelled[0], output_origin_lines=False)
+    assert "cute.nvgpu.OperandMajorMode.MN" in code and "tcgen05_grouped_panel" in code
+    (guard,) = _alias_guards(code)
+    assert guard["tensor_names"] == ["a", "weight", "offsets", "field", "out", "buffer"]
+    assert guard["stored"] == [False, False, False, False, True, True]
+
+
+def test_arguments_that_overlap_are_a_binding_without_the_guarded_panel() -> None:
+    """A call's arguments reach the guard's plan only through a binding whose
+    disjointness facts they share.  Arguments that overlap, as views of one
+    storage or as the same bytes behind another, are a binding of their own,
+    in which the buffer is not proved apart from the rows: it has no program
+    (the planner declines a destination in an operand's memory), so no named
+    panel, and a config that names one is refused where the binding compiles
+    it."""
+    require_cute_codegen()
+    a, weight, offsets, out = wp.operands(n=512, width=256)
+    elements = 4 * 1024 * 512
+    field = torch.empty([2], dtype=torch.int64)
+    joint = torch.empty(a.numel() + elements, dtype=a.dtype)
+    rows_of = joint[: a.numel()].view_as(a)
+    inside = slice(a.numel() - 64, a.numel() - 64 + elements)
+    with cute_epilogue.gb300_render_target():
+        apart = wp.gated_saved_window.bind(
+            (
+                rows_of,
+                weight,
+                offsets,
+                out,
+                torch.empty([elements], dtype=a.dtype),
+                field,
+                "swiglu",
+            )
+        )
+        assert apart.config_spec.tcgen05.grouped_named_mn_panel_supported
+        for buffer in (joint[inside], torch.from_dlpack(joint)[inside]):
+            meeting = wp.gated_saved_window.bind(
+                (rows_of, weight, offsets, out, buffer, field, "swiglu")
+            )
+            assert meeting is not apart
+            assert not meeting.config_spec.tcgen05.grouped_worklist_program
+            assert not meeting.config_spec.tcgen05.grouped_named_mn_panel_supported
+            with pytest.raises(exc.InvalidConfig, match="tcgen05_l2_swizzle_size"):
+                meeting.to_code(
+                    wp.worklist_config("mn", tcgen05_l2_swizzle_size=8),
+                    output_origin_lines=False,
+                )
 
 
 # Elements the buffers of the device test hold beside 1,024 rows, and the
@@ -7546,6 +7965,76 @@ def test_a_programs_seed_list_keeps_worklists_of_its_tiles_alone() -> None:
     for seeds in ([flat, held, other], [other, held, flat]):
         assert _tcgen05_grouped_program_seeds(seeds, tiles) == [held]
     assert _tcgen05_grouped_program_seeds([flat], tiles) == []
+
+
+@_once
+def _panelled_window(panel: int, mixed: bool = False) -> helion.Kernel:
+    """``gated_saved_window`` in M,N with a panel of ``panel`` column tiles
+    (1: the worklist's own order, the kernel
+    ``test_rows_of_a_flat_buffer_are_the_sources_elements_on_device`` compiles),
+    its row tiles in the ``mixed`` order or the panel's own: one compile of
+    each per module."""
+    if panel == 1:
+        assert not mixed
+        return _program_kernel("gated_saved_window", "mn")
+    options: dict[str, object] = {"tcgen05_l2_swizzle_size": panel}
+    if mixed:
+        options["tcgen05_grouped_mixed_rows"] = True
+    return helion.kernel(
+        wp.gated_saved_window.fn,
+        config=wp.worklist_config("mn", **options),
+        **_SETTINGS,
+    )
+
+
+@pytest.mark.cuda
+def test_panel_keeps_a_program_into_callers_tensors_on_device() -> None:
+    """A named panel only reorders a group's tiles, and its mixed rows
+    reorder them once more: the gate stored into a caller's tensor and the
+    saved product stored into a window of a caller's flat buffer are, bit for
+    bit and byte for byte, what the worklist's own order stores, under the
+    panel and under the panel with its rows in the mixed order.  640 columns
+    are three column tiles, the last one partial.  The mixed order differs
+    from the panel's own where a group has three row tiles or more: the
+    group of 727 rows (three, walked 0, 2, 1) and, in one table more, a
+    group of all 1,024 rows (four, walked 0, 2, 1, 3).
+    (What a buffer that shares bytes with the launch's loads meets is in
+    ``test_program_into_callers_tensors_takes_a_named_panel_behind_the_guard``.)"""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 640, 128
+    generator = torch.Generator(device=DEVICE).manual_seed(37)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    weight = torch.randn((4, n, k), generator=generator, device=DEVICE) * 0.25
+    weight = weight.bfloat16()
+    field = torch.tensor([2 * 2048, 0], dtype=torch.int64, device=DEVICE)
+    # The worklist's own order, the panel, the panel with mixed rows.
+    orders = ((1, False), (2, False), (2, True))
+    gates = [torch.empty((rows, n // 2), dtype=a.dtype, device=DEVICE) for _ in orders]
+    saved = [
+        torch.empty(_SLACK + rows * n, dtype=a.dtype, device=DEVICE) for _ in orders
+    ]
+    assert [grouped_mixed_row_tile(at, 3) for at in range(3)] == [0, 2, 1]
+    assert [grouped_mixed_row_tile(at, 4) for at in range(4)] == [0, 2, 1, 3]
+    stored = 0
+    for table in (*_OFFSETS, [0, 1024, 1024, 1024, 1024]):
+        offsets = torch.tensor(table, device=DEVICE)
+        for order, gate, buffer in zip(orders, gates, saved, strict=True):
+            gate.fill_(_SENTINEL)
+            buffer.fill_(_SENTINEL)
+            _panelled_window(*order)(a, weight, offsets, gate, buffer, field, "swiglu")
+        for other in (1, 2):
+            assert torch.equal(
+                gates[0].view(torch.int16), gates[other].view(torch.int16)
+            )
+            assert torch.equal(
+                saved[0].view(torch.int16), saved[other].view(torch.int16)
+            )
+        stored += int((saved[1] != _SENTINEL).sum())
+    assert stored >= (700 + 1024 + 983 + 1024) * n
 
 
 @_once

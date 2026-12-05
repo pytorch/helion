@@ -10,7 +10,9 @@ from __future__ import annotations
 # store goes to storage of the kernel's own, as well as on the pure worklist
 # of stored weights that always took one. Config validation refused the
 # others before the marker existed, so a kernel outside the repository names
-# a panel on them only where it reads 1.
+# a panel on them only where it reads 1. (A program that stores into
+# callers' tensors takes one behind the launch guard where
+# ``worklist_program.GROUPED_WORKLIST_GUARDED_PROGRAM`` reads 1.)
 GROUPED_NAMED_MN_PANEL = 1
 
 GROUPED_PANEL_ALTERNATE_KEY = "tcgen05_grouped_l2_swizzle_alternate"

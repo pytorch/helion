@@ -2708,8 +2708,50 @@ def _tcgen05_grouped_program_tensor_span(tensor: torch.Tensor) -> int:
     return tensor.nbytes if tensor.is_contiguous() else tensor_byte_span(tensor)
 
 
+def _tcgen05_grouped_program_guard_is_kept(
+    plan: dict[str, object],
+    guard: dict[str, object] | None,
+    indices: list[object],
+    roles: list[object],
+) -> bool:
+    """Whether a launch keeps every tensor that the launch guard of a
+    worklist's program names: ``guard`` is the launch's alias plan (``None``
+    without one), ``indices`` and ``roles`` are the tensors its lanes
+    address (``_validate_tcgen05_grouped_program_tensors``).
+
+    The guard measures the bytes of the tensors a launch passes, and the
+    kernel addresses them from sizes it was compiled with: a span says what
+    the kernel touches only for a tensor whose layout the launch has
+    compared with the bound one.  A launch does that for the contraction's
+    operands and the worklist's layout, as for every device worklist, and
+    for the tensors the lanes address.  A guard that stores into a tensor
+    the lanes are not recorded to store, or that loads a tensor which is
+    none of these, would pass a launch on a span that nothing has checked."""
+    if guard is None:
+        return True
+    named = guard.get("tensor_idx")
+    stored = guard.get("stored")
+    if (
+        not isinstance(named, list)
+        or not isinstance(stored, list)
+        or len(named) != len(stored)
+    ):
+        return False
+    lanes = list(zip(indices, roles, strict=True))
+    operands = [plan.get(key) for key in ("lhs_idx", "rhs_idx", "layout_idx")]
+    return all(
+        (index, "store") in lanes
+        if is_store
+        else index in operands or (index, "load") in lanes
+        for index, is_store in zip(named, stored, strict=True)
+    )
+
+
 def _validate_tcgen05_grouped_program_tensors(
-    plan: dict[str, object], args: tuple[object, ...], layout: torch.Tensor
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    layout: torch.Tensor,
+    guard: dict[str, object] | None,
 ) -> None:
     """The tensors the lanes of a worklist's program address
     (``program_tensor_idx``: the destinations they store and the fields of
@@ -2722,6 +2764,12 @@ def _validate_tcgen05_grouped_program_tensors(
     device (the ``layout``'s), element type, shape and strides, with the
     launch guard or without it: a narrower destination would be stored past
     its end.
+
+    The launch guard of such a worklist (``guard``: the launch's alias plan,
+    ``None`` without one) measures the tensors of the launch, and runs
+    behind this check.  A plan whose guard names a tensor that no check of
+    the launch keeps is refused
+    (``_tcgen05_grouped_program_guard_is_kept``).
 
     The program was planned on proofs about the tensors the kernel was bound
     with, which a launch with new ones keeps as well: a tensor the lanes
@@ -2748,6 +2796,7 @@ def _validate_tcgen05_grouped_program_tensors(
         or not isinstance(roles, list)
         or not len(indices) == len(names) == len(layouts) == len(roles)
         or not all(role in ("store", "load") for role in roles)
+        or not _tcgen05_grouped_program_guard_is_kept(plan, guard, indices, roles)
     ):
         raise exc.BackendUnsupported("cute", "invalid worklist program plan")
     # (how a refusal names it, whether the lanes store it, its first byte,
@@ -4625,7 +4674,9 @@ def _build_cute_schema_and_args(
 
     for plan in _tcgen05_grouped_static_plans(cute_kernel):
         layout = _tcgen05_grouped_static_layout_arg(plan, args)
-        _validate_tcgen05_grouped_program_tensors(plan, args, layout)
+        _validate_tcgen05_grouped_program_tensors(
+            plan, args, layout, descriptor.alias_plan
+        )
         if _tcgen05_grouped_device_split_sizes(plan):
             _validate_tcgen05_grouped_tensor_devices(layout, args)
             _validate_tcgen05_grouped_device_split_sizes(plan, layout)
