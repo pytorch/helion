@@ -1,35 +1,43 @@
-"""Tile dependency analysis against the enumeration oracle (test/_tile_dependency_oracle.py).
+"""Tile dependency analysis against the enumeration oracle
+(helion._testing.tile_dependency_oracle).
 
-Small two-root kernels that each stress one rule of the analysis (offset views,
-clamps, floor division and remainders of negative values, mixed radices,
-element sizes, transposed and strided views, dynamic shapes), plus the chain
-kernels of test_cross_loop_codegen at static and dynamic shapes.  Every
-relation must contain the truth in bytes, keys must pair with items, regions
-called exact must be equal, and every overlapping pair of roots must be
-ordered.
+Small kernels that each stress one rule of the analysis: offset, overlapping,
+transposed, strided and reshaped views, clamps, floor division and remainders
+of negative values, mixed radices, element sizes, diagonals, unequal blocks,
+masks, gathers, loops that do not start at 0, reaching-definition kills, and
+dynamic shapes.  Each case pins the precision of its relations (exact,
+superset, failed) and what the oracle cannot check; every relation must
+contain the truth in bytes, counts and orders must match it, regions must
+contain the bytes (and equal them where called exact), and every overlapping
+pair of tasks must be ordered.  The chain kernels of test_cross_loop_codegen
+and the verify megakernels run the oracle in their own modules.
 """
 
 from __future__ import annotations
 
-import inspect
 from unittest import mock
 
 import pytest
 import torch
 
-from . import _tile_dependency_oracle as oracle
-from . import test_cross_loop_codegen
 import helion
 from helion._compiler import tile_dependency as td
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import tile_dependency_oracle as oracle
 from helion._testing.cute_codegen import cuda_metadata_trace
 import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _kernel(fn):
     return helion.kernel(fn, static_shapes=True, autotune_effort="none")
+
+
+def _dynamic(fn):
+    return helion.kernel(fn, static_shapes=False, autotune_effort="none")
 
 
 @_kernel
@@ -68,6 +76,34 @@ def carrying_offset_view(x: torch.Tensor) -> torch.Tensor:
         tmp[tr, tc] = x[tr, tc] + 1
     for tr, tc in hl.tile([rows - 1, width]):
         out[tr, tc] = shifted[tr, tc] * 2
+    return out
+
+
+@_kernel
+def shifted_equal_views(x: torch.Tensor) -> torch.Tensor:
+    """Equal-shape views of one buffer at offsets 0 and 32 (qkv offset views)."""
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    low, middle = tmp[:, :64], tmp[:, 32:96]
+    out = torch.empty((rows, 64), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, 64]):
+        low[tr, tc] = x[tr, tc] + 1
+    for tr, tc in hl.tile([rows, 64]):
+        out[tr, tc] = middle[tr, tc] * 2
+    return out
+
+
+@_kernel
+def arena_slots(x: torch.Tensor) -> torch.Tensor:
+    """A flat arena carved into slots at elements 0 and 48 that overlap."""
+    (n,) = x.size()
+    arena = torch.empty((2 * n,), dtype=x.dtype, device=x.device)
+    first, second = arena[:n], arena[48 : 48 + n]
+    out = torch.empty_like(x)
+    for t in hl.tile(n):
+        first[t] = x[t] + 1
+    for t in hl.tile(n):
+        out[t] = second[t] * 2
     return out
 
 
@@ -186,6 +222,45 @@ def clipped_mixed_radix(x: torch.Tensor) -> torch.Tensor:
 
 
 @_kernel
+def head_split_view(x: torch.Tensor) -> torch.Tensor:
+    """[T, H*D] written by column tiles, read as [T, H, D] by pairs of heads."""
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    heads = tmp.view(rows, 8, width // 8)
+    out = torch.empty((rows, 8, width // 8), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, width], block_size=[16, 16]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, th in hl.tile([rows, 8], block_size=[16, 2]):
+        out[tr, th, :] = heads[tr, th, :] * 2
+    return out
+
+
+@_kernel
+def diagonal_blocks(x: torch.Tensor) -> torch.Tensor:
+    """One tile axis indexes two dimensions."""
+    n, _ = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n):
+        tmp[t, t] = x[t, t] + 1
+    for tr, tc in hl.tile([n, n]):
+        out[tr, tc] = tmp[tr, tc] * 2
+    return out
+
+
+@_kernel
+def unequal_blocks(x: torch.Tensor) -> torch.Tensor:
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tr, tc in hl.tile([rows, width], block_size=[32, 32]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, tc in hl.tile([rows, width], block_size=[16, 48]):
+        out[tr, tc] = tmp[tr, tc] * 2
+    return out
+
+
+@_kernel
 def wider_element_view(x: torch.Tensor) -> torch.Tensor:
     rows, width = x.size()
     tmp = torch.empty_like(x)
@@ -211,14 +286,34 @@ def narrower_element_view(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@_kernel
-def upper_bytes_of_written_half(x: torch.Tensor) -> torch.Tensor:
+def _upper_bytes_of_written_half(x: torch.Tensor) -> torch.Tensor:
     (n,) = x.size()
     tmp = torch.empty_like(x)
     upper = tmp.view(torch.int8)[n // 2 : n]
     out = torch.empty((n // 2,), dtype=torch.int8, device=x.device)
     for t in hl.tile(n // 2):
         tmp[t] = x[t] + 1
+    for t in hl.tile(n // 2):
+        out[t] = upper[t]
+    return out
+
+
+upper_bytes_of_written_half = _kernel(_upper_bytes_of_written_half)
+
+
+def _upper_bytes_after_another_edge(x: torch.Tensor) -> torch.Tensor:
+    """As above, with an unrelated dependency that starts an implicit stage
+    between the two roots (implicit stages are no barriers)."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    aux = torch.empty_like(x)
+    upper = tmp.view(torch.int8)[n // 2 : n]
+    out = torch.empty((n // 2,), dtype=torch.int8, device=x.device)
+    for t in hl.tile(n // 2):
+        tmp[t] = x[t] + 1
+        aux[t] = x[t] + 2
+    for t in hl.tile(n // 2):
+        aux[t] = aux[t] * 2
     for t in hl.tile(n // 2):
         out[t] = upper[t]
     return out
@@ -276,6 +371,97 @@ def strided_rows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@_kernel
+def masked_rewrite(x: torch.Tensor) -> torch.Tensor:
+    """The middle root rewrites only the first 100 elements (an explicit mask)."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n):
+        hl.store(tmp, [t], x[t] * 3, extra_mask=t.index < 100)
+    for t in hl.tile(n):
+        out[t] = tmp[t] * 2
+    return out
+
+
+def _partial_rewrite(x: torch.Tensor) -> torch.Tensor:
+    """The middle root rewrites 64 columns: the last root's other columns
+    still read the first root's write (a reaching definition)."""
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tr, tc in hl.tile([rows, width]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, tc in hl.tile([rows, 64]):
+        tmp[tr, tc] = x[tr, tc] * 3
+    for tr, tc in hl.tile([rows, width]):
+        out[tr, tc] = tmp[tr, tc] * 2
+    return out
+
+
+partial_rewrite = _kernel(_partial_rewrite)
+
+
+@_kernel
+def gather_rows(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Rows picked by loaded indices (data-dependent)."""
+    _, width = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty((rows.size(0), width), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile(x.size()):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, tc in hl.tile([rows.size(0), width]):
+        picked = rows[tr]
+        out[tr, tc] = hl.load(tmp, [picked[:, None], tc.index[None, :]]) * 2
+    return out
+
+
+@_kernel
+def offset_begin(x: torch.Tensor) -> torch.Tensor:
+    """A root loop and a nested loop that do not start at 0."""
+    rows, width = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty((rows,), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, width - 32], block_size=[16, 16]):
+        tmp[tr, tc + 32] = x[tr, tc] + 1
+    for tr, tc in hl.tile([16, 32], [rows, width], block_size=[16, 16]):
+        out[tr] = tmp[tr, tc].sum(-1)
+    return out
+
+
+@_kernel
+def split_k_partials(x: torch.Tensor) -> torch.Tensor:
+    """Partials of four K splits (a nested loop from its split's begin), then
+    their sum."""
+    rows, width = x.size()
+    partial = torch.empty((4, rows), dtype=torch.float32, device=x.device)
+    out = torch.empty((rows,), dtype=torch.float32, device=x.device)
+    for ts, tr in hl.tile([4, rows], block_size=[1, 16]):
+        acc = hl.zeros([tr], dtype=torch.float32)
+        quarter = width // 4
+        for tk in hl.tile(ts.begin * quarter, (ts.begin + 1) * quarter, block_size=16):
+            acc = acc + x[tr, tk].to(torch.float32).sum(-1)
+        partial[ts.begin, tr] = acc
+    for tr in hl.tile(rows):
+        out[tr] = partial[:, tr].sum(0)
+    return out
+
+
+def _reads_the_upper_half(x: torch.Tensor) -> torch.Tensor:
+    """A view at a symbolic offset under dynamic shapes."""
+    rows, width = x.size()
+    tmp = torch.empty((rows, 2 * width), dtype=x.dtype, device=x.device)
+    upper = tmp[:, width:]
+    out = torch.empty_like(x)
+    for tr, tc in hl.tile([rows, 2 * width]):
+        tmp[tr, tc] = 1.0
+    for tr, tc in hl.tile([rows, width]):
+        out[tr, tc] = upper[tr, tc] * x[tr, tc]
+    return out
+
+
 def _updates_input_in_place(x: torch.Tensor) -> torch.Tensor:
     rows, width = x.size()
     for tr, tc in hl.tile([rows, width]):
@@ -285,52 +471,86 @@ def _updates_input_in_place(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _reads_the_upper_half(x: torch.Tensor) -> torch.Tensor:
+def _rebinds_an_input_to_a_view(x: torch.Tensor) -> torch.Tensor:
+    x = x[:, 64:]
     rows, width = x.size()
     tmp = torch.empty_like(x)
-    upper = tmp[:, width // 2 :]
-    out = torch.empty((rows, width // 2), dtype=x.dtype, device=x.device)
+    out = torch.empty_like(x)
     for tr, tc in hl.tile([rows, width]):
         tmp[tr, tc] = x[tr, tc] + 1
-    for tr, tc in hl.tile([rows, width // 2]):
-        out[tr, tc] = upper[tr, tc] * 2
+    for tr, tc in hl.tile([rows, width]):
+        out[tr, tc] = tmp[tr, tc] * 2
     return out
 
 
-def _dynamic(fn):
-    return helion.kernel(fn, static_shapes=False, autotune_effort="none")
+def _f32(*shape: int) -> tuple[torch.Tensor]:
+    return (torch.randn(shape) * 100,)
 
 
+def _half(*shape: int) -> tuple[torch.Tensor]:
+    return ((torch.randn(shape) * 100).half(),)
+
+
+def _int16(*shape: int) -> tuple[torch.Tensor]:
+    return ((torch.randn(shape) * 100).to(torch.int16),)
+
+
+# name: (kernel, args, precision (exact, superset, failed) relations, reasons
+# the oracle may leave something unchecked).  Each row is one rule; a change
+# of precision is a change of the analysis and must be deliberate.
 CASES = {
-    "negative_offset_view": (negative_offset_view, (64, 256), torch.float32),
-    "positive_offset_view": (positive_offset_view, (64, 256), torch.float32),
-    "carrying_offset_view": (carrying_offset_view, (36, 64), torch.float32),
-    "clamp_min": (clamp_min, (256,), torch.float32),
-    "clamp_max": (clamp_max, (256,), torch.float32),
-    "negative_remainder": (negative_remainder, (256,), torch.float32),
-    "shifted_floor_division": (shifted_floor_division, (256,), torch.float32),
-    "where_shift": (where_shift, (128,), torch.float32),
-    "maximum_constant": (maximum_constant, (256,), torch.float32),
-    "elementwise_lane_sum": (elementwise_lane_sum, (256,), torch.float32),
-    "compound_remainder": (compound_remainder, (32, 192), torch.float32),
-    "clipped_mixed_radix": (clipped_mixed_radix, (192,), torch.float32),
-    "wider_element_view": (wider_element_view, (32, 64), torch.float16),
-    "narrower_element_view": (narrower_element_view, (256,), torch.int16),
-    "upper_bytes_of_written_half": (upper_bytes_of_written_half, (256,), torch.int16),
-    "negative_slice": (negative_slice, (32, 64), torch.float32),
-    "transposed_view": (transposed_view, (64, 48), torch.float32),
-    "two_divisors": (two_divisors, (32, 192), torch.float32),
-    "strided_rows": (strided_rows, (64, 32), torch.float32),
-    "dynamic_upper_half": (_dynamic(_reads_the_upper_half), (64, 128), torch.float32),
+    "negative_offset_view": (negative_offset_view, _f32(64, 256), (0, 0, 1), ()),
+    "positive_offset_view": (positive_offset_view, _f32(64, 256), (0, 0, 1), ()),
+    "carrying_offset_view": (carrying_offset_view, _f32(36, 64), (0, 0, 1), ()),
+    "shifted_equal_views": (shifted_equal_views, _f32(64, 128), (0, 0, 1), ()),
+    "arena_slots": (arena_slots, _f32(256), (1, 0, 0), ()),
+    "clamp_min": (clamp_min, _f32(256), (0, 1, 0), ()),
+    "clamp_max": (clamp_max, _f32(256), (0, 1, 0), ()),
+    "negative_remainder": (negative_remainder, _f32(256), (0, 1, 0), ()),
+    "shifted_floor_division": (shifted_floor_division, _f32(256), (0, 1, 0), ()),
+    "where_shift": (where_shift, _f32(128), (0, 1, 0), ()),
+    "maximum_constant": (maximum_constant, _f32(256), (0, 1, 0), ()),
+    "elementwise_lane_sum": (elementwise_lane_sum, _f32(256), (0, 1, 0), ()),
+    "compound_remainder": (compound_remainder, _f32(32, 192), (0, 1, 0), ()),
+    "clipped_mixed_radix": (clipped_mixed_radix, _f32(192), (0, 1, 0), ()),
+    "head_split_view": (head_split_view, _f32(64, 128), (1, 0, 0), ()),
+    "diagonal_blocks": (diagonal_blocks, _f32(64, 64), (1, 0, 0), ()),
+    "unequal_blocks": (unequal_blocks, _f32(64, 128), (1, 0, 0), ()),
+    "wider_element_view": (wider_element_view, _half(32, 64), (0, 0, 1), ()),
+    "narrower_element_view": (narrower_element_view, _int16(256), (0, 0, 1), ()),
+    "upper_bytes_of_written_half": (
+        upper_bytes_of_written_half,
+        _int16(256),
+        (0, 0, 1),
+        (),
+    ),
+    "negative_slice": (negative_slice, _f32(32, 64), (1, 0, 0), ()),
+    "transposed_view": (transposed_view, _f32(64, 48), (1, 0, 0), ()),
+    "two_divisors": (two_divisors, _f32(32, 192), (0, 1, 0), ()),
+    "strided_rows": (strided_rows, _f32(64, 32), (0, 0, 1), ()),
+    "masked_rewrite": (masked_rewrite, _f32(256), (1, 2, 0), ()),
+    "partial_rewrite": (partial_rewrite, _f32(64, 128), (3, 0, 0), ()),
+    "gather_rows": (
+        gather_rows,
+        (*_f32(64, 128), torch.randint(0, 64, (48,))),
+        (0, 1, 0),
+        (),
+    ),
+    "offset_begin": (offset_begin, _f32(64, 128), (0, 0, 1), ()),
+    "split_k_partials": (split_k_partials, _f32(64, 128), (1, 0, 0), ()),
+    "dynamic_upper_half": (
+        _dynamic(_reads_the_upper_half),
+        _f32(64, 128),
+        (0, 0, 1),
+        (),
+    ),
+    "rebound_input_view": (
+        _kernel(_rebinds_an_input_to_a_view),
+        _f32(64, 192),
+        (1, 0, 0),
+        (),
+    ),
 }
-
-
-def _config(kernel: helion.Kernel, args: tuple[object, ...]) -> helion.Config:
-    """Block sizes 16 (the cases' explicit sizes kept)."""
-    bound = kernel.bind(args)
-    config = bound.config_spec.default_config().config
-    config["block_sizes"] = [16] * len(config.get("block_sizes", []))
-    return helion.Config(**config)
 
 
 def _check(
@@ -340,19 +560,23 @@ def _check(
 ) -> oracle.Report:
     with cuda_metadata_trace():
         return oracle.check(
-            kernel, args, _config(kernel, args), runtime_args=runtime_args
+            kernel,
+            args,
+            oracle.uniform_config(kernel, args),
+            runtime_args=runtime_args,
         )
 
 
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
-@pytest.mark.parametrize("name", sorted(CASES))
+@pytest.mark.parametrize("name", sorted(CASES))  # one case per rule (see CASES)
 def test_relations_contain_the_truth(name: str) -> None:
-    kernel, shape, dtype = CASES[name]
-    x = (torch.randn(shape) * 100).to(dtype)
-    oracle_report = _check(kernel, (x,))
-    oracle_report.assert_sound()
+    kernel, args, precision, unchecked = CASES[name]
+    report = _check(kernel, args)
+    report.assert_sound(unchecked=unchecked)
+    assert report.precision == precision, (report.precision, report.failures)
+    assert report.ordered > 0, report
 
 
 @skipUnlessBackends(["triton"])
@@ -364,44 +588,9 @@ def test_an_input_updated_in_place_under_dynamic_shapes() -> None:
     kernel = _dynamic(_updates_input_in_place)
     contiguous = torch.randn(64, 128)
     expanded = torch.randn(1, 128).expand(64, 128)
-    _check(kernel, (contiguous,), runtime_args=(expanded,)).assert_sound()
-
-
-def _chain_kernels() -> list[str]:
-    return sorted(
-        name
-        for name, value in vars(test_cross_loop_codegen).items()
-        if isinstance(value, helion.Kernel)
-        and len(inspect.signature(value.fn).parameters) == 1
-    )
-
-
-_CHAIN_SHAPES = {1: (200,), 2: (48, 80), 3: (8, 6, 80)}
-
-
-@skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
-@skipIfRefEager("tile dependencies are built only in compiled mode")
-@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
-@pytest.mark.parametrize("name", _chain_kernels())
-def test_chain_kernels(name: str, static: bool) -> None:
-    fn = getattr(test_cross_loop_codegen, name).fn
-    kernel = helion.kernel(fn, static_shapes=static, autotune_effort="none")
-    rank = next(
-        rank
-        for rank, shape in _CHAIN_SHAPES.items()
-        if _binds(kernel, (torch.randn(shape),))
-    )
-    _check(kernel, (torch.randn(_CHAIN_SHAPES[rank]),)).assert_sound()
-
-
-def _binds(kernel: helion.Kernel, args: tuple[object, ...]) -> bool:
-    try:
-        with cuda_metadata_trace():
-            kernel.bind(args)
-    except Exception:
-        return False
-    return True
+    report = _check(kernel, (contiguous,), runtime_args=(expanded,))
+    report.assert_sound()
+    assert report.precision == (0, 0, 3) and report.ordered == 3, report
 
 
 @skipUnlessBackends(["triton"])
@@ -409,13 +598,27 @@ def _binds(kernel: helion.Kernel, args: tuple[object, ...]) -> bool:
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_the_oracle_finds_views_compared_in_elements() -> None:
     """Without the element-size guard, an int8 view of int16 elements pairs
-    consumer c with producer c and misses an edge: the oracle must see both."""
-    for name, kind in (
-        ("narrower_element_view", "unsound"),
-        ("upper_bytes_of_written_half", "missing_edge"),
+    consumer c with producer c: the relation misses bytes, or no relation
+    orders the roots, also across an implicit stage."""
+    x = torch.zeros(256, dtype=torch.int16)
+    for fn, kinds in (
+        (narrower_element_view.fn, {"unsound", "unordered"}),
+        (_upper_bytes_of_written_half, {"unordered"}),
+        (_upper_bytes_after_another_edge, {"unordered"}),
     ):
-        kernel, shape, dtype = CASES[name]
         with mock.patch.object(td, "_element_size", lambda access: 1):
-            # A fresh kernel: the cached binding has the guard.
-            report = _check(_kernel(kernel.fn), (torch.zeros(shape, dtype=dtype),))
-        assert report.kinds() == {kind}, report.findings
+            # A fresh kernel: a cached binding has the guard.
+            report = _check(_kernel(fn), (x,))
+        assert report.kinds() == kinds, (fn.__name__, report.findings)
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_the_oracle_finds_a_write_killed_by_a_partial_rewrite() -> None:
+    """A rewrite that covered every write it overlaps would kill the first
+    root's write for all of the last root's reads: a chain still links the
+    roots, but not the tasks reading the columns the rewrite leaves."""
+    with mock.patch.object(td, "_region_must_cover", lambda cover, target: True):
+        report = _check(_kernel(_partial_rewrite), _f32(64, 128))
+    assert report.kinds() == {"unordered"}, report.findings
