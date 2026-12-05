@@ -22,6 +22,7 @@ from .. import language as language_module
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
 from ..runtime.kernel import Kernel
+from ..runtime.kernel import _endless_argument_error
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import create
@@ -1736,10 +1737,17 @@ def _create_type_propagation(func: HostFunction) -> TypePropagation:
     local_scope = LocalScope(parent=global_scope)
     for name, value in func.params.arguments.items():
         # TODO(jansel): handle specializations/constexpr
-        type_info = TypeInfo.from_example(
-            value,
-            ArgumentOrigin(name=name, function=func),
-        )
+        try:
+            type_info = TypeInfo.from_example(
+                value,
+                ArgumentOrigin(name=name, function=func),
+            )
+        except RecursionError as error:
+            # The typing reads an argument's items and fields level by
+            # level, as its key does.  An argument that has a key and holds
+            # itself gets here: a constexpr dataclass hashed by identity, or
+            # one that the bind of a capture does not hash.
+            raise _endless_argument_error(func.name, name) from error
         local_scope.set(name, type_info)
     assert not func.fn.__closure__
     return TypePropagation(func, local_scope)
