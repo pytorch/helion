@@ -202,19 +202,14 @@ def test_nibble_linear_partial_last_n_tile(
 
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((9, 0))
-@pytest.mark.parametrize(
-    ("n", "block_sizes"), [(384, [64, 128]), (4032, [64, 128]), (320, [128, 64])]
-)
-def test_int8_default_is_four_warps_at_one_stage(
-    n: int, block_sizes: list[int]
-) -> None:
-    """The promoted default of an int8 program: four warps at one stage on
-    the largest root tile whose fragments fit four warps, the wider last
-    axis first among equal areas.  N = 384: [64, 128] (128x128 needs eight
-    warps; 128x64 has the same area).  N = 4032: [64, 128] as well, its last
-    128-wide N tile ending 64 columns past the extent (1.6% padding counts as
-    a whole tile).  N = 320: a 128-wide N tile would pad 17%, so its area is
-    weighed by the covered fraction and the dividing [128, 64] leads."""
+@pytest.mark.parametrize("n", [384, 4032, 320])
+def test_int8_default_releases_an_eight_warp_ring(n: int) -> None:
+    """The promoted default of an int8 program: eight warps at two stages
+    with the ring's slots released through mbarriers, on the largest root
+    tile whose fragments fit eight warps at two stages: 128x128.  N = 4032
+    ends its last N tile 64 columns past the extent (1.6% padding counts as a
+    whole tile); N = 320 pads 17%, its area weighed by the covered fraction
+    (13653 against the dividing 128x64's 8192)."""
     if torch.cuda.get_device_capability() not in {(9, 0), (10, 0), (10, 3), (12, 0)}:
         pytest.skip("int8 programs are promoted on sm90, sm100, sm103 and sm120")
     args = nibble_operands(256, n, 1024)
@@ -227,12 +222,42 @@ def test_int8_default_is_four_warps_at_one_stage(
     ).bind(args)
     config = dict(bound.config_spec.default_config())
     assert config["cute_mma_dag"] == "warp", config
-    assert config["block_sizes"] == block_sizes, config
-    assert config["cute_mma_dag_warps"] == 4, config
-    assert config["cute_mma_dag_stages"] == 1, config
+    assert config["block_sizes"] == [128, 128], config
+    assert config["cute_mma_dag_warps"] == 8, config
+    assert config["cute_mma_dag_stages"] == 2, config
+    assert config["cute_mma_dag_slot_release"] == "mbarrier", config
     torch.testing.assert_close(
         bound(*args).cpu(), nibble_reference(*args), rtol=0, atol=0
     )
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_int8_default_without_a_released_ring_is_four_warps() -> None:
+    """A program whose ring no config can release -- ``byte_chain_dot``'s
+    ``x * 3 - 7`` has no four-lane form, so a per-element pass rewrites its
+    tile in shared memory -- keeps the four-warp, one-stage default."""
+    if torch.cuda.get_device_capability() not in {(9, 0), (10, 0), (10, 3), (12, 0)}:
+        pytest.skip("int8 programs are promoted on sm90, sm100, sm103 and sm120")
+    generator = torch.Generator().manual_seed(5)
+    a = torch.randint(-128, 128, (256, 1024), dtype=torch.int8, generator=generator)
+    q = torch.randint(0, 256, (384, 1024), dtype=torch.uint8, generator=generator)
+    args = (a.to(DEVICE), q.to(DEVICE), 5)
+    bound = helion.kernel(
+        byte_chain_dot,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    ).bind(args)
+    config = dict(bound.config_spec.default_config())
+    assert config["cute_mma_dag"] == "warp", config
+    assert config["cute_mma_dag_warps"] == 4, config
+    assert config["cute_mma_dag_stages"] == 1, config
+    assert config["cute_mma_dag_slot_release"] == "barrier", config
+    w = _CHAINS[5](q.long()).to(torch.int8).long()
+    expected = (a.long() @ w.T).float()
+    torch.testing.assert_close(bound(*args).cpu(), expected, rtol=0, atol=0)
 
 
 @skipIfNotCUDA()
@@ -542,6 +567,33 @@ def test_slot_release_needs_a_ring_of_two_stages() -> None:
     assert two["cute_mma_dag_slot_release"] == "mbarrier", two
     assert one["cute_mma_dag_slot_release"] == "barrier", one
     assert off["cute_mma_dag_slot_release"] == "barrier", off
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+@pytest.mark.parametrize(
+    ("block_sizes", "warps", "grid"),
+    [([128, 128], 8, (2, 4)), ([128, 64], 8, (4, 2)), ([64, 128], 4, (1, 4))],
+)
+def test_int8_programs_take_square_warp_grids(
+    block_sizes: list[int], warps: int, grid: tuple[int, int]
+) -> None:
+    """An int8 program's fragments go on the squarest warp grid: 64x32 warp
+    tiles on a 128x128 tile at eight warps (not 128x16), 32x32 on 128x64,
+    64x32 on 64x128 at four warps (the N-first grid)."""
+    args = nibble_operands(256, 384, 1024)
+    code, fn = _compile(
+        nibble_linear,
+        args,
+        {
+            "block_sizes": block_sizes,
+            "cute_mma_dag": "warp",
+            "cute_mma_dag_warps": warps,
+            "cute_mma_dag_stages": 2,
+        },
+    )
+    torch.testing.assert_close(fn(*args).cpu(), nibble_reference(*args), rtol=0, atol=0)
+    assert f"md_L0_wmi = md_warp // {grid[1]}" in code, code
 
 
 @skipIfNotCUDA()
