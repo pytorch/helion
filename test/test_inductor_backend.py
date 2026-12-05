@@ -3339,7 +3339,7 @@ class TestInductorBackend(InductorBackendTestCase):
         # prepare_softmax_online would sum in an int64 accumulator), the max and
         # the sum are two reductions.
         # The sum's value derives from the max: exp(x - max), whose dtype and
-        # shape HelionCSEProxy propagates.
+        # shape CSEProxy propagates (HelionCSEProxy before PyTorch 2.17).
         x = torch.randn(64, 1000, device=DEVICE)
         fn = lambda x: torch.softmax(x, -1)  # noqa: E731
         if case == "integer":
@@ -3358,9 +3358,10 @@ class TestInductorBackend(InductorBackendTestCase):
 
     @looped
     def test_online_softmax(self):
-        # helion.inductor's post-grad pass rewrites softmax to
-        # prepare_softmax_online, as Inductor's does for Triton only: one pass
-        # over each row for its max and its sum of exps, then one for the output.
+        # Softmax is rewritten to prepare_softmax_online, by Inductor's pattern
+        # pass from PyTorch 2.17 on (HelionScheduling declares ONLINE_SOFTMAX),
+        # before that by helion.inductor's post-grad pass: one pass over each
+        # row for its max and its sum of exps, then one for the output.
         (source,) = self.compile(
             lambda x: torch.softmax(x, -1), torch.randn(64, 100, device=DEVICE)
         )

@@ -1,6 +1,7 @@
 """The post-grad passes helion.inductor adds to Inductor's, for cuda_backend
-"helion": a rewrite of its own (split_cat_reductions()), and one that
-Inductor's own passes keep to Triton, which Helion kernels can take too."""
+"helion": a rewrite of its own (split_cat_reductions()), and, before PyTorch
+2.17, one that Inductor's own passes keep to Triton, which Helion kernels can
+take too."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.custom_graph_pass import get_hash_for_files
 
+from ..support import ONLINE_SOFTMAX
 from ..support import reduced_precision_reductions
 from .cat_reductions import split_cat_reductions
 from .online_softmax import online_softmax_patterns
@@ -76,11 +78,13 @@ def register_pre_pass() -> None:
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
-    before it (`inner`). With cuda_backend "helion" it rewrites softmax to
-    online softmax, as Inductor does for Triton: torch.softmax(x, -1) is then
-    one pass over each row for the max and the sum of exps (online_softmax_reduce),
-    and one that writes exp(x - max) / sum, rather than three. A softmax over
-    a cat is its parts' by then (HelionPostGradPrePass)."""
+    before it (`inner`). With cuda_backend "helion" before PyTorch 2.17 it
+    rewrites softmax to online softmax, as Inductor does for Triton:
+    torch.softmax(x, -1) is then one pass over each row for the max and the
+    sum of exps (online_softmax_reduce), and one that writes
+    exp(x - max) / sum, rather than three. From 2.17 on, Inductor's own
+    pattern pass rewrites it, for HelionScheduling's feature ONLINE_SOFTMAX.
+    A softmax over a cat is its parts' by then (HelionPostGradPrePass)."""
 
     def __init__(self, inner: CustomGraphModulePass | None) -> None:
         self.inner = inner
@@ -90,7 +94,8 @@ class HelionPostGradPass(CustomGraphModulePass):
             self.inner(gm)
         # As Inductor applies its replacements, under pattern_matcher.
         if (
-            inductor_config.cuda_backend == "helion"
+            ONLINE_SOFTMAX is None
+            and inductor_config.cuda_backend == "helion"
             and inductor_config.pattern_matcher
             and inductor_config.online_softmax
             and online_softmax_patterns().apply(gm.graph)

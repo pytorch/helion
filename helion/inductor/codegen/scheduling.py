@@ -32,7 +32,10 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
+from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_REDUCTION
+from ..support import ONLINE_SOFTMAX
+from ..support import UPCAST_TO_FP32
 from ..support import dot_rows_on_x
 from ..support import mix_order_split
 from ..support import numerics_modes
@@ -167,7 +170,9 @@ def unsupported(node: SchedulerNode) -> list[str]:
     # ranges, which loop reordering permutes: for torch.argmax(x) of a
     # transposed x, tile_r runs over x's storage, so its index is the storage
     # index of the max, not x's. Inductor passes the logical index along with
-    # the value to Triton, MPS and C++ only.
+    # the value to Triton, MPS and C++, and to a backend with
+    # BackendFeature.LOGICAL_INDEX_ARGREDUCE, which HelionScheduling does not
+    # declare: HelionKernel.arg_reduce() reduces over tile_r's index.
     if isinstance(buffer.data, Reduction) and reduction_type in ARG_REDUCTIONS:
         dims = [size for size in buffer.data.reduction_ranges if size != 1]
         if len(dims) > 1:
@@ -228,10 +233,22 @@ class HelionScheduling(SIMDScheduling):
         # https://github.com/pytorch/pytorch/pull/207497; before that it
         # asked for the Triton backend by name, which
         # HelionChoices.mix_order_reductions() answers), the mix-order pairs
-        # of codegen_mix_order_reduction(), which can_fuse_mix_order() picks.
+        # of codegen_mix_order_reduction(), which can_fuse_mix_order() picks;
+        # where it gates them on features (#207499), the dtypes and shapes
+        # CSEProxy propagates and the fp32 compute of fp16 and bf16
+        # (HelionCSEProxy._default(), upcast_compute_type()); and where it
+        # gates its online softmax rewrite on one (#207498), that rewrite,
+        # whose online_softmax_reduce HelionKernel emits (HelionPostGradPass
+        # applies a copy of the rewrite before 2.17).
         features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
-        if MIX_ORDER_REDUCTION is not None:
-            features.add(MIX_ORDER_REDUCTION)
+        for feature in (
+            MIX_ORDER_REDUCTION,
+            DTYPE_SHAPE_PROPAGATION,
+            UPCAST_TO_FP32,
+            ONLINE_SOFTMAX,
+        ):
+            if feature is not None:
+                features.add(feature)
         return features
 
     @classmethod
@@ -368,7 +385,8 @@ class HelionScheduling(SIMDScheduling):
         """Helion's conditions on a pair that passes Inductor's mix-order
         check (MixOrderReduction.can_fuse(), which asks this last, from
         PyTorch 2.17 on), so that every caller of that check gets the answer
-        of HelionChoices.mix_order_reductions()."""
+        that HelionChoices.mix_order_reductions() gives before 2.17:
+        mix_order_candidates() and takes_mix_order_pair()."""
         return HelionChoices.mix_order_candidates(
             node1, node2
         ) and HelionChoices.takes_mix_order_pair(node1, node2)
@@ -401,7 +419,8 @@ class HelionScheduling(SIMDScheduling):
 
     def codegen_mix_order_reduction(self, node: FusedMixOrderReductions) -> None:
         """One Helion kernel for a mix-order pair, reductions over r and over x
-        of one [x, r] array (HelionChoices.mix_order_reductions()):
+        of one [x, r] array (can_fuse_mix_order(), or
+        HelionChoices.mix_order_reductions() before PyTorch 2.17):
         SIMDScheduling's codegen, with Helion's split of x (mix_order_split(),
         a divisor of x, whose view [splits, split, r] the kernel indexes) in
         place of its search over powers of two. The kernel tiles the splits
@@ -455,7 +474,8 @@ class HelionScheduling(SIMDScheduling):
 
     def codegen_combo_kernel(self, combo_kernel_node: Any) -> None:  # noqa: ANN401
         # SIMDScheduling's combo kernels are Triton's: "expected self.kernel_type
-        # to subclass TritonKernel".
+        # to subclass TritonKernel". Only PyTorch before 2.17 hands one to a
+        # backend without BackendFeature.FOREACH (test_unsupported).
         raise Unsupported("combo_kernels")
 
     def codegen_node_schedule_with_kernel(

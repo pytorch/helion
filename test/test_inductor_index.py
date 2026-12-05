@@ -400,7 +400,13 @@ class TestSpanSubscript(TestCase):
             for name in ("off", "unknown")
         ]
         interpreter = SimpleNamespace(current_node=None)
-        with V.set_graph_handler(graph), V.set_interpreter_handler(interpreter):
+        # The kernel's device, as in a compile: from PyTorch 2.17 on, the bf16
+        # load's compute dtype is asked of it (upcast_compute_type()).
+        with (
+            V.set_graph_handler(graph),
+            V.set_interpreter_handler(interpreter),
+            graph.set_current_device(layout.device),
+        ):
             features = SIMDKernelFeatures([], sympy.Integer(65536), sympy.Integer(1))
             kernel = HelionKernel({"z0_": 4, "y": 256, "x": 64}, features=features)
             z, y, x = (kernel.symbols[axis] for axis in ("z0_", "y", "x"))

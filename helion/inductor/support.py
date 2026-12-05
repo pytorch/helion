@@ -72,6 +72,19 @@ def names_rdim(rnumel: sympy.Expr) -> bool:
 MIX_ORDER_REDUCTION: BackendFeature | None = getattr(
     BackendFeature, "MIX_ORDER_REDUCTION", None
 )
+# The features with which CSEProxy propagates the dtypes and shapes of op
+# results, and upcast_compute_type() computes fp16 and bf16 in fp32, for a
+# backend not called "triton" (https://github.com/pytorch/pytorch/pull/207499);
+# None before PyTorch 2.17, which does so for Inductor's own backends by name.
+DTYPE_SHAPE_PROPAGATION: BackendFeature | None = getattr(
+    BackendFeature, "DTYPE_SHAPE_PROPAGATION", None
+)
+UPCAST_TO_FP32: BackendFeature | None = getattr(BackendFeature, "UPCAST_TO_FP32", None)
+# The feature with which Inductor's post-grad pattern passes rewrite softmax to
+# online softmax for a backend not called "triton"
+# (https://github.com/pytorch/pytorch/pull/207498); None before PyTorch 2.17,
+# whose rewrite is Triton's alone (HelionPostGradPass applies a copy).
+ONLINE_SOFTMAX: BackendFeature | None = getattr(BackendFeature, "ONLINE_SOFTMAX", None)
 
 
 def mix_order_split(xnumel: int, device: torch.device) -> int | None:
