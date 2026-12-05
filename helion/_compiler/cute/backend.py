@@ -3172,11 +3172,14 @@ class CuteBackend(Backend):
 
     def kernel_generators(self) -> tuple[KernelGenerator, ...]:
         from .kernel_generators import KERNEL_GENERATORS
+        from .mixed_tile_order import refuse_kernel_generators
         from .pdl_ops import guard_kernel_generators
         from .scalar_fragment_assertion import requires_assertion_owner
 
-        return guard_kernel_generators(
-            KERNEL_GENERATORS, scalar_assertion=requires_assertion_owner()
+        return refuse_kernel_generators(
+            guard_kernel_generators(
+                KERNEL_GENERATORS, scalar_assertion=requires_assertion_owner()
+            )
         )
 
     def retry_policy(self) -> RetryPolicy:
@@ -3938,6 +3941,16 @@ class CuteBackend(Backend):
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",
             "_cute_atomic_warp_fetch_add_int32": "from helion._compiler.cute.warp_atomic_runtime import warp_fetch_add_int32 as _cute_atomic_warp_fetch_add_int32",
         }
+
+    def flat_tile_coordinate_expr(
+        self, expr: str, count: int | None, *, index_dtype: str
+    ) -> str:
+        from ..device_function import DeviceFunction
+        from .mixed_tile_order import mixed_tile_coordinate_expr
+
+        if count is None or not DeviceFunction.current().config.cute_mixed_tile_order:
+            return expr
+        return mixed_tile_coordinate_expr(expr, count, index_dtype=index_dtype)
 
     def program_id_expr(self, dim: int, *, index_dtype: str) -> str:
         if dim == 0:

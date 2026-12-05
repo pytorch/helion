@@ -503,9 +503,19 @@ class ProgramIDs(abc.ABC):
         return None
 
     def _decompose_pid_to_statements(
-        self, pid_var: str, state: CodegenState
+        self,
+        pid_var: str,
+        state: CodegenState,
+        *,
+        tile_coordinate: Callable[[str, int | None], str] | None = None,
     ) -> list[ast.stmt]:
-        """Generate statements to decompose a single PID variable into multiple PID components."""
+        """Generate statements to decompose a single PID variable into multiple PID components.
+
+        ``tile_coordinate`` maps each component (its expression and its
+        static tile count, specializations included, ``None`` when not
+        static) to the tile the block runs along that axis: a flat grid
+        passes its backend's ``flat_tile_coordinate_expr``.
+        """
         if (dead := self._static_empty_coordinates()) is not None:
             return dead
         num_blocks = [
@@ -565,6 +575,12 @@ class ProgramIDs(abc.ABC):
                     expr = division[1](expr, num_blocks[i], static_counts[i])
                 else:
                     expr = f"({expr}) % ({num_blocks[i]})"
+            if tile_coordinate is not None:
+                # The count the launch is sized with (``total_pids_expr``):
+                # an extent a specialization fixes is static there too.
+                expr = tile_coordinate(
+                    expr, pid.static_num_pids(include_specializations=True)
+                )
             if pid.pack > 1:
                 # Thread sub-group ``pack_axis`` of this CTA owns its own tile.
                 index_dtype = _program_id_type(CompileEnvironment.current())
@@ -1223,7 +1239,15 @@ class FlatProgramIDs(ProgramIDs):
             pid_var,
             self.total_pids_expr(is_device=True),
         )
-        statements = self._decompose_pid_to_statements(pid_var, state)
+        env = CompileEnvironment.current()
+        index_dtype = _program_id_type(env)
+        statements = self._decompose_pid_to_statements(
+            pid_var,
+            state,
+            tile_coordinate=lambda expr, count: env.backend.flat_tile_coordinate_expr(
+                expr, count, index_dtype=index_dtype
+            ),
+        )
         state.codegen.statements_stack[-1][:] = [
             *remap_stmts,
             *statements,

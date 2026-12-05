@@ -972,6 +972,15 @@ class Backend(abc.ABC):
         """Expression reading the program id of grid axis ``dim`` as ``index_dtype``."""
         raise exc.BackendUnsupported(self.name, "program IDs")
 
+    def flat_tile_coordinate_expr(
+        self, expr: str, count: int | None, *, index_dtype: str
+    ) -> str:
+        """The tile coordinate a block runs, given ``expr``, its linear
+        coordinate along a grid axis of ``count`` tiles (``None`` when the
+        count is not static).  A backend may run a static axis in another
+        order (a bijection of the axis); the default is the linear one."""
+        return expr
+
     def cdiv_expr(self, numel: str, block_size: str, *, is_device: bool) -> str:
         """Ceil-division of ``numel`` by ``block_size`` as an expression;
         ``is_device`` says whether it renders in the kernel or the host wrapper."""

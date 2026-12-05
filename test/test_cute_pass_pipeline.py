@@ -118,6 +118,9 @@ KERNEL_DEF_PASS_NAMES = [
     # final load calls.
     "share_row_invariant_operands",
     "validate_parallel_row_sum",
+    # A check of the finished kernel (``cute_mixed_tile_order``): no reader of
+    # the block index outside the grid's coordinates.
+    "check_mixed_tile_order",
 ]
 
 

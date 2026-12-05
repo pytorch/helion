@@ -241,6 +241,7 @@ from .config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
 from .config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
 from .config_keys import CUTE_IMPLICIT_DEFAULT_KEYS
 from .config_keys import CUTE_LOAD_HINT_FORM_KEYS
+from .config_keys import CUTE_MIXED_TILE_ORDER_KEY
 from .config_keys import CUTE_POINTER_PACKETS_KEY
 from .config_keys import CUTE_SCAN_WARP_TOTALS_KEY
 from .config_keys import CUTE_TOPK_CHOICES
@@ -3711,6 +3712,43 @@ def open_scan_warp_totals(config_spec: ConfigSpec, config: dict[str, object]) ->
         config[CUTE_SCAN_WARP_TOTALS_KEY] = True
 
 
+def _normalize_cute_mixed_tile_order(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_mixed_tile_order`` is a boolean, absent meaning False: a config
+    saved before the knob existed runs its tiles in the linear order it was
+    tuned with.  It orders the tiles of a flat grid, so another ``pid_type``
+    cannot carry it, nor can an L2 grouping (``l2_groupings`` above 1), which
+    is an order of the grid of its own.  It is not in the flat search layout
+    and no decoded config gets it: on one device the order of independent
+    tiles moves no time a search could tell from noise, and what it is for
+    (tiles that live on another device) a search on one device does not see.
+    A config names it.  The groupings are read as ``normalize`` flattens them
+    (``flattened_entries``): this runs ahead of the sequences' own
+    normalization, on whatever spelling the config came in."""
+    if CUTE_MIXED_TILE_ORDER_KEY not in config:
+        return
+    value = config[CUTE_MIXED_TILE_ORDER_KEY]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_MIXED_TILE_ORDER_KEY} must be a boolean")
+        value = False
+    if value and (
+        config.get("pid_type", config_spec.allowed_pid_types[0]) != "flat"
+        or any(
+            isinstance(group, int) and not isinstance(group, bool) and group > 1
+            for group in flattened_entries(config.get("l2_groupings"))
+        )
+    ):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{CUTE_MIXED_TILE_ORDER_KEY} requires pid_type='flat' without an "
+                "L2 grouping: it orders the tiles of a flat grid"
+            )
+        value = False
+    config[CUTE_MIXED_TILE_ORDER_KEY] = value
+
+
 def reopen_load_hint_forms(
     config: dict[str, object], overrides: Mapping[str, object]
 ) -> None:
@@ -5733,6 +5771,7 @@ def normalize_knobs(
     _normalize_cute_pointer_packets(config, fix_invalid=fix_invalid)
     _normalize_cute_asm_packets(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_scan_warp_totals(config, fix_invalid=fix_invalid)
+    _normalize_cute_mixed_tile_order(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
