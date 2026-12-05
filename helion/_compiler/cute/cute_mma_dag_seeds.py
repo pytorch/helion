@@ -83,6 +83,7 @@ from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
 from .cute_mma_dag import MMA_DAG_TCGEN05
 from .cute_mma_dag import MMA_DAG_TILE_LADDER
+from .cute_mma_dag import MMA_DAG_UNROLL_KEY
 from .cute_mma_dag import MMA_DAG_V_LAG_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
@@ -194,6 +195,7 @@ class MmaDagSeed:
     occupancy: bool = False
     loads: str = MMA_DAG_LOADS_TMA
     slot_release: str = MMA_DAG_SLOT_RELEASE_BARRIER
+    unroll: int = 1
 
     @property
     def tile(self) -> Tile:
@@ -389,11 +391,14 @@ class MmaDagSeedPlanner:
         tile's one CTA per SM waits out each block's copies, and at two
         stages four warps spill.  The released ring lets each warp wait for
         its own data only, and the program's square warp grids
-        (``mma_dag_square_layout``) keep the fragments in registers.  RTX
+        (``mma_dag_square_layout``) keep the fragments in registers; its
+        ring-walking loops unroll by two (``MMA_DAG_UNROLL_KEY``) where the
+        int8 dots write one accumulator.  RTX
         5080, W4A8 linears at M = 4096 (gs 256): o 128x128 w8 s2 658 us
         (released) against 704 behind barriers and 676 at 64x128 w4 s1 (224
         registers; 754 at s2); qkv 1401 against 1541 and 1493; lm_head
-        (M = 1024) 7907 against 8828 at 64x128 w4 s1.  Four warps at one
+        (M = 1024) 7907 against 8828 at 64x128 w4 s1, and unrolled by two
+        651, 1331 and 7796.  Four warps at one
         stage: gate/up 64x64 w4 s1 1664 us (M = 1024; 220 registers) against
         3789 at s2 (254 + 224 B of stack); among equal areas 64x128 676 us
         against 128x64 769 (o).  A tail axis (``tail_root_axes``) also
@@ -454,6 +459,10 @@ class MmaDagSeedPlanner:
             return None if best is None else best[1]
 
         seeds: list[MmaDagSeed] = []
+        # The released seed unrolls its ring-walking loops by two where the
+        # int8 dots write one accumulator; two of them (a fused gate/up pair)
+        # spill when unrolled (39936 x 6656: 6688 -> 8843 us at 128x64).
+        unroll = 2 if len({d.slot for d in facts.dots if d.elem_bytes == 1}) == 1 else 1
         if facts.release_ring:
             sizes = largest(MMA_DAG_INT8_RELEASE_WARPS, 2)
             if sizes is not None:
@@ -464,6 +473,7 @@ class MmaDagSeedPlanner:
                         MMA_DAG_INT8_RELEASE_WARPS,
                         2,
                         slot_release=MMA_DAG_SLOT_RELEASE_MBARRIER,
+                        unroll=unroll,
                     )
                 )
         sizes = largest(MMA_DAG_DEFAULT_WARPS, 1)
@@ -950,6 +960,8 @@ class MmaDagSeedPlanner:
             }
             if seed.slot_release != MMA_DAG_SLOT_RELEASE_BARRIER:
                 config[MMA_DAG_SLOT_RELEASE_KEY] = seed.slot_release
+            if seed.unroll != 1:
+                config[MMA_DAG_UNROLL_KEY] = seed.unroll
             if seed.exchange != MMA_DAG_EXCHANGE_AUTO:
                 config[MMA_DAG_EXCHANGE_KEY] = seed.exchange
             if seed.persistent:

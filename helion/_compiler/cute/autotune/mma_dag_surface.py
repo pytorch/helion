@@ -91,6 +91,8 @@ from ..cute_mma_dag import MMA_DAG_STORE_ACCEPTED
 from ..cute_mma_dag import MMA_DAG_STORE_CHOICES
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
 from ..cute_mma_dag import MMA_DAG_TCGEN05
+from ..cute_mma_dag import MMA_DAG_UNROLL_CHOICES
+from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
 from ..cute_mma_dag import MMA_DAG_V_LAG_CHOICES
 from ..cute_mma_dag import MMA_DAG_V_LAG_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
@@ -599,6 +601,7 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
         config_spec.cute_mma_dag_slot_release = EnumFragment(
             choices=MMA_DAG_SLOT_RELEASE_CHOICES
         )
+    config_spec.cute_mma_dag_unroll = EnumFragment(choices=MMA_DAG_UNROLL_CHOICES)
     if facts.aux_candidates:
         config_spec.cute_mma_dag_aux = EnumFragment(choices=MMA_DAG_AUX_CHOICES)
     config_spec.cute_mma_dag_derived = EnumFragment(choices=MMA_DAG_DERIVED_CHOICES)
@@ -1622,6 +1625,7 @@ def _normalize_cute_mma_dag(
         (MMA_DAG_PASS_WARPS_KEY, config_spec.cute_mma_dag_pass_warps),
         (MMA_DAG_LOADS_KEY, config_spec.cute_mma_dag_loads),
         (MMA_DAG_SLOT_RELEASE_KEY, config_spec.cute_mma_dag_slot_release),
+        (MMA_DAG_UNROLL_KEY, config_spec.cute_mma_dag_unroll),
         (MMA_DAG_AUX_KEY, config_spec.cute_mma_dag_aux),
         (MMA_DAG_DERIVED_KEY, config_spec.cute_mma_dag_derived),
         (MMA_DAG_EPILOGUE_KEY, config_spec.cute_mma_dag_epilogue),
@@ -1795,6 +1799,7 @@ def _normalize_cute_mma_dag(
         _pin_paired_knobs(config)
         config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
         config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
+        config[MMA_DAG_UNROLL_KEY] = 1
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
         config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
         config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -1981,6 +1986,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
             config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
             config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
+            config[MMA_DAG_UNROLL_KEY] = 1
             config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
             config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -2093,6 +2099,10 @@ def _normalize_cute_mma_dag(
         or cast("int", config[MMA_DAG_STAGES_KEY]) < 2
     ):
         config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
+    # The unroll hint has a subject in the warp mode with a loop (the emitter
+    # applies it to the loops walking a ring).
+    if config[MMA_DAG_KEY] != MMA_DAG_WARP or not facts.loops:
+        config[MMA_DAG_UNROLL_KEY] = 1
     if config[MMA_DAG_KEY] == MMA_DAG_TCGEN05:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
     else:
