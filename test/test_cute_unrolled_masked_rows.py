@@ -11,7 +11,10 @@ loop, loaded and stored as packets predicated on the chunk's first index,
 its values kept in registers across the sweeps, and the threads combine with
 the cross-warp two-stage shared reduce; a tensor the normalize sweep alone
 reads (a residual) loads as packets there.  A one-warp row takes the layout
-at V > 1.  Unmasked rows keep their layouts.
+at V > 1.  Unmasked rows keep their layouts.  A row that pads nothing (its
+extent a power of two) keeps its vector lanes, whose chunks start at
+multiples of V too: their flat-index and masked loads (a cat's parts) take
+the same predicated packets.
 """
 
 from __future__ import annotations
@@ -119,6 +122,37 @@ def _cat_bn(
         mean_out[tile_c] = mean
         rstd_out[tile_c] = rstd
         y[56 * c + 224 * (r // 56) + r % 56] = (d * rstd.reshape([tile_c, 1])).to(
+            y.dtype
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _cat_bn_pow2(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    mean_out: torch.Tensor,
+    rstd_out: torch.Tensor,
+    y: torch.Tensor,
+) -> None:
+    # _cat_bn over a row that pads nothing: 16 images of 64 pixels per
+    # channel, 1024 elements, which the row's vector lanes hold whole (one
+    # chunk per thread or several), as an unrolled masked row holds its
+    # padded chunks.
+    for tile_c in hl.tile(4):
+        rdim = hl.zeros([tile_c, 1024]).size(1)
+        r = hl.arange(rdim)
+        c = tile_c.index.reshape([tile_c, 1])
+        in_a = c < 2
+        va = hl.load(a, [64 * c + 128 * (r // 64) + r % 64], extra_mask=in_a)
+        vb = hl.load(b, [64 * (c - 2) + 128 * (r // 64) + r % 64], extra_mask=c >= 2)
+        v = torch.where(in_a, va.to(torch.float32), vb.to(torch.float32))
+        mean = torch.sum(v, -1) / 1024.0
+        d = v - mean.reshape([tile_c, 1])
+        var = torch.sum(d * d, -1) / 1024.0
+        rstd = torch.rsqrt(var + 1e-5)
+        mean_out[tile_c] = mean
+        rstd_out[tile_c] = rstd
+        y[64 * c + 256 * (r // 64) + r % 64] = (d * rstd.reshape([tile_c, 1])).to(
             y.dtype
         )
 
@@ -269,6 +303,15 @@ def _cat_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
     return (*parts, *stats, y)
 
 
+def _cat_pow2_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    parts = [
+        torch.randn(16 * 2 * 64, device=device).to(torch.bfloat16) for _ in range(2)
+    ]
+    stats = [torch.empty(_C, device=device) for _ in range(2)]
+    y = torch.empty(16 * _C * 64, device=device, dtype=torch.bfloat16)
+    return (*parts, *stats, y)
+
+
 def _config(threads: int, vec: int, **extra: object) -> dict[str, object]:
     return {
         "block_sizes": [1],
@@ -376,6 +419,38 @@ def test_the_parts_of_a_cat_load_under_their_channel_range() -> None:
         loads = _lines(code, f"_cute_load_v16b_if({part}.iterator")
         assert len(loads) == 2, code
         assert all(test in load for load in loads), loads
+
+
+@pytest.mark.parametrize("threads", [128, 64])
+def test_the_parts_of_a_cat_load_as_packets_on_a_power_of_two_row(threads: int) -> None:
+    # A row that pads nothing takes no unrolled masked layout: its vector
+    # lanes (128 threads hold one 8-wide chunk each; on 64 the thread
+    # budget leaves several) read each part's flat index r // 64, r % 64 as
+    # an unrolled masked row reads its chunks.  Each packet loads predicated
+    # on its part's channel range, and no element of a part is a scalar load,
+    # where every one was before:
+    #     load_4 = (a.iterator + cutlass.Int32(cutlass.Int32(v_11))
+    #         * cutlass.Int32(a.layout.stride[0])).load()
+    #         if v_1 and cutlass.Int32(v_11) < 2048 else cutlass.BFloat16(0)
+    code = _code(_cat_bn_pow2, _cat_pow2_args(), _config(threads, 8))
+    for part, test in (
+        ("a", "operator.lt(indices_0, 2)"),
+        ("b", "operator.ge(indices_0, 2)"),
+    ):
+        loads = _lines(code, f"_cute_load_v16b_if({part}.iterator")
+        assert loads, code
+        assert all(test in load for load in loads), loads
+        assert not [
+            line for line in _lines(code, f"({part}.iterator") if ".load() if" in line
+        ], code
+    # The normalize sweep reads those packets' lanes as registers, and its
+    # unmasked flat store is a packet flush of the branch-local vectorizer
+    # (_persistent_branch_store_values, _cute_store_u16_vec) rather than one
+    # 2-byte store per element.
+    assert _lines(code, "_cute_store_u16_vec(y.iterator"), code
+    assert not [line for line in _lines(code, "(y.iterator + ") if ".store(" in line], (
+        code
+    )
 
 
 def test_scalar_lanes_of_a_padded_row_unroll_on_several_warps() -> None:
@@ -1060,6 +1135,32 @@ def test_unrolled_rows_match_eager_and_repeat_bitwise(config: dict) -> None:
     ):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(y.float(), expected[4].float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+@pytest.mark.parametrize("threads", [128, 64])
+def test_a_power_of_two_cat_row_matches_eager_and_repeats_bitwise(threads: int) -> None:
+    torch.manual_seed(0)
+    args = _cat_pow2_args(DEVICE)
+    x = torch.cat([part.float().view(16, 2, 64) for part in args[:2]], 1)
+    rows = x.permute(1, 0, 2).reshape(_C, 1024)
+    mean = rows.mean(-1)
+    rstd = torch.rsqrt(rows.var(-1, unbiased=False) + 1e-5)
+    y = ((rows - mean[:, None]) * rstd[:, None]).to(torch.bfloat16)
+    bound = _cat_bn_pow2.bind(args)
+    compiled = bound.compile_config(_normalized(bound, _config(threads, 8)))
+    results = []
+    for _ in range(2):
+        trial = [a.clone() for a in args]
+        compiled(*trial)
+        results.append(trial)
+    assert all(starmap(torch.equal, zip(results[0], results[1], strict=True)))
+    trial = results[0]
+    torch.testing.assert_close(trial[2], mean, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(trial[3], rstd, rtol=1e-5, atol=1e-5)
+    got = trial[4].float().view(16, _C, 64).permute(1, 0, 2).reshape(_C, 1024)
+    torch.testing.assert_close(got, y.float(), rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.cuda
