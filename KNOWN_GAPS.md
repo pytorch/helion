@@ -4091,6 +4091,29 @@ these labelled lines.
   review round: it is a project of its own.
 - Pinned by: none.
 
+## autotune-copies-split-storages-over-one-allocation
+
+- Area: the autotuner's copies of a kernel's arguments (`_clone_args` in
+  `helion/autotuner/kernel_args.py`), every backend.
+- What is wrong: the copies find aliases by storage object, not by the
+  memory behind it. `y = torch.from_dlpack(x)` over a contiguous `x` is
+  another storage object over the same bytes. `_clone_args((x, y), None,
+  idx_to_clone=(0,))` copies `x` alone and returns `y` itself, so a write
+  to the first result does not show through the second, and a write to
+  the second writes the caller's `x`; selecting both gives two unrelated
+  copies. Measured on CPU and on MPS (an M4 Pro); CUDA runs the CPU's
+  code.
+- Since: on `main` when the entry was added; reproduced at `8b8c8618a`.
+- Why deferred: the copies would have to group arguments by the byte
+  ranges their storages cover, not by storage or pointer (on CPU,
+  `torch.from_dlpack(x[1:])` gets a storage that starts 4 bytes into
+  `x`'s, and fake tensors have no pointer), then copy each group once and
+  rebuild every view over the copy, since `deepcopy` memoizes by storage
+  object, while subclasses and other special tensors need its hooks. That
+  redesigns how every backend's autotune copies its arguments, and judging
+  it on CUDA takes hardware of its own.
+- Pinned by: none.
+
 ## cute-unmasked-unsigned-stack-load-reads-signed
 
 - Area: CuTe, a load through a stack tensor (`hl.stacktensor_like`) of

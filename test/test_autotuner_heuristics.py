@@ -27,6 +27,7 @@ from test._cute_kernels import cute_matmul_mma
 from test._cute_kernels import fresh
 
 import helion
+from helion import exc
 from helion._argument_device import _ArgumentDeviceResolver as _DeviceResolver
 from helion._compiler.autotuner_heuristics import HEURISTICS_BY_BACKEND
 from helion._compiler.autotuner_heuristics import _registered_backend
@@ -1236,6 +1237,67 @@ class TestAutotunerHeuristic(TestCase):
                     provider.kernel.compile_config.call_args_list,
                     [call(config, allow_print=False) for config in compiled],
                 )
+
+    @staticmethod
+    def _add_refusing_promoted_default(
+        error: Exception,
+    ) -> tuple[Any, tuple[torch.Tensor, torch.Tensor], helion.Config]:
+        """An untuned ``add`` whose promoted default fails to compile with
+        ``error``; returns the bound kernel, its arguments and the autotuning
+        reference config."""
+
+        @helion.kernel(autotune_effort="none")
+        def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(a)
+            for tile in hl.tile(out.size()):
+                out[tile] = a[tile] + b[tile]
+            return out
+
+        args = (torch.randn([1024], device=DEVICE), torch.randn([1024], device=DEVICE))
+        bound = add.bind(args)
+        reference = bound.config_spec.autotune_reference_config()
+        block = reference.block_sizes[0]
+        bound.config_spec.compiler_default_config = helion.Config(
+            block_sizes=[block * 2 if block < 512 else 64]
+        )
+        promoted = bound._unsearched_default_config()
+        assert promoted.block_sizes != reference.block_sizes
+        compile_config = bound.compile_config
+
+        def refuse_promoted(config: helion.Config, **kwargs: object) -> object:
+            if config.block_sizes == promoted.block_sizes:
+                raise error
+            return compile_config(config, **kwargs)  # pyrefly: ignore[bad-argument-type]
+
+        bound.compile_config = refuse_promoted  # pyrefly: ignore[bad-assignment]
+        return bound, args, reference
+
+    @skipIfRefEager("Ref eager mode compiles no config")
+    def test_refused_promoted_default_falls_back_to_reference(self) -> None:
+        bound, args, reference = self._add_refusing_promoted_default(
+            exc.BackendUnsupported("test", "layout")
+        )
+        backend = type(bound.env.backend)
+        with patch.object(backend, "falls_back_from_refused_default", True):
+            torch.testing.assert_close(bound(*args), args[0] + args[1])
+        self.assertEqual(bound._config.block_sizes, reference.block_sizes)
+
+    @skipIfRefEager("Ref eager mode compiles no config")
+    def test_promoted_default_errors_raise_without_fallback(self) -> None:
+        # Backends do not opt in by default.
+        bound, args, _ = self._add_refusing_promoted_default(
+            exc.BackendUnsupported("test", "layout")
+        )
+        with self.assertRaises(exc.BackendUnsupported):
+            bound(*args)
+        # An error other than a refusal raises on an opted-in backend too.
+        bound, args, _ = self._add_refusing_promoted_default(RuntimeError("bug"))
+        backend = type(bound.env.backend)
+        with (
+            patch.object(backend, "falls_back_from_refused_default", True),
+            self.assertRaisesRegex(RuntimeError, "bug"),
+        ):
+            bound(*args)
 
     def test_should_promote_gate(self) -> None:
         # should_promote() gates a seed's PROMOTION (becoming the autotune-off
