@@ -6938,6 +6938,9 @@ def _inband_failure(
         and store.dtype.itemsize <= 4
         and store.dtype is not torch.bool
         and not store.dtype.is_complex
+        # Places in the buffer compare only for known ones (a scatter's region
+        # is the whole buffer whatever its store's layout).
+        and all(access.layout_is_symbolically_exact for access in accesses)
         and all(
             (
                 (load.tensor_shape, load.tensor_strides, load.storage_offset) == layout
@@ -7706,6 +7709,7 @@ def _tagged_failure(
         and all(
             (load.tensor_shape, load.tensor_strides, load.storage_offset) == layout
             and load.dtype == dtype
+            and load.layout_is_symbolically_exact
             for load in [*loads, *stores]
         )
     ):

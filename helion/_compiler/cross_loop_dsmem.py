@@ -542,6 +542,9 @@ def _static_refusal(
         return "not 32-bit elements"
     if any(access.has_explicit_mask for access in accesses):
         return "a masked access"
+    if not all(access.layout_is_symbolically_exact for access in accesses):
+        # Such as an argument another overlaps at run time: the call places it.
+        return "a tensor whose place in its allocation is unknown"
     return None
 
 

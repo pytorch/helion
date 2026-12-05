@@ -1401,12 +1401,11 @@ class DeviceFunction:
         orders: those this kernel both writes and reaches through a TMA
         descriptor.  Every other access is generic, or never conflicts with
         a write, so such a sync orders no cross-proxy pair.  Unknown keeps
-        every fence: a store through a stack tensor's device pointers, a
-        written or TMA-accessed tensor behind an ambiguous SSA join, or
-        run-time overlapping arguments
-        (``CompileEnvironment.input_storage_aliases``) one of which is
-        TMA-accessed and one written.  Descriptors exist only once every root
-        is emitted, hence this late pass."""
+        every fence: a store through a stack tensor's device pointers, or a
+        written or TMA-accessed tensor behind an ambiguous SSA join.  (Tensor
+        arguments that overlap at run time are one allocation,
+        ``_allocation``.)  Descriptors exist only once every root is emitted,
+        hence this late pass."""
         if not self.uses_async_proxy_global:
             return
         from .cross_loop_codegen import _allocation
@@ -1422,19 +1421,6 @@ class DeviceFunction:
             return  # an ambiguous SSA join: unknown allocation
         written_ids = {_allocation(t) for t in written}
         described_ids = {_allocation(t) for t in described}
-        # Arguments that overlap at run time have distinct fake storages; the
-        # scheduler orders no pair across them.  A group with a TMA-accessed
-        # member and a written member may hold a cross-proxy conflict that
-        # only an unrelated sync's fence orders: keep every fence then.
-        # (Read-only groups, such as two views of one weight, hold none.)
-        aliases = CompileEnvironment.current().input_storage_aliases
-        overlapping = {*aliases, *aliases.values()}
-
-        def groups(ids: set[int]) -> set[int]:
-            return {aliases.get(a, a) for a in ids & overlapping}
-
-        if groups(described_ids) & groups(written_ids):
-            return
         proxied = described_ids & written_ids
         scoped: set[str] = set()
         kept: set[str] = set()

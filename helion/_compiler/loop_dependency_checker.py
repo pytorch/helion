@@ -65,7 +65,6 @@ def emit_intra_loop_raw_barrier(
     if state.fx_node is not None and state.fx_node.meta.get(
         INTRA_LOOP_RAW_BARRIER_META
     ):
-        from .compile_environment import CompileEnvironment
         from .cross_loop_codegen import _allocation
         from .cross_loop_codegen import _covering
 
@@ -83,17 +82,11 @@ def emit_intra_loop_raw_barrier(
             *state.fx_node.meta[INTRA_LOOP_RAW_BARRIER_COMPLETES_META],
         )
         tensors = [tensor for tensor in ordered if tensor is not None]
-        overlapped = set(CompileEnvironment.current().input_storage_aliases.values())
         # Its fence orders reads of the access's tensor, of what it flushes
         # and of what it completes alone: a ring partition reading none of
         # that drops the fence (and the loop it would replay for it).  Not
-        # after an access through device pointers (None), nor where an
-        # argument others overlap at run time stands for their storage
-        # (``CompileEnvironment.input_storage_aliases``), whose allocations
-        # differ.
-        if len(tensors) == len(ordered) and not any(
-            _storage_id(tensor) in overlapped for tensor in tensors
-        ):
+        # after an access through device pointers (None).
+        if len(tensors) == len(ordered):
             statements = _covering(
                 state.device_function,
                 statements,

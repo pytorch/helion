@@ -2956,8 +2956,8 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         self.assertFalse(
             [line for line in separate if "fence.proxy.async.global" in line]
         )
-        # Passed as out too, x is TMA-read and written through two arguments
-        # whose overlap no dependency names: every fence stays.
+        # Passed as out too, x is one allocation with out, TMA-read and
+        # written: the drains, which order it, keep their fences.
         y = x.clone()
         overlapping, out = drains(y, y)
         torch.testing.assert_close(out, x * 2 + 1)

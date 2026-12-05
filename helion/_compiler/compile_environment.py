@@ -978,7 +978,8 @@ class CompileEnvironment:
         self._binds_outer_trace_inputs = False
         # With ``Backend.orders_overlapping_inputs``: the fake storage id of
         # each tensor argument that overlaps an earlier one at runtime, mapped
-        # to that one's, for the barrier walks (``_storage_ids``).
+        # to that one's, for the barrier walks (``_storage_ids``) and the tile
+        # dependencies (one allocation, ``DeviceIRAnalysis.tile_accesses``).
         self.input_storage_aliases: dict[int, int] = {}
         # Host integer helpers such as cdiv/next_power_of_2 deliberately return
         # unbacked SymInts during tracing. Preserve the config expression beside
