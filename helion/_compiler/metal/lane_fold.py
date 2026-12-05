@@ -387,9 +387,11 @@ def tl_store(node: ast.AST) -> ast.Call | None:
 
 
 def is_store(node: ast.AST) -> TypeGuard[ast.Call]:
-    """Whether ``node`` is a ``tl.store(ptr, value, mask)`` (:func:`tl_store`),
-    the body's only device-memory write (Metal lowers no atomics).  Codegen
-    always passes all three arguments positionally."""
+    """Whether ``node`` is a ``tl.store(ptr, value, mask)`` (:func:`tl_store`).
+
+    Codegen always passes all three arguments positionally. Atomic RMWs
+    use their own marker (``msl_expr.ATOMIC_ADD``).
+    """
     return tl_store(node) is not None
 
 
