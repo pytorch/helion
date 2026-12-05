@@ -1341,11 +1341,6 @@ class TileIRBackend(TritonBackend):
         # pass pipeline does not legalize.
         return False
 
-    @property
-    def orders_overlapping_inputs(self) -> bool:
-        # No barrier walk runs here.
-        return False
-
     def supports_intra_loop_barriers(self, *, in_divergent_control_flow: bool) -> bool:
         return False
 

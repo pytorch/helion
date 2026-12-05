@@ -8097,3 +8097,33 @@ these labelled lines.
   process runs one search at a time, or which of the above the autotuner
   does, is a rule for searches as a whole and the user's decision.
 - Pinned by: none.
+
+## overlapping-arguments-on-identity-keyed-backends
+
+- Area: CuTe, Pallas and Metal with `static_shapes=True`: tensor arguments
+  that overlap at run time.
+- What is wrong: these backends bind arguments by tensor identity and
+  record no overlap (`Backend.orders_overlapping_inputs` is False), so each
+  argument is its own allocation for the barrier walks and the tile
+  dependencies. A root that writes `a` and a later root that reads an
+  overlapping `b` get no ordering:
+
+      for tile in hl.tile(n): a[tile] = a[tile] + 1
+      for tile in hl.tile(n): out[tile] = b[tile]
+      k(t, t); k(t[:n], t[n // 2 :][:n])
+
+  The Metal CPU code generation of `k(t, t)` runs both roots in one launch
+  over shared program ids with no ordering. CuTe and Pallas take the same
+  identity-keyed binding (not run: the machine had CuTe DSL 4.8.0 and no
+  JAX). Triton, Gluon and TileIR key by overlap: they order such calls or
+  raise `LoopDependencyError`. Before they did, Triton was wrong on every
+  GB300 run.
+- Since: on `main` when added. "Tensor arguments that overlap at run time
+  are one allocation" fixed Triton and Gluon; the commit that adds this
+  entry covers TileIR.
+- Why deferred: it needs the overlap key (`_overlap_aliases`) and
+  `input_storage_aliases` on these backends, which changes their bindings,
+  barrier walks and lane-loop rename groups
+  (`tile_strategy._current_rename_groups`). Judging CuTe needs runs with
+  CuTe DSL 4.8.1 or later.
+- Pinned by: none.
