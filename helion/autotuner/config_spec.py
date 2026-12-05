@@ -1706,6 +1706,9 @@ class ConfigSpec:
         # CTA's spare warp.
         self.cute_mma_dag_partition_look: EnumFragment | None = None
         self.cute_mma_dag_loads: EnumFragment | None = None
+        # How the warp mode's TMA ring hands slots back
+        # (``cute_mma_dag_slot_release``: barrier / mbarrier).
+        self.cute_mma_dag_slot_release: EnumFragment | None = None
         self.cute_mma_dag_aux: EnumFragment | None = None
         # How a dot operand that is a pointwise chain over loaded tiles
         # reaches its tile (``cute_mma_dag_derived``: the exchange of a

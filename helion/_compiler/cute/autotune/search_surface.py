@@ -81,6 +81,7 @@ from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
@@ -7611,6 +7612,9 @@ def cute_flat_fields(
         if look_fragment is not None:
             fields[MMA_DAG_PARTITION_LOOK_KEY] = look_fragment
         fields[MMA_DAG_LOADS_KEY] = loads_fragment
+        slot_release_fragment = config_spec.cute_mma_dag_slot_release
+        if slot_release_fragment is not None:
+            fields[MMA_DAG_SLOT_RELEASE_KEY] = slot_release_fragment
         # (Locals: the type checker's attribute narrowing does not
         # reach this far into the function.)
         aux_fragment = config_spec.cute_mma_dag_aux

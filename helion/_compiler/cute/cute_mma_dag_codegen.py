@@ -70,6 +70,7 @@ from .cute_mma_dag import AXIS_LOOP
 from .cute_mma_dag import AXIS_RDIM
 from .cute_mma_dag import MMA_DAG_HINTED_CP_ASYNC_CHECK
 from .cute_mma_dag import MMA_DAG_LOADS_TMA
+from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_MBARRIER
 from .cute_mma_dag import MMA_DAG_TCGEN05
 from .cute_mma_dag import MMA_DAG_WARP
 from .cute_mma_dag import REGISTER_ROUTES
@@ -336,6 +337,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         # iteration during this one's epilogue (see ``early_prologues``).
         self.early_prologues = plan.early_prologues()
         self.early_issued: set[int] = set()
+        # Outer loops whose nested ring refill waits on the slot's ``empty``
+        # mbarrier at the end of their iteration (``deferred_refill``).
+        self.deferred_refills: dict[int, int] = {}
+        self.slot_release_memo: dict[int, bool] = {}
         self.evaluator = _Evaluator(self)
         program = self.program
         self.sync = "cute.arch.barrier()" if plan.warps > 1 else "cute.arch.sync_warp()"
@@ -1060,6 +1065,73 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         re-entries: slot and barrier phase follow it)."""
         return f"md_cnt{loop}"
 
+    def slot_release_ring(self, index: int) -> bool:
+        """Whether loop ``index``'s TMA ring hands its slots back through
+        per-slot ``empty`` mbarriers (``MMA_DAG_SLOT_RELEASE_MBARRIER``): an
+        innermost loop of a fixed bound whose ring holds TMA tiles alone and
+        whose iteration writes no shared tile of its own (no operand pass,
+        derived pass, exchange tile, side tile or staged snapshot), so the
+        iteration barrier protects nothing but the slot the refill rewrites.
+        Every warp then arrives on the slot's barrier after its reads, and
+        the refill's issuing warp waits for the slot's arrivals instead."""
+        memo = self.slot_release_memo.get(index)
+        if memo is not None:
+            return memo
+        plan = self.plan
+        result = (
+            plan.slot_release == MMA_DAG_SLOT_RELEASE_MBARRIER
+            and plan.stages > 1
+            and index in self.tma_tx
+        )
+        if result:
+            loop = self.program.loops[index]
+            ring = self.ring_items(index)
+            result = (
+                loop.innermost
+                and loop.tile_end is None
+                and bool(ring)
+                and all(
+                    not tile.is_raw and (tile.name, load.node) in self.tma_tiles
+                    for tile, load, _pos in ring
+                )
+                and index not in plan.aux_rings
+                and not plan.ring_pairs(
+                    index, (ROUTE_SYNC, ROUTE_INPLACE, ROUTE_CONVERT)
+                )
+                and not plan.derived_pairs(index)
+                and not any(store.loop == index for store in plan.staged_stores)
+                and not any(
+                    plan.route(dot, operand) == ROUTE_EXCHANGE
+                    for dot in self.program.dots
+                    if dot.loop == index
+                    for operand in (dot.a, dot.b)
+                )
+            )
+        self.slot_release_memo[index] = result
+        return result
+
+    def release_issuer(self, count: str) -> str:
+        """The thread that refills a released slot when the ring's running
+        count is ``count``: lane 0 of a different warp each iteration (the
+        wait for the slot's arrivals stalls that warp alone).  The count is
+        non-negative, unlike a loop index whose bounds may be."""
+        return f"md_warp == {count} % {self.plan.warps} and md_lane == 0"
+
+    def release_wait(self, index: int, slot: str, count: str) -> str:
+        """The wait for every warp's arrival on slot ``slot`` of loop
+        ``index``'s ring after its use at running count ``count - 1``: the
+        phase of that use is its ordinal among the slot's uses, ``(count -
+        1) // stages``, taken as ``(count + 2 * stages - 1) // stages`` (the
+        same parity) so the dividend stays non-negative.  A slot no
+        iteration read yet waits for the parity-1 phase, which a fresh
+        mbarrier reports complete; a wide loop's count wraps modulo ``2 *
+        stages``, which keeps every parity."""
+        stages = self.plan.stages
+        return (
+            f"{_TC}.mbar_wait(md_empty{index} + ({slot}), "
+            f"(({count} + {2 * stages - 1}) // {stages}) & 1)"
+        )
+
     def ring_items(self, loop: int) -> list[tuple[_Tile, Access, int]]:
         """The ring tiles of loop ``loop`` in issue order: the operands'
         source tiles (raw tiles of converted operands) and the derived
@@ -1080,12 +1152,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         values: dict[int, str],
         stage: str,
         raw_stage: str = "0",
+        issuer: str = "md_tidx == 0",
+        before: tuple[str, ...] = (),
     ) -> None:
         """cp.async the tiles of the iteration at ``values`` into ring slot
         ``stage`` (raw source tiles into ``raw_stage``; no commit); the TMA
-        ring's tiles go out as one bulk tensor copy each from thread 0, which
-        first fences the slot's generic-proxy reads and pass writes and
-        expects the stage's bytes on the slot's barrier."""
+        ring's tiles go out as one bulk tensor copy each from ``issuer``
+        (thread 0), which first runs ``before`` (a released slot's wait),
+        fences the slot's generic-proxy reads and pass writes and expects the
+        stage's bytes on the slot's barrier."""
         tma = [item for item in items if (item[0].name, item[1].node) in self.tma_tiles]
         # The issued iteration's loop values: a ragged loop axis' bound
         # checks read its base at them (``in_bounds``), not the base of the
@@ -1105,7 +1180,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             return
         loop = self.tma_tiles[(tma[0][0].name, tma[0][1].node)][1]
         barrier = f"md_full{loop} + ({stage})"
-        with self.nest("if md_tidx == 0:"):
+        with self.nest(f"if {issuer}:"):
+            for line in before:
+                self.emit(line)
             self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
             self.emit(
                 f"{_TC}.prims.mbarrier_arrive_expect_tx({barrier}, {self.tma_tx[loop]})"
@@ -2812,6 +2889,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 self.emit(
                     f"md_full{loop} = cute.arch.alloc_smem(cutlass.Int64, {self.plan.stages}, alignment=8)"
                 )
+                if self.slot_release_ring(loop):
+                    self.emit(
+                        f"md_empty{loop} = cute.arch.alloc_smem(cutlass.Int64, {self.plan.stages}, alignment=8)"
+                    )
                 self.define(self.tma_count(loop), "cutlass.Int32(0)")
             if self.tma_tx:
                 with self.nest("if md_tidx == 0:"):
@@ -2820,6 +2901,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                             self.emit(
                                 f"{_TC}.prims.mbarrier_init(md_full{loop} + {stage}, 1)"
                             )
+                            if self.slot_release_ring(loop):
+                                # One arrival per warp releases the slot.
+                                self.emit(
+                                    f"{_TC}.prims.mbarrier_init(md_empty{loop} + {stage}, "
+                                    f"{self.plan.warps})"
+                                )
                     self.emit(f"{_TC}.prims.fence_mbarrier_init()")
                     self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
                 self.emit(self.sync)
@@ -3319,7 +3406,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         return stages
 
     def emit_ring_prologue(
-        self, loop: Loop, outer: dict[int, str], slot_offset: int = 0
+        self,
+        loop: Loop,
+        outer: dict[int, str],
+        slot_offset: int = 0,
+        issuer: str = "md_tidx == 0",
+        before: tuple[str, ...] = (),
     ) -> None:
         """Prologue of ``loop``'s operand ring at the enclosing loops' values
         ``outer``: the first ``stages - 1`` iterations' tiles, one commit
@@ -3343,12 +3435,20 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 if tma
                 else str(ahead)
             )
+            # (``issuer`` / ``before``: a released slot's refill, see
+            # ``emit_deferred_refill``; it issues one iteration.)
+            first_issuer = issuer if ahead == 0 else "md_tidx == 0"
+            first_before = before if ahead == 0 else ()
             if trip_static is not None and ahead < trip_static:
-                self.emit_issue(ring, values, slot, str(ahead))
+                self.emit_issue(
+                    ring, values, slot, str(ahead), first_issuer, first_before
+                )
                 self.aux_anchor(loop.index, values, slot)
             elif trip_static is None:
                 with self.nest(f"if {value} < {end}:"):
-                    self.emit_issue(ring, values, slot, str(ahead))
+                    self.emit_issue(
+                        ring, values, slot, str(ahead), first_issuer, first_before
+                    )
                     self.aux_anchor(loop.index, values, slot)
             if ahead == 0:
                 self.emit_aux_shared_ahead(loop, outer, 0)
@@ -3366,6 +3466,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             return
         self.early_issued.add(region)
         loop = self.program.loops[region]
+        if self.release_outer(loop, nested):
+            # Refilled at the end of the iteration, behind the slot's
+            # ``empty`` mbarrier (``emit_deferred_refill``).
+            self.deferred_refills[region] = nested
+            return
         _begin, end, _trip = self.loop_bounds(loop)
         var = self.loop_index_var(region)
         if not self.lines or self.lines[-1].strip() != self.sync:
@@ -3383,6 +3488,54 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         # The nested loop's body is rendered (its aux sites and slots are
         # known), so this prologue's aux copies go in now: the loop's own
         # fill ran at the end of its ``emit_loop``, before this point.
+        self.fill_aux_anchors(nested)
+
+    def release_outer(self, loop: Loop, nested: int) -> bool:
+        """Whether outer loop ``loop`` refills its nested ring (``nested``,
+        released by mbarriers) at the end of each iteration and runs without
+        its trailing barrier: the nested ring spans the outer iterations
+        (``outer_lookahead`` is the ring depth) and the outer iteration's own
+        steps write no shared memory -- no dot, scan or staged tile or
+        snapshot of its own, the nested loop its only loop."""
+        inner = self.program.loops[nested]
+        if not self.slot_release_ring(nested):
+            return False
+        if self.outer_lookahead(inner) != self.plan.stages:
+            return False
+        if any(isinstance(step, (Dot, Scan)) for step in loop.steps):
+            return False
+        if sum(isinstance(step, Loop) for step in loop.steps) != 1:
+            return False
+        if any(store.loop == loop.index for store in self.plan.staged_stores):
+            return False
+        # Every route's staged tile is rewritten per outer iteration (a
+        # ``sync`` one by its pass in ``settle``), behind no other barrier.
+        return not self.plan.staged_operands(loop.index)
+
+    def emit_deferred_refill(self, loop: Loop) -> None:
+        """The end of outer iteration ``var`` with a released nested ring:
+        the slot iteration ``var``'s nested trip read takes iteration ``var +
+        stages``'s tiles once every warp arrived on it (behind the
+        iteration's epilogue: the warps' skew is absorbed there)."""
+        nested = self.deferred_refills.pop(loop.index)
+        inner = self.program.loops[nested]
+        _begin, end, _trip = self.loop_bounds(loop)
+        var = self.loop_index_var(loop.index)
+        ahead = self.outer_lookahead(inner)
+        count = self.tma_count(nested)
+        stages = self.plan.stages
+        # The running count passed iteration ``var``'s trip: its slot is
+        # ``(count - 1) % stages``, the slot the ring prologue's
+        # ``slot_offset = ahead - 1`` names.
+        wait = self.release_wait(nested, f"({count} + {ahead - 1}) % {stages}", count)
+        with self.nest(f"if {var} + {ahead} < {end}:"):
+            self.emit_ring_prologue(
+                inner,
+                {**self.values, loop.index: f"({var} + {ahead})"},
+                slot_offset=ahead - 1,
+                issuer=self.release_issuer(count),
+                before=(wait,),
+            )
         self.fill_aux_anchors(nested)
 
     def enter_iteration(self, loop: Loop) -> None:
@@ -3418,7 +3571,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         # iteration's values here (``prefetch_level``).
         _begin, end, _trip = self.loop_bounds(loop)
         self.emit_prefetch_refills(loop, self.loop_index_var(loop.index), end)
-        self.emit(self.sync)
+        if loop.index in self.deferred_refills:
+            # Nothing else of the iteration is in shared memory: the nested
+            # ring's slot is protected by its mbarriers (``release_outer``).
+            self.emit_deferred_refill(loop)
+        else:
+            self.emit(self.sync)
 
     def emit_iteration(
         self,
@@ -3560,7 +3718,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
             with self.nest("if md_tidx == 0:"):
                 self.emit(f"{_TC}.prims.cp_async_bulk_wait_group(0, read=True)")
-        self.emit(self.sync)
+        released = ring and self.slot_release_ring(index)
+        if not released:
+            # (A released ring's slot waits on its ``empty`` mbarrier: no
+            # lane needs the others here.)
+            self.emit(self.sync)
         # Every lane's aux copies of this stage are landed and published
         # (the next iteration's side tile with them).
         self.aux_synced = True
@@ -3579,6 +3741,17 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             # is the slot read one iteration ago); an iteration past the end
             # commits an empty group so the wait depth stays uniform.
             ahead = stages - 1
+            issuer = "md_tidx == 0"
+            before: tuple[str, ...] = ()
+            if released:
+                # The slot read one iteration ago (running count ``count -
+                # 1``) once every warp arrived on it; the ring's first
+                # refill takes a slot no iteration read, whose wait passes.
+                count = self.tma_count(index)
+                issuer = self.release_issuer(count)
+                before = (
+                    self.release_wait(index, f"({stage} + {ahead}) % {stages}", count),
+                )
             with self.nest(f"if {var} + {ahead} < {end}:"):
                 # Iteration ``var + ahead``'s raw slot is this iteration's
                 # (``ahead`` is the raw ring's depth), consumed above.
@@ -3587,6 +3760,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     {**self.values, index: f"({var} + {ahead})"},
                     f"({stage} + {ahead}) % {stages}",
                     self.raw_stages[index],
+                    issuer,
+                    before,
                 )
                 # The refill's aux copies are emitted here, so a site met
                 # later in the body could not be refilled: allocation closes.
@@ -3676,6 +3851,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         self.emit_prefetch_refills(loop, var, end)
         self.emit_carry_copies(loop)
         self.ring_ready.discard(index)
+        if released:
+            # This warp's reads of the slot are issued (the MMAs consumed the
+            # fragments they loaded): one arrival per warp releases it.
+            with self.nest("if md_lane == 0:"):
+                self.emit(f"{_TC}.prims.mbarrier_arrive(md_empty{index} + ({stage}))")
         if not (ring and stages > 1):
             # Every lane finished reading the slot the next iteration refills.
             self.emit(self.sync)
