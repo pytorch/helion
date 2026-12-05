@@ -13,12 +13,14 @@ import random
 import re
 import subprocess
 import sys
+import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 from unittest.mock import patch
 
 import pytest
+import sympy
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -33,6 +35,10 @@ from helion._compiler.cute.autotune.config_keys import CUTE_GDN_RECURRENCE_STAGE
 from helion._compiler.cute.autotune.config_keys import (
     CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY,
 )
+from helion._compiler.cute.cute_mma_dag import AXIS_LOOP
+from helion._compiler.cute.cute_mma_dag import Axis
+from helion._compiler.cute.cute_mma_dag import _fold_tile_loop_bounds
+from helion._compiler.cute.cute_mma_dag import _NotMine
 from helion._compiler.cute.gdn_recurrence_geometry import GDN_ADMITTED_BLOCK_V
 from helion._compiler.cute.gdn_recurrence_geometry import GDN_MMA_M
 from helion._compiler.cute.gdn_recurrence_geometry import gdn_acc_load_cols
@@ -2367,6 +2373,30 @@ def test_mma_dag_declines_a_ragged_chunk_loop() -> None:
         bound = cast("Any", _bind(chunk=64, shape={**_SMALL_SHAPE, "seqlen": 200}))
         assert bound.config_spec.cute_mma_dag is None
         assert bound.config_spec.cute_gdn_recurrence_stages is not None
+
+
+@pytest.mark.cpu_only
+def test_mma_dag_tile_bound_fold_counts_a_ragged_last_trip() -> None:
+    """``min(tile.begin + 64, 200)`` over a 64-wide loop on 200 positions:
+    the last trip (index 3, begin 192) takes the extent, so no branch wins
+    and the fold declines; at 256 the first branch wins every trip."""
+    index = sympy.Symbol("tile_id", integer=True, nonnegative=True)
+    expr = sympy.Min(64 * index + 64, sympy.Symbol("n"))
+
+    def fold(extent: int) -> sympy.Expr:
+        axis = Axis(index=0, block_id=0, kind=AXIS_LOOP, extent=extent, loop=0, size=64)
+        matcher = cast(
+            "Any", types.SimpleNamespace(loop_symbols={0: index}, axis_list=[axis])
+        )
+        return _fold_tile_loop_bounds(
+            cast("sympy.Expr", expr.xreplace({sympy.Symbol("n"): extent})),
+            matcher,
+            [0],
+        )
+
+    assert fold(256) == 64 * index + 64
+    with pytest.raises(_NotMine):
+        fold(200)
 
 
 def test_mma_dag_declines_a_non_affine_min_over_the_chunk_index() -> None:

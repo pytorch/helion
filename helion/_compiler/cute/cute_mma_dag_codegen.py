@@ -99,6 +99,8 @@ from .cute_mma_dag import _is_call
 from .cute_mma_dag import _storage
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import frag_word_blocks
+from .cute_mma_dag import mma_dag_int_slots
+from .cute_mma_dag import swar_byte_ops
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import _TC
 from .cute_mma_dag_emitter_base import _TMA_SWIZZLE
@@ -141,6 +143,10 @@ _TC_PREAMBLE = f"import helion._compiler.cute._mma_dag_tcgen05_runtime as {_TC}\
 # The launcher's wrapper plan that names the program's tensor arguments so
 # a launch can refuse arguments that alias (see ``mma_dag_alias_plan``).
 ALIAS_KIND = "helion_mma_dag_alias"
+# The largest operand buffer the warp mode declares as a static shared array
+# (``_RUNTIME.alloc_smem`` takes larger ones out of dynamic shared memory):
+# 48 KB less a slot for the barriers and the alignment of the arrays.
+_STATIC_SMEM_BYTES = 47 * 1024
 
 
 def emit_mma_dag_module_statements(cg: GenerateAST) -> None:
@@ -229,6 +235,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         self.env = CompileEnvironment.current()
         self.plan = plan
         self.program = plan.program
+        # Fragment slots holding int32 registers: the int8 dots' results and
+        # accumulators (``mma_dag_int_slots``).
+        self.int_slots = mma_dag_int_slots(self.program)
+        # The loop values of the iteration whose tiles ``emit_issue`` is
+        # issuing (None outside it; see ``in_bounds``).
+        self.issue_values: dict[int, str] | None = None
+        from .mma_support import cute_fp32_dot_uses_3xtf32
+
+        # fp32 operands under ``dot_precision="tf32x3"`` run as 3xTF32.
+        self.tf32x3 = cute_fp32_dot_uses_3xtf32()
         self.lines: list[str] = []
         self.indent = ""
         self.accesses: dict[Node, Access] = {
@@ -530,11 +546,19 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
 
     @staticmethod
     def mma_kind(dtype: torch.dtype) -> str:
-        """The ``mma.sync`` operand kind: ``bf16`` / ``f16`` (m16n8k16) or
-        ``tf32`` (m16n8k8, fp32 registers truncated to tf32)."""
+        """The ``mma.sync`` operand kind: ``bf16`` / ``f16`` (m16n8k16),
+        ``tf32`` (m16n8k8, fp32 registers truncated to tf32) or ``s8``
+        (m16n8k32, int32 accumulators)."""
         if dtype == torch.float32:
             return "tf32"
+        if dtype == torch.int8:
+            return "s8"
         return "bf16" if dtype == torch.bfloat16 else "f16"
+
+    def slot_zero(self, slot: int) -> str:
+        """The zero of a fragment register of ``slot``: int32 for the slots
+        of int8 dots, fp32 for every other."""
+        return "cutlass.Int32(0)" if slot in self.int_slots else "cutlass.Float32(0.0)"
 
     @staticmethod
     def k_step(dtype: torch.dtype) -> int:
@@ -897,6 +921,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 if dims[0] != tile_dims[1 - rows_pos]:
                     continue
                 rows_dim = tile_dims[rows_pos]
+                if rows_dim not in dims:
+                    # A unit-extent rows dim (M = 1) is not in the tensor
+                    # map: its box would land one row of the tile while the
+                    # barrier expects them all.  The packets load it.
+                    continue
                 box = tuple(
                     tile.cols if position == 0 else tile.rows if dim == rows_dim else 1
                     for position, dim in enumerate(dims)
@@ -1058,12 +1087,20 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         first fences the slot's generic-proxy reads and pass writes and
         expects the stage's bytes on the slot's barrier."""
         tma = [item for item in items if (item[0].name, item[1].node) in self.tma_tiles]
-        for tile, load, rows_pos in items:
-            if (tile.name, load.node) in self.tma_tiles:
-                continue
-            self.emit_issue_tile(
-                tile, load, rows_pos, values, raw_stage if tile.is_raw else stage
-            )
+        # The issued iteration's loop values: a ragged loop axis' bound
+        # checks read its base at them (``in_bounds``), not the base of the
+        # iteration being emitted, which is not bound yet in a prologue.
+        saved_issue_values = self.issue_values
+        self.issue_values = values
+        try:
+            for tile, load, rows_pos in items:
+                if (tile.name, load.node) in self.tma_tiles:
+                    continue
+                self.emit_issue_tile(
+                    tile, load, rows_pos, values, raw_stage if tile.is_raw else stage
+                )
+        finally:
+            self.issue_values = saved_issue_values
         if not tma:
             return
         loop = self.tma_tiles[(tma[0][0].name, tma[0][1].node)][1]
@@ -1288,10 +1325,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         self.own_packets(tile, body)
 
     def emit_byte_convert_pass(self, dot: Dot, operand: Operand, stage: str) -> None:
-        """Expand a 16-byte source packet into two packed 16-bit packets."""
+        """Expand a 16-byte source packet into two packed 16-bit packets, or
+        rewrite it into one packet of int8 elements (an int8 operand computed
+        from bytes: ``((packed & 15) * 16 - 128).to(int8)``)."""
         load = operand.load
         assert load is not None and load.dtype in (torch.int8, torch.uint8)
-        assert operand.dtype in (torch.float16, torch.bfloat16)
+        assert operand.dtype in (torch.float16, torch.bfloat16, torch.int8)
         assert not operand.transposed_tile
         tile = self.tiles[(dot.node, operand.role)]
         raw = tile.raw
@@ -1299,6 +1338,51 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         smem = tile.base(stage)
         raw_smem = raw.base(self.raw_stages.get(dot.loop, "0"))
         self.hoist_scalars(operand.value)
+        if operand.dtype == torch.int8:
+            swar = swar_byte_ops(operand)
+            if self.bound_mask_end(dot, operand) is not None:
+                swar = None
+
+            def body8(pk: _Packet) -> None:
+                words = [self.df.new_var("md_w") for _ in range(4)]
+                self.emit(
+                    f"{', '.join(words)} = {_RUNTIME}.lds_v4_b32({raw_smem} + {pk.offset(raw.row_bytes)} + {pk.swz} * 16)"
+                )
+                dst = _swizzled_chunk(pk.srow, pk.pch, tile.cpr)
+                if swar is not None:
+                    packed = [self.swar_word(swar, word) for word in words]
+                    self.emit(
+                        f"{_RUNTIME}.sts_v4_b32({smem} + {pk.offset(tile.row_bytes)} + {dst} * 16, "
+                        f"{', '.join(packed)})"
+                    )
+                    return
+                self.set_byte_packet(load, words)
+                values: list[str] = []
+                for q in range(8):
+                    lanes = tuple(
+                        _Lane(
+                            self.tile_coords(
+                                operand, pk.prow, f"({pk.pch} * 16 + {e})"
+                            ),
+                            e,
+                            None,
+                        )
+                        for e in (2 * q, 2 * q + 1)
+                    )
+                    pair = self.evaluator.pair(operand.value, lanes)
+                    self.evaluator.element = None
+                    values.extend(
+                        self.masked(dot, operand, lane.coords, value)
+                        for lane, value in zip(lanes, pair, strict=True)
+                    )
+                packed = [self.pack_s8x4(values[4 * q : 4 * q + 4]) for q in range(4)]
+                self.emit(
+                    f"{_RUNTIME}.sts_v4_b32({smem} + {pk.offset(tile.row_bytes)} + {dst} * 16, "
+                    f"{', '.join(packed)})"
+                )
+
+            self.own_packets(raw, body8)
+            return
 
         def body(pk: _Packet) -> None:
             words = [self.df.new_var("md_w") for _ in range(4)]
@@ -1342,6 +1426,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         assert load is not None
         if load.dtype in (torch.int8, torch.uint8):
             self.emit_byte_convert_pass(dot, operand, stage)
+            return
+        if load.dtype == torch.int32:
+            self.emit_int32_convert_pass(dot, operand, stage)
             return
         tile = self.tiles[(dot.node, operand.role)]
         raw = tile.raw
@@ -1441,6 +1528,53 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             self.emit(
                 f"{_RUNTIME}.sts_v2_b32({smem} + {pk.offset(row_bytes)} + {dst} * 16 + ({pch} % 2) * 8, "
                 f"{', '.join(packed)})"
+            )
+
+        self.own_packets(raw, body)
+
+    def emit_int32_convert_pass(self, dot: Dot, operand: Operand, stage: str) -> None:
+        """Rewrite an int32 source tile's packets through the operand's
+        pointwise DAG into the fp32 operand tile (four elements per 16-byte
+        packet on both sides: ``group_sum.to(float32)``)."""
+        load = operand.load
+        assert load is not None and load.dtype == torch.int32
+        assert operand.dtype == torch.float32 and not operand.transposed_tile
+        tile = self.tiles[(dot.node, operand.role)]
+        raw = tile.raw
+        assert raw is not None
+        smem = tile.base(stage)
+        raw_smem = raw.base(self.raw_stages.get(dot.loop, "0"))
+        self.hoist_scalars(operand.value)
+        cpr, row_bytes = tile.cpr, tile.row_bytes
+
+        def body(pk: _Packet) -> None:
+            prow, pch = pk.prow, pk.pch
+            words = [self.df.new_var("md_w") for _ in range(4)]
+            self.emit(
+                f"{', '.join(words)} = {_RUNTIME}.lds_v4_b32({raw_smem} + {pk.offset(raw.row_bytes)} + {pk.swz} * 16)"
+            )
+            for e, word in enumerate(words):
+                self.evaluator.tile_leaves[(load.node, e)] = self.bind(
+                    "md_s32", f"cutlass.Int32({word})"
+                )
+            values: list[str] = []
+            for q in range(2):
+                lanes = tuple(
+                    _Lane(
+                        self.tile_coords(operand, prow, f"({pch} * 4 + {e})"), e, None
+                    )
+                    for e in (2 * q, 2 * q + 1)
+                )
+                pair = self.evaluator.pair(operand.value, lanes)
+                self.evaluator.element = None
+                values.extend(
+                    self.masked(dot, operand, lane.coords, value)
+                    for lane, value in zip(lanes, pair, strict=True)
+                )
+            dst = _swizzled_chunk(pk.srow, pch, cpr)
+            self.emit(
+                f"{_RUNTIME}.sts_v4_f32({smem} + {pk.offset(row_bytes)} + {dst} * 16, "
+                f"{', '.join(values)})"
             )
 
         self.own_packets(raw, body)
@@ -1545,6 +1679,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             address = f"{smem} + {prow} * {tile.row_bytes} + {swz} * 16 + ({pcol} % {per_chunk}) * {2 * es}"
             if es == 4:
                 self.emit(f"{_RUNTIME}.sts_v2_f32({address}, {values[0]}, {values[1]})")
+            elif es == 1:
+                self.emit(
+                    f"{_RUNTIME}.sts_b16({address}, {self.pack_s8x2(values[0], values[1])})"
+                )
             else:
                 self.emit(
                     f"{_RUNTIME}.sts_b32({address}, {self.pack(values[0], values[1], operand.dtype)})"
@@ -1552,6 +1690,101 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             self.evaluator.pop()
             if nest is not None:
                 nest.__exit__(None, None, None)
+
+    @staticmethod
+    def pack_s8x2(lo: str, hi: str) -> str:
+        """Two int8 values packed into the low 16 bits of a word (``lo`` in
+        the low byte), as ``sts_b16`` stores them."""
+        return (
+            f"cutlass.Uint32((cutlass.Int32({lo}) & cutlass.Int32(255)) | "
+            f"((cutlass.Int32({hi}) & cutlass.Int32(255)) << cutlass.Int32(8)))"
+        )
+
+    @staticmethod
+    def pack_s8x4(values: list[str]) -> str:
+        """Four int8 values packed into a word, the first in the low byte."""
+        return f"{_RUNTIME}.pack_s8x4({', '.join(values)})"
+
+    def swar_word(self, ops: tuple[tuple[str, int], ...], word: str) -> str:
+        """Bind the word of four bytes ``word`` taken through ``ops``
+        (``swar_byte_ops``) lane by lane, modulo 256, and return its name.
+
+        The bits each lane is known to hold zero ride along, so a shift
+        whose spill across lanes is already zero needs no mask and an
+        addition with no carry into bit 7 is an exclusive or:
+        ``((packed & 15) * 16 - 128)`` is ``(w & 0x0F0F0F0F) << 4 ^
+        0x80808080`` and ``((packed >> 4) * 16 - 128)`` is ``w & 0xF0F0F0F0
+        ^ 0x80808080``."""
+        lanes = 0x01010101
+
+        def u32(value: int) -> str:
+            return f"cutlass.Uint32({value & 0xFFFFFFFF})"
+
+        # Fold a right shift followed by the same left shift (and back) into
+        # one mask of the bits both keep.
+        folded: list[tuple[str, int]] = []
+        for kind, constant in ops:
+            if (
+                folded
+                and kind in ("shl", "shr")
+                and 0 <= constant < 8
+                and folded[-1] == ("shr" if kind == "shl" else "shl", constant)
+            ):
+                folded.pop()
+                keep = (0xFF << constant) & 0xFF if kind == "shl" else 0xFF >> constant
+                folded.append(("and", keep))
+                continue
+            folded.append((kind, constant))
+        current = self.bind("md_sw", f"cutlass.Uint32({word})")
+        zero = 0  # bits known zero in every lane
+        for kind, constant in folded:
+            byte = constant & 0xFF
+            if kind in ("and", "or", "xor"):
+                if kind == "and" and byte == 0xFF:
+                    continue
+                op = {"and": "&", "or": "|", "xor": "^"}[kind]
+                expr = f"{current} {op} {u32(byte * lanes)}"
+                zero = zero | (~byte & 0xFF) if kind == "and" else zero & ~byte & 0xFF
+            elif kind in ("shl", "shr"):
+                if constant >= 8:
+                    expr, zero = "cutlass.Uint32(0)", 0xFF
+                elif constant == 0:
+                    continue
+                elif kind == "shl":
+                    spill = (0xFF << (8 - constant)) & 0xFF
+                    expr = f"{current} << {u32(constant)}"
+                    if spill & ~zero:
+                        expr = f"({expr}) & {u32(((0xFF << constant) & 0xFF) * lanes)}"
+                    zero = ((zero << constant) | ((1 << constant) - 1)) & 0xFF
+                else:
+                    spill = (1 << constant) - 1
+                    expr = f"{current} >> {u32(constant)}"
+                    if spill & ~zero:
+                        expr = f"({expr}) & {u32((0xFF >> constant) * lanes)}"
+                    zero = ((zero >> constant) | (0xFF << (8 - constant))) & 0xFF
+            else:
+                assert kind == "add"
+                if byte == 0:
+                    continue
+                if byte & 0x7F == 0:
+                    # Adding 128 flips bit 7 and carries out of the lane.
+                    expr = f"{current} ^ {u32(byte * lanes)}"
+                    zero &= ~byte & 0xFF
+                elif (0xFF & ~zero) + byte <= 0xFF:
+                    # No lane can carry out: one 32-bit addition.
+                    expr = f"{current} + {u32(byte * lanes)}"
+                    zero = 0
+                else:
+                    # Lane sums without carries across lanes: the low seven
+                    # bits add below bit 7, bit 7 is the parity of the
+                    # inputs' bits 7 and the low sum's carry into it.
+                    expr = (
+                        f"(({current} & {u32(0x7F7F7F7F)}) + {u32((byte & 0x7F) * lanes)}) ^ "
+                        f"(({current} ^ {u32(byte * lanes)}) & {u32(0x80808080)})"
+                    )
+                    zero = 0
+            current = self.bind("md_sw", expr)
+        return current
 
     def pass_grid(self, operand: Operand) -> tuple[int, int]:
         """``(rows, cols)`` of a pass chain's source tiles (the chain's
@@ -2082,7 +2315,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     for an in range(layout.atoms_n):
                         self.emit(
                             "; ".join(
-                                f"{self.reg(carry.slot, am, an, j)} = cutlass.Float32(0.0)"
+                                f"{self.reg(carry.slot, am, an, j)} = {self.slot_zero(carry.slot)}"
                                 for j in range(4)
                             )
                         )
@@ -2119,7 +2352,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         layout = self.slot_layouts[dot.slot]
         if dot.acc is None:
             for am, an, j in layout.registers():
-                self.emit(f"{self.reg(dot.slot, am, an, j)} = cutlass.Float32(0.0)")
+                self.emit(
+                    f"{self.reg(dot.slot, am, an, j)} = {self.slot_zero(dot.slot)}"
+                )
             return
         if dot.acc_frag is not None and self.program.resolve(dot.acc) is dot.acc_frag:
             if dot.slot != dot.acc_slot:
@@ -2445,13 +2680,47 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 an += 2 if pair else 1
             if st == 0:
                 self.flush_deferred()
+            for operand, prefix, count, words_per in (
+                (dot.a, "md_a", layout.atoms_m, 4),
+                (dot.b, "md_b", layout.atoms_n, 2),
+            ):
+                if not operand.register_convert:
+                    continue
+                # The fragment words hold source bytes: four lanes of the
+                # operand chain at a time (``swar_byte_ops``).
+                ops = swar_byte_ops(operand)
+                assert ops is not None
+                for atom in range(count):
+                    for j in range(words_per):
+                        word = f"{prefix}_{atom}_{j}"
+                        self.emit(f"{word} = {self.swar_word(ops, word)}")
+            if tf32 and self.tf32x3:
+                # 3xTF32: each operand word splits into its tf32 head and
+                # remainder; the remainder products go first, the head
+                # product last.
+                for am in range(layout.atoms_m):
+                    for j in range(4):
+                        self.emit(
+                            f"md_a_{am}_{j}, md_al_{am}_{j} = {_RUNTIME}.tf32_split(md_a_{am}_{j})"
+                        )
+                for an in range(layout.atoms_n):
+                    for j in range(2):
+                        self.emit(
+                            f"md_b_{an}_{j}, md_bl_{an}_{j} = {_RUNTIME}.tf32_split(md_b_{an}_{j})"
+                        )
             for am in range(layout.atoms_m):
                 for an in range(layout.atoms_n):
                     acc = ", ".join(self.reg(dot.slot, am, an, j) for j in range(4))
-                    self.emit(
-                        f"{acc} = {mma}(md_a_{am}_0, md_a_{am}_1, md_a_{am}_2, md_a_{am}_3, "
-                        f"md_b_{an}_0, md_b_{an}_1, {acc})"
-                    )
+                    a = [f"md_a_{am}_{j}" for j in range(4)]
+                    b = [f"md_b_{an}_{j}" for j in range(2)]
+                    if tf32 and self.tf32x3:
+                        al = [f"md_al_{am}_{j}" for j in range(4)]
+                        bl = [f"md_bl_{an}_{j}" for j in range(2)]
+                        for aw, bw in ((al, b), (a, bl)):
+                            self.emit(
+                                f"{acc} = {mma}({', '.join(aw)}, {', '.join(bw)}, {acc})"
+                            )
+                    self.emit(f"{acc} = {mma}({', '.join(a)}, {', '.join(b)}, {acc})")
 
     # -- the body -----------------------------------------------------------------
 
@@ -2526,8 +2795,17 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             # at most) must divide every TMA slot's and staging buffer's
             # address.
             alignment = 1024 if self.tma_tx or self.store_tma else 128
+            # Above 47 KB the buffer comes out of dynamic shared memory: a
+            # static array past 48 KB (with the barriers) fails a CUDA 13.2
+            # driver's PTX JIT.
+            alloc = (
+                f"{_RUNTIME}.alloc_smem"
+                if self.plan.compute == MMA_DAG_WARP
+                and self.smem_bytes > _STATIC_SMEM_BYTES
+                else "cute.arch.alloc_smem"
+            )
             self.emit(
-                f"md_smem = cute.arch.alloc_smem(cutlass.Uint8, {self.smem_bytes}, alignment={alignment})"
+                f"md_smem = {alloc}(cutlass.Uint8, {self.smem_bytes}, alignment={alignment})"
             )
             self.emit("md_s0 = cutlass.Int32(md_smem.toint())")
             for loop in sorted(self.tma_tx):
@@ -2853,6 +3131,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         position = operand.dims.index(dot.k)
         k = f"({self.axis_base(dot.k)} + {coords[position]})"
         # Both branches of the DSL's conditional expression must share a type.
+        if operand.dtype == torch.int8:
+            return CompileEnvironment.current().backend.where_expr(
+                f"{k} < {end}", f"cutlass.Int32({value})", "cutlass.Int32(0)"
+            )
         return CompileEnvironment.current().backend.where_expr(
             f"{k} < {end}", f"cutlass.Float32({value})", "cutlass.Float32(0.0)"
         )
@@ -2992,12 +3274,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 # dynamic guards it (the commits sit inside the guard and no
                 # wait precedes the loop, so a false guard is safe).
                 inner = self.program.loops[nested]
-                values = {**self.values, loop.index: begin}
-                if trip_static is None:
-                    with self.nest(f"if {begin} < {end}:"):
-                        self.emit_ring_prologue(inner, values)
-                else:
-                    self.emit_ring_prologue(inner, values)
+                # The first ``outer_lookahead`` iterations' tiles, each in
+                # the slot after the previous one's.
+                for ahead in range(self.outer_lookahead(inner)):
+                    first = f"({begin} + {ahead})" if ahead else begin
+                    values = {**self.values, loop.index: first}
+                    if trip_static is None or ahead >= trip_static:
+                        with self.nest(f"if {first} < {end}:"):
+                            self.emit_ring_prologue(inner, values, slot_offset=ahead)
+                    else:
+                        self.emit_ring_prologue(inner, values, slot_offset=ahead)
             with self.nest(f"for {var} in cutlass.range({begin}, {end}):"):
                 self.values[loop.index] = var
                 self.emit_outer_iteration(loop, body_written)
@@ -3010,7 +3296,31 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         for carry in loop.carries:
             self.defined.add(carry.phi)
 
-    def emit_ring_prologue(self, loop: Loop, outer: dict[int, str]) -> None:
+    def outer_lookahead(self, nested: Loop) -> int:
+        """How many iterations of its enclosing loop a nested ring's tiles
+        are issued ahead: ``stages`` when the nested loop runs one trip (a
+        K block per outer iteration, ``for b in hl.grid(blocks): for tile_k
+        in hl.tile(128, block_size=128)``) on a TMA ring whose slots follow
+        the running count and hold no raw tiles or aux copies, so the ring
+        spans outer iterations -- iteration ``i``'s epilogue, behind the
+        barrier past its reads, refills its own slot with iteration ``i +
+        stages`` while the next ``stages - 1`` are in flight; otherwise one
+        (each iteration's epilogue issues the next one's prologue)."""
+        stages = self.plan.stages
+        if stages < 2 or nested.index not in self.tma_tx:
+            return 1
+        _begin, _end, trip_static = self.loop_bounds(nested)
+        if trip_static != 1:
+            return 1
+        if nested.index in self.plan.aux_rings or self.has_aux_shared(nested.index):
+            return 1
+        if any(tile.is_raw for tile, _load, _pos in self.ring_items(nested.index)):
+            return 1
+        return stages
+
+    def emit_ring_prologue(
+        self, loop: Loop, outer: dict[int, str], slot_offset: int = 0
+    ) -> None:
         """Prologue of ``loop``'s operand ring at the enclosing loops' values
         ``outer``: the first ``stages - 1`` iterations' tiles, one commit
         group each (an iteration past the end commits an empty group so the
@@ -3029,7 +3339,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             # A TMA ring's slots follow the loop's running count (a nested
             # ring re-entered by its outer loop keeps its barrier phases).
             slot = (
-                f"(({self.tma_count(loop.index)} + {ahead}) % {stages})"
+                f"(({self.tma_count(loop.index)} + {ahead + slot_offset}) % {stages})"
                 if tma
                 else str(ahead)
             )
@@ -3060,9 +3370,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         var = self.loop_index_var(region)
         if not self.lines or self.lines[-1].strip() != self.sync:
             self.emit(self.sync)
-        with self.nest(f"if {var} + 1 < {end}:"):
+        inner = self.program.loops[nested]
+        ahead = self.outer_lookahead(inner)
+        # Iteration ``var + ahead``'s tiles: the ring slots after the
+        # ``ahead - 1`` iterations already in flight.
+        with self.nest(f"if {var} + {ahead} < {end}:"):
             self.emit_ring_prologue(
-                self.program.loops[nested], {**self.values, region: f"({var} + 1)"}
+                inner,
+                {**self.values, region: f"({var} + {ahead})"},
+                slot_offset=ahead - 1,
             )
         # The nested loop's body is rendered (its aux sites and slots are
         # known), so this prologue's aux copies go in now: the loop's own
@@ -3098,6 +3414,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 self.emit_store(store)
         self.emit_region(loop.steps, loop.index, written)
         self.emit_carry_copies(loop)
+        # The side loads of this iteration's own body load the next
+        # iteration's values here (``prefetch_level``).
+        _begin, end, _trip = self.loop_bounds(loop)
+        self.emit_prefetch_refills(loop, self.loop_index_var(loop.index), end)
         self.emit(self.sync)
 
     def emit_iteration(

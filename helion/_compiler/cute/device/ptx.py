@@ -274,6 +274,18 @@ sts_b32 = ptx_op(
     ),
 )
 
+sts_b16 = ptx_op(
+    "sts_b16",
+    "{ .reg .b16 h; cvt.u16.u32 h, $1; st.shared.b16 [$0], h; }",
+    (cutlass.Int32, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.shared.b16`` of the low half of a word: a packed int8 element "
+        "pair of a cooperatively computed operand tile."
+    ),
+)
+
 sts_v2_f32 = ptx_op(
     "sts_v2_f32",
     "st.shared.v2.f32 [$0], {$1, $2};",
@@ -1282,6 +1294,66 @@ mma_tf32 = ptx_op(
         "supplies A rows g / g+8 at k c (a0 / a1) and k c+4 (a2 / a3), column "
         "g of B at the same k (b0 / b1), as fp32 bit patterns the tensor core "
         "truncates to tf32 (the ``input_precision='tf32'`` numerics)."
+    ),
+)
+
+mma_s8 = ptx_op(
+    "mma_s8",
+    "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+    "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+    (
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Uint32,
+        cutlass.Int32,
+        cutlass.Int32,
+        cutlass.Int32,
+        cutlass.Int32,
+    ),
+    (cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "``mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32``: the "
+        "signed int8 MMA with int32 accumulators, exact while the running sum "
+        "fits int32 and clamped past it (as the generic warp atom's "
+        "``warp_int8_mma``). Its A / B registers hold four "
+        "bytes each in the byte positions of the bf16 m16n8k16 atom's two "
+        "halves (the same 32 bytes of K per row), so the ldmatrix words of a "
+        "16-bit tile feed it unchanged."
+    ),
+)
+
+pack_s8x4 = ptx_op(
+    "pack_s8x4",
+    "{ .reg .b32 t0, t1; prmt.b32 t0, $1, $2, 0x0040; prmt.b32 t1, $3, $4, 0x0040; "
+    "prmt.b32 $0, t0, t1, 0x5410; }",
+    (cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32),
+    (cutlass.Uint32,),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "The low bytes of four registers packed into one word, the first in "
+        "the low byte (four int8 elements of an operand tile row)."
+    ),
+)
+
+tf32_split = ptx_op(
+    "tf32_split",
+    "{ .reg .b32 h; .reg .f32 r; cvt.rna.tf32.f32 h, $2; "
+    "sub.f32 r, $2, h; mov.b32 $0, h; mov.b32 $1, r; }",
+    (cutlass.Uint32,),
+    (cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "The 3xTF32 split of an fp32 operand word: its tf32 head (rounded to "
+        "nearest, ties away, as Triton's tf32 conversion) and the exact fp32 "
+        "remainder, whose tf32 truncation the next MMA reads "
+        "(``dot_precision='tf32x3'``)."
     ),
 )
 

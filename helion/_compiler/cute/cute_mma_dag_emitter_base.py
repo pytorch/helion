@@ -1389,6 +1389,9 @@ class MmaDagEmitterBase:
     # whole rows); the warp emitter's packets and per-lane loads zero-fill
     # them as they are staged.
     masked_tile_windows = False
+    # The loop values of the iteration whose tiles a ring prologue or refill
+    # is issuing (the warp emitter sets it around ``emit_issue``).
+    issue_values: dict[int, str] | None = None
 
     # The state the subclasses' constructors set up (the warp emitter builds
     # its mma.sync warp grids and tile map on top; the tcgen05 emitters set
@@ -1600,8 +1603,9 @@ class MmaDagEmitterBase:
         lo, hi = self.df.new_var("md_lo"), self.df.new_var("md_hi")
         suffix = "" if pred is None else "_pred"
         args = _load_args(address, pred, readonly)
-        # A byte pair must read exactly two bytes, including at an odd base.
-        if not paired or dtype in (torch.int8, torch.uint8):
+        # A byte pair must read exactly two bytes, including at an odd base;
+        # an int32 pair loads as two integer words.
+        if not paired or dtype in (torch.int8, torch.uint8, torch.int32):
             self.emit(
                 f"{lo} = {self.scalar_load(address, dtype, pred, readonly=readonly)}"
             )
@@ -1853,7 +1857,17 @@ class MmaDagEmitterBase:
         if block < self.plan.size(axis):
             terms.append(f"{coord} < {block}")
         if axis.extent % block:
-            terms.append(f"{self.axis_base(axis)} + {coord} < {axis.extent}")
+            base = self.axis_base(axis)
+            issue_values = self.issue_values
+            if (
+                axis.kind == AXIS_LOOP
+                and issue_values is not None
+                and axis.loop in issue_values
+            ):
+                # A ragged loop axis checked for an iteration being issued
+                # (a ring prologue or refill): that iteration's base.
+                base = f"({self.axis_product(axis, self.axis_offset(axis, issue_values[axis.loop]))})"
+            terms.append(f"{base} + {coord} < {axis.extent}")
         assert terms, "in_bounds of an axis that is not ragged"
         return f"({' and '.join(terms)})"
 
@@ -2086,7 +2100,10 @@ class MmaDagEmitterBase:
         if hoist.loop < 0 or self.program.level(access) != hoist.loop:
             return None
         loop = self.program.loops[hoist.loop]
-        if not loop.innermost or len(loop.axes) > 1:
+        # An outer loop's own body (the epilogue of its nested loops, which
+        # ``emit_outer_iteration`` refills after) qualifies as well: the
+        # next iteration's loads land while its nested loops run.
+        if len(loop.axes) > 1:
             return None
         if self.fewest_trips(loop) < 2:
             # Nothing to run ahead of: the refill never executes, and the
