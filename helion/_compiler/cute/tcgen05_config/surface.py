@@ -156,6 +156,8 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
 from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 from ..tcgen05_schedule_facts import native_tma_schedule_supported
 from . import facts
@@ -812,8 +814,9 @@ def prepare_normalization(
             config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
     # In M,N orientation the immutable input descriptors (full-allocation A)
     # need the pure worklist proof, on a fresh output or on a caller's
-    # output behind the launch guard. Where the binding has neither, the
-    # compiler's own M,N seeds leave the option out
+    # output behind the launch guard (for a worklist without an output
+    # descriptor: the proof of its immutable inputs). Where the binding has
+    # neither, the compiler's own M,N seeds leave the option out
     # (``_tcgen05_grouped_mn_device_tile_seeds`` reads these facts), and a
     # sampled M,N worklist keeps its tiles on the mutable descriptors with
     # them: codegen would refuse every such sample after its render.
@@ -823,7 +826,7 @@ def prepare_normalization(
         and state.search_enabled
         and not state.grouped_d_shift_supported
         and not state.grouped_guarded_d_shift_supported
-        and not state.grouped_placed_full_allocation_supported
+        and not state.grouped_mn_full_allocation_supported
         and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
         == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
@@ -1874,6 +1877,12 @@ def optional_fragments(
             (None,), seed_subtiles, search_choices=(None,), search_only_if_widened=True
         )
     if not for_search:
+        # The form of a worklist program's subtile loop: validated here
+        # (``worklist_program_subtiles_refusal``), searched where the
+        # compiler seeded the forms (``flat_fields``).
+        fragments[TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY] = EnumFragment(
+            TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
+        )
         fragments["tcgen05_grouped_worklist_orientation"] = EnumFragment(("nm", "mn"))
         fragments[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = EnumFragment(
             (None, *TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES)
@@ -2473,10 +2482,20 @@ def flat_fields(
             )
         )
     if modes:
+        # A worklist whose lanes store its values (placed rows, a program) is
+        # searched as a worklist. The kernel's generic lowering is no
+        # candidate beside it: it runs orders of magnitude slower, or cannot
+        # render the tiles a sample gives it, and each such member costs the
+        # search a compile and its timings. Explicit configs may still name it.
+        lane_store = (
+            state.grouped_row_placement or state.grouped_worklist_program
+        ) and TCGEN05_GROUPED_MODE_WORKLIST_NM in modes
         fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = _enum_fragment_with_seed_values(
             (None,),
             modes,
-            search_choices=(None, TCGEN05_GROUPED_MODE_WORKLIST_NM)
+            search_choices=(TCGEN05_GROUPED_MODE_WORKLIST_NM,)
+            if lane_store
+            else (None, TCGEN05_GROUPED_MODE_WORKLIST_NM)
             if state.grouped_source128_search_enabled
             else (None,),
         )
@@ -2521,6 +2540,49 @@ def flat_fields(
                 ),
                 search_choices=(1, 2),
                 original=cluster_n,
+            )
+        program_groups = _compiler_seed_values(
+            seeds,
+            TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY,
+            int,
+            lambda value: value in TCGEN05_EPI_WARP_GROUP_CHOICES and value != 1,
+        )
+        if (
+            state.grouped_worklist_program
+            and program_groups
+            and TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY not in fields
+        ):
+            # The epilogue warp groups of a worklist whose lanes store a
+            # program: searched where the compiler seeded them (a program
+            # expensive enough to keep four warps behind the tile's matmul,
+            # ``_tcgen05_grouped_program_seeds``), over one group and the
+            # seeded counts. Other worklists keep their surface; an explicit
+            # config is validated everywhere.
+            fields[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = (
+                _enum_fragment_with_seed_values(
+                    (1,), program_groups, search_choices=(1, *program_groups)
+                )
+            )
+        program_forms = _compiler_seed_values(
+            seeds,
+            TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY,
+            str,
+            lambda value: value in TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES,
+        )
+        if (
+            state.grouped_worklist_program
+            and program_forms
+            and TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY not in fields
+        ):
+            # The form of the lanes' subtile loop: searched where the
+            # compiler seeded the forms (a program whose unrolled lanes are
+            # near the size a kernel keeps at hand,
+            # ``_tcgen05_grouped_program_seeds``), over the rule's choice
+            # (no name) and the names the seeds carry.
+            fields[TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY] = (
+                _enum_fragment_with_seed_values(
+                    (None,), program_forms, search_choices=(None, *program_forms)
+                )
             )
     runtime_direct = _compiler_seed_values(
         seeds,

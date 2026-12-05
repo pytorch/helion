@@ -108,6 +108,7 @@ from .host_wrappers import HostWrapperContext
 from .host_wrappers import wrapped_grouped_descriptors
 from .host_wrappers.grouped_static import grouped_static_active_clusters
 from .host_wrappers.mma_dag import mma_dag_alias_guard as _mma_dag_alias_guard
+from .host_wrappers.mma_dag import tensor_byte_span
 from .host_wrappers.recurrences import build_chunk_prepare_tensor_maps
 from .host_wrappers.recurrences import build_chunk_recurrence_tensor_maps
 from .host_wrappers.recurrences import chunk_recurrence_tensor_map_specs
@@ -2616,6 +2617,134 @@ def _validate_tcgen05_grouped_descriptor_output(
         )
 
 
+def _tcgen05_grouped_program_tensor_span(tensor: torch.Tensor) -> int:
+    """The bytes from a tensor's first element to one past its last
+    (``tensor_byte_span``).  Of a compact tensor they are its own bytes,
+    read without a walk of its dimensions: the check that asks runs on every
+    launch of a program."""
+    return tensor.nbytes if tensor.is_contiguous() else tensor_byte_span(tensor)
+
+
+def _validate_tcgen05_grouped_program_tensors(
+    plan: dict[str, object], args: tuple[object, ...], layout: torch.Tensor
+) -> None:
+    """The tensors the lanes of a worklist's program address
+    (``program_tensor_idx``: the destinations they store and the fields of
+    its windows they load, ``tcgen05/worklist_program_store.py``).
+
+    No descriptor of the launch knows them.  The lanes store rows at the
+    sizes the code was compiled with: the rows and columns of a
+    destination, the elements a window is bounded by, the consecutive columns
+    a packet spans.  A launch with new tensors therefore keeps each one's
+    device (the ``layout``'s), element type, shape and strides, with the
+    launch guard or without it: a narrower destination would be stored past
+    its end.
+
+    The program was planned on proofs about the tensors the kernel was bound
+    with, which a launch with new ones keeps as well: a tensor the lanes
+    store shares no memory with another tensor they store or load, nor with
+    the worklist's ``layout``, which the prologue of every CTA loads between
+    the stores of the others (a store into it could give two work items of
+    one tile two readings of their group), nor with the contraction's two
+    operands (``lhs_idx`` and ``rhs_idx``: the packed rows and the weights),
+    which a work item loads between the stores of the others (a store into
+    them could have one work item of a tile contract what another has
+    stored).  Every grouped plan passes here on every launch that marshals
+    its arguments, whatever descriptors it makes; a launch that does not
+    marshal them has the tensors of one that did."""
+    indices = plan.get("program_tensor_idx")
+    if indices is None:
+        return
+    names = plan.get("program_tensor_names")
+    layouts = plan.get("program_tensor_layouts")
+    roles = plan.get("program_tensor_roles")
+    if (
+        not isinstance(indices, list)
+        or not isinstance(names, list)
+        or not isinstance(layouts, list)
+        or not isinstance(roles, list)
+        or not len(indices) == len(names) == len(layouts) == len(roles)
+        or not all(role in ("store", "load") for role in roles)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+    # (how a refusal names it, whether the lanes store it, its first byte,
+    # the byte behind its last) of every tensor.
+    spans: list[tuple[str, bool, int, int]] = []
+    for index, name, bound, role in zip(indices, names, layouts, roles, strict=True):
+        dtype, shape, strides = bound
+        tensor = args[index] if type(index) is int and 0 <= index < len(args) else None
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device != layout.device
+            or str(tensor.dtype) != dtype
+            or tuple(tensor.shape) != tuple(shape)
+            or tuple(tensor.stride()) != tuple(strides)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "a worklist's program launches on tensors of the device, element "
+                f"type, shape and strides it was compiled for; {name!r} is not one",
+            )
+        if size := _tcgen05_grouped_program_tensor_span(tensor):
+            first = int(tensor.data_ptr())
+            spans.append((repr(name), role == "store", first, first + size))
+    # The layout and the contraction's operands are tensors the worklist
+    # loads, though no lane does.
+    lhs, rhs = plan.get("lhs_idx"), plan.get("rhs_idx")
+    if (
+        type(lhs) is not int
+        or type(rhs) is not int
+        or not 0 <= min(lhs, rhs) <= max(lhs, rhs) < len(args)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+    for what, read in (
+        ("the worklist's layout", layout),
+        ("the contraction's packed rows", args[lhs]),
+        ("the contraction's weights", args[rhs]),
+    ):
+        if not isinstance(read, torch.Tensor):
+            raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+        if size := _tcgen05_grouped_program_tensor_span(read):
+            first = int(read.data_ptr())
+            spans.append((what, False, first, first + size))
+    for position, (name, is_store, first, behind) in enumerate(spans):
+        if not is_store:
+            continue
+        for other, _stored, other_first, other_behind in (
+            spans[:position] + spans[position + 1 :]
+        ):
+            if first < other_behind and other_first < behind:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a worklist's program stores into tensors that share no "
+                    f"memory with its other tensors; {name} overlaps {other}",
+                )
+
+
+def _tcgen05_grouped_program_stores_output(plan: dict[str, object]) -> bool:
+    """Whether the output of the worklist of ``plan`` (``d_idx``) is a
+    tensor that the lanes of its program store: False for a worklist without
+    a program.
+
+    A program's destination is one of the tensors its plan records with
+    their layouts, the ones with the role ``store``
+    (``_validate_tcgen05_grouped_program_tensors`` keeps them at every
+    launch).  The plan of a program whose output is not among them names no
+    layout for it and is refused."""
+    indices = plan.get("program_tensor_idx")
+    if indices is None:
+        return False
+    roles = plan.get("program_tensor_roles")
+    if (
+        not isinstance(indices, list)
+        or not isinstance(roles, list)
+        or len(indices) != len(roles)
+        or (plan.get("d_idx"), "store") not in zip(indices, roles, strict=True)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+    return True
+
+
 def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     plan: dict[str, object],
     args: tuple[object, ...],
@@ -2628,7 +2757,10 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
 
     A worklist that places its rows is held here to its two tables and its
     two destinations as well (``_validate_tcgen05_grouped_placed_rows``),
-    behind the launch guard and without it."""
+    behind the launch guard and without it. The output that the lanes of a
+    program store has no descriptor: the launch keeps the layout the plan
+    records for it, behind the guard as without it
+    (``_validate_tcgen05_grouped_program_tensors``)."""
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     rank = _tcgen05_grouped_dynamic_ab_tensormap_rank(plan)
@@ -2654,14 +2786,22 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         # under any row stride.
         placed = plan.get("row_placement_slots") is not None
         output_rows = _plan_int_value(plan, "row_placement_slots") if placed else m
+        # The lanes of a program store the output themselves as well, and it
+        # is not the contraction's [M, N]: a program's destination has
+        # columns and strides of its own (the gate of paired columns has
+        # half the contraction's), which the plan records and every launch
+        # keeps (``_validate_tcgen05_grouped_program_tensors``).  The guard
+        # keeps its device and element type, and what it keeps of the
+        # operands.
+        program = _tcgen05_grouped_program_stores_output(plan)
         if (
             actual != bound
             or (lhs.shape, rhs.shape, layout.shape)
             != ((m, k), (groups, n, k), (length,))
             or any(t.device != lhs.device for t in (rhs, layout, output))
             or str(output.dtype) != dtype
-            or output.shape != (output_rows, n)
-            or (not placed and output.stride() != (n, 1))
+            or (not program and output.shape != (output_rows, n))
+            or (not placed and not program and output.stride() != (n, 1))
         ):
             raise exc.BackendUnsupported(
                 "cute",
@@ -2673,8 +2813,8 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         if (
             layout_alignment not in (4, 8, 16)
             or layout.data_ptr() % layout_alignment
-            or (not placed and output.data_ptr() % 16)
-            or (not placed and n * output.element_size() % 16)
+            or (not placed and not program and output.data_ptr() % 16)
+            or (not placed and not program and n * output.element_size() % 16)
         ):
             raise exc.BackendUnsupported(
                 "cute",
@@ -4212,6 +4352,7 @@ def _build_cute_schema_and_args(
 
     for plan in _tcgen05_grouped_static_plans(cute_kernel):
         layout = _tcgen05_grouped_static_layout_arg(plan, args)
+        _validate_tcgen05_grouped_program_tensors(plan, args, layout)
         if _tcgen05_grouped_device_split_sizes(plan):
             _validate_tcgen05_grouped_tensor_devices(layout, args)
             _validate_tcgen05_grouped_device_split_sizes(plan, layout)

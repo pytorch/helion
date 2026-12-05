@@ -116,6 +116,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_tile_n",
         "tcgen05_tvm_ffi_launch",
         "tcgen05_warp_register_reallocation",
+        "tcgen05_worklist_program_subtiles",
     }
 )
 

@@ -135,6 +135,7 @@ from .store_only_loads import reduction_lane_fill_is_dead
 from .store_only_loads import rolled_reduction_copies
 from .tcgen05.row_placement_store import codegen_row_placement_store
 from .tcgen05.store_epilogue import _codegen_cute_store_tcgen05_tile
+from .tcgen05.worklist_program_store import codegen_worklist_program_store
 from .tile_ops import cute_masked_block_end
 from .tile_ops import cute_tile_begin_expr
 
@@ -4103,6 +4104,11 @@ def _(state: CodegenState) -> ast.AST:
     if (placed := codegen_row_placement_store(state)) is not None:
         drain_deferred_rebound_checks()
         return placed
+    # A grouped worklist that stores a program of its accumulator
+    # (``worklist_program``): the epilogue's lanes compute and store it.
+    if (programmed := codegen_worklist_program_store(state)) is not None:
+        drain_deferred_rebound_checks()
+        return programmed
 
     # Before any store path: a subscript that binds a value dim to another
     # block id needs the exchanged value, whichever path stores it.  On a

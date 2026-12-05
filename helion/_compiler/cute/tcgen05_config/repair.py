@@ -239,16 +239,20 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from ..tcgen05_constants import tcgen05_aux_fragment_bytes_per_thread
 from ..tcgen05_constants import tcgen05_aux_prefetch_bytes_per_thread
 from ..tcgen05_constants import tcgen05_cluster_split_k
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
+from ..tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ..tcgen05_constants import tcgen05_role_launch_n_width
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
+from ..tcgen05_constants import tcgen05_worklist_program_tile
 from ..tcgen05_schedule_facts import n_edge_cluster_geometry_supported
 from ..tcgen05_schedule_facts import n_edge_cluster_schedule_defaults
 from ..tcgen05_schedule_facts import n_edge_cluster_schedule_supported
@@ -2184,6 +2188,50 @@ def _fix_batched_cluster_n2_search_config(
 _GROUPED_WORKLIST_BLOCK_N = 128
 
 
+def _fix_grouped_program_tile_search_config(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """Move a sampled worklist of a program onto a tile whose lanes hold it.
+
+    A program is planned for the tiles in which a lane holds what each of
+    its outputs reads (``grouped_worklist_program_tiles``).  Its seeds are of
+    those tiles, and codegen refuses a worklist of any other (the program
+    has no register plan there), which cost a search the candidate after its
+    render.  An M,N sample is of a width some seed has, which is one of the
+    tiles.  An N,M sample is not held to the seeds: the search offers both
+    orientations wherever the bind has an M,N seed, and either row cluster.
+    Such a sample of a tile outside the program's takes the row cluster and
+    the row tile of the first seed of an N,M tile inside them; where no
+    seed is an N,M worklist it crosses over to M,N, and the M,N projection
+    gives it a width and a row tile that a seed has.  A bind without a seed
+    to move to keeps the sample, and explicit configs keep the refusal.
+    """
+    tiles = state.grouped_worklist_program_tiles
+    tile = tcgen05_worklist_program_tile(config)
+    if not tile[0] or tile in tiles:
+        return
+    seeds = [
+        seed
+        for seed in state.config_spec.compiler_seed_configs
+        if seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
+    ]
+    row_key = TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+    for seed in seeds:
+        seeded = tcgen05_worklist_program_tile(seed)
+        if seeded[0] and seeded in tiles:
+            config["tcgen05_cluster_m"] = seed.get("tcgen05_cluster_m", 1)
+            if row_key in seed:
+                config[row_key] = seed[row_key]
+            else:
+                config.pop(row_key, None)
+            return
+    if any(not tcgen05_worklist_program_tile(seed)[0] for seed in seeds):
+        config["tcgen05_grouped_worklist_orientation"] = "mn"
+        # (the N,M orientation's inactive width: the projection takes one a
+        # seed has)
+        config[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = None
+
+
 def _fix_grouped_mn_worklist_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -2201,7 +2249,11 @@ def _fix_grouped_mn_worklist_search_config(
     A worklist whose rows are placed through a table renders in the M,N
     orientation alone (``grouped_row_placement``): a sample of it in N,M
     crosses over here, and keeps the one output ring depth a placed store,
-    which has no ring, is seeded with.
+    which has no ring, is seeded with. A worklist that stores a program of
+    its accumulator (``grouped_worklist_program``) has no ring in either
+    orientation and keeps that depth too; an N,M sample of it whose lanes do
+    not hold the program crosses over as well
+    (``_fix_grouped_program_tile_search_config``).
     """
     if (
         not state.search_enabled
@@ -2212,6 +2264,9 @@ def _fix_grouped_mn_worklist_search_config(
     if state.grouped_row_placement:
         config["tcgen05_grouped_worklist_orientation"] = "mn"
         config["tcgen05_c_stages"] = 2
+    if state.grouped_worklist_program:
+        config["tcgen05_c_stages"] = 2
+        _fix_grouped_program_tile_search_config(state, config)
     if config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn":
         return
     # Only N,M fuses two logical K tiles into one operand tile.
@@ -3748,6 +3803,7 @@ def _normalize_grouped_ab_tile_k(
             epi_tile_shape=epi_tile_shape,
             immutable_ab_tensormaps=immutable_tensormaps,
             immutable_d_tensormap=immutable_tensormaps,
+            output_staging=worklist_facts.output_staging,
         )
 
     required = footprint(stages)
@@ -4449,6 +4505,113 @@ def epi_round_subtiles_refusal(config: dict[str, object]) -> str | None:
     return None
 
 
+def grouped_worklist_epilogue_subtiles(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> int | None:
+    """The epilogue subtiles a CTA of a device worklist's tile walks.
+
+    None where the config names no worklist profile or the bind recorded no
+    worklist facts (codegen then counts them on the kernel it builds).
+    """
+    view = facts._matmul_config_view(state, config)
+    worklist_facts = state.grouped_worklist_smem_facts
+    if view is None or worklist_facts is None:
+        return None
+    blocks, _mi, _ni, ki = view
+    block_k = config.get(TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY)
+    profile = resolve_tcgen05_grouped_worklist_mma_profile(
+        config, block_k=blocks[ki] if block_k is None else block_k
+    )
+    if profile is None:
+        return None
+    overrides = layout_overrides_from_config(config)
+    epi_tile_m, epi_tile_n = tcgen05_grouped_worklist_epilogue_shape(
+        bm=profile.mma_m,
+        bn=profile.mma_n,
+        cluster_m=profile.cluster_m,
+        output_dtype_bytes=worklist_facts.output_dtype_bytes,
+        orientation=str(config.get("tcgen05_grouped_worklist_orientation", "nm")),
+        explicit_shape=(
+            (overrides.epi_tile_m, overrides.epi_tile_n)
+            if overrides.epi_tile_m is not None and overrides.epi_tile_n is not None
+            else None
+        ),
+    )
+    return (
+        (profile.mma_m // profile.cluster_m)
+        * profile.mma_n
+        // (epi_tile_m * epi_tile_n)
+    )
+
+
+def _grouped_epi_warp_groups_refusal(
+    state: CuteTcgen05Config, config: dict[str, object], groups: int
+) -> str | None:
+    """Why a grouped config does not take ``groups`` epilogue warp groups.
+
+    The epilogue lanes of a device worklist that stores a program of its
+    accumulator (``grouped_worklist_program``) share nothing: no C ring, no
+    barrier, no TMA store. A group is then four more warps that compute
+    every ``groups``-th epilogue subtile from the registers they load
+    (``worklist_program_store``), and each needs a subtile of its own. Every
+    other grouped kernel keeps one group: the warps of a TMA-store worklist
+    meet at one C ring and its barrier, and placed rows stage one subtile
+    for all four.
+    """
+    if (
+        config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        or not state.grouped_worklist_program
+    ):
+        return (
+            "epilogue warp groups run on a grouped matmul only where the "
+            "epilogue lanes of its device worklist store a program of the "
+            "accumulator"
+        )
+    expected: dict[str, object] = {
+        "tcgen05_num_epi_warps": TCGEN05_EPI_WARPS_PER_GROUP,
+        TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY: 0,
+        TCGEN05_WARP_SPEC_STORE_WARPS_KEY: 0,
+    }
+    for key, default in expected.items():
+        value = config.get(key, default)
+        if type(value) is not type(default) or value != default:
+            return (
+                f"epilogue warp groups of a worklist program require {key}={default!r}"
+            )
+    subtiles = grouped_worklist_epilogue_subtiles(state, config)
+    if subtiles is not None and subtiles < groups:
+        return (
+            f"{groups} epilogue warp groups need a subtile each; a CTA of this "
+            f"worklist tile has {subtiles}"
+        )
+    return None
+
+
+def worklist_program_subtiles_refusal(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> str | None:
+    """Why ``tcgen05_worklist_program_subtiles`` is refused; None if admitted.
+
+    The key names the form of the subtile loop of the epilogue lanes that
+    store a program of a device worklist's accumulator
+    (``worklist_program_store``): no other kernel has that loop.
+    """
+    value = config.get(TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY)
+    if value is None:
+        return None
+    if value not in TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES:
+        return f"must be one of {TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES!r}"
+    if (
+        config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        or not state.grouped_worklist_program
+    ):
+        return (
+            "the form of the subtile loop is named only where the epilogue "
+            "lanes of a device worklist store a program of the accumulator"
+        )
+    return None
+
+
 def epi_warp_groups_refusal(
     state: CuteTcgen05Config, config: dict[str, object], *, region: int | None = None
 ) -> str | None:
@@ -4462,13 +4625,16 @@ def epi_warp_groups_refusal(
     shared fanout on a kernel with several output stores (each group
     must walk both outputs' subtiles together) and a known subtile count.
     On a materialized chain every GEMM launch renders the groups
-    (``chain_launches``).
+    (``chain_launches``). A grouped matmul takes the groups where its
+    device worklist stores a program (``_grouped_epi_warp_groups_refusal``).
     """
     groups = config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
     if type(groups) is int and groups == 1:
         return None
     if type(groups) is not int or groups not in TCGEN05_EPI_WARP_GROUP_CHOICES:
         return f"must be one of {TCGEN05_EPI_WARP_GROUP_CHOICES!r}"
+    if config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is not None:
+        return _grouped_epi_warp_groups_refusal(state, config, groups)
     if region is None and state.materialized_matmul_block_ids:
         return facts._chain_launch_refusal(
             state,
@@ -4655,6 +4821,16 @@ def _normalize_epilogue_groups(
             raise InvalidConfig(
                 f"{TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY}="
                 f"{config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY)!r}: {reason}"
+            )
+    reason = worklist_program_subtiles_refusal(state, config)
+    if reason is not None:
+        if fix_invalid:
+            config.pop(TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY, None)
+        else:
+            raise InvalidConfig(
+                f"{TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY}="
+                f"{config.get(TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY)!r}: "
+                f"{reason}"
             )
     groups = epi_warp_groups_knob(config)
     if config.get("tcgen05_c_stages", 2) == 1 and groups == 1:

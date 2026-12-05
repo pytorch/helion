@@ -71,6 +71,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_EXTERNAL_DIRECT_STRIDES_CONFIG_K
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY
@@ -91,6 +92,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -156,6 +158,9 @@ class Tcgen05GroupedWorklistSmemFacts(NamedTuple):
     group_count: int
     device_split_sizes: bool
     output_dtype_bytes: int = 2
+    # What the worklist's store keeps in shared memory
+    # (``TCGEN05_GROUPED_OUTPUT_STAGINGS``).
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING
 
 
 TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH = (
@@ -374,6 +379,7 @@ CUTE_TCGEN05_TUNABLE_KEYS: tuple[str, ...] = (
     TCGEN05_EPI_SUBTILE_N_CONFIG_KEY,
     TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY,
     TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY,
+    TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY,
     TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY,
     TCGEN05_C_STORE_MODE_CONFIG_KEY,
     TCGEN05_NUM_EPI_WARPS_CONFIG_KEY,

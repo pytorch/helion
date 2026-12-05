@@ -183,7 +183,7 @@ def test_grouped_operand_alignment_uses_physical_strides(
             rhs,
             role="rhs",
             allow_rank3_rhs_nt=True,
-            cg=cast("GenerateAST", _MmaSearchGraphView(ir.graphs)),
+            cg=cast("GenerateAST", _MmaSearchGraphView.of(ir)),
             rank3_rhs_m_block_id=0,
             allow_rank3_rhs_mn_major=True,
         )

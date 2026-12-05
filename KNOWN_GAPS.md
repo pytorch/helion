@@ -476,7 +476,10 @@ these labelled lines.
   bound layout of every read; and
   a worklist whose plan names the type of its layout
   (`device_layout_dtype`), whose launch on a layout of any other type is
-  refused by name: a worklist whose rows are placed through a table
+  refused by name: a worklist that stores a program of its accumulator
+  (`grouped_worklist_program`; behind the launch's guard it names none
+  and is held to the bound layout of every read, as above), a worklist
+  whose rows are placed through a table
   (`grouped_row_placement`), an N,M ring past seven stages, a row tile
   above 128 rows on a buffer whose row tile the worklist heuristic
   reopened, and an M,N worklist of a held bind with static shapes whose

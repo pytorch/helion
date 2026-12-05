@@ -51,6 +51,8 @@ from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
 from .cute_fx_walk import walk_carrier_to_tcgen05_matmul
 from .cute_reshape import _get_tile_shape
+from .register_loads import host_load_is_readonly
+from .register_loads import host_storages_may_alias
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -205,6 +207,136 @@ class _DestinationSubtileProgram:
 
 
 @dataclasses.dataclass(frozen=True)
+class Tcgen05WorklistRows:
+    """The rows of a grouped worklist's tile, as its lowering proved them.
+
+    ``row_index`` is the destination row of every row of the tile and
+    ``valid`` the predicate of the rows the group has, both over the row
+    tile.  The worklist renders them itself; a program of its epilogue names
+    them in its store and reads neither.
+
+    ``layout_loads`` are the loads of the worklist's layout that the source
+    makes the two of: a group's first row and its size.  The worklist reads
+    the layout in their place, in the prologue of every CTA, so a program is
+    planned only for a layout that the kernel does not write
+    (``_extract_worklist_regions``).
+    """
+
+    row_index: Node
+    valid: Node
+    m_block_id: int
+    n_block_id: int
+    layout_loads: tuple[Node, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05WorklistWindow:
+    """Rows of a worklist program's tensor that lie in a flat buffer.
+
+    A store of a worklist's program may name, instead of ``tensor[rows,
+    columns]``, the elements
+
+        buffer[base + rows[:, None] * pitch + columns]
+
+    of a one-dimensional tensor: rows of ``pitch`` elements that another
+    kernel laid out from element ``base`` on, where ``base = (field[index]
+    // divisor) * scale`` (the division optional) is one value of the launch
+    that the device reads (``worklist_window``).  ``row`` and ``column`` are
+    the subscripts the planner reads as it reads those of ``tensor[rows,
+    columns]``, and the buffer has ``pitch`` columns for it.  ``flat`` are
+    the nodes of the index, which the program owns; ``position`` those of
+    the base, which the host computes ahead of the contraction and the
+    worklist reads again where its lanes need it.
+
+    The source computes the index in the integers of its operands, which
+    wrap: the base in the field's 64 bits, the sum ``base + rows * pitch`` in
+    the ``row_bits`` of the rows (a base of no dimension takes the width of
+    the rows it is added to, so 32-bit rows narrow it), and the sum with the
+    columns in ``index_bits``.  The lanes compute the same numbers
+    (``worklist_program_store._Rows``).
+    """
+
+    field: Node
+    index: int
+    divisor: int
+    scale: int
+    pitch: int
+    row: object
+    column: object
+    flat: frozenset[Node]
+    position: frozenset[Node]
+    row_bits: int
+    index_bits: int
+
+    def same_place(self, other: Tcgen05WorklistWindow) -> bool:
+        """Whether both name the same rows of their buffer, in the same
+        integers."""
+        return self.field.meta["val"] is other.field.meta["val"] and (
+            self.index,
+            self.divisor,
+            self.scale,
+            self.pitch,
+            self.row_bits,
+            self.index_bits,
+        ) == (
+            other.index,
+            other.divisor,
+            other.scale,
+            other.pitch,
+            other.row_bits,
+            other.index_bits,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05WorklistProgram:
+    """The register program of a grouped worklist's tile (``worklist_program``).
+
+    A lane of the epilogue holds, per residency subtile, the accumulator
+    elements at ``register_offsets`` (rows and columns of the contraction's
+    physical tile) from the element of its first register; ``program`` fills
+    ``len(row_offsets)`` output values from them.  Output ``j`` belongs to
+    row ``row_offsets[j]`` past the row of that first element, reads the
+    source columns from ``source_offsets[j]`` past its column on, and goes
+    to the destination column ``column_offsets[j]`` past the destination
+    column of the lane, which follows from the source column ``c`` of the
+    first element: ``c // source_period * destination_period`` plus the
+    entry of ``destination_base`` for ``c % source_period``.  Every lane's
+    destination column is a multiple of ``destination_alignment``.
+
+    The contraction has ``source_columns`` columns, and every lane holds
+    columns of one block of ``source_block`` of them: a partial last column
+    tile that ends on such a block has each of its lanes inside the
+    contraction's columns or outside them, whole.
+
+    ``elements`` says which elements of the stored value the outputs are:
+    the columns of the value from the lane's first output, where that first
+    one is (by ``c % source_period``, as ``destination_base``), and the
+    value's columns to a cell; None when they do not step with the cells.
+    Two stores with equal rows and elements compute the same elements of
+    their values at the same outputs.
+
+    ``columns`` are the first and the last destination column that the
+    store writes, over the whole column axis.
+    """
+
+    transposed: bool
+    register_offsets: tuple[tuple[int, int], ...]
+    program: _SourceSubtileProgram
+    row_offsets: tuple[int, ...]
+    column_offsets: tuple[int, ...]
+    source_offsets: tuple[int, ...]
+    source_period: int
+    destination_period: int
+    destination_base: tuple[tuple[int, int], ...]
+    destination_alignment: int
+    source_columns: int
+    source_block: int
+    columns: tuple[int, int]
+    elements: tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class Tcgen05FragmentEpiloguePlan:
     anchor: Node
     store_node: Node
@@ -234,6 +366,12 @@ class Tcgen05FragmentEpiloguePlan:
     # kernel of a later form is asked at bind
     # (``cute_mma._new_program_decline``).
     new_in_no_form: bool = False
+    # The program of a grouped worklist's tile, which its own store epilogue
+    # renders (``tcgen05/worklist_program_store.py``); None for a dense host.
+    # A worklist with several stores commits the plan of its first store,
+    # which owns the nodes of them all, with the others' as its peers.
+    worklist: Tcgen05WorklistProgram | None = None
+    worklist_peers: tuple[Tcgen05FragmentEpiloguePlan, ...] = ()
 
     @property
     def changes_shape(self) -> bool:
@@ -546,6 +684,10 @@ class _Region:
     ordinary_forms: tuple[str, ...] = ()
     # ``_planned_before_the_forms`` of the region.
     planned_before: bool = False
+    # The host's values a program names without owning them: the row index
+    # and the row predicate of a grouped worklist (the region of a worklist's
+    # program has them, and no other region does).
+    leaves: frozenset[Node] = frozenset()
 
 
 _RESHAPE_TARGETS = {
@@ -592,6 +734,20 @@ def _is_literal_scalar(node: Node) -> bool:
             torch.float32,
             torch.float64,
         )
+    )
+
+
+def _is_literal_fill(node: Node) -> bool:
+    """A tensor of any shape that holds one literal (``torch.full_like(x,
+    1.0)``): a constant operand of the program of a grouped worklist."""
+    value = node.meta.get("val")
+    return (
+        node.op == "call_function"
+        and node.target is torch.ops.aten.full.default
+        and len(node.args) == 2
+        and isinstance(node.args[1], (bool, int, float))
+        and isinstance(value, torch.Tensor)
+        and value.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
 
 
@@ -649,6 +805,42 @@ def _pointwise_operands(node: Node) -> tuple[Node, ...] | None:
     ):
         return None
     return tuple(operands)
+
+
+def _lane_instruction_operands(node: Node) -> tuple[Node, ...] | None:
+    """The operands of an instruction over single lanes.
+
+    ``hl.inline_asm_elementwise`` of pure scalar arithmetic
+    (``is_pure_scalar_assembly``) with one result and no packing: a register
+    program computes it like any other operator, once per output.
+
+    Two instructions that pass that test are left to the scalar lowering:
+    one with a read-write constraint (``+``), which that lowering refuses
+    by name (``inline_asm_ops``: the compiler misbinds it), and one without
+    an input, whose operand tuple the emitter here would write empty.
+    """
+    from ...language.inline_asm_ops import inline_asm_elementwise
+    from .pure_lane_packets import is_pure_scalar_assembly
+
+    if node.target is not inline_asm_elementwise or len(node.args) != 6:
+        return None
+    asm, constraints, operands, dtype, is_pure, pack = node.args
+    if not (
+        pack == 1
+        and isinstance(dtype, torch.dtype)
+        and isinstance(node.meta.get("val"), torch.Tensor)
+        and isinstance(operands, (list, tuple))
+        and operands
+        and all(
+            isinstance(operand, Node)
+            and isinstance(operand.meta.get("val"), torch.Tensor)
+            for operand in operands
+        )
+        and is_pure_scalar_assembly(asm, constraints, is_pure)
+        and "+" not in cast("str", constraints)
+    ):
+        return None
+    return tuple(cast("Node", operand) for operand in operands)
 
 
 def _pointwise_inputs(node: Node) -> tuple[Node, ...] | None:
@@ -1518,17 +1710,22 @@ def _node_inputs(
     *,
     in_mask: bool = False,
     before_the_forms: bool = False,
+    worklist: bool = False,
 ) -> tuple[Node, ...] | None:
     """The nodes that a node of a region reads, or None for a node the walk
     does not admit.  ``before_the_forms`` admits none of the later forms: no
     scalar operand and no ``hl.arange``
-    (``_extract_region_before_the_forms``)."""
+    (``_extract_region_before_the_forms``).  ``worklist`` admits what only
+    the program of a grouped worklist takes: instructions over single lanes
+    (``_lane_instruction_operands``) and tensors filled with a literal."""
     if node.op != "call_function":
         return None
-    if _is_literal_scalar(node):
+    if _is_literal_scalar(node) or (worklist and _is_literal_fill(node)):
         return ()
     if (selection := _where_inputs(node)) is not None:
         return selection
+    if worklist and (instruction := _lane_instruction_operands(node)) is not None:
+        return instruction
     if (operands := _pointwise_operands(node)) is not None and (
         not before_the_forms
         or all(
@@ -1612,12 +1809,25 @@ def _unsupported_region_node(node: Node) -> _UnsupportedFragment:
     return _UnsupportedFragment("E-NODE", f"{name} is not an epilogue operator", node)
 
 
+def _shape_only_source(node: object) -> object:
+    """The value a shape-only subscript (``rows[:, None]``) is a view of."""
+    while (
+        isinstance(node, Node)
+        and node.target is view_ops.subscript
+        and _shape_only_subscript(node)
+    ):
+        node = node.args[0]
+    return node
+
+
 def _extract_region(
     graphs: Sequence[GraphInfo],
     anchor: Node,
     expected_output_block_ids: tuple[int, ...],
 ) -> _Region:
-    """The one store the accumulator reaches, and the program that feeds it."""
+    """The one store the accumulator reaches, and the program that feeds it.
+    (A grouped worklist is another host, with its own stores:
+    ``_extract_worklist_regions``.)"""
     inner_outputs = build_inner_outputs_index_from_graphs(graphs)
     reachable = [
         (store, value)
@@ -1660,6 +1870,160 @@ def _extract_region(
         raise
 
 
+def _window_integer(value: object) -> int | None:
+    """An integer the source names: a literal, or a size the binding made
+    static."""
+    if isinstance(value, Node):
+        value = value.meta.get("val")
+    if type(value) is int:
+        return value
+    if isinstance(value, torch.SymInt):
+        env = CompileEnvironment.current()
+        expression = env.specialize_expr(env.shape_env.replace(value._sympy_()))
+        if isinstance(expression, sympy.Integer):
+            return int(expression)
+    return None
+
+
+def _is_binary(node: object, target: object) -> bool:
+    return (
+        isinstance(node, Node)
+        and node.op == "call_function"
+        and node.target is target
+        and not node.kwargs
+        and len(node.args) == 2
+    )
+
+
+def worklist_window(access: Node) -> Tcgen05WorklistWindow | None:
+    """The window a store names (``Tcgen05WorklistWindow``), or None for any
+    other subscript.
+
+    The form is pinned: ``buffer[base + rows * pitch + columns]`` with a
+    static ``pitch`` and ``base = (field[index] // divisor) * scale`` of
+    static integers, the division optional, a field of 64-bit integers, and
+    sums of 32-bit or 64-bit integers.  Whether ``rows`` and ``columns`` are
+    the worklist's is the caller's to check, as for the subscripts of
+    ``tensor[rows, columns]``.
+    """
+    if access.target is not memory_ops.store:
+        return None
+    buffer = access.args[0] if access.args else None
+    subscripts = access.args[1] if len(access.args) > 1 else None
+    tensor = buffer.meta.get("val") if isinstance(buffer, Node) else None
+    if not (
+        isinstance(buffer, Node)
+        and _is_host_tensor(buffer)
+        and isinstance(tensor, torch.Tensor)
+        and tensor.ndim == 1
+        and isinstance(subscripts, (list, tuple))
+        and len(subscripts) == 1
+    ):
+        return None
+    (flat,) = subscripts
+    if not _is_binary(flat, torch.ops.aten.add.Tensor):
+        return None
+    assert isinstance(flat, Node)
+    rows, column = flat.args
+    if not _is_binary(rows, torch.ops.aten.add.Tensor):
+        return None
+    assert isinstance(rows, Node)
+    base, scaled = rows.args
+    if not (
+        _is_binary(scaled, torch.ops.aten.mul.Tensor)
+        and _is_binary(base, torch.ops.aten.mul.Tensor)
+    ):
+        return None
+    assert isinstance(scaled, Node) and isinstance(base, Node)
+    row, pitch = scaled.args[0], _window_integer(scaled.args[1])
+    units, scale = base.args[0], _window_integer(base.args[1])
+    position = {base}
+    divisor: int | None = 1
+    if (
+        isinstance(units, Node)
+        and units.op == "call_function"
+        and units.target is torch.ops.aten.div.Tensor_mode
+        and units.kwargs == {"rounding_mode": "floor"}
+        and len(units.args) == 2
+    ):
+        divisor = _window_integer(units.args[1])
+        position.add(units)
+        units = units.args[0]
+    if not (
+        isinstance(units, Node)
+        and units.op == "call_function"
+        and units.target is memory_ops.load
+        and len(units.args) == 4
+        and units.args[2:] == (None, None)
+        and isinstance(units.args[0], Node)
+        and _is_host_tensor(units.args[0])
+        and isinstance(units.args[1], (list, tuple))
+        and len(units.args[1]) == 1
+    ):
+        return None
+    field = units.args[0]
+    values = field.meta.get("val")
+    index = _window_integer(units.args[1][0])
+    # The widths of the two sums: of the base and the rows, and of the index.
+    bits = {torch.int32: 32, torch.int64: 64}
+    widths = [
+        bits.get(node.meta["val"].dtype)
+        if isinstance(node.meta.get("val"), torch.Tensor)
+        else None
+        for node in (rows, flat)
+    ]
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.ndim != 1
+        or values.dtype is not torch.int64
+        or index is None
+        or not 0 <= index < values.shape[0]
+        or pitch is None
+        or scale is None
+        or divisor is None
+        or min(pitch, scale, divisor) <= 0
+        or None in widths
+    ):
+        return None
+    position.add(units)
+    row_bits, index_bits = cast("list[int]", widths)
+    return Tcgen05WorklistWindow(
+        field=field,
+        index=index,
+        divisor=divisor,
+        scale=scale,
+        pitch=pitch,
+        row=row,
+        column=column,
+        flat=frozenset({flat, rows, scaled}),
+        position=frozenset(position),
+        row_bits=row_bits,
+        index_bits=index_bits,
+    )
+
+
+def worklist_subscripts(access: Node) -> tuple[object, object] | None:
+    """The rows and columns a store of a worklist's program names: the two
+    subscripts of ``tensor[rows, columns]``, or those of a window of a flat
+    buffer; None for any other subscript."""
+    window = worklist_window(access)
+    if window is not None:
+        return window.row, window.column
+    subscripts = access.args[1] if len(access.args) > 1 else None
+    if isinstance(subscripts, (list, tuple)) and len(subscripts) == 2:
+        return subscripts[0], subscripts[1]
+    return None
+
+
+def worklist_columns(access: Node) -> object:
+    """The columns of the tensor a store of a worklist's program names: the
+    tensor's own, or the pitch of a window's rows."""
+    window = worklist_window(access)
+    if window is not None:
+        return window.pitch
+    return cast("Node", access.args[0]).meta["val"].shape[1]
+
+
 def _extract_store_region(
     graphs: Sequence[GraphInfo],
     anchor: Node,
@@ -1667,7 +2031,13 @@ def _extract_store_region(
     store: Node,
     value: Node,
     inner_outputs: dict[int, tuple[Node | None, ...]],
+    rows: Tcgen05WorklistRows | None = None,
+    peers: frozenset[Node] | None = None,
 ) -> _Region:
+    """``peers`` are the other stores of a worklist's program and the nodes
+    they own: a value may feed them too, and they may sit between the
+    contraction and this store.  None walks the region without the checks
+    that need them (the first pass of ``_extract_worklist_regions``)."""
     output_node = store.args[0] if store.args else None
     output = output_node.meta.get("val") if isinstance(output_node, Node) else None
     subscripts = store.args[1] if len(store.args) > 1 else None
@@ -1680,15 +2050,29 @@ def _extract_store_region(
         raise _UnsupportedFragment(
             "E-STORE", "the store does not subscript a host tensor", store
         )
-    if output.ndim != 3 or output.dtype not in (torch.float16, torch.bfloat16):
+    # A worklist's program may store rows of a flat buffer instead.
+    window = None if rows is None else worklist_window(store)
+    rank = 3 if rows is None else 2
+    if (output.ndim != rank and window is None) or output.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+    ):
         raise _UnsupportedFragment(
             "E-STORE",
-            "the destination must be a rank-3 float16 or bfloat16 tensor, not "
-            f"rank {output.ndim} {output.dtype}",
+            f"the destination must be a rank-{rank} float16 or bfloat16 tensor"
+            + (
+                ""
+                if rows is None
+                else " or rows of a flat one (`buffer[(field[i] // d) * s + "
+                "rows * pitch + columns]`)"
+            )
+            + f", not rank {output.ndim} {output.dtype}",
             store,
         )
     exact_block_ids = exact_tile_block_ids(CompileEnvironment.current(), subscripts)
-    if (
+    if rows is not None:
+        _check_worklist_store(store, subscripts, mask, rows)
+    elif (
         exact_block_ids or _fragment_store_block_ids(subscripts)
     ) != expected_output_block_ids:
         raise _UnsupportedFragment(
@@ -1711,8 +2095,12 @@ def _extract_store_region(
     boundaries: set[Node] = set()
     visiting: set[Node] = set()
 
+    # The worklist's row index and row predicate are the host's: a program
+    # names them in its store and stops there.
+    host_leaves = () if rows is None else (rows.row_index, rows.valid)
+
     def visit(node: Node) -> None:
-        if node in owned or node in boundaries:
+        if node in owned or node in boundaries or node in host_leaves:
             return
         if walk_carrier_to_tcgen05_matmul(node, {anchor}, inner_outputs) is anchor:
             boundaries.add(node)
@@ -1721,7 +2109,20 @@ def _extract_store_region(
             raise _UnsupportedFragment(
                 "E-REGION", "value computed outside the store's tile body", node
             )
-        dependencies = _node_inputs(node, output_node)
+        if rows is not None and (
+            node.target is memory_ops.load
+            and isinstance(node.args[0], Node)
+            and _is_host_tensor(node.args[0])
+        ):
+            # The lanes of a worklist compute on the registers of their TMEM
+            # load: they read no other tensor.
+            raise _UnsupportedFragment(
+                "E-NODE",
+                "the program of a grouped worklist reads the accumulator alone, "
+                "not a tensor",
+                node,
+            )
+        dependencies = _node_inputs(node, output_node, worklist=rows is not None)
         if dependencies is None:
             raise _unsupported_region_node(node)
         visiting.add(node)
@@ -1731,11 +2132,14 @@ def _extract_store_region(
         owned.add(node)
 
     visit(value)
-    for subscript in subscripts:
+    for subscript in subscripts if window is None else (window.row, window.column):
         if isinstance(subscript, Node) and isinstance(
             subscript.meta.get("val"), torch.Tensor
         ):
             visit(subscript)
+    if window is not None:
+        # The index of a window is the program's; its position is the host's.
+        owned |= window.flat
 
     # A store mask is a predicate on rows: its nodes pass the region's
     # checks and are owned like the value's, but it may not read the
@@ -1744,7 +2148,7 @@ def _extract_store_region(
     mask_nodes: set[Node] = set()
 
     def visit_mask(node: Node) -> None:
-        if node in mask_nodes:
+        if node in mask_nodes or node in host_leaves:
             return
         if (
             node in boundaries
@@ -1794,7 +2198,10 @@ def _extract_store_region(
         raise _UnsupportedFragment(
             "E-REGION", "the stored value does not read the accumulator", value
         )
-    allowed_users = {*owned, store}
+    if rows is not None and peers is None:
+        return _Region(store, value, frozenset(owned), frozenset(boundaries), None, ())
+    shared = peers or frozenset()
+    allowed_users = {*owned, store, *shared}
     # In program order, so that the decline names the same node every time.
     for node in store.graph.nodes:
         if (node in owned or node in boundaries) and any(
@@ -1844,7 +2251,11 @@ def _extract_store_region(
     }
     carrier_between = False
     for node in store.graph.nodes:
-        if not (order[loop_node] < order[node] < order[store]) or node in owned:
+        if (
+            not (order[loop_node] < order[node] < order[store])
+            or node in owned
+            or node in shared
+        ):
             continue
         is_loop_result = (
             node.target is operator.getitem and node.args and node.args[0] is loop_node
@@ -1893,8 +2304,6 @@ def _extract_store_region(
             store,
         )
     if not _has_fresh_output_allocation(output_node):
-        from .register_loads import host_load_is_readonly
-
         # A load of a host tensor is emitted with the program of each subtile,
         # behind the stores of the tile's earlier subtiles, where the source
         # reads it before the tile's store: with a caller-owned output its
@@ -1941,6 +2350,24 @@ def _extract_store_region(
                     node,
                 )
 
+    if rows is not None:
+        # The field of a window's position is one the kernel does not write:
+        # the source reads it once for a tile, the lanes once for each of
+        # the worklist's tiles (a tile of the source may be several), between
+        # the stores of the others.
+        for node in () if window is None else window.position:
+            if node.target is memory_ops.load:
+                _require_unwritten(node, graphs, "the field of a window's position")
+        # The worklist stores the rows its group has: the mask is its own.
+        return _Region(
+            store,
+            value,
+            frozenset(owned),
+            frozenset(boundaries),
+            None,
+            ("worklist program",),
+            leaves=frozenset(host_leaves),
+        )
     if isinstance(mask, Node) and _keeps_tile_shape(value, boundaries):
         raise _UnsupportedFragment(
             "E-LIMIT",
@@ -1957,6 +2384,235 @@ def _extract_store_region(
         ordinary_forms,
         planned_before,
     )
+
+
+def _require_unwritten(load: Node, graphs: Sequence[GraphInfo], what: str) -> None:
+    """Decline a worklist's program unless the tensor of ``load`` is one the
+    kernel does not write: proved disjoint, for the tensors the kernel was
+    bound with, from every tensor a store or an atomic of the kernel names
+    (``host_load_is_readonly``).
+
+    The worklist reads such a tensor where the source does not: between the
+    stores of its other tiles, which may be the same tile of the source.
+    ``what`` names the tensor in the decline."""
+    if not host_load_is_readonly(
+        load, CompileEnvironment.current(), graphs, allow_unbound=True
+    ):
+        raise _UnsupportedFragment(
+            "E-ALIAS",
+            f"{what} is not proved disjoint from the tensors the kernel writes",
+            load,
+        )
+
+
+def _worklist_columns(index: object, rows: Tcgen05WorklistRows) -> bool:
+    """Whether ``index`` is the worklist's column tile, or an index tensor
+    derived from that tile alone."""
+    env = CompileEnvironment.current()
+    value = index.meta.get("val") if isinstance(index, Node) else index
+    if isinstance(index, Node) and isinstance(value, torch.Tensor):
+        block_ids = _tile_index_block_ids(index)
+    elif is_block_size_index(value):
+        block_ids = {cast("int", env.get_block_id(cast("torch.SymInt", value)))}
+    else:
+        block_ids = set()
+    return {env.canonical_block_id(block_id) for block_id in block_ids} == {
+        env.canonical_block_id(rows.n_block_id)
+    }
+
+
+def _worklist_row_mask(mask: object, rows: Tcgen05WorklistRows) -> bool:
+    """Whether ``mask`` is the worklist's row predicate as a column."""
+    value = mask.meta.get("val") if isinstance(mask, Node) else None
+    return (
+        isinstance(value, torch.Tensor)
+        and value.ndim == 2
+        and value.shape[-1] == 1
+        and _shape_only_source(mask) is rows.valid
+    )
+
+
+def _extract_worklist_regions(
+    graphs: Sequence[GraphInfo], anchor: Node, rows: Tcgen05WorklistRows
+) -> tuple[_Region, ...]:
+    """The stores the accumulator of a worklist reaches, each with the
+    program that feeds it, in the order the kernel issues them.
+
+    A worklist may store several programs of one accumulator: an activation
+    and the value it was computed from, or the two halves of a derivative.
+    Their programs may share nodes; each store has its own destination
+    columns, and stores into one tensor write different columns (the plan
+    checks it: ``worklist_program``).  A store the accumulator does not
+    reach stays outside, as before.
+    """
+    inner_outputs = build_inner_outputs_index_from_graphs(graphs)
+    reachable = [
+        (store, value)
+        for graph_info in graphs
+        for store in graph_info.graph.nodes
+        if store.target is memory_ops.store
+        and len(store.args) > 2
+        and isinstance((value := store.args[2]), Node)
+        if anchor
+        in reach_matmul_anchors(
+            value,
+            target_fx_nodes={anchor},
+            inner_outputs_by_graph_id=inner_outputs,
+        )
+    ]
+    if not reachable:
+        raise _UnsupportedFragment(
+            "E-REGION", "the accumulator reaches no store", anchor
+        )
+    expected = (rows.m_block_id, rows.n_block_id)
+
+    def extract(store: Node, value: Node, peers: frozenset[Node] | None) -> _Region:
+        try:
+            return _extract_store_region(
+                graphs, anchor, expected, store, value, inner_outputs, rows, peers
+            )
+        except _UnsupportedFragment as error:
+            if error.node is None:
+                error.node = store
+            raise
+
+    walked = [extract(store, value, None) for store, value in reachable]
+    regions = []
+    for index, (store, value) in enumerate(reachable):
+        others = [region for other, region in enumerate(walked) if other != index]
+        peers = frozenset(
+            node for region in others for node in (*region.owned, region.store)
+        )
+        regions.append(extract(store, value, peers))
+    destinations = [
+        cast("Node", region.store.args[0]).meta["val"] for region in regions
+    ]
+    # Stores into one tensor write different columns (the plan checks it).
+    # Stores into two tensors have no order between them, lane by lane, so
+    # the two share no element.  Fake storages that differ do not say so
+    # (two wrappers of one allocation): the proof is the one a host load's
+    # tensor needs against the tensors a kernel writes.
+    env = CompileEnvironment.current()
+    for index, tensor in enumerate(destinations):
+        for other in destinations[:index]:
+            if tensor is not other and host_storages_may_alias(
+                env, tensor, other, allow_unbound=True
+            ):
+                raise _UnsupportedFragment(
+                    "E-ALIAS",
+                    "two stores of the program write tensors that are not "
+                    "proved disjoint",
+                    regions[index].store,
+                )
+    # The layout is one the kernel does not write, as the field of a window
+    # is.  The source reads a group's entries once for a tile, ahead of the
+    # tile's stores.  The worklist reads them in the prologue of every CTA,
+    # and one tile of the source may be work items of two CTAs (a row block
+    # of two source tiles): the second CTA's prologue can run behind a store
+    # of the first.  A store into the layout's own memory (the buffer of a
+    # window in an arena that also holds the layout) would then give the two
+    # halves of one tile two readings of their group.  The proof is of a
+    # load's tensor in the graph that holds the load, so one load stands for
+    # the others of its tensor there: a layout of sizes has a load for every
+    # group, all of the one tensor.
+    proved: set[tuple[int, int]] = set()
+    for load in rows.layout_loads:
+        source = load.args[0]
+        key = (
+            id(source.meta.get("val")) if isinstance(source, Node) else id(load),
+            id(load.graph),
+        )
+        if key not in proved:
+            _require_unwritten(load, graphs, "the worklist's layout")
+            proved.add(key)
+    return tuple(regions)
+
+
+def _check_worklist_window(access: Node, rows: Tcgen05WorklistRows) -> None:
+    """What a window of a flat buffer needs beyond the subscripts of
+    ``tensor[rows, columns]``: a buffer whose elements are consecutive in
+    memory (the lanes address a row from the position: a view such as
+    ``backing[::2]`` has its elements elsewhere); a buffer that holds a row
+    of ``pitch`` elements for every row of the worklist; and an element
+    index of a row inside the window (``rows * pitch + columns``, which the
+    lanes compute in 64 bits) that is the same number in the integers of the
+    source's rows, so that only the position can make the source's sums
+    wrap.  (The stride and the sizes this reads are the binding's, which a
+    program's kernel keeps in every call: it has static shapes,
+    ``cute_mma._rank3_rhs_program_store_info``.  The buffer a host ``if``
+    selects among tensors of other layouts has no stride of the binding's:
+    its elements are not known to lie one after the other.)
+
+    Nothing is asked of the position: the lanes compute ``(field //
+    divisor) * scale`` in the field's 64 bits, which wrap as the source's
+    do, narrow it as the source's sums narrow it, and store an element only
+    where its index, computed the same way, lies inside the buffer
+    (``worklist_program_store._window_position``)."""
+    window = worklist_window(access)
+    if window is None:
+        return
+    env = CompileEnvironment.current()
+    buffer = cast("Node", access.args[0]).meta["val"]
+    elements = _window_integer(buffer.shape[0])
+    extent = _window_integer(env.block_sizes[rows.m_block_id].size)
+    if _window_integer(buffer.stride(0)) != 1:
+        raise _UnsupportedFragment(
+            "E-STORE",
+            "the buffer of a window does not hold its elements one after the other",
+            access,
+        )
+    if elements is None or extent is None or elements < extent * window.pitch:
+        raise _UnsupportedFragment(
+            "E-STORE",
+            f"the buffer of a window does not hold {window.pitch} elements for "
+            "every row of the worklist",
+            access,
+        )
+    row = window.row.meta.get("val") if isinstance(window.row, Node) else None
+    if not isinstance(row, torch.Tensor) or (
+        row.dtype != torch.int64 and elements >= 2**31
+    ):
+        raise _UnsupportedFragment(
+            "E-STORE",
+            "the rows of a window are not 64-bit integers, and the buffer is "
+            "larger than their products with the pitch can address",
+            access,
+        )
+
+
+def _check_worklist_store(
+    store: Node,
+    subscripts: Sequence[object],
+    mask: object,
+    rows: Tcgen05WorklistRows,
+) -> None:
+    """The store of a worklist program: ``out[rows, columns]`` under the
+    worklist's row mask, where ``rows`` is the worklist's row index (as it
+    is, or as a column: ``rows[:, None]``) and ``columns`` the column tile
+    or an index tensor derived from it alone."""
+    named = worklist_subscripts(store)
+    if named is None:
+        raise _UnsupportedFragment(
+            "E-STORE", "the store does not subscript rows and columns", store
+        )
+    row, column = named
+    _check_worklist_window(store, rows)
+    if _shape_only_source(row) is not rows.row_index:
+        raise _UnsupportedFragment(
+            "E-STORE", "the store's rows are not the rows of the worklist", store
+        )
+    if not _worklist_columns(column, rows):
+        raise _UnsupportedFragment(
+            "E-STORE",
+            "the store's columns are not derived from the contraction's column tile",
+            store,
+        )
+    if not _worklist_row_mask(mask, rows):
+        raise _UnsupportedFragment(
+            "E-MASK",
+            "the store's mask is not the worklist's row mask (`valid[:, None]`)",
+            store,
+        )
 
 
 def _keeps_tile_shape(value: Node, boundaries: Collection[Node]) -> bool:
@@ -2175,11 +2831,12 @@ def analyze_tcgen05_fragment_epilogue_candidate(
     anchor: Node,
     *,
     expected_output_block_ids: tuple[int, ...],
+    rows: Tcgen05WorklistRows | None = None,
 ) -> Tcgen05FragmentEpilogueCandidate:
     """Side-effect-free preflight sharing the fragment planner's extraction.
 
     Returns why the code after the contraction is not a fragment epilogue, or
-    the candidate.
+    the candidate.  ``rows`` asks for the program of a grouped worklist.
 
     A decline hands a kernel to the generic lowering.  A kernel that the
     preflight held before the later forms, and that compiled under no
@@ -2192,6 +2849,19 @@ def analyze_tcgen05_fragment_epilogue_candidate(
     then is declined like any other kernel: the proofs that came with the
     forms are made for it too.
     """
+    if rows is not None:
+        # The program of a grouped worklist is asked for itself: what the
+        # preflight held before the later forms is a fragment epilogue's.
+        try:
+            regions = _extract_worklist_regions(graphs, anchor, rows)
+        except _UnsupportedFragment as error:
+            return Tcgen05FragmentEpilogueCandidate(error.decline(anchor))
+        return Tcgen05FragmentEpilogueCandidate(
+            None,
+            ordinary_forms=regions[0].ordinary_forms,
+            stores=tuple(region.store for region in regions),
+            owned=frozenset(node for region in regions for node in region.owned),
+        )
     kept: _Region | None = None
     ends_the_bind = False
     try:
@@ -3357,6 +4027,7 @@ def _collect_demands(
             current.target is tile_index
             or _is_iota(current)
             or _is_literal_scalar(current)
+            or _is_literal_fill(current)
         ):
             return frozenset()
         source = current.args[0] if current.args else None
@@ -3387,6 +4058,8 @@ def _collect_demands(
             return frozenset(demands)
         inputs = _where_inputs(current)
         if inputs is None:
+            inputs = _lane_instruction_operands(current)
+        if inputs is None:
             inputs = _pointwise_inputs(current)
         if inputs is not None:
             demands: set[tuple[Node, _Index]] = set()
@@ -3409,6 +4082,16 @@ def _collect_demands(
     def choose(selector: _Index, left: object, right: object) -> object:
         if not isinstance(left, frozenset) or not isinstance(right, frozenset):
             raise _UnsupportedFragment("E-NODE", "join of two non-values", node)
+        if region.leaves and _constant_index(selector) is None:
+            # The lanes of a grouped worklist render no output coordinate
+            # (``worklist_program.render_worklist_programs``): a join there
+            # is the same side at every output.
+            raise _UnsupportedFragment(
+                "E-LIMIT",
+                "a join whose side depends on the output's row or column in the "
+                "value of a grouped worklist's program",
+                node,
+            )
         return left | right
 
     result = _resolve_shape(
@@ -4007,6 +4690,34 @@ class _Evaluator:
         self.lines.append(_render_statements(statements, self.indent))
         return self._bind("tcgen05_epi_value", result)
 
+    def _lane_instruction(
+        self, node: Node, flat: _Index, operands: tuple[Node, ...]
+    ) -> ast.AST:
+        """One instruction over the lane's values (``hl.inline_asm_elementwise``),
+        through the helper the generic lowering calls once per element."""
+        config = self.state.device_function.config
+        backend = CompileEnvironment.current().backend
+        shape = _shape(node, config)
+        values = [
+            f"{backend.dtype_str(operand.meta['val'].dtype)}("
+            + ast.unparse(
+                self.evaluate(
+                    operand, _broadcast_flat(flat, shape, _shape(operand, config))
+                )
+            )
+            + ")"
+            for operand in operands
+        ]
+        asm, constraints = node.args[:2]
+        return self._bind(
+            "tcgen05_epi_value",
+            expr_from_string(
+                f"_cute_inline_asm_elementwise(({', '.join(values)},), asm={asm!r}, "
+                f"constraints={constraints!r}, "
+                f"dtype={backend.dtype_str(node.meta['val'].dtype)}, is_pure=True)"
+            ),
+        )
+
     def _where(self, node: Node, flat: _Index, inputs: tuple[Node, ...]) -> ast.AST:
         config = self.state.device_function.config
         shape = _shape(node, config)
@@ -4051,15 +4762,16 @@ class _Evaluator:
                 return self._tile_index(current, current_flat)
             if _is_iota(current):
                 return self._iota(current, current_flat)
-            if _is_literal_scalar(current):
+            if _is_literal_scalar(current) or _is_literal_fill(current):
                 dtype = CompileEnvironment.current().backend.dtype_str(
                     current.meta["val"].dtype
                 )
+                literal = current.args[0 if _is_literal_scalar(current) else 1]
                 return self._bind(
                     "tcgen05_epi_scalar",
                     expr_from_string(
                         f"{dtype}({{value}})",
-                        value=ast.Constant(cast("bool | int | float", current.args[0])),
+                        value=ast.Constant(cast("bool | int | float", literal)),
                     ),
                 )
             if (selection := _where_inputs(current)) is not None:
@@ -4071,6 +4783,8 @@ class _Evaluator:
                 and _is_host_tensor(source)
             ):
                 return self._host_load(current, current_flat)
+            if (instruction := _lane_instruction_operands(current)) is not None:
+                return self._lane_instruction(current, current_flat, instruction)
             operands = _pointwise_operands(current)
             if operands is not None:
                 return self._pointwise(current, current_flat, operands)

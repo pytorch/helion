@@ -1515,6 +1515,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
         epi_tile_shape=epi_tile_shape,
         immutable_ab_tensormaps=immutable_tensormaps,
         immutable_d_tensormap=immutable_tensormaps,
+        output_staging=smem_facts.output_staging,
     )
     if required_bytes <= target_capacity_bytes:
         return None
