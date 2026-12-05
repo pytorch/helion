@@ -1411,12 +1411,13 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             *cls._pair_m_edge_candidate(env, m, n, k),
             # (a batch's aligned widths are the default's only in the regime
             # the batched model was measured in: ``_batched_aligned_n_default``,
-            # and an epilogue that adds a residual or a bias row keeps the
-            # tile it was measured with: its aligned widths are the search's,
-            # ``DenseGemmFacts.additive_aux``)
+            # and an epilogue that adds a residual or a bias row, or applies an
+            # elementwise op, keeps the tile it was measured with: its aligned
+            # widths are the search's, ``DenseGemmFacts.extended_epilogue``)
             *(
                 seeds.dense_aligned_n_seed_configs(state)
-                if dense is None or (dense.batch is None and not dense.additive_aux)
+                if dense is None
+                or (dense.batch is None and not dense.extended_epilogue)
                 else ()
             ),
         ]:

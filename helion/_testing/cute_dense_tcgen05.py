@@ -383,6 +383,20 @@ def bias_residual_mm_into(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def relu_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """An elementwise op of the FP32 accumulator: ``torch.relu(acc)``."""
+    m, k = a.shape
+    n = b.shape[1]
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.relu(acc).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def promoted_bias_mm_into(
     a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
 ) -> None:
@@ -572,8 +586,9 @@ def user_bound_mm(a: torch.Tensor, b: torch.Tensor, maximum: int) -> torch.Tenso
 def unsupported_epilogue_mm(
     a: torch.Tensor, b: torch.Tensor, aux: torch.Tensor, kind: hl.constexpr
 ) -> torch.Tensor:
-    """Epilogues outside the proved chain of scales and additive auxiliary
-    operands (``dense_gemm.prove_dense_gemm_facts``)."""
+    """Epilogues outside the proved chain of scales, additive auxiliary
+    operands and elementwise ops of the accumulator
+    (``dense_gemm.prove_dense_gemm_facts``)."""
     m, k = a.shape
     n = b.shape[1]
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)

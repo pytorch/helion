@@ -43,6 +43,7 @@ from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import promoted_bias_mm_into
+from helion._testing.cute_dense_tcgen05 import relu_mm
 from helion._testing.cute_dense_tcgen05 import scale_bias_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
@@ -2608,9 +2609,31 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
 
 
 @skipIfNotCUDA()
-class TestCuteTcgen05AlignedAdditiveEpilogue(RefEagerTestDisabled, TestCase):
+class TestCuteTcgen05AlignedExtendedEpilogue(RefEagerTestDisabled, TestCase):
+    def test_elementwise_epilogues_run_aligned_width_pairs(self) -> None:
+        # A ReLU of the accumulator on the 256x224 pair, over N = 4096: 18
+        # whole tiles and a clipped one (64 wide).
+        torch.manual_seed(0)
+        m, k, n = 1024, 512, 4096
+        a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+        bound = relu_mm.bind((a, b))
+        config = helion.Config(
+            **dense_aligned_n_defaults(),
+            tcgen05_tile_n=224,
+            block_sizes=[256, 256, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_ab_stages=6,
+            tcgen05_c_stages=2,
+        )
+        self.assertIn("CtaGroup.TWO, (256, 224)", bound.to_code(config))
+        bound.set_config(config)
+        out = bound(a, b)
+        expected = torch.relu(a.float() @ b.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
     def test_additive_epilogues_run_aligned_width_pairs(self) -> None:
-        # A residual and (Inductor's addmm order) a bias row added on the
+        # A residual and (Inductor's addmm order) a bias row on the
         # 256x224 pair. N = 4096 ends in a clipped tile (18 x 224 + 64),
         # which the register reads and the epilogue-issued ring both run
         # (the ring's loads zero-fill past N, the TMA store clips; at
