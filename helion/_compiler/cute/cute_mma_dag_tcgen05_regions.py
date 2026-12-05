@@ -5037,6 +5037,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                                     init.dtype,
                                     paired,
                                     readonly=self.readonly(init),
+                                    hi_address=self.pair_hi_address(
+                                        init, tuple(coords)
+                                    ),
                                 )
                                 if carry.init_value is None:
                                     self.emit(f"{name}[{j}] = cutlass.Float32({lo})")

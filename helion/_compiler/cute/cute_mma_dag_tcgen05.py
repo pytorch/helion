@@ -4155,6 +4155,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                                     init.dtype,
                                     paired,
                                     readonly=self.readonly(init),
+                                    hi_address=self.pair_hi_address(
+                                        init, tuple(coords)
+                                    ),
                                 )
                                 self.emit(f"{name}[{j}] = cutlass.Float32({lo})")
                                 self.emit(f"{name}[{j + 1}] = cutlass.Float32({hi})")
@@ -4203,14 +4206,21 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             self.slot_regs[target] = prefix
             loaded.add(target)
 
-    def derived_pair_address(self, step: Derived, access: Access, col: int) -> str:
-        """Address of the pair ``(col, col + 1)`` of the derived value's
+    def derived_pair_coords(
+        self, step: Derived, access: Access, col: int
+    ) -> tuple[str, ...]:
+        """Coordinates of the pair ``(col, col + 1)`` of the derived value's
         2-D tile input in this thread's row."""
         coords = ["0"] * len(access.dims)
         positions = access.tile_positions
         coords[positions[0]] = self.row_var(step.slot)
         coords[positions[1]] = self.col_expr(step.slot, col)
-        return self.address(access, tuple(coords))
+        return tuple(coords)
+
+    def derived_pair_address(self, step: Derived, access: Access, col: int) -> str:
+        """Address of the pair ``(col, col + 1)`` of the derived value's
+        2-D tile input in this thread's row."""
+        return self.address(access, self.derived_pair_coords(step, access, col))
 
     def emit_derived_prefetch(self, step: Derived) -> None:
         """Issue this iteration's pair loads of the derived value's 2-D tile
@@ -4230,7 +4240,13 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 self.derived_words[(access.node, col)] = (word,)
             else:
                 lo, hi = self.pair_load(
-                    address, access.dtype, paired, readonly=self.readonly(access)
+                    address,
+                    access.dtype,
+                    paired,
+                    readonly=self.readonly(access),
+                    hi_address=self.pair_hi_address(
+                        access, self.derived_pair_coords(step, access, col)
+                    ),
                 )
                 self.derived_words[(access.node, col)] = (lo, hi)
 
@@ -4314,6 +4330,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                             self.derived_pair_address(step, access, c),
                             access.dtype,
                             self.pairs_aligned(access, 1),
+                            hi_address=self.pair_hi_address(
+                                access, self.derived_pair_coords(step, access, c)
+                            ),
                         )
                     elif len(words) == 1:
                         unpack = (
