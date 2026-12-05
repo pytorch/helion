@@ -3241,12 +3241,13 @@ class SubscriptIndexing(NamedTuple):
         def _is_size_one(size: int | torch.SymInt) -> bool:
             return env.known_equal(size, 1)
 
-        # A size-1 dimension contributes offset 0, so its term is dropped. That
-        # also drops its shape, so track whether a block shaped term survives.
+        # A size-1 dimension, or one indexed by the literal 0, contributes offset
+        # 0, so its term is dropped and this offset requests no stride for it.
+        # That also drops its shape, so track whether a block shaped term survives.
         index_expr = []
         block_shaped = False
         for i, idx in enumerate(per_dim.dim_index_exprs):
-            if not _is_size_one(fake_value.size(i)):
+            if idx != "0" and not _is_size_one(fake_value.size(i)):
                 stride = state.device_function.tensor_stride(fake_value, i).name
                 if wide_offsets:
                     # Descriptor coordinates are Int32; the strided storage
