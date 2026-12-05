@@ -261,20 +261,34 @@ def test_a_cycle_reading_counts_what_a_call_adds_to_the_work() -> None:
         torch.cuda._sleep(spin)
         return torch.add(x, 2.0, out=out)
 
-    cheap = 1000.0 * time_sequence_cycles(_candidate, loaded, rep=30)
-    slow = 1000.0 * time_sequence_cycles(spinning, loaded, rep=30)
-    # (the spin's own time, on the device's clock as it runs now)
-    spin_us = 1000.0 * float(
-        benchmarking.do_bench(
-            functools.partial(torch.cuda._sleep, spin),
-            warmup=5,
-            rep=30,
-            return_mode="median",
-            l2_flush_mode="off",
+    def reading() -> tuple[float, float, float]:
+        cheap = 1000.0 * time_sequence_cycles(_candidate, loaded, rep=30)
+        slow = 1000.0 * time_sequence_cycles(spinning, loaded, rep=30)
+        # (the spin's own time, on the device's clock as it runs now)
+        spin_us = 1000.0 * float(
+            benchmarking.do_bench(
+                functools.partial(torch.cuda._sleep, spin),
+                warmup=5,
+                rep=30,
+                return_mode="median",
+                l2_flush_mode="off",
+            )
         )
-    )
-    assert 0.0 < cheap < spin_us / 4 and math.isfinite(slow)
-    assert 0.5 * spin_us < slow - cheap < 2.0 * spin_us
+        return cheap, slow, spin_us
+
+    # (the CI jobs' xdist workers share the GPU, and a neighbour's kernels push
+    # a reading up: the cheap call reads high in the rounds they land in, and
+    # now and then the spinning call's reading jumps. So the test takes several
+    # interleaved rounds and reads the cheap call's least disturbed round, the
+    # spinning call's median round, and the range of the spin's own time over
+    # the same rounds.)
+    cheaps, slows, spins = zip(*(reading() for _ in range(9)), strict=True)
+    cheap = min(cheaps)
+    slow = statistics.median(slows)
+    readings = (cheaps, slows, spins)
+    assert 0.0 < cheap < min(spins) / 4, readings
+    assert all(math.isfinite(s) for s in slows), readings
+    assert 0.5 * min(spins) < slow - cheap < 2.0 * max(spins), readings
 
 
 @skipIfRocm("the spin kernel's clock rate is NVIDIA's")
@@ -309,7 +323,12 @@ def test_every_call_of_a_cycle_replay_has_the_work_behind_it(
     loaded = sequence.prelude((made, out)).loaded()
     loaded.run()
     order.clear()
-    assert math.isfinite(time_sequence_cycles(call, loaded, rep=5))
+    # The order is what this checks.  The reading may be ``inf``: interference
+    # can leave no positive difference between the replays, and the timer then
+    # reads ``inf`` by contract (``time_sequence_cycles``), as it did beside a
+    # stress kernel on the machine's other GPU (alone, the test passed, its
+    # order checks included).
+    time_sequence_cycles(call, loaded, rep=5)
     # The host runs the steps in the order of the graphs' nodes, in each
     # capture and in the eager run ahead of it; the capture of the work and
     # the call comes last, one round of the two copies and the work.
