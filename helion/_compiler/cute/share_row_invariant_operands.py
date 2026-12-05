@@ -117,8 +117,10 @@ The search keeps the trade where it wins.  The kernel's structure offers
 the knob wherever a row reduction loads such an operand
 (``has_row_invariant_operands``), at every extent, so that every shape has
 one structural fingerprint.  The knob is live at a shape under three
-conditions: the shape holds the seeded layout, the persistent row on 2 or
-4 one-warp rows at its 16-byte packet; the row-invariant operands carry at
+conditions: the shape holds the seeded layout on one row tile axis, the
+persistent row on 2 or 4 one-warp rows at its 16-byte packet (rows on
+several tile axes take that layout as a seed, with the knob pinned off:
+this pass stages one row axis); the row-invariant operands carry at
 least the bytes each row streams in; and none of this pass's known declines
 applies to that layout (``staging_declines``: on the train kernels, exactly
 where the layout stages).  Exactly there the compiler seeds carry it on

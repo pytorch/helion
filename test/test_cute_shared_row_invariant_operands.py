@@ -17,7 +17,8 @@ at least the bytes each row streams in; the knob is live, and those seeds
 carry it on, where the pass stages them (no dropout cutoff, side effect,
 operand read by the first reduction or statistic stored before an operand
 loads), and elsewhere the seeds are the layout alone and normalization pins
-the knob off.
+the knob off, as on rows over several tile axes, whose groups take the
+innermost axis each divides.
 """
 
 from __future__ import annotations
@@ -656,6 +657,118 @@ def test_the_knob_on_seeds_exist_only_where_the_layout_does() -> None:
     ]
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _tiled_rows_layer_norm(
+    x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> None:
+    # A LayerNorm whose rows a [Z, Y, X] tiling walks, as helion.inductor
+    # tiles Swin's windows: one tile axis per dim of the rows.
+    z, y, cols, h = x.size()
+    for tile_z, tile_y, tile_x in hl.tile([z, y, cols]):
+        row = x[tile_z, tile_y, tile_x, :].to(torch.float32)
+        weight = w[:].to(torch.float32)
+        bias = b[:].to(torch.float32)
+        mean = torch.sum(row, -1) / h
+        centered = row - mean[:, :, :, None]
+        var = torch.sum(centered * centered, -1) / h
+        normed = centered * torch.rsqrt(var + 1e-5)[:, :, :, None]
+        out[tile_z, tile_y, tile_x, :] = (normed * weight + bias).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _tiled_rows_layer_norm_2d(
+    x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> None:
+    # The same over rows that a [Y, X] tiling walks.
+    y, cols, h = x.size()
+    for tile_y, tile_x in hl.tile([y, cols]):
+        row = x[tile_y, tile_x, :].to(torch.float32)
+        weight = w[:].to(torch.float32)
+        bias = b[:].to(torch.float32)
+        mean = torch.sum(row, -1) / h
+        centered = row - mean[:, :, None]
+        var = torch.sum(centered * centered, -1) / h
+        normed = centered * torch.rsqrt(var + 1e-5)[:, :, None]
+        out[tile_y, tile_x, :] = (normed * weight + bias).to(out.dtype)
+
+
+def _tiled_rows_args(
+    *extents: int, dtype: torch.dtype = torch.bfloat16, permuted: bool = False
+) -> tuple[torch.Tensor, ...]:
+    x = torch.randn(*extents, 256).to(dtype)
+    if permuted:
+        # Rows of unit stride whose outer dims are transposed in memory.
+        x = torch.randn(extents[1], extents[0], *extents[2:], 256).to(dtype)
+        x = x.transpose(0, 1)
+    w, b = torch.randn(256).to(dtype), torch.randn(256).to(dtype)
+    return (x, w, b, torch.empty(*extents, 256, dtype=dtype))
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _tiled_rows_rms_norm(
+    x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    # A residual RMSNorm over rows a [Z, Y, X] tiling walks: two rows of
+    # bf16 beside one bf16 weight, below the bytes the layout needs.
+    z, y, cols, h = x.size()
+    for tile_z, tile_y, tile_x in hl.tile([z, y, cols]):
+        row = x[tile_z, tile_y, tile_x, :].to(torch.float32)
+        row = row + r[tile_z, tile_y, tile_x, :].to(torch.float32)
+        ms = torch.sum(row * row, -1) / h
+        normed = row * torch.rsqrt(ms + 1e-6)[:, :, :, None]
+        out[tile_z, tile_y, tile_x, :] = (normed * w[:].to(torch.float32)).to(
+            torch.bfloat16
+        )
+
+
+def test_rows_on_several_tile_axes_take_the_layout_seeds() -> None:
+    # Rows on three tile axes: each group of two and four one-warp rows goes
+    # on the innermost axis whose extent it divides (Y of 4 here, X of 7
+    # would mask a row), persistent at the 16-byte packet, and the knob,
+    # whose staging pass takes one row axis, stays pinned off. With no axis
+    # the groups divide, or operand bytes below the row bytes, the family
+    # adds nothing, and the pin says why.
+    def added(kernel: helion.Kernel, args: tuple[object, ...]) -> tuple[list[Any], str]:
+        bound = cpu_bind(kernel, args)
+        configs = _family_seeds(kernel, args, bound)
+        for config in configs:
+            assert not config.get(KEY)
+            bound.to_triton_code(config)
+        spec = bound.config_spec
+        assert spec.cute_share_invariant_operand_fires is False
+        layouts = [
+            (c["block_sizes"], c["num_threads"], c["cute_vector_widths"][0])
+            for c in configs
+        ]
+        return layouts, spec.cute_share_invariant_operand_pin_reason
+
+    seeds, reason = added(_tiled_rows_layer_norm, _tiled_rows_args(16, 4, 7))
+    assert seeds == [([1, 2, 1], [1, 2, 1, 32], 8), ([1, 4, 1], [1, 4, 1, 32], 8)]
+    assert "several tile axes" in reason
+    # Outer dims transposed in memory: the rows keep their packets.
+    permuted = _tiled_rows_args(16, 4, 7, permuted=True)
+    assert added(_tiled_rows_layer_norm, permuted)[0] == seeds
+    # fp32 rows take 4-lane packets; over [Y, X] the groups go on Y of 6
+    # (2 divides it, 4 does not and X of 9 takes neither).
+    two = _tiled_rows_args(6, 9, dtype=torch.float32)
+    assert added(_tiled_rows_layer_norm_2d, two)[0] == [([2, 1], [2, 1, 32], 4)]
+    # No axis the groups divide.
+    seeds, reason = added(_tiled_rows_layer_norm, _tiled_rows_args(3, 5, 7))
+    assert seeds == []
+    assert "none of whose static extents" in reason
+    # Two bf16 rows of 256 beside one bf16 weight: 512 operand bytes against
+    # 1024 row bytes.
+    rms = (
+        *_tiled_rows_args(16, 4, 7)[:1],
+        _bf16(16, 4, 7, 256),
+        _bf16(256),
+        _empty(16, 4, 7, 256),
+    )
+    seeds, reason = added(_tiled_rows_rms_norm, rms)
+    assert seeds == []
+    assert "bytes of row data" in reason
+
+
 def _traffic(bound: Any) -> tuple[int, int]:
     return _operand_and_row_bytes(bound.host_function.device_ir)
 
@@ -709,11 +822,14 @@ def test_the_knob_needs_the_operands_to_outweigh_each_rows_stream(
 
 
 def _family_seeds(
-    kernel: helion.Kernel, args: tuple[object, ...]
+    kernel: helion.Kernel, args: tuple[object, ...], bound: Any = None
 ) -> list[dict[str, object]]:
     """The seeds ``shared_operand_row_seed_configs`` adds: the bind's seed
-    list past the one a bind without that family gives."""
-    seeds = [s.config for s in cpu_bind(kernel, args).config_spec.compiler_seed_configs]
+    list past the one a bind without that family gives (``bound``: the
+    kernel already bound to ``args``, whose seeds are the first list)."""
+    if bound is None:
+        bound = cpu_bind(kernel, args)
+    seeds = [s.config for s in bound.config_spec.compiler_seed_configs]
     with patch(
         "helion._compiler.cute.autotune.heuristics.shared_operand_row_seed_configs",
         return_value=[],
