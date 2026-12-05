@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from itertools import starmap
+import math
 from typing import TYPE_CHECKING
 
 import sympy
@@ -15,12 +16,16 @@ from helion._compiler.host_function import HostFunction
 from helion._compiler.pallas.dma import DmaTransfer
 from helion._compiler.pallas.dma import allocate_dma_resources
 from helion._compiler.pallas.dma import async_copy_statements
+from helion._compiler.pallas.plan_tiling import pattern_value_dims
 from helion._compiler.pallas.vmem_scalar_load import classify_vmem_scalar_load
 from helion._compiler.pallas.vmem_scalar_load import emit_vmem_scalar_load
 from helion._compiler.variable_origin import TileEndOrigin
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Sequence
+    from typing import NoReturn
 
     from torch.fx.node import Node
 
@@ -118,16 +123,130 @@ def load_expr(
         )
     else:
         result = emit_vmem_scalar_load(tensor, active_name, parts, scalar_load)
+    return _expanded_and_masked(state, subscript, tensor, result, none_dims)
+
+
+def with_unit_axes(block: ast.AST, none_dims: list[int]) -> ast.AST:
+    """A block read from a ref, with the unit axes that the ``None`` entries
+    of its subscript make (``index_parts`` returns their dims, in order)."""
+    for dim in none_dims:
+        block = expr_from_string(f"jnp.expand_dims({{block}}, axis={dim})", block=block)
+    return block
+
+
+def without_unit_axes(value: ast.AST, none_dims: list[int]) -> ast.AST:
+    """A value of a subscript's shape as the block that a ref takes: without
+    the unit axes of the subscript's ``None`` entries, which index no dim of
+    the ref (``index_parts`` leaves them out of the index)."""
+    if not none_dims:
+        return value
+    axes = ", ".join(map(str, none_dims))
+    return expr_from_string(f"jnp.squeeze({{value}}, axis=({axes},))", value=value)
+
+
+def _expanded_and_masked(
+    state: CodegenState,
+    subscript: list[object],
+    tensor: torch.Tensor,
+    result: ast.AST,
+    none_dims: list[int],
+) -> ast.AST:
+    """A loaded block as the value of its load: with the unit axes of the
+    subscript's ``None`` entries, then masked.  The mask is shaped for the
+    value with those axes (``_load_mask_expr``), so it comes last."""
+    result = with_unit_axes(result, none_dims)
     mask_expr = _load_mask_expr(state, subscript, tensor)
     if mask_expr is not None:
-        result = expr_from_string(
-            "{result} * ({mask})", result=result, mask=expr_from_string(mask_expr)
-        )
-    for dim in none_dims:
-        result = expr_from_string(
-            f"jnp.expand_dims({{result}}, axis={dim})", result=result
-        )
+        result = select_by_mask(result, mask_expr, tensor.dtype)
     return result
+
+
+def select_by_mask(value: ast.AST, mask: str | ast.AST, dtype: torch.dtype) -> ast.AST:
+    """``value`` with a zero of ``dtype`` in the elements that ``mask``
+    excludes.
+
+    A select, not a multiply by the mask: ``0 * nan`` and ``0 * inf`` are
+    NaN, so a multiply lets a value that is not finite in an excluded
+    element into the result.  ``mask`` is shaped for ``value``: a tile's
+    mask cast to ``dtype`` (an expression's text), or the boolean value of
+    an ``extra_mask``.  ``jnp.where`` reads any nonzero as true, and the
+    result has the dtype a multiply by the cast mask gives.
+    """
+    backend = CompileEnvironment.current().backend
+    return expr_from_string(
+        backend.where_expr("{mask}", "{value}", backend.full_expr([], "0", dtype)),
+        mask=expr_from_string(f"({mask})") if isinstance(mask, str) else mask,
+        value=value,
+    )
+
+
+def mask_in_block_dims(
+    mask: ast.AST,
+    mask_arg: object,
+    tensor: torch.Tensor,
+    subscript: list[object] | tuple[object, ...],
+    op: str,
+) -> ast.AST:
+    """An ``extra_mask`` as a select over the block of ``subscript`` takes it.
+
+    The select has to give a value of the block's shape, which is all a ref
+    takes.  A mask of the block's dims, or of fewer, broadcasts to it.  Dims
+    of one element ahead of the block's are dropped, as an assignment drops
+    them from its value and as reference mode drops them from the mask.  A
+    mask that is known not to fit is declined: another dim ahead, more than
+    one element where the block has one (the dim of a ``None``), or a size
+    that is known and is not the block's.  Sizes that are not known are
+    left to JAX's broadcast.
+    """
+    from helion import exc
+    from helion._compiler.indexing_strategy import SubscriptIndexing
+
+    if not isinstance(mask_arg, torch.Tensor):
+        return mask
+    block_shape = SubscriptIndexing.compute_shape(tensor, list(subscript))
+    ahead = max(mask_arg.ndim - len(block_shape), 0)
+    env = CompileEnvironment.current()
+    fits = all(env.known_equal(size, 1) for size in mask_arg.shape[:ahead])
+    for size, block in zip(
+        reversed(mask_arg.shape[ahead:]), reversed(block_shape), strict=False
+    ):
+        if env.known_equal(size, block) or env.known_equal(size, 1):
+            continue
+        if env.known_equal(block, 1) or (
+            isinstance(size, int) and isinstance(block, int)
+        ):
+            fits = False
+    if not fits:
+        raise exc.BackendUnsupported(
+            "pallas",
+            f"an extra_mask on {op} whose dims are not the block's",
+        )
+    if not ahead:
+        return mask
+    return expr_from_string(f"{{mask}}[{', '.join(['0'] * ahead)}]", mask=mask)
+
+
+def select_gathered_by_load_mask(
+    state: CodegenState,
+    subscript: list[object] | tuple[object, ...],
+    tensor: torch.Tensor,
+    block: ast.AST,
+) -> ast.AST:
+    """A gathered ``block`` with 0 in the lanes that the load's tiles mask.
+
+    The value of a load is 0 there, and what reads it relies on that (a sum
+    does not mask again).  A gather fills those lanes: with the table's own
+    elements past a tile of the subscript, and with row 0 past a tile of the
+    index tensor, whose index is 0 there.
+
+    ``block`` is the gathered value ahead of the unit axes of the subscript's
+    ``None`` entries, and the mask is laid out for that, so the select does
+    not depend on where the gather puts those axes.
+    """
+    mask_expr = _load_mask_expr(state, [*subscript], tensor, unit_axes=False)
+    if mask_expr is None:
+        return block
+    return select_by_mask(block, mask_expr, tensor.dtype)
 
 
 def _hbm_load_expr(
@@ -189,16 +308,7 @@ def _hbm_load_expr(
         state.codegen.add_statement(statement)
 
     result = expr_from_string(f"{resources.scratch}[...]")
-    mask_expr = _load_mask_expr(state, subscript, tensor)
-    if mask_expr is not None:
-        result = expr_from_string(
-            "{result} * ({mask})", result=result, mask=expr_from_string(mask_expr)
-        )
-    for dim in none_dims:
-        result = expr_from_string(
-            f"jnp.expand_dims({{result}}, axis={dim})", result=result
-        )
-    return result
+    return _expanded_and_masked(state, subscript, tensor, result, none_dims)
 
 
 def resident_ref_load_expr(
@@ -279,10 +389,74 @@ def maybe_codegen_resident_prep_cache_read(
     return expr_from_string(read)
 
 
+def _tile_mask_term(
+    state: CodegenState,
+    block_id: int,
+    sizes: Sequence[int | torch.SymInt],
+    value_dim: int,
+    dtype_str: str,
+) -> str | None:
+    """The mask of ``block_id``'s tile, cast to ``dtype_str`` and laid out
+    for dim ``value_dim`` of a value of ``sizes``; ``None`` when the tile's
+    loop has no mask."""
+    mask_var = state.codegen.mask_var(block_id)
+    if mask_var is None:
+        return None
+    env = CompileEnvironment.current()
+    if env.is_jagged_tile(block_id):
+        mask_shape = env.jagged_tile_mask_shapes[block_id]
+        expand = state.tile_strategy.jagged_tile_expand_str(mask_shape, sizes)
+    else:
+        expand = state.tile_strategy.expand_str(sizes, value_dim)
+    return f"({mask_var}.astype({dtype_str}){expand})"
+
+
+def index_tensor_mask_terms(
+    state: CodegenState,
+    index: torch.Tensor,
+    sizes: Sequence[int | torch.SymInt],
+    first_dim: int,
+    dtype_str: str,
+) -> list[str]:
+    """The masks of the tiles that make the dims of ``index``, the index
+    tensor of a gather or of a store through one, each laid out for its dim
+    of a value of ``sizes`` whose dims from ``first_dim`` on are the index
+    tensor's.
+
+    Each dim of the index tensor that is a tile with a mask gets a term,
+    whether or not the tile covers the index tensor: the lanes past the
+    tile's range, and the padding past the index tensor's end, hold the
+    index 0, which names a row of the table or of the store's target.  Not
+    a tile whose mask is deferred to the consumer, nor a compact-worklist
+    row tile whose unowned rows can never reach a store
+    (``ordered_carry.unowned_rows_never_stored``).
+    """
+    from helion._compiler.pallas.ordered_carry import unowned_rows_never_stored
+
+    assert state.fx_node is not None
+    deferred = state.fx_node.meta.get("pallas_deferred_mask_block_ids") or frozenset()
+    env = CompileEnvironment.current()
+    terms: list[str] = []
+    for index_dim, size in enumerate(index.size()):
+        block_id = env.get_block_id(size)
+        if (
+            block_id is None
+            or block_id in deferred
+            or unowned_rows_never_stored(state, block_id)
+        ):
+            continue
+        term = _tile_mask_term(state, block_id, sizes, first_dim + index_dim, dtype_str)
+        if term is not None:
+            terms.append(term)
+    return terms
+
+
 def _load_mask_expr(
     state: CodegenState,
     subscript: list[object],
     tensor: torch.Tensor,
+    *,
+    unit_axes: bool = True,
 ) -> str | None:
     """Build a mask expression for a Pallas load to zero out-of-bounds data.
 
@@ -297,12 +471,16 @@ def _load_mask_expr(
     cause a shape mismatch against the smaller ref. Nor is a compact-worklist
     row tile whose unowned rows can never reach a store
     (``ordered_carry.unowned_rows_never_stored``).
+
+    An index tensor (a gather) makes dims of the value as well; the terms
+    of its tiles are ``index_tensor_mask_terms``'.
+
+    The mask is laid out for the loaded value, or with ``unit_axes=False``
+    for that value without the unit axes of the subscript's ``None`` entries.
     """
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.pallas.ordered_carry import unowned_rows_never_stored
-    from helion._compiler.pallas.plan_tiling import ArbitraryIndexPattern
-    from helion._compiler.pallas.plan_tiling import TileBeginWithOffsetPattern
-    from helion._compiler.pallas.plan_tiling import TileIndexWithOffsetPattern
+    from helion._compiler.pallas.plan_tiling import TensorIndexPattern
     from helion._compiler.pallas.plan_tiling import TilePattern
 
     assert state.fx_node is not None
@@ -313,23 +491,27 @@ def _load_mask_expr(
     indexing_patterns = _get_indexing_patterns(state, tensor)
     env = CompileEnvironment.current()
     output_sizes = [*output_val.size()]
+    if not unit_axes:
+        value_dim = 0
+        unit_dims: set[int] = set()
+        for idx, pattern in zip(subscript, indexing_patterns, strict=True):
+            if idx is None:
+                unit_dims.add(value_dim)
+            value_dim += pattern_value_dims(pattern)
+        output_sizes = [
+            size for dim, size in enumerate(output_sizes) if dim not in unit_dims
+        ]
     # Dims whose mask has been deferred to a downstream ``_mask_to`` by
     # ``defer_pallas_load_masks`` -- masked later in the consumer layout instead.
     deferred = state.fx_node.meta.get("pallas_deferred_mask_block_ids") or frozenset()
     mask_exprs: list[str] = []
-    dtype_str: str | None = None
+    dtype_str = env.backend.dtype_str(tensor.dtype)
     out_dim = 0
     tensor_dim = 0
 
-    squeezing_patterns = (
-        ArbitraryIndexPattern,
-        TileIndexWithOffsetPattern,
-        TileBeginWithOffsetPattern,
-    )
-
     for idx, pattern in zip(subscript, indexing_patterns, strict=True):
         if idx is None:
-            out_dim += 1
+            out_dim += int(unit_axes)
             continue
 
         if isinstance(pattern, TilePattern):
@@ -344,24 +526,20 @@ def _load_mask_expr(
                 and _tile_needs_mask(state, block_id, tensor, tensor_dim)
                 and not unowned_rows_never_stored(state, block_id)
             ):
-                mask_var = state.codegen.mask_var(block_id)
-                if mask_var is not None:
-                    if dtype_str is None:
-                        dtype_str = env.backend.dtype_str(tensor.dtype)
-                    if env.is_jagged_tile(block_id):
-                        mask_shape = env.jagged_tile_mask_shapes[block_id]
-                        expand = state.tile_strategy.jagged_tile_expand_str(
-                            mask_shape, output_sizes
-                        )
-                    else:
-                        expand = state.tile_strategy.expand_str(output_sizes, out_dim)
-                    expr = f"({mask_var}.astype({dtype_str}){expand})"
-                    mask_exprs.append(expr)
+                term = _tile_mask_term(
+                    state, block_id, output_sizes, out_dim, dtype_str
+                )
+                if term is not None:
+                    mask_exprs.append(term)
+        elif isinstance(pattern, TensorIndexPattern):
+            assert isinstance(idx, torch.Tensor)
+            mask_exprs.extend(
+                index_tensor_mask_terms(state, idx, output_sizes, out_dim, dtype_str)
+            )
 
         # TODO(dunfanlu): Do other patterns beside TilePattern require masking?
 
-        if not isinstance(pattern, squeezing_patterns):
-            out_dim += 1
+        out_dim += pattern_value_dims(pattern)
         tensor_dim += 1
 
     if not mask_exprs:
@@ -405,9 +583,96 @@ def _find_dma_scratch_loop(
 
     where the inner RMW's load/store bind to the outer loop's scratch while its
     DMA uses the inner loop's scratch, producing wrong results with no error.
-    This can be fixed by resolving against the current loop instead of first-match.
+    Resolving against the current loop instead of first-match is no fix on its
+    own (the inner loop then reads HBM before the outer loop's row is written):
+    KNOWN_GAPS.md, pallas-nested-fori-loops-stage-one-tensor.
     """
     return next(_iter_dma_scratch_loops(state, name), (None, name))
+
+
+def _decline_new_axis_write_staged_twice() -> NoReturn:
+    from helion import exc
+
+    raise exc.BackendUnsupported(
+        "pallas",
+        "a new axis (None) in the subscript of a store or an atomic into a "
+        "tensor that two nested loops stage",
+    )
+
+
+def note_new_axis_write(state: CodegenState, tensor: torch.Tensor) -> None:
+    """A store or an atomic with a ``None`` in its subscript writes
+    ``tensor``.  Where two nested loops each stage a tensor through a
+    scratch of their own, the inner loop's accesses name the outer loop's
+    scratch and the result is wrong (KNOWN_GAPS.md,
+    pallas-nested-fori-loops-stage-one-tensor).  A kernel that holds such a
+    pair for the written tensor, anywhere in its body, is declined rather
+    than added to the kernels that reach the gap.  The pair may open before
+    the write or after it (``note_staging_loop``)."""
+    device_function = state.device_function
+    name = device_function.pallas_tensor_ref_name(tensor)
+    if name in device_function.pallas_staged_twice:
+        _decline_new_axis_write_staged_twice()
+    device_function.pallas_new_axis_writes.add(name)
+
+
+def decline_paired_tile_index_store(
+    state: CodegenState,
+    subscript: list[object] | tuple[object, ...],
+    tensor: torch.Tensor,
+    value: object,
+) -> None:
+    """A store of a tensor through a 0-d index tensor and one tile more
+    than once, ``out[z, tile.index, tile.index] = y[tile]``.  A
+    ``tile.index`` in a subscript arrives as its tile, so two of them
+    address the block ``tile x tile``, a dim each, which is how a number is
+    stored.  Beside a 0-d index tensor the value is typed as eager lays it
+    out, the index tensors paired up, with fewer dims than that block:
+    which of the two layouts the value has is not decided, and the store
+    is declined."""
+    from collections import Counter
+
+    from helion import exc
+    from helion._compiler.pallas.plan_tiling import TilePattern
+
+    patterns = _get_indexing_patterns(state, tensor)
+    times = Counter(
+        pattern.block_id for pattern in patterns if isinstance(pattern, TilePattern)
+    )
+    if not times or max(times.values()) < 2:
+        return
+    if not any(
+        isinstance(entry, torch.Tensor) and entry.ndim == 0 for entry in subscript
+    ):
+        return
+    region_ndim = sum(pattern_value_dims(pattern) for pattern in patterns)
+    if isinstance(value, torch.Tensor) and 0 < value.ndim < region_ndim:
+        raise exc.BackendUnsupported(
+            "pallas",
+            "a store of a tensor through a 0-d index tensor and one tile's "
+            f"index more than once: the value has {value.ndim} dim(s) where "
+            f"the stored block has {region_ndim}, and whether the index "
+            "tensors pair up or index a dim each is not decided",
+        )
+
+
+def note_staging_loop(state: CodegenState, names: Iterable[str]) -> None:
+    """A loop that is about to open stages the tensors ``names``: the other
+    half of ``note_new_axis_write``."""
+    device_function = state.device_function
+    for name in names:
+        if next(_iter_dma_scratch_loops(state, name), None) is None:
+            continue
+        if name in device_function.pallas_new_axis_writes:
+            _decline_new_axis_write_staged_twice()
+        device_function.pallas_staged_twice.add(name)
+
+
+def staged_by_an_active_loop(state: CodegenState, tensor: torch.Tensor) -> bool:
+    """True if an active inner loop routes ``tensor`` through a scratch of a
+    ``fori_loop`` or a buffer of an ``emit_pipeline`` loop."""
+    name = _host_tensor_arg_name(state, tensor)
+    return name is not None and _find_dma_scratch_loop(state, name)[0] is not None
 
 
 def _tensor_routed_to_fori_scratch(state: CodegenState, tensor: torch.Tensor) -> bool:
@@ -427,8 +692,11 @@ def _clamped_dims(
     subscript: list[object] | tuple[object, ...],
     index_parts: list[str],
 ) -> list[tuple[int | torch.SymInt, int] | None]:
-    """Per consumed tensor dim: ``(dim_size, block_size)`` where the launcher's
+    """Per dim of the loaded or stored value, without the unit axes of its
+    ``None`` entries: ``(dim_size, block_size)`` where the launcher's
     BlockSpec clamp makes the kernel ref smaller than the tile, else ``None``.
+    An entry that selects one element has no item; an index tensor has one
+    per dim of its own.
 
     The launcher clamps each BlockSpec dimension to
     ``min(block_size, tensor.shape[d])``.  Only grid-tiled dimensions that
@@ -439,24 +707,12 @@ def _clamped_dims(
     stores resolve that extent from the actual indexed ref's shape.
     """
     from helion._compiler.compile_environment import CompileEnvironment
-    from helion._compiler.pallas.plan_tiling import ArbitraryIndexPattern
-    from helion._compiler.pallas.plan_tiling import TileBeginWithOffsetPattern
-    from helion._compiler.pallas.plan_tiling import TileIndexWithOffsetPattern
     from helion._compiler.pallas.plan_tiling import TilePattern
 
     assert state.fx_node is not None
     patterns = state.fx_node.meta.get("indexing_patterns")
     if patterns is None:
         return []
-
-    # Patterns that consume a tensor dim without it surviving into the value's
-    # shape (a scalar/offset index squeezes that dim) get no clamp entry -- the
-    # value has no such dimension to slice or pad.
-    squeezing_patterns = (
-        ArbitraryIndexPattern,
-        TileIndexWithOffsetPattern,
-        TileBeginWithOffsetPattern,
-    )
 
     env = CompileEnvironment.current()
     clamps: list[tuple[int | torch.SymInt, int] | None] = []
@@ -469,9 +725,6 @@ def _clamped_dims(
 
         index_part = index_parts[index_part_idx]
         index_part_idx += 1
-        if isinstance(pattern, squeezing_patterns):
-            tensor_dim += 1
-            continue
 
         clamp = None
         if isinstance(pattern, TilePattern) and index_part == ":":
@@ -482,10 +735,147 @@ def _clamped_dims(
             ):
                 clamp = (dim_size, block_size)
 
-        clamps.append(clamp)
+        # One entry per dim of the value this subscript entry makes: none for
+        # an entry that selects one element, which leaves the value no such
+        # dim to slice or pad.
+        clamps.extend([clamp] * pattern_value_dims(pattern))
         tensor_dim += 1
 
     return clamps
+
+
+def scalar_in_tensor_dtype(
+    tensor: torch.Tensor, value: ast.AST, value_arg: object, *, promoted: bool = False
+) -> ast.AST:
+    """A scalar to store, in the tensor's dtype: a ref takes its own dtype
+    only.  A kernel's scalars are float32, int32 or bool, and so is what is
+    computed from them; a number written in the kernel takes any dtype of its
+    kind.  A tensor value has the dtype that type propagation gave it.
+
+    ``promoted`` says that the scalar meets a value of the tensor's dtype
+    before the store (an atomic's previous value: ``prev + value``,
+    ``jnp.maximum(prev, value)``, the ``jnp.where`` of a compare-and-swap):
+    where JAX's promotion of the two gives the tensor's dtype the scalar is
+    left as it is (a bool beside anything, an int beside float32, a written
+    int beside any number)."""
+    if isinstance(value_arg, torch.Tensor):
+        return value
+    dtype = tensor.dtype
+    if isinstance(value_arg, (torch.SymBool, bool)):
+        same = promoted or dtype == torch.bool
+    elif isinstance(value_arg, torch.SymInt):
+        same = dtype == torch.int32 or (promoted and dtype == torch.float32)
+    elif isinstance(value_arg, torch.SymFloat):
+        same = dtype == torch.float32
+    elif isinstance(value_arg, int):
+        same = dtype != torch.bool and (promoted or not dtype.is_floating_point)
+    else:
+        same = dtype.is_floating_point
+    if same:
+        return value
+    backend = CompileEnvironment.current().backend
+    return expr_from_string(
+        backend.cast_expr("{value}", backend.dtype_str(dtype)), value=value
+    )
+
+
+def float_number_is_converted(
+    tensor: torch.Tensor,
+    number: object,
+    *,
+    stored_as_float: bool,
+    use: str,
+    assigned: bool = False,
+) -> bool:
+    """Whether a float number on its way into an integer tensor (a store's
+    value, an atomic's operand) is converted to the tensor's dtype
+    (``True``), or left a float (``False``).  Any other number, and any
+    number for a tensor that is not of integers (floating-point, complex,
+    bool), is converted, but for the cases under ``assigned``.
+
+    Reference mode converts such a number with ``torch.as_tensor(number,
+    dtype=tensor.dtype)``, which raises for a float that the dtype does not
+    hold: one past its range (``1e10``; ``300.5`` for an 8-bit dtype), a
+    negative one for an unsigned dtype, a NaN.  The conversion in generated
+    code gives such a float some value.  So a float is converted only where
+    it is written in the kernel and the dtype holds it.
+
+    ``stored_as_float``: left a float, the number would reach the ref as
+    one, which a ref of integers does not take: a store, and every atomic
+    but the sum, whose result is cast, and the expected value of a
+    compare-and-swap, which is only compared.  There a float that is not
+    converted is refused by name (``use`` says what it is): one that the
+    dtype does not hold, and a scalar argument, whose value is not known
+    when the kernel is compiled.  In the sum and as the expected value, a
+    written float that the dtype does not hold stays a float (the sum is
+    made in float and converted once; no element equals the expected
+    value), and a scalar argument is converted, as a float that the dtype
+    holds is.
+
+    ``assigned``: the number is the value of a plain store.  Eager's
+    assignment also raises for a finite number past the range of a
+    floating-point dtype (``65504`` for float16), where the conversion of
+    an atomic's operand gives an infinity.  A kernel's float scalar is a
+    float32 and its int scalar an int32, so for a float16 or bfloat16
+    tensor a float argument is refused as well, for a float16 tensor an
+    int argument too (bfloat16 holds every int32), and so is a written
+    number, float or int, past the dtype's range.  (No kernel runs with an
+    8-bit float tensor: the launcher does not convert one.)
+    """
+    from helion import exc
+
+    dtype = tensor.dtype
+    argument = isinstance(number, torch.SymFloat)
+    kind = "a float" if argument else "an int"
+    unknown = (
+        f"{kind} scalar that is not written in the kernel as {use} a tensor "
+        f"of {dtype}: whether the dtype holds its value is not known when "
+        "the kernel is compiled"
+    )
+    unheld = (
+        f"the number {number!r} as {use} a tensor of {dtype}, which does not hold it"
+    )
+    if dtype.is_complex or dtype == torch.bool:
+        return True
+    if dtype.is_floating_point:
+        if assigned and dtype in (torch.float16, torch.bfloat16):
+            int_argument = isinstance(number, torch.SymInt)
+            if argument or (int_argument and not _float_dtype_holds(dtype, 2**31)):
+                raise exc.BackendUnsupported("pallas", unknown)
+            if isinstance(number, (int, float)) and not _float_dtype_holds(
+                dtype, number
+            ):
+                raise exc.BackendUnsupported("pallas", unheld)
+        return True
+    if isinstance(number, float):
+        if _dtype_holds(dtype, number):
+            return True
+        if not stored_as_float:
+            return False
+        raise exc.BackendUnsupported("pallas", unheld)
+    if argument and stored_as_float:
+        raise exc.BackendUnsupported("pallas", unknown)
+    return True
+
+
+def _dtype_holds(dtype: torch.dtype, number: float) -> bool:
+    """Whether an integer ``dtype`` holds the float ``number``: it is finite
+    and ``min <= number < max + 1``.  For the integer dtypes that a Pallas
+    kernel runs with (8 to 32 bits), these are the floats that reference
+    mode's conversion takes on the CPU.  Computed from the dtype's bounds:
+    ``torch.as_tensor`` does not look at the number where the caller's
+    default device is a meta one."""
+    info = torch.iinfo(dtype)
+    return math.isfinite(number) and info.min <= number < info.max + 1
+
+
+def _float_dtype_holds(dtype: torch.dtype, number: float) -> bool:
+    """Whether eager's assignment takes ``number`` for a float16 or
+    bfloat16 ``dtype``: a NaN, an infinity, or a number within the dtype's
+    largest finite floats.  One past them raises there, however little."""
+    if isinstance(number, float) and not math.isfinite(number):
+        return True
+    return abs(number) <= torch.finfo(dtype).max
 
 
 def broadcast_value_for_store(
@@ -686,8 +1076,10 @@ def index_parts(
     dimensions also use ``...`` since the pipeline handles that tiling
     (via BlockSpecs or DMA copies respectively).
 
-    Also returns positions of ``None`` indices so the caller can apply
-    ``jnp.expand_dims`` after loading.
+    Also returns the dims of the loaded value that the ``None`` entries
+    make, in order, so the caller can apply ``jnp.expand_dims`` after
+    loading.  They are dims of the value, not positions in the subscript:
+    an entry that selects one element makes no dim ahead of a ``None``.
     """
     if not subscript:
         return ["..."], []
@@ -749,7 +1141,9 @@ def index_parts(
             )
         parts.append(index_code)
 
-        out_pos += 1
+        # A ``None`` is a dim of the value, not a position of the subscript:
+        # an entry that selects one element makes no dim ahead of it.
+        out_pos += pattern_value_dims(pattern)
         tensor_dim += 1
 
     return parts, none_dims

@@ -37,6 +37,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
+from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -64,6 +65,20 @@ def _code(fn: Callable[..., torch.Tensor], *args: torch.Tensor) -> str:
     code = bound.to_code(bound.config_spec.default_config())
     lines = [line for line in code.splitlines() if not line.lstrip().startswith("#")]
     return "\n".join(lines).replace(fn.__name__, "KERNEL")
+
+
+def _keeps_its_code(
+    bound: helion.BoundKernel, pallas_declines: tuple[type[Exception], str] | None
+) -> None:
+    """The kernel's code names no placeholder.  A form that Pallas declines
+    by name has no code there: generating it raises that error."""
+    config = bound.config_spec.default_config()
+    if pallas_declines is not None and _get_backend() == "pallas":
+        error, text = pallas_declines
+        with pytest.raises(error, match=text):
+            bound.to_code(config)
+        return
+    assert not _PLACEHOLDER.search(bound.to_code(config))
 
 
 def _vector() -> torch.Tensor:
@@ -230,19 +245,29 @@ def entry_loaded_by_the_tile(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor
 
 
 @pytest.mark.parametrize(
-    ("fn", "idx"),
+    ("fn", "idx", "pallas_declines"),
     [
-        (rank_zero_entry, torch.tensor(1, dtype=torch.int32)),
-        (rank_zero_entry_under_a_name_of_the_loop, torch.tensor(1, dtype=torch.int32)),
-        (entry_loaded_by_the_tile, torch.tensor([3, 0, 2, 1], dtype=torch.int32)),
+        (rank_zero_entry, torch.tensor(1, dtype=torch.int32), None),
+        (
+            rank_zero_entry_under_a_name_of_the_loop,
+            torch.tensor(1, dtype=torch.int32),
+            None,
+        ),
+        # Pallas has no code for a float table read through a scalar index
+        # ahead of an index tensor.
+        (
+            entry_loaded_by_the_tile,
+            torch.tensor([3, 0, 2, 1], dtype=torch.int32),
+            (NotImplementedError, "a scalar index ahead of the index tensor"),
+        ),
     ],
 )
 def test_an_index_entry_that_is_loaded_keeps_its_code(
-    fn: Callable[..., torch.Tensor], idx: torch.Tensor
+    fn: Callable[..., torch.Tensor],
+    idx: torch.Tensor,
+    pallas_declines: tuple[type[Exception], str] | None,
 ) -> None:
-    bound = _bind(fn, _rows(), idx)
-    code = bound.to_code(bound.config_spec.default_config())
-    assert not _PLACEHOLDER.search(code)
+    _keeps_its_code(_bind(fn, _rows(), idx), pallas_declines)
 
 
 def test_a_rank_zero_entry_under_a_name_has_the_code_of_the_tensor() -> None:
@@ -359,14 +384,21 @@ def stored_under_a_loaded_mask(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor
 
 
 @pytest.mark.parametrize(
-    "fn", [loaded_tensor_stored_by_hl_store, stored_under_a_loaded_mask]
+    ("fn", "pallas_declines"),
+    [
+        (loaded_tensor_stored_by_hl_store, None),
+        # Pallas has no code for a store under an extra_mask.
+        (
+            stored_under_a_loaded_mask,
+            (exc.BackendUnsupported, "extra_mask on hl.store"),
+        ),
+    ],
 )
 def test_a_value_or_a_mask_that_is_loaded_keeps_its_code(
     fn: Callable[..., torch.Tensor],
+    pallas_declines: tuple[type[Exception], str] | None,
 ) -> None:
-    bound = _bind(fn, _vector(), _vector() + 100)
-    code = bound.to_code(bound.config_spec.default_config())
-    assert not _PLACEHOLDER.search(code)
+    _keeps_its_code(_bind(fn, _vector(), _vector() + 100), pallas_declines)
 
 
 def rank_zero_tensor_added_by_an_atomic(

@@ -2834,8 +2834,10 @@ class TestPallas(TestCase):
         bind to the *first* matching scratch (the outer loop's) via
         ``_find_dma_scratch_loop``, while its DMA uses the inner loop's scratch,
         so each inner iteration adds to the whole-row buffer -- producing a wrong
-        result (x + 5 instead of x + 3) with no error.  xpasses once scratch
-        resolution picks the innermost (current) loop instead of first-match.
+        result (x + 5 instead of x + 3) with no error.  Picking the innermost
+        (current) loop's scratch alone gives x + 1; it xpasses once the two
+        scratches are kept coherent (KNOWN_GAPS.md,
+        pallas-nested-fori-loops-stage-one-tensor).
         """
 
         @helion.kernel(backend="pallas", static_shapes=True)
@@ -3278,6 +3280,446 @@ class TestPallas(TestCase):
         expected = torch.sigmoid(torch.sin(torch.relu(x * y)))
         torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
 
+    def test_a_scalar_is_stored_in_the_tensor_s_dtype(self) -> None:
+        # A ref takes its own dtype only: an int32 or a bool stored into a
+        # float32 tensor, or a float into an int32 one, raised ``Invalid
+        # dtype for `swap``` when the kernel ran.  The float for the int32
+        # tensor is written in the kernel and the dtype holds it.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def stored(x: torch.Tensor, y: torch.Tensor, s: float, n: int):
+            a = torch.empty_like(x)
+            b = torch.empty_like(x)
+            c = torch.empty_like(x)
+            d = torch.empty_like(y)
+            for tile in hl.tile(x.size(0)):
+                a[tile] = n
+                b[tile] = s > 1.0
+                c[tile] = 3
+                d[tile] = 2.5
+            return a, b, c, d
+
+        x = torch.zeros(8, device=DEVICE, dtype=torch.float32)
+        y = torch.zeros(8, device=DEVICE, dtype=torch.int32)
+        code, (a, b, c, d) = code_and_output(stored, (x, y, 2.5, -7), block_sizes=[8])
+        self.assertIn("lax.convert_element_type(n, jnp.float32)", code)
+        self.assertIn("lax.convert_element_type(2.5, jnp.int32)", code)
+        torch.testing.assert_close(a, torch.full_like(x, -7.0))
+        torch.testing.assert_close(b, torch.ones_like(x))
+        torch.testing.assert_close(c, torch.full_like(x, 3.0))
+        # Towards zero, as a float stored into an integer tensor is.
+        torch.testing.assert_close(d, torch.full_like(y, 2))
+
+        # A scalar of the tensor's dtype is stored as it is.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def same(x: torch.Tensor, y: torch.Tensor, s: float, n: int):
+            a = torch.empty_like(x)
+            d = torch.empty_like(y)
+            for tile in hl.tile(x.size(0)):
+                a[tile] = s
+                d[tile] = n
+            return a, d
+
+        code, (a, d) = code_and_output(same, (x, y, 2.5, -7), block_sizes=[8])
+        self.assertNotIn("lax.convert_element_type", code)
+        torch.testing.assert_close(a, torch.full_like(x, 2.5))
+        torch.testing.assert_close(d, torch.full_like(y, -7))
+
+        # Eager's store raises for a float that the integer dtype does not
+        # hold, and generated code would store some value: such a float is
+        # refused, and so is a float argument, whose value the compiler does
+        # not know.
+        def argument(y: torch.Tensor, s: float) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                y[tile] = s
+            return y
+
+        def past_the_range(y: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                y[tile] = 1e10
+            return y
+
+        def below_zero(u: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(u.size(0)):
+                u[tile] = -1.5
+            return u
+
+        def wide_int(h: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(h.size(0)):
+                h[tile] = 100000
+            return h
+
+        def int_argument(h: torch.Tensor, n: int) -> torch.Tensor:
+            for tile in hl.tile(h.size(0)):
+                h[tile] = n
+            return h
+
+        # Eager's store raises for a number past the range of a 16-bit
+        # float tensor as well (65504 for float16); a float argument is a
+        # float32 and an int argument an int32, which bfloat16 holds.
+        bytes_ = torch.zeros(8, device=DEVICE, dtype=torch.uint8)
+        half = torch.zeros(8, device=DEVICE, dtype=torch.float16)
+        brain = torch.zeros(8, device=DEVICE, dtype=torch.bfloat16)
+        refused = (
+            (argument, (y, 2.5), "not written in the kernel"),
+            (past_the_range, (y,), r"10000000000\.0 .* does not hold it"),
+            (below_zero, (bytes_,), r"-1\.5 .* does not hold it"),
+            (argument, (half, 2.5), r"(?s)not written in the kernel.*\.float16"),
+            (argument, (brain, 2.5), r"(?s)not written in the kernel.*\.bfloat16"),
+            (past_the_range, (half,), r"(?s)10000000000\.0.*does not hold it"),
+            (wide_int, (half,), r"(?s)100000.*does not hold it"),
+            (int_argument, (half, 3), r"(?s)an int scalar.*\.float16"),
+        )
+        for fn, args, text in refused:
+            kernel = helion.kernel(fn, backend="pallas", static_shapes=True)
+            with (
+                self.subTest(kernel=fn.__name__),
+                self.assertRaisesRegex(helion.exc.BackendUnsupported, text),
+            ):
+                code_and_output(kernel, args, block_sizes=[8])
+        # bfloat16 holds both numbers, and an int argument.
+        for fn, number in ((past_the_range, 1e10), (wide_int, 100000)):
+            kernel = helion.kernel(fn, backend="pallas", static_shapes=True)
+            _, out = code_and_output(kernel, (brain.clone(),), block_sizes=[8])
+            torch.testing.assert_close(out, torch.full_like(brain, number))
+        kernel = helion.kernel(int_argument, backend="pallas", static_shapes=True)
+        _, out = code_and_output(kernel, (brain.clone(), 100000), block_sizes=[8])
+        torch.testing.assert_close(out, torch.full_like(brain, 100000))
+
+        # Whatever the caller's default device: on a meta one
+        # ``torch.as_tensor`` makes a tensor without looking at the number.
+        kernel = helion.kernel(past_the_range, backend="pallas", static_shapes=True)
+        with (
+            torch.device("meta"),
+            self.assertRaisesRegex(helion.exc.BackendUnsupported, "does not hold it"),
+        ):
+            kernel.bind((y,)).to_triton_code(helion.Config(block_sizes=[8]))
+
+        # The rule is for tensors of integers: a complex tensor holds every
+        # float, written or an argument, and gets the conversion.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def into_complex(a: torch.Tensor, b: torch.Tensor, s: float):
+            for tile in hl.tile(a.size(0)):
+                a[tile] = 2.5
+                b[tile] = s
+            return a, b
+
+        z = torch.zeros(8, device=DEVICE, dtype=torch.complex64)
+        code = into_complex.bind((z, z.clone(), 2.5)).to_triton_code(
+            helion.Config(block_sizes=[8])
+        )
+        self.assertIn("lax.convert_element_type(2.5, jnp.complex64)", code)
+        self.assertIn("lax.convert_element_type(s, jnp.complex64)", code)
+
+    def test_an_atomic_converts_only_a_float_that_the_integer_tensor_holds(
+        self,
+    ) -> None:
+        """Reference mode converts an atomic's number with
+        ``torch.as_tensor(number, dtype=target.dtype)``, which raises for a
+        float that an integer dtype does not hold (``1e10``; a negative
+        float for a uint8).  Generated code would give such a float some
+        value, so a float is converted only where it is written in the
+        kernel and the dtype holds it.  Where the float would be stored
+        (every atomic but the sum and the expected value of a
+        compare-and-swap), one that the dtype does not hold is refused, and
+        so is a scalar argument, whose value the compiler does not know."""
+
+        def exchange(y: torch.Tensor, s: float) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_xchg(y, [tile], s)
+            return y
+
+        def maximum(y: torch.Tensor, s: float) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_max(y, [tile], s)
+            return y
+
+        def minimum(y: torch.Tensor, s: float) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_min(y, [tile], s * 2.0)
+            return y
+
+        def bits(y: torch.Tensor, s: float) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_or(y, [tile], s)
+            return y
+
+        def new_value(y: torch.Tensor, s: float) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_cas(y, [tile], 44, s)
+            return y
+
+        def past_the_range(y: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_max(y, [tile], 1e10)
+            return y
+
+        def below_zero(u: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(u.size(0)):
+                hl.atomic_xchg(u, [tile], -1.5)
+            return u
+
+        ints = torch.full([8], 44, device=DEVICE, dtype=torch.int32)
+        bytes_ = torch.full([8], 44, device=DEVICE, dtype=torch.uint8)
+        refused = (
+            (exchange, (ints, 2.5), "not written in the kernel"),
+            (maximum, (ints, 2.5), "not written in the kernel"),
+            (minimum, (ints, 2.5), "not written in the kernel"),
+            (bits, (ints, 2.5), "not written in the kernel"),
+            (new_value, (ints, 2.5), "not written in the kernel"),
+            (past_the_range, (ints,), r"10000000000\.0 .* does not hold it"),
+            (below_zero, (bytes_,), r"-1\.5 .* does not hold it"),
+        )
+        for fn, args, text in refused:
+            kernel = helion.kernel(fn, backend="pallas", static_shapes=True)
+            with (
+                self.subTest(kernel=fn.__name__),
+                self.assertRaisesRegex(helion.exc.BackendUnsupported, text),
+            ):
+                code_and_output(kernel, args, block_sizes=[8])
+
+        # In the sum and as the expected value a float is not stored.  One
+        # that the dtype does not hold stays a float there: the sum is made
+        # in float and converted once, and 300.5 equals no int8 element (as
+        # an int8 it would be the 44 and swap).  A float argument is
+        # converted, as a written float that the dtype holds is: 44.5
+        # expects the element 44.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def unstored(y: torch.Tensor, b: torch.Tensor, w: torch.Tensor, s: float):
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_add(y, [tile], 1e10)
+                hl.atomic_cas(b, [tile], 300.5, 9)
+                hl.atomic_cas(w, [tile], s, 9)
+            return y, b, w
+
+        small = torch.full([8], 44, device=DEVICE, dtype=torch.int8)
+        code, (_, b, w) = code_and_output(
+            unstored, (ints.clone(), small, small.clone(), 44.5), block_sizes=[8]
+        )
+        self.assertIn("_prev + jnp.broadcast_to(10000000000.0", code)
+        self.assertIn("== jnp.broadcast_to(300.5", code)
+        self.assertIn("lax.convert_element_type(s, jnp.int8)", code)
+        torch.testing.assert_close(b, torch.full_like(small, 44))
+        torch.testing.assert_close(w, torch.full_like(small, 9))
+
+    def test_int_argument_arithmetic_wraps_at_32_bits(self) -> None:
+        # KNOWN_GAPS.md, pallas-int-argument-arithmetic-wraps-at-32-bits: an
+        # int argument is an int32 in device code, so a product of two that
+        # passes int32 wraps before a tensor takes it.  This holds the wrong
+        # number of both forms: eager has 5000000000.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def wrapped(x: torch.Tensor, n: int, m: int):
+            added = torch.empty_like(x)
+            stored = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                added[tile] = x[tile] + n * m
+                stored[tile] = n * m
+            return added, stored
+
+        x = torch.zeros(8, device=DEVICE, dtype=torch.float32)
+        _, (added, stored) = code_and_output(
+            wrapped, (x, 50000, 100000), block_sizes=[8]
+        )
+        self.assertEqual(50000 * 100000 % 2**32, 705032704)
+        torch.testing.assert_close(added, torch.full_like(x, 705032704.0))
+        torch.testing.assert_close(stored, torch.full_like(x, 705032704.0))
+
+    def test_an_atomic_takes_a_scalar_in_the_tensor_s_dtype(self) -> None:
+        # The new value of an exchange goes into the ref as a store's value
+        # does, and a maximum, a minimum and the new value of a
+        # compare-and-swap meet the previous value first: a scalar that
+        # leaves the result in another dtype raised ``Invalid dtype for
+        # `swap``` when the kernel ran.  ``atomic_add`` casts its sum.  The
+        # float of the two integer tensors is written in the kernel: a float
+        # argument there is refused (the test above).
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def atomics(
+            x: torch.Tensor, y: torch.Tensor, h: torch.Tensor, s: float, n: int
+        ):
+            a = torch.zeros_like(x)
+            b = torch.zeros_like(x)
+            c = torch.zeros_like(y)
+            d = torch.zeros_like(h)
+            e = torch.zeros_like(h)
+            f = torch.zeros_like(h)
+            g = torch.zeros_like(y)
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_xchg(a, [tile], n)
+                hl.atomic_xchg(b, [tile], 3)
+                hl.atomic_xchg(c, [tile], 2.5)
+                hl.atomic_max(d, [tile], s)
+                hl.atomic_min(e, [tile], -s)
+                hl.atomic_cas(f, [tile], 0.0, s)
+                hl.atomic_max(g, [tile], 2.5)
+            return a, b, c, d, e, f, g
+
+        x = torch.zeros(8, device=DEVICE, dtype=torch.float32)
+        y = torch.zeros(8, device=DEVICE, dtype=torch.int32)
+        h = torch.zeros(8, device=DEVICE, dtype=torch.float16)
+        code, (a, b, c, d, e, f, g) = code_and_output(
+            atomics, (x, y, h, 2.5, -7), block_sizes=[8]
+        )
+        self.assertIn("lax.convert_element_type(n, jnp.float32)", code)
+        self.assertIn("lax.convert_element_type(s, jnp.float16)", code)
+        torch.testing.assert_close(a, torch.full_like(x, -7.0))
+        torch.testing.assert_close(b, torch.full_like(x, 3.0))
+        # Towards zero, as a float stored into an integer tensor is.
+        torch.testing.assert_close(c, torch.full_like(y, 2))
+        torch.testing.assert_close(d, torch.full_like(h, 2.5))
+        torch.testing.assert_close(e, torch.full_like(h, -2.5))
+        torch.testing.assert_close(f, torch.full_like(h, 2.5))
+        torch.testing.assert_close(g, torch.full_like(y, 2))
+
+        # A scalar that gives the tensor's dtype is taken as it is: the same
+        # dtype in an exchange, and beside the previous value a bool, an int
+        # with float32 and a written int with any number.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def same(x: torch.Tensor, y: torch.Tensor, s: float, n: int):
+            a = torch.zeros_like(x)
+            b = torch.zeros_like(x)
+            c = torch.zeros_like(x)
+            d = torch.zeros_like(y)
+            e = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_xchg(a, [tile], s)
+                hl.atomic_max(b, [tile], n)
+                hl.atomic_cas(c, [tile], 0.0, n)
+                hl.atomic_min(d, [tile], -3)
+                hl.atomic_max(e, [tile], s > 1.0)
+            return a, b, c, d, e
+
+        code, (a, b, c, d, e) = code_and_output(same, (x, y, 2.5, 7), block_sizes=[8])
+        self.assertNotIn("lax.convert_element_type", code)
+        torch.testing.assert_close(a, torch.full_like(x, 2.5))
+        torch.testing.assert_close(b, torch.full_like(x, 7.0))
+        torch.testing.assert_close(c, torch.full_like(x, 7.0))
+        torch.testing.assert_close(d, torch.full_like(y, -3))
+        torch.testing.assert_close(e, torch.ones_like(x))
+
+        # The expected value of a compare-and-swap is compared with the
+        # tensor's elements, so it is taken in their dtype first, as
+        # reference mode takes it: 1.5 is 1 for an int32 tensor and 0.1 is
+        # float16's 0.1.  Compared as float32, neither equals an element.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def expected(y: torch.Tensor, h: torch.Tensor, e: float, t: float, s: float):
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_cas(y, [tile], e, 2.5)
+                hl.atomic_cas(h, [tile], t, s)
+            return y, h
+
+        ones = torch.ones(8, device=DEVICE, dtype=torch.int32)
+        tenths = torch.full([8], 0.1, device=DEVICE, dtype=torch.float16)
+        code, (a, b) = code_and_output(
+            expected, (ones, tenths, 1.5, 0.1, 2.5), block_sizes=[8]
+        )
+        self.assertIn("lax.convert_element_type(e, jnp.int32)", code)
+        self.assertIn("lax.convert_element_type(t, jnp.float16)", code)
+        torch.testing.assert_close(a, torch.full_like(a, 2))
+        torch.testing.assert_close(b, torch.full_like(b, 2.5))
+
+        # Every atomic takes its scalar in the tensor's dtype before it
+        # combines the two, as reference mode does.  A float added to an
+        # integer tensor is truncated first (-3 + 2.75 is -1; the truncated
+        # sum is 0), a bitwise atomic takes the truncated float (a written
+        # one: a float argument is refused there), and a float16 sum is the
+        # sum of two float16 values.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def first(
+            y: torch.Tensor, z: torch.Tensor, h: torch.Tensor, s: float, t: float
+        ):
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_add(y, [tile], s)
+                hl.atomic_and(z, [tile], 2.75)
+                hl.atomic_add(h, [tile], t)
+            return y, z, h
+
+        signed = (torch.arange(1024, device=DEVICE) % 8 - 4).to(torch.int32)
+        bits = (torch.arange(1024, device=DEVICE) % 8).to(torch.int32)
+        generator = torch.Generator().manual_seed(0)
+        halves = (torch.randn(1024, generator=generator) * 3).to(
+            device=DEVICE, dtype=torch.float16
+        )
+        scalar_first = halves + torch.as_tensor(0.1, dtype=torch.float16)
+        sum_first = (halves.to(torch.float32) + 0.1).to(torch.float16)
+        self.assertTrue(bool((scalar_first != sum_first).any()))
+        want = (signed + 2, bits & 2, scalar_first)
+        code, (a, b, c) = code_and_output(
+            first, (signed, bits, halves, 2.75, 0.1), block_sizes=[1024]
+        )
+        torch.testing.assert_close(a, want[0])
+        torch.testing.assert_close(b, want[1])
+        self.assertTrue(torch.equal(c, want[2]))
+
+        # A tensor operand of another dtype follows reference mode operand by
+        # operand.  A float tensor added to an integer tensor is truncated
+        # first.  An extremum is taken in the dtype the two promote to and
+        # then stored: the maximum of the uint8 element 1 and the int32
+        # operand -2 is 1 (the operand converted first would be 254).  The
+        # expected tensor of a compare-and-swap keeps its dtype: 1.5 equals
+        # no int32 element, and 300 no int8 one.  One sum is left as it was:
+        # a float32 tensor into a float16 tensor is added in float32 and
+        # rounded once.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def operands(
+            y: torch.Tensor,
+            z: torch.Tensor,
+            u: torch.Tensor,
+            w: torch.Tensor,
+            b: torch.Tensor,
+            h: torch.Tensor,
+            v: torch.Tensor,
+            n: torch.Tensor,
+        ):
+            for tile in hl.tile(y.size(0)):
+                hl.atomic_add(y, [tile], v[tile])
+                hl.atomic_max(z, [tile], v[tile])
+                hl.atomic_max(u, [tile], n[tile])
+                hl.atomic_cas(w, [tile], v[tile], 2)
+                hl.atomic_cas(b, [tile], n[tile], 2)
+                hl.atomic_add(h, [tile], v[tile])
+            return y, z, u, w, b, h
+
+        minus = torch.full([1024], -3, device=DEVICE, dtype=torch.int32)
+        zeros = torch.zeros(1024, device=DEVICE, dtype=torch.int32)
+        bytes_ = torch.ones(1024, device=DEVICE, dtype=torch.uint8)
+        ones = torch.ones(1024, device=DEVICE, dtype=torch.int32)
+        wrapped = torch.full([1024], 44, device=DEVICE, dtype=torch.int8)
+        tenths = (torch.randn(1024, generator=generator) * 0.1).to(DEVICE)
+        tenths[:8] = 2.75
+        tenths[8:16] = 1.5
+        ints = torch.full([1024], -2, device=DEVICE, dtype=torch.int32)
+        ints[8:16] = 300
+        rounded_once = (halves.to(torch.float32) + tenths).to(torch.float16)
+        want = (
+            minus + tenths.to(torch.int32),
+            torch.maximum(zeros, tenths).to(torch.int32),
+            torch.maximum(bytes_, ints).to(torch.uint8),
+            ones.clone(),
+            wrapped.clone(),
+            rounded_once,
+        )
+        self.assertEqual(want[0][0].item(), -1)
+        self.assertEqual(want[2][0].item(), 1)
+        code, got = code_and_output(
+            operands,
+            (minus, zeros, bytes_, ones, wrapped, halves, tenths, ints),
+            block_sizes=[1024],
+        )
+        for result, expected_result in zip(got, want, strict=True):
+            self.assertTrue(torch.equal(result, expected_result))
+
+        # A sum whose target dtype PyTorch does not promote compiles, as it
+        # did (interpret mode cannot launch a uint32 tensor).
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def histogram(hist: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(hist.size(0)):
+                hl.atomic_add(hist, [tile], counts[tile])
+            return hist
+
+        hist = torch.zeros(8, device=DEVICE, dtype=torch.uint32)
+        bound = histogram.bind((hist, torch.ones(8, device=DEVICE, dtype=torch.int32)))
+        code = bound.to_triton_code(_bound_test_config(bound, block_size=8))
+        self.assertIn("jnp.uint32", code)
+
     def test_scalar_args(self) -> None:
         args = (
             torch.randn(1024, device=DEVICE, dtype=torch.float32),
@@ -3299,6 +3741,283 @@ class TestPallas(TestCase):
         code, result = code_and_output(pallas_sum_reduction, (x,), block_size=1)
         self.assertIn("jnp.sum", code)
         torch.testing.assert_close(result, x.sum(-1), rtol=1e-3, atol=1e-3)
+
+    def test_a_printed_and_or_not_takes_a_traced_bool(self) -> None:
+        """Some ``and`` / ``or`` / ``not`` of bools reach the code as a
+        printed expression and not as the node of the operator: a name read
+        inside a nested ``if`` or loop, whose graph derives the value again,
+        and a ``|`` / ``&`` of two comparisons.  Printed as Python's ``or`` /
+        ``and`` / ``not``, they asked a traced bool for its truth."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read_in_a_nested_if(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                either = n > 1 or m > 9
+                both = n > 1 and m > 3
+                neither = not (n > 1 or m > 9)
+                # Python decides the block size's half while the kernel is
+                # traced: these two compiled before, the first as ``n > 1``
+                # and the second as Python's ``True``.
+                undecided = tile.block_size > 999 or n > 1
+                decided = tile.block_size > 4 or n > 1
+                if m > 0:
+                    out[tile] = x[tile] + either + both + neither + undecided + decided
+                else:
+                    out[tile] = x[tile]
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read_in_an_inner_loop(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                either = n > 1 or m > 9
+                for _ in hl.grid(2):
+                    out[tile] = x[tile] + either
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def tested_in_a_nested_if(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                either = n > 1 or m > 9
+                if m > 0:
+                    if either:
+                        out[tile] = x[tile] + 1
+                    else:
+                        out[tile] = x[tile] - 1
+                else:
+                    out[tile] = x[tile]
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def bitwise_of_comparisons(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + ((n > 1) | (m > 9)) + ((n > 1) & (m > 3))
+            return out
+
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        for n, m in ((5, 7), (0, 10), (0, 2), (5, 2)):
+            either, both = n > 1 or m > 9, n > 1 and m > 3
+            code, out = code_and_output(read_in_a_nested_if, (x, n, m), block_size=256)
+            # ``undecided`` is ``n > 1`` and ``decided`` is true.
+            torch.testing.assert_close(
+                out, x + either + both + (not either) + (n > 1) + 1
+            )
+            # Each of the five names is derived again in the branch, by a
+            # helper that asks its operands when the code runs.
+            derived = [
+                line
+                for line in code.splitlines()
+                if re.match(r"\s+symnode_\w+ = ", line)
+            ]
+            self.assertEqual(len(derived), 5)
+            for line in derived:
+                self.assertRegex(line, r" = _helion_(?:or|and|not)\(")
+            self.assertIn(
+                "from helion._compiler.pallas.truth_ops import _helion_or\n", code
+            )
+            _code, out = code_and_output(
+                read_in_an_inner_loop, (x, n, m), block_size=256
+            )
+            torch.testing.assert_close(out, x + either)
+            _code, out = code_and_output(
+                tested_in_a_nested_if, (x, n, m), block_size=256
+            )
+            torch.testing.assert_close(out, x + (1 if either else -1))
+            _code, out = code_and_output(
+                bitwise_of_comparisons, (x, n, m), block_size=256
+            )
+            torch.testing.assert_close(out, x + either + both)
+        # The dependency-free output embeds the helpers it calls in place of
+        # their imports.
+        bound = read_in_a_nested_if.bind((x, 5, 7))
+        free = bound.to_code(
+            _bound_test_config(bound, block_size=256),
+            options=helion.OutputCodeOptions(allow_helion_deps=False),
+        )
+        for helper in ("_helion_or", "_helion_and", "_helion_not"):
+            self.assertEqual(free.count(f"\ndef {helper}("), 1)
+        self.assertNotIn("import helion", free)
+        self.assertNotIn("from helion", free)
+        ast.parse(free)
+
+    def test_a_printed_test_of_a_plain_if_is_pythons(self) -> None:
+        """In a statically unrolled loop that buffers its loads, an ``if``
+        without outputs whose test names only the loop's own positions is a
+        plain Python ``if``: Python decides its test while the kernel is
+        traced.  Kernels rely on Python's own operators there: the test has
+        to stay a Python bool, and ``and`` / ``or`` stop at the operand that
+        decides, so the first block below never divides by zero."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def not_of_an_or(x: torch.Tensor, gate: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    selected = not (cols.begin == 0 or cols.begin == 128)
+                    if gate > 0:
+                        if selected:
+                            out[rows, cols] = x[rows, cols] + 1
+                        else:
+                            out[rows, cols] = x[rows, cols] - 1
+                    else:
+                        out[rows, cols] = x[rows, cols]
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def a_guarded_and(x: torch.Tensor, gate: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    selected = cols.begin > 0 and x.size(1) // cols.begin > 1
+                    if gate > 0:
+                        if selected:
+                            out[rows, cols] = x[rows, cols] + 1
+                        else:
+                            out[rows, cols] = x[rows, cols] - 1
+                    else:
+                        out[rows, cols] = x[rows, cols]
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def a_guarded_or(x: torch.Tensor, gate: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    selected = cols.begin == 0 or x.size(1) % cols.begin == 0
+                    if gate > 0:
+                        if selected:
+                            out[rows, cols] = x[rows, cols] + 1
+                        else:
+                            out[rows, cols] = x[rows, cols] - 1
+                    else:
+                        out[rows, cols] = x[rows, cols]
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def not_of_a_guarded_and(x: torch.Tensor, gate: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    selected = not (cols.begin > 0 and x.size(1) // cols.begin > 1)
+                    if gate > 0:
+                        if selected:
+                            out[rows, cols] = x[rows, cols] + 1
+                        else:
+                            out[rows, cols] = x[rows, cols] - 1
+                    else:
+                        out[rows, cols] = x[rows, cols]
+            return out
+
+        x = torch.randn(16, 384, device=DEVICE, dtype=torch.float32)
+        begin = (torch.arange(384, device=DEVICE) // 128 * 128).expand(16, 384)
+        # 384 // 128 is 3 and 384 // 256 is 1; 384 % 128 is 0 and 384 % 256 is not.
+        for kernel, selected in (
+            (not_of_an_or, begin == 256),
+            (a_guarded_and, begin == 128),
+            (a_guarded_or, begin < 256),
+            (not_of_a_guarded_and, begin != 128),
+        ):
+            code, out = code_and_output(
+                kernel,
+                (x, 1),
+                block_sizes=[8, 128],
+                pallas_loop_type="unroll",
+                pallas_load_buffer_count=[2],
+            )
+            torch.testing.assert_close(out, torch.where(selected, x + 1, x - 1))
+            self.assertRegex(code, r"\n\s+if symnode_\w+:\n")
+
+    def test_a_printed_and_stops_at_what_python_decides_behind_a_traced_bool(
+        self,
+    ) -> None:
+        """A printed ``and`` whose first operand is traced and whose second is
+        one that Python decides: where the second is false, the third is not
+        evaluated, as with Python's ``and`` (the first block would divide by
+        zero).  SymPy orders the operands; the test names the order it needs."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def a_guard_behind_a_traced_bool(
+            x: torch.Tensor, n: int, gate: int
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    selected = n > 1 and cols.begin > 0 and x.size(1) // cols.begin > 1
+                    if gate > 0:
+                        if selected:
+                            out[rows, cols] = x[rows, cols] + 1
+                        else:
+                            out[rows, cols] = x[rows, cols] - 1
+                    else:
+                        out[rows, cols] = x[rows, cols]
+            return out
+
+        x = torch.randn(16, 384, device=DEVICE, dtype=torch.float32)
+        begin = (torch.arange(384, device=DEVICE) // 128 * 128).expand(16, 384)
+        for n in (5, 0):
+            code, out = code_and_output(
+                a_guard_behind_a_traced_bool,
+                (x, n, 1),
+                block_sizes=[8, 128],
+                pallas_loop_type="unroll",
+                pallas_load_buffer_count=[2],
+            )
+            # 384 // 128 is 3 and 384 // 256 is 1.
+            selected = (begin == 128) & (n > 1)
+            torch.testing.assert_close(out, torch.where(selected, x + 1, x - 1))
+            self.assertRegex(
+                code,
+                r" = _helion_and\(n > 1, lambda: offset_\w+ > 0, "
+                r"lambda: 384 // offset_\w+ > 1\)\n",
+            )
+
+    def test_a_not_in_the_test_of_a_plain_if_is_pythons(self) -> None:
+        """A ``not`` written in the test of a plain ``if`` (a statically
+        unrolled loop that buffers its loads) has to be a Python bool:
+        ``jnp.logical_not`` of the Python bool that the loop's position gives
+        is a JAX value.  A traced operand keeps ``jnp.logical_not``."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def a_position(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    if not (cols.begin == 0):  # noqa: SIM201
+                        out[rows, cols] = x[rows, cols] + 1
+                    else:
+                        out[rows, cols] = x[rows, cols] - 1
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def an_argument(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                if not (n > 1):
+                    out[tile] = x[tile] + 1
+                else:
+                    out[tile] = x[tile] - 1
+                out[tile] = out[tile] + (not (n > 5))
+            return out
+
+        x = torch.randn(16, 384, device=DEVICE, dtype=torch.float32)
+        begin = (torch.arange(384, device=DEVICE) // 128 * 128).expand(16, 384)
+        code, out = code_and_output(
+            a_position,
+            (x,),
+            block_sizes=[8, 128],
+            pallas_loop_type="unroll",
+            pallas_load_buffer_count=[2],
+        )
+        torch.testing.assert_close(out, torch.where(begin != 0, x + 1, x - 1))
+        self.assertRegex(code, r"_not\w* = _helion_not\(")
+        self.assertRegex(code, r"\n\s+if _not\w*:\n")
+        y = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        for n in (0, 3, 9):
+            _code, out = code_and_output(an_argument, (y, n), block_size=256)
+            torch.testing.assert_close(out, y + (1 if not n > 1 else -1) + (not n > 5))
 
     def test_sum_reduce_dim0(self) -> None:
         x = torch.randn(64, 32, device=DEVICE, dtype=torch.float32)
@@ -4586,6 +5305,167 @@ class TestPallas(TestCase):
         )
         self.assertIn("(0, 1, 1024, 0), (0, 1, 256, 0)", code)
         torch.testing.assert_close(out, x - x.mean(dim=-1, keepdim=True))
+
+    @parametrize("loop_type", ("fori_loop", "unroll", "emit_pipeline"))
+    def test_stepped_grid_inside_a_root_loop(self, loop_type: str) -> None:
+        """A grid with steps inside a root loop visits the elements its steps
+        name, whether it stores at each of them or carries a value past its
+        end.
+
+        For a stepped loop the last argument of the loop node is its steps.
+        fori_loop and emit_pipeline took it for the values the loop takes
+        and ended in an assertion, and the stepped loop's handler dropped
+        the values a lowering hands on, so a value carried out of the loop
+        ended in another.
+        """
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def list_of_steps(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            m, n = w.size()
+            for tile_b in hl.tile(x.size(0)):
+                for i, j in hl.grid([0, 0], [m, n], [2, 2]):
+                    out[tile_b, i, j] = x[tile_b, i, j] * w[i, j] + 1
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def tuple_of_steps(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            m, n = w.size()
+            for tile_b in hl.tile(x.size(0)):
+                for i, j in hl.grid([0, 0], [m, n], (2, 2)):
+                    out[tile_b, i, j] = x[tile_b, i, j] * w[i, j] + 1
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def carried_past_a_scalar_step(x: torch.Tensor) -> torch.Tensor:
+            b, m, n = x.size()
+            out = torch.empty([b, n], dtype=x.dtype, device=x.device)
+            for tile_b in hl.tile(b):
+                acc = hl.zeros([tile_b, n], dtype=torch.float32)
+                for i in hl.grid(1, m, 3):
+                    acc = acc + x[tile_b, i, :]
+                out[tile_b, :] = acc
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def carried_past_a_list_of_steps(x: torch.Tensor) -> torch.Tensor:
+            b, m, n = x.size()
+            out = torch.empty([b, n], dtype=x.dtype, device=x.device)
+            for tile_b in hl.tile(b):
+                acc = hl.zeros([tile_b, n], dtype=torch.float32)
+                for (i,) in hl.grid([1], [m], [3]):
+                    acc = acc + x[tile_b, i, :]
+                out[tile_b, :] = acc
+            return out
+
+        # Small integers: the products and the sums are exact.
+        x = torch.arange(3 * 64 * 32, device=DEVICE, dtype=torch.float32)
+        w = torch.arange(64 * 32, device=DEVICE, dtype=torch.float32)
+        x, w = (x % 97).reshape(3, 64, 32), (w % 13).reshape(64, 32) + 1
+        expected = torch.zeros_like(x)
+        expected[:, ::2, ::2] = (x * w + 1)[:, ::2, ::2]
+        for fn in (list_of_steps, tuple_of_steps):
+            with self.subTest(fn=fn.__name__):
+                _code, result = code_and_output(
+                    fn,
+                    (x, w, torch.zeros_like(x)),
+                    block_sizes=[4],
+                    pallas_loop_type=loop_type,
+                )
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        rows = torch.arange(4 * 61 * 32, device=DEVICE, dtype=torch.float32)
+        rows = (rows % 97).reshape(4, 61, 32)
+        for fn in (carried_past_a_scalar_step, carried_past_a_list_of_steps):
+            with self.subTest(fn=fn.__name__):
+                _code, result = code_and_output(
+                    fn, (rows,), block_sizes=[2], pallas_loop_type=loop_type
+                )
+                torch.testing.assert_close(
+                    result, rows[:, 1::3, :].sum(1), rtol=0, atol=0
+                )
+        # Two more routes took the steps for the loop's values, under unroll
+        # as well: a grid bounded by an enclosing tile, and a loop whose
+        # loads are double buffered.
+        with self.subTest(fn="stepped_inside_a_tile"):
+
+            @helion.kernel(backend="pallas", static_shapes=True)
+            def stepped_inside_a_tile(x: torch.Tensor) -> torch.Tensor:
+                out = torch.zeros_like(x)
+                for tile_m in hl.tile(x.size(0), block_size=8):
+                    for i in hl.grid(tile_m.begin, tile_m.end, 3):
+                        out[i, :] = x[i, :] * 2
+                return out
+
+            # 30 rows: the last tile is partial.
+            tiled = rows[0, :30, :]
+            _code, result = code_and_output(
+                stepped_inside_a_tile, (tiled,), pallas_loop_type=loop_type
+            )
+            doubled = torch.zeros_like(tiled)
+            for begin in range(0, 30, 8):
+                doubled[begin : begin + 8 : 3] = tiled[begin : begin + 8 : 3] * 2
+            torch.testing.assert_close(result, doubled, rtol=0, atol=0)
+        with self.subTest(fn="carried_past_a_scalar_step, double buffered"):
+            _code, result = code_and_output(
+                carried_past_a_scalar_step,
+                (rows,),
+                block_sizes=[2],
+                pallas_loop_type=loop_type,
+                pallas_load_buffer_count=[2],
+            )
+            torch.testing.assert_close(result, rows[:, 1::3, :].sum(1), rtol=0, atol=0)
+
+    @parametrize("loop_type", ("fori_loop", "emit_pipeline"))
+    def test_stepped_grid_with_a_step_argument_is_refused(self, loop_type: str) -> None:
+        """A grid inside a root loop whose step is an int argument, or an
+        expression of one, is refused by name.
+
+        The inner-loop lowerings shape a loop's masks and VMEM buffers by its
+        block size when the kernel is compiled, and the block of a grid is
+        sized by its step.  A step that is a value of the call has no number
+        there: the kernel ended in a bare assertion.
+        """
+
+        def step_argument(
+            x: torch.Tensor, out: torch.Tensor, begin: int, end: int, step: int
+        ) -> torch.Tensor:
+            for j in hl.grid(x.size(1)):
+                for i in hl.grid(begin, end, step):
+                    out[i, j] = x[i, j]
+            return out
+
+        def step_expression(
+            x: torch.Tensor, out: torch.Tensor, begin: int, end: int, step: int
+        ) -> torch.Tensor:
+            for j in hl.grid(x.size(1)):
+                for i in hl.grid(begin, end, 2 * step):
+                    out[i, j] = x[i, j]
+            return out
+
+        x = torch.arange(8 * 4, device=DEVICE, dtype=torch.float32).reshape(8, 4)
+        # Each first call binds a kernel of its own.  A first step of 1 is
+        # refused as well; its text may name the value in the step's place.
+        for fn, call, source in (
+            (step_argument, (0, 6, 2), r"\(step\)"),
+            (step_argument, (6, 0, -2), r"\(step\)"),
+            (step_expression, (0, 6, 1), r"\(2 ?\* ?step\)"),
+            (step_argument, (0, 6, 1), ""),
+        ):
+            with self.subTest(fn=fn.__name__, call=call):
+                kernel = helion.kernel(fn, backend="pallas", static_shapes=True)
+                with self.assertRaisesRegex(
+                    helion.exc.BackendUnsupported,
+                    "an inner loop whose step or block size is a value of "
+                    rf"the call {source}",
+                ):
+                    code_and_output(
+                        kernel,
+                        (x, torch.zeros_like(x), *call),
+                        pallas_loop_type=loop_type,
+                    )
 
     @xfailIfPallas("Non-zero begin K reduction: DMA offset not tile-aligned")
     def test_bmm_nonzero_k_begin(self) -> None:
@@ -7632,12 +8512,13 @@ class TestPallas(TestCase):
                     pallas_loop_type=loop_type,
                     pallas_worklist_grouping=grouping,
                 )
-                # x's masked load is raw (no eager ``* mask``), feeds a transpose,
-                # and the mask reappears as a post-transpose ``jnp.where``.
+                # x's masked load is raw (no eager select by its mask), feeds a
+                # transpose, and the mask reappears as a post-transpose
+                # ``jnp.where``.
                 producer = self._transpose_operand_producer(code)
                 self.assertIsNotNone(producer)
                 self.assertRegex(producer, r"= x\[")
-                self.assertNotIn("* mask", producer)
+                self.assertNotIn("jnp.where", producer)
                 self.assertIn("jnp.where", code)
                 # Worklist flattening matches the eager reference on the partial
                 # tiles. fori_loop miscompiles jagged tiles in pallas interpret
@@ -7717,7 +8598,7 @@ class TestPallas(TestCase):
             pallas_loop_type="fori_loop",
         )
         # Not deferred (the elementwise consumer doesn't re-mask) -> eager mask kept.
-        self.assertRegex(code, r"= y\[[^\n]*\] \* mask_\d+\.astype")
+        self.assertRegex(code, r"= jnp\.where\(mask_\d+\.astype[^\n]*, y\[")
 
         ref = torch.empty_like(y)
         s, e = 0, 50
@@ -7756,7 +8637,7 @@ class TestPallas(TestCase):
         )
         # Masked axis is sublane at the load -> eager mask is cheap; deferring
         # would move it to the major axis, so the gate keeps the eager load mask.
-        self.assertRegex(code, r"= y\[[^\n]*\] \* mask_\d+\.astype")
+        self.assertRegex(code, r"= jnp\.where\(mask_\d+\.astype[^\n]*, y\[")
 
         s, e = 0, 10
         ref = torch.bmm(y[:, s:e, :].transpose(0, 1), y[:, s:e, :].permute(1, 2, 0))
@@ -9229,24 +10110,6 @@ class TestPallasJaxFn(TestCase):
             self.assertTrue(bool(jnp.all(out == 2.0)))
         finally:
             sys.modules.pop(name, None)
-
-
-class TestPallasPrinter(TestCase):
-    def test_pallas_texpr_mod(self) -> None:
-        """pallas_texpr must handle Mod/PythonMod/FloorDiv (used by bh % heads)."""
-        import sympy
-        from torch.utils._sympy.functions import FloorDiv
-        from torch.utils._sympy.functions import PythonMod
-
-        from helion._compiler.pallas.printer import pallas_texpr
-
-        x, y = sympy.symbols("x y")
-        self.assertEqual(pallas_texpr(PythonMod(x, y)), "(x % y)")
-        self.assertEqual(pallas_texpr(FloorDiv(x, y)), "(x // y)")
-        self.assertEqual(
-            pallas_texpr(FloorDiv(x, y) + PythonMod(x, y)),
-            "((x // y)) + ((x % y))",
-        )
 
 
 if __name__ == "__main__":

@@ -381,6 +381,10 @@ def detect_resident_prep_hoists(
                 continue
             if not _ordered_full_slice_load(node, ordered_block_id):
                 continue
+            if node.args[2] is not None:
+                # The prep cache is filled from the resident window, without the
+                # load's extra_mask: such a load keeps its own lowering.
+                continue
             if len(node.users) != 1:
                 continue
             prep = next(iter(node.users))

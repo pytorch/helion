@@ -667,6 +667,12 @@ class DeviceFunction:
         # by several loops (e.g. a reduction loop then an elementwise loop),
         # each with its own block size, so every block_id is kept.
         self.pallas_pad_info: dict[int, dict[int, dict[int, int]]] = {}
+        # Pallas: ref names of the tensors that a store or an atomic writes
+        # with a new axis (``None``) in its subscript, and of those that two
+        # nested loops each stage through a DMA scratch
+        # (``pallas/codegen.note_new_axis_write``).
+        self.pallas_new_axis_writes: set[str] = set()
+        self.pallas_staged_twice: set[str] = set()
         # Pallas ordered carry: jagged row block_id -> CarryBoundaryTile.  Filled by
         # the inner-loop codegen when the tile is a legal map axis; read by
         # the store codegen to stitch the boundary across neighbouring groups.
