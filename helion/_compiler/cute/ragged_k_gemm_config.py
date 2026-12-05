@@ -14,19 +14,10 @@ from ...exc import InvalidConfig
 
 if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
-    from ...runtime.config import Config
 
 # The proved per-group row contraction runs as one persistent tcgen05 grouped
 # GEMM that reads both operands in place (M/N-major TensorMaps over each
 # group's row range) instead of the SIMT or one-CTA-per-tile lowerings.
-# PRECONDITION where an operand is a flat buffer whose rows a position can
-# cut (``ragged_k_gemm.window_can_cut_a_row``): every row of a group lies
-# whole in the buffer.  The kernel reads a row that the buffer's first or
-# last element cuts as zeros, where the source reads the elements of it that
-# the buffer holds.  The autotuner is not offered the lowering there
-# (``RaggedKFacts.offered``) and applies no tuning data that selects it
-# (``ragged_k_config_is_offered``): only a config in which the caller names
-# this key takes it.
 RAGGED_K_KEY = "cute_ragged_k_gemm"
 # Operand pipeline depth of that GEMM (A/B stages per CTA).
 STAGES_KEY = "cute_ragged_k_stages"
@@ -62,17 +53,12 @@ class RaggedKFacts:
     beside the default epilogue (``stage_limits``) and beside every other
     ``(store rows, store stages)`` epilogue (``epilogue_limits``);
     ``short_tiles`` are the tiles whose K tile holds the rows of an average
-    group (the row matrices hold at most that many rows a group).
-    ``offered``: whether the autotuner gets the lowering's seeds, its
-    coverage group and its search fields; not where an operand is a flat
-    buffer whose rows a position can cut, on which only a config that names
-    the lowering takes it (``RAGGED_K_KEY``'s precondition)."""
+    group (the row matrices hold at most that many rows a group)."""
 
     block_indices: tuple[int, int, int]
     stage_limits: tuple[tuple[tuple[int, int, int], int], ...]
     epilogue_limits: tuple[tuple[tuple[int, int, int], tuple[int, int], int], ...] = ()
     short_tiles: tuple[tuple[int, int, int], ...] = ()
-    offered: bool = True
 
     def stage_limit(
         self,
@@ -102,21 +88,6 @@ def ragged_k_facts_of(config_spec: ConfigSpec) -> RaggedKFacts | None:
     """The facts the heuristic recorded on ``config_spec``, which the
     backend-neutral spec keeps untyped."""
     return cast("RaggedKFacts | None", config_spec.cute_ragged_k_gemm_facts)
-
-
-def ragged_k_config_is_offered(config_spec: ConfigSpec, config: Config) -> bool:
-    """Whether a tuner may apply ``config`` to this binding, as far as this
-    lowering goes: not a config that takes the lowering where the binding is
-    not offered it (``RaggedKFacts.offered``).  There the lowering holds
-    under a precondition on the caller's data, so only a config that the
-    caller names takes it: a search generates none, and tuning data
-    collected on another shape of the kernel is not applied."""
-    facts = ragged_k_facts_of(config_spec)
-    return not (
-        facts is not None
-        and not facts.offered
-        and config.get(RAGGED_K_KEY, False) is True
-    )
 
 
 def normalize_ragged_k_config(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from .....autotuner.compiler_coverage import CompilerCoverageGroup
@@ -41,7 +40,7 @@ def _carriers(env: CompileEnvironment) -> list[Config]:
     fills more stages, and the deeper seeds above are in the search for it."""
     spec = env.config_spec
     facts = ragged_k_facts_of(spec)
-    if facts is None or not facts.offered:
+    if facts is None:
         return []
     base = spec._base_default_config()
 
@@ -99,7 +98,6 @@ class CuteRaggedKGemmHeuristic(AutotunerHeuristic):
         from ...ragged_k_gemm import prove_ragged_k_gemm
         from ...ragged_k_gemm import ragged_k_facts
         from ...ragged_k_gemm import tma_alignment_refusal
-        from ...ragged_k_gemm import window_can_cut_a_row
 
         facts = refusal = None
         host = device_ir.host_function
@@ -121,19 +119,13 @@ class CuteRaggedKGemmHeuristic(AutotunerHeuristic):
                             env.device
                         ),
                     )
-                    if facts is not None and window_can_cut_a_row(proof):
-                        # A flat buffer whose rows a position can cut: the
-                        # lowering reads a cut row as zeros, so it is the
-                        # caller's to ask for and not the search's to pick.
-                        facts = replace(facts, offered=False)
         env.config_spec.cute_ragged_k_gemm_facts = facts
         env.config_spec.cute_ragged_k_gemm_refusal = refusal
         return frozenset()
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        facts = ragged_k_facts_of(env.config_spec)
-        return facts is not None and facts.offered
+        return ragged_k_facts_of(env.config_spec) is not None
 
     @classmethod
     def get_seed_config(

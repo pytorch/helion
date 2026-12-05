@@ -7743,8 +7743,7 @@ def cute_flat_fields(
         # for plain tcgen05 GEMM stores alike; the latter has no
         # collective ``matmul_facts``, so the knobs live outside them.
         fields.update(workspace_search_fields(config_spec))
-        ragged_k = ragged_k_facts_of(config_spec)
-        if ragged_k is not None and ragged_k.offered:
+        if ragged_k_facts_of(config_spec) is not None:
             fields.update(ragged_k_search_fields())
         if config_spec.matmul_facts:
             if (

@@ -74,6 +74,7 @@ from helion.runtime.cute.launcher import _validate_tcgen05_grouped_dynamic_ab_te
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
+    from types import CodeType
     from typing_extensions import Self
 
     from helion._compiler.cute.ragged_k_gemm import RaggedKGemmProof
@@ -434,29 +435,6 @@ def _aot_collect_hit(bound: BoundKernel, config: helion.Config) -> object:
     }
     with patch.object(AOTAutotuneCache, "_can_reuse", return_value=True):
         return cache.get()
-
-
-def _aot_measure_fn_compiles(
-    bound: BoundKernel, args: tuple[object, ...], configs: list[helion.Config]
-) -> list[object]:
-    """The configs of tuning data that AOT's ``measure_fn`` workflow compiles
-    for the inputs ``args`` (no compile and no launch: every config given is
-    one that the workflow passes over)."""
-    compiled: list[object] = []
-    cache = _aot_cache(bound, "measure")
-    cache._measure_fn = lambda: iter([args])
-    cache.hardware_id = "hardware"
-    with (
-        patch.object(cache, "_get_all_configs_for_kernel", return_value=configs),
-        patch.object(cache, "_extract_shape_features", return_value={}),
-        patch.object(cache, "_save_measurement"),
-        patch.object(AOTAutotuneCache, "_measurements_file", "measurements"),
-        patch.object(
-            type(bound), "compile_config", lambda self, config: compiled.append(config)
-        ),
-    ):
-        cache._run_measure_fn_workflow()
-    return compiled
 
 
 @helion.kernel(
@@ -1016,7 +994,7 @@ def _integers(position: tuple[int, ...] = ()) -> dict[str, Any]:
         iterator=_Field(position), layout=SimpleNamespace(stride=(1,))
     )
     return {
-        "cutlass": SimpleNamespace(Int32=_Int32, Int64=_Int64),
+        "cutlass": SimpleNamespace(Int32=_Int32, Int64=_Int64, Boolean=bool),
         "ragged_k_a_field": field,
         "ragged_k_weight_field": field,
     }
@@ -1061,16 +1039,16 @@ def _grid(native: str, position: tuple[int, ...] = ()) -> dict[str, Any]:
 
 
 def _operand_rows(grid: dict[str, Any]) -> list[tuple[int, int]]:
-    """The source's rows each operand holds, left then right, from a
-    kernel's grid: ``[-lead, rows - lead)``."""
-    return [
-        (
-            -int(grid[f"ragged_k_{operand}_lead"]),
-            int(grid[f"ragged_k_{operand}_rows"])
-            - int(grid[f"ragged_k_{operand}_lead"]),
-        )
-        for operand in ("a", "weight")
-    ]
+    """The source rows with at least one element, for each operand."""
+    spans = []
+    for operand in ("a", "weight"):
+        first = -int(grid[f"ragged_k_{operand}_lead"])
+        last = first + int(grid[f"ragged_k_{operand}_rows"])
+        if f"ragged_k_{operand}_origin" in grid and "ragged_k_head" in grid:
+            first -= int(grid["ragged_k_has_head"])
+            last += int(grid["ragged_k_has_tail"])
+        spans.append((first, last))
+    return spans
 
 
 def _held_run(rows: list[int], operands: list[tuple[int, int]]) -> list[int]:
@@ -1085,29 +1063,34 @@ def _held_run(rows: list[int], operands: list[tuple[int, int]]) -> list[int]:
     return rows[held[0] : held[-1] + 1] if held else []
 
 
-def _group_interval(
+@functools.cache
+def _metadata_statements(native: str) -> CodeType:
+    """The arithmetic before the first metadata store in the generated loop."""
+    first = native.index("        tcgen05_grouped_raw_start = ")
+    end = native.index("        tcgen05_grouped_starts[", first)
+    return compile(textwrap.dedent(native[first:end]), "<ragged-K metadata>", "exec")
+
+
+def _group_metadata(
     native: str, offsets: tuple[int, ...], group: int, position: tuple[int, ...] = ()
-) -> tuple[int, int]:
-    """A group's first row and row count as the kernel's metadata statements
-    compute them, run on integers (what they compute in 32 bits wraps)."""
+) -> dict[str, Any]:
     names = _grid(native, position) | {
         "offsets": SimpleNamespace(
             iterator=_Field(offsets), layout=SimpleNamespace(stride=(1,))
         ),
         "tcgen05_grouped_metadata_group": _Int32(group),
     }
-    statements = _statements(
-        native,
-        8,
-        ("tcgen05_grouped_raw_", "ragged_k_rows_", "tcgen05_grouped_visible_"),
-    )
-    assert statements[-1].startswith("tcgen05_grouped_visible_extent = ")
-    assert "tcgen05_grouped_source_end" not in native
-    for statement in statements:
-        exec(statement, names)
-    return (
-        int(names["tcgen05_grouped_visible_start"]),
-        int(names["tcgen05_grouped_visible_extent"]),
+    exec(_metadata_statements(native), names)
+    return names
+
+
+def _group_interval(
+    native: str, offsets: tuple[int, ...], group: int, position: tuple[int, ...] = ()
+) -> tuple[int, int]:
+    """The nominal tensor-map interval, before routing a wrapping group."""
+    names = _group_metadata(native, offsets, group, position)
+    return int(names["tcgen05_grouped_visible_start"]), int(
+        names["tcgen05_grouped_visible_extent"]
     )
 
 
@@ -1235,7 +1218,12 @@ def test_a_groups_start_and_count_are_narrowed_where_the_source_narrows_them() -
         _rendered_windows(left=False)[1],
         _rendered_windows(left=True)[1],
     ):
-        assert extent + count + start in native
+        saved = (
+            "        ragged_k_wide_count = tcgen05_grouped_raw_extent\n"
+            if "_ragged_k.wrapped_fragment(" in native
+            else ""
+        )
+        assert extent + saved + count + start in native
     # 32-bit offsets are the index type already, and under a 64-bit index
     # type the source's rows and its row tile are 64-bit: neither kernel
     # narrows.
@@ -1411,23 +1399,16 @@ _EDGES = (0, 2**31 - 1, 2**31, 2**32, 2**32 + 8, 2**32 + 2**31, -7, 90 - 2**32)
 #   a tensor and masks to zero past its end, reference mode reads the edge
 #   element). The kernel reads inside its operands and nothing else, and no
 #   operand's extent takes a row out of a group: its rows are the source's
-#   rows that some operand holds, it reads a row an operand holds whole in
-#   place (a buffer's at the source's elements), and any other row of that
-#   operand as zeros, beside the other operand's row. Past an operand's end
-#   that is the ordinary lowering's value, and wherever the other operand's
-#   row holds a NaN it is the result of both
-#   (``test_no_operands_extent_takes_a_row_out_of_a_group``). A row the
-#   buffer ends inside is zeros whole, where the ordinary lowering reads
-#   its elements in front of the end
-#   (``test_window_statements_address_what_the_source_reads``).
+#   rows with at least one present element. Within those rows it reads the
+#   valid features and fills missing ones with zero. A nonfinite value on
+#   the other side still participates in the product.
 # A count is the source's row count where the index type holds it, and the
 # kernel's statement is that count. A count of 2**31 or more is no value of
 # the index type: the interpreted source walks every row of it, past the
-# matrices, and those cells are outside. The kernel's rows there are its
-# own choice, the count as the index type holds it where that is above
-# zero: eight rows at 2**32 + 8. The ordinary lowering runs the tiles in
-# front of that value whole, under a 64-bit mask, and reads a whole tile
-# there.
+# matrices, and those cells are outside. The ordinary lowering launches
+# tiles using the positive low count and tests their lanes against the
+# original 64-bit count. A flat buffer follows that rule at its K tile
+# size. The matrix-only lowering keeps its original low-count interval.
 # Under a 64-bit index type nothing is narrowed on either side; 32-bit
 # offsets hold three of the values ("-" for the others) and their sums wrap
 # on both sides.
@@ -1542,15 +1523,12 @@ def test_64_bit_values_meet_the_tile_index_as_in_the_source(
             inside = inside and bool(within.all())
         assert ("equal" if inside else "outside") == expected, value
         if quantity == "count" and value > top and not inside:
-            # Outside, by a count that is no value of the index type: the
-            # interpreted source walks every row of it, past the operands.
-            # The kernel's rows there are its own choice, the count as the
-            # index type holds it where that is above zero. The ordinary
-            # lowering runs the tiles in front of that value whole, under
-            # its 64-bit mask: more rows than the kernel wherever the value
-            # is no whole number of its tiles.
+            # An unrepresentable count still produces only the tiles in
+            # front of its positive low bits. For a flat operand the wide
+            # lane predicate covers all lanes of the last scheduled K tile.
             wrapped = max(_wrapped(value), 0)
-            assert walked == list(range(min(wrapped, high))), value
+            active = wrapped if kind.left is None else -(-wrapped // _K_TILE) * _K_TILE
+            assert walked == list(range(min(active, high))), value
             tile = _tile_rows(value)
             assert tile >= wrapped, value
             if value == 2**32 + 8:
@@ -2628,18 +2606,8 @@ def test_flat_buffer_window_is_proved() -> None:
 
 
 @cpu_render
-def test_a_cut_capable_buffer_takes_the_lowering_by_name_only() -> None:
-    """A descriptor holds whole rows: the kernel reads a row of a group that
-    the buffer's first or last element cuts as zeros, where the source reads
-    the elements of it that the buffer holds (KNOWN_GAPS.md,
-    ``cute-ragged-k-gemm-reads-a-cut-row-as-zeros``). Which row a position
-    cuts is device data, so on a buffer whose rows a position can cut the
-    lowering is not the autotuner's to pick: the bind has the lowering's
-    facts and no seed, no coverage group and no search field of it, and its
-    default is the ordinary lowering. A config that names the lowering
-    takes it, under the precondition that every row of a group lies whole
-    in the buffer. A buffer that no position cuts, whole rows at a position
-    in rows, keeps the seeds, the coverage group and the search fields."""
+def test_flat_buffers_offer_the_ragged_lowering_to_search_and_aot() -> None:
+    """A flat buffer can use the same stored config at any device position."""
 
     def offered(bound: BoundKernel) -> tuple[bool, bool, bool]:
         spec = bound.config_spec
@@ -2654,82 +2622,36 @@ def test_a_cut_capable_buffer_takes_the_lowering_by_name_only() -> None:
         return seeds, coverage, fields
 
     lhs, buffer, position, offsets, out = _window_args()
-    # The three ways a position can cut a row: a position in 8-element units
-    # (from element 8 the buffer's end cuts row 79, of which it holds 248
-    # elements); rows 520 elements apart, which 2**32 elements, where the
-    # source's 32-bit position wraps, are no whole number of; and a buffer
-    # that ends 9 elements into a row.
-    for source, args in (
-        (_window_row_contraction, (lhs, buffer, position, offsets, out)),
-        (_left_window_contraction, _left_window_args()),
+    for source, args, cut in (
+        (_window_row_contraction, (lhs, buffer, position, offsets, out), True),
+        (_left_window_contraction, _left_window_args(), True),
         (
             _whole_row_window_contraction,
             (lhs, buffer[: 40 * N + 9], position, offsets, out),
+            True,
+        ),
+        (_whole_row_window_contraction, (lhs, buffer, position, offsets, out), False),
+        (
+            _whole_row_window_contraction,
+            (lhs, buffer[: 40 * N], position, offsets, out),
+            False,
         ),
     ):
         bound = _bind(source, args)
         proof = _proof(bound)
-        assert proof is not None and window_can_cut_a_row(proof)
-        facts = ragged_k_facts_of(bound.config_spec)
-        assert facts is not None and not facts.offered
-        assert offered(bound) == (False, False, False)
-        spec = bound.config_spec
-        assert spec.cute_ragged_k_gemm_refusal is None
-        assert "tcgen05" not in bound.to_code(spec.default_config())
-        asked = spec.normalized_config(_config(cute_ragged_k_stages=3))
-        assert asked["cute_ragged_k_gemm"] is True
-        assert asked["cute_ragged_k_stages"] == 3
-        assert "_helion_cute_ragged_k_gemm" in bound.to_code(asked)
-        # Tuning data collected on another shape of the kernel is not the
-        # caller naming the lowering: AOT measures no such config here, and
-        # the config that it reuses or exports for one is the fallback.
-        backend = spec.backend
-        assert backend.config_is_left_to_the_caller(spec, asked)
-        assert not backend.config_is_left_to_the_caller(spec, spec.default_config())
-        for mode in ("evaluate", "compile"):
-            cache = _aot_cache(bound, mode)
-            assert not cache._tuner_may_apply(asked)
-            for applied in (
-                cache._left_to_the_tuner(asked),
-                cache._usable_or_default(asked),
-            ):
-                assert not applied.get("cute_ragged_k_gemm", False)
-                assert "tcgen05" not in bound.to_code(applied)
-        ordinary = spec.default_config()
-        assert _aot_measured(bound, [asked, ordinary]) == [ordinary]
-        assert _aot_measure_fn_compiles(bound, args, [asked]) == []
-        for exported in _aot_exports(bound, args, asked):
-            assert isinstance(exported, helion.Config)
-            assert not exported.get("cute_ragged_k_gemm", False)
-            assert "tcgen05" not in bound.to_code(exported)
-        assert _aot_collect_hit(bound, asked) is None
-    # Whole rows at a position in rows: the lowering is offered.
-    for elements in (BUFFER_ROWS * N, 40 * N):
-        bound = _bind(
-            _whole_row_window_contraction,
-            (lhs, buffer[:elements], position, offsets, out),
-        )
-        proof = _proof(bound)
-        assert proof is not None and not window_can_cut_a_row(proof)
-        assert proof.rhs_window is not None
-        assert (proof.rhs_window.divisor, proof.rhs_window.scale) == (1, N)
-        facts = ragged_k_facts_of(bound.config_spec)
-        assert facts is not None and facts.offered
+        assert proof is not None and window_can_cut_a_row(proof) is cut
         assert offered(bound) == (True, True, True)
-        assert "_helion_cute_ragged_k_gemm" in bound.to_code(_config())
         named = bound.config_spec.normalized_config(_config())
-        assert not bound.config_spec.backend.config_is_left_to_the_caller(
-            bound.config_spec, named
-        )
-        cache = _aot_cache(bound, "evaluate")
-        assert cache._tuner_may_apply(named)
-        assert cache._left_to_the_tuner(named) is named
+        code = bound.to_code(named)
+        assert "_helion_cute_ragged_k_gemm" in code
+        assert ("_ragged_k.accumulate_edges(" in code) is cut
+        assert _aot_cache(bound, "evaluate")._tuner_may_apply(named)
         assert _aot_measured(bound, [named]) == [named]
-        whole = (lhs, buffer[:elements], position, offsets, out)
-        assert [dict(config) for config in _aot_exports(bound, whole, named)] == [
+        assert [dict(config) for config in _aot_exports(bound, args, named)] == [
             dict(named)
         ] * 2
         assert _aot_collect_hit(bound, named) is named
+    assert proof.rhs_window is not None
     # Each condition alone, on the last proof's window (N features): the
     # position's scale, the wrap (rows 520 elements apart at a position in
     # rows, in a buffer of whole rows) and the buffer's end.
@@ -2911,11 +2833,11 @@ def test_operands_are_read_on_their_grids() -> None:
     assert (
         f"    ragged_k_a_skew = {i32}(ragged_k_a_lead)\n"
         f"    {name}_origin = {i64}({i32}({loaded} // {i64}(16) * {i64}(8)))\n"
-        f"    {name}_lead = {name}_origin // {i64}({N})\n"
-        f"    {name}_first = {name}_origin - {name}_lead * {i64}({N})\n"
-        f"    {name}_rows = ({i64}({elements - N}) - {name}_first) // {i64}({N}) "
-        f"+ {i64}(1)\n"
-        f"    {name}_skew = {i32}({name}_lead)\n" + hull
+        f"    {name}_lead = {i64}({i32}({name}_origin) // {i32}({N}))\n"
+        f"    {name}_first = {i64}({i32}({name}_origin) - {i32}({name}_lead) * {i32}({N}))\n"
+        f"    {name}_rows = {i64}(({i32}({elements - N}) - {i32}({name}_first)) // {i32}({N}) "
+        f"+ {i32}(1))\n"
+        f"    {name}_skew = {i32}({name}_lead)\n"
     ) in native
     assert native.index("cute.arch.griddepcontrol_wait()") < native.index(
         f"{name}_origin"
@@ -2926,19 +2848,8 @@ def test_operands_are_read_on_their_grids() -> None:
         "a.layout.stride[0]))"
         in native
     )
-    # The rest of the kernel is the matrix form's, the group metadata among
-    # it: the buffer's grid has four statements for a matrix's three, its
-    # descriptor has the buffer's strides, and four lines name the position
-    # tensor or the plans.
-    dense = _rendered()[1].replace("_row_contraction", "_window_row_contraction")
-    changed = [
-        line
-        for line in set(native.splitlines()) ^ set(dense.splitlines())
-        if "# src[" not in line
-    ]
-    assert len(changed) == (4 + 3) + 2 * 1 + 2 * 4, changed
-    assert not any("tcgen05_grouped_visible_" in line for line in changed)
-    assert not any("ragged_k_rows_" in line for line in changed)
+    assert "_ragged_k.accumulate_edges(" in native
+    assert "_ragged_k.accumulate_edges(" not in _rendered()[1]
     grouped, operands, _store, _guard = wrapper_plans(native)
     assert grouped["ragged_k_rhs_window"] == (4, 0, N, elements, "torch.int64")
     assert "ragged_k_lhs_window" not in grouped
@@ -2960,13 +2871,12 @@ def test_operands_are_read_on_their_grids() -> None:
         f"    ragged_k_a_origin = {i64}({i32}((ragged_k_a_field.iterator + {i64}(1) "
         f"* {i64}(ragged_k_a_field.layout.stride[0])).load()) // {i32}(1) * "
         f"{i32}(8))\n"
-        f"    ragged_k_a_lead = ragged_k_a_origin // {i64}({LEFT_PITCH})\n"
-        f"    ragged_k_a_first = ragged_k_a_origin - ragged_k_a_lead * "
-        f"{i64}({LEFT_PITCH})\n"
-        f"    ragged_k_a_rows = ({i64}({LEFT_ELEMENTS - M}) - ragged_k_a_first) // "
-        f"{i64}({LEFT_PITCH}) + {i64}(1)\n"
-        f"    ragged_k_a_skew = {i32}(ragged_k_a_lead)\n"
-        f"    ragged_k_weight_lead = {i64}(0)\n" in native
+        f"    ragged_k_a_lead = {i64}({i32}(ragged_k_a_origin) // {i32}({LEFT_PITCH}))\n"
+        f"    ragged_k_a_first = {i64}({i32}(ragged_k_a_origin) - {i32}(ragged_k_a_lead) * "
+        f"{i32}({LEFT_PITCH}))\n"
+        f"    ragged_k_a_rows = {i64}(({i32}({LEFT_ELEMENTS - M}) - {i32}(ragged_k_a_first)) // "
+        f"{i32}({LEFT_PITCH}) + {i32}(1))\n"
+        f"    ragged_k_a_skew = {i32}(ragged_k_a_lead)\n" in native
     )
     assert (LEFT_ELEMENTS - M) % 8
     assert (
@@ -3007,17 +2917,9 @@ def _source_elements(left: bool, position: int, start: int, k: int) -> torch.Ten
     return base + row[:, None] * N + n_index[None, :]
 
 
-# 28 cases over the two rendered windows. The source reads row r of a group
-# at element base + r * pitch. The kernel reads a row the buffer holds whole
-# from that base at the source's elements, and any other row of the group as
-# zeros: every row where the source's reads are inside the buffer (a base
-# below zero, rows past the count the buffer holds from element zero, the
-# last row at the buffer's end with or without its padding, a 32-bit base
-# that wraps, a 64-bit base beyond 32 bits), and otherwise the rows that lie
-# inside it (a group that runs past the buffer's end, one that starts in
-# front of the buffer or ends there, a row the buffer ends inside, no row at
-# all far outside). Each case is one axis: the rows of one group against the
-# buffer.
+# The 28 windows exercise both operands, a signed or wrapped position,
+# strided or contiguous rows, and the first and last partial rows. Check
+# the descriptor's whole rows separately from the epilogue's edge rows.
 @cpu_render
 @pytest.mark.parametrize(
     ("left", "position", "start", "k", "kept"),
@@ -3045,10 +2947,8 @@ def _source_elements(left: bool, position: int, start: int, k: int) -> torch.Ten
         (False, -2 * N, 0, 2, (1, 1)),
         (False, -2 * N, 0, ROWS, (1, BUFFER_ROWS)),
         (False, -10 * N, 0, 3, (0, 0)),
-        # A row the buffer ends inside: 8 elements into the buffer row 79
-        # ends 8 elements past it. The kernel reads nothing of that row (a
-        # descriptor holds whole rows or none of a row), where the ordinary
-        # lowering reads its 248 elements in front of the end.
+        # Row 79 ends eight elements past the buffer. TMA supplies its
+        # zeros and the edge calculation reads its first 248 features.
         (False, 16, BUFFER_ROWS - 2, 2, (0, 1)),
         (False, 16, BUFFER_ROWS - 1, 1, (0, 0)),
         # Far outside on either side: no row.
@@ -3083,11 +2983,9 @@ def _source_elements(left: bool, position: int, start: int, k: int) -> torch.Ten
 def test_window_statements_address_what_the_source_reads(
     left: bool, position: int, start: int, k: int, kept: tuple[int, int] | None
 ) -> None:
-    """``kept``: the first of the group's ``k`` rows the buffer holds whole
-    and how many it holds; ``None`` where the source reads every row inside
-    the buffer. Every row of the group is a row of the kernel (the matrix
-    holds them all, and is read at each of them): it reads the rows the
-    buffer holds whole at the source's elements, and the others as zeros."""
+    """``kept`` gives the first complete row and count of the TMA interval.
+    ``None`` means every row is complete. A present prefix or suffix is
+    accumulated separately at its source element addresses."""
     native = _rendered_windows(left=left)[1]
     if left:
         operand, values = "a", (0, position)
@@ -3119,6 +3017,15 @@ def test_window_statements_address_what_the_source_reads(
         features=features,
         elements=elements,
     )
+    # TMA reads whole rows. The epilogue handles any remaining row
+    # that has even one valid feature, including the two buffer edges.
+    grid = _grid(native, values)
+    partial = ((source >= 0) & (source < elements)).any(dim=1).tolist()
+    assert {
+        row
+        for row in (grid["ragged_k_head"], grid["ragged_k_tail"])
+        if start <= row < start + k
+    } == {start + i for i in range(k) if partial[i] and not within[i]}
     assert [element is not None for element in read_at] == within
     for row, element in enumerate(read_at):
         if element is not None:
@@ -3211,6 +3118,8 @@ def test_a_groups_rows_are_its_run_among_the_rows_some_operand_holds() -> None:
         # (rows 5 to 84): the matrix's 96 rows either way.
         ("right window", (0,), 32, (0, ROWS)),
         ("right window", (2 * 3 * N,), 32, (-3, ROWS)),
+        # Row -1 has a suffix in the flat buffer, before the matrix starts.
+        ("right window", (16,), 32, (-1, ROWS)),
         ("right window", (-2 * 5 * N,), 32, (0, ROWS)),
         # A buffer far behind the matrix's rows: 200 rows in front of its
         # first element, rows 200 to 279, and no operand holds rows 96 to
@@ -3470,13 +3379,12 @@ def _window_cells(buffer: int) -> tuple[_Cell, ...]:
 def _one_row_cells(buffer: int) -> tuple[_Cell, ...]:
     """The cells of a two-row matrix beside a flat buffer of one row, the
     operand ``buffer``: the descriptor view of that buffer has one row, and
-    a tile's row coordinate must not be lost on it. (A row past the buffer's
-    one row is zeros in every reader: the buffer's last elements are.)"""
+    a tile's row coordinate must not be lost on it. The second row has a
+    valid prefix that is read separately from the descriptor."""
     matrix = 1 - buffer
     return (
         _Cell("buffer: its one row", (0, 1, 1, 1)),
-        # Row 1 is no row of the buffer: a kernel that lost the tile's row
-        # coordinate would read the buffer's row there.
+        # The second row contains a prefix, distinct from the whole first row.
         _Cell("buffer: the row behind its one row", (1, 2, 2, 2)),
         _Cell("buffer: both rows of the matrix", (0, 2, 2, 2)),
         _Cell("buffer: a row past its extent", (0, 2, 2, 2), ((matrix, 1),)),
@@ -3513,8 +3421,8 @@ def _table_operands(
     """The two operands of a cell: small integers that differ row by row
     (every product and sum is exact), NaN in the cell's rows. Each operand
     lies ``_TABLE_PAD`` rows into its storage, whose rows in front of it
-    hold ``front``; a buffer's padding between rows holds NaN, and the
-    elements behind the row of a one-row buffer hold zero."""
+    hold ``front``. A flat buffer has distinct values in its partial last
+    row as well. Its final element is zero for the eager reader's clamp."""
     operands = []
     for operand, (rows, features) in enumerate(zip(table.rows, (M, N), strict=True)):
         pitch = table.pitch(operand)
@@ -3533,7 +3441,10 @@ def _table_operands(
                     (row + 1) * ((feature + operand) % 5 - 2)
                 ).to(storage.dtype)
         if flat and rows == 1:
-            storage[_TABLE_PAD * pitch + features :] = 0
+            partial = storage[(_TABLE_PAD + rows) * pitch :]
+            partial.copy_((3 + feature[: partial.numel()] % 7).to(storage.dtype))
+            # Reference mode clamps a high index to the last element.
+            partial[-1] = 0
         storage = storage.to(device)[_TABLE_PAD * pitch :]
         operands.append(storage if flat else storage.view(rows, features))
     return operands[0], operands[1]
@@ -3586,9 +3497,9 @@ def _table_row(
     *,
     ordinary: bool,
 ) -> torch.Tensor:
-    """Row ``row`` of the source in one operand. A row the operand holds is
-    read in place, and any other row is zeros: the kernel's contract. With
-    ``ordinary`` the row is what the ordinary lowering loads instead,
+    """The bounded load retains each present feature and fills absent ones
+    with zero, including a partial flat-buffer row. With ``ordinary`` the
+    row is what the ordinary lowering loads,
     element by element: the element of the operand's storage at the index,
     in front of the operand as inside it, and zero for an index at or past
     the operand's bound (its rows, or a buffer's elements)."""
@@ -3603,6 +3514,8 @@ def _table_row(
         bound = tensor.numel() if flat else table.rows[operand] * pitch
         # (a matrix's bound is its rows: a row at or past it is zero whole)
         live = min(max(bound - row * pitch, 0), features)
+    elif flat and row >= 0:
+        live = min(max(tensor.numel() - row * pitch, 0), features)
     else:
         live = features if 0 <= row < table.rows[operand] else 0
     if live:
@@ -3680,6 +3593,7 @@ def _stand_in_planes(
     names = ("a", "weight")
     position = _table_position(table, cell)
     out = torch.zeros((GROUPS, M, N), dtype=torch.bfloat16, device=operands[0].device)
+    grid = _grid(native, position)
     for group, (first, last) in enumerate(pairwise(cell.ends)):
         start, k = _group_interval(native, cell.ends, group, position)
         leads = [cell.lead if operand == table.window else 0 for operand in (0, 1)]
@@ -3687,7 +3601,10 @@ def _stand_in_planes(
             row
             for row in range(first, last)
             if any(
-                0 <= row + leads[operand] < table.rows[operand] for operand in (0, 1)
+                0
+                <= (row + leads[operand]) * table.pitch(operand)
+                < operands[operand].numel()
+                for operand in (0, 1)
             )
         ]
         if held:
@@ -3731,6 +3648,18 @@ def _stand_in_planes(
                     for row in read
                 ]
             )
+            if operand == table.window and "ragged_k_head" in grid:
+                for edge in (grid["ragged_k_head"], grid["ragged_k_tail"]):
+                    if start <= edge < start + k:
+                        addresses = (
+                            int(grid[f"ragged_k_{names[operand]}_origin"])
+                            + int(edge) * pitch
+                            + torch.arange(features, device=tensor.device)
+                        )
+                        live = (addresses >= 0) & (addresses < tensor.numel())
+                        rows[-1][int(edge) - start][live] = tensor[
+                            addresses[live]
+                        ].float()
         plane = torch.zeros((M, N), dtype=torch.float32, device=out.device)
         for left, right in zip(*rows, strict=True):
             plane += torch.outer(left, right)
@@ -3839,20 +3768,8 @@ _WRAPPED_CELL = _Cell(
 
 
 @cpu_render
-def test_a_row_reached_through_a_wrapped_index_is_no_row_of_a_group() -> None:
-    """``KNOWN_GAPS.md``, ``index-tensor-out-of-bounds``: the ordinary
-    lowering bounds a flat index as the index type holds it. A group whose
-    one row is row 2**24 reads, in a three-row buffer of 256 features a row,
-    the element 2**24 * 256, which wraps to element 0: the load passes its
-    bound and returns the buffer's first row, beside zeros of the two-row
-    matrix (a row index past a matrix is checked as it is). With NaN in
-    that first row the ordinary lowering stores NaN, and so does the
-    interpreted source, whose index arithmetic wraps the same way.
-
-    The kernel names a group's rows by their numbers: row 2**24 is by its
-    number a row of neither operand, so the group has no row and its plane
-    is zeros, where the two other readers agree on NaN. That is this
-    lowering's choice, which the entry records beside the gap."""
+def test_a_wrapped_flat_index_uses_the_modular_reduction() -> None:
+    """A row outside the matrix can still reach a nonfinite buffer element."""
     table, cell = _TABLES["right window"], _WRAPPED_CELL
     assert (table.rows, table.pitch(1), table.elements(1)) == ((2, 3), N, 3 * N)
     cpu = torch.device("cpu")
@@ -3861,10 +3778,19 @@ def test_a_row_reached_through_a_wrapped_index_is_no_row_of_a_group() -> None:
     # The binding's two kernels are the table's: the cell differs in its
     # offsets and in the buffer's first row, device data both.
     native, ordinary = _rendered_table("right window")
-    # The kernel: no row, and three planes of zeros.
+    # The nominal TensorMaps have no row there. The metadata must select
+    # the spare warp's modular reduction for this group alone.
     assert _group_interval(native, cell.ends, 0, (0,))[1] == 0
-    planes = _stand_in_planes(native, table, cell, operands)
-    assert not planes.any()
+    for start, count, wraps in (
+        (cell.ends[0], 1, True),
+        (0, 1, False),
+        (cell.ends[-1], 0, False),
+    ):
+        names = _group_metadata(
+            native, (start, start + count, start + count, start + count), 0, (0,)
+        )
+        assert bool(names["ragged_k_wrap"]) is wraps
+    assert "_ragged_k.wrapped_fragment(" in native
     # The ordinary lowering: the row index is past the matrix's bound, its
     # rows, and the flat index is below the buffer's, its elements, once the
     # 32-bit product wrapped.
@@ -4228,8 +4154,6 @@ def test_a_graph_with_a_symbolic_operand_stride_refuses_the_lowering() -> None:
         setattr(tensor, HELION_STATIC_DIMS_ATTR, frozenset(range(tensor.ndim)))
     named = dict(zip(kernel.signature.parameters, tensors, strict=True))
     bound = _bind(kernel, tensors)
-    # (a buffer whose rows a position can cut has no seed: the config names
-    # the lowering)
     (native,) = _embedded_sources(render(_config(), ("position", "offsets")))
     for vector, index in (("ragged_k_a_field", 1), ("offsets", None)):
         at = "tcgen05_grouped_metadata_group" if index is None else index
@@ -4725,16 +4649,22 @@ def test_flat_buffer_window_matches_the_reference_on_device(
         ([1, 40, 100, 150], -8, 15, 0, None, {120: -inf}),
         ([56, 100, 150, 256], -56 * pitch, 7, 0, None, {}),
         ([0] * 4, 96, 3, 0, None, {}),
-        # Groups that leave the buffer read the rows it holds whole, at
-        # their own elements, and the others as zeros. Past its end: the
+        # Groups that leave the buffer read its in-bounds features.
+        # Past its end: the
         # last group reads rows 180 to 199 of its 76. In front of it: the
-        # first group reads none, the second rows 40 to 59. A row the
-        # buffer ends inside (row 199, from 8 elements further in) is
-        # zeros too. Then every row in front of the buffer, and every row
+        # first group reads none, the second rows 40 to 59. From eight
+        # elements further in, row 199 has a prefix in the buffer.
+        # Then every row in front of the buffer, and every row
         # behind it.
         ([0, 100, 180, 256], spare, 0, 0, 200, {}),
         ([0, 30, 60, 100], -40 * pitch, 5, 0, 60, {}),
         ([0, 100, 150, 200], spare + 8, 0, 0, 199, {}),
+        # A suffix at the front of a buffer and a prefix at its end, each
+        # beside an infinite matrix row. Zero-filling the whole row
+        # would turn even its nonzero products into NaN.
+        ([0, 1, 2, 5], -8, 0, 0, 4, {0: inf}),
+        ([0, rows, rows, rows], -8, 0, 0, (buffer.numel() + 8 - features) // pitch, {}),
+        ([0, 199, 200, 201], spare + 8, 0, 0, 199, {199: -inf}),
         ([0, 30, 60, 100], -300 * pitch, 0, 0, 0, {}),
         ([0, 30, 60, 100], (held + 40) * pitch + spare, 0, 0, 0, {}),
         # A row the buffer does not hold is still a row of its group: where
@@ -4769,14 +4699,18 @@ def test_flat_buffer_window_matches_the_reference_on_device(
             )
         inside = torch.zeros(rows, dtype=torch.bool, device=DEVICE)
         inside[lo:hi] = True
-        live = inside & whole
-        # The matrix operand's rows of the groups, and the buffer's rows as
-        # the kernel reads them: zeros where the buffer holds no whole row.
+        elements = (
+            base
+            + torch.arange(rows, device=DEVICE)[:, None] * pitch
+            + torch.arange(features, device=DEVICE)[None, :]
+        )
+        live = inside[:, None] & (elements >= 0) & (elements < buffer.numel())
+        # Bounds apply to each element, including partial first and last rows.
         other = torch.where(inside[:, None], matrix, dead)
         for row, value in poisoned.items():
             assert inside[row]
             other[row] = value
-        read = torch.where(live[:, None], saved, torch.zeros_like(saved))
+        read = torch.where(live, saved, 0.0)
         expected = torch.zeros_like(out)
         for group, (first, last) in enumerate(pairwise(ends)):
             if last > first:
@@ -4785,12 +4719,7 @@ def test_flat_buffer_window_matches_the_reference_on_device(
                     pair[0][first:last].float().T @ pair[1][first:last].float()
                 ).to(out.dtype)
         buffer.fill_(float("nan"))
-        elements = (
-            base
-            + torch.nonzero(live)[:, :1] * pitch
-            + torch.arange(features, device=DEVICE)[None, :]
-        )
-        buffer[elements] = saved[live]
+        buffer[elements[live]] = saved[live]
         operands = (buffer, other) if left else (other, buffer)
         out.fill_(-4096)
         assert compiled(*operands, position, offsets, out) is out
@@ -4806,11 +4735,83 @@ def test_flat_buffer_window_matches_the_reference_on_device(
             )
             for first, last in pairwise(ends)
         )
-        assert settled or not poisoned
         if settled and (turns or (left and (remainder or base < 0 or poisoned))):
             out.fill_(-4096)
             interpreted(*operands, position, offsets, out)
             torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
+
+    # Row -1 has a suffix in the buffer and no matrix row. Its nonfinite
+    # product still belongs to its group even when neither descriptor has
+    # a whole row there.
+    offsets.copy_(torch.tensor([-1, 0, 0, 0], device=DEVICE))
+    position.zero_()
+    position[1 if left else 0] = 2 if left else 32
+    buffer.zero_()
+    buffer[0] = inf
+    expected = torch.zeros_like(out)
+    if left:
+        expected[0, pitch - 16, :] = nan
+    else:
+        expected[0, :, pitch - 16] = nan
+    operands = (buffer, other) if left else (other, buffer)
+    out.fill_(-4096)
+    compiled(*operands, position, offsets, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
+
+    if not left:
+        # Row 0 is cut by the front of the buffer. Its finite product
+        # cancels row 1 in column 8 before row 64 contributes H.
+        # Omitting that first product makes 1.5*H + H overflow FP32.
+        h = 2.0**127
+        other.fill_(1)
+        buffer.zero_()
+        buffer[0], buffer[N], buffer[64 * N] = -1.5 * h, 1.5 * h, h
+        offsets.copy_(torch.tensor([0, 65, 65, 65], device=DEVICE))
+        position[0] = -16
+        expected.zero_()
+        expected[0, :, 8] = h
+        out.fill_(-4096)
+        compiled(other, buffer, position, offsets, out)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+def test_cut_rows_in_the_first_mma_instructions_on_device() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    lhs = (torch.arange(32 * M, device=DEVICE).reshape(32, M) % 5 - 2).bfloat16()
+    buffer = (torch.arange(15 * N, device=DEVICE) % 7 - 3).bfloat16()
+    offsets = torch.zeros(GROUPS + 1, dtype=torch.int64, device=DEVICE)
+    position = torch.empty(1, dtype=torch.int64, device=DEVICE)
+    out = lhs.new_empty((GROUPS, M, N))
+    compiled = helion.kernel(
+        _window_row_contraction.fn,
+        backend="cute",
+        static_shapes=True,
+        config=_config(cute_ragged_k_store_rows=64),
+        index_dtype=torch.int32,
+    )
+    # Both edges occur in the first MMA instruction, then on opposite
+    # sides of its boundary. Each contributes its own masked row product.
+    for base, count in ((-8, 16), (-N - 8, 17)):
+        offsets[1:] = count
+        position.fill_(2 * base)
+        address = (
+            base
+            + torch.arange(count, device=DEVICE)[:, None] * N
+            + torch.arange(N, device=DEVICE)
+        )
+        valid = (address >= 0) & (address < buffer.numel())
+        rhs = torch.zeros((count, N), dtype=buffer.dtype, device=DEVICE)
+        rhs[valid] = buffer[address[valid]]
+        out.fill_(113)
+        compiled(lhs, buffer, position, offsets, out)
+        expected = (lhs[:count].float().T @ rhs.float()).to(out.dtype)
+        torch.testing.assert_close(out[0], expected, rtol=0, atol=0)
+        assert not out[1:].any()
 
 
 # The boundary table on the device, one binding a case (two compiles each:
@@ -4881,11 +4882,7 @@ def test_boundary_table_matches_both_references_on_device(name: str) -> None:
 @pytest.mark.slow
 @pytest.mark.cuda
 def test_a_row_reached_through_a_wrapped_index_on_device() -> None:
-    """``KNOWN_GAPS.md``, ``index-tensor-out-of-bounds``, on the device
-    (``test_a_row_reached_through_a_wrapped_index_is_no_row_of_a_group``):
-    the group whose one row is row 2**24. The kernel stores zeros; the
-    source's ordinary lowering and the interpreted source read the buffer's
-    first row through the wrapped index and store NaN."""
+    """All three readers preserve NaN reached by the wrapped flat subscript."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
@@ -4909,10 +4906,119 @@ def test_a_row_reached_through_a_wrapped_index_on_device() -> None:
         args = _table_args(table, cell, operands)
         kernel(*args)
         assert not args[-1][1:].any(), reader
+        assert args[-1][0].isnan().all(), reader
         if reader == "the kernel":
-            assert not args[-1][0].any()
-        else:
-            assert args[-1][0].isnan().all(), reader
+            # The long group revisits buffer row zero after a full period.
+            # Only rows 0 and 1 exist in the matrix. Its paired product
+            # with infinity is infinite until the wrapped 0 * inf adds NaN.
+            matrix, buffer, position, offsets, out = args
+            matrix.fill_(1)
+            buffer.fill_(2)
+            buffer[3] = float("inf")
+            offsets[0] = 0
+            offsets[1:] = _WRAPPED_ROW + 1
+            kernel(*args)
+            expected = torch.full_like(out[0], 4)
+            expected[:, 3] = torch.nan
+            torch.testing.assert_close(out[0], expected, rtol=0, atol=0, equal_nan=True)
+            assert not out[1:].any()
+            operands = _table_operands(table, cell, torch.device(DEVICE), 3.0)
+
+
+@pytest.mark.cuda
+def test_a_wrapped_padded_left_operand_keeps_its_nonfinite_feature() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    table = _TABLES["left window"]
+    buffer, matrix = _table_operands(table, table.cells[0], torch.device(DEVICE), 0.0)
+    args = _table_args(table, table.cells[0], (buffer, matrix))
+    _, _, position, offsets, out = args
+    pitch = table.pitch(0)
+    divisor = math.gcd(1 << 32, pitch)
+    period = (1 << 32) // divisor
+    position.zero_()
+    buffer.fill_(1)
+    buffer[2 * pitch + 7] = float("inf")
+    kernel = helion.kernel(
+        table.source.fn,
+        backend="cute",
+        static_shapes=True,
+        config=_config(),
+        index_dtype=torch.int32,
+    )
+    # The wrapped row at period + 2 reaches exactly one nonfinite feature.
+    # A short interval walks rows. A long one solves the modular index
+    # over the buffer's candidates; pitch/divisor is 65 here.
+    for count in (2, 1 + (buffer.numel() + divisor - 1) // divisor):
+        offsets[0] = period + 1
+        offsets[1:] = period + 1 + count
+        out.fill_(18)
+        kernel(*args)
+        expected = torch.zeros_like(out[0])
+        expected[7, :] = torch.nan
+        torch.testing.assert_close(out[0], expected, rtol=0, atol=0, equal_nan=True)
+        assert not out[1:].any()
+
+
+@pytest.mark.cuda
+def test_wrapped_groups_reread_strided_offsets_and_keep_wide_tail_lanes() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    matrix = torch.ones((2, M), dtype=torch.bfloat16, device=DEVICE)
+    buffer = matrix.new_zeros(16 * N)
+    position = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    offsets = torch.full(
+        (GROUPS + 1,), _WRAPPED_ROW + 1, dtype=torch.int64, device=DEVICE
+    )
+    offsets[0] = _WRAPPED_ROW
+    out = matrix.new_empty((GROUPS, M, N))
+    kernel = helion.kernel(
+        _window_row_contraction.fn,
+        backend="cute",
+        static_shapes=True,
+        config=_config(),
+        index_dtype=torch.int32,
+    )
+    run = kernel.bind((matrix, buffer, position, offsets, out)).compile_config(
+        _config()
+    )
+    storage = torch.full(
+        (2 * offsets.numel(),), _WRAPPED_ROW, dtype=offsets.dtype, device=DEVICE
+    )
+    strided = storage[::2]
+    strided.copy_(offsets)
+    buffer[7] = torch.nan
+    out.fill_(-33)
+    run(matrix, buffer, position, strided, out)
+    expected = torch.zeros_like(out)
+    expected[0, :, 7] = torch.nan
+    torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
+
+    # The ordinary unmasked lowering executes one K tile for the positive
+    # low eight rows. Its lane predicate compares with the full 64-bit count.
+    offsets[1:] = _WRAPPED_ROW + (1 << 32) + 8
+    buffer.zero_()
+    buffer[8 * N + 7] = torch.nan
+    out.fill_(-33)
+    run(matrix, buffer, position, offsets, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
+
+    # The next K tile does not run. Put different NaNs in lanes 63 and 64
+    # through the wrap; only the first column should propagate.
+    offsets[0] = _WRAPPED_ROW - 56
+    offsets[1:] = _WRAPPED_ROW - 56 + (1 << 32) + 8
+    buffer.zero_()
+    buffer[7 * N + 7] = torch.nan
+    buffer[8 * N + 9] = torch.nan
+    out.fill_(-33)
+    run(matrix, buffer, position, offsets, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
 
 
 def _assignments(native: str) -> dict[str, list[str]]:
@@ -5270,9 +5376,8 @@ def test_short_groups_read_nothing_outside_a_row_operand_on_device() -> None:
     kernel learns on the device: three rows in front of it and three rows
     past its end, each also with the rows 16 bytes off the buffer's own (so
     that one row is cut by the buffer's end), and wholly in front of it and
-    behind it. A row the buffer does not hold whole has a row coordinate
-    outside the descriptor, below zero in front of the buffer, and is read
-    as zeros. Four matrices that end at the operand's last row follow, in four
+    behind it. The descriptor fills a partial row with zeros and the
+    epilogue reads its valid features from the buffer. Four matrices that end at the operand's last row follow, in four
     groups each: its last 16 rows, which span less than the fetch window;
     every other row of its last 32, as many elements over twice the span,
     which spans the window; every other row of its last 16, rows that lie
@@ -5336,17 +5441,13 @@ def test_short_groups_read_nothing_outside_a_row_operand_on_device() -> None:
     few = other[:small_rows]
 
     def held(base: int) -> torch.Tensor:
-        """The rows the kernel reads of the flat operand from element
-        ``base``: a row the buffer holds whole, at the source's elements,
-        and zeros for every other row."""
+        """Contiguous flat-buffer elements present from this base."""
         flat = copy.view(-1)
-        first = base + torch.arange(rows, device=DEVICE) * features
-        whole = (first >= 0) & (first + features <= flat.numel())
-        seen = torch.zeros_like(copy)
-        if whole.any():
-            lo, hi = int(first[whole][0]), int(first[whole][-1]) + features
-            seen[whole] = flat[lo:hi].view(-1, features)
-        return seen
+        seen = torch.zeros_like(flat)
+        start, end = max(0, -base), min(flat.numel(), flat.numel() - base)
+        if start < end:
+            seen[start:end] = flat[start + base : end + base]
+        return seen.view_as(copy)
 
     def moved(lead: int) -> torch.Tensor:
         """The rows the kernel reads of ``other`` as a flat buffer that

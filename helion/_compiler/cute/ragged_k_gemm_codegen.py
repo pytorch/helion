@@ -15,9 +15,10 @@ row-major operands in place:
   does not hold, and the box rows past ``K``, with zeros, and no row is
   packed or copied (``rewrite_operands``);
 - the operand loops run over the group's K;
-- the tiles of a group without rows never reach the worker's pipeline: the
-  scheduler warp passes over them, and the block's spare warp stores their
-  zeros (``rewrite_rowless_tiles``);
+- groups with no work for tensor cores have K set to zero. The spare warp
+  zero-fills an empty output plane or evaluates a potentially wrapped flat
+  index when the group start is the INT32_MIN sentinel
+  (``rewrite_rowless_tiles``);
 - the D TensorMap of a group is its ``[m, n]`` plane of the output;
 - the epilogue stores the configured box (``cute_ragged_k_store_rows`` output
   rows by 128 columns) through the configured ring
@@ -38,8 +39,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import math
 import re
 import symtable
+import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -63,6 +66,7 @@ from .materialized_fission_codegen import prepend_missing_imports
 from .memory_ops import tensor_has_specialized_tma_alignment
 from .ragged_k_gemm import analyze_ragged_k_gemm
 from .ragged_k_gemm import ragged_k_schedule
+from .ragged_k_gemm import window_can_cut_a_row
 from .split_k_workspace import cutlass_dtype_name
 from .state import cute_env_state
 
@@ -475,8 +479,9 @@ def rewrite_operands(source: str, proof: RaggedKGemmProof, index: str) -> str:
       16-byte unit, as the position and the pitch are); the proof keeps a
       whole row behind every such element, so ``rows`` is at least one.
 
-    An operand holds the source's rows ``[-lead, rows - lead)``, and
-    ``[low, high)`` runs from the first of the operands' rows to the last.
+    An operand holds the whole rows ``[-lead, rows - lead)``. Its covered
+    interval also includes either adjacent row if any feature is present.
+    The hull ``[low, high)`` runs from the first covered row to the last.
     A group's K is its run from the first of its rows that some operand
     holds to the last one (``rewrite_in_place``): no operand's extent takes
     a row out of a group, and the rows a group has in front of the first
@@ -492,9 +497,9 @@ def rewrite_operands(source: str, proof: RaggedKGemmProof, index: str) -> str:
     with zeros: no element outside the operand is read, and the row stays a
     row of the group, in which the other operand's row meets zeros (a NaN
     there stays one, as in the source's ordinary lowering, which masks a
-    read past a tensor's end to zero).  A row a buffer ends inside has
-    elements on both sides of the end, and a descriptor holds whole rows or
-    none of a row.  The box rows behind the group's last row are outside
+    read past a tensor's end to zero). When a buffer boundary cuts a row,
+    ``rewrite_cut_rows`` accumulates that part of K with per-element bounds.
+    The box rows behind the group's last row are outside
     the descriptor as well: no row of another group enters a tile.  A
     descriptor has no empty axis, so the one of a group that ends in front
     of the operand keeps the operand's first row, and the group's tiles
@@ -576,21 +581,41 @@ def rewrite_operands(source: str, proof: RaggedKGemmProof, index: str) -> str:
                     f"{i64}({i32}({loaded}) // {i32}({window.divisor}) * "
                     f"{i32}({window.scale}))"
                 )
-            pitch = f"{i64}({window.pitch})"
+            # The positioned origin is already signed Int32. Its floored
+            # quotient fits, and the wrapped multiply/subtract still gives
+            # the mathematical remainder in [0, pitch). The flat allocation
+            # and its row count also fit the index type. Keep the widened
+            # names for interval comparisons with the other operand.
             grid += [
                 f"{origin} = {position}",
-                f"{lead} = {origin} // {pitch}",
-                f"{first} = {origin} - {lead} * {pitch}",
+                f"{lead} = {i64}({i32}({origin}) // {i32}({window.pitch}))",
+                f"{first} = {i64}({i32}({origin}) - {i32}({lead}) * {i32}({window.pitch}))",
                 (
-                    f"{rows} = ({i64}({window.elements - features}) - {first}) // "
-                    f"{pitch} + {i64}(1)"
+                    f"{rows} = {i64}(({i32}({window.elements - features}) - {i32}({first})) // "
+                    f"{i32}({window.pitch}) + {i32}(1))"
                 ),
             ]
             strides = f"({i32}(1), {i32}({window.pitch}))"
         # (a 32-bit position lies fewer rows away than 32 bits count)
         grid.append(f"{skew} = {i32}({lead})")
-        lows.append(f"{i64}(0) - {lead}")
-        highs.append(f"{rows} - {lead}")
+        covered_lead, covered_rows = lead, rows
+        if window is not None and window_can_cut_a_row(proof):
+            # The descriptor contains whole rows. The group's interval also
+            # includes the row on either side if any of its features exist.
+            covered_lead, covered_rows = (
+                "ragged_k_covered_lead",
+                "ragged_k_covered_rows",
+            )
+            grid += [
+                f"ragged_k_has_head = {first} > {i64}({window.pitch - features})",
+                f"ragged_k_has_tail = {first} + {rows} * {i64}({window.pitch}) < {i64}({window.elements})",
+                f"{covered_lead} = {lead} + {i64}(ragged_k_has_head)",
+                f"{covered_rows} = {rows} + {i64}(ragged_k_has_head) + {i64}(ragged_k_has_tail)",
+                f"ragged_k_head = {i32}(-{lead} - {i64}(1)) if ragged_k_has_head else {i32}({2**31 - 1})",
+                f"ragged_k_tail = {i32}({rows} - {lead}) if ragged_k_has_tail else {i32}({2**31 - 1})",
+            ]
+        lows.append(f"{i64}(0) - {covered_lead}")
+        highs.append(f"{covered_rows} - {covered_lead}")
         # Per tile: the grid's row behind the group's last row, and the
         # grid's row of the group's first, where the tile's row coordinate
         # starts.  A group that ends in front of the operand has no row on
@@ -671,6 +696,81 @@ def rewrite_epilogue(source: str, schedule: RaggedKGemmSchedule) -> str:
     return source
 
 
+def rewrite_cut_rows(
+    source: str, proof: RaggedKGemmProof, schedule: RaggedKGemmSchedule
+) -> str:
+    """Keep the ordinary store loop for groups made entirely of whole rows.
+
+    The scheduler carries the per-group cut flag in its mailbox. Only the
+    epilogue of an affected group loads a scalar product at either edge.
+    A finite matrix element times the descriptor's zero contributed zero
+    to MMA. The runtime helper handles a nonfinite opposite element.
+    """
+    ((operand, _, window, _),) = proof_windows(proof)
+    left = operand == "a"
+    matrix = "weight" if left else "a"
+    matrix_rows = proof.rhs_rows if left else proof.lhs_rows
+    start, count = "tcgen05_grouped_global_m_start", "tcgen05_grouped_problem_k"
+    read_start = f"            {start} = tcgen05_work_tile_smem[cutlass.Int32(8)]\n"
+    selected = "            tcgen05_grouped_selected_tile_start = "
+    source = _replace(
+        source,
+        read_start + selected,
+        read_start
+        + f"            {count} = tcgen05_work_tile_smem[cutlass.Int32(7)]\n"
+        + "            ragged_k_group_cut = tcgen05_work_tile_smem[cutlass.Int32(4)] != 0\n"
+        + selected,
+    )
+    loops = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "_tcgen05_subtile"
+    ]
+    if len(loops) != 1 or loops[0].end_lineno is None:
+        raise exc.BackendUnsupported(
+            "cute", "ragged-K grouped GEMM: expected one epilogue subtile loop"
+        )
+    loop = loops[0]
+    lines = source.splitlines(keepends=True)
+    plain = "".join(lines[loop.lineno - 1 : loop.end_lineno])
+    indent = " " * loop.col_offset
+    body = indent + "    "
+    transfer = (
+        body
+        + "cute.copy(tcgen05_tiled_copy_t2r, tcgen05_tTR_tAcc_nm, tcgen05_tTR_rAcc)\n"
+    )
+    correction = (
+        f"{body}ragged_k_coords = _ragged_k.epilogue_coordinates(thr_mma, tcgen05_thr_copy_t2r, tcgen05_tiled_copy_r2s, "
+        f"({schedule.bn}, {schedule.bm}), tcgen05_store_epi_tile, cutlass.Int32(_tcgen05_subtile))\n"
+        f"{body}_ragged_k.accumulate_edges(tcgen05_tRS_rAcc, ragged_k_coords, {matrix}, {operand}, "
+        f"ragged_k_{operand}_origin, {window.pitch}, {window.elements}, {matrix_rows}, {left}, "
+        f"tcgen05_grouped_cta_tile_idx_m * {schedule.bm}, tcgen05_grouped_cta_tile_idx_n * {schedule.bn}, "
+        f"{start}, {count}, ragged_k_head_offset, ragged_k_tail_offset)\n"
+    )
+    # The cold loop handles each subtile with the same instruction sequence.
+    cold = _replace(plain, transfer, transfer + correction)
+    cold = _replace(
+        cold,
+        "cutlass.range(tcgen05_subtile_count, unroll_full=True)",
+        "cutlass.range(tcgen05_subtile_count, unroll=1)",
+    )
+    offsets = "".join(
+        f"{body}ragged_k_{edge}_offset = ragged_k_{edge} - {start} if {start} <= ragged_k_{edge} and ragged_k_{edge} < {start} + {count} else cutlass.Int32(-1)\n"
+        for edge in ("head", "tail")
+    )
+    return _replace(
+        source,
+        plain,
+        f"{indent}if not ragged_k_group_cut:\n"
+        + textwrap.indent(plain, "    ")
+        + f"{indent}else:\n"
+        + offsets
+        + textwrap.indent(cold, "    "),
+    )
+
+
 # The warp of the template's block that has no role: the epilogue warps are
 # 0 to 3, the MMA warp 4, the TMA warp 5 and the scheduler warp 6.
 _SPARE_WARP = 7
@@ -679,30 +779,21 @@ _SPARE_WARP = 7
 def rewrite_rowless_tiles(
     source: str, proof: RaggedKGemmProof, schedule: RaggedKGemmSchedule
 ) -> str:
-    """Keep the tiles of groups without rows out of the worker's pipeline.
+    """Use the spare warp for groups scheduled with K zero.
 
-    A persistent worker owns a fixed sequence of tiles (its index, then every
-    worker-count-th tile after it), and its roles take them in step from a
-    one-tile mailbox.  A tile of a group without rows has nothing to load or
-    multiply, only zeros to store, and through the pipeline it still takes
-    its turn: a worker whose live tiles come first stores its rowless ones
-    after them, one at a time with nothing beside them, and a launch whose
-    rows sit in half of its groups ends in a phase of zero stores as long as
-    half its tiles (13.7 us of a 560 us weight gradient).  Handing tiles out
-    from a shared counter hides them under the live tiles of slower workers;
-    here they leave the pipeline instead:
+    A persistent worker owns a fixed sequence of tiles. The scheduler sends
+    its TMA, MMA and epilogue warps only groups with ordinary contraction
+    work. The spare warp visits the same sequence independently and writes
+    its CTA's half of each K-zero tile. This overlaps the spare warp's
+    stores with the other roles' work on live groups.
 
-    - the scheduler warp publishes only the tiles of groups with rows, so the
-      TMA, MMA and epilogue warps never see a rowless one and need no
-      statement for ``K == 0``;
-    - the block's spare warp walks the worker's own tile sequence from the
-      first instruction of the kernel and stores the zeros of every rowless
-      tile itself: its CTA's half of the two-CTA tile, in 16-byte stores of
-      which one warp instruction fills two whole row segments.  It waits for
-      no other role, so the stores run under the worker's first operand
-      loops, and a worker without live tiles is this pass alone.
+    A genuinely empty group has a zero output plane. The spare warp writes
+    it in 16-byte stores, two row segments per warp instruction. For a flat
+    buffer, an INT32_MIN group start designates an index that may wrap into
+    an operand. The spare warp calls ``wrapped_fragment`` for those tiles;
+    a wrapped nonfinite value can contribute NaN even beyond the matrix.
 
-    A launch without rowless groups pays the spare warp's walk over its tile
+    A launch with no K-zero groups pays the spare warp's walk over its tile
     indices.
 
     The stores are plain global writes, where every other output byte leaves
@@ -807,6 +898,80 @@ def rewrite_rowless_tiles(
     result = f"{prefix}_group_search_result"
     row = f"{i32}(out.layout.stride[0])"
     zero = f"{dtype}(0.0)" if element.is_floating_point else f"{dtype}(0)"
+    store = f"cute.autovec_copy({prefix}_zeros, {prefix}_store)\n"
+    window_args = proof_windows(proof)
+    if window_args:
+        ((operand, _, window, features),) = window_args
+        matrix = "weight" if operand == "a" else "a"
+        matrix_rows = proof.rhs_rows if operand == "a" else proof.lhs_rows
+        divisor = math.gcd(window.pitch, 1 << 32)
+        inverse = pow(window.pitch // divisor, -1, (1 << 32) // divisor)
+        # The 32-bit flat subscript may wrap back to a valid element even
+        # when a row is outside both nominal grids. Route just such groups
+        # to the spare warp. INT32_MIN cannot be on a window's row grid:
+        # its 32-bit origin and elements are in units of at least 8 elements
+        # per row. Matrix rows start at zero.
+        sentinel = f"{i32}({-(1 << 31)})"
+        origin = f"ragged_k_{operand}_origin"
+        slot = f"{i32}(tcgen05_grouped_metadata_group)"
+        starts = f"        tcgen05_grouped_starts[{slot}] = "
+        extent = f"        tcgen05_grouped_problem_sizes[{slot}, {i32}(2)] = "
+        visible_start = f"{i32}(tcgen05_grouped_visible_start)"
+        if window_can_cut_a_row(proof):
+            # The ordinary starts span at most the matrix and the buffer
+            # on its grid. Their features are at least one 256-wide tile,
+            # so their 32-bit element bounds leave a spare bit in the row.
+            visible_start += (
+                f" * {i32}(2) + {i32}((tcgen05_grouped_visible_start <= ragged_k_head and ragged_k_head < tcgen05_grouped_visible_end) or "
+                "(tcgen05_grouped_visible_start <= ragged_k_tail and ragged_k_tail < tcgen05_grouped_visible_end))"
+            )
+            # Slot 4 repeated the group ID in slot 3. The in-place B map
+            # no longer uses that copy. Publish the cut flag and unpack
+            # the original start for the TMA and epilogue roles.
+            read = "(tcgen05_grouped_starts.iterator + tcgen05_grouped_selected_metadata_idx * cutlass.Int32(tcgen05_grouped_starts.layout.stride[0])).load()"
+            slot = "                    tcgen05_work_tile_smem[cutlass.Int32(4)] = "
+            source = _replace(
+                source,
+                slot + "tcgen05_grouped_selected_group_idx\n",
+                f"                    ragged_k_start_flags = {read}\n"
+                + slot
+                + "ragged_k_start_flags & 1\n",
+            )
+            source = _replace(
+                source,
+                "tcgen05_work_tile_smem[cutlass.Int32(8)] = " + read + "\n",
+                "tcgen05_work_tile_smem[cutlass.Int32(8)] = ragged_k_start_flags >> 1\n",
+            )
+            source = _replace(
+                source,
+                "            tcgen05_grouped_group_idx = tcgen05_work_tile_smem[cutlass.Int32(4)]\n",
+                "",
+            )
+            if re.search(r"\btcgen05_grouped_group_idx\b", source):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "ragged-K grouped GEMM: the operand map still uses the scheduler's duplicate group ID",
+                )
+        source = _replace(
+            source,
+            starts + f"{i32}(tcgen05_grouped_visible_start)\n",
+            starts + f"{sentinel} if ragged_k_wrap else {visible_start}\n",
+        )
+        source = _replace(
+            source,
+            extent + f"{i32}(tcgen05_grouped_visible_extent)\n",
+            extent
+            + f"{i32}(0) if ragged_k_wrap else {i32}(tcgen05_grouped_visible_extent)\n",
+        )
+        m = f"{prefix}_cta_tile_idx_m * {bm} + {prefix}_chunk // {chunks}"
+        n = f"{prefix}_cta_tile_idx_n * {bn} + ({result}.cta_tile_idx_m & 1) * {bn // 2} + ({prefix}_chunk % {chunks}) * {width}"
+        store = (
+            f"if tcgen05_grouped_starts[{prefix}_metadata_idx] == {sentinel}:\n"
+            f"                        _ragged_k.wrapped_fragment({prefix}_store, {matrix}, {operand}, offsets, "
+            f"{prefix}_metadata_idx, {origin}, {m}, {n}, {window.pitch}, {window.elements}, "
+            f"{matrix_rows}, {operand == 'a'}, {divisor}, {inverse}, {schedule.bk})\n"
+            "                    else:\n                        " + store
+        )
     body = (
         f"    if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == {i32}({_SPARE_WARP}):\n"
         f"        {prefix}_sched = {create.group(1)}\n"
@@ -826,7 +991,7 @@ def rewrite_rowless_tiles(
         f"                    {prefix}_chunk = {prefix}_step * {i32}(32) + {prefix}_lane\n"
         f"                    {prefix}_at = {prefix}_base + ({prefix}_chunk // {i32}({chunks})) * {row} + ({prefix}_chunk % {i32}({chunks})) * {i32}({width})\n"
         f"                    {prefix}_store = cute.make_tensor(cute.make_ptr({dtype}, {prefix}_at.toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(({width},), stride=(1,)))\n"
-        f"                    cute.autovec_copy({prefix}_zeros, {prefix}_store)\n"
+        f"                    {store}"
         f"            {prefix}_sched.advance_to_next_work()\n"
         f"            {prefix}_tile = {prefix}_sched.get_current_work()\n"
     )
@@ -907,6 +1072,9 @@ def rewrite_in_place(
         run: list[str] = []
         for operand in ("a", "weight"):
             lead, rows = f"ragged_k_{operand}_lead", f"ragged_k_{operand}_rows"
+            window = proof.lhs_window if operand == "a" else proof.rhs_window
+            if window is not None and window_can_cut_a_row(proof):
+                lead, rows = "ragged_k_covered_lead", "ragged_k_covered_rows"
             shift, gap, before, row, count, begin, end = (
                 f"ragged_k_rows_{operand}_{name}"
                 for name in ("shift", "gap", "ahead", "row", "count", "first", "last")
@@ -928,6 +1096,37 @@ def rewrite_in_place(
             f"{first} = min(ragged_k_rows_a_first, ragged_k_rows_weight_first)",
             f"{last} = max(max(ragged_k_rows_a_last, ragged_k_rows_weight_last), {first})",
         ]
+        windows = proof_windows(proof)
+        if windows:
+            ((operand, _, window, features),) = windows
+            # Keep the original wide predicate for a window. The scalar
+            # path and the ordinary lowering activate the same final tile.
+            wide_layout = proof.offsets.dtype is torch.int64
+            full_count = "ragged_k_wide_count" if wide_layout else raw_count
+            if wide_layout:
+                run.insert(
+                    0,
+                    f"{raw_count} = min(ragged_k_wide_count, (({raw_count} + {bk - 1}) // {bk}) * {bk})",
+                )
+            wrap = [
+                f"ragged_k_linear_first = ragged_k_{operand}_origin + {i64}({raw_start}) * {i64}({window.pitch})",
+                f"ragged_k_linear_last = ragged_k_linear_first + ({i64}({raw_count}) - 1) * {i64}({window.pitch}) + {features - 1}",
+                f"ragged_k_wrap = {raw_count} > 0 and (ragged_k_linear_first < {i64}({window.elements - (1 << 32)}) or ragged_k_linear_last >= {i64}({1 << 32}))",
+            ]
+            if window_can_cut_a_row(proof):
+                # The matrix covers this whole group, so its rows already
+                # give the full interval. The proof bounds matrix_rows *
+                # pitch below 2**31, so no flat sum can wrap back in bounds.
+                matrix_rows = proof.rhs_rows if operand == "a" else proof.lhs_rows
+                run = [
+                    f"{first} = {i64}({raw_start})",
+                    f"{last} = {first} + {i64}({raw_count})",
+                    "ragged_k_wrap = cutlass.Boolean(False)",
+                    f"if not ({raw_start} >= 0 and {full_count} > 0 and {i64}({full_count}) <= {i64}({matrix_rows}) - {i64}({raw_start})):",
+                    *("    " + line for line in (*run, *wrap)),
+                ]
+            else:
+                run.extend(wrap)
         source = _replace(
             source, template_end, "".join(f"{line}\n        " for line in run)[:-8]
         )
@@ -972,13 +1171,10 @@ def rewrite_in_place(
     #   narrowing leaves it as it is.  A count of 2**31 or more is no value
     #   of the index type, and the source names no rows the kernel could
     #   follow: interpreted, its tile walks every row of the count, past
-    #   the operands.  There the kernel runs the count as the index type
-    #   holds it, where that is above zero: no row at 2**31, eight at
-    #   2**32 + 8.  That is this kernel's choice, not the source's rows.
-    #   It is what an explicit ``r.index < count`` passes, so a source with
-    #   that mask reads those rows in its ordinary lowering too; a source
-    #   without one reads whole tiles in front of that value there, under
-    #   that lowering's 64-bit tile mask.
+    #   the operands. Matrix-only kernels keep the positive low count,
+    #   eight at 2**32 + 8. A flat window has the ordinary unmasked
+    #   lowering's final tile: the low count determines how many K tiles
+    #   run and the original wide count determines their active lanes.
     # The interval the worklist clips is the one of those two values.
     #
     # The template narrows by itself, as its own sources do, where a group's
@@ -1011,6 +1207,8 @@ def rewrite_in_place(
             "        tcgen05_grouped_raw_extent = max(tcgen05_grouped_raw_end - "
             f"tcgen05_grouped_raw_start, {layout}(0))\n"
         )
+        if proof_windows(proof):
+            extent += "        ragged_k_wide_count = tcgen05_grouped_raw_extent\n"
         count = (
             "        tcgen05_grouped_raw_extent = max("
             f"{layout}({i32}(tcgen05_grouped_raw_extent)), {layout}(0))\n"
@@ -1079,6 +1277,15 @@ def rewrite_in_place(
     )
     source = rewrite_operands(source, proof, index)
     source = rewrite_epilogue(source, schedule)
+    if proof_windows(proof):
+        source = _replace(
+            source,
+            "import cutlass.cute as cute\n",
+            "import cutlass.cute as cute\n"
+            "import helion._compiler.cute._ragged_k_runtime as _ragged_k\n",
+        )
+    if window_can_cut_a_row(proof):
+        source = rewrite_cut_rows(source, proof, schedule)
     source = rewrite_rowless_tiles(source, proof, schedule)
     plans = rewrite_plans(plans, proof, schedule)
     source, count = _PLANS_LINE.subn(lambda match: match.group(1) + repr(plans), source)
