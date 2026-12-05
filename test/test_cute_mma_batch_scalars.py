@@ -1094,6 +1094,58 @@ def test_a_batch_off_its_tiles_begin_over_every_width_of_the_batch_tile(
     assert _outcome_over(form, width) == letters
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_sums_of_a_batch(
+    a: torch.Tensor, w: torch.Tensor, part: torch.Tensor, form: str
+) -> torch.Tensor:
+    """The row sums of ``a[e] @ w[e]`` over each N tile, and no store of the
+    product: an epilogue of row-reduction sinks alone.  ``form`` is the
+    scalar of the batch tile that ``e`` is; at the end the last tile reads a
+    batch that the operands do not have.  Bound and rendered on a CPU, never
+    run: the sums' destination has no batch, so the batch tiles would store
+    the same partials."""
+    for batch, tile_m, tile_n in hl.tile(
+        [a.shape[0], a.shape[1], w.shape[2]], block_size=[1, None, None]
+    ):
+        e = batch.begin
+        if form == "end":
+            e = batch.end
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.shape[2]):
+            acc = torch.addmm(acc, a[e, tile_m, tile_k], w[e, tile_k, tile_n])
+        part[tile_m, tile_n.id] = torch.sum(acc, dim=-1)
+    return part
+
+
+def test_row_sums_alone_keep_the_mark_of_a_batch_off_its_begin() -> None:
+    """A batched contraction whose only store is a row sum of its
+    accumulator stores no tile, and its operands name their batch all the
+    same.  At the tile's begin the default config renders the pipeline with
+    the sums' walk and the operands' TMA boxes at the begin of the batch
+    tile; at the tile's end, where that pipeline would load the tile's own
+    batch, the config is refused like a contraction that stores its tile."""
+    require_cute_codegen()
+    a, w = _operands()
+    part = torch.empty([M, N], dtype=torch.float32)
+    with cpu_render_target(mma_support=tcgen05_mma_support()):
+        bound = _row_sums_of_a_batch._bind_isolated((a, w, part, "begin"))
+        assert bound.config_spec.tcgen05.search_enabled
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+        off = _row_sums_of_a_batch._bind_isolated((a, w, part, "end"))
+        assert off.config_spec.tcgen05.search_enabled
+        with pytest.raises(helion.exc.BackendUnsupported, match=_OFF_ITS_BEGIN):
+            off.to_code(off.config_spec.default_config())
+    assert "nvgpu.tcgen05" in code and "tcgen05_red_tAcc = " in code
+    assert "tcgen05_tma_store_tensor" not in code
+    assert "indices_0 = tile_offset_0\n" in code
+    for operand in ("tma_tensor_a", "tma_tensor_b"):
+        assert re.search(
+            rf"local_tile\({operand}, .*, cutlass\.Int32\(indices_0\)\)\)", code
+        )
+
+
 def test_a_branch_around_a_batched_contraction_ends_in_an_internal_error_pin() -> None:
     """KNOWN_GAPS.md, cute-persistent-tcgen05-contraction-under-an-if: the
     kernel over a root from batch 1 runs its contraction under a branch on
