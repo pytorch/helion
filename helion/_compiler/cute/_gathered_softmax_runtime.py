@@ -8,6 +8,7 @@ import cutlass
 import cutlass.cute as cute
 
 from . import _gathered_panel_runtime as panel
+from . import gathered_panel_layout as panels
 from ._flash_row_mma_runtime import mma_bf16
 from ._flash_row_mma_runtime import pack_bf16x2
 from .reduce_helpers import _cute_nan_max
@@ -153,9 +154,18 @@ def gathered_softmax_page(
                 K,
                 panel_stages,
             )
-            panel.issue_values(
-                slab, vals, v_index, vp, v_row, dim0, tid, valid_v, vwidth
-            )
+            for subpanel in cutlass.range_constexpr(D // panels.VALUE_PANEL):
+                panel.issue_values(
+                    slab + subpanel * panels.VALUE_PANEL_BYTES,
+                    vals,
+                    v_index,
+                    vp,
+                    v_row,
+                    dim0 + subpanel * panels.VALUE_PANEL,
+                    tid,
+                    valid_v,
+                    vwidth,
+                )
         else:
             for ks in range(K // 16):
                 k = ks * 16 + 2 * t
@@ -288,8 +298,17 @@ def gathered_softmax_page(
                 prev_a[h1 * A_IN + col + 1] * alpha1,
             )
             if cutlass.const_expr(panel_storage is not None):
+                steps_per_panel = panels.VALUE_PANEL // (8 * W)
                 c0, c1, c2, c3 = panel.probability_value(
-                    slab, probs, tid, nc, P_ROW, c0, c1, c2, c3
+                    slab + (nc // steps_per_panel) * panels.VALUE_PANEL_BYTES,
+                    probs,
+                    tid,
+                    nc % steps_per_panel,
+                    P_ROW,
+                    c0,
+                    c1,
+                    c2,
+                    c3,
                 )
             else:
                 vindex = cutlass.Int64(dim0) + base + g
