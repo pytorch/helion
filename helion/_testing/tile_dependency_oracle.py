@@ -45,12 +45,14 @@ reason, never counted as passing.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from unittest import mock
 
 import numpy as np
 import sympy
@@ -65,6 +67,8 @@ from .._compiler.device_ir_analysis import _accessed_tensor_fake
 from .._compiler.host_function import HostFunction
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import helion
     from helion.runtime.kernel import BoundKernel
 
@@ -1053,6 +1057,36 @@ def uniform_config(
     config = kernel.bind(args).config_spec.default_config().config
     config["block_sizes"] = [block_size] * len(config.get("block_sizes", []))
     return helion.Config(**config)
+
+
+@contextlib.contextmanager
+def coarsened(rung: int) -> Iterator[None]:
+    """Relations on a coarser rung of the scheduler's ladder
+    (``td.coarser_incidence``) while active."""
+    instantiate = td.instantiate_symbolic_dependencies
+
+    def relations(
+        graph: td.TileDependencyGraph, **kwargs: object
+    ) -> tuple[td.TileDependencyRelation, ...]:
+        roots = kwargs["root_domains"]
+        return tuple(
+            dataclasses.replace(
+                relation,
+                incidence=td.coarser_incidence(
+                    relation.incidence,
+                    rung,
+                    consumer_root=roots[relation.consumer_root],
+                    producer_root=roots[relation.producer_root],
+                )
+                or relation.incidence,
+            )
+            if relation.incidence is not None
+            else relation
+            for relation in instantiate(graph, **kwargs)
+        )
+
+    with mock.patch.object(td, "instantiate_symbolic_dependencies", relations):
+        yield
 
 
 def check(

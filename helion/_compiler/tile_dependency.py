@@ -2886,6 +2886,236 @@ class Incidence:
         return Incidence._from_constructed(items_by_key, keys_by_item=keys_by_item)
 
 
+def _monotonicity(expression: sympy.Expr, symbol: sympy.Symbol) -> int | None:
+    """1 if ``expression`` never decreases as ``symbol`` grows (every other
+    symbol held), -1 if it never increases, 0 if it does not use it, else None."""
+    if symbol not in expression.free_symbols:
+        return 0
+    if expression == symbol:
+        return 1
+    arguments = cast("tuple[sympy.Expr, ...]", expression.args)
+    if isinstance(expression, sympy.Add) or expression.func in (
+        sympy.Min,
+        sympy.Max,
+        SymbolicMin,
+        SymbolicMax,
+    ):
+        directions = {_monotonicity(term, symbol) for term in arguments} - {0}
+        return directions.pop() if len(directions) == 1 else None
+    if isinstance(expression, sympy.Mul):
+        varying = [f for f in arguments if symbol in f.free_symbols]
+        constant = cast(
+            "sympy.Expr",
+            sympy.Mul(*(f for f in arguments if symbol not in f.free_symbols)),
+        )
+        direction = _monotonicity(varying[0], symbol) if len(varying) == 1 else None
+        if direction is None or not constant.is_number or constant.is_zero:
+            return None
+        return direction if constant.is_positive else -direction  # pyrefly: ignore [missing-attribute]
+    if expression.func in (sympy.floor, sympy.ceiling):
+        return _monotonicity(arguments[0], symbol)
+    # pyrefly: ignore [missing-attribute]
+    if expression.func is FloorDiv and arguments[1].is_positive is True:
+        divisor = arguments[1]
+        return _monotonicity(arguments[0], symbol) if divisor.is_number else None
+    return None
+
+
+def _hull_over(
+    expression: sympy.Expr,
+    extremes: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]],
+    *,
+    upper: bool,
+) -> sympy.Expr | None:
+    """The least (``upper``: greatest) value of a monotone ``expression`` as
+    each symbol of ``extremes`` runs from its first to its last value."""
+    for symbol, (first, last) in extremes.items():
+        direction = _monotonicity(expression, symbol)
+        if direction is None:
+            return None
+        if direction:
+            pick = last if (direction > 0) == upper else first
+            expression = expression.xreplace({symbol: pick})
+    return expression
+
+
+def _source_extremes(
+    piece: _CoordinateRelationPiece, domain: CoordinateDomain, axes: frozenset[int]
+) -> dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]] | None:
+    """The first and last coordinate of each axis of ``axes`` in ``piece``."""
+    counts = domain.axis_count_expressions
+    result: dict[sympy.Symbol, tuple[sympy.Expr, sympy.Expr]] = {}
+    for axis, begin, end, step in piece.source_bounds_items:
+        if axis not in axes:
+            continue
+        if step == 1:
+            stop = (
+                end
+                if sympy.simplify(end - counts[axis]) == 0
+                else sympy.Min(end, counts[axis])
+            )
+            # pyrefly: ignore [unsupported-operation]
+            result[coordinate_axis_symbol(axis)] = (begin, stop - 1)
+            continue
+        span = _projected_source_span((begin, end, step), counts[axis])
+        if span is None:
+            return None
+        result[coordinate_axis_symbol(axis)] = (
+            sympy.Integer(span[0]),
+            sympy.Integer(span[1]),
+        )
+    return result
+
+
+def coarser_incidence(
+    incidence: Incidence,
+    rung: int,
+    *,
+    consumer_root: CoordinateDomain,
+    producer_root: CoordinateDomain,
+) -> Incidence | None:
+    """A dependency's incidence on a coarser rung of the scheduler's ladder,
+    or None if that rung has no form or adds no pairs.
+
+    Rung 1 waits for one box of producer tasks per consumer task: whole nested
+    producer loops (every coordinate of a producer axis outside
+    ``producer_root``), the hull of what the task's nested iterations read
+    (the targets no longer move with a consumer axis outside
+    ``consumer_root``), and the hull of a source box's pieces and steps, when
+    that box still has keys.  Rung 2 waits for one box of producer tasks, the
+    hull over every consumer task: a single readiness key.  A bound with no
+    monotone hull widens to the whole axis.  Each rung contains the previous
+    one, so a wait on it is still sufficient.
+    """
+    items = incidence.items_by_key
+    consumer_domain, producer_domain = items.source_domain, items.target_domain
+    dropped = frozenset(
+        axis
+        for axis in consumer_domain.axis_order
+        if rung == 2 or axis not in consumer_root.axis_order
+    )
+    whole = frozenset(producer_domain.axis_order) - frozenset(producer_root.axis_order)
+    producer_counts = producer_domain.axis_count_expressions
+    pieces = []
+    for piece in items.pieces:
+        extremes = _source_extremes(piece, consumer_domain, dropped)
+        if extremes is None:
+            return None
+        ranges: list[tuple[int, sympy.Expr, sympy.Expr, int]] = []
+        for axis, begin, end, _step in piece.target_ranges:
+            if axis in whole:
+                ranges.append((axis, sympy.Integer(0), producer_counts[axis], 1))
+                continue
+            if not (begin.free_symbols | end.free_symbols) & extremes.keys():
+                ranges.append((axis, begin, end, 1))
+                continue
+            # A bound with no monotone hull widens to the whole axis.
+            low = _hull_over(begin, extremes, upper=False)
+            high = _hull_over(end, extremes, upper=True)
+            ranges.append(
+                (
+                    axis,
+                    sympy.Integer(0) if low is None else low,
+                    producer_counts[axis] if high is None else high,
+                    1,
+                )
+            )
+        pieces.append(
+            _CoordinateRelationPiece(piece.source_bounds_items, tuple(ranges))
+        )
+    # One box per source box: its pieces merge into their hull.
+    boxes: dict[RelationBounds, _CoordinateRelationPiece] = {}
+    for piece in pieces:
+        prior = boxes.get(piece.source_bounds_items)
+        boxes[piece.source_bounds_items] = (
+            piece
+            if prior is None
+            else _CoordinateRelationPiece(
+                piece.source_bounds_items,
+                tuple(
+                    (axis, sympy.Min(begin, other_begin), sympy.Max(end, other_end), 1)
+                    for (axis, begin, end, _step), (
+                        _axis,
+                        other_begin,
+                        other_end,
+                        _s,
+                    ) in zip(prior.target_ranges, piece.target_ranges, strict=True)
+                ),
+            )
+        )
+    pieces = list(boxes.values())
+    if rung == 2:
+        if not pieces:
+            return None
+        box = []
+        for i, axis in enumerate(producer_domain.axis_order):
+            low = sympy.Min(*(p.target_ranges[i][1] for p in pieces))
+            high = sympy.Max(*(p.target_ranges[i][2] for p in pieces))
+            if not _is_provably_nonnegative(low, None):
+                low = sympy.Max(0, low)
+            if not _is_provably_nonnegative(producer_counts[axis] - high, None):
+                high = sympy.Min(producer_counts[axis], high)
+            box.append((axis, low, high, 1))
+        box = tuple(box)
+        coarse = CoordinateRelation(
+            consumer_domain,
+            producer_domain,
+            (_CoordinateRelationPiece(_full_bounds(consumer_domain), box),),
+        )
+        keys = CoordinateRelation(
+            producer_domain,
+            consumer_domain,
+            (_CoordinateRelationPiece(box, _full_bounds(consumer_domain)),),
+        )
+    else:
+        coarse = CoordinateRelation(consumer_domain, producer_domain, tuple(pieces))
+        keys = None
+        if Incidence.from_fibers(coarse).keys_by_item is None:
+            # The hull may cover part of a block a consumer coordinate steps
+            # by: the whole block keeps keys (one per consumer task).
+            coarse = CoordinateRelation(
+                consumer_domain,
+                producer_domain,
+                tuple(
+                    dataclasses.replace(
+                        piece,
+                        target_ranges=tuple(
+                            _aligned_block(target_range, consumer_domain)
+                            for target_range in piece.target_ranges
+                        ),
+                    )
+                    for piece in pieces
+                ),
+            )
+    if coarse == items:
+        return None
+    result = Incidence.from_fibers(coarse, keys_by_item=keys)
+    return None if result.keys_by_item is None else result
+
+
+def _aligned_block(
+    target_range: tuple[int, sympy.Expr, sympy.Expr, int], domain: CoordinateDomain
+) -> tuple[int, sympy.Expr, sympy.Expr, int]:
+    """``[a x + b, a x + b + a)`` for a range ``[a x + b, a x + b + w)``,
+    ``w <= a``, that one coordinate ``x`` of ``domain`` moves (else as is)."""
+    axis, begin, end, step = target_range
+    symbols = {coordinate_axis_symbol(a) for a in domain.axis_order}
+    moving = begin.free_symbols & symbols
+    if step != 1 or len(moving) != 1:
+        return target_range
+    (symbol,) = moving
+    stride = sympy.expand(begin).coeff(symbol)
+    width = sympy.simplify(end - begin)  # pyrefly: ignore [unsupported-operation]
+    if (
+        not stride.is_Integer
+        or symbol in sympy.expand(begin - stride * symbol).free_symbols
+        or not width.is_Integer
+        or not 0 < width <= stride
+    ):
+        return target_range
+    return axis, begin, begin + stride, 1
+
+
 def _interval_hull(
     first: tuple[sympy.Expr, sympy.Expr],
     second: tuple[sympy.Expr, sympy.Expr],

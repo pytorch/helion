@@ -6,6 +6,7 @@ import itertools
 import re
 from types import SimpleNamespace
 from typing import Any
+from typing import Callable
 from typing import Literal
 from typing import cast
 from unittest import mock
@@ -13,6 +14,8 @@ from unittest import mock
 import pytest
 import sympy
 import torch
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import PythonMod
 
 import helion
 from helion import exc
@@ -247,6 +250,373 @@ def test_views_with_another_element_size_order_their_roots() -> None:
         bound = kernel.bind(args)
         code = bound.to_triton_code(bound.config_spec.default_config())
     assert "grid_barrier(" in code, code
+
+
+def _nested_window(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for g in hl.tile(n // 64, block_size=1):
+        for k in hl.tile(4, block_size=1):
+            base = g.begin * 64 + k.begin * 16
+            out[base + hl.arange(16)] = hl.load(tmp, [base + hl.arange(16)]) * 2
+    return out
+
+
+def _root_window(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for c in hl.tile(n // 64, block_size=1):
+        base = c.begin * 64
+        out[base + hl.arange(64)] = hl.load(tmp, [base + hl.arange(64)]) * 2
+    return out
+
+
+def _plan_class(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    relation: Callable[..., list[tuple[sympy.Expr, sympy.Expr, int]]],
+) -> int:
+    """How ``fn``'s read of the 16 producer tasks waits when its relation's
+    pieces are ``relation(*consumer coordinates)``: 0 keyed counter, 1 single
+    key over some producers, 2 every producer task before every consumer task
+    (a whole-root counter or a root barrier: the same task pairs)."""
+    original = cross_loop_scheduler.instantiate_symbolic_dependencies
+    plans = []
+
+    def relations(graph: TileDependencyGraph, **kwargs: Any) -> Any:
+        result = []
+        for dependency in original(graph, **kwargs):
+            assert dependency.incidence is not None
+            items = dependency.incidence.items_by_key
+            coordinates = [
+                coordinate_axis_symbol(a) for a in items.source_domain.axis_order
+            ]
+            (axis,) = items.target_domain.axis_order
+            full = tuple((a, 0, c, 1) for a, c in items.source_domain.axis_counts_items)
+            pieces = tuple(
+                _CoordinateRelationPiece(full, ((axis, begin, end, step),))
+                for begin, end, step in relation(*coordinates)
+            )
+            incidence = Incidence.from_fibers(
+                CoordinateRelation(items.source_domain, items.target_domain, pieces)
+            )
+            result.append(dataclasses.replace(dependency, incidence=incidence))
+        return tuple(result)
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with (
+        mock.patch.object(
+            cross_loop_scheduler, "instantiate_symbolic_dependencies", relations
+        ),
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(fn, static_shapes=True)
+        kernel.bind((torch.empty(256),)).to_triton_code(config)
+    (counter,) = plans[0].readiness_counters or (None,)
+    if counter is None or counter.uniform_arrival_count() == 16:
+        return 2
+    return 0 if counter.readiness_key_domain.size > 1 else 1
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
+    """Refining a relation never weakens its plan (keyed < single key < every
+    producer before every consumer; two known exceptions below): a relation
+    the scheduler cannot key steps
+    down its ladder (one box per consumer task: the hull over a nested loop,
+    over a source box's pieces and steps, its aligned blocks; then one key
+    over everything) before a root barrier.  Producer task p of 16 writes
+    tmp[16p:16p+16].  Nested task (g, k) of 4 x 4 reads tmp[64g+16k:+16],
+    producer 4g+k; root task c of 4 reads tmp[64c:+64], producers 4c..4c+3."""
+    nested = {
+        "point": lambda g, k: [(4 * g + k, 4 * g + k + 1, 1)],
+        "floor_point": lambda g, k: [
+            (4 * g + 2 * FloorDiv(k, 2), 4 * g + 2 * FloorDiv(k, 2) + 1, 1)
+        ],
+        # The same set as point (no wrap for g, k < 4), with no monotone hull.
+        "wrapped": lambda g, k: [
+            (PythonMod(4 * g + k, 16), PythonMod(4 * g + k, 16) + 1, 1)
+        ],
+        "block": lambda g, k: [(4 * g, 4 * g + 4, 1)],
+        "everything": lambda g, k: [(sympy.Integer(0), sympy.Integer(16), 1)],
+    }
+    root = {
+        "strided_pair": lambda c: [(4 * c, 4 * c + 4, 2)],
+        "two_points": lambda c: [(4 * c, 4 * c + 1, 1), (4 * c + 2, 4 * c + 3, 1)],
+        "first_three": lambda c: [(4 * c, 4 * c + 3, 1)],
+        "block": lambda c: [(4 * c, 4 * c + 4, 1)],
+        "everything": lambda c: [(sympy.Integer(0), sympy.Integer(16), 1)],
+        # Every consumer task reads producers 0..9: a constant partial box.
+        "first_ten": lambda c: [(sympy.Integer(0), sympy.Integer(10), 1)],
+        "first_ten_and_window": lambda c: [
+            (sympy.Integer(0), sympy.Integer(10), 1),
+            (2 * c, 2 * c + 5, 1),
+        ],
+    }
+    classes = {
+        **{f"nested {n}": _plan_class(_nested_window, r) for n, r in nested.items()},
+        **{f"root {n}": _plan_class(_root_window, r) for n, r in root.items()},
+    }
+    for fine, coarse in (
+        ("nested point", "nested block"),
+        ("nested floor_point", "nested block"),
+        ("nested block", "nested everything"),
+        ("nested wrapped", "nested everything"),
+        ("root strided_pair", "root block"),
+        ("root two_points", "root block"),
+        ("root first_three", "root block"),
+        ("root block", "root everything"),
+        ("root first_ten_and_window", "root everything"),
+    ):
+        assert classes[fine] <= classes[coarse], classes
+    # Known exceptions, from representation gaps the ladder inherits:
+    # - a PythonMod bound that never wraps has no monotone hull and widens to
+    #   the whole axis, so "wrapped" (the set of "point") takes the plan of
+    #   "everything";
+    # - a constant partial box has no inverse (Incidence.from_fibers), and
+    #   coarser_incidence offers no rung for a relation it would not change,
+    #   so "first_ten" takes a barrier where its superset keeps a counter.
+    assert classes["nested wrapped"] > classes["nested point"], classes
+    assert classes["root first_ten"] > classes["root first_ten_and_window"], classes
+    assert classes == {
+        "nested point": 0,
+        "nested floor_point": 0,
+        "nested wrapped": 2,
+        "nested block": 0,
+        "nested everything": 2,
+        "root strided_pair": 0,
+        "root two_points": 0,
+        "root first_three": 0,
+        "root block": 0,
+        "root everything": 2,
+        "root first_ten": 2,
+        "root first_ten_and_window": 1,
+    }, classes
+
+
+def _window_and_scale(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    scale = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(16, block_size=16):
+        scale[t] = x[t] * 3
+    for c in hl.tile(n // 64, block_size=1):
+        base = c.begin * 64
+        window = hl.load(tmp, [base + hl.arange(64)])
+        out[base + hl.arange(64)] = window * hl.load(scale, [hl.arange(16)]).sum()
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_coarsened_relation_keeps_its_own_wait() -> None:
+    """Root task c of 4 reads tmp[64c:+64] (here a wrapped relation with no
+    counter, which the ladder coarsens to every producer task) and all of the
+    one-task root's scale.  Joined into one counter, the two would wait
+    together at the first read of either; apart, each is its producer's root
+    barrier, waited for at its own reads."""
+    original = cross_loop_scheduler.instantiate_symbolic_dependencies
+    plans = []
+
+    def relations(graph: TileDependencyGraph, **kwargs: Any) -> Any:
+        result = []
+        for dependency in original(graph, **kwargs):
+            assert dependency.incidence is not None
+            items = dependency.incidence.items_by_key
+            if dependency.producer_root == 0:
+                (c,) = items.source_domain.axis_order
+                (axis,) = items.target_domain.axis_order
+                begin = PythonMod(4 * coordinate_axis_symbol(c), 16)
+                wrapped = _CoordinateRelationPiece(
+                    ((c, 0, 4, 1),), ((axis, begin, begin + 4, 1),)
+                )
+                incidence = Incidence.from_fibers(
+                    CoordinateRelation(
+                        items.source_domain, items.target_domain, (wrapped,)
+                    )
+                )
+                dependency = dataclasses.replace(dependency, incidence=incidence)
+            result.append(dependency)
+        return tuple(result)
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with (
+        mock.patch.object(
+            cross_loop_scheduler, "instantiate_symbolic_dependencies", relations
+        ),
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_window_and_scale, static_shapes=True)
+        kernel.bind((torch.empty(256),)).to_triton_code(config)
+    assert plans[0].root_barrier_edges == {(0, 2), (1, 2)}, plans[0]
+    assert not plans[0].readiness_counters, plans[0]
+
+
+def _three_reads(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    (n,) = x.size()
+    tmp, tmp2, tmp3 = torch.empty_like(x), torch.empty_like(x), torch.empty_like(x)
+    out, out2, out3 = torch.empty_like(x), torch.empty_like(x), torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+        tmp2[t] = x[t] + 2
+        tmp3[t] = x[t] + 3
+    for g in hl.tile(n // 64, block_size=1):
+        base = g.begin * 64
+        out2[base + hl.arange(64)] = hl.load(tmp2, [base + hl.arange(64)]) * 3
+        for k in hl.tile(4, block_size=1):
+            inner = base + k.begin * 16
+            out[inner + hl.arange(16)] = hl.load(tmp, [inner + hl.arange(16)]) * 2
+    for c in hl.tile(n // 64, block_size=1):
+        base = c.begin * 64
+        out3[base + hl.arange(64)] = hl.load(tmp3, [base + hl.arange(64)]) * 4
+    return out, out2, out3
+
+
+def _three_reads_plan(
+    wrapped_third: bool = False, third_yields_to_nested: bool = False
+) -> StaticPipelinePlan:
+    """_three_reads' plan, root 1's nested read of tmp at producer
+    4 g + 2 (k // 2): no counter of its own, a keyed one a rung up (rung 1 joins
+    each g's four tasks), beside root 1's exact read of tmp2 in the same root
+    pair.  ``wrapped_third``: root 2's read of tmp3 at a wrapped relation (no
+    counter, and only the all-to-all a rung up); ``third_yields_to_nested``:
+    a plan with a counter at root 1's nested site loses root 2's counter."""
+    original = cross_loop_scheduler.instantiate_symbolic_dependencies
+    finalize = cross_loop_scheduler._finalize_emitted_synchronization
+    plans = []
+
+    def piece(items: CoordinateRelation, begin: object, width: int) -> Incidence:
+        (axis,) = items.target_domain.axis_order
+        bounds = tuple((a, 0, n, 1) for a, n in items.source_domain.axis_counts_items)
+        return Incidence.from_fibers(
+            CoordinateRelation(
+                items.source_domain,
+                items.target_domain,
+                (_CoordinateRelationPiece(bounds, ((axis, begin, begin + width, 1),)),),
+            )
+        )
+
+    def relations(graph: TileDependencyGraph, **kwargs: Any) -> Any:
+        result = []
+        for dependency in original(graph, **kwargs):
+            assert dependency.incidence is not None
+            items = dependency.incidence.items_by_key
+            coordinates = [
+                coordinate_axis_symbol(a) for a in items.source_domain.axis_order
+            ]
+            if len(coordinates) == 2:
+                g, k = coordinates
+                incidence = piece(items, 4 * g + 2 * FloorDiv(k, 2), 1)
+                dependency = dataclasses.replace(dependency, incidence=incidence)
+            elif dependency.consumer_root == 2 and wrapped_third:
+                incidence = piece(items, PythonMod(4 * coordinates[0], 16), 4)
+                dependency = dataclasses.replace(dependency, incidence=incidence)
+            result.append(dependency)
+        return tuple(result)
+
+    def finalize_with_yield(**kwargs: Any) -> Any:
+        counters = kwargs["readiness_counters"]
+        if third_yields_to_nested and any(
+            consumer.consumer_site_id is not None
+            for counter in counters
+            for consumer in counter.consumers
+        ):
+            kwargs["readiness_counters"] = tuple(
+                counter
+                for counter in counters
+                if all(consumer.consumer_root != 2 for consumer in counter.consumers)
+            )
+        return finalize(**kwargs)
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with (
+        mock.patch.object(
+            cross_loop_scheduler, "instantiate_symbolic_dependencies", relations
+        ),
+        mock.patch.object(
+            cross_loop_scheduler,
+            "_finalize_emitted_synchronization",
+            finalize_with_yield,
+        ),
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_three_reads, static_shapes=True)
+        kernel.bind((torch.empty(256),)).to_triton_code(config)
+    return plans[0]
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_bystander_lets_its_pair_retry() -> None:
+    """Root 1's exact read of tmp2 loses its counter only to the (0, 1) barrier
+    the nested read's failure puts there: no cause of its own, it is not a
+    reason to give up the pair.  The nested read retries a rung up and both
+    keep keyed counters."""
+    plan = _three_reads_plan()
+    assert not plan.root_barrier_edges, plan
+    assert sorted(
+        (consumer.consumer_root, consumer.consumer_site_id is not None)
+        for counter in plan.readiness_counters
+        for consumer in counter.consumers
+    ) == [(1, False), (1, True), (2, False)], plan
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_trial_that_costs_a_counter_is_declined() -> None:
+    """A rung that gives root 1's nested read a counter but costs root 2's read
+    its counter trades one barrier for another: the ladder keeps the plan it
+    had."""
+    plan = _three_reads_plan(third_yields_to_nested=True)
+    assert plan.root_barrier_edges == {(0, 1)}, plan
+    assert [
+        consumer.consumer_root
+        for counter in plan.readiness_counters
+        for consumer in counter.consumers
+    ] == [2], plan
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_rung_that_buys_nothing_is_reverted() -> None:
+    """Root 2's wrapped read gains nothing a rung up (the all-to-all is its
+    root barrier) while root 1's nested read gains a counter: the trial keeps
+    only the coarsening it covers, so root 2's barrier reports its own
+    relation's failure, not the rung's."""
+    plan = _three_reads_plan(wrapped_third=True)
+    assert plan.root_barrier_edges == {(0, 2)}, plan
+    assert list(plan.barrier_reasons.values()) == [
+        "the readiness keys do not invert to the producer's tasks"
+    ], plan.barrier_reasons
 
 
 def _merge_then_gemv(
@@ -1843,8 +2213,9 @@ class TestCrossLoopScheduler(TestCase):
 
     def test_all_to_all_reason_yields_only_for_an_unkeyed_obligation(self) -> None:
         # An obligation a keyed all-to-all event still represents keeps that
-        # reason beside why another relation of its was dropped; one only a
-        # whole-root event covers has the dropped relation's reason alone.
+        # reason beside why another relation of its was dropped (a chosen
+        # barrier); one only a whole-root event covers has the dropped
+        # relation's reason alone (a form failure the ladder may retry).
         obligation = (0, None, None)
         inversion = "the readiness keys do not invert to the producer's tasks"
         plan = cast(
@@ -1852,22 +2223,25 @@ class TestCrossLoopScheduler(TestCase):
             SimpleNamespace(readiness_counters=(), root_barrier_edges={(0, 1)}),
         )
 
-        def reasons(unkeyed: frozenset[tuple[int, None, None]]) -> set[str]:
-            return set(
-                _barrier_reasons(
-                    plan,
-                    (((0, 1), frozenset((obligation,))),),
-                    frozenset((obligation,)),
-                    {obligation: cross_loop_scheduler._ALL_TO_ALL},
-                    {obligation: inversion},
-                    unkeyed,
-                ).values()
+        def reasons(
+            unkeyed: frozenset[tuple[int, None, None]],
+        ) -> tuple[set[str], bool]:
+            found, form_failures = _barrier_reasons(
+                plan,
+                (((0, 1), frozenset((obligation,))),),
+                frozenset((obligation,)),
+                {obligation: cross_loop_scheduler._ALL_TO_ALL},
+                {obligation: inversion},
+                unkeyed,
+                cross_loop_scheduler._CHOSEN_BARRIERS,
             )
+            return set(found.values()), obligation in form_failures
 
         self.assertEqual(
-            reasons(frozenset()), {f"{cross_loop_scheduler._ALL_TO_ALL}; {inversion}"}
+            reasons(frozenset()),
+            ({f"{cross_loop_scheduler._ALL_TO_ALL}; {inversion}"}, False),
         )
-        self.assertEqual(reasons(frozenset((obligation,))), {inversion})
+        self.assertEqual(reasons(frozenset((obligation,))), ({inversion}, True))
 
     def test_exhausted_relation_budget_uses_root_barrier(self) -> None:
         graph = _dependency_graph(
