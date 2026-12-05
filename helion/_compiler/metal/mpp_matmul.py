@@ -8192,8 +8192,18 @@ MAX_LOADS_FIRST_LANES = 32
 #: (``_Replicas._deal``'s ``run``): a vector load's width
 #: (``lane_vectors``), and the most whose loads fit the 32-byte budget on the
 #: 4-bit attention kernels' K and V tiles (one int32 word and two half
-#: scales a lane).
+#: scales a lane).  Only a lane of several loads runs so
+#: (:func:`_lane_loads`): a lane's one load has no other to issue beside,
+#: and its round robin's threads load adjacent elements.  Measured on M5
+#: Max against round robin: runs 1-4% slower on the BF16 attention
+#: kernels' q tiles (one bfloat a lane), 0-1.5% faster on the fp16
+#: attention picks' (one half a lane).
 _RUN_LANES = 4
+
+
+def _lane_loads(loop: ast.For) -> int:
+    """The ``tl.load`` calls written in a staging lane loop's body."""
+    return sum(1 for s in loop.body for node in ast.walk(s) if tl_load(node))
 
 
 def _loads_first_plan(
@@ -8254,7 +8264,7 @@ def _loads_first_plan(
         if not budget.take(dtype):
             return None
         moved[i] = dtype
-    loads = sum(1 for s in body for node in ast.walk(s) if tl_load(node))
+    loads = _lane_loads(loop)
     if not moved or len(moved) < loads:
         return None
     return moved, slice_
@@ -8977,12 +8987,13 @@ def _run_lane_loops_once(
         blocks alone, its loads still wait behind its staging writes, at
         addresses a block apart across the SIMD group (0.92-0.95x round
         robin).  Where a whole block is turned down (its lane arrays would
-        pass their budget, or it has more lanes than loads-first takes), it
-        is tried in runs of :data:`_RUN_LANES` lanes, whose loads go first a
+        pass their budget, or it has more lanes than loads-first takes), a
+        loop whose lanes each issue several loads (:func:`_lane_loads`) is
+        tried in runs of :data:`_RUN_LANES` lanes, whose loads go first a
         run at a time; else the lanes are dealt round robin.  Runs that end
         up where ``_loads_first_all`` can't rewrite them are dealt round robin
         there."""
-        for run in (None, _RUN_LANES):
+        for run in (None, _RUN_LANES) if _lane_loads(loop) > 1 else (None,):
             before = set(replicas.blocked)
             names = set(replicas.seen)
             dealt = replicas.spread_nest(loop, run=run)

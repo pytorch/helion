@@ -106,8 +106,9 @@ class TestMppStagingSpreadRule(unittest.TestCase):
         """Lanes whose loads fit the wide lane arrays
         (``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``) are dealt in blocks, their
         loads issued first, a run of 4 lanes at a time where a whole block's
-        don't fit; lanes whose loads don't fit a run either, or that bind a
-        name twice, stay round robin, as do the lanes of
+        don't fit and each lane issues several loads; lanes of one load whose
+        block doesn't fit, whose loads don't fit a run either, or that bind
+        a name twice, stay round robin, as do the lanes of
         :meth:`test_deals_lanes`, which load nothing."""
         word = (
             "w_0 = tl.load(x + (tid[1] * 64 + slice_lane_0), slice_lane_0 < 64,"
@@ -116,9 +117,9 @@ class TestMppStagingSpreadRule(unittest.TestCase):
         stage = _SPREAD_STAGE.replace("16", "64")
         dtypes = {"x": torch.int32, "y": torch.int32, "z": torch.int32}
 
-        def text(*run: str) -> str:
+        def text(*run: str, extent: str = "64") -> str:
             out = self._rewrite(
-                _spread_body(run=run, extent="64"), tensor_dtypes=dtypes
+                _spread_body(run=run, extent=extent), tensor_dtypes=dtypes
             )
             return ast.unparse(ast.fix_missing_locations(ast.Module(out, [])))
 
@@ -129,6 +130,16 @@ class TestMppStagingSpreadRule(unittest.TestCase):
             "slice_lane_0 = static_cast(int, tid[0]) * 8 + slice_lane_0_blk", blocked
         )
         self.assertIn("_metal_lane_array('int', 8)", blocked)
+        # 16 lanes a thread, one int32 load: 64 bytes a block; a run of 4
+        # would fit, but one load a lane gains nothing from going first.
+        wide = text(
+            word.replace("64", "128"),
+            "v_1 = float(w_0) * 2.0",
+            _SPREAD_STAGE.replace("16", "128"),
+            extent="128",
+        )
+        self.assertIn("for slice_lane_0 in range(tid[0], 128, 8):", wide)
+        self.assertNotIn("_mpp_run_", wide)
         # Two int32 loads: 64 bytes a block of 8, 32 a run of 4, so the
         # block runs in runs of 4 lanes, each run's loads first.
         second = word.replace("w_0", "w_1").replace("x +", "y +")
