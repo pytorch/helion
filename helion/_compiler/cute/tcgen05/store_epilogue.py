@@ -1664,8 +1664,22 @@ def _codegen_cute_store_tcgen05_tile(
     # threshold needs revisiting: the materialize fallback below is always
     # correct, so the worst case is the fast-path mis-firing (caught by the
     # row-dependent colvec tests).
+    #
+    # An M-major store of a 16-bit (or narrower) D breaks that invariant at
+    # any tile M: the store builds its TMEM copy from its own layout and
+    # dtype (``kernel_desc``'s ``c_layout`` / ``c_dtype``, read by
+    # ``epilogue_tmem_copy_and_partition``), for which CUTLASS's
+    # ``get_tmem_load_op`` picks the 16-row ``16x256b`` atom, whose threads
+    # hold rows ``r, r + 8, r + 16, r + 24`` of the epilogue tile; the
+    # scalar would add row ``r``'s value to the other three. The transposed
+    # product with a per-row bias, ``out_t[tile_n, tile_m] = (acc +
+    # b_col[tile_n, tile_m]).to(bf16)`` with ``out_t = out.t()`` and
+    # ``b_col = b.unsqueeze(1).expand(n, m)``, stored ``b[r]`` into rows
+    # ``r + 8``, ``r + 16`` and ``r + 24`` of every 32-row group that way. An
+    # M-major FP32 store keeps the one-row ``32x32b`` atom.
     tcgen05_colvec_fragment_single_m_row = (
         tcgen05_epi_tile_m >= _TCGEN05_TMEM_DATAPATH_M
+        and not (tcgen05_value.output_column_major and tensor.dtype.itemsize < 4)
     )
 
     # C-input warp productive-body gate (``cute_plan.md`` §7.5.3.2

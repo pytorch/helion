@@ -675,3 +675,49 @@ def make_tcgen05_persistent_config(**overrides: object) -> helion.Config:
     }
     defaults.update(overrides)
     return helion.Config(**defaults)  # type: ignore[arg-type]
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def matmul_colvec_transposed(
+    x: torch.Tensor, wt: torch.Tensor, b_col: torch.Tensor
+) -> torch.Tensor:
+    """``x @ wt + b`` computed transposed: the product's buffer is ``out.t()``,
+    an M-major store in the kernel's frame, and the bias is that frame's
+    per-row (column-vector) operand, ``b_col = b.unsqueeze(1).expand(n, m)``."""
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_t = out.t()
+    w = wt.t()
+    x_t = x.t()
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, w[tile_n, tile_k], x_t[tile_k, tile_m])
+        out_t[tile_n, tile_m] = (acc + b_col[tile_n, tile_m].to(torch.float32)).to(
+            out_t.dtype
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def matmul_residual_transposed(
+    x: torch.Tensor, wt: torch.Tensor, res: torch.Tensor
+) -> torch.Tensor:
+    """``x @ wt + res`` computed transposed: an M-major store of ``out.t()``
+    and an exact-shape residual read as ``res.t()`` in the kernel's frame."""
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_t = out.t()
+    w = wt.t()
+    x_t = x.t()
+    res_t = res.t()
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, w[tile_n, tile_k], x_t[tile_k, tile_m])
+        out_t[tile_n, tile_m] = (acc + res_t[tile_n, tile_m].to(torch.float32)).to(
+            out_t.dtype
+        )
+    return out

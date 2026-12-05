@@ -58,6 +58,8 @@ from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_dense_tcgen05 import matmul_colvec_transposed
+from helion._testing.cute_dense_tcgen05 import matmul_residual_transposed
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
@@ -14588,6 +14590,71 @@ class TestCuteBackend(TestCase):
             pid_type="persistent_blocked",
             tcgen05_persistence_model="static_persistent",
         )
+
+    def test_matmul_mma_tcgen05_bf16_colvec_m_major_store_row_dependent(
+        self,
+    ) -> None:
+        # An M-major 16-bit store (the transposed product's ``out.t()``)
+        # loads TMEM with the 16-row atom, whose threads hold four rows of
+        # the 128-row epilogue tile even at epi_tile_m=128, on one CTA and
+        # on the CTA pair: the per-row bias must be read per element. Read
+        # as one scalar per subtile, rows 8 apart took one row's bias; the
+        # row-dependent bias catches that.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 512, 512, 256
+        x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        wt = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        b = (torch.arange(n, device=DEVICE, dtype=torch.float32) * 0.25).to(
+            torch.bfloat16
+        )
+        b_col = b.unsqueeze(1).expand(n, m)
+        ref = x.float() @ wt.float() + b.float()
+        for block_sizes, cluster_m in (([128, 128, 64], 1), ([256, 256, 64], 2)):
+            with self.subTest(block_sizes=block_sizes):
+                code, out = code_and_output(
+                    matmul_colvec_transposed,
+                    (x, wt, b_col),
+                    block_sizes=block_sizes,
+                    tcgen05_cluster_m=cluster_m,
+                    pid_type="persistent_blocked",
+                    tcgen05_persistence_model="static_persistent",
+                )
+                self.assertIn("COL_MAJOR", code)
+                torch.testing.assert_close(out.float(), ref, atol=0.5, rtol=1e-2)
+
+    def test_matmul_mma_tcgen05_bf16_hoisted_residual_m_major_store(self) -> None:
+        # The whole-fragment hoist of an exact-shape residual under an
+        # M-major 16-bit store: four rows per thread, so the hoisted slice is
+        # re-laid out onto the accumulator carrier. Loaded as it was, the
+        # chain add failed with ``profile of input tuples doesn't match: (8,
+        # (2, 2, 2))`` on one CTA and on the CTA pair.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 512, 512, 256
+        x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        wt = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        res = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        ref = x.float() @ wt.float() + res.float()
+        for block_sizes, cluster_m in (([128, 128, 64], 1), ([256, 128, 64], 2)):
+            with self.subTest(block_sizes=block_sizes):
+                _, out = code_and_output(
+                    matmul_residual_transposed,
+                    (x, wt, res),
+                    block_sizes=block_sizes,
+                    tcgen05_cluster_m=cluster_m,
+                    pid_type="persistent_blocked",
+                    tcgen05_persistence_model="static_persistent",
+                    tcgen05_ab_stages=3,
+                    tcgen05_aux_fragment_hoist=True,
+                    tcgen05_aux_load_placement="pre_acc_wait",
+                    tcgen05_aux_load_mode="simt",
+                )
+                torch.testing.assert_close(out.float(), ref, atol=0.125, rtol=1e-2)
 
     def test_matmul_mma_tcgen05_epilogue_exact_aux_block_m64(self) -> None:
         # Exact-shape (full (m, n), non-broadcast) fused aux at block_m=64.
