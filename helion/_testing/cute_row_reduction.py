@@ -2,12 +2,15 @@
 
 ``mm_relu_rowsum`` stores ``relu(acc)`` and the row sums of each output
 tile; ``mm_row_stats`` stores the rounded output and the sum, sum of squares
-and maximum of its rows (LayerNorm statistics and a log-softmax maximum);
-``mm_rowsum`` stores the row sums alone, over a tunable N tile whose width
-also sizes the partials; ``mm_rowsum_then_relu`` stores the row sums before
-the pointwise output. Each partial is ``part[tile_m, tile_n.id]``: one value
-per row and N tile, which the caller folds over the N tiles
-(``reference_partials`` computes them in torch).
+and maximum of its rows (LayerNorm statistics and a log-softmax maximum),
+which ride the output's store; ``mm_acc_stats`` stores the same statistics
+of the accumulator itself, which walk; ``mm_rowsum`` stores the row sums
+alone, over a tunable N tile whose width also sizes the partials;
+``mm_rowsum_then_relu`` stores the row sums before the pointwise output;
+``mm_res_ln_stats`` stores ``bias + residual`` beside the LayerNorm sums of
+that stored value (its auxiliary loads ride along). Each partial is
+``part[tile_m, tile_n.id]``: one value per row and N tile, which the caller
+folds over the N tiles (``reference_partials`` computes them in torch).
 """
 
 from __future__ import annotations
@@ -65,6 +68,28 @@ def mm_row_stats(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_acc_stats(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    s1: torch.Tensor,
+    s2: torch.Tensor,
+    mx: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+        s1[tile_m, tile_n.id] = torch.sum(acc, 1)
+        s2[tile_m, tile_n.id] = torch.sum(acc * acc, 1)
+        mx[tile_m, tile_n.id] = torch.amax(acc, 1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def mm_rowsum_then_relu(
     x: torch.Tensor, w: torch.Tensor, part: torch.Tensor
 ) -> torch.Tensor:
@@ -78,6 +103,41 @@ def mm_rowsum_then_relu(
         part[tile_m, tile_n.id] = torch.sum(acc, dim=-1)
         out[tile_m, tile_n] = torch.relu(acc).to(x.dtype)
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_res_ln_stats(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    res: torch.Tensor,
+    s1: torch.Tensor,
+    s2: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    h = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        g = (acc + bias[tile_n].to(torch.float32)).to(x.dtype).to(torch.float32)
+        v = (g + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+        h[tile_m, tile_n] = v
+        vf = v.to(torch.float32)
+        s1[tile_m, tile_n.id] = torch.sum(vf, 1)
+        s2[tile_m, tile_n.id] = torch.sum(vf * vf, 1)
+    return h
+
+
+def ln_args(
+    m: int, n: int, *, device: torch.device | str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """bf16 ``bias`` [N] and ``res`` [M, N] for ``mm_res_ln_stats``."""
+    generator = torch.Generator(device="cpu").manual_seed(1)
+    bias = (torch.randn(n, generator=generator) * 0.1).to(torch.bfloat16)
+    res = torch.randn(m, n, generator=generator).to(torch.bfloat16)
+    return bias.to(device), res.to(device)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

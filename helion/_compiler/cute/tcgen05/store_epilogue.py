@@ -86,6 +86,8 @@ from ..tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNames
 from ..tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
 from ..tcgen05_epilogue_rounds import render_last_tile_staging
 from ..tcgen05_epilogue_rounds import render_round_subtile_loop
+from .row_reduction_epilogue import Tcgen05RowReductionRiders
+from .row_reduction_epilogue import tcgen05_rides_embeddable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -823,9 +825,41 @@ def _codegen_cute_store_tcgen05_tile(
         is None
         for site in df.cute_state.tcgen05.emitted_store_nodes.get(id(tcgen05_value), ())
     )
+    # The row-reduction sinks this store's walk folds as it passes: their
+    # sites are claimed with it, so the store releases the accumulator when
+    # they are its last readers.
+    row_riders = None
+    riders = (
+        df.cute_state.tcgen05_row_reduction_riders(
+            state.codegen.codegen_graphs, store_node
+        )
+        if store_node is not None and df.cute_state.tcgen05.matmul_fx_nodes
+        else ()
+    )
+    if riders and tcgen05_rides_embeddable(state, tcgen05_value):
+        if fragment_epilogue is not None or grouped_tail_epilogue is not None:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 row-reduction sinks cannot ride a fragment or grouped "
+                "epilogue store",
+            )
+        row_riders = Tcgen05RowReductionRiders(
+            state,
+            tcgen05_value,
+            riders,
+            [df.cute_state.tcgen05.row_reduction_rides[s.store] for s in riders],
+        )
     is_secondary_store, is_final_store = df.cute_state.claim_tcgen05_store_site(
         tcgen05_value, store_node
     )
+    if row_riders is not None:
+        for sink in riders:
+            _, is_final_store = df.cute_state.claim_tcgen05_store_site(
+                tcgen05_value, sink.store
+            )
+        df.cute_state.tcgen05.emitted_row_reduction_stores.update(
+            sink.store for sink in riders
+        )
     has_store_fanout = is_secondary_store or not is_final_store
     fanout_plan = None
     fanout_chain: RenderedChain | None = None
@@ -4408,6 +4442,16 @@ def _codegen_cute_store_tcgen05_tile(
             f"        else:\n"
             f"{_simt_edge_scalar_copy_source('            ', ttr_rd, ttr_gc_subtile)}"
         )
+    simt_rider_setup = simt_rider_fold = simt_rider_stores = ""
+    if row_riders is not None:
+        simt_rider_setup, simt_rider_fold, simt_rider_stores = row_riders.render(
+            carrier=ttr_racc,
+            stored=acc_vec,
+            tiled_copy_t2r=tiled_copy_t2r,
+            epi_tile=epi_tile,
+            retile=None,
+            subtile_indent="        ",
+        )
     simt_store_body_core = [
         *simt_static_store_setup,
         *staged_store_setup,
@@ -4492,6 +4536,7 @@ def _codegen_cute_store_tcgen05_tile(
         ),
         *simt_edge_aux_atom_setup,
         f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]))",
+        *([simt_rider_setup.rstrip("\n")] if simt_rider_setup else []),
         (
             # Per-subtile loop: TMEM->reg (t2r) first, then reg->GMEM (SIMT
             # store). On the last subtile we release the acc consumer slot
@@ -4531,7 +4576,8 @@ def _codegen_cute_store_tcgen05_tile(
                 else f"{simt_acc_vec_prelude}"
             )
             + f"        {acc_vec} = {simt_acc_vec_rhs}\n"
-            f"        {ttr_rd}.store({acc_vec})\n"
+            + simt_rider_fold
+            + f"        {ttr_rd}.store({acc_vec})\n"
             # Keep the accumulator live until the final output has read it.
             + (
                 ""
@@ -4552,6 +4598,7 @@ def _codegen_cute_store_tcgen05_tile(
             )
             + f"{simt_store_copy_source}"
             + staged_store_phase
+            + simt_rider_stores
             # Advance is a per-thread local state update, so it intentionally
             # stays outside elect_one; only the mbarrier release is elected.
             + (
@@ -5260,6 +5307,17 @@ def _codegen_cute_store_tcgen05_tile(
     tcgen05_role_local_tile_counter = tcgen05_value.role_local_tile_counter
     tma_store_d_subtile_expr = "cutlass.Int32(_tcgen05_subtile)"
 
+    tma_rider_setup = tma_rider_fold = tma_rider_stores = ""
+    if row_riders is not None:
+        tma_rider_setup, tma_rider_fold, tma_rider_stores = row_riders.render(
+            carrier=trs_racc,
+            stored=acc_vec,
+            tiled_copy_t2r=tiled_copy_t2r,
+            epi_tile=epi_tile,
+            retile=tiled_copy_r2s,
+            subtile_indent="        ",
+        )
+
     def tma_store_acc_t2r_region_body(
         *, acc_wait: str, allow_aux_chain: bool = False
     ) -> str:
@@ -5343,6 +5401,7 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{'' if pre_wait_aux else early_aux_prelude}"
                 f"{late_prelude}"
                 f"        {acc_vec} = {rhs}\n"
+                f"{tma_rider_fold}"
                 f"{acc_release}"
                 f"        {store_target}.store({acc_vec})\n"
             )
@@ -6076,6 +6135,9 @@ def _codegen_cute_store_tcgen05_tile(
             tcgen05_value.last_tile_next_work
             and _plain_round_store()
             and _identity_epilogue()
+            # The staged last tile renders the plain store alone, without
+            # the riders' fold.
+            and row_riders is None
         ):
             tma_store_subtile_loop = _last_tile_staging_loop(tma_store_subtile_loop)
     dynamic_d_tma_store_subtile_loop = (
@@ -6410,7 +6472,9 @@ def _codegen_cute_store_tcgen05_tile(
         *tma_store_body_setup_core,
         with_epilogue_tmem_free(
             tma_store_subtile_loop_prefix
+            + tma_rider_setup
             + tma_store_subtile_loop
+            + tma_rider_stores
             + tma_store_grouped_post_loop_release
             + tma_store_acc_advance
         ),
@@ -6692,4 +6756,6 @@ def _codegen_cute_store_tcgen05_tile(
             ),
             *post_loop_stmts,
         ]
+    if row_riders is not None:
+        return [*row_riders.prelude, *main_stmts, *post_loop_stmts]
     return [*main_stmts, *post_loop_stmts]
