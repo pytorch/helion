@@ -38,6 +38,7 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import SubscriptIndexing
 from ..variable_origin import BlockSizeOrigin
+from .random_ops import _philox_uniform
 from .reduction_strategy import MetalPersistentReductionStrategy
 
 if TYPE_CHECKING:
@@ -46,7 +47,9 @@ if TYPE_CHECKING:
     from ..device_ir import GraphInfo
     from ..tile_dispatch import TileStrategyDispatch
 
-_ELEMENTWISE_OPS = (load, store, full, _host_tensor, _get_symnode)
+# The uniform draw (``random_ops``) is element-wise over its offsets, with a
+# 0-d seed.
+_ELEMENTWISE_OPS = (load, store, full, _host_tensor, _get_symnode, _philox_uniform)
 
 
 def plan_repeated_blocks(

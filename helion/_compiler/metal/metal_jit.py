@@ -110,6 +110,7 @@ from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
 from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
+from .msl_expr import PHILOX_UNIFORM
 from .msl_expr import is_atomic_add
 from .msl_phases import PHASE_ACCESS_GLOBAL
 from .msl_phases import PHASE_PREAMBLE
@@ -131,6 +132,7 @@ from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
 from .operand_elements import SPLIT_BUFFER
 from .operand_elements import kernel_constants
+from .random_ops import PHILOX_UNIFORM_PREAMBLE
 from .reduction import LAUNCH_DIM_VARS
 from .reduction import RED_SITE_GLOBAL_PREFIX
 from .reduction import TG_BUFFER_GLOBAL_PREFIX
@@ -833,6 +835,8 @@ def _generate_msl_kernel(
     c10_at = msl_parts.index("")
     reduction_at = preamble_at = None
     referenced = names_in(body_stmts)
+    if PHILOX_UNIFORM in referenced:
+        msl_parts.append(PHILOX_UNIFORM_PREAMBLE)
     reduction_sites = _reduction_sites(fn_globals, referenced, layout)
     body_stmts = _settle_uniform_sites(
         body_stmts, reduction_sites, _uniform_sites(fn_globals), fn_globals, layout

@@ -15,6 +15,7 @@ from .lane_fold import subscript_read
 from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .lane_reduction import add_alias_check
+from .msl_expr import PHILOX_UNIFORM
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,6 +35,7 @@ _SCALAR_CALLS = frozenset(
         "metal.precise.exp",
         "static_cast",
         "tl.where",
+        PHILOX_UNIFORM,
     )
 )
 

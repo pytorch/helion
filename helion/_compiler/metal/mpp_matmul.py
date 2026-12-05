@@ -139,6 +139,7 @@ from .msl_expr import DEVICE_BARRIER
 from .msl_expr import PURE_CALLS
 from .msl_expr import float_selects
 from .msl_reduction import REDUCTION_NAMESPACE
+from .random_ops import _philox_uniform
 from .reduction import alloc_threadgroup_buffer
 from .search_surface import op_dim
 
@@ -3522,6 +3523,9 @@ def _pointwise(node: Node) -> bool:
     target = node.target
     if target is view_ops.subscript:
         return all(x is None or x == slice(None) for x in _seq(node.args[1]))
+    if target is _philox_uniform:
+        # Element-wise over its offsets, with a 0-d seed (``random_ops``).
+        return True
     return isinstance(target, torch._ops.OpOverload) and (
         torch.Tag.pointwise in target.tags
         or target is torch.ops.prims.convert_element_type.default

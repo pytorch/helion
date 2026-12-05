@@ -32,11 +32,13 @@ from helion._compiler.metal.lane_fold import jam_lanes_into_loops
 from helion._compiler.metal.lane_fold import unroll_lane_folds
 from helion._compiler.metal.metal_overrides import MetalOverrides
 from helion._compiler.metal.mpp_matmul import names_read
+from helion._compiler.metal.mpp_support import mpp_available
 from helion._compiler.metal.msl_ast_walker import _ast_expr_to_msl
 from helion._compiler.metal.msl_expr import parse_msl_expression
 from helion._compiler.metal.msl_reduction import GROUP_PATHS
 from helion._compiler.metal.row_reduction_heuristic import MetalRowReductionHeuristic
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
+from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
@@ -53,6 +55,15 @@ from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
 from helion._testing.metal_multi_root import update_then_scale
 from helion._testing.metal_multi_root import write_then_read_back
+from helion._testing.metal_random import LANE_RUNS
+from helion._testing.metal_random import ROW_LANES
+from helion._testing.metal_random import explicit_uniform
+from helion._testing.metal_random import int_seed_uniform
+from helion._testing.metal_random import literal_width_uniform
+from helion._testing.metal_random import matmul_uniform
+from helion._testing.metal_random import repeated_block_uniform
+from helion._testing.metal_random import row_uniform
+from helion._testing.metal_random import tiled_uniform
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -16928,6 +16939,112 @@ class TestMetalFpContraction(unittest.TestCase):
         args = (a, a, c)
         out = mul_add_without_contraction.bind(args).compile_config(config)(*args)
         torch.testing.assert_close(out, torch.zeros_like(a), rtol=0, atol=0)
+
+
+_PHILOX_SEED = -0x123456789ABC
+
+
+def _philox_counters(*shape: int) -> torch.Tensor:
+    # Distinct counters with high words: a lane that drew another's would differ.
+    g = torch.Generator().manual_seed(len(shape))
+    return torch.randint(-(2**62), 2**62, shape, dtype=torch.int64, generator=g)
+
+
+@_requires_darwin
+@unittest.skipUnless(torch.backends.mps.is_available(), "requires MPS")
+class TestMetalPhiloxUniform(unittest.TestCase):
+    """Native parity for Metal uniform Philox lowering: every draw matches the
+    reference bit for bit."""
+
+    def _seed(self) -> torch.Tensor:
+        return torch.tensor(_PHILOX_SEED, device=DEVICE)
+
+    def test_explicit_uniform_bits(self) -> None:
+        # Same low words with different high words; include signed extremes.
+        edges = [
+            0,
+            1,
+            2**31,
+            2**32 - 1,
+            2**32,
+            2**32 + 1,
+            -1,
+            -(2**32),
+            -(2**63),
+            2**63 - 1,
+        ]
+        cpu_offsets = torch.tensor(edges * 7, dtype=torch.int64)
+        # Use a noncontiguous input and a launch tail.
+        pairs = torch.stack((cpu_offsets, torch.zeros_like(cpu_offsets)), dim=1)
+        offsets = pairs.to(DEVICE)[:, 0]
+        seed = torch.empty((), dtype=torch.int64, device=DEVICE)
+        out = torch.empty(offsets.shape, device=DEVICE)
+        bf = torch.empty_like(out, dtype=torch.bfloat16)
+        run = explicit_uniform.bind((offsets, seed, out, bf)).compile_config(
+            helion.Config(block_sizes=[32])
+        )
+        for value in (-(2**63), -0x123456789ABC, 7, 0x123456789ABC, 2**63 - 1):
+            seed.fill_(value)
+            run(offsets, seed, out, bf)
+            expected = philox_rand_ref(value, cpu_offsets)
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                bf.cpu(), expected.to(torch.bfloat16), rtol=0, atol=0
+            )
+
+    def test_tiled_uniform_bits(self) -> None:
+        out = torch.empty((17, 37), device=DEVICE)
+        expected = philox_rand_ref(-0x123456789ABC, torch.arange(out.numel())).reshape(
+            out.shape
+        )
+        bound = tiled_uniform.bind((out,))
+        for block_sizes in ([8, 16], [4, 32]):
+            bound.compile_config(helion.Config(block_sizes=block_sizes))(out)
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    def test_int_seed_bits(self) -> None:
+        x = torch.ones(37, device=DEVICE)
+        run = int_seed_uniform.bind((x, 7)).compile_config(LANE_RUNS)
+        for seed in (7, _PHILOX_SEED, 2**40 + 5):
+            expected = philox_rand_ref(seed, torch.arange(37))
+            torch.testing.assert_close(run(x, seed).cpu(), expected, rtol=0, atol=0)
+
+    def test_repeated_block_bits(self) -> None:
+        offsets = _philox_counters(3, 8, 8)
+        args = (offsets.to(DEVICE), self._seed(), torch.empty(3, 8, 8, device=DEVICE))
+        config = helion.Config(block_sizes=[1])
+        repeated_block_uniform.bind(args).compile_config(config)(*args)
+        expected = philox_rand_ref(_PHILOX_SEED, offsets)
+        torch.testing.assert_close(args[2].cpu(), expected, rtol=0, atol=0)
+
+    def test_row_draw_bits(self) -> None:
+        offsets = _philox_counters(64)
+        args = (torch.ones(64, 256, device=DEVICE), offsets.to(DEVICE), self._seed())
+        out = row_uniform.bind(args).compile_config(ROW_LANES)(*args)
+        expected = philox_rand_ref(_PHILOX_SEED, offsets)[:, None].expand(64, 256)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    def test_literal_width_bits(self) -> None:
+        offsets = _philox_counters(16, 128)
+        args = (offsets.to(DEVICE), self._seed())
+        config = helion.Config(block_sizes=[4])
+        out = literal_width_uniform.bind(args).compile_config(config)(*args)
+        expected = philox_rand_ref(_PHILOX_SEED, offsets + 1)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    def test_matmul_epilogue_bits(self) -> None:
+        if not mpp_available(torch.device(DEVICE)):
+            self.skipTest("requires MPP")
+        g = torch.Generator().manual_seed(0)
+        # Small integers keep the product exact, so the sum is too.
+        x = torch.randint(-4, 5, (32, 64), generator=g).float()
+        y = torch.randint(-4, 5, (64, 32), generator=g).float()
+        offsets = _philox_counters(32, 32)
+        args = (x.to(DEVICE), y.to(DEVICE), offsets.to(DEVICE), self._seed())
+        config = mpp_only(matmul_uniform, args, None)
+        out = matmul_uniform.bind(args).compile_config(config)(*args)
+        expected = x @ y + philox_rand_ref(_PHILOX_SEED, offsets)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

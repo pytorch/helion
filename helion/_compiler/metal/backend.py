@@ -40,6 +40,7 @@ from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
 from .mask_elision import MppLinesUnavailable
 from .msl_expr import MATH_CALLS
+from .msl_expr import PHILOX_UNIFORM
 from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
 from .msl_expr import parse_msl_expression
@@ -836,6 +837,7 @@ class MetalBackend(Backend):
                 BF16_CAST,
                 BF16_TRUNC,
                 MASKED_LOAD,
+                PHILOX_UNIFORM,
                 ROUND,
                 VECTOR_ALIGNED,
                 *VECTOR_LOADS,
@@ -1531,7 +1533,12 @@ class MetalBackend(Backend):
         device_ir: DeviceIR,
         analysis: DeviceIRAnalysis | None = None,
     ) -> None:
-        if stage is DeviceIRStage.AFTER_ANALYSIS:
+        if stage is DeviceIRStage.BEFORE_RANDOM_OPS:
+            from .random_ops import rewrite_explicit_rand
+
+            for graph in device_ir.graphs:
+                rewrite_explicit_rand(graph.graph)
+        elif stage is DeviceIRStage.AFTER_ANALYSIS:
             # Imported here: the backend registry imports this module while
             # compile_environment loads, and grid_budget imports
             # autotuner.config_spec, which reaches the registry again

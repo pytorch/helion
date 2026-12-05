@@ -77,6 +77,21 @@ def _run(
     return out.cpu()
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def logsumexp_plus_draw(x: torch.Tensor, seed: torch.Tensor) -> torch.Tensor:
+    """logsumexp plus a uniform draw counted from the row's max, between the
+    max and the exp-sum."""
+    n, v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=-1, keepdim=True)
+        draw = hl.rand([], seed=seed[()], offsets=m.to(torch.int64))
+        s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s) + draw).squeeze(-1)
+    return out
+
+
 @_requires_mps
 class TestOnlineSoftmaxMPS(unittest.TestCase):
     def test_logsumexp_special_values(self) -> None:
@@ -96,6 +111,14 @@ class TestOnlineSoftmaxMPS(unittest.TestCase):
             torch.testing.assert_close(
                 folded[finite], ref[finite], rtol=2e-6, atol=2e-6
             )
+
+    def test_a_draw_between_the_loops_folds(self) -> None:
+        # The draw counts from the final max, folded or not.
+        x = torch.randn(16, 4096, device="mps") * 8
+        args = (x, torch.tensor(7, device="mps"))
+        folded = _run(logsumexp_plus_draw, args, ROLLED, True, "draw_fold")
+        two = _run(logsumexp_plus_draw, args, ROLLED, False, "draw_two")
+        torch.testing.assert_close(folded, two, rtol=2e-6, atol=2e-6)
 
     def test_logsumexp_bf16_rows_and_grids(self) -> None:
         x = torch.randn(64, 4096).to(torch.bfloat16)
