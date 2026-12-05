@@ -64,3 +64,108 @@ def strided_positions(x: torch.Tensor) -> torch.Tensor:
         e = hl.arange(16, 16 + 2 * d, 2)
         out[tile_m, :] = x[tile_m, :] + e[None, :].to(x.dtype)
     return out
+
+
+def nibbles(w: torch.Tensor, dtype: torch.dtype) -> list[torch.Tensor]:
+    """The 8 codes of each word, nibble ``j`` as part ``j``, as ``dtype``."""
+    return [((w >> (4 * j)) & 15).to(dtype) for j in range(8)]
+
+
+def codes_of(words: torch.Tensor) -> torch.Tensor:
+    """The codes of words ``[..., W]`` as ``[..., 8 W]`` (host reference)."""
+    shifts = 4 * torch.arange(8, device=words.device, dtype=words.dtype)
+    return ((words[..., None] >> shifts) & 15).flatten(-2)
+
+
+@helion.kernel(**S)
+def words_rhs_n(p: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
+    """p [M, K] fp16 @ the codes [K, 128] of words [K, 16]: each word's 8
+    codes, stacked into its row's ``:`` dim of words, are the rhs's whole N."""
+    m, k = p.size()
+    out = torch.empty([m, 128], dtype=F32, device=p.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, 128], dtype=F32)
+        for tile_k in hl.tile(k):
+            w = words[tile_k, :]
+            b = torch.stack(nibbles(w, p.dtype), dim=2).reshape([w.size(0), 128])
+            acc = torch.addmm(acc, p[tile_m, tile_k], b)
+        out[tile_m, :] = acc
+    return out
+
+
+@helion.kernel(**S)
+def words_rhs_k(q: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
+    """q [M, 128] fp16 @ the codes of words [N, 16], transposed to [128, N]:
+    each word's 8 codes, stacked into the ``:`` dim of the words, are the
+    rhs's whole K, as attention's dequantized keys."""
+    m = q.size(0)
+    n = words.size(0)
+    out = torch.empty([m, n], dtype=F32, device=q.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        # q's head dim first: the thread plan gives it, the op's K, the
+        # threads, and the words' dim lanes.
+        x = q[tile_m, :]
+        w = words[tile_n, :].T
+        b = torch.stack(nibbles(w, q.dtype), dim=1).reshape([128, w.size(1)])
+        out[tile_m, tile_n] = hl.dot(x, b, out_dtype=F32)
+    return out
+
+
+@helion.kernel(**S)
+def words_rhs_batched(p: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
+    """``words_rhs_n`` batched: p [B, M, K] fp16 by the codes [B, K, 128] of
+    words [B, K, 16]."""
+    bsz, m, k = p.size()
+    out = torch.empty([bsz, m, 128], dtype=F32, device=p.device)
+    for tile_b, tile_m in hl.tile([bsz, m], block_size=[1, None]):
+        acc = hl.zeros([tile_b, tile_m, 128], dtype=F32)
+        for tile_k in hl.tile(k):
+            w = words[tile_b, tile_k, :]
+            b = torch.stack(nibbles(w, p.dtype), dim=3).reshape(
+                [w.size(0), w.size(1), 128]
+            )
+            acc = torch.baddbmm(acc, p[tile_b, tile_m, tile_k], b)
+        out[tile_b, tile_m, :] = acc
+    return out
+
+
+@helion.kernel(**S)
+def parts_beside_factored_k(x: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """x [M, K] fp16 by a rhs [K, 32] stacked over v's ':' 16 into N, along a
+    K of 2 * a registered block: the rhs is the same in every row, so it
+    holds one element per thread along K."""
+    m, k = x.size()
+    out = torch.empty([m, 32], dtype=F32, device=x.device)
+    bk = hl.register_block_size(k // 2)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, 32], dtype=F32)
+        for tile_k in hl.tile(k // 2, block_size=bk):
+            lhs = x[tile_m, 2 * tile_k.begin : 2 * tile_k.begin + 2 * bk]
+            part = hl.full([2 * bk, 16], 1.0, dtype=x.dtype) + v[None, :]
+            rhs = torch.stack([part, part], dim=2).reshape(2 * bk, 32)
+            acc = hl.dot(lhs, rhs, acc=acc)
+        out[tile_m, :] = acc
+    return out
+
+
+@helion.kernel(**S)
+def stacked_k_batched(p: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """p [B, M, 2K] fp16 by w [B, K, N] stacked with -w into K, a K loop's
+    tile: row ``2 k + r`` of the rhs is ``w[k]`` for ``r = 0`` and ``-w[k]``
+    for ``r = 1``."""
+    bsz, m, k2 = p.size()
+    n = w.size(2)
+    out = torch.empty([bsz, m, n], dtype=F32, device=p.device)
+    bk = hl.register_block_size(k2 // 2)
+    for tile_b, tile_m in hl.tile([bsz, m], block_size=[1, None]):
+        for tile_n in hl.tile(n):
+            acc = hl.zeros([tile_b, tile_m, tile_n], dtype=F32)
+            for tile_k in hl.tile(k2 // 2, block_size=bk):
+                s = 2 * tile_k.begin
+                wt = w[tile_b, tile_k, tile_n]
+                rhs = torch.stack([wt, -wt], dim=2).reshape(
+                    [wt.size(0), 2 * wt.size(1), wt.size(2)]
+                )
+                acc = torch.baddbmm(acc, p[tile_b, tile_m, s : s + 2 * bk], rhs)
+            out[tile_b, tile_m, tile_n] = acc
+    return out

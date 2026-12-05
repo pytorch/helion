@@ -8,6 +8,7 @@ the same eager timing as before.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING
 
 import torch
@@ -48,25 +49,40 @@ def _tile_mask_expr(
 
 
 @_decorators.codegen(_mask_to, "metal")
-def _(state: CodegenState) -> ast.AST:
+def _(state: CodegenState) -> object:
+    from .factored_dims import FactoredValue
+
     tensor = state.proxy_arg(0)
     assert isinstance(tensor, torch.Tensor)
     other = state.proxy_arg(1)
     assert isinstance(other, (int, float, bool))
-    mask_expr = _tile_mask_expr(state, tensor)
+    value = state.ast_args[0]
+    # The parts of a merged dim (``factored_dims``) each sit at the dims of
+    # one part's value, the parts' block in place of the merged dim: their
+    # masks are those of that value, the same for every part.
+    factored = value if isinstance(value, FactoredValue) else None
+    mask_expr = _tile_mask_expr(
+        state, tensor if factored is None else factored.part_fake
+    )
     if mask_expr is None:
-        return state.ast_arg(0)
+        return state.ast_arg(0) if factored is None else factored
     input_dtype = tensor.dtype
-    other_typed = CompileEnvironment.current().backend.cast_ast(
-        expr_from_string(constant_repr(other)),
-        input_dtype,
-    )
-    return expr_from_string(
-        "({expr} if {mask} else {other})",
-        expr=state.ast_arg(0),
-        mask=expr_from_string(mask_expr),
-        other=other_typed,
-    )
+
+    def masked(expr: ast.AST) -> ast.AST:
+        other_typed = CompileEnvironment.current().backend.cast_ast(
+            expr_from_string(constant_repr(other)),
+            input_dtype,
+        )
+        return expr_from_string(
+            "({expr} if {mask} else {other})",
+            expr=expr,
+            mask=expr_from_string(mask_expr),
+            other=other_typed,
+        )
+
+    if factored is not None:
+        return dataclasses.replace(factored, parts=tuple(map(masked, factored.parts)))
+    return masked(state.ast_arg(0))
 
 
 @_decorators.codegen(_mask_select, "metal")
