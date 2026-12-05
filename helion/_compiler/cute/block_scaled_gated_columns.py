@@ -1,0 +1,164 @@
+"""Prove the pairing, rounding, activation and half-width stores of a GLU epilogue."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import operator
+
+import torch
+from torch.fx import Node
+
+from ...language import tile_ops
+from ...language import view_ops
+from .block_scaled_config import valid_gate_clamp
+from .block_scaled_provenance import subscript_tile
+
+# Capability markers: see the note in block_scaled_row_prefix.
+BLOCK_SCALED_PAIRED_COLUMNS_ABI = 1
+BLOCK_SCALED_CLAMPED_PAIRED_COLUMNS_ABI = 1
+
+
+@dataclass(frozen=True)
+class GatedColumns:
+    group: int
+    rounded: Node
+    column_tile: Node
+    clamp: tuple[float, float] | None
+
+
+class _Mismatch(Exception):
+    pass
+
+
+def _op(value: object, target: object, count: int) -> tuple:
+    if (
+        not isinstance(value, Node)
+        or value.target is not target
+        or len(value.args) != count
+        or value.kwargs
+    ):
+        raise _Mismatch
+    return value.args
+
+
+def _same(ok: object) -> None:
+    if not ok:
+        raise _Mismatch
+
+
+def _ordered_bound(value: object, compare: object) -> tuple[Node, float]:
+    """Prove where(x op bound, x, bound), including the unordered branch."""
+    cond, x, other = _op(value, torch.ops.aten.where.self, 3)
+    operand, bound = _op(cond, compare, 2)
+    _same(isinstance(x, Node) and operand is x and type(bound) is float)
+    _same(
+        isinstance(other, Node)
+        and other.target is torch.ops.aten.scalar_tensor.default
+        and len(other.args) == 1
+        and type(other.args[0]) is float
+        and other.args[0] == bound
+        and set(other.kwargs) == {"dtype", "layout", "device"}
+        and other.kwargs["dtype"] == torch.float32
+        and other.kwargs["layout"] == torch.strided
+        and isinstance(other.kwargs["device"], torch.device)
+    )
+    return x, bound
+
+
+def match_gated_columns(store: Node) -> GatedColumns | None:
+    """Require two adjacent equal panels and the actual output column coordinates."""
+    args = store.args
+    if (
+        len(args) != 4
+        or store.kwargs
+        or not isinstance(args[1], (list, tuple))
+        or len(args[1]) != 3
+    ):
+        return None
+    _, row, col = args[1]
+    # A store at ``[e, m.index, col]`` writes the rows of the tile ``m``.
+    row = subscript_tile(row)
+    aten = torch.ops.aten
+    convert = torch.ops.prims.convert_element_type.default
+    try:
+        fused, dt = _op(args[2], convert, 2)
+        _same(dt == torch.bfloat16)
+        gate, y = _op(fused, aten.mul.Tensor, 2)
+        x, sig = _op(gate, aten.mul.Tensor, 2)
+        rec, one = _op(sig, aten.mul.Tensor, 2)
+        _same(type(one) is float and one == 1.0)
+        (den,) = _op(rec, aten.reciprocal.default, 1)
+        exponent, one = _op(den, aten.add.Tensor, 2)
+        _same(type(one) is float and one == 1.0)
+        (neg,) = _op(exponent, aten.exp.default, 1)
+        (same_x,) = _op(neg, aten.neg.default, 1)
+        clamp = None
+        if isinstance(x, Node) and x.target is aten.where.self:
+            if same_x is x:
+                alpha = 1.0
+            else:
+                selected_x, alpha = _op(same_x, aten.mul.Tensor, 2)
+                _same(selected_x is x and type(alpha) is float)
+            x, limit = _ordered_bound(x, aten.lt.Scalar)
+            bounded_up, bias = _op(y, aten.add.Tensor, 2)
+            _same(type(bias) is float and bias == 1.0)
+            lower, hi = _ordered_bound(bounded_up, aten.lt.Scalar)
+            y, lo = _ordered_bound(lower, aten.gt.Scalar)
+            _same(lo == -limit and hi == limit and valid_gate_clamp((alpha, limit)))
+            clamp = (alpha, limit)
+        else:
+            _same(same_x is x)
+        branches = []
+        for i, v in enumerate((x, y)):
+            view, dt = _op(v, convert, 2)
+            _same(dt == torch.float32)
+            side, shape = _op(view, aten.view.default, 2)
+            _same(
+                isinstance(shape, (tuple, list)) and len(shape) == 2 and shape[0] is row
+            )
+            pair, select = _op(side, operator.getitem, 2)
+            _same(type(select) is int and select == i)
+            branches.append((pair, shape[1]))
+        (pair, size), other = branches
+        _same(other == (pair, size))
+        (panels,) = _op(pair, view_ops.split, 1)
+        view, order = _op(panels, aten.permute.default, 2)
+        _same(order == [0, 1, 3, 2])
+        rounded, shape = _op(view, aten.view.default, 2)
+        _same(
+            isinstance(shape, (list, tuple))
+            and len(shape) == 4
+            and shape[0] is row
+            and shape[2] == 2
+        )
+        _, dt = _op(rounded, convert, 2)
+        _same(dt == torch.bfloat16)
+        group = shape[3]
+        _same(type(group) is int and group in (1, 2, 4, 8, 16))
+        tile, step = _op(shape[1], operator.floordiv, 2)
+        _same(type(step) is int and step == 2 * group)
+        tile2, half = _op(size, operator.floordiv, 2)
+        _same(tile is tile2 and type(half) is int and half == 2)
+        iota, base = _op(col, aten.add.Tensor, 2)
+        begin, half = _op(base, operator.floordiv, 2)
+        (axis,) = _op(begin, tile_ops.tile_begin, 1)
+        _same(axis is tile and type(half) is int and half == 2)
+        _same(
+            isinstance(iota, Node)
+            and iota.target is torch.ops.prims.iota.default
+            and iota.args == (size,)
+        )
+        kw = iota.kwargs
+        _same(
+            set(kw) == {"start", "step", "dtype", "device", "requires_grad"}
+            and type(kw["start"]) is int
+            and kw["start"] == 0
+            and type(kw["step"]) is int
+            and kw["step"] == 1
+            and kw["dtype"] == torch.int32
+            and kw["requires_grad"] is False
+        )
+        _same(isinstance(rounded, Node) and isinstance(tile, Node))
+        return GatedColumns(group, rounded, tile, clamp)
+    except _Mismatch:
+        return None

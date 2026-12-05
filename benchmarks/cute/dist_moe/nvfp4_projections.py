@@ -13,7 +13,6 @@ signatures, the historical GB300 configs, and how to render W2.
 
 from __future__ import annotations
 
-import math
 from typing import Annotated
 
 import torch
@@ -21,7 +20,7 @@ import torch
 import helion
 import helion.language as hl
 
-# Original baseline for W13, which requires the development compiler.
+# Original baseline for W13: the single-CTA native block-scaled contraction.
 _W13_BASE = helion.Config(
     block_sizes=[16, 16, 8],
     cute_scaled_mma=True,
@@ -33,6 +32,12 @@ _W13_BASE = helion.Config(
     cute_scaled_persistent=True,
     cute_scaled_prepare="fused",
 )
+
+
+# The positive FP32 range, smallest denormal to largest finite value: what
+# the native gate accepts as a clamp coefficient.
+_FP32_MIN = 2.0**-149
+_FP32_MAX = float.fromhex("0x1.fffffep127")
 
 
 def _atom_offset(row: torch.Tensor, group: torch.Tensor, groups: int) -> torch.Tensor:
@@ -180,13 +185,23 @@ def w13(
     alpha: float | None = None,
     limit: float | None = None,
 ) -> torch.Tensor:
-    """Run W13 with ordinary SwiGLU or with two positive finite clamp coefficients."""
+    """Run W13 with ordinary SwiGLU or with two positive FP32 clamp coefficients.
+
+    The kernel has no generic lowering: its gate compiles only as the native
+    paired-column epilogue, which takes the two coefficients as positive
+    floats within the FP32 range (down to its smallest denormal). An integer
+    is converted; anything else is refused here instead of at compile time.
+    """
     if (alpha is None) != (limit is None) or any(
-        type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+        type(v) not in (int, float) or not _FP32_MIN <= v <= _FP32_MAX
         for v in (alpha, limit)
         if v is not None
     ):
-        raise ValueError("Pass both positive finite SwiGLU coefficients or neither")
+        raise ValueError(
+            "Pass both SwiGLU coefficients as positive finite FP32 values, or neither"
+        )
+    if alpha is not None and limit is not None:
+        alpha, limit = float(alpha), float(limit)
     return _nvfp4_g8_batched_gate(
         a, w, sa, sw, out, row_scale, post, edges, alpha, limit
     )

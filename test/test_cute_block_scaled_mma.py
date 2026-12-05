@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import ast
 from dataclasses import replace
+import inspect
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -10,18 +10,18 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test.test_cute_scaled_contraction import _config
-from test.test_cute_scaled_contraction import _inputs
-
 import helion
 from helion import exc
 from helion._compat import supports_torch_compile_template_lowering
 from helion._compiler.ast_extension import unparse
+from helion._compiler.cute import block_scaled_mma
 from helion._compiler.cute.autotune.heuristics.cute_block_scaled import (
     CuteBlockScaledMmaHeuristic,
 )
 from helion._compiler.cute.block_scaled_config import BLOCK_SCALED_CONFIG_KEYS
 from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
+from helion._compiler.cute.block_scaled_config import tile_walk_fits
+from helion._compiler.cute.block_scaled_fused_layout import direct_or_transposed_mode
 from helion._compiler.cute.block_scaled_mma import _plan_block_scaled
 from helion._compiler.cute.block_scaled_mma import render_integer_recipe
 from helion._compiler.cute.block_scaled_provenance import BLOCK_SCALED_PROVENANCE
@@ -30,13 +30,23 @@ from helion._compiler.cute.block_scaled_provenance import _plain_load
 from helion._compiler.cute.block_scaled_provenance import integer_recipe
 from helion._compiler.cute.block_scaled_provenance import operand_fingerprint
 from helion._compiler.cute.pdl_release import generic_release_rendered
+from helion._testing import cute_nvfp4
 from helion._testing import import_example
+from helion._testing import import_path
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind_in_outer_trace
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import whole_refusal
+from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
+from helion._testing.cute_nvfp4 import bind_native as _bind_native
+from helion._testing.cute_nvfp4 import inputs as _inputs
+from helion._testing.cute_nvfp4 import native_config as _native_config
+from helion._testing.cute_nvfp4 import plain_scales as _plain_scales
 from helion.autotuner.config_generation import ConfigGeneration
-import helion.language as hl
 from helion.language import creation_ops
 from helion.language import memory_ops
+from helion.runtime.cute.host_wrappers.block_scaled import emit_block_scaled
+from helion.runtime.cute.host_wrappers.context import HostWrapperContext
 
 _nvfp4_w4a4_matmul_kernel = import_example("nvfp4_gemm")._nvfp4_w4a4_matmul_kernel
 
@@ -44,95 +54,9 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from helion._compiler.device_ir import GraphInfo
-    from helion.runtime.kernel import BoundKernel
-
-
-@helion.kernel(backend="cute", autotune_effort="none")
-def _plain_scales(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    sa: torch.Tensor,
-    sb: torch.Tensor,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    m, groups, _ = a.shape
-    n = b.size(2)
-    for row, col in hl.tile([m, n]):
-        acc = hl.zeros([row, col], dtype=torch.float32)
-        for group in hl.tile(groups):
-            left_scale = sa[row, group].to(torch.float32)
-            right_scale = sb[group, col].to(torch.float32)
-            for byte in hl.static_range(8):
-                a0, a1 = hl.float4_e2m1fn_x2_to_float32(a[row, group, byte])
-                b0, b1 = hl.float4_e2m1fn_x2_to_float32(b[group, byte, col])
-                acc = acc + (
-                    (
-                        a0.unsqueeze(2) * b0.unsqueeze(0)
-                        + a1.unsqueeze(2) * b1.unsqueeze(0)
-                    )
-                    * left_scale.unsqueeze(2)
-                    * right_scale.unsqueeze(0)
-                ).sum(1)
-        out[row, col] = acc
-    return out
-
-
-def _native_config(**kwargs: object) -> helion.Config:
-    return helion.Config.from_dict(
-        {
-            **_config(),
-            "cute_scaled_mma": True,
-            "cute_collective_mma": False,
-            **kwargs,
-        }
-    )
-
-
-def _bind_native(
-    shape: tuple[int, int, int] = (73, 5, 41),
-    *,
-    static: bool = True,
-    dtype: torch.dtype = torch.bfloat16,
-    generic: bool = False,
-) -> tuple[BoundKernel, tuple[object, ...]]:
-    m, groups, n = shape
-    args = _inputs(*shape)
-    if generic:
-        args = (
-            args[0],
-            args[1],
-            torch.empty((m, groups), dtype=torch.float8_e4m3fn),
-            torch.empty((groups, n), dtype=torch.float8_e4m3fn),
-            torch.empty((m, n), dtype=dtype),
-        )
-    else:
-        args = (*args[:4], torch.empty((m, n), dtype=dtype), args[5])
-    with cpu_target():
-        kernel = helion.kernel(
-            _plain_scales.fn if generic else _nvfp4_w4a4_matmul_kernel.fn,
-            backend="cute",
-            static_shapes=static,
-            autotune_effort="none",
-        )
-        return kernel._bind_isolated(args), args
-
-
-def _wrapper_plan(source: str) -> dict[str, object]:
-    plans = [
-        ast.literal_eval(node.value)
-        for node in ast.parse(source).body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Attribute)
-            and target.attr == "_helion_cute_wrapper_plans"
-            for target in node.targets
-        )
-    ]
-    assert len(plans) == 1 and len(plans[0]) == 1
-    assert plans[0][0]["kind"] == "block_scaled_mma"
-    return plans[0][0]
 
 
 @pytest.mark.parametrize(
@@ -196,21 +120,14 @@ def test_an_outer_trace_binding_refuses_a_declined_native_plan() -> None:
     guards.  A binding from an outer trace's FakeTensors keeps them, but its
     hints are that trace's, so the native plan declines there: the pinned
     config is refused, as before, not replaced by the generic contraction."""
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
     _, args = _bind_native((128, 16, 128), static=False)
-    with FakeTensorMode(allow_non_fake_inputs=True) as mode, cpu_target():
-        fake_args = tuple(
-            mode.from_tensor(arg) if isinstance(arg, torch.Tensor) else arg
-            for arg in args
-        )
-        kernel = helion.kernel(
-            _nvfp4_w4a4_matmul_kernel.fn,
-            backend="cute",
-            static_shapes=False,
-            autotune_effort="none",
-        )
-        bound = kernel._bind_isolated(fake_args)
+    kernel = helion.kernel(
+        _nvfp4_w4a4_matmul_kernel.fn,
+        backend="cute",
+        static_shapes=False,
+        autotune_effort="none",
+    )
+    bound = cpu_bind_in_outer_trace(kernel, args)
     with (
         cpu_target(),
         pytest.raises(
@@ -219,6 +136,148 @@ def test_an_outer_trace_binding_refuses_a_declined_native_plan() -> None:
         ),
     ):
         bound.to_code(_native_config())
+
+
+@pytest.mark.parametrize("form", ["index", "shifted"])
+def test_store_index_requires_an_unchanged_element_range(form: str) -> None:
+    _, args = _bind_native(generic=True)
+    with cpu_target():
+        kernel = helion.kernel(_plain_scales.fn, backend="cute", static_shapes=True)
+        bound = kernel._bind_isolated((*args, None, None, form))
+        if form == "index":
+            assert (
+                _wrapper_plan(bound.to_code(_native_config()))["kind"]
+                == "block_scaled_mma"
+            )
+        else:
+            with pytest.raises(
+                exc.BackendUnsupported, match="contraction proof declined"
+            ):
+                bound.to_code(_native_config())
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_the_walk_bound_takes_the_stride_of_the_schedule(persistent: bool) -> None:
+    """A CTA's walk adds its stride to the last tile it takes, in 32 bits. A
+    persistent worker strides by the workers of its launch; a launch of one
+    cluster per tile strides by its tiles, which the bound is then asked
+    with. A plan the bound does not fit is declined."""
+    bound, _ = _bind_native()
+    asked: list[tuple[int, int, int]] = []
+
+    def record(tiles: int, cluster: int, stride: int) -> bool:
+        asked.append((tiles, cluster, stride))
+        return tile_walk_fits(tiles, cluster, stride)
+
+    config = _native_config(cute_scaled_persistent=persistent)
+    with cpu_target():
+        with patch.object(block_scaled_mma, "tile_walk_fits", record):
+            plan = _wrapper_plan(bound.to_code(config))
+        ((tiles, cluster, stride),) = asked
+        assert cluster == plan["cluster_m"]
+        assert stride == (plan["num_sm"] if persistent else tiles)
+        assert tiles != plan["num_sm"]
+        with (
+            patch.object(block_scaled_mma, "tile_walk_fits", lambda *_: False),
+            pytest.raises(exc.BackendUnsupported, match="contraction proof declined"),
+        ):
+            bound.to_code(config)
+
+
+@pytest.mark.parametrize("spelled", ["tile", "lhs_row"])
+def test_one_product_holds_its_operands_to_the_bound_layouts(spelled: str) -> None:
+    """The device code of one NVFP4 product reads its operands and scales and
+    stores its output in the element types and layouts of the binding, also
+    where the kernel has no row bound and no multiplier, written with the
+    tile or with the tile's ``.index`` (which this lowering takes natively).
+    The plan records them, and the wrapper, built for the layouts of a
+    launch, refuses another: the scale bytes as integers, which the source
+    would scale by and the preparation reads as E4M3."""
+    _, args = _bind_native(generic=True)
+    with cpu_target():
+        kernel = helion.kernel(_plain_scales.fn, backend="cute", static_shapes=True)
+        bound = kernel._bind_isolated((*args, None, None, "tile", spelled))
+        plan = _wrapper_plan(bound.to_code(_native_config()))
+    roles = ("lhs", "rhs", "lhs_scale", "rhs_scale", "out")
+    held = dict(zip(roles, cast("tuple[torch.Tensor, ...]", args[:5]), strict=True))
+    assert plan["operand_layouts"] == {
+        role: (str(t.dtype), tuple(t.shape), t.stride()) for role, t in held.items()
+    }
+
+    def validate(p: dict[str, object], launched: dict[str, torch.Tensor]) -> None:
+        schema: list[tuple[object, ...]] = [()] * 16
+        for role, t in launched.items():
+            schema[plan[role + "_idx"]] = (
+                "tensor",
+                str(t.dtype),
+                t.ndim,
+                tuple(t.shape),
+                t.stride(),
+                16,
+            )
+        emit_block_scaled(HostWrapperContext([], [], p, None, schema, None, None), p)
+
+    validate(plan, held)
+    for role, other in (
+        ("lhs_scale", held["lhs_scale"].view(torch.uint8)),
+        ("lhs", held["lhs"].view(torch.uint8)),
+        ("out", torch.empty_like(held["out"], dtype=torch.float16)),
+        ("rhs", torch.empty_like(held["rhs"])[..., :-1]),
+    ):
+        with pytest.raises(
+            exc.BackendUnsupported,
+            match=f"block-scaled {role} does not match the bound layout",
+        ):
+            validate(plan, held | {role: other})
+    bare = {key: value for key, value in plan.items() if key != "operand_layouts"}
+    with pytest.raises(exc.BackendUnsupported, match="needs the bound layouts"):
+        validate(bare, held)
+
+
+@pytest.mark.parametrize("load", ["", "_scale"], ids=["data", "scales"])
+def test_an_operand_subscript_named_by_its_index_keeps_the_proof(load: str) -> None:
+    """A load of an operand, of its packed data or of its scales, may name
+    its rows, K groups or columns by the tile or by the tile's ``.index``.
+    Lowering turns the second into the first after the rewrite has sealed
+    the operands' arithmetic, and the seal reads both alike
+    (``operand_fingerprint``): every spelling is the tile's binding, with
+    its candidate status, default and whole seed list, the 18 block-scaled
+    starts among them, and a start generates the kernel it generates for
+    the tile. The first registered start stands for the 18: the seal that
+    reads the spelling is the same under every config, and
+    test_all_native_seeds_round_trip_and_emit renders every start of a
+    kernel of one product."""
+    _, args = _bind_native(generic=True)
+    spellings = [
+        f"{side}{load}_{dim}"
+        for side, dims in (("lhs", ("row", "group")), ("rhs", ("group", "column")))
+        for dim in dims
+    ]
+    with cpu_target():
+        kernel = helion.kernel(_plain_scales.fn, backend="cute", static_shapes=True)
+        facts = []
+        for spelled in ("tile", *spellings):
+            bound = kernel._bind_isolated((*args, None, None, "tile", spelled))
+            spec = bound.config_spec
+            seeds = list(spec.compiler_seed_configs)
+            native = [
+                seed for seed in seeds if seed.config.get("cute_scaled_mma") is True
+            ]
+            facts.append(
+                (
+                    spec.cute_scaled_mma_available,
+                    spec.default_config(),
+                    seeds,
+                    len(native),
+                    bound.to_code(native[0]),
+                )
+            )
+        assert all(fact == facts[0] for fact in facts[1:])
+        available, default, _, count, code = facts[0]
+        assert available
+        assert default.config.get("cute_scaled_mma", False) is False
+        assert count == 18
+        assert _wrapper_plan(code)["kind"] == "block_scaled_mma"
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -238,6 +297,68 @@ def test_generic_scale_layout_and_output_dtype(dtype: torch.dtype) -> None:
     assert plan["lhs_scale_span"] == 73 * 5
     assert plan["rhs_scale_span"] == 5 * 41
     assert plan["scale_value"] == 1.0
+
+
+# The limit the plan names for an epilogue it does not run, as the whole of
+# a refusal's reasons and to its end.
+_EPILOGUE = whole_refusal(
+    "the stored value is not the contraction's result under an epilogue the "
+    "consumer runs: the result r, r * f or f * r for one float f (a literal "
+    "or a host value), or (r * row[m].unsqueeze(1)) * scalar[0] as written "
+    "for FP32 tensors row and scalar and the store's row index m; then any "
+    "conversions to FP16, BF16 or FP32"
+)
+_ORDERED = "((acc * row_scale[row].unsqueeze(1)) * final_scale[0])"
+# Stored values that meet part of the epilogue's rule, each declined by its
+# whole text: the two multipliers in the other order, which rounds another
+# product, and a factor that is an integer.
+_OTHER_EPILOGUES = {
+    "swapped": "((acc * final_scale[0]) * row_scale[row].unsqueeze(1))",
+    "integer_factor": "(acc * 2)",
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "scalar_extent", "row_stride", "output_alias", *_OTHER_EPILOGUES],
+)
+def test_ordered_tensor_scales(case: str, tmp_path: Path) -> None:
+    # Natural scales, transposed weight data, and M/N/K tails: this exercises
+    # the ordinary two-launch preparation path, independent of blocked atoms.
+    m, groups, n = 73, 5, 41
+    _, operands = _bind_native((m, groups, n), generic=True)
+    row = torch.empty(m * 2)[::2] if case == "row_stride" else torch.empty(m)
+    if case == "output_alias":
+        out = cast("torch.Tensor", operands[4])
+        row = out.view(-1)[: 2 * m].view(torch.float32)
+    scalar = torch.empty(2) if case == "scalar_extent" else torch.empty(4)[1:2]
+    fn = _plain_scales.fn
+    if case in _OTHER_EPILOGUES:
+        # The same kernel with another stored value: the plan names the
+        # epilogues it runs. One module name a case: ``import_path`` keeps a
+        # module by its file name.
+        source = inspect.getsource(cute_nvfp4)
+        assert source.count(_ORDERED) == 1
+        path = tmp_path / f"plain_scales_{case}.py"
+        path.write_text(source.replace(_ORDERED, _OTHER_EPILOGUES[case]))
+        fn = import_path(path).plain_scales.fn
+    with cpu_target():
+        kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+        bound = kernel._bind_isolated((*operands, row, scalar))
+        config = _native_config()
+        if case == "valid":
+            plan = _wrapper_plan(bound.to_code(config))
+            assert plan["row_multiplier_idx"] != plan["post_multiplier_idx"]
+            assert plan["prepare"] == "tiled"
+            assert plan["round_dtypes"] == ("torch.bfloat16",)
+        else:
+            with pytest.raises(
+                exc.BackendUnsupported,
+                match=_EPILOGUE
+                if case in _OTHER_EPILOGUES
+                else "contraction proof declined",
+            ):
+                bound.to_code(config)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
@@ -575,3 +696,8 @@ def test_signed_scale_normalization_preserves_every_finite_operand_and_zero_sign
             original.view(torch.int32)[finite], prepared.view(torch.int32)[finite]
         )
         assert torch.equal(torch.isnan(original), torch.isnan(prepared))
+
+
+def test_single_row_fused_operand_has_a_full_tma_pitch() -> None:
+    addresses = tuple(f"row * 128 + group * 8 + {b}" for b in range(8))
+    assert direct_or_transposed_mode(addresses, 1, 16) == ("direct", 128)

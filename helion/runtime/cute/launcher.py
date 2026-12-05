@@ -163,6 +163,7 @@ from .plan_facts import (
     tcgen05_grouped_scheduler_mode as _tcgen05_grouped_scheduler_mode,
 )
 from .plan_facts import tcgen05_plan_orientation as _tcgen05_plan_orientation
+from .strided_reads import read_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -924,28 +925,83 @@ def _aligned_copy(tensor: torch.Tensor) -> torch.Tensor:
     return copy.expand(tensor.size())
 
 
+def _copy_strided_reads(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy only elements in a read-only view, never a gap or racing spans."""
+    if src.numel() == 0:
+        return
+    # Collapse each densely covered inner interval before considering a
+    # split. Overlapping 16-byte windows at pitch 8 are one run of bytes,
+    # even if the outer rows are widely separated. An as_strided view uses
+    # the original storage offset and cannot cross an uncovered byte.
+    span, tail = read_prefix(zip(src.stride(), src.shape, strict=True))
+    shape = (span, *(size for step, size in tail))
+    strides = (1, *(step for step, size in tail))
+    src = src.as_strided(shape, strides)
+    dst = dst.as_strided(shape, strides)
+    split = None
+    smallest = None
+    for axis, (step, size) in enumerate(tail, 1):
+        candidate = (size, axis)
+        if smallest is None or candidate < smallest:
+            smallest = candidate
+        # A late axis may intersect the bounding interval of a much shorter
+        # earlier axis. Split the shorter contributor in that case.
+        if step < span and (split is None or smallest < split):
+            split = smallest
+        span += (size - 1) * step
+    if split is None:
+        dst.copy_(src)
+    else:
+        # Interlaced gapped views can have overlapping *bounds* even when
+        # their elements are disjoint. Copy the actual subviews on the same
+        # stream; any reused byte receives its identical source value.
+        size, axis = split
+        for i in range(size):
+            _copy_strided_reads(dst.select(axis, i), src.select(axis, i))
+
+
+def _aligned_strided_reads(tensor: torch.Tensor) -> torch.Tensor:
+    """Preserve physical pitches even through an under-aligned input view."""
+    copy = torch.empty_strided(
+        tensor.size(), tensor.stride(), dtype=tensor.dtype, device=tensor.device
+    )
+    _copy_strided_reads(copy, tensor)
+    return copy
+
+
 def _cute_stage_under_aligned_operands(
     cute_kernel: object, args: tuple[object, ...]
 ) -> tuple[tuple[object, ...], list[tuple[torch.Tensor, torch.Tensor]]] | None:
-    """Replace under-aligned staged operands by 16-byte-aligned copies.
+    """Replace under-aligned staged operands by aligned copies.
 
     Returns the launch arguments with each such operand replaced by
-    ``_aligned_copy`` and the (destination, copy) pairs to write back after
-    the launch, or None when every operand is aligned.
+    ``_aligned_copy`` (``_aligned_strided_reads`` for a physically indexed
+    read) and the (destination, copy) pairs to write back after the launch,
+    or None when every operand is aligned.
     """
     staged: list[object] | None = None
     copy_backs: list[tuple[torch.Tensor, torch.Tensor]] = []
     descriptor = cute_launch_descriptor(cute_kernel)
     for index, is_output in descriptor.staged_operands:
         tensor = args[index]
-        if (
-            not isinstance(tensor, torch.Tensor)
-            or tensor.data_ptr() % _CUTE_STAGED_OPERAND_ALIGNMENT == 0
-        ):
+        alignment = (
+            _CUTE_STAGED_OPERAND_ALIGNMENT
+            if is_output
+            else descriptor.staged_input_alignment
+        )
+        if not isinstance(tensor, torch.Tensor) or tensor.data_ptr() % alignment == 0:
             continue
         if staged is None:
+            # A new aligned allocation must never hide a forbidden alias
+            # between any original read and the caller's writable result.
+            guard = _mma_dag_alias_guard(cute_kernel, args)
+            if guard is not None:
+                guard.check(args)
             staged = list(args)
-        copy = _aligned_copy(tensor)
+        if index in descriptor.staged_strided_reads and not is_output:
+            copy = _aligned_strided_reads(tensor)
+        else:
+            copy = _aligned_copy(tensor)
         staged[index] = copy
         if is_output:
             copy_backs.append((tensor, copy))

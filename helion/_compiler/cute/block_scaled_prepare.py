@@ -71,13 +71,23 @@ def preparation_source(plan: Mapping[str, object]) -> str:
     mp, np, kp = block_scaled_workspace_shape(m, n, k, bn, bk)
     groups, padded_groups = k // 16, kp // 16
     tile = _TileGeometry(int(cast("int", plan.get("prepare_rows", TILE_ROWS))))
+    prefix_param = ", bounds: cute.Tensor" if "row_prefix_indices" in plan else ""
+    prefix_arg = ", bounds" if prefix_param else ""
+    has_output_scales = "row_multiplier_idx" in plan
+    scale_args = ", row: cute.Tensor, scalar: cute.Tensor" if has_output_scales else ""
+    scale_call = ", output_scales=(row, scalar)" if has_output_scales else ""
+    if "row_placement_slots" in plan:
+        scale_args += (
+            ", routes: cute.Tensor, owners: cute.Tensor, other_out: cute.Tensor"
+        )
+        scale_call += ", placement=(routes, owners, other_out)"
     if plan.get("fused") is not None:
-        # No preparation kernel: the consumer reads the sources directly.
+        calls = f"    _consumer.fused_entry(a, b, sa, sb, output, alpha, stream{prefix_arg}{scale_call})\n"
         return (
             "@cute.jit\n"
             "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, "
-            "workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream):\n"
-            "    _consumer.fused_entry(a, b, sa, sb, output, alpha, stream)\n"
+            f"workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream{prefix_param}{scale_args}):\n"
+            + calls
         )
     qa_bytes, qb_bytes = mp * padded_groups * 8, np * padded_groups * 8
     sa_bytes = mp * padded_groups
@@ -299,9 +309,9 @@ def preparation_source(plan: Mapping[str, object]) -> str:
         (
             "",
             "@cute.jit",
-            "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream):",
+            f"def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream{prefix_param}{scale_args}):",
             f"    _prepare(a, b, sa, sb, workspace).launch(grid=({total_blocks}, 1, 1), block=({_PREPARE_THREADS}, 1, 1), stream=stream)",
-            "    _consumer(workspace, output, alpha, stream)",
+            f"    _consumer(workspace, output, alpha, stream{prefix_arg}{scale_call})",
         )
     )
     return "\n".join(lines) + "\n"
@@ -318,11 +328,9 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
     from .block_scaled_runtime import Sm100BlockScaledGemm
 
     source = preparation_source(plan)
-    namespace: dict[str, Any] = {
-        "cutlass": cutlass,
-        "cute": cute,
-        "CUstream": importlib.import_module("cuda.bindings.driver").CUstream,
-        "_consumer": Sm100BlockScaledGemm(
+
+    def consumer() -> Sm100BlockScaledGemm:
+        return Sm100BlockScaledGemm(
             cast("int", plan["m"]),
             cast("int", plan["n"]),
             cast("int", plan["k"]),
@@ -341,8 +349,35 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
                 for name in cast("tuple[str, ...]", plan["round_dtypes"])
             ),
             pdl=bool(plan.get("pdl", False)),
+            block_scaled_batch_size=cast(
+                "int | None", plan.get("block_scaled_batch_size")
+            ),
+            row_prefix_indices=cast(
+                "tuple[int, int | None] | None", plan.get("row_prefix_indices")
+            ),
+            row_prefix_comparison_int32=plan.get("row_prefix_comparison_int32") is True,
             fused=cast("dict[str, tuple[str, int]] | None", plan.get("fused")),
+            gated_columns=cast("int", plan.get("gated_columns", 0)),
+            gated_clamp=cast("tuple[float, float] | None", plan.get("gated_clamp")),
+            accumulator_stages=cast("int", plan.get("accumulator_stages", 1)),
+            scale_fold_threads=cast("int", plan.get("scale_fold_threads", 256)),
+            reuse_row_scale=plan.get("reuse_row_scale") is True,
+            row_scale_per_tile=plan.get("row_scale_per_tile") is True,
+            gated_lane_pairs=plan.get("gated_lane_pairs") is True,
+            retain_rhs=plan.get("retain_rhs") is True,
+            stream_rhs=plan.get("stream_rhs") is True,
+            idle_exit=plan.get("idle_exit") is True,
+            pooled=plan.get("pooled") is True,
+            mixed_rows=plan.get("mixed_rows") is True,
+            epilogue_teams=cast("int", plan.get("epilogue_teams", 1)),
+            warp_route=plan.get("warp_route") is True,
             epilogue_n=int(cast("int", plan.get("epilogue_n", 64))),
-        ),
+        )
+
+    namespace: dict[str, Any] = {
+        "cutlass": cutlass,
+        "cute": cute,
+        "CUstream": importlib.import_module("cuda.bindings.driver").CUstream,
+        "_consumer": consumer(),
     }
     return exec_entry(source, "helion_block_scaled", namespace)

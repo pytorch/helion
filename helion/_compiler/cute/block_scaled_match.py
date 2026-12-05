@@ -111,8 +111,9 @@ def covers_output(
     those extents, so the plan's GEMM writes the output the root's tiles do; ``resolve`` maps a size to its keyed
     integer."""
     env = CompileEnvironment.current()
+    # ``size``, not ``numel``: a grid bound that is a device value has none.
     return tuple(resolve(x) for x in output.shape) == tuple(extents) and all(
-        resolve(env.block_sizes[axis].numel) == extent
+        resolve(env.block_sizes[axis].size) == extent
         for axis, extent in zip(axes, extents, strict=True)
     )
 

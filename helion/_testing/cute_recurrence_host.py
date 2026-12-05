@@ -204,10 +204,15 @@ def gdn_test_wrapper() -> Callable[..., object]:
     )
 
 
-def compile_host_offline(function: object, *args: object) -> Any:  # noqa: ANN401
+def compile_host_offline(
+    function: object, *args: object, gpu_arch: str | None = None, options: str = ""
+) -> Any:  # noqa: ANN401
     """Lower the real host without a native execution engine or compile cache."""
+    options = f"--enable-tvm-ffi {options}".strip()
+    if gpu_arch is not None:
+        options += f" --gpu-arch={gpu_arch}"
     return cute.compile(
-        function, *args, options="--enable-tvm-ffi", no_jit_engine=True, no_cache=True
+        function, *args, options=options, no_jit_engine=True, no_cache=True
     )
 
 

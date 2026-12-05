@@ -808,6 +808,11 @@ def postprocess_seed_configs(
     if runs:
         configs.extend(runs)
         env.config_spec.autotuner_heuristics.append(CuteRegisterRunsHeuristic.name)
+    # A bounded population may fill up with the earlier collective seeds.
+    # Add this alternative after those seeds, retaining their priority.
+    gated = CuteBlockScaledMmaHeuristic.gated_accumulator_seed(env, device_ir, configs)
+    if gated is not None:
+        configs.append(gated)
     # One element per thread for a kernel whose lanes cannot be ordered,
     # after every other family: the seeds a kernel had keep their positions.
     thread_tiles = [

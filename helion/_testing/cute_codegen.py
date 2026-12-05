@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import dataclasses
 import importlib.util
 import operator
+import re
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -358,6 +359,29 @@ def with_index_type(
         settings=dataclasses.replace(kernel.settings, index_dtype=index_dtype),
         key=kernel._key_fn,
     )
+
+
+def cpu_bind_in_outer_trace(
+    kernel: Kernel[object], args: Sequence[object]
+) -> BoundKernel[object]:
+    """Bind inside a foreign FakeTensor trace without specializing its example hints."""
+    with FakeTensorMode(allow_non_fake_inputs=True) as mode, cpu_target():
+        wrapped = tuple(
+            mode.from_tensor(t) if isinstance(t, torch.Tensor) else t for t in args
+        )
+        return kernel._bind_isolated(wrapped)
+
+
+def whole_refusal(limit: str) -> str:
+    """A ``pytest.raises`` pattern for a native block-scaled plan declined at
+    ``limit`` and nothing else: "proof declined: ", the limit's whole text,
+    then the end of the refusal or the location that ``helion.exc`` appends
+    ("\\nWhile processing:\\n"). A refusal with another reason, or with one
+    more, fails it, and so does a text that says more or less than the one
+    written in the test, in front or behind, on the same line or on a new
+    one: what a limit tells a kernel it may write is part of what such a
+    test holds."""
+    return re.escape(f"proof declined: {limit}") + r"(\nWhile processing:\n|$)"
 
 
 def roll_loops(code: str, target: str = "roffset_1") -> list[ast.For]:

@@ -73,6 +73,17 @@ EMITTERS = (
             "_compiler/cute/sm120_prepared_scales.py",
             "_compiler/cute/sm120_block_scaled_entry.py",
             "_compiler/cute/sm120_block_scaled_runtime.py",
+            # ``block_scaled_config`` imports the provenance tag; its closure.
+            "_compiler/cute/block_scaled_provenance.py",
+            "_compiler/compile_environment.py",
+            "_compiler/host_function.py",
+            "_compiler/indexing_strategy.py",
+            "_compiler/variable_origin.py",
+            "language/_tracing_ops.py",
+            "language/memory_ops.py",
+            "language/quantized_ops.py",
+            "language/tile_ops.py",
+            "language/view_ops.py",
         ),
     ),
 )

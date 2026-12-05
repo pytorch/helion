@@ -254,6 +254,10 @@ class MmaDagAliasGuard:
         for index, name, is_store in zip(indices, names, stored, strict=True):
             if type(index) is not int or not isinstance(name, str):
                 raise exc.BackendUnsupported("cute", "invalid mma_dag alias plan")
+            if not 0 <= index < len(args):
+                raise exc.BackendUnsupported(
+                    "cute", f"missing mma_dag argument {name!r}"
+                )
             tensor = args[index]
             if not isinstance(tensor, torch.Tensor):
                 raise exc.BackendUnsupported(
@@ -276,7 +280,9 @@ class MmaDagAliasGuard:
             kept.append(index)
             kept_names.append(name)
             spans.append(span)
-        # The kernel family that the refusal names (a plan may state its own).
+        # The kernel family that the refusal names. A plan may state its own:
+        # the block-scaled contraction's alias plan does, and its names are
+        # tensor roles.
         self.family = str(plan.get("family", "cute_mma_dag"))
         self.indices = tuple(kept)
         self.names = tuple(kept_names)

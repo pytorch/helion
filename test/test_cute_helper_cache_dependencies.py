@@ -17,7 +17,10 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 )
 from helion._testing.cute_cache_sources import helion_imports
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_nvfp4 import bind_native
+from helion._testing.cute_nvfp4 import native_config
 from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _serialize_compiled_fn
 from helion.autotuner.precompile_future import _unload_compiled_fn
@@ -80,6 +83,11 @@ def _key(kernel: SimpleNamespace) -> str | None:
             "helion_paged_attention",
             "_compiler/cute/_warp_mma_runtime.py",
             "helion_flash",
+        ),
+        (
+            "block_scaled_mma",
+            "_compiler/cute/block_scaled_prepare.py",
+            "gathered_mma_tma",
         ),
         (
             "gathered_mma_tma",
@@ -445,6 +453,33 @@ def test_helper_only_edit_changes_key_without_wrapper_or_plan_change(
     after = tuple(_key(kernel) for kernel in (scaled, gathered, plain))
     assert before[0] != after[0]
     assert before[1:] == after[1:]
+
+
+def test_generated_block_scaled_key_tracks_its_device_helpers(
+    source_tree: Path,
+) -> None:
+    """The key of a generated block-scaled wrapper follows the helpers its
+    device entry imports, and leaves another family's key alone."""
+    with cpu_target():
+        bound, _ = bind_native()
+        cfg = native_config()
+        source = bound.to_code(cfg)
+        module = PyCodeCache.load(source)
+        name = bound.kernel.name
+        bound.env.backend.annotate_compiled_module(module, source, name)
+        (marker,) = bound.env.backend._compiled_kernels(getattr(module, name), name)
+    assert [p["kind"] for p in marker._helion_cute_wrapper_plans] == [
+        "block_scaled_mma"
+    ]
+    key = _key(marker)
+    assert key is not None
+    unmodified = _kernel("gathered_mma_tma")
+    other_key = _key(unmodified)
+    for path in ("block_scaled_prepare.py", "block_scaled_runtime.py"):
+        (source_tree / "_compiler/cute" / path).write_text("# edited helper")
+        after = _key(marker)
+        assert after is not None and after != key and _key(unmodified) == other_key
+        key = after
 
 
 def test_missing_required_source_disables_disk_reuse(source_tree: Path) -> None:
