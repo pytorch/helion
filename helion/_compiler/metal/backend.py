@@ -714,13 +714,16 @@ class MetalBackend(Backend):
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
+        from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
+        from .row_reduction_heuristic import MetalStrictRowScanHeuristic
         from .slice_epilogue_heuristic import MetalSliceEpilogueHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
 
         return (
+            MetalStrictRowScanHeuristic,
             MetalRowReductionHeuristic,
             MetalStreamingReductionHeuristic,
             MetalStagedMatmulHeuristic,
@@ -729,6 +732,7 @@ class MetalBackend(Backend):
             MetalMppMatmulHeuristic,
             MetalSplitReductionHeuristic,
             MetalSliceEpilogueHeuristic,
+            MetalThreadedPartialReductionHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {

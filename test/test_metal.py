@@ -44,9 +44,12 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
+from helion._testing.metal import explicit_stats
 from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import mpp_only
 from helion._testing.metal import mul_add_without_contraction
+from helion._testing.metal import render_msl
+from helion._testing.metal import row_sums_of_float2
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
@@ -83,6 +86,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 if sys.platform == "darwin":
+    from helion._compiler.metal import metal_jit
     from helion._compiler.metal.metal_jit import _constexpr_decl
     from helion._compiler.metal.metal_jit import _MetalKernel
 
@@ -8320,6 +8324,98 @@ class TestMetalDeferredGroupSum(unittest.TestCase):
             expected = expected * 0.5 + tile
         torch.testing.assert_close(out.cpu().double(), expected, atol=1e-3, rtol=1e-3)
 
+    def test_argument_named_like_the_pair_type(self) -> None:
+        """An argument named ``float2`` reaches the kernel renamed, so the
+        compensated sum's pair and scratch keep their type."""
+        x = torch.randn(6, 64 * 32 + 1, device=DEVICE)
+        config = helion.Config(block_sizes=[1, 32], num_threads=[1, 32], num_warps=1)
+        out, _, msl = run_with_msl(row_sums_of_float2, (x,), config)
+        self.assertIn("threadgroup float2 ", msl)
+        torch.testing.assert_close(
+            out.cpu(), x.cpu().double().sum(-1).float(), rtol=1e-6, atol=1e-6
+        )
+
+
+@_requires_darwin
+@unittest.skipUnless(
+    hasattr(torch._C, "_mps_host_alias_storage"),
+    reason="needs MPS allocator ownership proof",
+)
+class TestMetalStrictRowScan(unittest.TestCase):
+    """A visible row max and its exp-sum scan the row with counted loops
+    (``strict_row_scan``): the max replays the original order on a zero or
+    NaN, the exp-sum keeps a Kahan carry, and a ragged row peels its tail."""
+
+    def _stats(
+        self, x: torch.Tensor, early: bool, config: helion.Config, key: str
+    ) -> tuple[torch.Tensor, torch.Tensor, str]:
+        peak = torch.empty(len(x), device=DEVICE)
+        total = torch.empty(len(x), device=DEVICE)
+        _, _, msl = run_with_msl(explicit_stats, (x, peak, total, early), config, key)
+        return peak.cpu(), total.cpu(), msl
+
+    def test_counted_scans_match_torch_and_the_original_max(self) -> None:
+        # A complete row with a packed pitch, a ragged row on a padded pitch,
+        # and a ragged row whose max is stored before the exp-sum's scan.
+        for dtype, width, columns, pitch, early in (
+            (torch.bfloat16, 128, 256, 256, False),
+            (torch.float32, 128, 259, 264, False),
+            (torch.bfloat16, 256, 515, 520, True),
+        ):
+            with self.subTest(dtype=dtype, columns=columns, early=early):
+                backing = torch.full((6, pitch), float("nan"), dtype=dtype)
+                rows = backing[:, :columns]
+                rows[0, :width], rows[0, width:] = -0.0, 0.0
+                rows[1, :width], rows[1, width:] = 0.0, -0.0
+                rows[2] = -1.0
+                rows[2, -1] = float("nan")
+                rows[3] = torch.linspace(-4, -2, columns)
+                rows[4] = -float("inf")
+                rows[5] = -1.0
+                rows[5, -1] = 3.0
+                x = backing.to(DEVICE)[:, :columns]
+                config = helion.Config(
+                    block_sizes=[1, width, width],
+                    num_threads=[1, width, width],
+                    num_warps=width // 32,
+                )
+                key = f"strict_scan_{columns}"
+                peak, total, msl = self._stats(x, early, config, key)
+                # The original schedule keeps the visible max in its loop.
+                with patch.object(
+                    metal_jit, "_can_replay_visible_max", return_value=False
+                ):
+                    want_peak, _, original_msl = self._stats(
+                        x, early, config, f"{key}_original"
+                    )
+                trips = columns // width
+                self.assertIn(f"(({trips} * tid[0]) + offset_1)", msl)
+                self.assertIn(f"(({trips} * tid[0]) + offset_2)", msl)
+                self.assertIn("_carry_corrected", msl)
+                self.assertIn("metal::isnan(m_acc)", msl)
+                self.assertNotIn("_carry_corrected", original_msl)
+                if columns % width:
+                    self.assertIn(f"offset_1 = {trips * width}; offset_1 <", msl)
+                # The max's bits, signed zeros and NaNs included, are the
+                # original schedule's; its values are torch's.
+                torch.testing.assert_close(
+                    peak, want_peak, rtol=0, atol=0, equal_nan=True
+                )
+                self.assertTrue(torch.equal(peak.signbit(), want_peak.signbit()))
+                self.assertTrue(torch.all(peak[:2] == 0))
+                self.assertTrue(torch.isnan(peak[2]))
+                expected = rows[3:].float().amax(-1)
+                torch.testing.assert_close(peak[3:], expected, rtol=0, atol=0)
+                # Each term exp(x - max) from the kernel's FP32 difference,
+                # summed in FP64: padding must not reach either scan.
+                shifted = rows.float() - peak[:, None]
+                reference = torch.exp(shifted.double()).sum(-1).float()
+                torch.testing.assert_close(
+                    total, reference, rtol=2e-6, atol=0, equal_nan=True
+                )
+                self.assertEqual(total[0].item(), columns)
+                self.assertTrue(torch.isnan(total[4]))
+
 
 @_requires_darwin
 class TestMetalTileMaskElision(unittest.TestCase):
@@ -8873,13 +8969,25 @@ class TestMetalLaneFold(unittest.TestCase):
                 torch.testing.assert_close(
                     cols.sum(0), y.sum(0).float(), rtol=tol, atol=tol
                 )
+                # A compensated combine carries each partial's residual. The
+                # launch compiles the plain one only if the host's shader
+                # compiler fails the pair's pipeline; the render has the pair.
                 tile_combines = [
                     partials
                     for op, _, partials, axis, span in _group_reductions(msl)
-                    if (op, axis, span) == ("sum", 1, 16)
+                    if op in ("sum", "sum_compensated") and (axis, span) == (1, 16)
                 ]
                 self.assertEqual(len(tile_combines), lanes)
                 self.assertEqual(len(set(tile_combines)), 1)
+                rendered = render_msl(colsum_threaded, (x.cpu(),), config)
+                self.assertEqual(
+                    [
+                        op
+                        for op, _, _, axis, span in _group_reductions(rendered)
+                        if (axis, span) == (1, 16)
+                    ],
+                    ["sum_compensated"] * lanes,
+                )
 
     def test_lane_independent_carry_runs_once(self) -> None:
         config = helion.Config(block_sizes=[32, 32], num_warps=32)

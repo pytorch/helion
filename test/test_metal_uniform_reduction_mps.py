@@ -13,6 +13,7 @@ import torch
 import helion
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import run_with_msl
+from helion._testing.metal_uniform import sums_in_loop
 from helion._testing.metal_uniform import two_axis
 from helion._testing.metal_uniform import two_axis_reference
 
@@ -64,6 +65,19 @@ class TestUniformReductionNumerics(unittest.TestCase):
                         torch.testing.assert_close(
                             out.cpu().double(), ref, atol=0, rtol=1e-5
                         )
+
+    def test_compensated_sum_in_a_loop_takes_the_uniform_pair(self) -> None:
+        # A two-axis sum added to a loop-carried accumulator is compensated
+        # (``defer_group_reductions``) and reduced by the uniform-run form of
+        # its pair collective.
+        g = torch.Generator().manual_seed(0)
+        x = torch.randn(37, 300, 16, generator=g).to("mps")
+        config = helion.Config(block_sizes=[1, 32], num_threads=[1, 32], num_warps=16)
+        out, _, msl = run_with_msl(sums_in_loop, (x,), config, "compensated")
+        assert isinstance(out, torch.Tensor)
+        self.assertIn("helion_red::group_uniform_sum_compensated(", msl)
+        ref = x.cpu().double().sum((1, 2))
+        torch.testing.assert_close(out.cpu().double(), ref, atol=1e-4, rtol=0)
 
 
 if __name__ == "__main__":

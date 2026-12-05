@@ -29,6 +29,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+from torch.fx import Node
+
 from ..._compat import num_compute_units
 from ...autotuner.config_spec import GRID_PROGRAMS_PER_COMPUTE_UNIT
 from ...runtime.config import Config
@@ -206,6 +209,142 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 )
             )
         return seeds
+
+
+class MetalStrictRowScanHeuristic(MetalRowReductionHeuristic):
+    """Try full and half groups for wide max/denominator scans.
+
+    The ordinary row seeds give lanes several elements per tile and cannot
+    reach the counted strict scan. Offer one element per thread without
+    replacing the default. A two-pass scan can peel one ragged tail from
+    contiguous rows, including padded row pitches; the MSL pass independently
+    proves its masks, exp-sum dataflow and runtime argument disjointness.
+    That proof comes with the strict replay of a max that is visible beyond
+    its exponents (a logsumexp, or a stored row max). A softmax's max, used
+    only in ``exp(x - max)``, moves without a replay and its scans keep
+    their loops, so for it these seeds are plain one-element-per-thread
+    candidates.
+    """
+
+    name = "metal_strict_row_scan"
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        from ...language._tracing_ops import _mask_to
+        from ..device_ir import ForLoopGraphInfo
+
+        spec = env.config_spec
+        if (
+            not env.settings.static_shapes
+            or env.settings.fast_math
+            or spec.matmul_facts
+            or spec.reduction_loops
+        ):
+            return []
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        outer, passes = plan
+        blocks = {block.block_id: block for block in spec.block_sizes}
+        if (
+            len(passes) not in (2, 3)
+            or set(blocks) != {outer, *passes}
+            or {block.block_id for block in spec.num_threads} != set(blocks)
+            or blocks[outer].size_hint < 256
+            or blocks[outer]._fragment(spec).low > 1
+        ):
+            return []
+
+        fragments = {axis: blocks[axis]._fragment(spec) for axis in passes}
+        inputs: set[tuple[str, int]] = set()
+        for axis, kind in zip(passes[:2], ("max", "sum"), strict=True):
+            loops = [
+                graph
+                for graph in device_ir.graphs
+                if isinstance(graph, ForLoopGraphInfo) and graph.block_ids == [axis]
+            ]
+            if len(loops) != 1:
+                return []
+            (loop,) = loops
+            reductions = [
+                (node, op.reduction_type, op.block_index)
+                for node in loop.graph.nodes
+                if isinstance(op := node.meta.get("lowering"), ReductionLowering)
+            ]
+            if len(reductions) != 1:
+                return []
+            ((red, reduction_type, block_id),) = reductions
+            if (reduction_type, block_id) != (kind, axis):
+                return []
+            if kind == "sum":
+                # Keep ordinary max/sum pairs out of this seed family. This
+                # is a cheap shape of the dataflow, not the codegen proof.
+                value = red.args[0]
+                if isinstance(value, Node) and value.target is _mask_to:
+                    value = value.args[0]
+                if not (
+                    isinstance(value, Node)
+                    and value.target is torch.ops.aten.exp.default
+                    and isinstance(shift := value.args[0], Node)
+                    and shift.target is torch.ops.aten.sub.Tensor
+                ):
+                    return []
+            accesses = [
+                access
+                for access in spec.memory_op_facts
+                if access.graph_id == loop.graph_id
+            ]
+            if len(accesses) != 1:
+                return []
+            (load,) = accesses
+            if (
+                load.kind != "load"
+                or load.tensor_name is None
+                or load.dtype is None
+                or load.subscript_affine_block_ids != (outer, axis)
+                or len(load.subscript_strides) != 2
+                or load.subscript_strides[1] != 1
+                or load.subscript_strides[0] < blocks[axis].size_hint
+                or load.subscript_index_scales != (1, 1)
+                or load.gather_numel is not None
+                # For shorter streams, keep the existing vector-packed seeds.
+                or blocks[axis].size_hint * load.dtype.itemsize < 64 * 1024
+            ):
+                return []
+            inputs.add((load.tensor_name, load.subscript_strides[0]))
+        if len(inputs) != 1:
+            return []
+        ((_, pitch),) = inputs
+
+        def scan_fits(axis: int, width: int) -> bool:
+            extent = blocks[axis].size_hint
+            if (
+                width > extent
+                or not fragments[axis].low <= width <= fragments[axis].high
+            ):
+                return False
+            if extent % width == 0:
+                # The complete-scan MSL matcher still requires a packed row.
+                return pitch == extent
+            # Only the two matched scans know how to peel their tails. A
+            # third pass still requires the prior complete-tile layout.
+            return len(passes) == 2 and pitch >= extent
+
+        return [
+            Config(
+                block_sizes=[
+                    1 if b.block_id == outer else width for b in spec.block_sizes
+                ],
+                num_threads=[
+                    1 if b.block_id == outer else width for b in spec.num_threads
+                ],
+                num_warps=width // SIMD_WIDTH,
+            )
+            for width in (MAX_THREADS_PER_THREADGROUP, MAX_THREADS_PER_THREADGROUP // 2)
+            if all(scan_fits(axis, width) for axis in passes)
+        ]
 
 
 class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
