@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 from unittest import SkipTest
 from unittest.mock import patch
+import weakref
 
 import torch
 from torch._inductor.runtime.hints import DeviceProperties
@@ -518,6 +519,124 @@ def cuda_fake(backend: object, tensor: torch.Tensor) -> torch.Tensor:
             requires_grad=tensor.requires_grad,
         )
     return FakeTensor(tensor.fake_mode, meta, torch.device("cuda:0"))
+
+
+class HostStorage(torch.Tensor):
+    """A CPU tensor that reports ``cuda:0``: the launch validators then read
+    its real byte range and layout without a GPU."""
+
+    @property
+    def device(self) -> torch.device:  # pyrefly: ignore[bad-override]
+        return torch.device("cuda", 0)
+
+
+def grouped_raw_launch_kernel(
+    plans: list[dict[str, object]], arg_count: int
+) -> SimpleNamespace:
+    """A stand-in for the compiled kernel of a rendered grouped worklist: its
+    launch plans, and no Constexpr parameter among its ``arg_count``."""
+    return SimpleNamespace(
+        _helion_cute_wrapper_plans=plans,
+        _helion_cute_param_constexpr=(False,) * arg_count,
+    )
+
+
+def marshal_grouped_raw_launch(
+    plans: list[dict[str, object]],
+    args: Sequence[torch.Tensor],
+    *,
+    host_schedule: tuple[int, int, int] | None = None,
+) -> object:
+    """Marshal a raw launch of a rendered grouped worklist from CPU tensors.
+
+    ``args`` are in the launcher's argument order (the plans' ``*_idx``
+    entries). Runs the stage of a launch that builds its arguments
+    (``launcher._build_cute_schema_and_args``): the launcher's operand
+    validation and its alias guard, as a relaunch with new tensors would run
+    them, with a stand-in for the compiled kernel
+    (``grouped_raw_launch_kernel``) and for the TensorMap workspace; raises
+    what that stage would raise. What a launch asks ahead of that stage is
+    not asked here: the element type of a layout that a plan names
+    (``launcher._validate_held_layouts``), which
+    ``helion._testing.cute_launcher.marshalled_launch`` runs.
+
+    ``host_schedule``: for a kernel whose schedule the host builds (a static
+    layout, a host worklist). The launcher makes that schedule's tensors on
+    the device, so the launch takes a stand-in of the given reach instead:
+    the rows and the columns of the output that the schedule reaches and the
+    first row of its last group, which the launch holds the output to. The
+    stand-in runs what the launcher validates before it builds a schedule
+    (the tensors' device, the fixed TensorMaps of a host worklist) and
+    skips the build: it reads no value of the layout, so it refuses nothing
+    of what the launcher refuses while it builds (groups out of order,
+    sizes off the tile, a tail the kernel was not specialized for), and it
+    has none of the schedule's tensors, so what is returned lacks them. It
+    is for what the launch validates of its operands and its output.
+    """
+    from ..runtime.cute import launch_caches
+    from ..runtime.cute import launcher
+
+    kernel = grouped_raw_launch_kernel(plans, len(args))
+    workspace = torch.empty((1, 3, 128), dtype=torch.uint8).as_subclass(HostStorage)
+    host = tuple(tensor.as_subclass(HostStorage) for tensor in args)
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                launcher,
+                "_get_cute_launcher_imports",
+                return_value=(
+                    None,
+                    lambda typ, address, space, assumed_align: address,
+                    None,
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                launcher,
+                "_tcgen05_grouped_dynamic_tensormap_workspace",
+                return_value=workspace,
+            )
+        )
+        if host_schedule is not None:
+            (grouped,) = launcher._tcgen05_grouped_static_plans(kernel)
+            layout = launcher._tcgen05_grouped_static_layout_arg(grouped, host)
+            rows, columns, last_start = host_schedule
+            schedule = launch_caches.GroupedStaticMetadataCacheEntry(
+                layout_ref=weakref.ref(layout),
+                n_sizes_ref=None,
+                k_sizes_ref=None,
+                has_m_tail=False,
+                has_n_tail=False,
+                result=launch_caches.GroupedStaticMetadataResult(
+                    problem_sizes=None,
+                    starts=None,
+                    total_clusters=1,
+                    destination_rows=rows,
+                    destination_columns=columns,
+                    destination_last_start=last_start,
+                ),
+            )
+
+            def build(
+                cute_kernel: object,
+                plan: dict[str, object],
+                launched: tuple[object, ...],
+            ) -> object:
+                # (the launcher's own first steps)
+                launcher._validate_tcgen05_grouped_tensor_devices(
+                    launcher._tcgen05_grouped_static_layout_arg(plan, launched),
+                    launched,
+                )
+                launcher._validate_tcgen05_grouped_fixed_tensormaps(
+                    cute_kernel, plan, launched
+                )
+                return schedule
+
+            stack.enter_context(
+                patch.object(launcher, "_build_tcgen05_grouped_static_metadata", build)
+            )
+        return launcher._build_cute_schema_and_args(kernel, host, (1, 1, 8))
 
 
 def full_tile_launch_plan(

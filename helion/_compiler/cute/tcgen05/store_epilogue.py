@@ -462,11 +462,22 @@ def _destination_gemm_extents(
     return rows, cols
 
 
+# What the destination of a device worklist needs
+# (``tcgen05_tma_store_destination_problems`` with ``device_worklist``), for
+# the refusal where a config is compiled.
+_DEVICE_WORKLIST_ROWS_NEED = (
+    " (each group's TensorMap starts at a row of the destination: it needs "
+    "a 16-byte base, rows a multiple of 16 bytes apart that do not overlap, "
+    "and contiguous columns)"
+)
+
+
 def tcgen05_tma_store_destination_problems(
     env: CompileEnvironment,
     tensor: torch.Tensor,
     *,
     grouped_worklist: bool = False,
+    device_worklist: bool = False,
 ) -> list[str]:
     """What is known of ``tensor`` that no TensorMap store can address,
     whatever layout the epilogue stages: a static stride or storage offset
@@ -484,6 +495,9 @@ def tcgen05_tma_store_destination_problems(
     - a row stride of one element, which a descriptor's own base allows;
     - columns more than one element apart, which no descriptor maps (its
       innermost dimension is contiguous);
+    - of a device worklist (``device_worklist``), rows that overlap (a row
+      stride below a row's elements), which its launch refuses of its output
+      (``_validate_tcgen05_grouped_descriptor_output`` of the launcher);
     - a symbolic stride of an input, by what its bound signature records of
       it (whether it is one element, and its byte residue), where the
       binding's dispatch guards hold a call to those facts
@@ -493,14 +507,19 @@ def tcgen05_tma_store_destination_problems(
     a view of an argument, a tensor that the host code selects among several
     (its merged trace tensor starts at byte zero whatever is selected).
 
-    In a kernel without static shapes the first two leave out a traced
+    In a kernel without static shapes the first three leave out a traced
     stride of one element. The Inductor lowering binds such a kernel at
     placeholder strides, one element for each stride its graph keeps
     symbolic, and the bind cannot tell that placeholder from a stride of one
     element that it traced: over such a stride the kernel's worklist keeps
     the default, the seeds and the configs it had. Any other stride that the
     lowering binds is a constant of its graph, and is judged as with static
-    shapes."""
+    shapes.
+
+    ``device_worklist``: the worklist's groups are split on the device.
+    Only then are rows that overlap judged. A host worklist is not asked
+    this, and keeps what it had over such rows: a fixed descriptor refuses
+    them by its own check."""
     from ..memory_ops import _bound_vec_alignment_signature
 
     problems: list[str] = []
@@ -534,6 +553,20 @@ def tcgen05_tma_store_destination_problems(
             columns_apart = f"{name} (columns that are not contiguous)"
     if columns_apart is not None:
         problems.append(columns_apart)
+    shape = tensor.size()
+    row_stride = tensor.stride(0) if tensor.ndim == 2 else None
+    if (
+        grouped_worklist
+        and device_worklist
+        and type(row_stride) is int
+        and type(shape[0]) is int
+        and type(shape[1]) is int
+        # (the placeholder of a symbolic stride, as above)
+        and (env.settings.static_shapes or row_stride != 1)
+        and shape[0] > 1
+        and row_stride < shape[1]
+    ):
+        problems.append(f"stride(0)={row_stride} (rows overlap)")
     offset = tensor.storage_offset()
     if type(offset) is int and (offset * element_size) % 16:
         problems.append(f"storage_offset={offset} ({offset * element_size} B)")
@@ -549,6 +582,7 @@ def _check_tcgen05_tma_store_destination(
     transposed_store: bool,
     output_column_major: bool,
     radix_store: bool = False,
+    worklist_rows: bool = False,
 ) -> None:
     """Refuse a TMA store whose destination is known to break TensorMap rules.
 
@@ -560,11 +594,27 @@ def _check_tcgen05_tma_store_destination(
     a plain MN destination whose contiguous axis is not the one the staged
     D layout assumes would be stored silently wrong, so fail loudly instead.
     Unknown (symbolic) facts are not judged here.
+
+    ``worklist_rows``: the destination of a device worklist, which its
+    descriptors address by rows of contiguous columns in either orientation:
+    it is judged as the bind judges it for the worklist's seeds and default
+    (``grouped_worklist``), so a config that asks for the worklist on a
+    destination its launch refuses is refused here. That is in a bind that
+    is held (``_held_bind_proven``): any other keeps the configs it had, the
+    worklist that is its default among them, and the launcher judges its
+    destination at each launch.
     """
+    from ..cute_mma import _held_bind_proven
     from ..cute_mma import _tcgen05_tma_matrix_major
 
     env = CompileEnvironment.current()
-    problems = tcgen05_tma_store_destination_problems(env, tensor)
+    worklist_rows = worklist_rows and _held_bind_proven(env)
+    problems = tcgen05_tma_store_destination_problems(
+        env,
+        tensor,
+        grouped_worklist=worklist_rows,
+        device_worklist=worklist_rows,
+    )
     # A radix store addresses the destination through its proved hierarchical
     # [M, N] view, whatever the tensor's own orientation.
     if not transposed_store and not radix_store and tensor.ndim in (2, 3):
@@ -578,7 +628,11 @@ def _check_tcgen05_tma_store_destination(
             "cute",
             f"the tcgen05 TMA store cannot address {tensor_name}: "
             + ", ".join(problems)
-            + " (a TensorMap needs a 16-byte base and 16-byte outer strides)",
+            + (
+                _DEVICE_WORKLIST_ROWS_NEED
+                if worklist_rows
+                else " (a TensorMap needs a 16-byte base and 16-byte outer strides)"
+            ),
         )
 
 
@@ -3705,6 +3759,11 @@ def _codegen_cute_store_tcgen05_tile(
             transposed_store=tcgen05_nm_store or row_union is not None,
             output_column_major=tcgen05_value.output_column_major,
             radix_store=radix_layout is not None,
+            worklist_rows=(
+                segment_grouped is not None
+                and segment_grouped.device_split_sizes
+                and radix_layout is None
+            ),
         )
         df.placeholder_args.add(tensor_name)
         df.wrapper_only_params.extend(

@@ -24,6 +24,7 @@ from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
 from helion._testing import import_example
 from helion._testing.cute_codegen import compile_reference
 from helion._testing.cute_codegen import load_generated_module
+from helion._testing.cute_codegen import marshal_grouped_raw_launch
 from helion._testing.cute_codegen import reference_host_function
 from helion._testing.cute_codegen import run_cpu_reference
 from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
@@ -181,6 +182,32 @@ def test_original_example_emits_shared_rank2_worklist(
     assert grouped["scheduler_mode"] == "device_group_search"
     assert grouped["device_layout_kind"] == "offsets"
     assert ab["shared_rhs"] is True
+    # The output: the worklist stores every row of A its offsets name, N
+    # columns wide, through a TensorMap over the output it is launched on,
+    # which the device builds for each group. The descriptor's validation
+    # holds it to the kernel's reach and to a TensorMap's layout, and the
+    # launch refuses rows that overlap, with shared weights as without.
+    (store,) = [plan for plan in plans if plan["kind"] == "tcgen05_d_tma"]
+    assert grouped["dynamic_d_tensormap"] is True
+    out = torch.empty((640, 352), dtype=dtype)
+
+    def launch(output: torch.Tensor) -> None:
+        operands = {
+            grouped["layout_idx"]: args[2],
+            grouped["lhs_idx"]: args[0],
+            grouped["rhs_idx"]: args[1],
+            store["d_idx"]: output,
+        }
+        marshal_grouped_raw_launch(plans, [operands[index] for index in range(4)])
+
+    launch(out)
+    for smaller in (out[:1], out[:, :320]):
+        with pytest.raises(BackendUnsupported, match="at least the rows and columns"):
+            launch(smaller)
+    with pytest.raises(BackendUnsupported, match="16-byte-aligned D base"):
+        launch(torch.empty(out.numel() + 4, dtype=dtype)[4:].view(out.shape))
+    with pytest.raises(BackendUnsupported, match="rows that overlap"):
+        launch(torch.empty((1, 352), dtype=dtype).expand(640, 352))
     assert "lhs_rank3_grouped_nt" not in ab
     assert "B.layout.stride[2]" not in source
     assert "init_tensormap_from_atom(tma_atom_a" not in source

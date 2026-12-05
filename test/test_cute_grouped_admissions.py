@@ -84,6 +84,11 @@ was. The destination of such a bind is not judged where its worklist is
 compiled either (a refusal there would refuse the default that the bind
 keeps): the launcher refuses a destination that no descriptor of the
 worklist addresses at each launch, as it did.
+
+``PLACED`` is the row of a bind that is not disqualified but takes the
+admissions another way: its rows are placed by the lanes into two
+destinations, which the M,N worklist with the placed store does and no other
+admission.
 """
 
 from __future__ import annotations
@@ -784,6 +789,51 @@ def _external_selected_view(
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _placed(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: torch.Tensor,
+    routes: torch.Tensor,
+    owners: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The masked device-offset worklist whose rows the lanes place: row
+    ``m`` of group ``g`` goes to the slot ``routes[g, m]`` names in ``first``
+    or in ``second``, where ``owners`` names that row for the slot."""
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [weights.size(0), a.size(0), weights.size(1)], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - start
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(a.size(1), block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        value = acc.to(first.dtype)
+        code = hl.load(routes, [group, row_tile.index], extra_mask=valid)
+        slots = first.size(0)
+        offset = code % slots
+        tag = group * routes.size(1) + row_tile.index
+        for peer in hl.static_range(2):
+            destination = first if peer == 0 else second
+            belongs = (code // slots == peer) & (owners[peer, offset] == tag)
+            hl.store(
+                destination,
+                [offset, column_tile],
+                value,
+                extra_mask=(valid & belongs)[:, None],
+            )
+    return first, second
+
+
 def _tensor(
     *shape: int, off: bool = False, dtype: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
@@ -826,6 +876,21 @@ def _host_operands(
         _tensor(4 * 128, REDUCTION),
         _tensor(GROUPS, columns, REDUCTION),
         rows.to(torch.int32),
+    )
+
+
+def _placed_operands() -> tuple[torch.Tensor, ...]:
+    """Four groups in 256 packed rows (whole 256-row tiles), a route for each
+    row of a group and two destinations of 320 slots with their owners."""
+    slots = 320
+    return (
+        _tensor(256, REDUCTION),
+        _tensor(GROUPS, COLUMNS, REDUCTION),
+        torch.tensor([0, 0, 1, 77, 193]),
+        torch.empty((GROUPS, 256), dtype=torch.int32),
+        torch.empty((2, slots), dtype=torch.int32),
+        _tensor(slots, COLUMNS),
+        _tensor(slots, COLUMNS),
     )
 
 
@@ -995,6 +1060,13 @@ BINDS: dict[
         lambda: (*_host_operands(), _tensor(4 * 128 * COLUMNS), 1),
         {},
     ),
+    # (32-bit row indices, whatever ``HELION_INDEX_DTYPE`` says: no kernel is
+    # placed under 64-bit ones)
+    "rows the lanes place": (
+        _placed,
+        _placed_operands,
+        {"index_dtype": torch.int32},
+    ),
 }
 
 _PAIR: dict[str, object] = {
@@ -1070,7 +1142,13 @@ REFUSALS: dict[str, tuple[type[Exception] | tuple[type[Exception], ...], str]] =
     "pure": (BackendUnsupported, "full-allocation physical A requires"),
     "shift": (InvalidConfig, "tcgen05_grouped_d_shift=True requires"),
     "one": (BackendUnsupported, "one-CTA device worklists require"),
-    "residue": (BackendUnsupported, r"address out: base address residue 2 B \(a T"),
+    # (in a bind that is held the refusal says what the rows of a device
+    # worklist need; a bind that is not held keeps the text it had)
+    "residue": (BackendUnsupported, r"address out: base address residue 2 B \(each"),
+    "residue, not held": (
+        BackendUnsupported,
+        r"address out: base address residue 2 B \(a T",
+    ),
     "columns": (BackendUnsupported, r"stride\(1\)=8 \(columns that are not"),
     "along M": (
         BackendUnsupported,
@@ -1090,6 +1168,7 @@ REFUSALS: dict[str, tuple[type[Exception] | tuple[type[Exception], ...], str]] =
         (BackendUnsupported, InvalidConfig),
         "not proven to lie within the reach of its row indices",
     ),
+    "placed": (BackendUnsupported, "placed worklist rows need the M,N-oriented"),
 }
 _DEVICE = (
     "pair",
@@ -1347,6 +1426,24 @@ TABLE: dict[str, tuple[str, ...]] = {
     "host worklist, FP32 output": ("fixed", "fixed"),
     "host worklist, A off a boundary": ("operand", "operand"),
 }
+
+
+# The bind whose rows the lanes place: the cell of each admission of
+# ``_DEVICE``. ``offered``: its default and every seed carry the admission and
+# store the placed rows. ``explicit``: a config a caller names stores them
+# too; nothing offers it. The others are refusals.
+PLACED = (
+    "placed",
+    "placed",
+    "retire",
+    "offered",
+    "shift",
+    "explicit",
+    "one",
+    "pure",
+)
+# What the code of a worklist with the placed store holds.
+PLACED_STORE = "_helion_tc_place"
 
 
 def _carries(admission: str, values: dict[str, object]) -> bool:
@@ -2521,7 +2618,9 @@ def test_output_off_a_boundary_under_64_bit_row_indices_keeps_the_plan_it_had(
         return (*_wide_operands(), _tensor(256, COLUMNS, off=True))
 
     _assert_keeps_the_plan_it_had(
-        (_into, arguments, _WIDE, REFUSALS["residue"][1]), model, torch.int64
+        (_into, arguments, _WIDE, REFUSALS["residue, not held"][1]),
+        model,
+        torch.int64,
     )
     with _model(model):
         twin = _bind(_into, arguments, {}, model)
@@ -2861,3 +2960,66 @@ def test_worklist_with_a_spare_tensor_out_of_reach_keeps_its_list(
         assert led != listed and len(led) == len(listed)
         assert all(seed in listed for seed in led)
         assert m_n(near)[: len(led)] == led
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_rows_that_overlap_under_64_bit_row_indices_are_judged_at_the_launch(
+    model: str,
+) -> None:
+    """Rows of the caller's output 16 bytes apart, which overlap. Under
+    32-bit row indices the bind is held, and a device worklist's rows are
+    judged where it is bound and where a config is compiled: the bind has no
+    worklist seed, and the worklist given explicitly is refused by name.
+    Under 64-bit ones the bind is not held and that judgment is not made:
+    it keeps the plan it had, and its default, the same worklist, compiles
+    as it did (the launcher refuses the destination at each launch)."""
+
+    def arguments() -> tuple[object, ...]:
+        return (*_wide_operands(), _spread((256, COLUMNS), (8, 1)))
+
+    _assert_keeps_the_plan_it_had((_into, arguments, _WIDE, None), model, torch.int64)
+    with _model(model):
+        named = _bind(_into, arguments, _WIDE, model).config_spec.default_config()
+        twin = _bind(_into, arguments, {"index_dtype": torch.int32}, model)
+        spec = twin.config_spec
+        assert twin.env.index_dtype is torch.int32
+        assert spec.tcgen05.grouped_worklist_index_reach_proven
+        assert not spec.compiler_seed_configs
+        with pytest.raises(
+            BackendUnsupported,
+            match=r"cannot address out: stride\(0\)=8 \(rows overlap\) ",
+        ):
+            twin.to_code(spec.normalized_config(named))
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_placed_rows_take_the_mn_worklist_with_immutable_a(model: str) -> None:
+    """A bind whose rows the lanes place into two destinations is offered one
+    admission, the M,N worklist with immutable A: its default and every seed
+    carry it, and it stores the placed rows. A plain M,N config a caller
+    names stores them too. Every other admission is refused by name: the
+    N,M worklists (the pair, the deep ring, the one-CTA worklist, immutable
+    A) where they are compiled, ``retire_idle`` and the D shift when they
+    are normalized. Its tiles are whole 256-row tiles, so it has no reopened
+    128-row pair."""
+    with _model(model):
+        bound = _bound("rows the lanes place", model)
+        spec = bound.config_spec
+        state = spec.tcgen05
+        assert state.grouped_row_placement
+        assert not state.grouped_offset_m_pair_reopened
+        assert not state.grouped_retire_idle_supported
+        assert not state.grouped_guarded_d_shift_supported
+        offers = (spec.default_config(), *spec.compiler_seed_configs)
+        assert len(offers) > 1
+        assert all(_carries("M,N immutable A", config.config) for config in offers)
+        assert PLACED_STORE in bound.to_code(spec.default_config())
+        for admission, cell in zip(_DEVICE, PLACED, strict=True):
+            config = helion.Config.from_dict(dict(ADMISSIONS[admission]))
+            if cell in ("offered", "explicit"):
+                code = bound.to_code(spec.normalized_config(config))
+                assert _is_worklist(code) and PLACED_STORE in code, admission
+                continue
+            error, pattern = REFUSALS[cell]
+            with pytest.raises(error, match=pattern):
+                bound.to_code(spec.normalized_config(config))

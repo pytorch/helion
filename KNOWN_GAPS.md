@@ -426,6 +426,12 @@ these labelled lines.
   If the compiler cannot identify the emitted scalar phase, it rejects
   the staged configuration. Other indexed reads do not gain this guard. See
   `test/test_cute_staged_indexed_rows.py::test_fixed_rows_replay_signed_inputs_and_negative_bank_indices`.
+  A CuTe grouped worklist whose rows are placed through a table
+  (`grouped_row_placement`) does not read in front of its packed operand: a
+  row of a group that lies ahead of the operand, which the same kernel's
+  generic lowering gathers from the memory in front of the tensor and
+  reference mode's masked load reads as zeros, is neither read nor stored;
+  a row behind the operand is zeros, as the generic lowering has it.
 
   ```python
   for tile in hl.tile(out.size(0)):
@@ -443,7 +449,9 @@ these labelled lines.
   load and store of every backend, whose generated code and timing change.
 - Pinned by: reference mode's side only (no test holds the compiled store),
   in
-  `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`.
+  `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`;
+  the placed worklist's rows in
+  `test/test_cute_grouped_row_placement.py::test_placed_rows_are_the_rows_of_the_source`.
 
 ## cute-grouped-launch-reads-offsets-of-another-integer-type
 
@@ -468,10 +476,11 @@ these labelled lines.
   bound layout of every read; and
   a worklist whose plan names the type of its layout
   (`device_layout_dtype`), whose launch on a layout of any other type is
-  refused by name: an N,M ring past seven stages, a row tile above 128
-  rows on a buffer whose row tile the worklist heuristic reopened, and an
-  M,N worklist of a held bind with static shapes whose worklist owns its
-  root loop and has no fresh-output proof
+  refused by name: a worklist whose rows are placed through a table
+  (`grouped_row_placement`), an N,M ring past seven stages, a row tile
+  above 128 rows on a buffer whose row tile the worklist heuristic
+  reopened, and an M,N worklist of a held bind with static shapes whose
+  worklist owns its root loop and has no fresh-output proof
   (`cute_mma._worklist_names_layout_type`). A worklist on the 64-row
   source tile does not reach it either: its launch takes an int32 layout
   alone ("source64 device offsets require the proved Int32 layout
@@ -5053,7 +5062,12 @@ these labelled lines.
     compares. The two tables of external
     direct pointers are not among them: the launcher holds them to int64
     and int32 on every such launch
-    (`_tcgen05_grouped_external_direct_metadata_args`);
+    (`_tcgen05_grouped_external_direct_metadata_args`). Nor are the two
+    destinations and the two tables of a grouped worklist that places its
+    rows, which stores without an output descriptor: the launcher holds
+    both destinations to the element type the kernel was compiled for
+    and both tables to int32 on every such launch
+    (`_validate_tcgen05_grouped_placed_rows`);
   - of an attention kernel whose plan is compared, every tensor but the
     ones that the comparison reads. It reads the query, keys, values and
     output; of a forward kernel also, where its plan names them, a bias,
@@ -5068,12 +5082,18 @@ these labelled lines.
     rendered), a floating-point tensor that a gate reads (by reading the
     gated writer, a gate loads floating-point elements as well as
     integer ones), and the auxiliary buffers of a flex kernel;
-  - the tensors of the kernels of eight other plan kinds, of the 26 in
-    the registry of host wrapper emitters (`HOST_WRAPPER_EMITTERS`)
-    when this entry was written (the SM120 block-scaled and attention
-    lowerings have since added two kinds, which this entry does not
-    cover). Their plans name tensors and no type, or no tensor. Each
-    kind, with
+  - the tensors of the kernels of ten other plan kinds: eight of the 26
+    in the registry of host wrapper emitters (`HOST_WRAPPER_EMITTERS`)
+    when this entry was written, and the two that the SM120
+    block-scaled and attention lowerings have added since,
+    `block_scaled_warp_mma_sm120` and `nvfp4_attention_sm120`. Those two
+    are in none of the kind sets whose tensors a launch compares
+    (`TCGEN05_OPERAND_PLAN_KINDS`, `ATTENTION_PLAN_KINDS` and
+    `ATTENTION_BACKWARD_PLAN_KINDS` of
+    `helion/runtime/cute/launch_descriptor.py`), so the gap reaches
+    their tensors by the code; no kernel of either was rendered for
+    this entry. The plans of the eight name tensors and no type, or no
+    tensor. Each of the eight, with
     the function under `helion/_compiler/cute/` that writes its plan,
     and among the tensors that the plan names:
     - the two operands and the output: `helion_warp_mma_gemm`
@@ -5165,7 +5185,12 @@ these labelled lines.
     are compared by the operand and output plans beside them, where a
     kernel has those (the split-K kernel that was rendered has an
     operand plan and no output descriptor: its output is of the first
-    form above). The split-K plan names no tensor, and of the integer
+    form above). One grouped plan does name a type: that of a worklist
+    which places its rows records the element type of its two
+    destinations (`row_placement_dtype`, or `borrowed_d_dtype` behind the
+    launch guard), and the launcher compares both destinations with it
+    (`_validate_tcgen05_grouped_placed_rows`), as the Area says. The
+    split-K plan names no tensor, and of the integer
     tensors that a grouped plan names, the layout and the sizes are in
     the list of the Area. And the recurrences (`chunk_prepare_tma`,
     `chunk_recurrence_sm100`, `chunk_recurrence_warp_dv4`,
