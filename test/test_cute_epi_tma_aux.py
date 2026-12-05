@@ -238,13 +238,19 @@ def test_one_cta_render_prefetches_before_the_accumulator_wait() -> None:
     )
     refill = epilogue.index("if _tcgen05_subtile + 2 < tcgen05_subtile_count:")
     assert prefetch < acc_wait < consumer < release < refill
-    # Warp 0 issues both rings' loads of the same subtile into one stage.
+    # Warp 0 issues both rings' loads of the same subtile into one stage:
+    # the prefetch, the refill one ring ahead and, on the static persistent
+    # walk, the last refills' load of the next tile's first subtiles.
     assert (
         epilogue.count(
             "tcgen05_aux_pipeline.producer_acquire(tcgen05_aux_pipeline_producer_state)"
         )
-        == 2
+        == 3
     )
+    assert (
+        "tcgen05_aux_next_tma_gmem_part_1[None, cutlass.Int32(_tcgen05_subtile "
+        "+ min(2, tcgen05_subtile_count) - tcgen05_subtile_count)]"
+    ) in epilogue
     assert (
         "tcgen05_aux_tma_gmem_part_1[None, cutlass.Int32(_tcgen05_subtile + 2)]"
         in epilogue

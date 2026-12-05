@@ -14692,6 +14692,52 @@ class TestCuteBackend(TestCase):
                 rtol=1e-2,
             )
 
+    def test_matmul_mma_tcgen05_epi_tma_ring_runs_across_tiles(self) -> None:
+        # The epilogue-issued ring on the static persistent walk: each tile's
+        # last refills load the next tile's first stages, and that tile skips
+        # its prefetch. 192 pair tiles over the GPU's pairs (two or three per
+        # CTA pair) with swizzle 2, which pads the three N tiles to four: a
+        # padding slot is no next tile, so the tile after it prefetches its own
+        # stages (issued for the padding slot instead, they would stage another
+        # tile's residual under it). The bias row beside the residual splits
+        # each priced stage into two (128, 32) ones.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 16384, 768, 512
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        bias = torch.randn(n, device=DEVICE, dtype=torch.bfloat16)
+        residual = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        expected = a.float() @ b.float() + bias.float() + residual.float()
+        for block_n, ab_stages, aux_stages, ring in (
+            (256, 5, None, "num_stages=4,"),
+            # two (128, 32) subtiles per CTA on three stages: every refill
+            # streams the next tile's subtile
+            (64, 4, 3, "num_stages=3,"),
+        ):
+            with self.subTest(block_n=block_n):
+                out = torch.empty_like(residual)
+                code, _ = code_and_output(
+                    bias_residual_mm_into,
+                    (a, b, bias, residual, out),
+                    block_sizes=[256, block_n, 64],
+                    tcgen05_cluster_m=2,
+                    pid_type="persistent_blocked",
+                    tcgen05_persistence_model="static_persistent",
+                    tcgen05_ab_stages=ab_stages,
+                    tcgen05_c_stages=2,
+                    tcgen05_l2_swizzle_size=2,
+                    tcgen05_aux_load_mode="epi_tma",
+                    **(
+                        {} if aux_stages is None else {"tcgen05_aux_stages": aux_stages}
+                    ),
+                )
+                self.assertIn("_aux_lookahead_sched = ", code)
+                self.assertIn(f"PipelineTmaAsync.create({ring}", code)
+                torch.testing.assert_close(out.float(), expected, atol=0.125, rtol=1e-2)
+
     def test_matmul_mma_tcgen05_bf16_hoisted_residual_m_major_store(self) -> None:
         # The whole-fragment hoist of an exact-shape residual under an
         # M-major 16-bit store: four rows per thread, so the hoisted slice is

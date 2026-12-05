@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from ...program_id import PidDivisionExprs
     from ..cute_mma import _Tcgen05SchedPipelinePlan
     from ..device_state import CuteTcgen05MatmulPlan
+    from ..device_state import Tcgen05EpiAuxLookahead
     from ..device_state import Tcgen05EpiRowPrefetch
 
 
@@ -2931,6 +2932,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         assert not row_prefetches or family is SchedulerFamily.STATIC, (
             "the staged-row lookahead needs the static role-local scheduler"
         )
+        aux_lookahead = (
+            device_function.cute_state.tcgen05.epi_aux_lookahead
+            if role_block.role_predicate == self._tcgen05_epi_role_predicate()
+            else None
+        )
+        assert aux_lookahead is None or family is SchedulerFamily.STATIC, (
+            "the epilogue-issued aux ring's lookahead needs the static "
+            "role-local scheduler"
+        )
         if family.uses_worklist:
             return self._build_grouped_worklist_nm_role_local_while(
                 device_function,
@@ -3121,6 +3131,26 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # Consumed: the copies exist once, and a loop built any other way
             # leaves them behind for the check after the role loops.
             device_function.cute_state.tcgen05.epi_row_prefetches = []
+        if aux_lookahead is not None:
+            plan = self._tcgen05_plan()
+            assert plan is not None and not plan.one_shot_role_scheduler
+            aux_prelude, aux_per_tile = self._tcgen05_aux_lookahead_stmts(
+                device_function,
+                aux_lookahead,
+                sched_params_var=sched_params_var,
+                scheduler_var_prefix=scheduler_var_prefix,
+                dependency_stmts=dependency_stmts or [],
+                linear_pid_expr_for=linear_pid_expr_for,
+            )
+            prelude.extend(aux_prelude)
+            lookahead_per_tile = [*aux_per_tile, *lookahead_per_tile]
+            # Behind the tile's body (logical tiles only): the next tile's
+            # first ring stages are in flight when it is a logical tile.
+            per_tile_body.append(
+                statement_from_string(f"{aux_lookahead.issued} = {aux_lookahead.valid}")
+            )
+            # Consumed, as the staged rows are.
+            device_function.cute_state.tcgen05.epi_aux_lookahead = None
         last_tile_next_work = (
             device_function.cute_state.tcgen05.epi_last_tile_next_work
             if role_block.role_predicate == self._tcgen05_epi_role_predicate()
@@ -3307,6 +3337,88 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         per_tile = [
             statement_from_string(f"{work} = {sched}.get_current_work()"),
             *step("row_lookahead"),
+        ]
+        return prelude, per_tile
+
+    def _tcgen05_aux_lookahead_stmts(
+        self,
+        device_function: DeviceFunction,
+        lookahead: Tcgen05EpiAuxLookahead,
+        *,
+        sched_params_var: str,
+        scheduler_var_prefix: str,
+        dependency_stmts: list[ast.stmt],
+        linear_pid_expr_for: Callable[[str], str],
+    ) -> tuple[list[ast.stmt], list[ast.stmt]]:
+        """Name the next tile's partitions of the epilogue-issued aux ring.
+
+        A second scheduler walks one step ahead of the role's own (as the
+        staged-row lookahead does); the next tile's coordinates come from a
+        renamed copy of the part of the PID decomposition the partitions
+        read. Generated for the epilogue role of bf16 16384x768x768 + bias +
+        residual on 256x256 pairs (``la`` abbreviates
+        ``<scheduler_var_prefix>_aux_lookahead``)::
+
+            la_sched = cutlass.utils.StaticPersistentTileScheduler.create(...)
+            la_sched.advance_to_next_work()
+            tcgen05_aux_next_issued = cutlass.Boolean(False)
+            while <role work tile>.is_valid_tile:
+                la_work = la_sched.get_current_work()
+                tcgen05_aux_next_valid = la_work.is_valid_tile
+                virtual_pid_aux_lookahead = <la_work's linear pid>
+                ...  # pid_0 / tile_offset_0 / ... of that tile, renamed
+                ...  # its TMA partitions (``Tcgen05EpiAuxLookahead.bind``)
+                la_sched.advance_to_next_work()
+                ...  # this tile; its last refills issue the next tile's
+                ...  # first stages when tcgen05_aux_next_valid
+                tcgen05_aux_next_issued = tcgen05_aux_next_valid
+
+        The next work tile counts only when the role will run it: a padding
+        slot of the scheduler is no logical tile, so the tile after it
+        prefetches its own stages. The partitions are computed for an
+        invalid next tile too (pointer arithmetic, no access); nothing is
+        issued from them then.
+        """
+        sched = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_sched")
+        work = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_work")
+        selected = self._role_local_dependency_stmts(
+            dependency_stmts,
+            [statement_from_string(coordinate) for coordinate in lookahead.coordinates],
+        )
+        mapping = {
+            self.virtual_pid_var: device_function.new_var(
+                f"{self.virtual_pid_var}_aux_lookahead"
+            )
+        }
+        for stmt in selected:
+            mapping.update(
+                {
+                    name: device_function.new_var(f"{name}_aux_lookahead")
+                    for name in _stmt_name_uses(stmt)[1]
+                }
+            )
+
+        def translate(expr: str) -> str:
+            return ast.unparse(ast_rename(ast.parse(expr, mode="eval"), mapping))
+
+        padding = self._tcgen05_work_tile_padding_predicate(work)
+        logical = f"{work}.is_valid_tile" + (f" and ({padding})" if padding else "")
+        prelude = [
+            statement_from_string(
+                f"{sched} = {StaticSchedulerHandle.static_create_expr(sched_params_var)}"
+            ),
+            statement_from_string(f"{sched}.advance_to_next_work()"),
+            statement_from_string(f"{lookahead.issued} = cutlass.Boolean(False)"),
+        ]
+        per_tile = [
+            statement_from_string(f"{work} = {sched}.get_current_work()"),
+            statement_from_string(f"{lookahead.valid} = {logical}"),
+            statement_from_string(
+                f"{mapping[self.virtual_pid_var]} = {linear_pid_expr_for(work)}"
+            ),
+            *(ast_rename(_clone_stmt(stmt), mapping) for stmt in selected),
+            *ast.parse(lookahead.bind(translate)).body,
+            statement_from_string(f"{sched}.advance_to_next_work()"),
         ]
         return prelude, per_tile
 
@@ -6500,6 +6612,10 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # for the copies, so one left behind would read stale rows.
         assert not cute_state.tcgen05.epi_row_prefetches, (
             "a staged-row lookahead was not rendered by the epilogue role loop"
+        )
+        assert cute_state.tcgen05.epi_aux_lookahead is None, (
+            "the epilogue-issued aux ring's lookahead was not rendered by the "
+            "epilogue role loop"
         )
         assert not cute_state.tcgen05.epi_last_tile_next_work, (
             "the last-tile staging's lookahead was not rendered by the epilogue role loop"

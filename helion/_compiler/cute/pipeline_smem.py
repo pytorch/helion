@@ -387,6 +387,71 @@ def analyze_pipeline_smem_facts(
     )
 
 
+def tcgen05_priced_epilogue_tile(
+    *, bm: int, bn: int, output_dtype_bytes: int, output_column_major: bool
+) -> tuple[int, int]:
+    """The epilogue subtile ``pipeline_smem_bytes`` prices a staged aux ring
+    stage at: CuTe's with-source tile of the paired pipeline (the 128-row
+    instruction's 64-row, N-permuted per-CTA tile, else the 256-row pair's
+    128 rows), in the destination's own row- or column-major layout. The
+    epilogue-issued ring (``cute_mma``) splits each priced stage into the
+    plan's narrower subtile (``tcgen05_epi_tma_ring_split``)."""
+    from cutlass.utils.blackwell_helpers import compute_epilogue_tile_size
+
+    two_cta_m128 = bm == 128
+    output_width = output_dtype_bytes * 8
+    epi_m, epi_n = compute_epilogue_tile_size(
+        bm // 2 if two_cta_m128 else min(bm, 256),
+        bn,
+        two_cta_m128,
+        output_width,
+        None if two_cta_m128 else output_width,
+        d_is_m_major=output_column_major,
+        c_is_m_major=output_column_major,
+    )
+    return epi_m, epi_n
+
+
+def tcgen05_epi_tma_ring_split(
+    priced_tile: tuple[int, int], plan_tile: tuple[int, int] | None
+) -> int:
+    """Stages of the plan's epilogue subtile per priced aux ring stage.
+
+    ``pipeline_smem_bytes`` prices a staged ring of ``tcgen05_aux_stages``
+    stages at the with-source tile (``tcgen05_priced_epilogue_tile``). A plan
+    that takes a narrower explicit subtile of the same rows (the
+    ``(128, 32)`` subtile of a 16-bit epilogue with two or more auxiliary
+    operands, ``cute_mma``'s ``tcgen05_multi_aux_subtile``) keeps those bytes
+    in flight by splitting each priced stage into ``priced_n // plan_n``
+    stages of its own subtile: bf16 16384x768x768 + bias + residual on the
+    256x256 pair, two priced (128, 64) stages, a four-stage (128, 32) ring::
+
+        tcgen05_aux_smem_layout_0 = (
+            cutlass.utils.blackwell_helpers.make_smem_layout_epi(
+                cutlass.BFloat16,
+                cutlass.utils.layout.LayoutEnum.ROW_MAJOR,
+                tcgen05_epi_tile,
+                4,
+            )
+        )
+
+    Its two-stage ring holds half the bytes, and each of the tile's eight
+    subtiles then waits for its own refill (22.80 against 22.19 us burst on
+    a GB300). The split adds one full/empty barrier pair (16 B) per extra
+    stage beyond the priced ones; the same plan's C ring, priced at the
+    with-source tile too, is at least one narrow subtile per C stage
+    (8 KiB at bf16) larger than what it allocates, which covers them. One
+    where the plan keeps the priced tile, or a tile of other rows.
+    """
+    if plan_tile is None:
+        return 1
+    priced_m, priced_n = priced_tile
+    plan_m, plan_n = plan_tile
+    if plan_m != priced_m or plan_n >= priced_n or priced_n % plan_n:
+        return 1
+    return priced_n // plan_n
+
+
 def pipeline_smem_bytes(
     facts: Tcgen05PipelineSmemFacts,
     *,
@@ -435,8 +500,6 @@ def pipeline_smem_bytes(
 
         tcgen05_msub_smem_a = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(sA_layout.outer), alignment=128)
     """
-    from cutlass.utils.blackwell_helpers import compute_epilogue_tile_size
-
     # Non-power-of-two N widths are the aligned-N family's physical tiles.
     assert bn in (64, 128, 256) or (bn % 16 == 0 and 64 < bn < 256)
     assert bm in (128, 256, 512) and bk in (64, 128, 256)
@@ -445,15 +508,11 @@ def pipeline_smem_bytes(
     assert ab_stages > 0 and c_stages in (2, 4) and acc_stages in (1, 2)
     assert epi_warp_groups >= 1
     two_cta_m128 = bm == 128
-    output_width = facts.output_dtype_bytes * 8
-    epi_m, epi_n = compute_epilogue_tile_size(
-        bm // 2 if two_cta_m128 else min(bm, 256),
-        bn,
-        two_cta_m128,
-        output_width,
-        None if two_cta_m128 else output_width,
-        d_is_m_major=facts.output_column_major,
-        c_is_m_major=facts.output_column_major,
+    epi_m, epi_n = tcgen05_priced_epilogue_tile(
+        bm=bm,
+        bn=bn,
+        output_dtype_bytes=facts.output_dtype_bytes,
+        output_column_major=facts.output_column_major,
     )
     c_tile_m, c_tile_n = epi_m, epi_n
     if epi_subtile_n is not None and not two_cta_m128:
