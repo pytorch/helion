@@ -37,6 +37,7 @@ import sympy
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.node import Node
+from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
 from ...runtime.cute.arg_signature import tensor_map_describes
@@ -45,6 +46,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..compile_environment import _symint_expr
+from ..compile_environment import _to_sympy
 from ..dtype_utils import cast_ast
 from ..fx_load_trace import TRACE_THROUGH_TARGETS
 from ..fx_load_trace import trace_to_load_tensor
@@ -282,6 +284,7 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from ...autotuner.config_spec import MatmulFact
     from ...runtime.config import Config
+    from ..ast_extension import ExtendedAST
     from ..aten_lowering import LoweringContext
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
@@ -647,6 +650,13 @@ class _Rank3RhsGroupedProof:
     worklist_lhs: _Rank3RhsWorklistLhsInfo | None
     worklist_store: _Rank3RhsWorklistStoreInfo | None
     packed_split: _Rank3RhsPackedSplitInfo | None = None
+    # Whether a grouped schedule, which replaces the root's traversal with
+    # its own, runs the work the kernel's loops spell.  The worklist forms
+    # have no other tcgen05 lowering, so their conditions decline the proof;
+    # a per-row layout kernel that fails this
+    # (``_per_row_layout_root_covers_operands``) keeps the pipeline over its
+    # root's own tiles.
+    grouped_schedule_runs_root: bool = True
 
     @property
     def is_worklist(self) -> bool:
@@ -2390,6 +2400,8 @@ def _rank3_rhs_segment_lhs_info(
     lhs_info: _MmaOperandInfo,
     rhs_info: _MmaOperandInfo,
     *,
+    device_ir: DeviceIR,
+    mma: Node,
     segment_block_id: int,
     m_block_id: int,
     k_block_id: int,
@@ -2406,6 +2418,37 @@ def _rank3_rhs_segment_lhs_info(
     ) or canonical_block_id(segment_group.segment_block_id) in (
         canonical_block_id(m_block_id),
         canonical_block_id(k_block_id),
+    ):
+        return None
+    rhs_n_block_id = rhs_info.rhs_n_block_id
+    if (
+        lhs_info.source_fake.ndim != 2
+        or rhs_n_block_id is None
+        # The worklist runs every record of the metadata, every row a record
+        # names, over all the weights' columns and the whole reduction
+        # extent.  The launch holds a record inside the activations' rows
+        # (``validate_tcgen05_grouped_worklist_rows``), so a root M range
+        # that reaches them covers every row of a record.  The idiom's
+        # earlier spelling, one tile of the M block's largest size, keeps
+        # its worklist (``_grouped_root_runs_one_named_tile``).
+        or not _grouped_root_extent_is(
+            env, device_ir, segment_block_id, segment_group.metadata_tensor.shape[0]
+        )
+        or not (
+            _grouped_root_extent_covers(
+                env, device_ir, m_block_id, lhs_info.source_fake.shape[0]
+            )
+            or _grouped_root_runs_one_named_tile(env, device_ir, m_block_id)
+        )
+        or not _grouped_root_extent_is(
+            env, device_ir, rhs_n_block_id, rhs_info.matrix_cols
+        )
+        # Dynamic operands carry distinct K symbols, and a kernel names its
+        # reduction by either: that the two agree is the host's guard, as
+        # for the search gate.
+        or not _grouped_reduction_extent_is(
+            cg, mma, lhs_info.source_fake.shape[1], rhs_info.matrix_rows
+        )
     ):
         return None
     lhs_scaffold = _rank3_rhs_lhs_scaffold(
@@ -4133,6 +4176,378 @@ def _analyze_mma_operands(
     return _MmaOperandAnalysis(lhs=lhs, rhs=rhs)
 
 
+def _grouped_root_starts_at_zero(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    root_block_ids: Collection[int | None],
+) -> bool:
+    """Whether the root loop over ``root_block_ids`` starts at the literal 0
+    in unit steps.
+
+    The grouped schedules behind the search gate and
+    ``_analyze_rank3_rhs_grouped_mma`` replace the root's traversal with
+    their own, which numbers the groups, each group's rows and the columns
+    from zero and never adds the root's begin.  On a root that starts
+    elsewhere they would run work the source leaves out:
+    ``hl.tile([0, 1, 0], [groups, rows + 1, n])`` never reaches row 0 of a
+    group.  Such a kernel keeps the traversal its source spells.  (The flat
+    grouped template is not behind this proof: ``prove_flat_grouped_rna``
+    takes a root only over the weights' whole group extent.)
+
+    The origin read is the root loop's own (``TaskAxis.canonical_origin``).
+    ``DeviceIR.noncanonical_task_origin_block_ids`` also names the loops
+    inside the root, and such a loop may run over a root axis's registered
+    block: a begin of its own says nothing about where the root starts.
+    """
+    canonical = env.canonical_block_id
+    wanted = {
+        canonical(block_id) for block_id in root_block_ids if block_id is not None
+    }
+    return all(
+        axis.canonical_origin
+        for family in device_ir.task_families
+        # Registered sizes may alias the ids of a root's axes.
+        if wanted & {canonical(axis.block_id) for axis in family.axes}
+        for axis in family.axes
+    )
+
+
+def _grouped_root_end(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> int | torch.SymInt | None:
+    """The end the kernel's one root loop spells for its axis over
+    ``block_id``.
+
+    The root starts at zero (``_grouped_root_starts_at_zero``), so its extent
+    on an axis is the end its ``hl.tile`` call spells.
+    ``BlockSizeInfo.size`` is not the loop's own: every loop over a block
+    registered with ``hl.register_block_size`` shares it, and it holds
+    nothing once a second loop runs the block over another extent.
+
+    An end that the source spells by an integer of a module is a symbol:
+    the checks read it as it is and as that integer (``_end_readings``).
+    """
+    if len(device_ir.root_nodes) != 1 or len(device_ir.grid_block_ids) != 1:
+        return None
+    call = device_ir.root_nodes[0].iter
+    if (
+        not isinstance(call, ast.Call)
+        or not call.args
+        or any(isinstance(arg, ast.Starred) for arg in call.args)
+    ):
+        return None
+    # ``hl.tile(end)`` or ``hl.tile(begin, end)``, as the device IR reads
+    # the begin.
+    only_end = len(call.args) == 1 or (
+        isinstance(call.args[1], ast.Constant) and call.args[1].value is None
+    )
+    end_info = cast("ExtendedAST", call.args[0 if only_end else 1])._type_info
+    if end_info is None:
+        return None
+    ends = end_info.proxy()
+    if not isinstance(ends, list | tuple):
+        ends = [ends]
+    root_block_ids = device_ir.grid_block_ids[0]
+    if len(ends) != len(root_block_ids):
+        return None
+    canonical = env.canonical_block_id
+    own = [
+        end
+        for axis, end in zip(root_block_ids, ends, strict=True)
+        if canonical(axis) == canonical(block_id)
+    ]
+    if len(own) != 1 or not isinstance(own[0], int | torch.SymInt):
+        return None
+    return own[0]
+
+
+def _end_readings(
+    env: CompileEnvironment, end: int | torch.SymInt
+) -> tuple[int | torch.SymInt, ...]:
+    """What a check may compare for a loop's ``end``: the end as the trace
+    has it, and behind it, where the source spells it by an integer of a
+    module, that integer.
+
+    The trace has such a global as a symbol of its own, and the
+    environment keeps the value that the trace took for it
+    (``CompileEnvironment.fragment_global_literals``), under the symbol: a
+    local name of the global reads the same, a global of another module
+    reads its own, and so does the copy of the symbol that a loop's node
+    carries.  The symbol comes first: an extent that the same
+    global sizes is equal to it as a symbol, and not as an integer."""
+    if isinstance(end, torch.SymInt):
+        symbol = end._sympy_()
+        constant = next(
+            (
+                value
+                for captured, value in env.fragment_global_literals.values()
+                if isinstance(captured, torch.SymInt) and captured._sympy_() == symbol
+            ),
+            None,
+        )
+        if type(constant) is int:
+            return end, constant
+    return (end,)
+
+
+def _grouped_root_extent_is(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    block_id: int,
+    expected: int | torch.SymInt,
+) -> bool:
+    """Whether the kernel's one root loop runs its axis over ``block_id`` to
+    exactly ``expected`` (``_grouped_root_end``).
+
+    A grouped schedule takes its extents from its operands and its metadata:
+    the root's work, row and column ranges have to be those extents, or the
+    schedule runs work the source leaves out (records behind the root's
+    last, columns behind its N range).
+    """
+    end = _grouped_root_end(env, device_ir, block_id)
+    return end is not None and any(
+        env.known_equal(reading, expected) for reading in _end_readings(env, end)
+    )
+
+
+def _rounds_up(end: sympy.Expr, extent: sympy.Expr) -> bool:
+    """Whether ``end`` spells ``extent`` rounded up to a multiple of a
+    positive constant: ``((extent + d) // c) * c`` with ``d >= c - 1``,
+    which is never less than an integer ``extent``."""
+    if not isinstance(end, sympy.Mul) or len(end.args) != 2:
+        return False
+    factor, quotient = end.args
+    if not isinstance(factor, sympy.Integer):
+        factor, quotient = quotient, factor
+    if (
+        not isinstance(factor, sympy.Integer)
+        or factor <= 0
+        or not isinstance(quotient, FloorDiv)
+        or quotient.args[1] != factor
+    ):
+        return False
+    slack = sympy.Add(quotient.args[0], sympy.Mul(-1, extent))
+    return isinstance(slack, sympy.Integer) and slack >= factor - 1
+
+
+def _grouped_root_extent_covers(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    block_id: int,
+    extent: int | torch.SymInt,
+) -> bool:
+    """Whether the kernel's one root loop runs its axis over ``block_id`` to
+    ``extent`` or behind it (``_grouped_root_end``): the extent itself, a
+    larger constant, or the extent rounded up to a tile
+    (``((rows + 255) // 256) * 256``), which dynamic shapes leave symbolic."""
+    end = _grouped_root_end(env, device_ir, block_id)
+    if end is None:
+        return False
+    extent_expr = _to_sympy(extent)
+    for reading in _end_readings(env, end):
+        end_expr = _to_sympy(reading)
+        if env.known_nonnegative(
+            sympy.Add(end_expr, sympy.Mul(-1, extent_expr))
+        ) or _rounds_up(end_expr, extent_expr):
+            return True
+    return False
+
+
+def _grouped_root_runs_one_named_tile(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> bool:
+    """Whether the kernel's one root loop runs its axis over ``block_id``
+    over one tile of the block's largest size (``_grouped_root_end``): the
+    upper bound its registration records, or its literal size.
+
+    ``hl.register_block_size`` records the size the kernel passes rounded up
+    to a power of two, the largest tile a config may give the block.  So
+    ``hl.register_block_size(256)`` and a 256-row range are one such tile,
+    and so are a registration of any size from 129 to 255 and a 256-row
+    range (192 records 256); a 192-row range on a block that registers 192
+    is not.
+
+    The segment-metadata idiom spelled its root's M range this way, as the
+    source tile a record is split by and not as a bound on a record's rows
+    (KNOWN_GAPS.md, cute-segment-worklist-runs-every-row-of-a-record).
+
+    The range may be spelled by an integer of the kernel's module
+    (``hl.tile([records, TILE_M, n], ...)`` beside
+    ``hl.register_block_size(TILE_M)``): the trace has such a global as a
+    symbol, and the range is the value that the trace took for it, which is
+    what the registration read (``_end_readings``).
+    """
+    end = _grouped_root_end(env, device_ir, block_id)
+    if end is not None:
+        end = _end_readings(env, end)[-1]
+    block_id = env.canonical_block_id(block_id)
+    specs = env.config_spec.block_sizes
+    if block_id in specs.valid_block_ids():
+        bounds = specs.block_id_lookup(block_id).registered_bounds
+        tile = None if bounds is None else bounds[1]
+    else:
+        source = env.block_sizes[block_id].block_size_source
+        tile = source.value if isinstance(source, FixedBlockSizeSource) else None
+    return isinstance(end, int) and isinstance(tile, int) and end == tile
+
+
+def _grouped_reduction_end(
+    cg: GenerateAST, body_node: Node
+) -> int | torch.SymInt | None:
+    """The end of the loop whose body holds ``body_node`` (a grouped
+    contraction or one of its operands), when that loop runs from zero in
+    unit steps, by the bounds of its own ``_for_loop`` node.  The loop's
+    block may be a registered one, as for ``_grouped_root_extent_is``."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from ..device_ir import device_loop_bounds
+
+    reduction = next(
+        (info for info in cg.codegen_graphs if info.graph is body_node.graph), None
+    )
+    if not isinstance(reduction, ForLoopGraphInfo) or len(reduction.block_ids) != 1:
+        return None
+    # The loop's own entry is the first: rolling appends bookkeeping copies
+    # of a graph, which enter the loop again (``control_flow_parent_ids``).
+    parent = next(
+        (
+            node
+            for info in cg.codegen_graphs
+            for node in info.graph.nodes
+            if reduction.graph_id in control_flow_child_graph_ids(node)
+        ),
+        None,
+    )
+    if parent is None or not _is_tracing_for_loop_node(parent):
+        return None
+    bounds = device_loop_bounds(
+        reduction, {reduction.graph_id: parent}, reduction.block_ids[0]
+    )
+    if bounds is None:
+        return None
+    begin, end = bounds
+    if not isinstance(begin, int) or begin != 0:
+        return None
+    return end if isinstance(end, int | torch.SymInt) else None
+
+
+def _grouped_reduction_extent_is(
+    cg: GenerateAST, body_node: Node, *expected: int | torch.SymInt
+) -> bool:
+    """Whether the loop whose body holds ``body_node`` runs from zero to
+    exactly one of ``expected`` (``_grouped_reduction_end``, in either of
+    its readings: ``_end_readings``)."""
+    end = _grouped_reduction_end(cg, body_node)
+    if end is None:
+        return False
+    env = CompileEnvironment.current()
+    return any(
+        env.known_equal(reading, extent)
+        for reading in _end_readings(env, end)
+        for extent in expected
+    )
+
+
+def _per_row_layout_tiles_read_operands(
+    cg: GenerateAST,
+    lhs_info: _MmaOperandInfo,
+    rhs_info: _MmaOperandInfo,
+    *,
+    body_node: Node,
+    m_block_id: int,
+) -> bool:
+    """Whether a tcgen05 pipeline reads what the tiles of a per-row layout
+    kernel read.
+
+    Every tcgen05 lowering of ``weight[layout[tile_m.begin], tile_n, tile_k]``
+    under a two-axis root, the pipeline over the root's own tiles included,
+    stages its operands by the tiles' offsets:
+
+    - the activations' rows of an M tile in their stored order.  Rows read by
+      another subscript (``a[rows - 1 - tile_m.index, tile_k]``) keep the
+      generic lowering.  The tile's own index is the tile: a load beside the
+      tile writes ``a[tile_m.index, tile_k]`` as the tile, and one inside the
+      reduction loop of an index taken ahead of it (``row = tile_m.index``)
+      receives the index through the loop's arguments;
+    - whole K tiles of the operands, staged forward and prefetched against
+      the activations'
+      depth (the pipeline's ``k_total_size``), as for the plain GEMM
+      (``_operand_dim_tiled_by_block``).  The reduction loop has to run from
+      zero to that depth: where it ends before it (half the depth; the depth
+      of shallower weights, ``a`` of 128 columns over weights of 64), the
+      producer stages a K tile behind the loop's end, which no MMA consumes,
+      and the launch never returns.  Weights deeper than the activations
+      are read over the loop's range.  The form is no candidate under
+      dynamic shapes, so the depth is an integer.
+
+    The root's M and N ranges may be shorter than the operands: the pipeline
+    over the root's tiles stores inside the root's extents.
+    """
+    env = CompileEnvironment.current()
+    load_args = lhs_info.load.args
+    subscript = load_args[1] if len(load_args) > 1 else None
+    if (
+        lhs_info.source_fake.ndim != 2
+        or not isinstance(subscript, list | tuple)
+        or len(subscript) != 2
+        or not isinstance(subscript[0], Node)
+        or not isinstance(subscript[1], Node)
+    ):
+        return False
+    # The activations' K subscript is the reduction loop's tile itself, the
+    # weights' where they name one: columns read in another order
+    # (``a[tile_m, k - 1 - tile_k.index]``) are not what the pipeline stages.
+    k_block_id = _rank3_rhs_exact_index_block_id(subscript[1], reduction=None)
+    if k_block_id is None or rhs_info.rhs_k_block_id not in (None, k_block_id):
+        return False
+    return (
+        _rank3_rhs_exact_index_block_id(subscript[0], reduction=False)
+        == env.canonical_block_id(m_block_id)
+        or _is_tile_index_for_block(cg, subscript[0], block_id=m_block_id)
+    ) and _grouped_reduction_extent_is(cg, body_node, lhs_info.source_fake.shape[1])
+
+
+def _per_row_layout_root_covers_operands(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    lhs_info: _MmaOperandInfo,
+    rhs_info: _MmaOperandInfo,
+    *,
+    m_block_id: int,
+) -> bool:
+    """Whether the root of a per-row layout kernel spells the work its
+    grouped schedules run.
+
+    A grouped schedule of ``weight[layout[tile_m.begin], tile_n, tile_k]``
+    under a two-axis root replaces the root's traversal with its own: it
+    takes its rows and columns from the operands and groups every row of the
+    layout at the launch.  So the root has to run over the activations' rows
+    and the weights' columns, and the layout has to have a row for each of
+    the activations' and none behind them (the launch refuses a group behind
+    the last row the program reads).
+
+    The pipeline over the root's own tiles asks none of this
+    (``_per_row_layout_tiles_read_operands``): it runs the tiles the source
+    names and reads the layout at their first rows.
+    """
+    safe_group = rhs_info.rhs_safe_group
+    rhs_n_block_id = rhs_info.rhs_n_block_id
+    if lhs_info.source_fake.ndim != 2 or rhs_n_block_id is None or safe_group is None:
+        return False
+    layout_node = safe_group.group_load.args[0]
+    layout = layout_node.meta.get("val") if isinstance(layout_node, Node) else None
+    rows = lhs_info.source_fake.shape[0]
+    return (
+        isinstance(layout, torch.Tensor)
+        and layout.ndim == 1
+        and env.known_equal(layout.shape[0], rows)
+        and _grouped_root_extent_is(env, device_ir, m_block_id, rows)
+        and _grouped_root_extent_is(
+            env, device_ir, rhs_n_block_id, rhs_info.matrix_cols
+        )
+    )
+
+
 def _analyze_rank3_rhs_grouped_search_operands(
     lhs_node: Node,
     rhs_node: Node,
@@ -4192,6 +4607,8 @@ def _analyze_rank3_rhs_grouped_search_operands(
     if len(device_ir.grid_block_ids) != 1:
         return None
     root_grid_ids = device_ir.grid_block_ids[0]
+    if not _grouped_root_starts_at_zero(env, device_ir, root_grid_ids):
+        return None
     leading_group_block_id = rhs.rhs_grouped_leading_block_id
     segment_block_id = (
         canonical_block_id(leading_group_block_id)
@@ -4215,6 +4632,17 @@ def _analyze_rank3_rhs_grouped_search_operands(
         return None
     m_block_id = m_root_ids[0]
     n_block_id = n_root_ids[0]
+    if (
+        leading_group_block_id is None
+        and rhs.rhs_safe_group is not None
+        and not _per_row_layout_tiles_read_operands(
+            graph_view, lhs, rhs, body_node=rhs_node, m_block_id=m_block_id
+        )
+    ):
+        # A per-row layout kernel whose tiles read other rows or another
+        # depth than a pipeline stages: no candidate, as the proof declines
+        # every lowering for it.
+        return None
 
     k_loop_ids = [
         block_id
@@ -4706,6 +5134,8 @@ def analyze_cute_mma_node(
                     graph_view,
                     operands.lhs,
                     operands.rhs,
+                    device_ir=device_ir,
+                    mma=node,
                     segment_block_id=segment_group.segment_block_id,
                     m_block_id=operands.m_block_id,
                     k_block_id=operands.k_block_id,
@@ -4795,15 +5225,26 @@ def _analyze_rank3_rhs_grouped_mma(
     *,
     axes: _GroupedMmaAxes,
     allow_missing_empty_store: bool = False,
+    device_ir: DeviceIR | None = None,
 ) -> _Rank3RhsGroupedProof | None:
-    """Analyze rank-3 RHS grouped semantics independently of a schedule."""
-    from ..compile_environment import CompileEnvironment
+    """Analyze rank-3 RHS grouped semantics independently of a schedule.
 
+    ``device_ir`` is the IR of a caller that analyzes one before the host
+    function holds it; codegen reads the host function's.
+    """
     # Grouped semantics are recognized only for the rank-2 addmm form emitted
     # by Helion's tiled reduction. Other Aten MMA forms remain supported by the
     # ordinary collective path, but must not enter this analysis through only a
     # subset of the compiler phases.
     if node.target is not torch.ops.aten.addmm.default:
+        return None
+    if device_ir is None:
+        device_ir = HostFunction.current().device_ir
+    if not _grouped_root_starts_at_zero(
+        CompileEnvironment.current(),
+        device_ir,
+        (axes.segment_block_id, axes.m_block_id, axes.n_block_id),
+    ):
         return None
     if not can_codegen_cute_mma_aten(
         node,
@@ -4885,6 +5326,7 @@ def _analyze_rank3_rhs_grouped_mma(
     worklist_lhs = None
     worklist_store = None
     packed_split = None
+    grouped_schedule_runs_root = True
     if rhs_info.rhs_packed_group is not None:
         packed_group = rhs_info.rhs_packed_group
         if axes.segment_block_id is None or canonical_block_id(
@@ -4944,6 +5386,8 @@ def _analyze_rank3_rhs_grouped_mma(
             cg,
             lhs_info,
             rhs_info,
+            device_ir=device_ir,
+            mma=node,
             segment_block_id=axes.segment_block_id,
             m_block_id=axes.m_block_id,
             k_block_id=axes.k_block_id,
@@ -4964,8 +5408,17 @@ def _analyze_rank3_rhs_grouped_mma(
             return None
         layout_tensor = segment_group.metadata_tensor
     else:
-        if axes.segment_block_id is not None or not _is_unmasked_load(lhs_info.load):
+        if (
+            axes.segment_block_id is not None
+            or not _is_unmasked_load(lhs_info.load)
+            or not _per_row_layout_tiles_read_operands(
+                cg, lhs_info, rhs_info, body_node=node, m_block_id=axes.m_block_id
+            )
+        ):
             return None
+        grouped_schedule_runs_root = _per_row_layout_root_covers_operands(
+            env, device_ir, lhs_info, rhs_info, m_block_id=axes.m_block_id
+        )
         if not _rank3_rhs_safe_group_consumed_nodes_exclusive(
             cg,
             rhs_info,
@@ -4991,6 +5444,7 @@ def _analyze_rank3_rhs_grouped_mma(
         worklist_lhs=worklist_lhs,
         worklist_store=worklist_store,
         packed_split=packed_split,
+        grouped_schedule_runs_root=grouped_schedule_runs_root,
     )
 
 
@@ -5002,9 +5456,43 @@ def _rank3_rhs_grouped_schedule_is_legal(
     """Return whether a requested grouped schedule can lower a semantic proof."""
     if grouped_mode is None and proof.requires_explicit_grouped_mode:
         return False
+    if grouped_mode is not None and not proof.grouped_schedule_runs_root:
+        return False
     return not (
         grouped_mode != TCGEN05_GROUPED_MODE_WORKLIST_NM
         and proof.requires_worklist_nm_schedule
+    )
+
+
+def _rank3_rhs_grouped_loops_run_whole_tiles(
+    env: CompileEnvironment,
+    *,
+    m_block_id: int,
+    n_block_id: int,
+    k_block_id: int,
+    blocks: tuple[int, int, int],
+) -> bool:
+    """Whether the root's M and N ranges and the reduction's range are whole
+    tiles of ``blocks``, as the root's thread layout asks.
+
+    A grouped form that is no worklist gets the tcgen05 role launch's thread
+    layout, one warp along M and a role warp a row, only on whole tiles of
+    the loops' own ranges (``_rank3_rhs_grouped_nt_can_use_specialized_mma``).
+    The lowering has to ask the same: on a root over part of whole-tile
+    operands that ends inside a tile, the operands' extents say whole tiles
+    and the root keeps the SIMT layout, whose block (16 threads along M)
+    holds no MMA or TMA role warp, so a role launch on it never returns.
+    """
+    from .analysis.specialized_mma import _cute_rank3_rhs_static_full_tiles
+
+    bm, bn, bk = blocks
+    return _cute_rank3_rhs_static_full_tiles(
+        env,
+        root_grid_ids=(m_block_id, n_block_id),
+        k_block_id=k_block_id,
+        bm=bm,
+        bn=bn,
+        bk=bk,
     )
 
 
@@ -5247,6 +5735,7 @@ def analyze_tcgen05_grouped_worklist(
                     node,
                     axes=axes,
                     allow_missing_empty_store=True,
+                    device_ir=device_ir,
                 )
                 if proof is None or not proof.is_worklist:
                     continue
@@ -5376,6 +5865,7 @@ def _tcgen05_grouped_static_seed_has_proof(
                     cast("GenerateAST", graph_view),
                     node,
                     axes=axes,
+                    device_ir=device_ir,
                 )
                 if proof is None or not _rank3_rhs_grouped_schedule_is_legal(
                     proof,
@@ -6186,6 +6676,13 @@ def prepare_cute_collective_lane_loop_suppression(
                     lhs_fake.shape[0] % bm != 0
                     or rhs_fake.shape[1] % bn != 0
                     or lhs_fake.shape[1] % bk != 0
+                    or not _rank3_rhs_grouped_loops_run_whole_tiles(
+                        env,
+                        m_block_id=m_block_id,
+                        n_block_id=n_block_id,
+                        k_block_id=k_block_id,
+                        blocks=(bm, bn, bk),
+                    )
                 ):
                     continue
                 m_offset_var = grid_state.strategy.offset_var(m_block_id)
@@ -10648,6 +11145,17 @@ def plan_tcgen05_pipeline(
             rhs_rank3_grouped_proof, grouped_mode=grouped_mode
         ):
             return _unsupported_schedule("rank3 grouped semantic proof failed")
+        elif (
+            not rhs_rank3_grouped_proof.is_worklist
+            and not _rank3_rhs_grouped_loops_run_whole_tiles(
+                env,
+                m_block_id=m_block_id,
+                n_block_id=n_block_id,
+                k_block_id=k_block_id,
+                blocks=(bm, bn, bk),
+            )
+        ):
+            return _unsupported_schedule("the root's ranges are not whole tiles")
         lhs_info = rhs_rank3_grouped_proof.lhs
         rhs_info = rhs_rank3_grouped_proof.rhs
         rhs_fake = rhs_info.logical_fake

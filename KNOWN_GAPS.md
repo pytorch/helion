@@ -515,6 +515,87 @@ these labelled lines.
   counters or checking their operands before narrowing.
 - Pinned by: none for the incorrect no-gather result.
 
+## cute-segment-worklist-runs-every-row-of-a-record
+
+- Area: the CuTe tcgen05 segment-metadata worklist (a grouped GEMM whose
+  root runs one work item a record of a metadata table), under a config that
+  names `tcgen05_grouped_mode="worklist_nm"` (or a search that picks it),
+  for a root whose M range is one tile of its M block's largest size: the
+  upper bound the block's registration records, which is the size the
+  kernel passes to `hl.register_block_size` rounded up to a power of two
+  (256 for a registration of any size from 129 to 256), or the block's
+  literal size.
+- What is wrong: the worklist takes a record's row count from the metadata
+  and computes every row the record names, where the source's root stops at
+  its M range. The idiom's earlier spelling is
+  `hl.tile([records.size(0), 256, n], block_size=[1, block_m, block_n])`
+  with `block_m = hl.register_block_size(256)`, its rows masked with
+  `tile_m.index < records[work.begin, 2]` (`_selected_kernel` of
+  `test/test_cute_deepgemm_selected.py`,
+  `benchmarks/cute/deepgemm_selected_path.py`). The source computes at most
+  the first 256 rows of a record, and so does the kernel's default config,
+  which is the generic lowering: for a record of 449 rows the interpreted
+  source (reference mode) writes rows 0 to 255 and leaves the rest as
+  allocated, and the default config's row loop is the root's
+  (`num_blocks_1 = cutlass.Int32((cutlass.Int64(256) + _BLOCK_SIZE_0 - 1)
+  // _BLOCK_SIZE_0)`). The worklist, which renders only under the config
+  that names it, differs from both: the launcher's
+  `validate_tcgen05_grouped_worklist_rows` holds a record inside the
+  activations' rows, not inside the root's range, and accepts a record of
+  449 rows under `source_m_tile=256`. Rows 256 to 448 of that record are
+  stored by the worklist and left alone by the source. In a fresh output
+  they hold what the source leaves uninitialized; the proof also takes a
+  store into a caller's tensor, whose values they replace.
+
+  Every other spelling is held to the rows: the root's M range reaches the
+  activations' rows, or the kernel is no worklist candidate. A range that
+  reaches them is the rows themselves, the rows in whole tiles
+  (`((a.size(0) + 255) // 256) * 256`, which keeps the M block's
+  [128, 256] sizes at every row count) or a constant that static shapes
+  show to be no less. One tile of the block's largest size is the one
+  range inside the rows that still has the worklist. The size is the
+  rounded bound, not the number the kernel wrote: a 256-row range on a
+  block that registers 192 has the worklist, with the gap described
+  above (rows 256 to 448 of a 449-row record), and a 192-row range on
+  that block does not.
+
+  The source's and the default config's rows are read on a CPU on `main`
+  (reference mode; the render); the worklist's are those of the device
+  tests named below.
+- Since: on `main` at `a157afaba` when the entry was added, where a root
+  of any M range has the worklist.
+- Why deferred: what is left is to refuse the one-tile spelling, and
+  every kernel of the idiom spells it: ten in the repository (in
+  `test/test_autotuner_heuristics.py`,
+  `test/test_cute_deepgemm_selected.py`,
+  `test/test_cute_grouped_worklist_runtime.py`,
+  `test/test_cute_shared_rhs_grouped.py`,
+  `test/test_cute_tcgen05_direct_entry_tma_operands.py`,
+  `benchmarks/cute/deepgemm_selected_path.py`,
+  `benchmarks/cute/grouped_gemm_provider_campaign.py` and
+  `pretuned_kernels/grouped_gemm_deepgemm`), and a user's kernel written
+  after them. Refused, the config that names such a kernel's worklist,
+  which computes every row today and which its tests expect to, is an
+  InvalidConfig until the root is respelled: that alters what working
+  programs outside this change do (benchmarks, a pretuned kernel and their
+  saved configs). The respelling was measured on a device, on `main` at
+  `6972d8c3b`: with the nine roots of then in whole tiles, the GPU lane of the
+  eight modules that hold or bind them passes but for two pins that move
+  with the spelling
+  (the worklist fact's static M of 256 in
+  `test_grouped_worklist_dynamic_hints_do_not_narrow_search`, and the
+  launch's refusal of a worklist over no rows, whose root is then empty).
+  Retiring the one-tile spelling (the refusal, with the kernels respelled)
+  is a decision about the idiom, not a correction of the proof. Decided
+  on 2026-11-28: the idiom keeps working as it is, and only the other
+  ranges inside the rows are refused.
+- Pinned by: `test_grouped_worklist_nm_runtime_and_graph_replay` (a record
+  of 449 rows) and `test_grouped_worklist_nm_clc_runtime_and_graph_replay`
+  (records of 1024 rows) in `test/test_cute_deepgemm_selected.py`;
+  `test_segment_root_m_range_that_reaches_the_rows_is_a_worklist` (the
+  one-tile cases, a registration of 192 among them) in
+  `test/test_cute_grouped_root_origin.py`.
+
 ## cute-persistent-tcgen05-contraction-under-an-if
 
 - Area: the CuTe tcgen05 pipeline under a persistent pid type
@@ -608,7 +689,63 @@ these labelled lines.
   a batched GEMM over a root from batch 1 whose contraction runs under
   `if batch.end < batches:`, a condition on the batch tile's position,
   bound without a device: the InternalError of its default config and the
-  flat pipeline's render.
+  flat pipeline's render. In `test/test_cute_grouped_root_origin.py`,
+  `test_persistent_pipeline_does_not_compile_a_contraction_under_a_branch`:
+  the entry's first kernel with the condition on the tile's position, from
+  row 0, bound without a device: the same two.
+
+## cute-tcgen05-gemm-misaddresses-offset-roots
+
+- Area: the CuTe tcgen05 pipeline of a plain GEMM (a zero accumulator and a
+  right operand that is not grouped) on a target with tcgen05, under a
+  config whose pid type is `flat`: a config that names block sizes and no
+  pid type.
+- What is wrong: the pipeline takes a tile of a matrix dimension by its
+  index, the root's offset divided by the tile, which drops a root's begin
+  inside a tile. A root of an operand's extent that starts at row 1 is in
+  bounds where a device branch keeps its tiles inside the operands:
+
+      for tile_m, tile_n in hl.tile([1, 0], [m + 1, n]):
+          if tile_m.begin + 256 <= m:
+              acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+              for tile_k in hl.tile(k):
+                  acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+              out[tile_m, tile_n] = acc.to(out.dtype)
+
+  Under `Config(block_sizes=[128, 128, 64])` the kernel (BF16, 1024 x 512
+  with a depth of 256) renders a one-tile pipeline inside the branch, with
+  `tile_offset_0 = begin_0 + pid_0 * _BLOCK_SIZE_0`, the operand's TMA box
+  at `floordiv_nonneg(tile_offset_0, 128)` and the store at
+  `tile_offset_0 // cutlass.Int32(128)`. On a GB300 it writes rows
+  [0, 768) where the source names [1, 769). [16, 16, 16], [32, 32, 32],
+  [64, 64, 64] and [128, 256, 64] render the pipeline with the same index;
+  [256, 256, 64] renders the generic lowering, which addresses a row by
+  the offset.
+
+  The kernel is a tcgen05 candidate. Its default config and its seed
+  configs name persistent pid types and do not reach the pipeline: each
+  ends in the InternalError of the persistent schedule
+  (cute-persistent-tcgen05-contraction-under-an-if). The wrong result
+  needs a config that names block sizes.
+
+  The renders are read on a CPU for the B200 and the GB300 model; the
+  launch ran on `main` at `a157afaba`.
+- Since: on `main` at `a157afaba` when the entry was added.
+- Why deferred: a fix alters the code generation of plain GEMMs, in the
+  plain path's MMA analysis, its planner and its search surface, which
+  the change that found the defect leaves alone, and judging it takes
+  launches on a device. It keeps the pipeline off a contraction whose
+  root starts inside a tile, and it has to do so where the planner
+  chooses the implementation, config by config, with the kernel's tcgen05
+  search following that choice. The short way, handing such a contraction
+  no MMA node, also takes away the universal MMA staging, which addresses
+  a row by the root's offset and renders for this kernel under
+  `HELION_CUTE_MMA_IMPL=universal` and a config that also names the
+  blocks' threads
+  (`Config(block_sizes=[16, 16, 16], num_threads=[16, 16, 16])`).
+- Pinned by: `test_plain_pipeline_from_row_one_takes_a_row_tile_by_its_index`
+  in `test/test_cute_grouped_root_origin.py`: the render. No test launches
+  this kernel.
 
 ## tile-block-size-subscript-read-as-the-tile
 
