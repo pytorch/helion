@@ -1843,7 +1843,7 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                     _helion_flash_ptx.gemm_ptx_dyn_qk(fbwd_dp_addr, fbwd_st_v, fbwd_v_base, tSrV[None, None, None, 0].layout, fbwd_st_dot, fbwd_dot_base, tSrDOt[None, None, None, 0].layout, 'helion_fbwd_ss_idesc', zero_init=True, cta_group=2)
                     with cute.arch.elect_one():
                         cute_tcgen05_flash.commit(fbwd_dp_full_ptr, fbwd_mcast, cute_tcgen05_flash.CtaGroup.TWO)
-                    _helion_flash_rt.mbar_spin_wait(fbwd_ds_smem_full_ptr, fbwd_dss_phase, 10000000)
+                    _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_smem_full_ptr, fbwd_dss_phase)
                     fbwd_dss_phase ^= 1
                     _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase, 10000000)
                     fbwd_dcl_phase ^= 1
@@ -1872,7 +1872,7 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 if fbwd_steps > 1:
                     _helion_flash_rt.mbar_spin_wait(fbwd_dq_empty_ptr, fbwd_dqe_phase, 10000000)
                     fbwd_dqe_phase ^= 1
-                _helion_flash_rt.mbar_spin_wait(fbwd_ds_smem_full_ptr, fbwd_dss_phase, 10000000)
+                _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_smem_full_ptr, fbwd_dss_phase)
                 fbwd_dss_phase ^= 1
                 _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase, 10000000)
                 fbwd_dcl_phase ^= 1
@@ -2033,8 +2033,10 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 cute.arch.cp_async_wait_group(0)
                 _helion_flash_rt.named_barrier_wait_unaligned(3, 128)
                 if fbwd_i > 0:
+                    if fbwd_rank == 0:
+                        _helion_flash_rt.fence_release_shared_cluster()
                     with cute.arch.elect_one():
-                        _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                        _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
                 fbwd_m_tile_nxt = fbwd_m_tile + 1
                 if fbwd_i + 1 < fbwd_steps:
                     fbwd_stage_col = fbwd_q_row_base + fbwd_m_tile_nxt * 128 + 0 + fbwd_local_tidx % 64
@@ -2081,8 +2083,8 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 cute.arch.fence_view_async_tmem_store()
                 with cute.arch.elect_one():
                     _helion_flash_rt.mbarrier_arrive(fbwd_ds_tmem_full_ptr, cutlass.Int32(0))
-                cute.arch.fence_view_async_shared()
                 if fbwd_rank != 0:
+                    cute.arch.fence_view_async_shared()
                     _helion_flash_rt.named_barrier_wait_unaligned(3, 128)
                     if fbwd_local_tidx == 0:
                         fbwd_peer = fbwd_rank ^ 1
@@ -2091,8 +2093,10 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 fbwd_phase ^= 1
                 fbwd_m_tile = fbwd_m_tile_nxt
             _helion_flash_rt.named_barrier_wait_unaligned(3, 128)
+            if fbwd_rank == 0:
+                _helion_flash_rt.fence_release_shared_cluster()
             with cute.arch.elect_one():
-                _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
             _helion_flash_rt.mbar_spin_wait(fbwd_dv_done_ptr, fbwd_tile_it % 2, 10000000)
             fbwd_dkv_shape = fbwd_tst.partition_shape_C((256, 128))
             tDKV_frag = fbwd_tst.make_fragment_C(fbwd_dkv_shape)
@@ -2245,8 +2249,10 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 cute.arch.cp_async_wait_group(0)
                 _helion_flash_rt.named_barrier_wait_unaligned(4, 128)
                 if fbwd_i > 0:
+                    if fbwd_rank == 1:
+                        _helion_flash_rt.fence_release_shared_cluster()
                     with cute.arch.elect_one():
-                        _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                        _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
                 fbwd_m_tile_nxt = fbwd_m_tile + 1
                 if fbwd_i + 1 < fbwd_steps:
                     fbwd_stage_col = fbwd_q_row_base + fbwd_m_tile_nxt * 128 + 64 + fbwd_local_tidx % 64
@@ -2294,8 +2300,8 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 cute.arch.fence_view_async_tmem_store()
                 with cute.arch.elect_one():
                     _helion_flash_rt.mbarrier_arrive(fbwd_ds_tmem_full_ptr, cutlass.Int32(0))
-                cute.arch.fence_view_async_shared()
                 if fbwd_rank != 1:
+                    cute.arch.fence_view_async_shared()
                     _helion_flash_rt.named_barrier_wait_unaligned(4, 128)
                     if fbwd_local_tidx == 0:
                         fbwd_peer = fbwd_rank ^ 1
@@ -2304,8 +2310,10 @@ def _helion_attention_backward(q, k, v, do, lse, delta, dq, dk, dv, sm_scale, _f
                 fbwd_phase ^= 1
                 fbwd_m_tile = fbwd_m_tile_nxt
             _helion_flash_rt.named_barrier_wait_unaligned(4, 128)
+            if fbwd_rank == 1:
+                _helion_flash_rt.fence_release_shared_cluster()
             with cute.arch.elect_one():
-                _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
             _helion_flash_rt.mbar_spin_wait(fbwd_dkv_done_ptr, fbwd_tile_it % 2, 10000000)
             fbwd_dkv_shape = fbwd_tst.partition_shape_C((256, 128))
             tDKV_frag = fbwd_tst.make_fragment_C(fbwd_dkv_shape)
