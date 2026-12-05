@@ -266,12 +266,19 @@ FASTPATH_EXCLUDED_KINDS = frozenset(
 )
 
 
+def _single_mxfp8(plan: Mapping[str, object]) -> bool:
+    """The single-matrix MXFP8 consumer. A batched MXFP8 plan is the direct
+    consumer the NVFP4 batch uses: it TMAs both payloads and both scales, and
+    its launch checks the caller's output against every read."""
+    return plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan
+
+
 def block_scaled_aligned_inputs(plan: Mapping[str, object]) -> tuple[str, ...]:
     """Index keys of a block-scaled plan's inputs read with an alignment
     assumption: MXFP8 TMA reads the original FP8 allocations; the fused NVFP4
     consumer TMAs the packed sources and their scales; the linear preparation
     reads a side with a proved qword recipe as 8-byte words."""
-    if plan.get("format") == "mxfp8":
+    if _single_mxfp8(plan):
         if plan.get("sf_tma") is True:
             return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
         return ("lhs_idx", "rhs_idx")
@@ -430,7 +437,7 @@ def _staged_strided_reads(plans: Sequence[dict[str, object]]) -> frozenset[int]:
     read one byte through several overlapping windows."""
     indices: set[int] = set()
     for plan in plans:
-        if plan.get("kind") != "block_scaled_mma" or plan.get("format") == "mxfp8":
+        if plan.get("kind") != "block_scaled_mma" or _single_mxfp8(plan):
             continue
         for key in block_scaled_aligned_inputs(plan):
             index = plan.get(key)
@@ -452,7 +459,7 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
     for plan in plans:
         if (
             plan.get("kind") == "block_scaled_mma"
-            and plan.get("format") != "mxfp8"
+            and not _single_mxfp8(plan)
             and all(
                 key in plan
                 for key in (
@@ -469,16 +476,25 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
             roles = ["lhs", "rhs", "lhs_scale", "rhs_scale"]
             if "row_prefix_idx" in plan:
                 roles.append("row_prefix")
+            if "k_prefix_idx" in plan:
+                roles.append("k_prefix")
+            if "row_base_idx" in plan:
+                roles.append("row_base")
             if "row_multiplier_idx" in plan:
                 roles.extend(("row_multiplier", "post_multiplier"))
             if "row_placement_slots" in plan:
                 roles.extend(("route_index", "inverse_owner", "other_out"))
+            if "window_codes_idx" in plan:
+                # The plane a window program stores its codes in: every CTA
+                # writes it while the others still read the operands.
+                roles.append("window_codes")
             roles.append("out")
+            stored = ("out", "other_out", "window_codes")
             return {
                 "family": "block-scaled contraction",
                 "tensor_idx": [plan[name + "_idx"] for name in roles],
                 "tensor_names": roles,
-                "stored": [name in ("out", "other_out") for name in roles],
+                "stored": [name in stored for name in roles],
             }
     return _singleton(plans, "helion_mma_dag_alias", "multiple mma_dag alias plans")
 

@@ -13,6 +13,8 @@ from .block_scaled_provenance import BLOCK_SCALED_PROVENANCE
 from .block_scaled_provenance import BlockScaledProvenance
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ...autotuner.config_spec import ConfigSpec
     from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
@@ -88,6 +90,17 @@ WIDE_TILE_N = 192
 # A batched worker whose first tile lies past its product's live row prefix
 # returns before the prologue (no barriers, no tensor memory).
 IDLE_EXIT_KEY = "cute_scaled_idle_exit"
+# A worker of the batched MXFP8 consumer takes tiles ``first, first +
+# workers, ...`` of its batch. The index counts a row tile's column tiles
+# first, so the tiles in flight at any moment are a few adjacent row tiles.
+# With this option it counts a column tile's live row tiles first, and they
+# are every live row tile. A row placement stores each row where its route
+# says: rows routed to another device lie in runs, and walked slowly they
+# cross the link in bursts it cannot carry, between the runs that leave it
+# idle. Not for the pool, which finds a tile's batch from its index.
+ROWS_FIRST_KEY = "cute_scaled_rows_first"
+# Kernels outside the repository ask for that walk only where this reads 1.
+BLOCK_SCALED_ROWS_FIRST_ABI = 1
 # ``cute_scaled_persistent``: one pool of workers walks the live tiles of
 # every product of a batch in turn (worker ``c`` of ``C`` takes live tiles
 # ``c, c + C, ...`` of the products' concatenated prefixes). ``"shared"``
@@ -97,6 +110,12 @@ IDLE_EXIT_KEY = "cute_scaled_idle_exit"
 POOLED_SCHEDULE = "pooled"
 # A worker finds a tile's product by scanning the products' live tile counts.
 POOLED_MAX_BATCHES = 16
+# The pool also walks a batched MXFP8 contraction whose right operand is read
+# along its leading axis (``block_scaled_dot``): it takes the operand planes
+# of a tile's product as a worker reaches the tile, whichever axis leads.
+# Kernels outside the repository declare the pool for that form only where
+# this reads 1.
+BLOCK_SCALED_POOLED_LEADING_RHS_ABI = 1
 
 
 def tile_walk_fits(tiles: int, cluster: int, stride: int) -> bool:
@@ -171,6 +190,7 @@ BLOCK_SCALED_CONFIG_KEYS = (
         RETAIN_RHS_KEY,
         ROW_SCALE_REUSE_KEY,
         ROUTE_WARP_KEY,
+        ROWS_FIRST_KEY,
     }
 )
 MXFP8_EPILOGUE_MODES = {
@@ -474,6 +494,89 @@ def shared_batch_workers(
     return max(1, share) * cluster if max(1, share) < tiles else available
 
 
+# ``cute_scaled_persistent="balanced"``: one row of workers that the device
+# divides between the batches by their work (``balanced_worker_shares``).
+BALANCED_WORKERS = "balanced"
+# Kernels outside the repository write that schedule only where this reads 1.
+BLOCK_SCALED_BALANCED_WORKERS_ABI = 1
+# A worker scans the work of every batch twice as its CTA starts, a traced
+# step a batch each time, like the pool's scan of the live tile counts: the
+# same bound. (Tracing the consumer on the CPU takes 1.3 s at 16 batches, 6 s
+# at 256 and 111 s at 1,024.)
+BALANCED_MAX_BATCHES = POOLED_MAX_BATCHES
+# The contraction axis of a plan with a K prefix (``block_scaled_k_prefix``)
+# is shorter than this. The consumer rounds a batch's K extent up to prefix
+# blocks in 32 bits, as ``extent + block - 1``: the extent is at most K
+# rounded up to a K tile (a tile divides 2**30) and the block at most K, so
+# below 2**30 elements the sum is at most 2**31 - 2.
+K_PREFIX_K_LIMIT = 1 << 30
+
+
+# What the store of a tile costs a balanced worker, in K tiles. A tile of a
+# batch without a K tile (an empty K prefix) still stores its zeros: 0.93 us
+# against 0.25 us a K tile at 128 x 128 x 128 (GB300). Counted as one K tile,
+# two such batches beside two with eight K tiles got eight workers each for
+# as many tiles as the other two with 65, and the launch took 160 us where a
+# grid per batch took 65.
+BALANCED_STORE_K_TILES = 4
+
+
+def launch_within_reservation(
+    schedule: object,
+    batches: int,
+    tiles: int,
+    cluster: int,
+    available: int,
+    reserved: int,
+) -> bool:
+    """Whether a batch's launch under ``schedule`` stays inside ``available``
+    SMs where SMs are reserved (``persistent_reserved_sms``): the pool and the
+    balanced row share the SMs that are left (the row has a worker for every
+    batch), and "shared" and a wave per product give every product a whole
+    cluster of them."""
+    if schedule == POOLED_SCHEDULE:
+        return pooled_batches_fit(batches, tiles, cluster, available)
+    if schedule == BALANCED_WORKERS:
+        return batches <= available
+    return (
+        shared_batch_workers(
+            available, batches, tiles, reserved=reserved, cluster=cluster
+        )
+        is not None
+    )
+
+
+def balanced_batch_work(tiles: int, k_tiles: int) -> int:
+    """The cost of a batch's tiles to its balanced workers."""
+    return tiles * (k_tiles + BALANCED_STORE_K_TILES)
+
+
+def balanced_worker_grid(available: int, batches: int, tiles: int) -> int:
+    """Workers of a balanced launch: the device's, never more than the launch
+    has tiles and at least one for every batch."""
+    return max(batches, min(tiles * batches, available))
+
+
+def balanced_worker_shares(
+    tiles: Sequence[int], work: Sequence[int], workers: int
+) -> list[int]:
+    """Workers of each batch of a balanced launch, as its CTAs compute them.
+
+    ``tiles`` are the tiles a batch runs and ``work`` their cost
+    (``balanced_batch_work``). Every batch with tiles has a worker; the
+    others are divided in proportion to the work, rounded down. Worker ``w``
+    of a batch runs its tiles ``w, w + share, ...``; the workers behind the
+    last share run nothing.
+    """
+    busy = sum(count > 0 for count in tiles)
+    assert len(tiles) == len(work) and workers >= busy
+    spare, total = workers - busy, max(1, sum(work))
+    return [
+        1 + spare * cost // total if count > 0 else 0
+        for count, cost in zip(tiles, work, strict=True)
+    ]
+
+
 def block_scaled_choices(
     *,
     mxfp8: bool = False,
@@ -481,10 +584,23 @@ def block_scaled_choices(
     gated_lane_pairs: bool = False,
     placement: bool = False,
     single_output: bool = False,
+    batched_mxfp8: bool = False,
+    k_prefix_block: int = 0,
+    gate_window: int = 0,
+    flat_store: bool = False,
 ) -> dict[str, tuple[object, ...]]:
     """Restrict scheduling and preparation to the operand format and batch grid.
 
     ``batched`` is ``batched_block_scaled_grid``: zero, or the column extent.
+    ``batched_mxfp8`` is the batched grid in its MXFP8 form (a whole-K E4M3
+    ``hl.dot_scaled`` under a batch index, ``block_scaled_dot``); ``mxfp8``
+    stays the single-matrix MXFP8 contraction and its own knobs.
+    ``k_prefix_block`` is the K block of that form's operand mask
+    (``block_scaled_k_prefix``), 0 without one: it does not walk one pool.
+    Nor do rows behind a device offset of a flat destination
+    (``flat_store``, ``block_scaled_row_base``).
+    ``gate_window`` is the window of a gate quantized again
+    (``block_scaled_window_program``): one dense result beside its codes.
     """
     choices = dict(BLOCK_SCALED_CHOICES)
     if batched and not mxfp8 and not placement and batched % WIDE_TILE_N == 0:
@@ -505,10 +621,42 @@ def block_scaled_choices(
             # Rows placed by a route are where rows of one product cost
             # differently (this device or another one).
             choices[MIXED_ROWS_KEY] = (False, True)
-        if single_output or placement:
+        if single_output or placement or gate_window:
             choices[ACCUMULATOR_STAGES] = (1, 2)
+        if gate_window:
+            # The lane that owns a row of a chunk holds one whole window.
+            choices["cute_scaled_epilogue_n"] = (2 * gate_window,)
         choices["cute_scaled_persistent"] = (True, False, *BATCH_SHARED_SCHEDULES)
         choices["cute_scaled_stages"] = NVFP4_BATCHED_STAGES
+    if batched and batched_mxfp8 and not mxfp8:
+        # The consumer reads E4M3 rows and E8M0 scale atoms as they are: one
+        # preparation, no sign to classify and K tiles of whole 128-element
+        # scale chunks. Everything else is the batched consumer's.
+        choices["cute_scaled_prepare"] = ("fused",)
+        choices["cute_scaled_prepare_rows"] = (32,)
+        choices["cute_scaled_tile_k"] = (256, 128)
+        # Its batches are bounded on the device: the workers can follow them.
+        choices["cute_scaled_persistent"] = (
+            *choices["cute_scaled_persistent"],
+            BALANCED_WORKERS,
+        )
+        if placement:
+            # Rows stored by their routes: the order of a worker's tiles
+            # decides when the rows of one destination are stored.
+            choices[ROWS_FIRST_KEY] = (False, True)
+        if k_prefix_block:
+            # No K tile is partly masked.
+            choices["cute_scaled_tile_k"] = tuple(
+                bk for bk in (256, 128) if k_prefix_block % bk == 0
+            )
+        if k_prefix_block or flat_store:
+            # The pool of workers does not read these forms
+            # (``_POOLED_FORMS`` of ``block_scaled_mma``).
+            choices["cute_scaled_persistent"] = tuple(
+                value
+                for value in choices["cute_scaled_persistent"]
+                if value != POOLED_SCHEDULE
+            )
     if mxfp8:
         choices["cute_scaled_prepare"] = tuple(
             v for v in choices["cute_scaled_prepare"] if v != "fused_active"
@@ -749,10 +897,10 @@ BLOCK_SCALED_NVFP4_ACCUMULATOR_OVERLAP_ABI = 1
 
 
 def nvfp4_accumulator_overlap(bn: int, bk: int) -> int:
-    """The tensor-memory columns two accumulator slots share, at one scale
-    column per 16 K elements: two slots of 256 columns share the scales'
-    columns, 48 of them under 256 K elements. A drain reads them in its
-    first chunk of 64 columns, or its first two of 32."""
+    """``mxfp8_accumulator_overlap`` at one scale column per 16 K elements:
+    two slots of 256 columns share the scales' columns, 48 of them under 256
+    K elements. A drain reads them in its first chunk of 64 columns, or its
+    first two of 32."""
     return max(0, 2 * bn + (1 + (bn + 127) // 128) * (bk // 16) - 512)
 
 
@@ -770,14 +918,18 @@ def nvfp4_second_accumulator_fits(bn: object, bk: object) -> bool:
     )
 
 
-def nvfp4_accumulator_schedule_fits(config: dict[str, object]) -> bool:
-    """The two accumulator slots require a persistent, fused, non-PDL schedule."""
+def nvfp4_accumulator_schedule_fits(
+    config: dict[str, object], *, mxfp8: bool = False
+) -> bool:
+    """The two accumulator slots require a persistent, fused, non-PDL schedule;
+    ``mxfp8`` is the batched direct consumer at one scale per 32 K elements."""
     return (
         config.get("cute_scaled_mma") is True
         and config.get("cute_scaled_prepare") in DIRECT_FOLD_PREPARES
-        and config.get("cute_scaled_persistent") in (True, *BATCH_SHARED_SCHEDULES)
+        and config.get("cute_scaled_persistent")
+        in (True, *BATCH_SHARED_SCHEDULES, BALANCED_WORKERS)
         and not config.get("cute_pdl")
-        and nvfp4_second_accumulator_fits(
+        and (mxfp8_second_accumulator_fits if mxfp8 else nvfp4_second_accumulator_fits)(
             config.get("cute_scaled_tile_n"), config.get("cute_scaled_tile_k")
         )
     )
@@ -803,11 +955,28 @@ def nvfp4_pipeline_fits(
     return stage_bytes * stages + epilogue + 8192 <= 232448
 
 
+def mxfp8_direct_stage_bytes(bn: int, bk: int, cluster_m: int) -> int:
+    """E4M3 A/B plus the native E8M0 scale chunks per direct input pipeline
+    stage: one byte per K element, one scale per 32 of them, and SFB in whole
+    128-row chunks."""
+    return (128 + bn // cluster_m) * bk + (128 + (bn + 127) // 128 * 128) * bk // 32
+
+
 def nvfp4_max_stages(
-    bn: int, bk: int, cluster_m: int, epilogue_n: int, itemsize: int, teams: int = 1
+    bn: int,
+    bk: int,
+    cluster_m: int,
+    epilogue_n: int,
+    itemsize: int,
+    teams: int = 1,
+    *,
+    mxfp8: bool = False,
 ) -> int:
-    """The deepest direct operand ring shared memory holds (0 when none does)."""
-    stage_bytes = nvfp4_stage_bytes(bn, bk, cluster_m)
+    """The deepest direct operand ring shared memory holds (0 when none
+    does); ``mxfp8`` is the batched direct consumer on E4M3 rows."""
+    stage_bytes = (mxfp8_direct_stage_bytes if mxfp8 else nvfp4_stage_bytes)(
+        bn, bk, cluster_m
+    )
     return max(
         (
             stages
@@ -816,6 +985,60 @@ def nvfp4_max_stages(
         ),
         default=0,
     )
+
+
+# Kernels outside the repository ask for two accumulators of 256-column
+# tiles (``mxfp8_accumulator_overlap``) only where this reads 1.
+BLOCK_SCALED_ACCUMULATOR_OVERLAP_ABI = 1
+
+
+def mxfp8_accumulator_overlap(bn: int, bk: int) -> int:
+    """Tensor-memory columns the two accumulators of a batched MXFP8 tile share.
+
+    Two C slots and the scales have 512 columns. Slots too wide to stand
+    beside the scales share as many columns as are missing: the last of the
+    first slot are the first of the second. A drain reads the chunk that
+    holds them first and releases its slot behind that chunk, so the next
+    tile's products, which go to the other slot, run under the rest of it.
+    """
+    return max(0, 2 * bn + (1 + (bn + 127) // 128) * (bk // 32) - 512)
+
+
+def mxfp8_second_accumulator_fits(bn: object, bk: object) -> bool:
+    """``nvfp4_second_accumulator_fits`` at one scale column per 32 K
+    elements, with slots that may share columns inside one chunk of a drain
+    (``mxfp8_accumulator_overlap``)."""
+    return (
+        type(bn) is int
+        and bn in (64, 128, 256)
+        and type(bk) is int
+        and bk in (128, 256)
+        and mxfp8_accumulator_overlap(bn, bk) <= 32
+    )
+
+
+def accumulator_frees_at_load(
+    direct_mxfp8: bool, bn: int, epilogue_n: int, teams: int
+) -> bool:
+    """Every ``epilogue_n``-column chunk of a tile has an epilogue team of
+    its own: one load per lane puts the whole tile in registers, and the
+    accumulator takes the next tile while this one is rounded, gated and
+    stored. The batched direct MXFP8 consumer only; every other form keeps
+    its accumulator until its last store, as measured."""
+    return direct_mxfp8 and teams * epilogue_n >= bn
+
+
+def extent_hint(
+    env: CompileEnvironment, value: int | torch.SymInt | sympy.Expr, *, exact: bool
+) -> int | None:
+    """An extent of this binding: its keyed hint where the binding keys the
+    exact input metadata (``exact``), else the literal a static-shape program
+    already proves."""
+    if exact:
+        return env.keyed_hint(value)
+    if isinstance(value, torch.SymInt):
+        value = env.shape_env.replace(value._sympy_())
+    return int(value) if isinstance(value, (int, sympy.Integer)) else None
 
 
 def batched_projection_shape(
@@ -830,11 +1053,7 @@ def batched_projection_shape(
         return None
 
     def hint(value: int | torch.SymInt | sympy.Expr) -> int | None:
-        if exact:
-            return env.keyed_hint(value)
-        if isinstance(value, torch.SymInt):
-            value = env.shape_env.replace(value._sympy_())
-        return int(value) if isinstance(value, (int, sympy.Integer)) else None
+        return extent_hint(env, value, exact=exact)
 
     def extent(block_id: int) -> int | None:
         # A bound that is a device value (``hl.tile(count_tensor)``) leaves
@@ -872,6 +1091,12 @@ def batched_projection_shape(
     return batches, m, n, groups * 16
 
 
+# Kernels outside the repository give a row placement of a batched MXFP8
+# contraction two CTAs a tile with a shared route (``wide_owned_schedule``
+# under ``cute_scaled_warp_route``) only where this reads 1.
+BLOCK_SCALED_MXFP8_PAIRED_PLACEMENT_ABI = 1
+
+
 def wide_owned_schedule(config: dict[str, object]) -> bool:
     """Two local 128-row output partitions of one checked row placement.
 
@@ -905,10 +1130,14 @@ def _repair_in_place_schedule(config: dict[str, object]) -> None:
         config["cute_pdl"] = False
 
 
-def _repair_pipeline_depth(config: dict[str, object]) -> None:
+def _repair_pipeline_depth(
+    config: dict[str, object], *, mxfp8: bool = False, staged: int = 2
+) -> None:
     """Keep a depth whose input ring fits shared memory beside the smallest
-    (two-byte) epilogue tile; otherwise reduce just the depth until the
-    emitter's own bound fits."""
+    epilogue tile (``staged`` bytes an element: two, or none where a window
+    program leaves the registers for global memory); otherwise reduce just
+    the depth until the emitter's own bound fits. ``mxfp8`` is the batched
+    direct consumer on E4M3 rows, whose stages hold twice the operand bytes."""
     bn, bk = config["cute_scaled_tile_n"], config["cute_scaled_tile_k"]
     stages, epilogue = config["cute_scaled_stages"], config["cute_scaled_epilogue_n"]
     cluster = config["cute_scaled_cluster_m"]
@@ -919,17 +1148,30 @@ def _repair_pipeline_depth(config: dict[str, object]) -> None:
         and isinstance(epilogue, int)
         and isinstance(cluster, int)
     )
-    stage_bytes = nvfp4_stage_bytes(bn, bk, cluster)
+    stage_bytes = (mxfp8_direct_stage_bytes if mxfp8 else nvfp4_stage_bytes)(
+        bn, bk, cluster
+    )
     teams = config.get(EPILOGUE_TEAMS_KEY, 1)
     if type(teams) is not int or teams not in EPILOGUE_TEAMS:
         teams = 1
-    if not nvfp4_pipeline_fits(stage_bytes, stages, bn, epilogue, 2, teams):
-        config["cute_scaled_stages"] = max(
-            s
-            for s in range(2, NVFP4_MAX_STAGES + 1)
-            if s <= stages
-            and nvfp4_pipeline_fits(stage_bytes, s, bn, epilogue, 2, teams)
+
+    def deepest(teams: int, limit: int, tile: int, chunk: int) -> int:
+        return max(
+            (
+                s
+                for s in range(2, min(limit, NVFP4_MAX_STAGES) + 1)
+                if nvfp4_pipeline_fits(stage_bytes, s, tile, chunk, staged, teams)
+            ),
+            default=0,
         )
+
+    if not nvfp4_pipeline_fits(stage_bytes, stages, bn, epilogue, staged, teams):
+        if not deepest(teams, stages, bn, epilogue):
+            # The widest E4M3 tiles leave no ring beside the staging of
+            # several teams: one team, whose two stages always fit.
+            config.pop(EPILOGUE_TEAMS_KEY, None)
+            teams = 1
+        config["cute_scaled_stages"] = deepest(teams, stages, bn, epilogue)
 
 
 def repair_dense_batch_schedule(config: dict[str, object]) -> None:
@@ -957,12 +1199,12 @@ def repair_dense_batch_schedule(config: dict[str, object]) -> None:
 
 
 def repair_owned_row_schedule(
-    config: dict[str, object], *, paired: bool = False
+    config: dict[str, object], *, paired: bool = False, mxfp8: bool = False
 ) -> None:
     """Repair necessary native-only conditions, never force a generic candidate to native."""
     config["cute_scaled_cluster_m"] = 2 if paired and wide_owned_schedule(config) else 1
     _repair_in_place_schedule(config)
-    _repair_pipeline_depth(config)
+    _repair_pipeline_depth(config, mxfp8=mxfp8)
 
 
 def normalize_block_scaled_config(
@@ -988,6 +1230,10 @@ def normalize_block_scaled_config(
     num_sm: int = 1,
     pid_type: str = "flat",
     sm120_w4a8_predecoded: bool = False,
+    batched_mxfp8: bool = False,
+    k_prefix_block: int = 0,
+    gate_window: int = 0,
+    flat_store: bool = False,
 ) -> None:
     sm120 = capability is not None and capability[0] == 12
     # Where no proved SM120 W4A8 plan can run (another target or format, a persistent pid) the W4A8 knobs are
@@ -1065,6 +1311,10 @@ def normalize_block_scaled_config(
             gated_lane_pairs=gated_lane_pairs,
             placement=placement,
             single_output=single_output,
+            batched_mxfp8=batched_mxfp8,
+            k_prefix_block=k_prefix_block,
+            gate_window=gate_window,
+            flat_store=flat_store,
         ),
         fix_invalid=fix_invalid,
     )
@@ -1091,16 +1341,36 @@ def normalize_block_scaled_config(
                 "192-column tiles require the one-CTA direct batched consumer"
             )
         config["cute_scaled_tile_n"] = 128
+    if (
+        config["cute_scaled_persistent"] == BALANCED_WORKERS
+        and config["cute_scaled_cluster_m"] != 1
+    ):
+        # A balanced worker counts the tiles of its batch alone.
+        if not fix_invalid:
+            raise InvalidConfig(
+                "balanced workers run one CTA per tile (cute_scaled_cluster_m=1)"
+            )
+        config["cute_scaled_cluster_m"] = 1
     if ACCUMULATOR_STAGES in config:
         value = config[ACCUMULATOR_STAGES]
         # A row placement drains each accumulator through the same epilogue
         # as a dense result, one CTA a tile or two (``wide_owned_schedule``).
-        offered = batched and not mxfp8 and (single_output or placement)
-        valid = offered and nvfp4_accumulator_schedule_fits(config)
+        offered = batched and not mxfp8 and (single_output or placement or gate_window)
+        valid = offered and nvfp4_accumulator_schedule_fits(config, mxfp8=batched_mxfp8)
         if not valid:
             if (type(value) is not int or value != 1) and not fix_invalid:
                 raise InvalidConfig(
-                    "two accumulator stages require a batched NVFP4 product with "
+                    # The whole-K MXFP8 form has one preparation and one
+                    # more destination: a gate quantized again in windows.
+                    "two accumulator stages require a batched whole-K MXFP8 "
+                    "product with one dense destination, a row placement or a "
+                    "gate quantized again in windows, cute_scaled_prepare "
+                    "'fused', a persistent schedule, no cute_pdl and a "
+                    "cute_scaled_tile_n of 64, 128 or 256 (two accumulators "
+                    "of 256 columns share the columns the scales take)"
+                    if batched_mxfp8
+                    else "two accumulator stages require a batched NVFP4 "
+                    "product with "
                     "one dense destination or a row placement, "
                     "cute_scaled_prepare 'fused' or "
                     "'fused_active', a persistent schedule, no cute_pdl and a "
@@ -1121,7 +1391,7 @@ def normalize_block_scaled_config(
         and paired_direct_tiles(*owned_row_extents, tile_n, tile_k)
     )
     if repair_batch and owned_rows:
-        repair_owned_row_schedule(config, paired=paired_owned_rows)
+        repair_owned_row_schedule(config, paired=paired_owned_rows, mxfp8=batched_mxfp8)
     if ROUTE_WARP_KEY in config:
         value = config[ROUTE_WARP_KEY]
         if not (
@@ -1197,8 +1467,11 @@ def normalize_block_scaled_config(
         # A batched plan reads both operands in place, so ``fused_active``
         # is the reduced scale team. Each CTA of a pair drains its own 128
         # rows with its own teams.
+        # The MXFP8 form has no scale team at all.
         scale_threads = (
-            direct_scale_threads(bn, bk)
+            0
+            if batched_mxfp8
+            else direct_scale_threads(bn, bk)
             if config["cute_scaled_prepare"] == "fused_active"
             else 256
         )
@@ -1231,6 +1504,22 @@ def normalize_block_scaled_config(
             )
         if config[EPILOGUE_TEAMS_KEY] == 1:
             config.pop(EPILOGUE_TEAMS_KEY)
+    if ROWS_FIRST_KEY in config:
+        value = config[ROWS_FIRST_KEY]
+        if not (
+            value is True
+            and batched
+            and batched_mxfp8
+            and not mxfp8
+            and config.get("cute_scaled_mma") is True
+            and config.get("cute_scaled_persistent") != POOLED_SCHEDULE
+        ):
+            if not fix_invalid and value is not False:
+                raise InvalidConfig(
+                    "walking the row tiles first requires a batched MXFP8 "
+                    "contraction on a schedule other than the pool"
+                )
+            config.pop(ROWS_FIRST_KEY)
     if GATED_LANE_PAIRS_KEY in config:
         value = config[GATED_LANE_PAIRS_KEY]
         if not (value is True and gated_lane_pairs and fused_batched_nvfp4):
@@ -1253,6 +1542,8 @@ def normalize_block_scaled_config(
             config.pop(ROW_SCALE_REUSE_KEY)
     stages = config["cute_scaled_stages"]
     direct = config["cute_scaled_prepare"] in DIRECT_FOLD_PREPARES
+    # A window program stages nothing: its ring has all of shared memory.
+    staged = 0 if gate_window else 2
     if not mxfp8 and isinstance(stages, int) and stages > 5:
         # Only the batched choices hold these depths, for the direct consumer:
         # its ring takes what shared memory holds. This is the bound of a
@@ -1271,7 +1562,12 @@ def normalize_block_scaled_config(
         teams = config.get(EPILOGUE_TEAMS_KEY, 1)
         assert isinstance(teams, int)
         deepest = (
-            min(stages, nvfp4_max_stages(bn, bk, cluster, epilogue, 2, teams))
+            min(
+                stages,
+                nvfp4_max_stages(
+                    bn, bk, cluster, epilogue, staged, teams, mxfp8=batched_mxfp8
+                ),
+            )
             if direct
             else 0
         )
@@ -1286,7 +1582,7 @@ def normalize_block_scaled_config(
         # After the deep-ring rule: a search brings any ring that does not fit
         # down to the deepest that does, instead of sampling a config the
         # planner declines.
-        _repair_pipeline_depth(config)
+        _repair_pipeline_depth(config, mxfp8=batched_mxfp8, staged=staged)
     if not mxfp8 and MXFP8_CONFIG_KEYS.intersection(config):
         if (
             any(

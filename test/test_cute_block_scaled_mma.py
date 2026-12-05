@@ -303,18 +303,21 @@ def test_generic_scale_layout_and_output_dtype(dtype: torch.dtype) -> None:
 # a refusal's reasons and to its end.
 _EPILOGUE = whole_refusal(
     "the stored value is not the contraction's result under an epilogue the "
-    "consumer runs: the result r, r * f or f * r for one float f (a literal "
-    "or a host value), or (r * row[m].unsqueeze(1)) * scalar[0] as written "
-    "for FP32 tensors row and scalar and the store's row index m; then any "
-    "conversions to FP16, BF16 or FP32"
+    "consumer runs: the result r, r * f or f * r for one float f (a finite "
+    "literal or a host value), or (r * row[m].unsqueeze(1)) * scalar[0] as "
+    "written for FP32 tensors row and scalar and the store's row index m; "
+    "then any conversions to FP16, BF16 or FP32"
 )
 _ORDERED = "((acc * row_scale[row].unsqueeze(1)) * final_scale[0])"
 # Stored values that meet part of the epilogue's rule, each declined by its
 # whole text: the two multipliers in the other order, which rounds another
-# product, and a factor that is an integer.
+# product, a factor that is an integer, and a float factor that is not
+# finite, which the plan would hold as a float the generated module writes
+# with ``repr``: a name the module does not bind.
 _OTHER_EPILOGUES = {
     "swapped": "((acc * final_scale[0]) * row_scale[row].unsqueeze(1))",
     "integer_factor": "(acc * 2)",
+    "infinite_factor": "(acc * 1e309)",
 }
 
 
@@ -359,6 +362,23 @@ def test_ordered_tensor_scales(case: str, tmp_path: Path) -> None:
                 else "contraction proof declined",
             ):
                 bound.to_code(config)
+
+
+def test_a_host_factor_is_not_judged() -> None:
+    """Only a literal factor has to be finite. The plan binds a host value by
+    its argument and never writes it, so the kernel plans whatever the value
+    is when it is bound."""
+    args = _inputs(73, 5, 41)
+    with cpu_target():
+        kernel = helion.kernel(
+            _nvfp4_w4a4_matmul_kernel.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+        )
+        bound = kernel._bind_isolated((*args[:5], float("inf")))
+        plan = _wrapper_plan(bound.to_code(_native_config()))
+    assert "scale_idx" in plan and "scale_value" not in plan
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])

@@ -53,6 +53,7 @@ from .aux_tensor import host_function_tcgen05_aux_loads_on_every_store
 from .aux_tensor import host_function_tcgen05_rowvec_aux_facts
 from .block_scaled_config import batched_projection_shape
 from .block_scaled_config import possible_row_placement
+from .block_scaled_dot import batched_dot_shape
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
 
@@ -144,9 +145,11 @@ def record_host_structural_facts(
             | CuteBlockScaledMmaHeuristic.register_facts(env, host_function.device_ir)
         )
         if config_spec.cute_scaled_owned_rows:
+            # The packed NVFP4 projection, or the batched MXFP8 contraction.
+            device_ir = host_function.device_ir
             shape = batched_projection_shape(
-                env, host_function.device_ir, allow_static=True
-            )
+                env, device_ir, allow_static=True
+            ) or batched_dot_shape(env, device_ir, allow_static=True)
             config_spec.cute_scaled_owned_row_extents = (
                 None if shape is None else shape[1:]
             )

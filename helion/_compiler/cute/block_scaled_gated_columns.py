@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 import operator
 
@@ -24,6 +25,9 @@ class GatedColumns:
     rounded: Node
     column_tile: Node
     clamp: tuple[float, float] | None
+    # What the store receives: the gate rounded to BF16, or its FP32 product
+    # (a consumer that quantizes the gate again needs the unrounded value).
+    dtype: torch.dtype = torch.bfloat16
 
 
 class _Mismatch(Exception):
@@ -81,8 +85,11 @@ def match_gated_columns(store: Node) -> GatedColumns | None:
     aten = torch.ops.aten
     convert = torch.ops.prims.convert_element_type.default
     try:
-        fused, dt = _op(args[2], convert, 2)
-        _same(dt == torch.bfloat16)
+        fused, dtype = args[2], torch.float32
+        if isinstance(fused, Node) and fused.target is convert:
+            fused, dtype = _op(fused, convert, 2)
+            _same(dtype == torch.bfloat16)
+        _same(isinstance(fused, Node) and fused.meta["val"].dtype == torch.float32)
         gate, y = _op(fused, aten.mul.Tensor, 2)
         x, sig = _op(gate, aten.mul.Tensor, 2)
         rec, one = _op(sig, aten.mul.Tensor, 2)
@@ -108,6 +115,24 @@ def match_gated_columns(store: Node) -> GatedColumns | None:
             clamp = (alpha, limit)
         else:
             _same(same_x is x)
+        panels = match_paired_panels(x, y, row, col)
+        _same(panels is not None)
+        assert panels is not None
+        return dataclasses.replace(panels, clamp=clamp, dtype=dtype)
+    except _Mismatch:
+        return None
+
+
+def match_paired_panels(
+    x: object, y: object, row: object, col: object
+) -> GatedColumns | None:
+    """``x`` and ``y`` as the FP32 values of the two panels of every rounded
+    pair of a row tile, ``[rows, tile // 2]`` each, and ``col`` as the output
+    columns of their gate. The result has no clamp and the FP32 dtype: its
+    caller knows the gate."""
+    aten = torch.ops.aten
+    convert = torch.ops.prims.convert_element_type.default
+    try:
         branches = []
         for i, v in enumerate((x, y)):
             view, dt = _op(v, convert, 2)
@@ -159,6 +184,6 @@ def match_gated_columns(store: Node) -> GatedColumns | None:
             and kw["requires_grad"] is False
         )
         _same(isinstance(rounded, Node) and isinstance(tile, Node))
-        return GatedColumns(group, rounded, tile, clamp)
+        return GatedColumns(group, rounded, tile, None, torch.float32)
     except _Mismatch:
         return None
