@@ -58,6 +58,10 @@ validation, the late memory cuts before the scalar-policy loads).  The order
 itself is a compatibility invariant: several passes recognize the shapes
 earlier passes leave behind and the autotune cache key covers the rendered
 source, so nothing here may be reordered without a render check.
+
+Locations.  The passes print statements through ``ast.unparse``, which needs
+a location on some of them, so both stages give the statements an entry built
+without one a location before the next entry runs (``_locate_statements``).
 """
 
 from __future__ import annotations
@@ -76,6 +80,7 @@ from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import symbol_is_type
 
 from ...ast_extension import create_arg
+from ...ast_extension import iter_statements
 from ...compile_environment import CompileEnvironment
 from ...device_function import NumericArgument
 from ...device_function import TensorArg
@@ -88,6 +93,8 @@ from ..ring_mma_dot import RING_MMA_KEY
 from ..state import cute_codegen_state
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from ....runtime.config import Config
     from ...device_function import DeviceBodyContext
     from ...device_function import DeviceFunction
@@ -794,7 +801,7 @@ def _fuse_fp4_pair_dot(s: _DeviceBodyState) -> None:
     # (``quantized_helpers.float4_e2m1fn_x16_dot_float32``).
     from ..fuse_fp4_pair_dot import fuse_fp4_pair_dot
 
-    s.kernel_body = fuse_fp4_pair_dot(s.kernel_body)
+    s.kernel_body = fuse_fp4_pair_dot(s.kernel_body, rename_groups=s.ctx.rename_groups)
 
 
 def _merge_sibling_v_loops(s: _DeviceBodyState) -> None:
@@ -1211,6 +1218,7 @@ def _pack_fp32_constexpr_loops(s: _DeviceBodyState) -> None:
         fast_math=s.ctx.fast_math,
         target_device_capability=s.ctx.target_device_capability,
         float_scalar_names=set(s.ctx.float_scalar_names),
+        rename_groups=s.ctx.rename_groups,
     )
 
 
@@ -1240,6 +1248,7 @@ def _pack_bf16_recurrences(s: _DeviceBodyState) -> None:
         target_device_capability=ctx.target_device_capability,
         uniform_names=ctx.signature_names | frozenset(ctx.constexpr_values),
         thread_block_dims=ctx.exact_thread_block_dims,
+        rename_groups=ctx.rename_groups,
     )
 
 
@@ -1395,13 +1404,14 @@ def _lower_register_row_reduction(s: _DeviceBodyState) -> None:
         s.kernel_body = lower_register_row_reduction(
             s.kernel_body,
             ctx.constexpr_values,
+            rename_groups=ctx.rename_groups,
             tensor_copy_context=context_from_device_function(
                 ctx.fn, ctx.exact_thread_block_dims, ctx.tensor_dtypes_str_skip
             ),
         )
     else:
         s.kernel_body = lower_register_row_reduction(
-            s.kernel_body, ctx.constexpr_values
+            s.kernel_body, ctx.constexpr_values, rename_groups=ctx.rename_groups
         )
 
 
@@ -2449,6 +2459,25 @@ _check_pass_order(
 )
 
 
+def _locate_statements(statements: Iterable[ast.AST]) -> None:
+    """Give the statements an entry built without a location one.
+
+    The passes clone and compare statements through ``ast.unparse``, which
+    reads the location of an assignment, a ``for`` loop, a ``with`` block and
+    a function definition (it looks for their type comment) and raises
+    ``AttributeError`` on one that has none.  A statement that a pass builds
+    with an ``ast`` constructor has none, so both stages run this after every
+    entry instead of relying on each pass to fix up what it hands on.  It
+    looks at statements only: ``ast.unparse`` reads no expression's location,
+    and a walk of the statements costs under one percent of a render, where
+    ``ast.fix_missing_locations`` over the whole body after every entry costs
+    about a sixth of it.
+    """
+    for statement in iter_statements(statements):
+        if not hasattr(statement, "lineno"):
+            ast.fix_missing_locations(statement)
+
+
 def run_device_body_passes(
     body: list[ast.stmt], ctx: DeviceBodyContext
 ) -> tuple[list[ast.stmt], list[ast.arg]]:
@@ -2465,9 +2494,11 @@ def run_device_body_passes(
     for entry in DEVICE_BODY_PROLOGUE:
         if entry.gate(state):
             entry.run(state)
+            _locate_statements(state.kernel_body)
     for entry in DEVICE_BODY_PASSES:
         if entry.gate(state):
             entry.run(state)
+            _locate_statements(state.kernel_body)
     ctx.pass_context = state.ctx
     return state.kernel_body, state.args[len(ctx.args) :]
 
@@ -2480,3 +2511,4 @@ def run_kernel_def_passes(
     for entry in KERNEL_DEF_PASSES:
         if entry.gate(state):
             entry.run(state)
+            _locate_statements((state.definition, *state.prefix))

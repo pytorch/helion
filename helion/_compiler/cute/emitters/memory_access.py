@@ -42,6 +42,8 @@ from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ...host_function import SymbolOrigin
     from ...inductor_lowering import CodegenState
     from ...tile_strategy import DeviceLoopOrGridState
@@ -449,7 +451,13 @@ def _maybe_codegen_cute_packed_affine_lhs_load(
 
     tensor_name = state.device_function.tensor_arg(tensor).name
     mask_terms: list[str] = []
-    row_mask = _cute_combined_mask(state, leading_subscript, extra_mask, tensor=tensor)
+    row_mask = _cute_combined_mask(
+        state,
+        leading_subscript,
+        extra_mask,
+        tensor=tensor,
+        index_exprs=row_index_exprs,
+    )
     if row_mask is not None:
         mask_terms.append(row_mask)
     if packed_mask := _cute_active_mask_var(state, packed_block_id):
@@ -582,9 +590,12 @@ class CuteSubscriptResolution:
     records: a full slice is bound to a block by
     ``_cute_resolve_active_slice_block_id`` here, by "the first matching
     block that is not yet seen and has a mask variable" in the mask builder
-    and to no block at all in the region builder, and
-    ``_cute_resolved_load_mask`` bridges the first two by handing the mask
-    builder a different subscript.  Lift order: the resolver runs the
+    and to no block at all in the region builder.  Two things bridge the
+    first two: ``_cute_resolved_load_mask`` hands the mask builder a
+    different subscript for a load's full slices, and the mask builder ends
+    by adding, for every slice, the mask of the block whose index is the
+    slice's address in the ``index_exprs`` its caller hands it
+    (``_cute_mask_with_slice_addresses``).  Lift order: the resolver runs the
     positions in subscript order and lifts ``tile_begin_N`` / ``index_N``
     names as it reaches them; the mask builder of the same access runs
     after it (``AccessSite``), so the numbering in a render is fixed.
@@ -1296,10 +1307,19 @@ def _cute_combined_mask(
     extra_mask: ast.AST | None,
     tensor: torch.Tensor | None = None,
     *,
+    index_exprs: Sequence[str] | None = None,
     include_tensor_index_masks: bool = True,
     for_store: bool = False,
     proven_index_bounds: frozenset[int] = frozenset(),
 ) -> str | None:
+    # The one entry for an access's guard.  ``index_exprs`` are the index
+    # expressions the access addresses ``tensor`` with, one per dim: every
+    # lowering hands them over, so that each slice of ``subscript`` is also
+    # guarded by the block whose lanes address it
+    # (``_cute_mask_with_slice_addresses``).  Without them the guard is the
+    # walk's alone; no lowering calls it so
+    # (``test_every_guard_is_given_its_index_expressions``).
+    #
     # Destination stores may need an element-owner mask for arbitration.
     # A source/reloaded tile scalar must remain uniform across those lanes.
     # ``proven_index_bounds`` are the subscript positions of gathered
@@ -1637,9 +1657,105 @@ def _cute_combined_mask(
                 terms.append(mask_var)
         tensor_dim += 1
 
-    if not terms:
-        return None
-    return " and ".join(f"({term})" for term in terms)
+    mask_expr = " and ".join(f"({term})" for term in terms) if terms else None
+    if tensor is None or index_exprs is None:
+        return mask_expr
+    return _cute_mask_with_slice_addresses(
+        state, tensor, subscript, index_exprs, mask_expr
+    )
+
+
+def _cute_slice_address_blocks(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: list[object] | tuple[object, ...],
+    index_exprs: Sequence[str],
+) -> list[int]:
+    """The blocks whose lanes address the slices of ``subscript``.
+
+    ``index_exprs`` are the addresses the access uses, one per tensor dim.  A
+    slice is addressed by the index of one block (``_cute_resolve_subscript``:
+    ``indices_N`` for a full slice, ``start + step * indices_N`` for a
+    partial one), and the blocks named here are those of the slice's extent
+    whose active index variable that address is.  An address that is no
+    block's index (a serial loop variable, ``0`` for a dim of one element, a
+    coordinate that replaced the slice) names no block.
+    """
+    env = CompileEnvironment.current()
+    blocks: list[int] = []
+    tensor_dim = 0
+    for index in subscript:
+        if index is None:
+            continue
+        if isinstance(index, slice) and tensor_dim < min(tensor.ndim, len(index_exprs)):
+            address = index_exprs[tensor_dim]
+            full = index == slice(None)
+            extent = (
+                tensor.shape[tensor_dim]
+                if full
+                else compute_slice_size(index, tensor.shape[tensor_dim])
+            )
+            names = None if full else _cute_expr_names(address)
+            for block_id in _matching_block_ids(env, extent):
+                index_var = _cute_active_index_var(state, block_id)
+                if (
+                    index_var is not None
+                    and (index_var == address if names is None else index_var in names)
+                    and block_id not in blocks
+                ):
+                    blocks.append(block_id)
+        tensor_dim += 1
+    return blocks
+
+
+def _cute_expr_names(expr: str) -> set[str]:
+    """The names the text of a generated expression reads."""
+    return {
+        node.id
+        for node in ast.walk(ast.parse(expr, mode="eval"))
+        if isinstance(node, ast.Name)
+    }
+
+
+def _cute_mask_with_slice_addresses(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: list[object] | tuple[object, ...],
+    index_exprs: Sequence[str],
+    mask_expr: str | None,
+) -> str | None:
+    """``mask_expr`` and, for each slice of ``subscript``, the mask of the
+    block whose lanes address it: the last step of ``_cute_combined_mask``,
+    for every access that hands it its index expressions.
+
+    The walk of ``_cute_combined_mask`` binds a slice to the first block of
+    the slice's extent that has a mask variable, while the address is the
+    index of the block ``_cute_resolve_active_slice_block_id`` chose.  The
+    two are one
+    block unless a loop tile of the same extent is open at the access and is
+    no entry of the subscript: the mask builder then takes that tile's mask
+    and nothing bounds the slice's own lanes, which run past the dim whenever
+    the block launches more lanes than the dim has elements (8 lanes for 6).
+    A store under that mask alone writes past its row, and past its tensor in
+    the last row; a load reads there.
+
+    The masks are added to what the builder returned and nothing is taken
+    away: an access loses only the lanes of the slice that are past the dim,
+    and no thread that did not run it starts to.  A block without a mask
+    variable (its lanes are the dim's elements) adds nothing, and a mask the
+    builder already holds is not repeated, so an access whose slice the
+    builder bound to the addressing block keeps its text.
+    """
+    held = set() if mask_expr is None else _cute_expr_names(mask_expr)
+    added: list[str] = []
+    for block_id in _cute_slice_address_blocks(state, tensor, subscript, index_exprs):
+        mask_var = _cute_active_mask_var(state, block_id)
+        if mask_var is not None and mask_var not in held and mask_var not in added:
+            added.append(mask_var)
+    if not added:
+        return mask_expr
+    terms = [f"({mask_var})" for mask_var in added]
+    return " and ".join(terms if mask_expr is None else [mask_expr, *terms])
 
 
 def _cute_synthetic_arange_lane_bound(

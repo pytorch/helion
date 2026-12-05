@@ -943,6 +943,7 @@ def _maybe_codegen_cute_packed_rhs_load(
         [*leading_subscript, subscript[-1]],
         extra_mask,
         tensor=tensor,
+        index_exprs=[*leading_index_exprs, col_index],
     )
     if col_mask is not None:
         mask_terms.append(col_mask)
@@ -1791,15 +1792,18 @@ def _cute_lane_strategy(state: CodegenState, block_id: int) -> object | None:
     return None
 
 
-def _cute_stack_tensor_offset_expr(
+def _cute_stack_tensor_index_exprs(
     state: CodegenState,
     tensor_like: torch.Tensor,
     subscript: list[object],
     ast_subscript: list[object] | tuple[object, ...],
     *,
     for_store: bool = False,
-) -> str:
-    env = CompileEnvironment.current()
+) -> list[str]:
+    """The index expressions a stack tensor's access addresses
+    ``tensor_like`` with, one per dim: its offset is built from them
+    (``_cute_stack_tensor_offset_expr``) and its guard is bound to them
+    (``_cute_stack_tensor_mask_expr``)."""
     index_exprs = _cute_index_exprs(
         state,
         subscript,
@@ -1811,6 +1815,23 @@ def _cute_stack_tensor_offset_expr(
     )
     if "None" in index_exprs:
         raise exc.BackendUnsupported("cute", "inactive stack tensor load dimension")
+    return index_exprs
+
+
+def _cute_stack_tensor_offset_expr(
+    state: CodegenState,
+    tensor_like: torch.Tensor,
+    subscript: list[object],
+    ast_subscript: list[object] | tuple[object, ...],
+    *,
+    for_store: bool = False,
+    index_exprs: list[str] | None = None,
+) -> str:
+    env = CompileEnvironment.current()
+    if index_exprs is None:
+        index_exprs = _cute_stack_tensor_index_exprs(
+            state, tensor_like, subscript, ast_subscript, for_store=for_store
+        )
     index_dtype = env.index_type()
     terms = []
     for dim, index in enumerate(index_exprs):
@@ -1827,18 +1848,43 @@ def _cute_stack_tensor_mask_expr(
     extra_mask: ast.AST | None,
     *,
     for_store: bool = False,
+    index_exprs: list[str] | None = None,
 ) -> str | None:
+    """The guard of a stack tensor's access: the masks of ``tensor_like``'s
+    subscript and of the lanes the pointer value lies on.
+
+    ``index_exprs`` address ``tensor_like``
+    (``_cute_stack_tensor_index_exprs``): each of its slices is guarded by
+    the block whose lanes address it, as in any other access, since a lane
+    of a slice past its dim addresses memory behind the pointed-to tensor.
+    A masked lane of the pointer load holds the pointer 0.
+    """
     terms = []
     tensor_mask = _cute_combined_mask(
         state,
         subscript,
         extra_mask,
         tensor=tensor_like,
+        index_exprs=index_exprs,
         include_tensor_index_masks=False,
         for_store=for_store,
     )
     if tensor_mask is not None:
         terms.append(tensor_mask)
+    # The pointer table's mask is the builder's walk, without index
+    # expressions.  The walk is exact where each dim of the pointer value
+    # is the symbol of the block that loaded it: that is the one block the
+    # walk has for the dim, and the block whose lanes hold the pointer.  A
+    # pointer value is loaded on the device (a host table is refused), and
+    # a load through tiles, slices or a loaded index gives it such dims.
+    # (A table indexed by a host tensor that has dims would give a dim that
+    # is no block's: such an index entry is refused when the kernel's code
+    # is generated, ``HostTensorDirectUsage``.)  One form is outside that,
+    # and neither the walk nor a second resolution of the dim would know
+    # its block: pointers loaded through a full slice whose own block is
+    # not active at the load are addressed by another active block of the
+    # extent (``_cute_resolve_active_slice_block_id``), while the value's
+    # dim keeps the slice block's symbol.  It cannot be rendered today.
     stack_mask = _cute_combined_mask(
         state,
         [slice(None)] * dev_ptrs.ndim,
@@ -1899,15 +1945,29 @@ class StackTensorAddress:
         _tensor_like_ast, dev_ptrs_ast = stack_tensor_ast
         assert isinstance(dev_ptrs_ast, ast.AST)
         tensor_like, dev_ptrs = tensor
-        offset_expr = _cute_stack_tensor_offset_expr(
+        index_exprs = _cute_stack_tensor_index_exprs(
             state, tensor_like, [*subscript], ast_subscript, for_store=for_store
+        )
+        offset_expr = _cute_stack_tensor_offset_expr(
+            state,
+            tensor_like,
+            [*subscript],
+            ast_subscript,
+            for_store=for_store,
+            index_exprs=index_exprs,
         )
         target_dtype = CompileEnvironment.current().backend.dtype_str(tensor_like.dtype)
         pointer = _cute_stack_tensor_pointer_expr(
             target_dtype, dev_ptrs_ast, offset_expr
         )
         mask = _cute_stack_tensor_mask_expr(
-            state, tensor_like, dev_ptrs, [*subscript], extra_mask, for_store=for_store
+            state,
+            tensor_like,
+            dev_ptrs,
+            [*subscript],
+            extra_mask,
+            for_store=for_store,
+            index_exprs=index_exprs,
         )
         return cls(target_dtype, pointer, mask)
 
@@ -2015,7 +2075,12 @@ def _codegen_cute_store_stack_load(
             f"({stack_ptr_expr}).load()",
         )
         mask_expr = _cute_combined_mask(
-            state, [*subscript], extra_mask, tensor=tensor, for_store=True
+            state,
+            [*subscript],
+            extra_mask,
+            tensor=tensor,
+            index_exprs=target_indices,
+            for_store=True,
         )
         if mask_expr is None:
             body = f"    {store_expr}"
@@ -2081,7 +2146,12 @@ def _codegen_cute_store_stack_load(
         value=value,
     )
     mask_expr = _cute_combined_mask(
-        state, [*subscript], extra_mask, tensor=tensor, for_store=True
+        state,
+        [*subscript],
+        extra_mask,
+        tensor=tensor,
+        index_exprs=rewritten_index_exprs,
+        for_store=True,
     )
     return _cute_guarded_store(state, store_expr, mask_expr)
 
@@ -2817,11 +2887,13 @@ def _codegen_cute_store_loaded_index_trailing_slices(
         [indexer_value],
         None,
         tensor=source_tensor,
+        index_exprs=source_indices[:1],
     )
     target_mask = _cute_combined_mask(
         state,
         prefix_subscript,
         extra_mask,
+        index_exprs=target_prefix,
         tensor=tensor,
         for_store=True,
     )
@@ -3321,7 +3393,12 @@ def _codegen_cute_store_expand_broadcast_tile(
         for pos, idx in enumerate(subscript)
     ]
     mask_expr = _cute_combined_mask(
-        state, base_subscript, extra_mask, tensor=tensor, for_store=True
+        state,
+        base_subscript,
+        extra_mask,
+        tensor=tensor,
+        index_exprs=index_exprs,
+        for_store=True,
     )
     dim_size = _cute_tensor_dim_size_expr(state, tensor, broadcast_dim)
     lane_bound = f"({broadcast_coord}) < {dim_size}"
@@ -3756,7 +3833,12 @@ def _store_access_site(
                 )
                 topk = _TopkStoreLanes(topk_lane_expr, topk_k, topk_bound)
     mask_expr = _cute_combined_mask(
-        state, mask_subscript, extra_mask, tensor=tensor, for_store=True
+        state,
+        mask_subscript,
+        extra_mask,
+        tensor=tensor,
+        index_exprs=index_exprs,
+        for_store=True,
     )
     site = AccessSite(tensor_name, index_exprs, regions, mask_expr)
     return site, value_readdressed, topk
@@ -7709,11 +7791,13 @@ def _cute_resolved_load_mask(
                     )
                 mask_subscript[pos] = env.block_sizes[candidates[0]].var
         tensor_dim += 1
+    # A partial slice stays a slice above; its lanes get their block's mask too.
     return _cute_combined_mask(
         state,
         mask_subscript,
         extra_mask,
         tensor=tensor,
+        index_exprs=index_exprs,
         include_tensor_index_masks=False,
         proven_index_bounds=proven_index_bounds,
     )

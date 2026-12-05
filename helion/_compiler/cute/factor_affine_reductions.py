@@ -1662,6 +1662,7 @@ def _pair_constexpr_loop(
     fp32_rmem: set[str],
     fp32_names: set[str],
     live_after: set[str],
+    canon: dict[str, str],
 ) -> ast.For | None:
     matched = _constexpr_loop(loop)
     if matched is None:
@@ -1711,6 +1712,15 @@ def _pair_constexpr_loop(
         ignored_calls=frozenset(id(call) for call in append_calls),
     ):
         return None
+    if any(
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in canon
+        for node in ast.walk(loop)
+    ):
+        # Storage is told apart by name (``_safe_lane_local_stores``): two
+        # names of one merged variable would pass for two tensors.
+        return None
     if not _safe_lane_local_stores(loop, lane_name, rmem_names):
         return None
     if len(accumulators) == 1 and _mutation_roots(loop):
@@ -1723,12 +1733,23 @@ def _pair_constexpr_loop(
     if definitions is None:
         return None
     local_names = set(definitions) - set(accumulators)
-    if lane_name in local_names:
+    # A local may be one of a carried variable's names (``canon`` maps each
+    # name that the rename merges with others to its group's name): the
+    # loops of the lane carry nest reload such a value from its lane tuple
+    # and bind its next one.  Whether a name the loop binds (a local, the
+    # lane index) is used behind the loop, is carried from one lane to the
+    # next, or is read behind a later binding of its variable, is asked of
+    # that variable.
+    local_variables = {canon.get(name, name) for name in local_names}
+    lane_variable = canon.get(lane_name, lane_name)
+    if lane_variable in local_variables:
         return None
-    if (local_names | {lane_name}) & live_after:
+    bound_variables = local_variables | {lane_variable}
+    if not bound_variables.isdisjoint(canon.get(name, name) for name in live_after):
         return None
 
-    seen: set[str] = set()
+    # Variable -> the name this pass of the loop bound it under last.
+    bound_as = {lane_variable: lane_name}
     accumulator_set = set(accumulators)
     for statement in loop.body:
         assigned = assigned_name(statement)
@@ -1741,11 +1762,18 @@ def _pair_constexpr_loop(
             reads.discard(assigned)
         elif reads & accumulator_set:
             return None
-        if reads & (local_names - seen):
-            # Reject forward and loop-carried scalar dependencies.
+        if any(
+            (variable := canon.get(name, name)) in bound_variables
+            and bound_as.get(variable) != name
+            for name in reads
+        ):
+            # Every read of a variable that the loop binds has to see the
+            # variable's latest binding in this pass of the loop, under the
+            # same name: no forward or lane-to-lane dependency, and no read
+            # that the rename hands a later binding.
             return None
         if assigned is not None:
-            seen.add(assigned)
+            bound_as[canon.get(assigned, assigned)] = assigned
 
     reads = _read_counts(loop.body)
     seeds: set[str] = set()
@@ -2068,7 +2096,9 @@ def _append_target(call: ast.Call) -> str | None:
     return call.func.value.id
 
 
-def _valid_append_output(body: list[ast.stmt], loop_index: int, loop: ast.For) -> bool:
+def _valid_append_output(
+    body: list[ast.stmt], loop_index: int, loop: ast.For, canon: dict[str, str]
+) -> bool:
     calls = [
         call for statement in loop.body if (call := _append_call(statement)) is not None
     ]
@@ -2077,7 +2107,9 @@ def _valid_append_output(body: list[ast.stmt], loop_index: int, loop: ast.For) -
     if len(calls) != 1 or _append_call(loop.body[-1]) is None:
         return False
     target = _append_target(calls[0])
-    if target is None:
+    # The list's empty start is looked up by name, as an accumulator's zero
+    # is (``_loop_accumulator_initializers``).
+    if target is None or target in canon:
         return False
     initializer = next(
         (
@@ -2108,7 +2140,7 @@ def _valid_append_output(body: list[ast.stmt], loop_index: int, loop: ast.For) -
 
 
 def _loop_accumulator_initializers(
-    body: list[ast.stmt], loop_index: int, loop: ast.For
+    body: list[ast.stmt], loop_index: int, loop: ast.For, canon: dict[str, str]
 ) -> dict[str, int] | None:
     accumulators = {
         name
@@ -2118,6 +2150,18 @@ def _loop_accumulator_initializers(
     }
     if not accumulators:
         return {}
+    # The zero start is looked up by name: the nearest earlier write of the
+    # name is a zero literal and nothing between it and the loop reads or
+    # writes the name.  A binding of the variable under another name would
+    # not show (a loop that overwrites a carried value binds one and reads
+    # none), so an accumulator that is one of a merged variable's names
+    # (``canon``'s keys: the names of the rename groups) has no known start
+    # and its loop is left alone.  The lowerings' own lane sums are no such
+    # names: an accumulator is a name that its lane loop reads and binds
+    # itself (``x = x + term``), and an update of a kernel's carried value
+    # binds another name of its variable.
+    if not accumulators.isdisjoint(canon):
+        return None
     result: dict[str, int] = {}
     for accumulator in accumulators:
         initializer = next(
@@ -2151,6 +2195,7 @@ def _pack_fp32_block(
     fp32_rmem: set[str],
     fp32_names: set[str],
     live_out: set[str],
+    canon: dict[str, str],
 ) -> list[ast.stmt]:
     live_after_statement = _live_before_suffixes(body, live_out)
     for statement_index, statement in enumerate(body):
@@ -2175,6 +2220,7 @@ def _pack_fp32_block(
                             child,
                             statement_live_out,
                         ),
+                        canon=canon,
                     ),
                 )
 
@@ -2184,9 +2230,11 @@ def _pack_fp32_block(
         if not isinstance(statement, ast.For) or _constexpr_loop(statement) is None:
             index += 1
             continue
-        initializer_indices = _loop_accumulator_initializers(body, index, statement)
+        initializer_indices = _loop_accumulator_initializers(
+            body, index, statement, canon
+        )
         if initializer_indices is None or not _valid_append_output(
-            body, index, statement
+            body, index, statement, canon
         ):
             index += 1
             continue
@@ -2219,6 +2267,7 @@ def _pack_fp32_block(
             fp32_rmem=fp32_rmem,
             fp32_names=fp32_names,
             live_after=live_after,
+            canon=canon,
         )
         if paired is None:
             index += 1
@@ -2268,12 +2317,18 @@ def pack_fp32_constexpr_loops(
     fast_math: bool,
     target_device_capability: tuple[int, int] | None,
     float_scalar_names: set[str] | frozenset[str] = frozenset(),
+    rename_groups: dict[str, str] | None = None,
 ) -> list[ast.stmt]:
     """Pair independent fp32 loop lanes into Blackwell packed instructions.
 
     Packed f32x2 arithmetic changes evaluation order and is therefore enabled
     only for fast-math kernels.  The FFMA2 path is validated on Blackwell; all
     older or unknown targets retain their scalar generated AST.
+
+    ``rename_groups`` maps each name that ``ast_rename`` merges with others
+    to its group's name.  A loop that accumulates into such a name, appends
+    to one or subscripts one is left alone, and what the names a loop binds
+    are read by is asked of their variables.
     """
     if (
         not fast_math
@@ -2298,6 +2353,7 @@ def pack_fp32_constexpr_loops(
             fp32_rmem=fp32_rmem,
             fp32_names=fp32_names,
             live_out=set(),
+            canon=rename_groups or {},
         )
     ]
 
@@ -3204,6 +3260,12 @@ def _hoist_factored_block(
         if isinstance(statement, ast.For) and isinstance(
             getattr(statement, HELION_LANE_LOOP_VAR_ATTR, None), str
         ):
+            # The hoist and the fusion below decide invariance, single
+            # definitions and liveness by name, with no rename groups.  Safe
+            # for what they match: the direct statements of a lane loop over
+            # the factoring pass's own ``_helion_factored_*`` sums, names of
+            # FX temporaries that no ``_phi`` merges.  A looser match needs
+            # the rename groups: a carried variable has several names here.
             replacement = _hoist_one_invariant_reduction(
                 statement,
                 occupied,

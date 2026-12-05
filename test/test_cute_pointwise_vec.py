@@ -33,6 +33,8 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing.carried_product_kernels import KERNELS as CARRIED_PRODUCT_KERNELS
+from helion._testing.carried_product_kernels import carried_product_input
 from helion._testing.cute_flat_row_kernels import cast_copy
 from helion._testing.cute_flat_row_kernels import cast_into
 from helion._testing.cute_flat_row_kernels import scale_between_views
@@ -1103,6 +1105,19 @@ class TestCutePointwiseVec(TestCase):
                 self.assertGreater(int((expected_tensor != 0).sum()), 900)
                 torch.testing.assert_close(out, expected_tensor, rtol=0, atol=0)
                 self.assertIn("cute.math.fma(", code)
+
+    def test_a_contracted_product_reaches_its_variables_readers(self) -> None:
+        """A loop carries the variable of a product that an addition reads.
+        Contracted into the addition, the product still reaches the loop's
+        next iteration and the code after the loop (they read the variable's
+        initial value while the contraction dropped its binding); and an
+        addition behind a loop that binds the variable anew reads the
+        loop's value, not the product ahead of the loop.
+        ``test_cute_fuse_fma_carries.py`` checks the generated code."""
+        x = carried_product_input(DEVICE)
+        for kernel, reference in CARRIED_PRODUCT_KERNELS:
+            with self.subTest(kernel=kernel.name):
+                torch.testing.assert_close(kernel(x), reference(x))
 
     def test_half_precision_addcmul_rounds_once(self) -> None:
         """``torch.addcmul`` of bf16 or fp16 tensors returns the 16-bit value

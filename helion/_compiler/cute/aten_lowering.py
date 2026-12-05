@@ -1772,7 +1772,9 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
         if iota_length is not None and iota_length != physical:
             terms.append(f"({local}) < ({iota_length})")
         terms.extend((f"({selected}) >= 0", f"({selected}) < ({physical})"))
-    other_mask = _cute_combined_mask(state, proxies, None, tensor=tensor)
+    other_mask = _cute_combined_mask(
+        state, proxies, None, tensor=tensor, index_exprs=index_exprs
+    )
     if other_mask is not None:
         terms.append(other_mask)
     mask_expr = " and ".join(f"({term})" for term in terms)
