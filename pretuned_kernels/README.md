@@ -230,6 +230,14 @@ sweep on an RTX 5090, per layer kind, with the plan's other knobs at their
 defaults. Correctness is checked against the fp32 reference within 5e-3
 relative error.
 
+`bf16_kv_prefill_attention_cute_dynamic` is the same attention with the query
+length T a runtime size (`static_shapes=False`; every other size and every
+stride the plan's launch bakes in specialized), whose one compiled launch serves
+every T of an alignment class. Each layer kind has two ranges of T, each with a
+config (`_t_ranges_bf16_kv_prefill_attention_cute_cuda_sm120.py`), measured on
+an RTX 5080. `python bf16_kv_prefill_attention_cute.py --dynamic` benchmarks it
+at T = 256 to 4096 beside the static kernel (`helion_static`) and the baselines.
+
 `grouped_gemm` compares Helion with the same pinned CUTLASS kernel. Required
 device pointer tables are initialized before graph capture, and both
 implementations are checked against the same pointer-target outputs before

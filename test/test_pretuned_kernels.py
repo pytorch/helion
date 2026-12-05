@@ -598,6 +598,66 @@ def test_int4_int8_m_range_tables_hold_normalized_sm120_configs(name: str) -> No
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+def test_bf16_kv_prefill_attention_t_range_table_holds_normalized_sm120_configs() -> (
+    None
+):
+    """The BF16-KV attention entry's runtime-length table (RTX 5080 configs) has two ascending ranges of T for each
+    layer kind, the last one open, and the modelled sm120 target normalizes each config, on a binding whose T is a
+    runtime size, with the attention plan's five knobs kept.  An unseen pool takes the ranges of the nearest listed one
+    of its layer kind, and an empty query gives an empty output before any binding or device query."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    module = _import_pretuned_kernel_module("bf16_kv_prefill_attention_cute")
+    table = module.t_range_table("sm120")
+    assert sorted(table) == [(False, 131072, 2), (True, 6143, 2)]
+
+    def arguments(lq: int, window: int, rows: int, columns: int) -> tuple[object, ...]:
+        return (
+            torch.empty(32, lq, 128, dtype=torch.bfloat16),
+            torch.empty(rows, columns, 2, 128, dtype=torch.bfloat16),
+            torch.empty(rows, columns, 2, 128, dtype=torch.bfloat16),
+            torch.zeros(2, 4, dtype=torch.int32),
+            window,
+            1.0 / math.sqrt(128),
+        )
+
+    with sm120_render_target():
+        for (sliding, rows, hkv), ranges in table.items():
+            assert [last for last, _ in ranges] == [1023, None]
+            for last, config in ranges:
+                t = 1024 if last is None else last
+                assert (
+                    module.pick_range(
+                        module.nearest_t_ranges(table, sliding, rows, hkv), t
+                    )
+                    is config
+                )
+                kernel = module.dynamic_kernel(json.dumps(config, sort_keys=True))
+                args = arguments(t, 2048 if sliding else 0, rows, 2 if sliding else 1)
+                bound = kernel._bind_isolated(args)
+                assert bound.config_spec.cute_bf16_kv_attention_available
+                with bound.env:
+                    normalized = bound.config_spec.normalized_config(
+                        helion.Config(**config)
+                    ).config
+                # the plan's knobs kept (the block sizes only size the lowering it displaces)
+                knobs = {
+                    k: v
+                    for k, v in config.items()
+                    if k.startswith("cute_bf16_kv_attn_")
+                }
+                assert {key: normalized[key] for key in knobs} == knobs, (sliding, t)
+                assert len(knobs) == 5
+    assert module.nearest_t_ranges(table, True, 3071, 2) is table[(True, 6143, 2)]
+    assert module.nearest_t_ranges(table, False, 16384, 2) is table[(False, 131072, 2)]
+    empty = arguments(0, 2048, 6143, 2)
+    out = module.bf16_kv_prefill_attention_cute_dynamic(*empty)
+    assert out.shape == (32, 0, 128) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 def test_bf16_kv_prefill_attention_table_holds_normalized_sm120_configs() -> None:
     """The BF16-KV attention entry is registered for sm120, its table has a
     config for each layer kind of the benchmark sweep, the modelled RTX 5090
@@ -2372,6 +2432,19 @@ class TestPretunedCuteCodegen(TestCase):
         _import_pretuned_kernel_module(
             "bf16_kv_prefill_attention_cute"
         ).correctness_check()
+
+    @pytest.mark.slow
+    def test_bf16_kv_prefill_attention_cute_dynamic(self) -> None:
+        """The BF16-KV attention entry's runtime-length kernel matches the fp32 reference within 5e-3 for both layer
+        kinds at T = 1, 5, 37, both sides of each range edge and 4096, and T = 256 and 512 reuse one binding and
+        one compiled launch."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest(
+                "bf16_kv_prefill_attention_cute is pretuned for NVIDIA SM120."
+            )
+        _import_pretuned_kernel_module(
+            "bf16_kv_prefill_attention_cute"
+        ).dynamic_correctness_check()
 
     def test_mxfp8_gemm_cute_untuned_small_k(self) -> None:
         """An untuned shape takes the nearest tuned config, which loads its
