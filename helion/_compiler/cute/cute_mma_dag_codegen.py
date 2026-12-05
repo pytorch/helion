@@ -2363,6 +2363,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                                 paired,
                                 pred,
                                 pred_hi=pred_hi,
+                                hi_address=self.pair_hi_address(init, tuple(coords)),
                             )
                             self.set_tile_leaf(init, 0, lo)
                             self.set_tile_leaf(init, 1, hi)
@@ -2431,6 +2432,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                             pred,
                             pred_hi=pred_hi,
                             readonly=self.readonly(init),
+                            hi_address=self.pair_hi_address(init, tuple(coords)),
                         )
                         self.emit(f"{self.reg(carry.slot, am, an, 2 * half)} = {lo}")
                         self.emit(
@@ -4373,6 +4375,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                                 pred,
                                 pred_hi=pred_hi,
                                 readonly=self.readonly(access),
+                                hi_address=self.pair_hi_address(access, tuple(coords)),
                             )
                         self.set_tile_leaf(access, 0, lo)
                         self.set_tile_leaf(access, 1, hi)
