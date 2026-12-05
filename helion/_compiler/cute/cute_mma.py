@@ -8953,8 +8953,12 @@ def _analyze_mma_output_stores(
         if tcgen05_sinks_only(graphs, mma_node):
             # Row-reduction sinks alone: no output tile, so neither an
             # explicit epilogue tile nor the TMA-store direct-entry path.
+            # The operands still name their batch: one off its tile's begin
+            # is marked as it is beside a tile store.
             return _MmaOutputStoreAnalysis(
-                explicit_epi_tile_compatible=False, output_column_major=False
+                explicit_epi_tile_compatible=False,
+                output_column_major=False,
+                batch_off_its_begin=off_its_begin,
             )
         return None
     # Asked are the stores of the epilogue's chains, with the stores it adopts.
