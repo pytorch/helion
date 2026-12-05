@@ -108,22 +108,16 @@ DSMEM_TENSORS = frozenset({"norm_partial", "norm_input"})
 def _route(logits, bias, live, experts, routed_scale):
     """A token's top-8 from its FP32 router logits [experts] (noaux_tc with one
     group): the sigmoid scores, the picks the largest score + bias in full FP32
-    (``stable_key``'s order: ties to the lower expert), one int32 max of the
-    order-preserving value bits and one min of the expert at it per pick; the
-    picks' scores over their sum (one reduction) times ``routed_scale``. Its ids
-    in pick order (``experts`` where ``live`` fails), weights and the picks as a
-    bitmap of the experts."""
+    (``stable_key``'s order: ties to the lower expert), the top-8 of the
+    order-preserving value bits (one sort network, largest first, ties to the
+    lower index); the picks' scores over their sum (one reduction) times
+    ``routed_scale``. Its ids in pick order (``experts`` where ``live`` fails),
+    weights and the picks as a bitmap of the experts."""
     scores = torch.sigmoid(logits)
     bits = (scores + bias).view(torch.int32)
     values = torch.where(bits < 0, -2147483648 - bits, bits)
     indices = hl.arange(experts).to(torch.int32)
-    picks = hl.arange(8)
-    ids = hl.full([8], 0, dtype=torch.int32)
-    for pick in hl.static_range(8):
-        best = torch.amax(values)
-        best_id = torch.amin(torch.where(values == best, indices, experts))
-        values = torch.where(indices == best_id, -2147483648, values)
-        ids = torch.where(picks == pick, best_id, ids)
+    ids = torch.topk(values, 8).indices.to(torch.int32)
     # Every pick's score in one reduction (one-hot sums: exact).
     weights = torch.sum(
         torch.where(indices[None, :] == ids[:, None], scores[None, :], 0.0), dim=1
