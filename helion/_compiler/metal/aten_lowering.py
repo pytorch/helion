@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch.fx.node import Node
@@ -24,13 +25,16 @@ from ..aten_lowering import stack_lowering
 from ..aten_lowering import view_dtype_lowering
 from ..aten_lowering import view_lowering
 from ..compile_environment import CompileEnvironment
+from ..host_function import HostFunction
 from .factored_dims import StackedValue
 from .factored_dims import merged_stack
 from .factored_dims import stacked
 from .msl_expr import cast_source
+from .positional_rebind import same_axis_layout
 
 if TYPE_CHECKING:
     from ..aten_lowering import LoweringContext
+    from .backend import MetalBackend
 
 
 def _input_ast(ctx: LoweringContext, node: Node) -> ast.AST:
@@ -59,16 +63,49 @@ def codegen_stack_metal(ctx: LoweringContext, node: Node) -> object:
     return stacked(ctx, node)
 
 
+def _augments_a_name() -> bool:
+    """Whether the kernel, a helper it defines included, updates a name by
+    augmented assignment."""
+    return any(
+        isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
+        for stmt in HostFunction.current().body
+        for node in ast.walk(stmt)
+    )
+
+
 @view_lowering.register_codegen("metal")
 @reshape_lowering.register_codegen("metal")
 def codegen_view_metal(ctx: LoweringContext, node: Node) -> object:
     tensor = map_arg(node.args[0], lambda arg: _env_arg(ctx, arg))
     if isinstance(tensor, StackedValue):
         return merged_stack(node, tensor)
+    if isinstance(tensor, ast.AST):
+        source = node.args[0]
+        assert isinstance(source, Node)
+        # Literal unit axes have no lanes. Do not erase a symbolic tile of
+        # extent one: it still carries its block identity.
+        source_axes, output_axes = (
+            [d for d in n.meta["val"].shape if not (isinstance(d, int) and d == 1)]
+            for n in (source, node)
+        )
+        if len(source_axes) == len(output_axes) and all(
+            map(same_axis_layout, source_axes, output_axes)
+        ):
+            backend = cast("MetalBackend", CompileEnvironment.current().backend)
+            if backend.lowers_in_place or _augments_a_name():
+                # The view would be the value it views, so an update in place
+                # would reach only its receiver, in whatever graph: an
+                # in-place method, or ``x += y``, which device code traces as
+                # ``x = x + y``.
+                raise exc.BackendUnsupported(
+                    "metal",
+                    f"{node.target}: a view in a kernel that updates a tensor in place",
+                )
+            return tensor
     raise exc.BackendUnsupported(
         "metal",
-        f"{node.target}: Metal lowers a view only where it merges a stacked dim "
-        "into the block dim before it",
+        f"{node.target}: Metal views must preserve the ordered non-singleton "
+        "thread layout or merge a stacked dim into the preceding block dim",
     )
 
 

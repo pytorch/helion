@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from ...autotuner.search_surface import BackendSearchSurface
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ..aten_lowering import Lowering
     from ..aten_lowering import LoweringContext
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import BlockSizeInfo
@@ -804,6 +805,14 @@ class MetalBackend(Backend):
         # The kernel's root grids and their trips, for screening autotune
         # candidates (``grid_budget``); recorded once the device IR is analysed.
         self._grid_roots: tuple[RootWork, ...] = ()
+        # Whether the kernel updates a tensor in place, in any graph; read by
+        # the view lowering (``aten_lowering.codegen_view_metal``).
+        self.lowers_in_place = False
+
+    def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
+        if node.meta.get("lowered_from_inplace"):
+            self.lowers_in_place = True
+        return super().pre_inductor_lowering(node)
 
     def reserved_device_names(self) -> frozenset[str]:
         # The phase helpers' namespace, the helpers a kernel body calls by
