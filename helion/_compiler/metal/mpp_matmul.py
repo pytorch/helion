@@ -576,6 +576,10 @@ class MppGroup:
     #: input :func:`_plan_update` left for ``fragment_lines`` to keep as a
     #: row value or stage (:func:`stage_update_vecs`).
     pending_vecs: list[tuple[Node, Node]] = dataclasses.field(default_factory=list)
+    #: A fragment group whose computed rhs the SIMD groups splitting its rows
+    #: build once, into a threadgroup tile they all read
+    #: (``fragment_mma.share_operands``); it keeps the lhs as the MMA's A.
+    share: bool = False
 
     @property
     def acc_dtype(self) -> torch.dtype:
@@ -1770,6 +1774,10 @@ def _plan_matmuls(
             plan.by_seed[fold.seed] = fold
     if fragment is not None:
         _carry_seeds(plan)
+        if fragment.share:
+            # Before any planning reads a group's orientation
+            # (``fragment_mma.transposed``).
+            fragment.share_operands(plan)
     if plan.by_matmul:
         if fragment is None:
             if lines is not None:
@@ -2736,6 +2744,9 @@ def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     for side, (node, operand) in enumerate(((lhs, group.lhs), (rhs, group.rhs))):
         if not operand.staged:
             # A view of a load before the loop (:func:`_invariant_view`).
+            continue
+        if side == 1 and group.share:
+            # Built at each run into the tiles its SIMD groups share.
             continue
         cone = _invariant_cone(node, loop, info.graph, set(info.block_ids), graphs)
         if cone is None:
