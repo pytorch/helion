@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import hashlib
 import itertools
 import logging
@@ -10,6 +11,7 @@ import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
+from typing import TypeVar
 from typing import cast
 
 import sympy
@@ -43,6 +45,7 @@ DependencyObligation = tuple[int, int | None, int | None]
 # tagged words a producer pushes into every rank's mirror of its tile.
 Transport = Literal["cluster", "counter", "inband", "peer_counter", "tagged"]
 IntegerExpression = Any
+_F = TypeVar("_F", bound="Callable[..., object]")
 RelationBounds = tuple[tuple[int, IntegerExpression, IntegerExpression, int], ...]
 ConcreteRelationBounds = tuple[tuple[int, int, int, int], ...]
 TargetRanges = tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...]
@@ -157,6 +160,36 @@ def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
     )
 
 
+_MEMOIZED: list[functools._lru_cache_wrapper[object]] = []
+
+
+def _memoized(function: _F) -> _F:
+    """``function`` (pure, of hashable relation terms: expressions, domains,
+    pieces) with its answers kept: the scheduler asks each relation the same
+    questions many times.  An unhashable argument is answered uncached;
+    forget_memoized() drops the answers.  A plan starts afresh, so an earlier
+    compile's answers never reach it; the last compile's (and its environment,
+    through known_nonnegative) stay until the next plan."""
+    cached = functools.lru_cache(maxsize=1 << 16)(function)
+    _MEMOIZED.append(cached)
+
+    @functools.wraps(function)
+    def call(*args: object, **kwargs: object) -> object:
+        try:
+            hash((args, tuple(kwargs.items())))
+        except TypeError:
+            return function(*args, **kwargs)
+        return cached(*args, **kwargs)
+
+    return cast("_F", call)
+
+
+def forget_memoized() -> None:
+    for cached in _MEMOIZED:
+        cached.cache_clear()
+
+
+@_memoized
 def _is_provably_nonnegative(
     expression: sympy.Expr,
     prove_nonnegative: Callable[[sympy.Expr], bool] | None,
@@ -315,6 +348,7 @@ def _projected_floor_range(
     )
 
 
+@_memoized
 def _analyze_integer_expression(
     expression: sympy.Expr,
     domain: CoordinateDomain | None = None,
@@ -801,6 +835,7 @@ class _CoordinateRelationPiece:
         )
 
 
+@_memoized
 def _canonical_piece(
     piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
 ) -> _CoordinateRelationPiece:
@@ -2871,6 +2906,7 @@ def _interval_hull(
     return None if low is None or high is None else (low, high)
 
 
+@_memoized
 def _rectangular_fiber_spec(
     relation: CoordinateRelation,
     *,
@@ -3563,6 +3599,7 @@ def _source_boxes_partition_domain(
     )
 
 
+@_memoized
 def _key_major_order(
     items: CoordinateRelation,
     keys: CoordinateRelation | None,
@@ -3880,6 +3917,7 @@ def _target_ranges_are_valid(
     return True
 
 
+@_memoized
 def _relation_piece_covers(
     available: _CoordinateRelationPiece,
     required: _CoordinateRelationPiece,
@@ -4208,6 +4246,7 @@ def _substitute_composed_expression(
     return bounds[0] if bounds is not None and bounds[0] == bounds[1] else rewritten
 
 
+@_memoized
 def _compose_point_relations(
     first: CoordinateRelation,
     following: CoordinateRelation,
