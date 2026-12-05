@@ -15,6 +15,7 @@ and the verify megakernels run the oracle in their own modules.
 
 from __future__ import annotations
 
+import dataclasses
 from unittest import mock
 
 import pytest
@@ -449,6 +450,36 @@ def split_k_partials(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _two_nested_reads(x: torch.Tensor) -> torch.Tensor:
+    """One task's two nested loops read two buffers the same producers write."""
+    rows, width = x.size()
+    tmp1 = torch.empty_like(x)
+    tmp2 = torch.empty_like(x)
+    out = torch.empty((rows,), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, width], block_size=[16, 16]):
+        tmp1[tr, tc] = x[tr, tc] + 1
+        tmp2[tr, tc] = x[tr, tc] + 2
+    for tr in hl.tile(rows, block_size=16):
+        acc = hl.zeros([tr], dtype=torch.float32)
+        for tk in hl.tile(width, block_size=16):
+            acc = acc + tmp2[tr, tk].sum(-1)
+        for tk in hl.tile(width, block_size=16):
+            acc = acc + tmp1[tr, tk].sum(-1)
+        out[tr] = acc
+    return out
+
+
+def _update_then_copy(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Two arguments a call may pass overlapping."""
+    (n,) = a.size()
+    out = torch.empty_like(b)
+    for tile in hl.tile(n, block_size=16):
+        a[tile] = a[tile] + 1
+    for tile in hl.tile(n, block_size=16):
+        out[tile] = b[tile]
+    return out
+
+
 def _reads_the_upper_half(x: torch.Tensor) -> torch.Tensor:
     """A view at a symbolic offset under dynamic shapes."""
     rows, width = x.size()
@@ -621,4 +652,53 @@ def test_the_oracle_finds_a_write_killed_by_a_partial_rewrite() -> None:
     roots, but not the tasks reading the columns the rewrite leaves."""
     with mock.patch.object(td, "_region_must_cover", lambda cover, target: True):
         report = _check(_kernel(_partial_rewrite), _f32(64, 128))
+    assert report.kinds() == {"unordered"}, report.findings
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_the_oracle_finds_a_nested_read_without_its_wait() -> None:
+    """Without the first nested loop's dependency, its read runs before the
+    task's only wait (in the second loop): a chain reaches the task, but not
+    the read."""
+    build = td.build_tile_dependency_graph
+
+    def without_tmp2(*args: object, **kwargs: object) -> td.TileDependencyGraph:
+        graph = build(*args, **kwargs)
+        kept = []
+        for edge in graph.edges:
+            dependencies = tuple(
+                d
+                for d in edge.access_dependencies
+                if graph.accesses[d.consumer_access_id].tensor_name != "tmp2"
+            )
+            if dependencies:
+                kept.append(dataclasses.replace(edge, access_dependencies=dependencies))
+        return dataclasses.replace(graph, edges=tuple(kept))
+
+    _check(_kernel(_two_nested_reads), _f32(64, 128)).assert_sound()
+    with mock.patch.object(td, "build_tile_dependency_graph", without_tmp2):
+        report = _check(_kernel(_two_nested_reads), _f32(64, 128))
+    assert report.kinds() == {"unordered"}, report.findings
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_the_oracle_compares_arguments_by_their_call_storage() -> None:
+    """Arguments the call passes as one tensor are one buffer (one allocation,
+    of inexact layouts): ordered, and without the dependency of b's read on
+    a's write, unordered."""
+    build = td.build_tile_dependency_graph
+
+    def without_edges(*args: object, **kwargs: object) -> td.TileDependencyGraph:
+        return dataclasses.replace(build(*args, **kwargs), edges=())
+
+    t = torch.randn(64)
+    report = _check(_kernel(_update_then_copy), (t, t))
+    report.assert_sound()
+    assert report.precision == (0, 0, 1), report.failures
+    with mock.patch.object(td, "build_tile_dependency_graph", without_edges):
+        report = _check(_kernel(_update_then_copy), (t, t))
     assert report.kinds() == {"unordered"}, report.findings
