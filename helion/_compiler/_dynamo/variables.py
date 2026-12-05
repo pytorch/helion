@@ -25,14 +25,22 @@ from helion._compat import supports_torch_compile_template_lowering
 from helion._compiler.ast_extension import ExtendedAST
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.backend_registry import get_backend
+from helion._compiler.type_info import CallableType
+from helion._compiler.type_info import DictType
+from helion._compiler.type_info import SequenceType
+from helion._compiler.type_info import StackTensorType
 from helion._compiler.type_info import TensorType
 import helion.exc as exc
+from helion.language.memory_ops import store
 from helion.runtime.kernel import Kernel
 
 _SYM_SCALAR_TYPES = (torch.SymInt, torch.SymFloat)
 _HOST_SEMANTIC_FINGERPRINT = "_host_semantic_fingerprint"
 _HOST_SEMANTIC_INPUT_NORMALIZATION = "_host_semantic_input_normalization"
 _REQUIRES_ISOLATED_LOWERING = "_requires_isolated_lowering"
+# In the spec of a kernel that stores through a stack tensor and of which the
+# capture declares no effect, and in no other kernel's spec.
+_STACK_TENSOR_STORES_ALONE = "_stack_tensor_stores_alone"
 
 if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslator
@@ -102,6 +110,81 @@ def _mutated_params(
         if name not in mutated:
             mutated.append(name)
     return mutated
+
+
+def _stored_tensor_type(node: ast.Call) -> object:
+    """The type of the ``tensor`` argument of ``node``, a call of ``hl.store``,
+    as the callee receives it: type propagation expands a starred sequence
+    and a ``**`` dict before the call's rule sees its arguments
+    (``TypePropagation.visit_Call``), so ``hl.store(*(tensors, index, value))``
+    and ``hl.store(**arguments)`` store through a stack tensor too."""
+
+    def type_of(argument: ast.AST) -> object:
+        return argument._type_info if isinstance(argument, ExtendedAST) else None
+
+    positional: list[object] = []
+    for argument in node.args:
+        if isinstance(argument, ast.Starred):
+            unpacked = type_of(argument.value)
+            if isinstance(unpacked, SequenceType):
+                positional.extend(unpacked.element_types)
+        else:
+            positional.append(type_of(argument))
+    if positional:
+        return positional[0]
+    for keyword in node.keywords:
+        if keyword.arg == "tensor":
+            return type_of(keyword.value)
+        if keyword.arg is None:
+            unpacked = type_of(keyword.value)
+            if isinstance(unpacked, DictType) and "tensor" in unpacked.element_types:
+                return unpacked.element_types["tensor"]
+    return None
+
+
+def _refuse_store_calls_on_stack_tensors(body: list[ast.stmt]) -> None:
+    """Refuse ``hl.store`` on a stack tensor.  The store goes through device
+    addresses, and the captured call declares the values the kernel returns
+    and the params it writes in place alone: a backend that removes calls
+    without a declared effect (aot_eager, Inductor) removes a kernel whose
+    only effects go through a stack tensor.  No capture held the call before
+    a backend took it (``Backend.takes_stack_tensor_store_calls``): there it
+    ended in ``NotInsideKernel`` where the kernel is bound."""
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ExtendedAST)
+                and isinstance(node.func._type_info, CallableType)
+                and node.func._type_info.value is store
+                and isinstance(_stored_tensor_type(node), StackTensorType)
+            ):
+                raise RuntimeError(
+                    "hl.store on a stack tensor is not supported with "
+                    "torch.compile: the store goes through device addresses, "
+                    "which the captured call does not hold as an effect of "
+                    "the kernel. Call the kernel outside the compiled function."
+                )
+
+
+def _stores_through_a_stack_tensor(body: list[ast.stmt]) -> bool:
+    """Whether the kernel of ``body`` stores through a stack tensor by the
+    subscript (``tensors[index] = value``).  Where such a kernel returns no
+    tensor and the capture has recorded no param of it as written in place,
+    the captured call declares no effect (a number that it returns is a
+    constant of the capture).  The captured graph runs the kernel as long as
+    it holds the call.  The step that makes the graph functional replaces it
+    by a call that declares no effect, which aot_eager and Inductor then
+    remove, and refuses the kernel there by ``_STACK_TENSOR_STORES_ALONE``
+    in its spec (``helion_kernel_wrapper_mutation_functionalize``)."""
+    return any(
+        isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Store)
+        and isinstance(node.value, ExtendedAST)
+        and isinstance(node.value._type_info, StackTensorType)
+        for stmt in body
+        for node in ast.walk(stmt)
+    )
 
 
 def _validate_return(
@@ -219,6 +302,7 @@ def infer_output_spec(
     # Dynamo capture must not publish fake-tensor-derived bounds into eager caches.
     bound = kernel._bind_isolated(args)
     assert bound.host_function, "kernel binding succeeded but host_function is None"
+    _refuse_store_calls_on_stack_tensors(bound.host_function.body)
     # Any user global can be rebound or mutated between capture and lowering.
     # The host fingerprint is intentionally conservative rather than a complete
     # serializer for arbitrary Python state, so such bounds lower in isolation.
@@ -233,16 +317,20 @@ def infer_output_spec(
     )
 
     if tree_spec is None:
-        return {
+        mutated_inputs = _mutated_params(bound.host_function.body, bind_param_tensors)
+        resultless: dict[str, Any] = {
             "leaf_specs": [],
             "tree_spec_str": None,
-            "mutated_inputs": _mutated_params(
-                bound.host_function.body, bind_param_tensors
-            ),
+            "mutated_inputs": mutated_inputs,
             _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
             _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
             _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
         }
+        if not mutated_inputs and _stores_through_a_stack_tensor(
+            bound.host_function.body
+        ):
+            resultless[_STACK_TENSOR_STORES_ALONE] = True
+        return resultless
 
     assert return_value is not None
     _validate_return(bound.host_function.body, return_value, flat_leaves)
@@ -331,6 +419,12 @@ def infer_output_spec(
                 spec["scalar_value"] = _remap_or_resolve(sv)
 
     mutated = _mutated_params(bound.host_function.body, bind_param_tensors)
+    # Numbers alone are constants of the capture, which keep no call.
+    stores_alone = (
+        not mutated
+        and all(spec["type"] != "tensor" for spec in leaf_specs)
+        and _stores_through_a_stack_tensor(bound.host_function.body)
+    )
     for alias_name in {n for n, _ in output_aliases.values()}:
         if alias_name not in mutated:
             mutated.append(alias_name)
@@ -348,7 +442,7 @@ def infer_output_spec(
                     f"that share storage ({', '.join(shared_names)}) in a Helion kernel"
                 )
 
-    return {
+    returning: dict[str, Any] = {
         "leaf_specs": leaf_specs,
         "tree_spec_str": pytree.treespec_dumps(tree_spec),
         "mutated_inputs": mutated,
@@ -357,6 +451,9 @@ def infer_output_spec(
         _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
         _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
     }
+    if stores_alone:
+        returning[_STACK_TENSOR_STORES_ALONE] = True
+    return returning
 
 
 def _unwrap_arg(a: VariableTracker) -> object:

@@ -1024,7 +1024,10 @@ def _stub_export_cache(
         settings=SimpleNamespace(static_shapes=static, index_dtype=None),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
-            index_dtype=torch.int32, wide_empty_grid=False, specialized_vars=set()
+            index_dtype=torch.int32,
+            wide_empty_grid=False,
+            specialized_vars=set(),
+            without_storage_facts=contextlib.nullcontext,
         ),
         kernel=helion.kernel(namespace["demo"], static_shapes=static),
         _normalized_config_copy=lambda config: config,
@@ -1951,7 +1954,10 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
         settings=SimpleNamespace(static_shapes=False, index_dtype=None),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
-            index_dtype=torch.int32, wide_empty_grid=False, specialized_vars=set()
+            index_dtype=torch.int32,
+            wide_empty_grid=False,
+            specialized_vars=set(),
+            without_storage_facts=contextlib.nullcontext,
         ),
         kernel=SimpleNamespace(
             name="demo",
@@ -2097,7 +2103,9 @@ def _bind_static_export_inputs(cache: AOTAutotuneCache, *args: object) -> None:
     # Only the generated child is stubbed; use the kernel's real binding signature.
     cache.args = args
     if not hasattr(cache.kernel, "env"):
-        cache.kernel.env = SimpleNamespace(specialized_vars=set())
+        cache.kernel.env = SimpleNamespace(
+            specialized_vars=set(), without_storage_facts=contextlib.nullcontext
+        )
         cache.kernel.host_function = None
     kernel = cache.kernel.kernel
     cache.kernel._base_spec_key = kernel._base_specialization_key(

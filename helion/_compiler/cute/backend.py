@@ -1870,6 +1870,10 @@ class CuteBackend(Backend):
         return True
 
     @property
+    def takes_stack_tensor_store_calls(self) -> bool:
+        return True
+
+    @property
     def lowers_mask_select(self) -> bool:
         return True
 

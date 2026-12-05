@@ -72,6 +72,10 @@ import torch
 from ... import exc
 from ...language import _decorators
 from ...language.scan_ops import _associative_scan
+from .dtypes import CUTLASS_DTYPE_NAME
+from .dtypes import CUTLASS_RESPELLED_DTYPES
+from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -497,6 +501,12 @@ def cute_reread_index(
     return index_exprs, mask_terms
 
 
+# The extrema among the calls of a combine function that the combine
+# emitter knows.
+_COMBINE_MIN_OPS = (torch.minimum, torch.ops.aten.minimum.default)
+_COMBINE_MAX_OPS = (torch.maximum, torch.ops.aten.maximum.default)
+
+
 def _cute_inline_combine_graph(
     state: CodegenState,
     helper_graph_info: object,
@@ -556,8 +566,8 @@ def _cute_inline_combine_graph(
         torch.ops.aten.ge.Tensor: ">=",
         torch.ops.aten.ge.Scalar: ">=",
     }
-    min_ops = (torch.minimum, torch.ops.aten.minimum.default)
-    max_ops = (torch.maximum, torch.ops.aten.maximum.default)
+    min_ops = _COMBINE_MIN_OPS
+    max_ops = _COMBINE_MAX_OPS
     where_ops = (torch.where, torch.ops.aten.where.self)
 
     env_map: dict[object, str] = dict(zip(placeholders, arg_vars, strict=True))
@@ -1028,6 +1038,139 @@ class _CuteScanCarry:
     valid: str | None
     # Register-fragment slot for the current column (``None`` = scalar carry).
     slot: str | None
+
+
+def _cute_warp_total(stream: _CuteScanStream, slot: str) -> str:
+    """A warp total of ``stream`` read back from ``slot`` of its
+    shared-memory buffer.  A scan of unsigned elements compiles across warps
+    only since this.
+
+    The DSL types a read through a pointer to an unsigned integer as the
+    signed integer of its width, from shared memory as from global memory
+    (where ``_cute_scalar_load_expr`` restores the type), so the total takes
+    its stream's type back before a combine reads it: one that joins the
+    reloaded total with an unsigned value, as ``torch.maximum`` selects one
+    of the two, is refused when the kernel is first launched."""
+    if stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES:
+        return f"{stream.dtype_str}({slot})"
+    return slot
+
+
+def _combine_keywords(helper_graph_info: HelperFunctionGraphInfo) -> list[str]:
+    """The keyword arguments the calls of a combine function pass (``alpha``
+    of ``torch.add`` and ``torch.sub``).
+
+    The combine emitter reads the positional operands of a call and none of
+    its keywords, so a combine function with one is not emitted as written:
+    ``torch.sub(a, b, alpha=-1)`` becomes ``a - b``."""
+    return sorted(
+        {
+            keyword
+            for node in helper_graph_info.graph.nodes
+            if node.op == "call_function"
+            for keyword in node.kwargs
+        }
+    )
+
+
+def _combine_respelled_dtypes(
+    helper_graph_info: HelperFunctionGraphInfo,
+) -> list[str]:
+    """The element types among the values of a combine function (its
+    streams and what it computes between them) that generated code spells
+    as another type (``CUTLASS_RESPELLED_DTYPES``), each with its spelling.
+
+    The combine emitter computes such a value in the spelled type, so a
+    combine function with one is not emitted as written:
+    ``a.to(torch.uint64)`` becomes ``cutlass.Int64(a)``, and the difference
+    of two such values is negative where PyTorch has wrapped it."""
+    return sorted(
+        {
+            f"{value.dtype} as {CUTLASS_DTYPE_NAME[value.dtype]}"
+            for node in helper_graph_info.graph.nodes
+            if isinstance(value := node.meta.get("val"), torch.Tensor)
+            and value.dtype in CUTLASS_RESPELLED_DTYPES
+        }
+    )
+
+
+def _unsigned_warp_scan_refusal(
+    helper_graph_info: HelperFunctionGraphInfo,
+) -> str | None:
+    """Why a scan of unsigned elements across warps is not taken with this
+    combine function, or None where it is.
+
+    Such a scan compiles only since its totals take their type back
+    (``_cute_warp_total``), so it is taken only where the combine emitter
+    emits the function as the kernel wrote it:
+
+    - no call passes a keyword (``_combine_keywords``);
+    - no operand is a Python number: the DSL gives ``a * 4`` of ``Uint8``
+      elements the type of the number, ``Int32``, where PyTorch keeps the
+      element's, so a comparison of it sees a value that PyTorch has wrapped;
+    - no call takes the maximum or the minimum of floating-point values (in
+      another stream of a tuple scan): the emitted ``lhs if lhs > rhs else
+      rhs`` drops a NaN on its left;
+    - no call takes tensor operands of different element types: the emitted
+      expression has no cast to the type PyTorch promotes the two to
+      (``int16`` for a ``uint8`` and an ``int8``) and leaves them to the
+      DSL's own rule (the condition of ``torch.where`` is no operand of
+      this kind);
+    - no value has an element type that generated code spells as another
+      type (``_combine_respelled_dtypes``): what the function computes
+      from ``a.to(torch.uint64)`` it computes as ``cutlass.Int64``.
+
+    The first two leave an unsigned scan across warps no way to write a
+    factor: the refusals say what is not taken and advise nothing.
+    """
+    keywords = _combine_keywords(helper_graph_info)
+    if keywords:
+        return (
+            f"passes a keyword argument ({', '.join(keywords)}): the combine "
+            "is emitted from the positional operands of its calls, without "
+            "the keyword"
+        )
+    where_ops = (torch.where, torch.ops.aten.where.self)
+    for node in helper_graph_info.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if any(isinstance(arg, (bool, int, float)) for arg in node.args):
+            return (
+                "takes a Python number: the number gives the emitted "
+                "expression its own type, where PyTorch keeps the type of "
+                "the elements"
+            )
+        operands = [
+            arg.meta["val"].dtype
+            for arg in (node.args[1:] if node.target in where_ops else node.args)
+            if isinstance(arg, torch.fx.Node)
+            and isinstance(arg.meta.get("val"), torch.Tensor)
+        ]
+        if len(set(operands)) > 1:
+            names = " and ".join(sorted({str(dtype) for dtype in operands}))
+            return (
+                f"takes operands of different element types ({names}): the "
+                "emitted expression leaves their promotion to the DSL, "
+                "where PyTorch has its own"
+            )
+        value = node.meta.get("val")
+        if (
+            node.target in (*_COMBINE_MIN_OPS, *_COMBINE_MAX_OPS)
+            and isinstance(value, torch.Tensor)
+            and value.dtype.is_floating_point
+        ):
+            return (
+                "takes the maximum or the minimum of floating-point values: "
+                "the emitted comparison drops a NaN on its left"
+            )
+    respelled = _combine_respelled_dtypes(helper_graph_info)
+    if respelled:
+        return (
+            "holds a value of an element type that generated code spells as "
+            f"another type ({', '.join(respelled)}): the emitted expression "
+            "computes in that type, where PyTorch computes in the value's own"
+        )
+    return None
 
 
 def _cute_scan_input_is_sorted(node: object) -> bool:
@@ -1674,6 +1817,20 @@ class _CuteScanEmitter:
         scan order into an exclusive prefix and, separately, all of the group's
         warps into the chunk total used for the lane-step carry.
         """
+        if any(stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES for stream in streams):
+            # This scan compiles only since its totals take their type back,
+            # so it is not let into what the combine emitter does not emit
+            # as written: it would run another function than the kernel's.
+            refusal = _unsigned_warp_scan_refusal(self.helper_graph_info)
+            if refusal is not None:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a scan of unsigned elements across warps whose combine "
+                    f"function {refusal}",
+                )
+            # Nor into a kernel that holds anything but the forms listed for
+            # it (``view_ops.first_unlisted_form``).
+            refuse_unlisted_forms(self.state.codegen, scans=True)
         geometry = self.geometry
         warps = geometry.threads // _CUTE_WARP_SIZE
         buffers: list[str] = []
@@ -1733,9 +1890,10 @@ class _CuteScanEmitter:
                 else f"{order} = {step}"
             )
             warp_totals: list[str] = []
-            for buffer in buffers:
+            for stream, buffer in zip(streams, buffers, strict=True):
                 warp_total = self.new_var("scan_warp_total")
-                self.emit(f"{warp_total} = {buffer}[{group_warp} + {order}]")
+                slot = f"{buffer}[{group_warp} + {order}]"
+                self.emit(f"{warp_total} = {_cute_warp_total(stream, slot)}")
                 warp_totals.append(warp_total)
             warp_total_valid: str | None = None
             if valid_buffer is not None:

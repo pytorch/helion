@@ -10,15 +10,19 @@ from .. import exc
 from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.indexing_strategy import SubscriptIndexing
+from .._compiler.indexing_strategy import is_block_size_index
 from .._compiler.utils import normalize_index_slices
 from . import _decorators
 from .stack_tensor import StackTensor
 
 if TYPE_CHECKING:
     import ast
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from .._compiler.inductor_lowering import CodegenState
+    from .._compiler.type_info import TypeInfo
+    from .._compiler.variable_origin import Origin
 
 # TileBeginWithOffset removed - using TileBeginWithOffsetPattern instead
 
@@ -42,7 +46,16 @@ def store(
     based on the hl.tile range.
 
     Args:
-        tensor: The tensor / stack tensor to store to
+        tensor: The tensor to store to. A stack tensor is taken by the call
+            under CuTe alone (``Backend.takes_stack_tensor_store_calls``),
+            and not in a kernel that ``torch.compile`` captures; where a
+            backend supports stack tensors, ``tensors[index] = value`` is
+            the spelling of a store through one without an ``extra_mask``.
+            Memory that a kernel stores through a stack tensor must not be
+            memory that it loads or stores through another tensor, through
+            another stack tensor, or through the same stack tensor at other
+            indices: a store through a stack tensor is not ordered against
+            such accesses
         index: The indices to use to index into the tensor
         value: The value to store
         extra_mask: The extra mask (beyond automatic tile bounds masking) to apply to the tensor
@@ -91,10 +104,97 @@ def _(
     # Allocate the reduction dims of full slices as ``tensor[index] = value``
     # and ``hl.load`` do, so the slots of the store have blocks to address
     # them by.
-    target = tensor if isinstance(tensor, torch.Tensor) else tensor[0]
+    if isinstance(tensor, torch.Tensor):
+        target = tensor
+    elif CompileEnvironment.current().backend.takes_stack_tensor_store_calls:
+        # The pair of a stack tensor.  A subscript on a ``StackTensor`` raises
+        # outside the device IR, so take ``tensor_like`` by unpacking, as the
+        # load's fake does.
+        target, _dev_ptrs = tensor
+    else:
+        # A backend that does not take the call keeps the statement it has
+        # always run here: of the pair that ``tensors[index] = value`` hands
+        # over it takes ``tensor_like``; of a stack tensor that the call
+        # hands over, the subscript raises ``NotInsideKernel``.
+        target = tensor[0]
     assert isinstance(target, torch.Tensor)
     SubscriptIndexing.compute_shape(target, index)
     return None
+
+
+def _check_store_call_on_stack_tensor(
+    tensor: TypeInfo,
+    index: TypeInfo,
+    value: TypeInfo,
+    extra_mask: TypeInfo | None = None,
+    *,
+    origin: Origin,
+) -> None:
+    """What ``hl.store`` takes on a stack tensor, for a backend that takes
+    the call."""
+    from .._compiler.type_info import LiteralType
+    from .._compiler.type_info import SequenceType
+    from .._compiler.type_info import StackTensorType
+    from .._compiler.type_info import SymIntType
+
+    if not isinstance(tensor, StackTensorType):
+        return
+    # Of its value the call takes what ``tensors[index] = value`` takes, by
+    # that form's own rule: a tensor of the stack's rank, as the rule counts
+    # it, or a number.  The call adds the ``extra_mask`` and nothing else.
+    # (The fake sees both spellings again when the device IR is traced, with
+    # every tile of the subscript as its block size: there an index the
+    # kernel writes as ``tile.block_size``, which the rule counts as a
+    # number, cannot be told from the tile.)
+    tensor.propagate_setitem(index, value, origin)
+    masked = extra_mask is not None and not (
+        isinstance(extra_mask, LiteralType) and extra_mask.value is None
+    )
+    if masked and any(
+        isinstance(key, SymIntType) and is_block_size_index(key.value)
+        for key in (index.unpack() if isinstance(index, SequenceType) else [index])
+    ):
+        # ``tensors[tile.block_size] = value`` binds, and its store is the
+        # tile's.  A store under a mask has no such form to keep: it is not
+        # let into the two readings of one index.  Only a tile's block size
+        # has two: a grid index, ``tile.begin`` and ``tile.id`` are
+        # coordinates to both.
+        raise exc.TypeInferenceError(
+            "hl.store through a stack tensor under an extra_mask takes no "
+            "tile's block size as an index: the store's rule counts "
+            "tile.block_size as a number, and the device IR reads it as the "
+            "tile. Index by the tile"
+        )
+
+
+def _gated_store_types(by_fake: Callable[..., TypeInfo]) -> Callable[..., TypeInfo]:
+    """The store's type propagation: ``by_fake``, the one ``register_fake``
+    gave it, behind the check of a call that holds a stack tensor where the
+    backend takes that call.  Every other call, and every call of another
+    backend, passes its arguments through as they are."""
+
+    def store_types(*args: TypeInfo, origin: Origin, **kwargs: TypeInfo) -> TypeInfo:
+        from .._compiler.type_info import StackTensorType
+
+        if CompileEnvironment.current().backend.takes_stack_tensor_store_calls and any(
+            isinstance(arg, StackTensorType) for arg in (*args, *kwargs.values())
+        ):
+            _check_store_call_on_stack_tensor(*args, origin=origin, **kwargs)
+        return by_fake(*args, origin=origin, **kwargs)
+
+    return store_types
+
+
+def _registered_type_function(api_function: object) -> Callable[..., TypeInfo]:
+    assert _decorators.is_api_func(api_function)
+    type_function = api_function._type_function
+    assert type_function is not None
+    return type_function
+
+
+_decorators.type_propagation(store)(
+    _gated_store_types(_registered_type_function(store))
+)
 
 
 def _record_pad_info(

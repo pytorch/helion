@@ -17,6 +17,8 @@ from torch.fx.experimental.proxy_tensor import get_proxy_slot
 from torch.fx.experimental.proxy_tensor import track_tensor_tree
 import torch.utils._pytree as pytree
 
+from helion._compiler._dynamo.variables import _STACK_TENSOR_STORES_ALONE
+
 if TYPE_CHECKING:
     from torch._subclasses.functional_tensor import BaseFunctionalizeAPI
 
@@ -243,6 +245,21 @@ def helion_kernel_wrapper_mutation_functionalize(
     tensor_args: dict[str, torch.Tensor],
     output_spec: dict[str, object],
 ) -> tuple[torch.Tensor | object, ...]:
+    if output_spec.get(_STACK_TENSOR_STORES_ALONE):
+        # The functional call below declares what the capture recorded: no
+        # value and no written param.  A backend that removes calls without
+        # a declared effect (aot_eager, Inductor) would remove it, and which
+        # backend follows is not known here.
+        raise RuntimeError(
+            "A kernel that stores through a stack tensor, returns no tensor "
+            "and has no argument that the capture records as written in place "
+            "is not supported with torch.compile where the backend makes the "
+            "captured graph functional: the stores go through device "
+            "addresses, a write that the functional call cannot declare, and "
+            "a backend that removes a call without declared effects "
+            "(aot_eager, inductor) would then run without the kernel. Call "
+            "the kernel outside the compiled function."
+        )
     unwrapped = ctx.unwrap_tensors(tensor_args)  # pyrefly: ignore[bad-argument-type]
     mutated_inputs = cast("list[str]", output_spec.get("mutated_inputs", []))
     with ctx.redispatch_to_next():
