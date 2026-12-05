@@ -18,8 +18,12 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from ..runtime.kernel import _INT32_INDEX_LIMIT
+from ..runtime.kernel import _tensor_index_class
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     import sympy
     from torch._inductor.scheduler import BaseSchedulerNode
@@ -61,6 +65,18 @@ def names_rdim(rnumel: sympy.Expr) -> bool:
     along it keeps a loop over tile_r of one block
     (HelionScheduling.create_kernel_choices())."""
     return bool(rnumel.is_Integer)
+
+
+def indexes_with_int32(sizes: Sequence[sympy.Expr | int]) -> bool:
+    """Whether Helion's automatic index width is Int32 for a kernel whose
+    largest tensor has `sizes`: the test it applies to each tensor of a
+    kernel (runtime.kernel._tensor_index_class: Int64 for more than
+    2**31 - 1 elements, or for none with a dim beyond that).  False for
+    symbolic sizes, whose width Helion picks per call."""
+    if not all(isinstance(size, int) or size.is_Integer for size in sizes):
+        return False
+    tensor = torch.empty([int(size) for size in sizes], device="meta")
+    return _tensor_index_class(tensor, _INT32_INDEX_LIMIT) == 0
 
 
 def factory_names_rdim(size: int) -> bool:

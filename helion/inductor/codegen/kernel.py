@@ -51,6 +51,7 @@ from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import dot_rows_on_x
 from ..support import factory_names_rdim
+from ..support import indexes_with_int32
 from ..support import names_rdim
 from ..support import split_k_reduction
 from .overrides import HelionOverrides
@@ -3685,6 +3686,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         0 for a max of -inf, ignores."""
         ops = V.ops
         value, *weight = values
+        if (
+            self.persistent_reduction
+            and not weight
+            and indexes_with_int32(list(self.numels.values()))
+        ):
+            # The rdim is one block: its max and its sum of exps are the
+            # result. An rdim of only -inf needs no guard: its terms are
+            # exp(-inf - -inf) = nan, so its sum is nan, as in eager. A
+            # kernel Helion indexes with Int64 keeps the guards below:
+            # dropping them slowed one of the configs measured there.
+            block_max = self.reduce_block_value("amax", value, dtype)
+            exp = ops.exp(ops.sub(value, block_max))
+            return block_max, self.reduce_block_value("sum", exp, dtype)
         neg_inf = ops.constant(float("-inf"), dtype)
         zero = ops.constant(0.0, dtype)
         block_max = self.reduce_block_value("amax", value, dtype)
@@ -3703,8 +3717,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             term = ops.where(ops.eq(block_max, neg_inf), zero, exp)
         block_sum = self.reduce_block_value("sum", term, dtype)
         if self.persistent_reduction:
-            # The row is one block: its max and sum are the result, with the
-            # sum nan for a row of only -inf, as below.
+            # One block holds the rdim of a kernel indexed with Int64, a
+            # split's part of the rdim, or its partials: its max and sum are
+            # the result, with the sum nan for an rdim of only -inf, as below.
             nan = ops.constant(float("nan"), dtype)
             return block_max, ops.where(ops.eq(block_max, neg_inf), nan, block_sum)
         acc_max = self.accumulator(float("-inf"), dtype)
