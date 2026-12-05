@@ -341,6 +341,67 @@ def diagonal_inside_the_carry_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Te
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def two_pass_row_norm(
+    x: torch.Tensor, first: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row's sum of squares over one loop of its groups, reduced after it
+    (``"sum"``, or ``"mean"`` through ``torch.mean``, whose lowering adds its
+    sum as an extra node), scales the values a sibling loop carries, whose
+    sum of squares and maximum are reduced after that loop: a fused RMS norm
+    and per-row quant."""
+    m, g, lanes = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    top = torch.empty([m], dtype=torch.float32, device=x.device)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        s = hl.zeros([tile_m, block_a, lanes], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            v = x[tile_m, tile_a, :]
+            s = s + v * v
+        if first == "mean":
+            inv = torch.rsqrt(torch.mean(torch.sum(s, 1), -1) / g + 1e-6)
+        else:
+            inv = torch.rsqrt(torch.sum(torch.sum(s, -1), -1) / (g * lanes) + 1e-6)
+        t = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        acc = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        for tile_b in hl.tile(g, block_size=block_b):
+            h = x[tile_m, tile_b, :] * inv[:, None, None]
+            t = t + h * h
+            acc = torch.maximum(acc, torch.abs(h))
+        total[tile_m] = torch.sum(torch.sum(t, -1), -1)
+        top[tile_m] = torch.amax(torch.amax(acc, -1), -1)
+    return total, top
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def sibling_sums_with_a_mean(
+    x: torch.Tensor, over: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two threaded sibling loops' carries, reduced after both, the second
+    through ``torch.mean`` over its ``:`` dim (``"lanes"``) or its block
+    (``"block"``)."""
+    m, g, lanes = x.shape
+    a_out = torch.empty([m], dtype=torch.float32, device=x.device)
+    b_out = torch.empty([m], dtype=torch.float32, device=x.device)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        s = hl.zeros([tile_m, block_a, lanes], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            s = s + x[tile_m, tile_a, :]
+        t = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        for tile_b in hl.tile(g, block_size=block_b):
+            t = t + x[tile_m, tile_b, :]
+        a_out[tile_m] = s.sum(-1).sum(-1)
+        if over == "lanes":
+            b_out[tile_m] = t.mean(-1).sum(-1)
+        else:
+            b_out[tile_m] = t.sum(-1).mean(-1)
+    return a_out, b_out
+
+
 def _collectives(msl: str) -> list[str]:
     """Each ``helion_red::group_*`` call's axis and span."""
     return [
@@ -381,6 +442,38 @@ class TestReducedAfterItsLoop(unittest.TestCase):
         msl = render_msl(maxima_read_in_a_third_loop, (x, y, z), config)
         self.assertIn("auto indices_2 = (offset_2 + tid[1]);", msl)
         self.assertEqual(_collectives(msl), ["1, 8", "1, 8"])
+
+    def test_second_pass_reads_the_first_reduced_scalar(self) -> None:
+        """The second loop's carries read the row scalar that the first
+        loop's after-loop combine left in every thread of the axis: it holds
+        no block's data, so they combine after their loop on the axis it
+        recorded, as the first loop's carry did, whether the scalar's sums
+        are written out or one comes from ``torch.mean``."""
+        x = torch.randn(4, 16, 32)
+        for form in ("sum", "mean"):
+            for first, second in ((8, 8), (4, 8), (8, 2)):
+                with self.subTest(form=form, block_sizes=[first, second]):
+                    config = helion.Config(
+                        block_sizes=[first, second],
+                        num_threads=[first, second],
+                        num_warps=8,
+                    )
+                    msl = render_msl(two_pass_row_norm, (x, form), config)
+                    collectives = _collectives(msl)
+                    self.assertCountEqual(collectives[:2], ["0, 32", f"1, {first}"])
+                    self.assertEqual(collectives[2:], ["0, 32", f"1, {second}"] * 2)
+
+    def test_sibling_carries_reduced_through_a_mean(self) -> None:
+        """A carry reduced through ``torch.mean``, whose sum is an extra node
+        of the mean's lowering with its inputs in a list, combines on its
+        loop's recorded axis, the mean over the ``:`` dim or over the
+        block."""
+        x = torch.randn(4, 16, 32)
+        config = helion.Config(block_sizes=[8, 8], num_threads=[8, 8], num_warps=8)
+        for over in ("lanes", "block"):
+            with self.subTest(over=over):
+                msl = render_msl(sibling_sums_with_a_mean, (x, over), config)
+                self.assertEqual(_collectives(msl), ["0, 32", "1, 8"] * 2)
 
     def test_loops_on_two_axes_refused(self) -> None:
         """Its loops gave the block two axes: neither is trusted."""

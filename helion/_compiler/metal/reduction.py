@@ -65,6 +65,8 @@ from .msl_reduction import SUPPORTED_ARGREDUCTIONS
 from .msl_reduction import SUPPORTED_REDUCTIONS
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
@@ -396,12 +398,16 @@ def uses_recorded_axis(device_fn: DeviceFunction, block_id: int) -> bool:
 
 
 def carry_only_operand(
-    device_fn: DeviceFunction, block_id: int, operand: torch.fx.Node, graphs: Graphs
+    device_fn: DeviceFunction,
+    block_id: int,
+    operands: Sequence[torch.fx.Node],
+    graphs: Graphs,
 ) -> bool:
-    """Whether a reduction over an exited block reads, through every value it
-    is computed from in any graph, only the block and the blocks that ran
-    around all its loops and run on the same axes still: the loops' own
-    carry, combined with values of the enclosing tiles.
+    """Whether a reduction over an exited block reads, through every value its
+    ``operands`` are computed from in any graph, only the block and the blocks
+    that ran around all its loops and run on the same axes still: the loops'
+    own carry, combined with values of the enclosing tiles and with values
+    that a reduction combined away to the enclosing tiles.
 
     The body puts threaded sibling loops on their nesting level's axis, and a
     value is one scalar per thread whose data lies where the loop that
@@ -416,7 +422,9 @@ def carry_only_operand(
     the block holds control flow: nested sibling tile loops there may share
     an axis, and a reduction over the running one may fold their diagonal
     into the carry.  Without nested loops the body's running blocks are the
-    block, on its own axis, and the enclosing tiles.
+    block, on its own axis, and the enclosing tiles.  It stops at a reduction
+    that combined a tile block away into a value over the enclosing tiles
+    alone (:func:`_combined_away`), as at an enclosing tile's value.
     """
     from ...language import _tracing_ops
     from ..compile_environment import CompileEnvironment
@@ -431,7 +439,7 @@ def carry_only_operand(
         if block in running and running[block] == axis
     }
     seen: set[torch.fx.Node] = set()
-    stack = [operand]
+    stack = list(operands)
     while stack:
         node = stack.pop()
         if node in seen:
@@ -443,6 +451,8 @@ def carry_only_operand(
                 other = env.get_block_id(size)
                 if other is not None and other not in allowed:
                     return False
+        if _combined_away(node, block_id):
+            continue
         if node.op == "placeholder":
             if graphs.carried(node):
                 return False
@@ -468,6 +478,39 @@ def carry_only_operand(
             return False
         stack.extend(node.all_input_nodes)
     return True
+
+
+def _combined_away(node: torch.fx.Node, block_id: int) -> bool:
+    """Whether ``node`` reduces a block away (a tile block or a reduction
+    dim) and leaves a value over neither that block nor ``block_id``: with
+    the walk's check of its sizes, a value over the enclosing tiles alone.
+
+    Such a value carries no block's data: a collective's stages fold the same
+    slots in the same order in every thread of the reduced block's axis, so
+    every thread holds the whole result.  The reduction answered for its own
+    operand where it was emitted (after its loop, by this check; inside it,
+    as the loop's combine).  A reduction reduces one dim, so any other block
+    its operand reads stays in its result: a result still over ``block_id``
+    may hold a diagonal that a reduction over a running sibling folded.  The
+    operand is every value input: a composite lowering's extra reduction
+    (``torch.mean``'s sum) takes its inputs as a list.
+    """
+    from ..compile_environment import CompileEnvironment
+    from ..inductor_lowering import ReductionLowering
+
+    if not isinstance(node.meta.get("lowering"), ReductionLowering):
+        return False
+    env = CompileEnvironment.current()
+
+    def blocks(n: torch.fx.Node) -> set[int]:
+        value = n.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            return set()
+        return {b for b in map(env.get_block_id, value.size()) if b is not None}
+
+    kept = blocks(node)
+    read = set().union(*map(blocks, node.all_input_nodes))
+    return block_id not in kept and bool(read - kept)
 
 
 def group_path(axis: int, dims: tuple[int, int, int]) -> str:
