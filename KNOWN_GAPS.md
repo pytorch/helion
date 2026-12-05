@@ -2571,3 +2571,69 @@ these labelled lines.
   partial sums stay below 2**24), which changes the generated code and
   timing of every int8 MPP matmul there and takes measurements on each.
 - Pinned by: none.
+
+## ref-eager-partial-tile-size-sums-padding
+
+- Area: reference mode (`HELION_INTERPRET=1`, every backend): a tile given
+  as a size to `expand`, `view`, `reshape` or a torch factory
+  (`torch.zeros`, `torch.ones`, `torch.full`, `new_zeros` and the like) in
+  the last, partial tile of its loop. helion.inductor emits such a kernel
+  for a value broadcast over the runs of a reduction (`over_tile_r()`).
+- What is wrong: ref mode gives a tile in those size arguments its block
+  size (`convert_size_arg`, through
+  `RefModeTorchFunctionMode._handle_size_arg_method`,
+  `_handle_factory_func` and `_handle_factory_method`), also in a partial
+  tile, so a reduction over such a dim adds the padding lanes, and a
+  `-1` beside the tile reshapes rows wrongly; compiled code masks the
+  padding lanes.
+
+  ```python
+  @helion.kernel(static_shapes=True, autotune_effort="none")
+  def k(x: torch.Tensor) -> torch.Tensor:  # x: [16, 128]
+      out = torch.empty([16], device=x.device, dtype=x.dtype)
+      for tile_x, tile_q in hl.tile([16, 3], block_size=[None, 4]):
+          v = x[tile_x, :].reshape([tile_x, 1, 128])
+          v = v.expand(tile_x, tile_q, 128)
+          out[tile_x] = torch.sum(torch.sum(v, -1), -1)
+      return out
+  ```
+
+  Compiled (Triton, H100) it returns `3 * x.sum(-1)`; in ref mode
+  `4 * x.sum(-1)`. In `hl.tile(3, block_size=4)`,
+  `x[tile, :].reshape(tile, -1).sum(-1)` of a `[3, 8]` `x` reshapes the
+  loaded `[3, 8]` to `[4, 6]` and returns wrong sums, and a loaded dim,
+  which holds the tile's 3 live lanes, cannot be sized by the tile:
+  `x[tile].reshape([tile, 1])` raises "shape '[4, 1]' is invalid for input
+  of size 3" and `x[tile][:, None].expand(tile, 8)` raises "The expanded
+  size of the tensor (4) must match the existing size (3) at non-singleton
+  dimension 0", forms that compiled code takes. Measured on `main` at
+  354f13853 and at a5e5b3a09.
+- Since: on `main` (354f13853) when this entry was added. `convert_size_arg`
+  has given the block size since db41224c4 (#495), so that `reshape` can
+  mix tiles with `tile.block_size` expressions.
+- Why deferred: ref mode holds a tile's dim at its live length in some
+  values (loads, `hl.full`, `hl.zeros`, `tile.index`) and at its block size
+  in others (the size arguments above), and reconciles the two only in
+  stores and in binary ops without a size-one dim (`_handle_binary_op`).
+  A local fix does not hold: giving the tile its live length in `expand`
+  (where it broadcasts a size-one dim or meets a load's live lanes) and in
+  `view`/`reshape` (where the block sizes do not hold the elements) makes
+  valid programs that run in ref mode today raise:
+  `torch.zeros([tile, 1]) + y[None, :].expand(tile, 8)` ("The size of
+  tensor a (4) must match the size of tensor b (3)") and, with two partial
+  tiles, `torch.ones([tile_x, 1]).expand(tile_x, tile_q).reshape(tile_x,
+  tile_q)` ("shape '[4, 4]' is invalid for input of size 12"), measured;
+  and with `expand` alone, `torch.ones([1]).expand(tile).reshape(tile)`
+  ("shape '[4]' is invalid for input of size 3"). Giving the live length
+  only where the block size raises (a loaded dim in `expand`, and the live
+  lengths in `view`/`reshape` where the block sizes do not hold the
+  elements) turns `x[tile][:, None].expand(tile, 8).reshape(tile, -1)`
+  from an error into rows sorted wrongly (sums of 6, 10, 14 for 8, 16, 24),
+  and `x[row][:, None].expand(row, col).view(row, col)` with a live row and
+  a padded column still raises, measured. A fix has to carry each tile
+  axis's extent through the factories, the size arguments and the binary
+  ops alike: a redesign of ref mode's tile sizes, with a pass over the
+  ref-eager suite.
+- Pinned by: none. `test/test_inductor_backend.py::TestInductorBackend::
+  test_reduction_runs_count_a_broadcast_value`, which reaches it through
+  helion.inductor, skips ref mode.

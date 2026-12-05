@@ -4518,25 +4518,32 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A sum over N and W of [4, 512, 640], 1.3M values, which Inductor
         # does not split (512 channels fill the GPU): its runs a tile, one
         # kernel (HelionChoices.reads_runs()), where layout_split() cut it into
-        # a kernel per run and one over the partials. A value that does not
-        # vary by run (x[0] broadcast over N, which shares no read with x's
-        # own sum and gets a kernel of its own) counts each of the 3 copies
-        # (over_tile_r() broadcasts it over tile_q), and an outer reduction,
+        # a kernel per run and one over the partials. An outer reduction,
         # whose rdim is no run of memory, keeps its flat rdim in the kernels
         # of the split Inductor takes.
         x = torch.randn(4, 512, 640, device=DEVICE)
         (source,) = self.compile(lambda x: x.sum([0, 2]), x, tol=1e-3)
         self.assertIn("hl.tile([512, 4], block_size=[None, 4])", source)
+        sources = self.compile(
+            lambda x: x.sum([0, 2]), torch.randn(3, 32, 64, 2, device=DEVICE), tol=1e-4
+        )
+        self.assertFalse(any("tile_q" in source for source in sources))
+
+    @skipIfRefEager(
+        "ref mode sizes the broadcast over tile_q's partial tile by its block "
+        "(KNOWN_GAPS.md, ref-eager-partial-tile-size-sums-padding)"
+    )
+    def test_reduction_runs_count_a_broadcast_value(self):
+        # A value that does not vary by run (x[0] broadcast over N, which
+        # shares no read with x's own sum and gets a kernel of its own) counts
+        # each of the 3 copies: over_tile_r() broadcasts it over tile_q, and
+        # tile_q's block of 4 masks its fourth lane.
         x = torch.randn(3, 16, 128, device=DEVICE)
         fn = lambda x: (x.sum([0, 2]), x[0].expand_as(x).sum([0, 2]))  # noqa: E731
         sources = self.compile(fn, x, tol=1e-4)
         self.assertEqual(len(sources), 2)
         self.assertTrue(all("tile_q" in source for source in sources))
         self.assertIn(".expand(tile_x, tile_q, rdim)", sources[1])
-        sources = self.compile(
-            lambda x: x.sum([0, 2]), torch.randn(3, 32, 64, 2, device=DEVICE), tol=1e-4
-        )
-        self.assertFalse(any("tile_q" in source for source in sources))
 
     def test_split_reduction_takes_its_producer(self):
         # A pointwise output that a split reduction sums (an activation's
