@@ -84,7 +84,8 @@ pretuned_kernels/
     ├── deepseek_v3_moe_nvfp4_tp/     # DeepSeek-V3 NVFP4 MoE + all-reduce + RMSNorm, TP4, decode and verify
     ├── deepseek_v3_attention_nvfp4_tp/
     ├── muse_spark/                   # Muse Spark verify: decoder layer (TP4, TP8), LM head, EP4 MoE
-    └── inkling2_small/               # Inkling-2-Small TP4 verify layers, served through vLLM
+    ├── inkling2_small/               # Inkling-2-Small TP4 verify layers, served through vLLM
+    └── inkling2_mini/                # Inkling-2-Mini TP1 verify: attention blocks + MoE, served through SGLang
 ```
 
 Each kernel ships with one heuristic file per supported compute capability.
@@ -146,6 +147,7 @@ there rather than replacing the discovery file.
 | `glm5_3_tp4` | GLM-5.3 NVFP4 at TP4, 6-token verify window: MLA prologue, sparse MLA + o_proj + all-reduce + norm, DSA indexer logits, MoE + all-reduce + norm; MTP draft input and LM head | torch references on synthetic weights (check); timed with cold weights, alone or (draft input, LM head) against the stock chain (README: served in SGLang) |
 | `glm5_3_flash_tp4` | GLM-5.3 Flash NVFP4 at TP4, 6-token verify window: KDA, MLA prologue + pooled DSA indexer, sparse MLA + o_proj, MoE and dense MLP, each with the all-reduce and the mHC layer boundary; MTP draft layer and LM head | torch references on synthetic weights (check); timed with cold weights, alone or (LM head) against the stock chain (README: served in SGLang) |
 | `inkling2_small` | Inkling-2-Small TP4 / EP4 verify, 8 rows, local / block / global attention layers and NVFP4 / MXFP8 MoE | the stock vLLM Inkling 2 path, end to end in vLLM |
+| `inkling2_mini` | Inkling-2-Mini TP1 verify, 8 rows: attention blocks (input glue + attention + MLP input glue) and NVFP4 / MXFP8 MoE | the stock SGLang Inkling 2 path, end to end in SGLang (README) |
 | `gemma4_a4b_moe` | Gemma 4 26B-A4B BF16 batch-1 MoE | vLLM Gemma 4 router + fused MoE with default backend selection |
 | `gemma4_a4b_moe_cute` | Gemma 4 26B-A4B, batch one, three routes on a 148-SM B200 | Shipped Helion Triton preset, using the same inputs and cold-L2 CUDA graph timer |
 
