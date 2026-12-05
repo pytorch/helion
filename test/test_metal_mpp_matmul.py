@@ -5168,8 +5168,9 @@ class TestMppStaging(_MppCase):
         at a fixed address too or beside the K tile's index, from a constant
         fill, a scalar argument or a
         block size, and a ':' K view staged in its loop because the loop
-        writes its tensor, under a lane jam; on one SIMD group (JAM64) the
-        K loop's operand is built in registers instead."""
+        writes its tensor, under a lane jam, or with one SIMD group's M lanes
+        in a loop inside the K loop (JAM64_STAGED); on one SIMD group (JAM64)
+        the K loop's operand is built in registers instead."""
         bf = torch.bfloat16
         x = torch.randn(48, 72, device=DEVICE, dtype=bf)
         y = torch.randn(72, 128, device=DEVICE, dtype=bf)
@@ -5231,7 +5232,11 @@ class TestMppStaging(_MppCase):
                         self.assertIn("_mr_a", msl)
                         continue
                     self.assertIn("threadgroup bfloat _mpp_tile", msl)
-                    if config is configs[1] or config is JAM64:
+                    if config is JAM64_STAGED:
+                        # One SIMD group's M lanes run in a loop inside the
+                        # K loop, around the stage.
+                        self.assertRegex(msl, _LANES_IN_LOOP)
+                    elif config is configs[1]:
                         # A one-SIMD-group stage jams its lanes.
                         self.assertIn("__lane1", msl)
         torch.testing.assert_close(q, q0)
@@ -9280,6 +9285,11 @@ def _staged_tile(dtype: torch.dtype) -> str:
 #: A staging store before the first device loop, and one inside or after it.
 _STAGED_BEFORE = r"\{ _mpp_tile\w*\[[\s\S]*for \(int offset_"
 _STAGED_IN = r"for \(int offset_[\s\S]*\{ _mpp_tile\w*\["
+#: A lane loop inside a K loop around a staging write: the lanes of a ':' dim
+#: or a tile, moved into the loop that holds the op.
+_LANES_IN_LOOP = (
+    r"for \(int offset_[\s\S]*for \(int \w*lane_\d+ = [^;]*;[\s\S]*\{ _mpp_tile\w*\["
+)
 
 
 #: N on 128 threads, no slice lanes.
@@ -9622,10 +9632,12 @@ class TestMppColonSlices(unittest.TestCase):
     def test_staged_in_loop_admitted(self) -> None:
         """Operands of an op over a ':' M, N or K staged inside a loop: in
         bfloat from values the loop reloads, and in float16 and float32 from
-        any value, lane-jammed at the second config but for ``kb_colon_m_lhs``,
-        whose second config has no jam.  None is staged before the loop: each
-        is computed from a carry, a loop offset or index, or a load in the
-        loop, its loop runs in another loop, or it spans the loop's tile."""
+        any value, their lanes jammed or in a loop inside the K loop
+        (``inner_loadin``, ``where_dead_load``, ``kb_colon_m_lhs``'s first
+        config; its second config has neither).  None is staged before the
+        loop: each is computed from a carry, a loop offset or index, or a
+        load in the loop, its loop runs in another loop, or it spans the
+        loop's tile."""
         in_loop = (_STAGED_IN,)
         bf = torch.bfloat16
         q = torch.randn(48, 128, device=DEVICE, dtype=bf)
@@ -9634,7 +9646,11 @@ class TestMppColonSlices(unittest.TestCase):
         # The tiles on 8 x 8 threads leave the ':' dim 16 of 1024.
         tiles8 = helion.Config(block_sizes=[32, 32], num_threads=[8, 8], num_warps=32)
         jam8 = helion.Config(block_sizes=[64, 32], num_threads=[8, 8], num_warps=32)
-        for kernel in (inner_loadin, vary_in_if, load_in_if):
+        for kernel, lanes in (
+            (inner_loadin, _LANES_IN_LOOP),
+            (vary_in_if, "__lane1"),
+            (load_in_if, "__lane1"),
+        ):
             for config in (tiles8, jam8):
                 self._check(
                     kernel,
@@ -9642,7 +9658,7 @@ class TestMppColonSlices(unittest.TestCase):
                     config,
                     scaled,
                     re.escape(_staged_tile(bf)),
-                    "__lane1",
+                    lanes,
                     *in_loop,
                     absent=(_STAGED_BEFORE,),
                 )
@@ -9664,9 +9680,9 @@ class TestMppColonSlices(unittest.TestCase):
             q = torch.randn(48, 128, device=DEVICE, dtype=dtype)
             k = torch.randn(40, 128, device=DEVICE, dtype=dtype)
             scaled = _mm(q * 0.125, k.T)
-            for kernel, args in (
-                (carry_identity, (q, k)),
-                (where_dead_load, (q, k, torch.randn_like(q))),
+            for kernel, args, lanes in (
+                (carry_identity, (q, k), "__lane1"),
+                (where_dead_load, (q, k, torch.randn_like(q)), _LANES_IN_LOOP),
             ):
                 for config in configs:
                     self._check(
@@ -9675,7 +9691,7 @@ class TestMppColonSlices(unittest.TestCase):
                         config,
                         scaled,
                         re.escape(_staged_tile(dtype)),
-                        "__lane1",
+                        lanes,
                         *in_loop,
                         absent=(_STAGED_BEFORE,),
                         dtype=dtype,
@@ -9687,7 +9703,7 @@ class TestMppColonSlices(unittest.TestCase):
         for config, patterns in (
             (
                 helion.Config(block_sizes=[32, 32], num_threads=[16, 16], num_warps=32),
-                ("__lane1",),
+                (_LANES_IN_LOOP,),
             ),
             (helion.Config(block_sizes=[64, 32], num_threads=[1, 1], num_warps=32), ()),
         ):
@@ -16565,7 +16581,7 @@ class TestMppWholeKDotRejects(_WholeKDotCase):
             dot_colon_decayed,
             (x, y),
             None,
-            "a lane loop around an MPP op would run 160 copies",
+            "a lane loop around an MPP op would run 128 copies",
         )
 
 
@@ -16620,6 +16636,32 @@ class TestMppElementStaging(_WholeKDotCase):
                 code, msl = self._mpp(lin_attn, args, config, ref, ops=2)
                 self.assertNotIn("_helion_mpp_materialize", code)
                 self._staged_from_elements(msl)
+
+    def test_fold_over_another_lane_in_the_k_loop(self) -> None:
+        """A row max of the first dot's result, over each N tile, folds the
+        lanes of its N beside the second op: the lane loop around the ops
+        runs inside their K loop, where the fold reads one iteration's
+        lanes."""
+        q, k, v = (
+            _randn(24, 64, dtype=torch.bfloat16) * 0.3,
+            _randn(72, 64, dtype=torch.bfloat16) * 0.3,
+            _randn(72, 48, dtype=torch.bfloat16),
+        )
+        out, _, msl = _run(
+            lin_attn_side_rowmax,
+            (q, k, v),
+            helion.Config(block_sizes=[32, 32], num_warps=4),
+        )
+        self.assertEqual(_ops(msl), 2)
+        qd, kd, vd = _cpu64(q, k, v)
+        s = qd @ kd.T
+        side = torch.cat(
+            [t - t.amax(-1, keepdim=True) for t in s.split(32, dim=1)], dim=1
+        )
+        p = (s.float() * 0.125).to(torch.bfloat16).double()
+        result, side_out = cast("tuple[torch.Tensor, torch.Tensor]", out)
+        _close(side_out, side)
+        _close(result, p @ vd)
 
     def test_one_value_staged_into_two_ops(self) -> None:
         """Both dots that read ``lin_attn``'s lhs stage it from the first
@@ -16928,22 +16970,6 @@ class TestMppElementStagingRejects(_WholeKDotCase):
         )
         code, _ = self._mpp(gdn_fwd_h_column_sums, args, None, ref, ops=2)
         self.assertIn("_helion_mpp_materialize", code)
-
-    def test_fold_over_another_lane_in_a_jam(self) -> None:
-        """A row max of the first dot's result folds the lanes of its N
-        beside the second op, inside the lane loop the second op is jammed
-        across."""
-        args = (
-            _randn(24, 64, dtype=torch.bfloat16) * 0.3,
-            _randn(72, 64, dtype=torch.bfloat16) * 0.3,
-            _randn(72, 48, dtype=torch.bfloat16),
-        )
-        self._rejects(
-            lin_attn_side_rowmax,
-            args,
-            helion.Config(block_sizes=[32, 32], num_warps=4),
-            "a lane loop around an MPP op holds a reduction over another lane loop",
-        )
 
     def test_batched_chain(self) -> None:
         """A batched op's result reaches the next op through a
@@ -17421,7 +17447,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 for slice_lane_0 in range(4):
                     i = static_cast(long, slice_lane_0) * 16
                     tl.store(y + i, 1.0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(out + i, 2.0)
                 """
             ),
@@ -17430,7 +17456,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 for slice_lane_0 in range(4):
                     i = static_cast(long, slice_lane_0) * 16
                     tl.store(y + i, 1.0)
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 for slice_lane_0 in range(4):
                     i = static_cast(long, slice_lane_0) * 16
                     tl.store(out + i, 2.0)"""
@@ -17448,7 +17474,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                     i = slice_lane_0 * 16
                     t = n * 2
                     tl.store(y + i, tl.load(x + i) * t)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(w, t)
                     tl.store(out + i, tl.load(z + i))
                 """
@@ -17459,7 +17485,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 for slice_lane_0 in range(4):
                     i = slice_lane_0 * 16
                     tl.store(y + i, tl.load(x + i) * t)
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 tl.store(w, t)
                 for slice_lane_0 in range(4):
                     i = slice_lane_0 * 16
@@ -17472,7 +17498,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
             _distribute(
                 """
                 for slice_lane_0 in range(4):
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(y + slice_lane_0, 1.0)
                     tl.store(w, t)
                     t = n * 2
@@ -17481,7 +17507,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
             ),
             textwrap.dedent(
                 """\
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 for slice_lane_0 in range(4):
                     tl.store(y + slice_lane_0, 1.0)
                 tl.store(w, t)
@@ -17521,7 +17547,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                     i = slice_lane_0 * 16
                     i = i + 1
                     tl.store(y + i, 1.0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(out + i, 2.0)
                 """,
             ),
@@ -17535,12 +17561,12 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 """,
             ),
             (
-                "loaded value read by a later run",
+                "load of a stored tensor read by a later run",
                 """
                 for slice_lane_0 in range(4):
                     q = tl.load(x + slice_lane_0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
-                    tl.store(out + slice_lane_0, q)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
+                    tl.store(x + slice_lane_0, q + 1.0)
                 """,
             ),
             (
@@ -17562,7 +17588,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 """
                 for slice_lane_0 in range(2):
                     tl.store(y + slice_lane_0, 1.0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     s = 0.0
                     for j in range(3):
                         s = s + tl.load(x + slice_lane_0 * 3 + j)
@@ -17573,7 +17599,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 """\
                 for slice_lane_0 in range(2):
                     tl.store(y + slice_lane_0, 1.0)
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 for slice_lane_0 in range(2):
                     s = 0.0
                     for j in range(3):

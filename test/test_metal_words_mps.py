@@ -20,10 +20,12 @@ from helion._testing.metal_words import stacked_k_batched
 from helion._testing.metal_words import strided_positions
 from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
+from helion._testing.metal_words import words_attention
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
 from helion._testing.metal_words import words_rhs_k_tiled
 from helion._testing.metal_words import words_rhs_n
+from helion._testing.metal_words import words_two_matmuls
 
 # Metal kernels on macOS only: other backends' suites skip the module.
 pytestmark = [
@@ -187,3 +189,88 @@ class TestKMajor(unittest.TestCase):
             ref = x.to(F64) @ codes_of(words.T).T.to(F64)
             with self.subTest(kw=kw, config=config):
                 _exact(_run_mpp(words_rhs_k_tiled, (x, words), config), ref)
+
+
+def _cache_values(words: torch.Tensor, pairs: torch.Tensor, qat: bool) -> torch.Tensor:
+    """The values ``words_attention`` dequantizes from words [S, G, 16] and
+    pairs [S, G, 8]: float32 per element, rounded to float16."""
+    c = codes_of(words).to(F32)
+    a = pairs[..., 0::2].to(F32).repeat_interleave(32, -1)
+    b = pairs[..., 1::2].to(F32).repeat_interleave(32, -1)
+    return ((c + b) * a if qat else c * a + b).to(torch.float16)
+
+
+@_requires_mps
+class TestLaneSink(unittest.TestCase):
+    """A ``:`` dim's lanes run inside the K loop that holds the MPP ops
+    (``mpp_matmul._sink_lane_loop``, ``_distribute_lane_loop``,
+    ``_Replicas.spread_nest``), against float64 references."""
+
+    def test_two_ops_in_the_k_loop(self) -> None:
+        """(q @ K^T) @ V over 100 keys' words at 37 rows: tails along the
+        rows and the keys, at three tiles."""
+        q = _signs(37, 128, seed=6)
+        kw, vw = _words(100, 16, seed=7), _words(100, 16, seed=8)
+        s = (q.to(F64) @ codes_of(kw).to(F64).T).to(torch.float16)
+        ref = s.to(F64) @ codes_of(vw).to(F64)
+        for config in (
+            _mpp(block_sizes=[16, 32], num_warps=4),
+            _mpp(block_sizes=[16, 64], num_warps=4),
+            _mpp(block_sizes=[16, 32], num_warps=2),
+        ):
+            with self.subTest(config=config):
+                _exact(_run_mpp(words_two_matmuls, (q, kw, vw), config), ref)
+
+    def test_attention(self) -> None:
+        """Flash decoding over a 4-bit cache of 300 live keys in 4 ranges
+        (tails in every range), q41 and qat, V stacked or gathered at
+        hl.arange(d), at both tiles the benchmark runs: the merged output
+        and log-sum-exp against float64 attention over the dequantized
+        cache."""
+        g, r, d, slots, live = 2, 16, 128, 320, 300
+        gen = torch.Generator().manual_seed(9)
+        q = (torch.randn(g, r, d, generator=gen) * 2).to(torch.float16)
+        words = [_words(slots, g, 16, seed=10 + i) for i in range(2)]
+        pos = torch.tensor([live - 1])
+        scale = d**-0.5
+        for qat, stack_v, config in (
+            (False, False, _mpp(block_sizes=[16, 32], num_warps=2)),
+            (False, True, _mpp(block_sizes=[16, 64], num_warps=4)),
+            (True, True, _mpp(block_sizes=[16, 32], num_warps=2)),
+            (True, False, _mpp(block_sizes=[16, 64], num_warps=4)),
+        ):
+            a = torch.rand(slots, g, 4, 1, generator=gen) * 0.04 + 0.01
+            b = (
+                torch.rand(slots, g, 4, 1, generator=gen) * -8
+                if qat
+                else torch.rand(slots, g, 4, 1, generator=gen) - 0.5
+            )
+            pairs = [torch.cat([a, b], -1).reshape(slots, g, 8).to(torch.float16)]
+            pairs.append(pairs[0].flip(0))
+            k, v = (
+                _cache_values(w, p, qat).to(F64)
+                for w, p in zip(words, pairs, strict=True)
+            )
+            scores = (
+                torch.einsum("grd,sgd->grs", q.to(F64), k[:live]) * scale * 1.44269504
+            )
+            m = scores.amax(-1, keepdim=True)
+            p = torch.exp2(scores - m)
+            ref = torch.einsum("grs,sgd->grd", p, v[:live]) / p.sum(-1, keepdim=True)
+            ref_lse = (m + torch.log2(p.sum(-1, keepdim=True))).squeeze(-1)
+            args = (q, words[0], pairs[0], words[1], pairs[1], pos)
+            with self.subTest(qat=qat, stack_v=stack_v, config=config):
+                out, _, msl = run_with_msl(
+                    words_attention,
+                    (*(t.to(DEVICE) for t in args), scale, 4, qat, stack_v),
+                    config,
+                )
+                assert msl.count("matmul2d<") == 2, msl
+                assert isinstance(out, tuple)
+                o, lse = (t.cpu().to(F64) for t in out)
+                w = torch.exp2(lse - lse.amax(0))
+                merged = (w[..., None] * o).sum(0) / w.sum(0)[..., None]
+                merged_lse = lse.amax(0) + torch.log2(w.sum(0))
+                err = ((merged - ref).abs().max() / ref.abs().max()).item()
+                self.assertLess(err, 5e-4)
+                torch.testing.assert_close(merged_lse, ref_lse, rtol=0, atol=2e-3)
