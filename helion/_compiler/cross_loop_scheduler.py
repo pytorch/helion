@@ -1772,21 +1772,28 @@ def _whole_axis_lowerings(
 ) -> list[tuple[tuple[ReadinessProducer, ...], tuple[ReadinessConsumer, ...]]]:
     """The event's counter lowerings.
 
-    One over every consumer when the axes its consumers read whole leave a key.
+    One over every consumer when the axes its consumers read whole leave a key
+    (and, for consumers reading different axes whole, more than one).
     Otherwise consumers reading different axes whole (e.g. every token of a
     split vs every split of a token) cannot share keys: each such group gets
     its own coarse counter (event-local consumer IDs kept), beside the fine
     keys of the single-valued consumers.
     """
-    whole = _coarsen_for_whole_axis_consumers(event, lowering_relations, charge)
-    if whole is not None:
-        return [whole]
-    if lowering_relations[0] is not event.producers:
-        return [lowering_relations]
     groups: dict[frozenset[int], list[int]] = {}
     for consumer in lowering_relations[1]:
         if axes := _spanned_key_axes(consumer):
             groups.setdefault(axes, []).append(consumer.consumer_id)
+    whole = _coarsen_for_whole_axis_consumers(event, lowering_relations, charge)
+    # One key for consumers spanning different axes would make each wait for
+    # every producer: the groups keep their own keys instead.
+    if whole is not None and not (
+        len(groups) > 1
+        and lowering_relations[0] is event.producers
+        and whole[0][0].incidence.items_by_key.source_domain.size == 1
+    ):
+        return [whole]
+    if lowering_relations[0] is not event.producers:
+        return [lowering_relations]
     result = [lowering_relations]
     if len(groups) < 2:
         return result
