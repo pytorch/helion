@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import collections
+import dataclasses
 import functools
 from pathlib import Path
 import unittest
 
+import numpy as np
 import torch
 
 import helion
@@ -40,6 +43,19 @@ def sin_func_arg_static(a, fn) -> torch.Tensor:
     for tile in hl.tile(a.size()):
         out[tile] = fn(torch.sin(a[tile]), tile)
     return out
+
+
+@helion.kernel
+def update_with_fn_arg(out: torch.Tensor, x: torch.Tensor, fn) -> torch.Tensor:
+    for tile in hl.tile(out.size(0)):
+        fn(out, [tile], x[tile])
+    return out
+
+
+@dataclasses.dataclass
+class _Step:
+    # A default of a function argument whose field is set in place
+    n: int
 
 
 # Helion API functions that the kernels below take out of a module's containers
@@ -506,6 +522,314 @@ class TestClosures(RefEagerTestBase, TestCase):
         # Triton's default config failed for it.
         _, out = code_and_output(api_load_from_a_dict, (x,))
         torch.testing.assert_close(out, x + 1)
+
+    def test_fn_arg_that_reaches_itself_is_refused(self):
+        # A function argument can reach itself through its closure cells or
+        # defaults, or reach a helper that does. The walk of them had no end
+        # (RecursionError); it stops at a function it is inside, and the
+        # argument is refused by name: its specialization key does not read
+        # such a function. The same body without the cycle compiles as it
+        # did.
+        def names_itself(k):
+            def fn(x, tile):
+                return x + (k if fn is not None else 0)
+
+            return fn
+
+        def two_that_hold_each_other(k):
+            def fn(x, tile):
+                return second(x, tile)
+
+            def second(x, tile):
+                return x + (k if fn is not None else 0)
+
+            return fn
+
+        def a_decorators_wrapper(k):
+            def decorator(inner):
+                def wrapper(x, tile):
+                    return inner(x, tile) + (0 if wrapper is not None else 1)
+
+                return wrapper
+
+            @decorator
+            def fn(x, tile):
+                return x + k
+
+            return fn
+
+        def a_container_with_itself(k):
+            holder = []
+
+            def fn(x, tile):
+                return x + k * len(holder)
+
+            holder.append(fn)
+            return fn
+
+        def a_default_that_calls_it(k):
+            def via(x, tile):
+                return fn(x, tile, False)
+
+            def fn(x, tile, outer=True, inner=via):
+                return inner(x, tile) if outer else x + k
+
+            return fn
+
+        def a_helper_that_names_itself(k):
+            def count(n):
+                return 0 if n == 0 else 1 + count(n - 1)
+
+            def fn(x, tile):
+                return x + k * count(1)
+
+            return fn
+
+        def without_a_cycle(k):
+            def fn(x, tile):
+                return x + k
+
+            return fn
+
+        x = torch.randn([64], device=DEVICE)
+        for make in (
+            names_itself,
+            two_that_hold_each_other,
+            a_decorators_wrapper,
+            a_container_with_itself,
+            a_default_that_calls_it,
+            a_helper_that_names_itself,
+        ):
+            with (
+                self.subTest(kind=make.__name__),
+                self.assertRaisesRegex(TypeError, "reaches itself"),
+            ):
+                code_and_output(sin_func_arg, (x, make(2)))
+        for k in (2, 5):
+            _, out = code_and_output(sin_func_arg, (x, without_a_cycle(k)))
+            torch.testing.assert_close(out, x.sin() + k)
+
+    def test_fn_arg_met_again_the_other_way_compiles(self):
+        # The key reads the argument's cells by type and what a default
+        # reaches by value. A helper in a list or tuple of the argument's
+        # cell whose default is the argument brings the walk back to the
+        # argument, by value: there the container is keyed whole and the
+        # key ends, as it did. Such an argument is no cycle and compiles.
+        def met_again(hold):
+            def fn(x, tile):
+                return helpers[0](x, tile)
+
+            def helper(x, tile, back=None):
+                return x + 1
+
+            helpers = hold([helper])
+            helper.__defaults__ = (fn,)
+            return fn
+
+        x = torch.randn([64], device=DEVICE)
+        for hold in (list, tuple):
+            with self.subTest(held=hold.__name__):
+                _, out = code_and_output(sin_func_arg, (x, met_again(hold)))
+                torch.testing.assert_close(out, x.sin() + 1)
+
+    def test_fn_arg_container_default_is_read(self):
+        # What a default of a function argument holds is baked into the
+        # kernel. A container default kept its own key, an equality or an
+        # identity, after a cell of a helper in it was rebound or an item
+        # of it was replaced, and the call reused the kernel compiled for
+        # the old value.
+        def held_in(hold):
+            k = 2
+
+            def helper(x, tile):
+                return x + k
+
+            def fn(x, tile, inner=()):
+                return inner[0](x, tile) + inner[1]
+
+            def rebind(value):
+                nonlocal k
+                k = value
+
+            inner = hold([helper, 1])
+            fn.__defaults__ = (inner,)
+            return fn, rebind, inner
+
+        def with_a_step(step):
+            def fn(x, tile, step=step):
+                return x + step.n
+
+            return fn
+
+        x = torch.randn([64], device=DEVICE)
+        for hold in (tuple, list):
+            with self.subTest(a_cell_of_a_helper_in=hold.__name__):
+                fn, rebind, _ = held_in(hold)
+                for k in (2, 5, 2):
+                    rebind(k)
+                    _, out = code_and_output(sin_func_arg, (x, fn))
+                    torch.testing.assert_close(out, x.sin() + k + 1)
+        with self.subTest(a_cell_of_a_helper_in="a NumPy array of objects"):
+
+            def in_an_array(items):
+                held = np.empty(len(items), dtype=object)
+                for index, item in enumerate(items):
+                    held[index] = item
+                return held
+
+            fn, rebind, _ = held_in(in_an_array)
+            for k in (2, 5, 2):
+                rebind(k)
+                _, out = code_and_output(sin_func_arg, (x, fn))
+                torch.testing.assert_close(out, x.sin() + k + 1)
+        with self.subTest(a_cell_of_a_helper_in="a NumPy record of objects"):
+
+            def in_a_record(items):
+                held = np.empty(1, dtype=[("helper", "O"), ("number", "O")])
+                held[0] = tuple(items)
+                return held[0]
+
+            fn, rebind, _ = held_in(in_a_record)
+            for k in (2, 5, 2):
+                rebind(k)
+                _, out = code_and_output(sin_func_arg, (x, fn))
+                torch.testing.assert_close(out, x.sin() + k + 1)
+        with self.subTest(an_item_of="list"):
+            fn, _, inner = held_in(list)
+            for item in (1, 3, 1):
+                inner[1] = item
+                _, out = code_and_output(sin_func_arg, (x, fn))
+                torch.testing.assert_close(out, x.sin() + 2 + item)
+        with self.subTest(a_field_of="dataclass"):
+            step = _Step(1)
+            fn = with_a_step(step)
+            for n in (1, 3, 1):
+                step.n = n
+                _, out = code_and_output(sin_func_arg, (x, fn))
+                torch.testing.assert_close(out, x.sin() + n)
+
+    def test_fn_arg_holder_default_is_read_as_a_structure(self):
+        # A holder that a default of a function argument reaches is in the
+        # key with a node for each thing it holds, in the order the trace
+        # reads it: which member a cell belongs to, the type of a number,
+        # which enclosing list a helper's cell names, the bytes of a
+        # buffer. Each of the calls below after the first reused the first
+        # one's kernel.
+        def adding(k):
+            def helper(x, tile):
+                return x + k
+
+            def rebind(value):
+                nonlocal k
+                k = value
+
+            return helper, rebind
+
+        x = torch.randn([64], device=DEVICE)
+        with self.subTest("the cells of a frozenset's two members swapped"):
+            first, rebind_first = adding(2)
+            second, rebind_second = adding(5)
+
+            def by_name(x, tile, members=frozenset({("a", first), ("b", second)})):
+                return dict(members)["a"](x, tile)
+
+            for k in (2, 5, 2):
+                rebind_first(k)
+                rebind_second(7 - k)
+                _, out = code_and_output(sin_func_arg, (x, by_name))
+                torch.testing.assert_close(out, x.sin() + k)
+        with self.subTest("1, 1.0 and True in a tuple beside a helper"):
+            helper, _ = adding(2)
+
+            def typed(n):
+                def fn(x, tile, inner=(helper, n)):
+                    by_type = {bool: 20, int: 30, float: 40}
+                    return inner[0](x, tile) + by_type[type(inner[1])]
+
+                return fn
+
+            for n, want in ((1, 30), (1.0, 40), (True, 20), (1, 30)):
+                _, out = code_and_output(sin_func_arg, (x, typed(n)))
+                torch.testing.assert_close(out, x.sin() + 2 + want)
+        with self.subTest("a helper's cell that names one of the lists around it"):
+
+            def measured(x, tile):
+                return x + len(target)
+
+            target = None
+            inner = [measured]
+            outer = [inner, 1, 2]
+
+            def through(x, tile, d=outer):
+                return d[0][0](x, tile)
+
+            for target in (outer, inner, outer):
+                _, out = code_and_output(sin_func_arg, (x, through))
+                torch.testing.assert_close(out, x.sin() + len(target))
+        for name, values in (
+            ("bytearray", bytearray([2, 0])),
+            ("deque", collections.deque([2, 0])),
+        ):
+            with self.subTest(an_item_of=name):
+
+                def first_item(x, tile, values=values):
+                    return x + values[0]
+
+                for item in (2, 5, 2):
+                    values[0] = item
+                    _, out = code_and_output(sin_func_arg, (x, first_item))
+                    torch.testing.assert_close(out, x.sin() + item)
+
+    def test_api_function_as_an_argument(self):
+        # A Helion API function as a kernel argument keys by the function
+        # itself. Its own cells are the decorator's, and the walk of them
+        # raised RecursionError. A function argument that holds one in a
+        # cell raised it too: it is refused by name, like an argument that
+        # holds a helper which reaches itself.
+        def through(update):
+            def fn(out, index, value):
+                update(out, index, value)
+
+            return fn
+
+        x = torch.arange(-40, 88, dtype=torch.int32, device=DEVICE)
+        for update, want in (
+            (hl.atomic_add, x + 7),
+            (hl.atomic_max, x.clamp(min=7)),
+            (hl.atomic_add, x + 7),
+        ):
+            _, out = code_and_output(
+                update_with_fn_arg, (torch.full_like(x, 7), x, update)
+            )
+            torch.testing.assert_close(out, want)
+        with self.assertRaisesRegex(TypeError, "meets the Helion API function"):
+            code_and_output(
+                update_with_fn_arg, (torch.full_like(x, 7), x, through(hl.atomic_add))
+            )
+
+    def test_a_wrapper_of_an_api_function_as_an_argument(self):
+        # ``functools.wraps`` copies an API function's attributes, its mark
+        # among them, to a user's wrapper. The wrapper is not the API
+        # function: the kernel reads its body and its cells, and the key
+        # reads its cells on each call, as any function argument's. Keyed
+        # by itself, it kept the first call's cell.
+        def scaled(scale):
+            @functools.wraps(hl.atomic_add)
+            def fn(out, index, value):
+                hl.atomic_add(out, index, value * scale)
+
+            def rescale(value):
+                nonlocal scale
+                scale = value
+
+            return fn, rescale
+
+        x = torch.arange(-40, 88, dtype=torch.int32, device=DEVICE)
+        fn, rescale = scaled(2)
+        for scale in (2, 3):
+            rescale(scale)
+            _, out = code_and_output(update_with_fn_arg, (torch.full_like(x, 7), x, fn))
+            torch.testing.assert_close(out, x * scale + 7)
 
     def test_api_functions_in_lifted_helpers_keep_their_side_effects(self):
         # A helper that is passed as an argument or taken out of a module's
