@@ -572,9 +572,58 @@ def supports_amd_cdna_tunables() -> bool:
 @functools.cache
 def _is_amd_cdna() -> bool:
     # CDNA architectures are gfx908 and above but less than gfx1000
+    # (this also counts the GCN 5 APUs gfx909 and gfx90c: KNOWN_GAPS.md,
+    # amd-cdna-gate-counts-gcn5-apus)
     # Reference: https://llvm.org/docs/AMDGPUUsage.html
     match = re.match(r"gfx([0-9a-f]{3})", _amd_base_arch() or "")
     return match is not None and int(match.group(1), 16) >= 0x908
+
+
+def amd_device_arch(device: torch.device | None) -> str | None:
+    """The base architecture of ``device`` (see ``amd_base_arch``) when it is
+    an AMD GPU, else None. Read from that device rather than from the GPU
+    current at the first call, as ``supports_amd_cdna_tunables`` reads it."""
+    # is_hip() stays uncached for the same reason as in supports_amd_cdna_tunables.
+    if device is None or device.type != "cuda" or not is_hip():
+        return None
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return _device_base_arch(index)
+
+
+def is_amd_gfx950(device: torch.device | None) -> bool:
+    """Whether ``device`` is an AMD gfx950 (MI350 series)."""
+    return amd_device_arch(device) == "gfx950"
+
+
+def uses_amd_block_pingpong(device: torch.device | None) -> bool:
+    """Whether Triton's AMD backend gives loops on ``device`` its
+    block-pingpong schedule (at a kernel ``num_stages`` above 1): gfx942,
+    and gfx950, where it copies to LDS asynchronously (the defaults of
+    ``triton/backends/amd/compiler.py``)."""
+    return amd_device_arch(device) in ("gfx942", "gfx950")
+
+
+def _is_cdna_arch(base_arch: str) -> bool:
+    # CDNA architectures are gfx908 and above but less than gfx1000, except
+    # the GCN 5 APUs gfx909 and gfx90c.
+    # Reference: https://llvm.org/docs/AMDGPUUsage.html
+    match = re.match(r"gfx([0-9a-f]{3})", base_arch)
+    return (
+        match is not None
+        and int(match.group(1), 16) >= 0x908
+        and base_arch not in ("gfx909", "gfx90c")
+    )
+
+
+def is_amd_cdna_device(device: torch.device | None) -> bool:
+    """Whether ``device`` is an AMD CDNA GPU (``amd_device_arch``)."""
+    arch = amd_device_arch(device)
+    return arch is not None and _is_cdna_arch(arch)
+
+
+@functools.cache
+def _device_base_arch(index: int) -> str:
+    return amd_base_arch(torch.cuda.get_device_properties(index).gcnArchName)
 
 
 def amd_base_arch(arch_name: str) -> str:

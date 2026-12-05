@@ -23,6 +23,7 @@ from .._compat import _regs_per_block
 from .._compat import amd_base_arch
 from .._compat import device_num_sm
 from .._compat import get_triton_version
+from .._compat import is_amd_cdna_device
 from .._compat import num_compute_units
 from .._compat import supports_amd_cdna_tunables
 from .._compat import supports_maxnreg
@@ -995,8 +996,9 @@ INBAND_PROTOCOLS: tuple[str, ...] = ("tagged", "lamport")
 BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
 # Generic keys whose support is gated per backend (``supports_config_key``)
 # rather than declared by one backend's surface: the Triton host descriptor and
-# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, the
-# cross-loop pipeline and Gluon ring knobs, and the prefetch forms.
+# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, transposed
+# dot operand loads and dot-store flattening, the cross-loop pipeline and Gluon
+# ring knobs, and the prefetch forms.
 _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
     {
         "cross_loop_pipeline",
@@ -1017,7 +1019,9 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "pallas_worklist_buffer_count",
         "pallas_indirect_access_mode",
         "pallas_pre_broadcast",
+        "transposed_dot_loads",
         "xcd_remap",
+        "flatten_dot_stores",
     }
 )
 # The generic keys every backend's ``ConfigSpec`` understands.
@@ -1249,6 +1253,9 @@ class ConfigSpec:
         # support/search/normalize decisions match the device used in codegen
         # (rather than the current device).  1 disables/no-ops xcd_remap.
         self.num_xcd: int = get_num_xcd(device)
+        # Whether a store writes a dot result (``flatten_dot_stores`` applies):
+        # set by the backend's ``register_search_surface``.
+        self.has_dot_stores: bool = False
         # Persistent grid SM/CU count of the compile device (after reserved_sms);
         # used to check XCD-alignment of the persistent_interleaved grid stride.
         # Defaults to the device CU count (consistent with num_xcd) when not
@@ -1262,6 +1269,9 @@ class ConfigSpec:
         self.flatten_loops: BlockIdSequence[FlattenLoopSpec] = BlockIdSequence()
         self.reduction_loops: BlockIdSequence[ReductionLoopSpec] = BlockIdSequence()
         self.reduction_fusion_available: bool = False
+        # Set by ``TritonBackend.register_search_surface`` when a load in a
+        # device loop can take the ``transposed_dot_loads`` order.
+        self.transposed_dot_loads_available: bool = False
         self.cute_vector_widths: BlockIdSequence[VectorWidthSpec] = BlockIdSequence()
         self.cute_lane_layouts: BlockIdSequence[CuteLaneLayoutSpec] = BlockIdSequence()
         self.cute_reduction_reloads: BlockIdSequence[CuteReductionReloadSpec] = (
@@ -2586,6 +2596,13 @@ class ConfigSpec:
                 self.target_device_capability is not None
                 and self.backend.supports_config_key(key)
             )
+        if key == "flatten_dot_stores":
+            # By the compile device, not the GPU ``supports_amd_cdna_tunables``
+            # read first (KNOWN_GAPS.md,
+            # amd-cdna-tunables-follow-the-first-current-gpu).
+            return self.backend.supports_config_key(key) and (
+                is_amd_cdna_device(self.device)
+            )
         if (
             key == "cross_loop_pipeline"
             and self.device is not None
@@ -3227,6 +3244,17 @@ class ConfigSpec:
                     config["reduction_fusion"] = False
                 else:
                     raise InvalidConfig("reduction_fusion must be a bool")
+        if self.supports_config_key("transposed_dot_loads"):
+            if self.transposed_dot_loads_available:
+                config.setdefault("transposed_dot_loads", False)
+            if (
+                "transposed_dot_loads" in config
+                and type(config["transposed_dot_loads"]) is not bool
+            ):
+                if _fix_invalid:
+                    config["transposed_dot_loads"] = False
+                else:
+                    raise InvalidConfig("transposed_dot_loads must be a bool")
         if self.supports_config_key("load_eviction_policies"):
             config.setdefault(
                 "load_eviction_policies", self.load_eviction_policies.default()
@@ -3566,6 +3594,18 @@ class ConfigSpec:
                 config["xcd_remap"] = False
         else:
             config.pop("xcd_remap", None)
+
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            flatten_dot_stores = config.setdefault("flatten_dot_stores", False)
+            if not isinstance(flatten_dot_stores, bool):
+                raise InvalidConfig(
+                    "Invalid value for 'flatten_dot_stores': "
+                    f"{flatten_dot_stores!r} must be a bool"
+                )
+        else:
+            # A hint for stores of dot results: a kernel without them (or a
+            # target without the knob, under _fix_invalid) ignores it.
+            config.pop("flatten_dot_stores", None)
 
         surface.normalize_strategy(self, config, fix_invalid=_fix_invalid)
 
@@ -4456,6 +4496,10 @@ class ConfigSpec:
             "reduction_fusion"
         ):
             fields["reduction_fusion"] = BooleanFragment()
+        if self.transposed_dot_loads_available and self.supports_config_key(
+            "transposed_dot_loads"
+        ):
+            fields["transposed_dot_loads"] = BooleanFragment()
         if (
             self.supports_config_key("pallas_load_buffer_count")
             and self.has_pallas_inner_loops
@@ -4561,6 +4605,8 @@ class ConfigSpec:
             fields["epilogue_subtile"] = EnumFragment(
                 choices=self.epilogue_subtile_autotune_choices
             )
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            fields["flatten_dot_stores"] = BooleanFragment()
         fields.update(self.search_surface.extra_fields(self))
         # Add tunable parameters
         fields.update(self.user_defined_tunables)

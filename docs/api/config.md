@@ -181,6 +181,20 @@ settings between configurations.
       they appear in the kernel. The indexing list is ordered as:
       ``[load1, load2, ..., loadN, store1, store2, ..., storeM]``
 
+.. autoattribute:: Config.transposed_dot_loads
+
+   ROCm Triton only. Loads a 2-D tile whose one use is its transpose into
+   ``hl.dot`` (``hl.dot(k[i, tile_t, :].T, v)``) in the transposed order instead
+   of transposing the loaded tile, so Triton can copy it to shared memory and
+   read it back with transposing reads, which lets the loop pipeline it. It
+   applies to pointer loads of bf16 and fp16 tiles inside device loops, indexed
+   only by scalars, tiles and full slices, with no extra mask and no dim of size
+   or block size 1; other loads keep the transpose. Faster for some kernels and
+   schedules and slower for others (measured on MI350, gfx950, whose transposing
+   reads it relies on; other ROCm targets search it unmeasured), so the
+   autotuner searches it for kernels with such a load; a config without it
+   keeps the transpose (``False``).
+
 .. autoattribute:: Config.prefetch_indexing
 
    Form of each ``hl.prefetch``, in the same formats as ``indexing`` (a single string, or a
@@ -225,6 +239,25 @@ settings between configurations.
    - Forces store indexing to ``"tensor_descriptor"``
 
    See the :doc:`epilogue subtiling example </examples/epilogue_subtiling>` for usage patterns.
+
+.. autoattribute:: Config.flatten_dot_stores
+
+   AMD CDNA only (Triton backend). Store a multi-dimensional tile that holds
+   a matmul result as a flat 1-D tensor. This applies to stores with
+   ``"pointer"`` indexing whose value is a dot accumulator, possibly through
+   pointwise ops such as a cast or a bias add and carried out of the ``for``
+   loops that accumulate it; other stores (block pointers, tensor descriptors,
+   Inductor-fused epilogues, broadcast values, a dot result that a device
+   ``if`` takes from outside it, a tile that shares a dimension between
+   flattened loops, and a store whose ``extra_mask`` has a dimension that no
+   tile indexes) keep their form. Triton's AMD backend
+   otherwise stores such a tile straight from the MFMA register layout (8
+   bytes a lane per row with the 16x16 instructions); the flat store makes
+   it rearrange the tile through shared memory, so that each lane usually
+   writes 16 contiguous bytes of a contiguous output. It pairs well with the
+   ``".cs"`` store cache modifier, which then skips the write-back of the
+   output. The stored values are the same. Defaults to ``False``; the
+   autotuner searches it for kernels with such a store.
 ```
 
 ### Memory and Caching

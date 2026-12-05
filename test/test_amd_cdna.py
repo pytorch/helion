@@ -5,11 +5,15 @@ from unittest.mock import patch
 import torch
 
 import helion
+from helion import _compat
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
+from helion._testing import skipIfFn
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessAMDCDNA
 from helion._testing import skipUnlessMultiXCD
 from helion.exc import InvalidConfig
@@ -101,6 +105,10 @@ class TestAMDCDNA(TestCase):
                 "helion._compat.supports_amd_cdna_tunables",
                 return_value=False,
             ),
+            patch(
+                "helion.autotuner.config_spec.is_amd_cdna_device",
+                return_value=False,
+            ),
         ):
             env = CompileEnvironment(device, settings)
 
@@ -113,6 +121,14 @@ class TestAMDCDNA(TestCase):
             with self.assertRaisesRegex(
                 helion.exc.InvalidConfig,
                 rf"Unsupported config keys for backend '{env.backend_name}': \['matrix_instr_nonkdim'\]",
+            ):
+                env.config_spec.normalize(config)
+
+            # So should flatten_dot_stores, which asks the compile device.
+            config = helion.Config(flatten_dot_stores=True)
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig,
+                rf"Unsupported config keys for backend '{env.backend_name}': \['flatten_dot_stores'\]",
             ):
                 env.config_spec.normalize(config)
 
@@ -134,11 +150,43 @@ class TestAMDCDNA(TestCase):
                 "helion._compat.supports_amd_cdna_tunables",
                 return_value=False,
             ),
+            patch(
+                "helion.autotuner.config_spec.is_amd_cdna_device",
+                return_value=False,
+            ),
         ):
             env = CompileEnvironment(device, settings)
             fragments = env.config_spec.backend_tunable_fragments
             self.assertIn("waves_per_eu", fragments)
             self.assertNotIn("matrix_instr_nonkdim", fragments)
+
+    @skipUnlessAMDCDNA("Test requires AMD CDNA GPU (MI200/MI300 series)")
+    def test_unit_tile_loads_match_eager(self) -> None:
+        """On gfx950 a tile of block size 1 drops its dim from the loads it
+        indexes (test_rocm_codegen.py::test_unit_tile_loads_drop_their_size_one_dims);
+        the masks of the other dims (40 and 24 rows over tiles of 32 and 16)
+        keep their lanes.  Other CDNA targets keep the full-rank loads."""
+        q = torch.randn(3, 40, 32, device=DEVICE, dtype=torch.bfloat16)
+        k = torch.randn(3, 24, 32, device=DEVICE, dtype=torch.bfloat16)
+        code, out = code_and_output(_unit_tile_scores, (q, k), block_sizes=[1, 32, 16])
+        if not in_ref_eager_mode():
+            # (Ref eager mode runs the kernel's Python and returns its source.)
+            squeezed = 2 if _compat.is_amd_gfx950(DEVICE) else 0
+            self.assertEqual(code.count("tl.reshape(tl.load("), squeezed)
+        torch.testing.assert_close(
+            out, torch.bmm(q, k.transpose(1, 2)).float(), atol=1e-2, rtol=1e-2
+        )
+
+
+@helion.kernel(static_shapes=True)
+def _unit_tile_scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    b, m, _ = q.shape
+    n = k.size(1)
+    out = torch.empty([b, m, n], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m, tile_n in hl.tile([b, m, n]):
+        qk = torch.bmm(q[tile_b, tile_m, :], k[tile_b, tile_n, :].transpose(1, 2))
+        out[tile_b, tile_m, tile_n] = qk.float()
+    return out
 
 
 @helion.kernel()
@@ -393,3 +441,89 @@ class TestXCDRemapCodegen(TestCase):
             )
             torch.testing.assert_close(result, x + y)
             self.assertNotIn("_NUM_XCDS", code)
+
+
+@helion.kernel(static_shapes=True)
+def _matmul_bias(x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc + bias[tile_m, tile_n]
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _matmul_column_mask(
+    x: torch.Tensor, y: torch.Tensor, keep: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.zeros([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        hl.store(out, [tile_m, tile_n], acc, extra_mask=keep[tile_n])
+    return out
+
+
+@onlyBackends(["triton"])
+class TestFlattenDotStores(TestCase):
+    """``flatten_dot_stores`` writes what the MFMA-layout store writes (the
+    codegen is checked on CPU in ``test_flatten_dot_stores.py``)."""
+
+    @skipIfRefEager("checks generated Triton code")
+    # The option's own gate, which leaves out the GCN 5 APUs that
+    # skipUnlessAMDCDNA admits (KNOWN_GAPS.md, amd-cdna-gate-counts-gcn5-apus).
+    @skipIfFn(
+        lambda: not _compat.is_amd_cdna_device(DEVICE),
+        "Requires an AMD CDNA GPU (flatten_dot_stores)",
+    )
+    def test_flat_store_is_bitwise_equal(self) -> None:
+        # Partial tiles on both axes, so the store is masked on both.
+        x = torch.randn(200, 96, device=DEVICE, dtype=torch.float16)
+        y = torch.randn(96, 136, device=DEVICE, dtype=torch.float16)
+        bias = torch.randn(200, 136, device=DEVICE, dtype=torch.float16)
+        config = {"block_sizes": [64, 64, 32], "num_warps": 4, "num_stages": 2}
+        for nonkdim in (16, 32):
+            _, expected = code_and_output(
+                _matmul_bias, (x, y, bias), matrix_instr_nonkdim=nonkdim, **config
+            )
+            code, result = code_and_output(
+                _matmul_bias,
+                (x, y, bias),
+                matrix_instr_nonkdim=nonkdim,
+                flatten_dot_stores=True,
+                store_cache_modifiers=[".cs"],
+                **config,
+            )
+            self.assertIn("tl.store(tl.reshape(out + ", code)
+            self.assertTrue(torch.equal(result, expected))
+        torch.testing.assert_close(
+            result, torch.addmm(bias, x, y), atol=1e-2, rtol=1e-2
+        )
+
+    @skipIfRefEager("checks generated Triton code")
+    # The option's own gate, which leaves out the GCN 5 APUs that
+    # skipUnlessAMDCDNA admits (KNOWN_GAPS.md, amd-cdna-gate-counts-gcn5-apus).
+    @skipIfFn(
+        lambda: not _compat.is_amd_cdna_device(DEVICE),
+        "Requires an AMD CDNA GPU (flatten_dot_stores)",
+    )
+    def test_flat_store_under_a_column_mask_is_bitwise_equal(self) -> None:
+        # Full tiles, so the 1-D extra mask is the store's only mask.
+        x = torch.randn(128, 64, device=DEVICE, dtype=torch.float16)
+        y = torch.randn(64, 128, device=DEVICE, dtype=torch.float16)
+        keep = torch.arange(128, device=DEVICE) % 3 != 0
+        config = {"block_sizes": [64, 64, 32], "num_warps": 4, "num_stages": 2}
+        args = (x, y, keep)
+        _, expected = code_and_output(_matmul_column_mask, args, **config)
+        code, result = code_and_output(
+            _matmul_column_mask, args, flatten_dot_stores=True, **config
+        )
+        self.assertIn("tl.store(tl.reshape(out + ", code)
+        self.assertTrue(torch.equal(result, expected))

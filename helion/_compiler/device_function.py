@@ -597,6 +597,10 @@ class DeviceFunction:
         # The roots before which the megakernel codegen ran hl.prefetch_code()
         # (``CompileEnvironment.prefetch_code_sites``); the others run at entry.
         self.prefetch_code_placed: set[int] = set()
+        # The transposes whose loads emit the tile transposed themselves, so
+        # they pass it through (Triton's ``transposed_dot_loads``:
+        # ``memory_ops._dot_operand_load_order``).
+        self.load_folded_permutes: set[torch.fx.Node] = set()
         # How the megakernel schedule dispatches its tasks (None: barrier phases
         # or no megakernel schedule): static and claimed dispatch run each
         # resident root's tasks as a block of their own on a resident persistent

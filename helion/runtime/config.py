@@ -227,7 +227,9 @@ class Config(Mapping[str, object]):
         advanced_controls_file: str | None = None,
         epilogue_subtile: int | None = None,
         xcd_remap: bool | None = None,
+        flatten_dot_stores: bool | None = None,
         reduction_fusion: bool | None = None,
+        transposed_dot_loads: bool | None = None,
         # For user-defined properties
         **kwargs: object,
     ) -> None:
@@ -1164,6 +1166,15 @@ class Config(Mapping[str, object]):
                 improve L2 locality on multi-XCD GPUs (MI300/MI350). Supported for pid_type
                 "flat", "persistent_blocked", and "persistent_interleaved"; composes with
                 ``l2_groupings``.
+            flatten_dot_stores: AMD CDNA only (Triton backend). Store a tile
+                that holds a matmul result (a dot accumulator, possibly through
+                pointwise ops) as a flat 1-D tensor, for stores with "pointer"
+                indexing; other stores keep their form. Triton's AMD backend
+                then rearranges the tile through shared memory, so that each
+                lane usually writes 16 contiguous bytes of a contiguous output,
+                instead of storing it straight from the MFMA register layout.
+                Pairs well with the ".cs" store cache modifier. Results are
+                unchanged. Defaults to False.
             reduction_fusion: When multiple independent reductions in a looped
                 (rolled) reduction read the same operand, fold them into one loop
                 with a single shared load instead of re-reading the operand per
@@ -1174,6 +1185,12 @@ class Config(Mapping[str, object]):
                 entropy) into one loop with an online softmax. Trades
                 global-memory bandwidth for register pressure and arithmetic, so
                 it is autotuned. Defaults to False.
+            transposed_dot_loads: ROCm Triton only. Load a 2-D tile whose one
+                use is its transpose into ``hl.dot`` (``hl.dot(k[t, :].T, v)``)
+                in the transposed order, inside device loops, instead of
+                transposing the loaded tile, so it can be pipelined through
+                shared memory. Faster for some kernels and schedules, slower for
+                others, so it is autotuned. Defaults to False.
             **kwargs: Additional user-defined configuration parameters.
         """
         self.config = {}
@@ -1262,7 +1279,9 @@ class Config(Mapping[str, object]):
             "advanced_controls_file": advanced_controls_file,
             "epilogue_subtile": epilogue_subtile,
             "xcd_remap": xcd_remap,
+            "flatten_dot_stores": flatten_dot_stores,
             "reduction_fusion": reduction_fusion,
+            "transposed_dot_loads": transposed_dot_loads,
         }
         for key, value in core_props.items():
             if value is not None:
@@ -1456,6 +1475,10 @@ class Config(Mapping[str, object]):
         return cast("bool", self.config.get("xcd_remap", False))
 
     @property
+    def flatten_dot_stores(self) -> bool:
+        return cast("bool", self.config.get("flatten_dot_stores", False))
+
+    @property
     def num_sm_multiplier(self) -> int:
         from ..autotuner.config_spec import DEFAULT_NUM_SM_MULTIPLIER
 
@@ -1476,6 +1499,10 @@ class Config(Mapping[str, object]):
     @property
     def reduction_fusion(self) -> bool:
         return cast("bool", self.config.get("reduction_fusion", False))
+
+    @property
+    def transposed_dot_loads(self) -> bool:
+        return cast("bool", self.config.get("transposed_dot_loads", False))
 
     @property
     def range_unroll_factors(self) -> list[int]:

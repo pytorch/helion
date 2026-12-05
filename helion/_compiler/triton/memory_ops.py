@@ -20,6 +20,7 @@ import torch
 
 from ..._compat import supports_tensor_descriptor
 from ...language import _decorators
+from ...language.matmul_ops import dot
 from ...language.memory_ops import PREFETCH_SLOT_META
 from ...language.memory_ops import _maybe_materialize_tile_index_load
 from ...language.memory_ops import load
@@ -34,14 +35,17 @@ from ..cross_loop_codegen import TaggedPeerFallback
 from ..cross_loop_codegen import cta_threads
 from ..device_function import SymbolArgument
 from ..host_function import HostFunction
+from ..indexing_strategy import PointerIndexingStrategy
 from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _has_active_codegen_block
 from ..indexing_strategy import _resolve_codegen_block_id
 from ..indexing_strategy import is_block_size_index
+from ..tile_strategy import DeviceLoopState
 from .distributed_ops import inband_load_codegen
 from .distributed_ops import inband_store_codegen
 from .distributed_ops import tagged_access
 from .distributed_ops import tagged_store_codegen
+from .dot_stores import stores_dot_result
 from .dsmem import dsmem_load_codegen
 from .dsmem import dsmem_store_codegen
 from .packed_mxfp8 import flat_output_descriptor_store
@@ -53,6 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..device_function import DeviceFunction
+    from ..indexing_strategy import IndexingStrategy
     from ..inductor_lowering import CodegenState
     from .gluon_ops import SharedValue
 
@@ -65,6 +70,158 @@ _EVICTION_POLICY_MAP = {
     "first": "evict_first",
     "last": "evict_last",
 }
+
+
+def transposed_dot_load_permute(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The transpose that the ``transposed_dot_loads`` config folds into the
+    load ``node``, if the load is the plain case the option is for.
+
+    That is a load of a 2-D bf16 or fp16 tile, indexed only by scalars, tiles
+    and full slices (``k[i, tile_t, :]``), with no extra mask, no dim of size
+    1 in the tile and none in the tensor under a tile or slice, whose one use
+    is ``.T`` (``permute(load, [1, 0])``), which feeds only the operands of
+    ``hl.dot``: ``hl.dot(k[i, tile_t, :].T, v)``.  ``_dot_operand_load_order``
+    adds what only codegen knows.  Every other load keeps its order and the
+    permute.
+    """
+    if node.target is not load or len(node.users) != 1:
+        return None
+    tensor_node, subscript, *rest = node.args
+    result = node.meta.get("val")
+    tensor = (
+        tensor_node.meta.get("val") if isinstance(tensor_node, torch.fx.Node) else None
+    )
+    if (
+        not isinstance(result, torch.Tensor)
+        or not isinstance(tensor, torch.Tensor)
+        or tensor.dtype not in (torch.float16, torch.bfloat16)
+        or result.ndim != 2
+        or (rest and rest[0] is not None)
+        or not isinstance(subscript, (list, tuple))
+        or len(subscript) != tensor.ndim
+    ):
+        return None
+    env = CompileEnvironment.current()
+    for dim, index in enumerate(subscript):
+        value = index.meta.get("val") if isinstance(index, torch.fx.Node) else index
+        if type(value) is int or (
+            isinstance(value, torch.SymInt) and not is_block_size_index(value)
+        ):
+            continue  # a scalar index
+        size = tensor.size(dim)
+        if (
+            not (
+                (isinstance(value, slice) and value == slice(None))
+                or is_block_size_index(value)
+            )
+            or env.known_equal(size, 1)
+            or env.size_hint(size) == 1
+        ):
+            # Not a tile or a full slice, or a tile or slice of a dim that is
+            # (or may be guarded to be) 1, which broadcasts or drops its offset
+            # term.
+            return None
+    if any(env.known_equal(size, 1) for size in result.shape):
+        return None
+    (permute,) = node.users
+    if (
+        permute.target is not torch.ops.aten.permute.default
+        or permute.args[0] is not node
+        or list(cast("Sequence[int]", permute.args[1])) != [1, 0]
+        or not permute.users
+    ):
+        return None
+    for user in permute.users:
+        if (
+            user.target is not dot
+            or any(value is permute for value in user.kwargs.values())
+            or any(arg is permute for arg in user.args[2:])
+        ):
+            return None
+    return permute
+
+
+def _in_device_loop(state: CodegenState) -> bool:
+    """Whether the code being generated is in the body of a device loop (the
+    codegen side of ``TritonBackend.register_search_surface``'s check)."""
+    return any(
+        isinstance(loop, DeviceLoopState)
+        for loops in state.codegen.active_device_loops.values()
+        for loop in loops
+    )
+
+
+def _dot_operand_load_order(
+    state: CodegenState,
+    strategy: IndexingStrategy,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    extra_mask: ast.AST | None,
+) -> torch.fx.Node | None:
+    """The transpose to fold into this load, which then emits the tile
+    transposed and the permute passes it through; None to load as usual.
+
+    ``hl.dot(k[t, :].T, v)`` emits ``tl.dot(tl.permute(tl.load(...)), ...)``.
+    Triton on ROCm transposes that tile in registers: unpipelined it converts
+    the tile's layout, and pipelined it stages the tile through shared memory
+    element by element.  Loaded in the transposed order, the same tile can
+    be copied straight to shared memory and read back with transposing reads
+    (``ds_read_b64_tr_b16`` on gfx950), so the operand pipelines like the
+    other one.  That is not faster for every kernel and schedule, so the
+    config chooses it (``transposed_dot_loads``, a ROCm Triton key that
+    ``TritonBackend`` searches for kernels with such a load in a device
+    loop), and loads outside device loops, with no loop to pipeline, keep
+    the permute.
+
+    With the config on, a pointer load in a device loop takes the transposed
+    order (the same elements and values; offsets and masks laid out
+    transposed) when ``transposed_dot_load_permute`` finds its transpose and
+    the config gives each of its tiles a block size above 1, no flattened
+    loop compacts them and none is jagged.
+    """
+    node = state.fx_node
+    if (
+        node is None
+        or not state.config.transposed_dot_loads
+        or extra_mask is not None
+        or type(strategy) is not PointerIndexingStrategy
+        or not _in_device_loop(state)
+        or (permute := transposed_dot_load_permute(node)) is None
+        or not state.tile_strategy.supports_index_rank_expansion()
+    ):
+        return None
+    env = CompileEnvironment.current()
+    for size in SubscriptIndexing.compute_shape(tensor, [*subscript], state):
+        block_id = env.resolve_block_id(size)
+        if block_id is None:
+            if type(size) is int and size > 1:
+                continue
+            return None
+        block_size = env.block_sizes[block_id].from_config(state.config)
+        if (
+            type(block_size) is not int
+            or block_size <= 1
+            or env.is_jagged_tile(block_id)
+            or any(
+                block_id in loop.compacted_block_ids()
+                for loop in state.tile_strategy.strategies
+            )
+        ):
+            return None
+    return permute
+
+
+def _flattens_dot_store(state: CodegenState) -> bool:
+    """Whether the store being lowered writes a dot result that the config
+    stores flat (``Config.flatten_dot_stores``, see ``dot_stores``).  The
+    store node belongs to the codegen copies of the graphs, which hold the
+    loops of rolled reductions too, so those are the graphs to walk."""
+    return (
+        state.config.flatten_dot_stores
+        and state.codegen.on_device
+        and state.fx_node is not None
+        and stores_dot_result(state.fx_node, state.codegen.codegen_graphs)
+    )
 
 
 @_decorators.codegen(store, "triton")
@@ -132,6 +289,21 @@ def _(state: CodegenState) -> ast.AST:
                 extra_mask,
                 cache_modifier,
                 codegen_store,
+            )
+        if (
+            codegen_store is strategy_store
+            and epilogue_subtile_group_id is None
+            and isinstance(strategy, PointerIndexingStrategy)
+            and _flattens_dot_store(state)
+        ):
+            return strategy.codegen_store(
+                state,
+                tensor,
+                [*subscript],
+                value,
+                extra_mask,
+                cache_modifier,
+                flatten=True,
             )
 
         return codegen_store(
@@ -222,6 +394,10 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
         codegen_load = dsmem_load_codegen(
             state, inband_load_codegen(state, strategy.codegen_load)
         )
+        if state.fx_node is not None:
+            # Unless this emission of the load folds its permute in (below),
+            # the permute transposes the loaded tile.
+            device_fn.load_folded_permutes.difference_update(state.fx_node.users)
         # A ring slot replaces a plain load (not an in-band poll or a fusion).
         if (
             device_fn.ring is not None
@@ -250,6 +426,27 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
                 codegen_load,
             )
 
+        if (
+            codegen_load == strategy.codegen_load
+            and device_fn.ring is None
+            and (
+                permute := _dot_operand_load_order(
+                    state, strategy, tensor, subscript, extra_mask
+                )
+            )
+            is not None
+        ):
+            assert isinstance(strategy, PointerIndexingStrategy)
+            device_fn.load_folded_permutes.add(permute)
+            return strategy.codegen_load(
+                state,
+                tensor,
+                [*subscript],
+                extra_mask,
+                eviction_policy,
+                cache_modifier,
+                output_order=[1, 0],
+            )
         value = codegen_load(
             state, tensor, [*subscript], extra_mask, eviction_policy, cache_modifier
         )

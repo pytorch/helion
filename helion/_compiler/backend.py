@@ -763,6 +763,15 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def squeezes_unit_tile_loads(self) -> bool:
+        """Whether a pointer load that a matmul operand reads drops the dims
+        that a tile of block size 1 indexes and reshapes the result back
+        (``PointerIndexingStrategy``): ``k[tile_b, tile_n, :]`` with
+        ``tile_b`` one wide loads a 2-D ``[tile_n, D]`` tile, which the
+        unit-batch ``tl.dot`` then takes without the size-1 dim."""
+        return False
+
+    @property
     def tiles_exceed_extents(self) -> bool:
         """Whether a tile may be larger than its dimension: a size-1 matmul
         output dimension takes its configured block (``pads_small_matmul_dims``)
@@ -1402,6 +1411,23 @@ class Backend(abc.ABC):
     def range_warp_specializes(self, config: Config) -> list[bool | None]:
         """The loops whose warp specialization ``config`` asks the compiler for."""
         return config.range_warp_specializes
+
+    def loop_pipeline_stages(
+        self, config: Config, block_id: int, stages: int, *, program_ids: bool = False
+    ) -> int:
+        """The pipeline stages of the device loop over ``block_id``, which
+        ``config`` pipelines ``stages`` deep (its ``range_num_stages``, else
+        the kernel's ``num_stages``).  Asked only for a loop that can take a
+        per-loop option (``TileStrategy.takes_loop_num_stages``).  With
+        ``program_ids`` the loop is a persistent kernel's ``tl.range`` over
+        its program ids, which takes the option of the root's first grid
+        block (``TileStrategy.get_range_call_str``)."""
+        return stages
+
+    def kernel_num_stages(self, config: Config) -> int:
+        """The kernel's ``num_stages`` launch option, which the device loops
+        without an option of their own run at."""
+        return config.num_stages
 
     def descriptor_call(self, method: str, desc: str, args: str) -> str:
         """A tensor descriptor's ``load`` / ``store`` in generated code."""
