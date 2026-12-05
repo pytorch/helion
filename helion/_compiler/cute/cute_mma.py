@@ -12417,9 +12417,12 @@ def _analyze_mma_output_stores(
             # explicit epilogue tile nor the TMA-store direct-entry path.
             # Asked ahead of the planner, which has no tile store to plan
             # and whose decline or refusal would take the sinks' lowering
-            # from the kernel.
+            # from the kernel.  The operands still name their batch: one off
+            # its tile's begin is marked as it is beside a tile store.
             return _MmaOutputStoreAnalysis(
-                explicit_epi_tile_compatible=False, output_column_major=False
+                explicit_epi_tile_compatible=False,
+                output_column_major=False,
+                batch_off_its_begin=off_its_begin,
             )
         candidate = analyze_tcgen05_fragment_epilogue_candidate(
             graphs,
