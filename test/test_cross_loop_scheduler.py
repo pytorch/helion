@@ -333,8 +333,7 @@ def _plan_class(
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
     """Refining a relation never weakens its plan (keyed < single key < every
-    producer before every consumer; one known exception below): a relation
-    the scheduler cannot key steps
+    producer before every consumer): a relation the scheduler cannot key steps
     down its ladder (one box per consumer task: the hull over a nested loop,
     over a source box's pieces and steps, its aligned blocks; then one key
     over everything) before a root barrier.  Producer task p of 16 writes
@@ -374,6 +373,8 @@ def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
         ("nested floor_point", "nested block"),
         ("nested block", "nested everything"),
         ("nested wrapped", "nested everything"),
+        # The same set: a remainder that never wraps is its dividend.
+        ("nested wrapped", "nested point"),
         ("root strided_pair", "root block"),
         ("root two_points", "root block"),
         ("root first_three", "root block"),
@@ -382,15 +383,10 @@ def test_a_finer_relation_never_takes_a_weaker_plan() -> None:
         ("root first_ten_and_window", "root everything"),
     ):
         assert classes[fine] <= classes[coarse], classes
-    # A known exception, from a representation gap the ladder inherits: a
-    # PythonMod bound that never wraps has no monotone hull and widens to the
-    # whole axis, so "wrapped" (the set of "point") takes the plan of
-    # "everything".
-    assert classes["nested wrapped"] > classes["nested point"], classes
     assert classes == {
         "nested point": 0,
         "nested floor_point": 0,
-        "nested wrapped": 2,
+        "nested wrapped": 0,
         "nested block": 0,
         "nested everything": 2,
         "root strided_pair": 0,
@@ -439,7 +435,7 @@ def test_a_coarsened_relation_keeps_its_own_wait() -> None:
             if dependency.producer_root == 0:
                 (c,) = items.source_domain.axis_order
                 (axis,) = items.target_domain.axis_order
-                begin = PythonMod(4 * coordinate_axis_symbol(c), 16)
+                begin = PythonMod(4 * coordinate_axis_symbol(c) + 4, 16)
                 wrapped = _CoordinateRelationPiece(
                     ((c, 0, 4, 1),), ((axis, begin, begin + 4, 1),)
                 )
@@ -527,7 +523,7 @@ def _three_reads_plan(
                 incidence = piece(items, 4 * g + 2 * FloorDiv(k, 2), 1)
                 dependency = dataclasses.replace(dependency, incidence=incidence)
             elif dependency.consumer_root == 2 and wrapped_third:
-                incidence = piece(items, PythonMod(4 * coordinates[0], 16), 4)
+                incidence = piece(items, PythonMod(4 * coordinates[0] + 4, 16), 4)
                 dependency = dataclasses.replace(dependency, incidence=incidence)
             result.append(dependency)
         return tuple(result)
