@@ -1768,6 +1768,17 @@ TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
 TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256)
+# The schema bound of a worklist's AB ring in either orientation. The ring a
+# device runs is bounded by the worklist's exact per-CTA footprint
+# (``tcgen05_grouped_worklist_smem_bytes``), checked at normalization when
+# the target is known and again at codegen.
+TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES = 32
+# The deepest N,M ring of a worklist whose root loop holds a statement of the
+# kernel's own beside the contraction: the depth every N,M ring was bounded
+# by before the footprint bounded it. The collective path runs such a
+# statement once a thread, and no proof of the worklist looks at it, so the
+# worklist beside one keeps the rings it had.
+TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES = 7
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,

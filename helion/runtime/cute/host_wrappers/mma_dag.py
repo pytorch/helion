@@ -36,6 +36,155 @@ def tensor_byte_span(tensor: torch.Tensor) -> int:
     return (last + 1) * tensor.element_size()
 
 
+_COMPILED_FOR = (
+    "the kernel addresses the tensor by what it was compiled for (the tensor "
+    "is another than the kernel was bound for, or a function that the "
+    "kernel's host code calls laid it out otherwise than it did in the trace)"
+)
+_INTEGER_TYPES = {
+    str(dtype): torch.iinfo(dtype)
+    for dtype in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+    )
+}
+
+
+def _reads_every_value(compiled: str, live: str) -> bool:
+    """Whether a kernel that was compiled for the integer type ``compiled``
+    reads every element of another integer type ``live`` as its value: a
+    signed type that is narrower than a signed ``compiled``. An unsigned
+    ``live`` is none: a schedule loads an element by the launch's width as
+    a signed number (the pointer that it is handed carries no sign), which
+    reads 128 of eight unsigned bits as -128.
+
+    That each value is read right says nothing of what the source computes
+    of the values in the launch's type. The kernel converts an element to
+    ``compiled`` and runs the source's arithmetic in that type, so a
+    difference that wraps in a narrower ``live`` does not wrap in the
+    kernel: of the int16 offsets -32768 and 256 the source's count in int16
+    is -32512, and the count of a kernel compiled for int32 is 33024."""
+    want, have = _INTEGER_TYPES.get(compiled), _INTEGER_TYPES.get(live)
+    return want is not None and have is not None and want.min <= have.min < 0
+
+
+def _check_compiled_layout(
+    name: str,
+    tensor: torch.Tensor,
+    stored: bool,
+    dtype: object,
+    sizes: object,
+    strides: object,
+) -> None:
+    """Refuses a launch that lays a guarded tensor out otherwise than its
+    kernel addresses it. The guard measures the launch's tensor, and the
+    kernel addresses it in elements of the trace's type, by the sizes that
+    the trace held as constants and, where a schedule compiled them, by the
+    trace's strides. ``dtype``, ``sizes`` and ``strides`` are what the plan
+    names for the tensor: the element type, a number a dimension, and None
+    for a size that the kernel reads at the launch; ``strides`` is None
+    where no schedule compiled them. What is compared is what the kernel's
+    addresses and arithmetic depend on:
+
+    - The element type, a type of the same width too. A loaded tensor of
+      integers may have a signed integer type that is narrower than its
+      signed compiled type (``_reads_every_value``): it is one that the
+      kernel indexes by (a layout's offsets), and every schedule loads its
+      elements by the launch's width, as signed numbers, and converts them
+      to the compiled type before it computes with them. Each value of
+      such a tensor is read right, and the source's arithmetic runs in the
+      compiled type: a table of the narrower type whose own subtraction
+      would wrap is computed without the wrap. That is the contract of a
+      launch with a layout of another type: its entries convert exactly,
+      and the arithmetic on them is the bind's. The conversion changes a
+      value that the compiled type does not hold, and the signed load one
+      in the upper half of an unsigned type, so a wider type and an
+      unsigned type are refused, whatever values the launch holds. A plan
+      names no type for the layout of a worklist that reads its groups on
+      the device: the worklist's own plan names it where its config holds
+      a launch to the bind's type (``device_layout_dtype``, asked by
+      ``launcher._validate_held_layouts``), and the layout of a worklist
+      that names none is not compared.
+    - Every size of a loaded tensor. A ``stored`` tensor may have more
+      elements than the compiled size in a dimension: the elements that
+      the kernel was compiled for lie where it addresses them, and the
+      guard measures the whole tensor of the launch.
+    - The strides, where the plan names them, whatever the sizes. A stride
+      that addresses nothing is not compared: that of a dimension of fewer
+      than two elements, and every stride of a tensor without elements.
+
+    What a TensorMap of the launch's layout addresses is not judged here:
+    the base, the stored axis and the row stride of an operand or an output
+    that a dense row union reads or stores through one. Every static
+    TensorMap of the dense plans is asked that where its wrapper is emitted
+    or its launch is marshalled (``tcgen05_static_tensor_maps``)."""
+    live_dtype = str(tensor.dtype)
+    if (
+        isinstance(dtype, str)
+        and live_dtype != dtype
+        and (stored or not _reads_every_value(dtype, live_dtype))
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            f"cute_mma_dag argument {name!r} has the element type "
+            f"{live_dtype} at this launch, and its kernel was compiled for "
+            f"{dtype}, the type of its trace; {_COMPILED_FOR}",
+        )
+    live_sizes = tuple(tensor.shape)
+    if isinstance(sizes, list) and live_sizes != tuple(sizes):
+        _refuse_other_layout(name, "size", live_sizes, sizes, live_sizes, stored)
+    if isinstance(strides, list) and 0 not in live_sizes:
+        live_strides = tensor.stride()
+        if live_strides != tuple(strides):
+            _refuse_other_layout(
+                name, "stride", live_strides, strides, live_sizes, False
+            )
+
+
+def _refuse_other_layout(
+    name: str,
+    what: str,
+    live: tuple[int, ...],
+    compiled: list[object],
+    live_sizes: tuple[int, ...],
+    more_passes: bool,
+) -> None:
+    """The refusal of ``_check_compiled_layout`` for the first dimension
+    whose ``live`` number is not the ``compiled`` one, if one is compared;
+    with ``more_passes`` a larger number than the compiled one passes, and
+    the refusal of a smaller one says so."""
+    if len(compiled) != len(live):
+        raise exc.BackendUnsupported(
+            "cute",
+            f"cute_mma_dag argument {name!r} has {len(live)} dimensions at "
+            f"this launch, and its kernel was compiled for {len(compiled)}",
+        )
+    for dim, (have, want) in enumerate(zip(live, compiled, strict=True)):
+        if (
+            want is None
+            or have == want
+            or (what == "stride" and live_sizes[dim] < 2)
+            or (more_passes and isinstance(want, int) and have > want)
+        ):
+            continue
+        compiled_for = (
+            f"fewer than the {what} {want} of its trace, which its kernel writes"
+            if more_passes
+            else f"and its kernel was compiled for the {what} {want} of its trace"
+        )
+        raise exc.BackendUnsupported(
+            "cute",
+            f"cute_mma_dag argument {name!r} has the {what} {have} in "
+            f"dimension {dim} at this launch, {compiled_for}; {_COMPILED_FOR}",
+        )
+
+
 ALIAS_PASSED_LIMIT = 64
 
 
@@ -65,6 +214,14 @@ class MmaDagAliasGuard:
     another iff more than one span (its own) begins before it ends and
     does not end before it begins: two bisections per store over the
     sorted begins and ends; only a failure names the pair.
+
+    A plan may name the layout that its kernel was compiled for
+    (``compiled_dtypes``, ``compiled_sizes`` and ``compiled_strides``, by
+    tensor name: the plan of a grouped output that is not proved fresh). The
+    spans are of the launch's tensors and such a kernel addresses by its own
+    element types and numbers, so the guard is built only for a launch that
+    lays those tensors out as the kernel addresses them
+    (``_check_compiled_layout``).
     """
 
     __slots__ = ("family", "indices", "names", "passed", "pick", "spans", "stores")
@@ -81,6 +238,15 @@ class MmaDagAliasGuard:
             or len(indices) != len(stored)
         ):
             raise exc.BackendUnsupported("cute", "invalid mma_dag alias plan")
+        dtypes = plan.get("compiled_dtypes", {})
+        sizes = plan.get("compiled_sizes", {})
+        strides = plan.get("compiled_strides", {})
+        if (
+            not isinstance(dtypes, dict)
+            or not isinstance(sizes, dict)
+            or not isinstance(strides, dict)
+        ):
+            raise exc.BackendUnsupported("cute", "invalid mma_dag alias plan")
         kept: list[int] = []
         kept_names: list[str] = []
         stores: list[int] = []
@@ -92,6 +258,15 @@ class MmaDagAliasGuard:
             if not isinstance(tensor, torch.Tensor):
                 raise exc.BackendUnsupported(
                     "cute", f"mma_dag argument {name!r} is not a tensor"
+                )
+            if name in sizes:
+                _check_compiled_layout(
+                    name,
+                    tensor,
+                    bool(is_store),
+                    dtypes.get(name),
+                    sizes.get(name),
+                    strides.get(name),
                 )
             span = tensor_byte_span(tensor)
             if span == 0:
@@ -254,7 +429,37 @@ def emit_register_subblocks(ctx: HostWrapperContext, plan: dict[str, object]) ->
 def emit_warp_mma_gemm(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     """``helion_warp_mma_gemm``: one CTA per (batch, m, n) output tile."""
     # Register-MMA GEMM tiles: one CTA per (batch, m, n) output tile,
-    # plain tensor arguments, no host-side descriptors.
+    # plain tensor arguments, no host-side descriptors. The body moves A and
+    # B as 16-byte cp.async packets from their bases. Codegen takes the
+    # family only for a bind that proves both bases on a 16-byte boundary,
+    # and a wrapper schema that proves one under-aligned (the compiled
+    # function handed another tensor, host code that moves an operand at the
+    # launch alone) is refused here rather than faulting on the device.
+    # The same holds for the outputs and auxiliary rows that the body moves
+    # two elements at a time (``pair_idx``, each with the bytes of its pair
+    # in ``pair_bytes``): the bind proved each base on that boundary, and an
+    # argument that the body moves element by element is not named.
+    if ctx.schema_key is not None:
+        for key in ("lhs_idx", "rhs_idx"):
+            if schema_pointer_alignment(ctx.schema_key[ctx.plan_int(key)]) % 16:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "the register-MMA GEMM requires 16-byte-aligned A and B "
+                    "bases, which its kernel copies 16 bytes at a time",
+                )
+        for name, place, pair in zip(
+            cast("list[str]", plan.get("pair_names", [])),
+            cast("list[int]", plan.get("pair_idx", [])),
+            cast("list[int]", plan.get("pair_bytes", [])),
+            strict=True,
+        ):
+            if schema_pointer_alignment(ctx.schema_key[place]) % pair:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"the register-MMA GEMM requires the base of {name!r} on a "
+                    f"{pair}-byte boundary: its kernel moves that tensor two "
+                    "elements at a time",
+                )
     ctx.body.extend(
         [
             f"    grid_x = cutlass.Int32({ctx.plan_int('total_tiles')})",

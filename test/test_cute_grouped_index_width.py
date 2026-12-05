@@ -3697,6 +3697,30 @@ def _asked(bound: BoundKernel[object]) -> bool:
         return index_reach_is_asked(bound.host_function.device_ir)
 
 
+def test_a_bind_whose_layout_no_schedule_reads_keeps_every_seed_it_had() -> None:
+    """Into a caller's output that no guard covers, the planner gives a held
+    bind no immutable input descriptor, and the N,M seeds on one are not
+    listed for it (``_nm_seeds_on_admitted_inputs``): under signed 32-bit
+    row indices, which read the layout, the kernel is listed no one-CTA
+    worklist. A bind whose layout no worklist schedule reads is served
+    nothing by a shorter list: each of its worklist configs is refused where
+    it is compiled, and it keeps the seeds it had, every one and in their
+    order. Under unsigned row indices the kernel's list is the one it has
+    under 64-bit row indices, where no bind is held and each keeps the plan
+    it had, the one-CTA worklists among them."""
+    require_cute_codegen()
+    given = _hosted("_hosted_into_an_output_it_is_given", "", ", out")
+    output = _meta((_ROWS, _N), torch.bfloat16)
+    with _target(GB300):
+        unread, kept, read = (
+            _bind(given, output, index=index).config_spec.compiler_seed_configs
+            for index in (torch.uint32, _I64, torch.int32)
+        )
+    assert unread == kept
+    assert any(seed["tcgen05_cluster_m"] == 1 for seed in unread)
+    assert not any(seed["tcgen05_cluster_m"] == 1 for seed in read)
+
+
 def test_the_caller_is_asked_where_the_device_ir_is_complete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

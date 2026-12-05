@@ -279,16 +279,19 @@ def test_physical_k_requires_an_existing_native_worklist_profile(
             bound.config_spec.normalized_config(config)
         if invalid_geometry == "source64":
             return  # The original dense-local admission rejects this carrier first.
+        # A search sample is repaired instead: the search projects a sampled
+        # worklist onto its logical tile and a single N peer, and the fused
+        # tile is judged on that projection. (Judged on the moved block size
+        # it was dropped, and no neighbour of a fused-K worklist kept it.)
         bound.config_spec.normalize(config, _fix_invalid=True)
-        if invalid_geometry == "cluster_n":
-            # The second N peer is dropped before the fused tile is judged, so
-            # this sample is the fused worklist it was drawn from.
-            assert config[KEY] == 128
-            assert config.block_sizes == [256, 128, 64]
-            assert config["tcgen05_cluster_n"] == 1
-            return
-        assert config.get(KEY) is None
-        assert config.block_sizes[2] == 64
+        fused = _config(2)
+        bound.config_spec.normalize(fused, _fix_invalid=True)
+        assert config == fused
+        assert bound.config_spec._cute_tcgen05_config.grouped_ab_k_fusion_supported
+        assert config[KEY] == 128
+        assert config.block_sizes == [256, 128, 64]
+        assert config["tcgen05_cluster_n"] == 1
+        bound.config_spec.normalized_config(deepcopy(config))
 
 
 @pytest.mark.parametrize("cluster_m,stages", [(1, 6), (2, 7)])
@@ -344,6 +347,9 @@ def test_none_keeps_legacy_source_and_fused_seeds_keep_logical_cap() -> None:
             "_tcgen05_grouped_device_tile_seeds",
             side_effect=fusion_era_tiles,
         ),
+        # The deepest-ring witnesses follow every profile, the fused ones
+        # included, and have their own prefix coverage.
+        patch.object(heuristics, "_tcgen05_grouped_deep_ring_seeds", return_value=[]),
     ):
         with patch(
             "helion._compiler.cute.autotune.heuristics.cute._tcgen05_grouped_physical_k_seeds",

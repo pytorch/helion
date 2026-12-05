@@ -1150,8 +1150,13 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
     bound_kernel = SimpleNamespace(
         kernel=kernel_api,
         # Static shapes, whatever HELION_STATIC_SHAPES says: the cache then
-        # reads no compile environment, and this stub has none.
+        # reads no guard fact of the compile environment, and this stub's
+        # holds the one switch that the cache sets for every binding.
         settings=Settings(static_shapes=True),
+        env=SimpleNamespace(
+            per_call_facts_released=False,
+            backend=SimpleNamespace(reads_aot_export_facts=False),
+        ),
         # The spec of a binding whose kernel has the AOT cache by default.
         config_spec=SimpleNamespace(
             cute_flash_search_enabled=False, unversioned_aot_code=True
@@ -1175,6 +1180,7 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
 
     cache = AOTAutotuneCache(autotuner)
     assert cache.args == (tensor, (1, 2))
+    assert bound_kernel.env.per_call_facts_released
     compiled: list[bool] = []
     selected_args: list[tuple[object, ...]] = []
     config = Config(block_sizes=[16])
@@ -1216,6 +1222,7 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
         settings=SimpleNamespace(static_shapes=False),
         env=SimpleNamespace(
             guard_facts_enforced=True,
+            per_call_facts_released=False,
             backend=SimpleNamespace(reads_aot_export_facts=reads),
         ),
         _forget_compiled_configs=Mock(),
@@ -1225,6 +1232,7 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
     cache._hold_to_exported_code(bound)
     assert bound.config_spec.unversioned_aot_owner
     assert not bound.env.guard_facts_enforced
+    assert bound.env.per_call_facts_released
     assert bound._forget_compiled_configs.call_count == int(reads)
     # The Triton backend generates the same code either way.
     assert not get_backend("triton").reads_aot_export_facts

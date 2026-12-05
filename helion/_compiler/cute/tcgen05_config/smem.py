@@ -62,6 +62,8 @@ from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
@@ -96,8 +98,12 @@ if TYPE_CHECKING:
 
 from .knobs import TCGEN05_GROUPED_DYNAMIC_RESERVED_SMEM_BYTES
 from .knobs import TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
 from .knobs import TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
 from .knobs import TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
 from .knobs import Tcgen05AbStagesThreeSearchConstraints
 
 if TYPE_CHECKING:
@@ -1315,17 +1321,79 @@ def _grouped_worklist_nm_ab_config_matches(
     return _grouped_worklist_nm_ab_config_mismatch(state, config, ab_stages) is None
 
 
+def grouped_worklist_nm_ring_exceeds_footprint(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether the N,M worklist ring of ``config`` takes more than its
+    per-CTA footprint, the one judgment of a ring that depends on the
+    device's shared memory and on the bind: the footprint counts the
+    output's dtype and the device group tables
+    (``grouped_worklist_smem_facts``), so an FP32 output of 16-bit operands
+    holds a shallower ring than the operands alone suggest, and a bind of
+    many groups may hold none.
+
+    Normalization refuses such a ring of four stages or more by name
+    (``TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH``). A ring of three
+    stages is the one it gives a config none of whose deeper rings it admits
+    (``grouped_worklist_nm_repaired_ring``), and it does not judge that
+    ring: the same footprint refuses it where its code is generated. Both
+    are answered here, and the worklist heuristic ranks no candidate for
+    which this holds (``_grouped_worklist_families_within_footprint``)."""
+    return (
+        _grouped_worklist_nm_ab_config_mismatch(
+            state, config, config.get("tcgen05_ab_stages"), shallowest=3
+        )
+        == TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH
+    )
+
+
+def grouped_worklist_nm_repaired_ring(
+    state: CuteTcgen05Config, config: dict[str, object], ab_stages: int
+) -> int:
+    """The ring that normalization gives an N,M worklist ``config`` whose
+    ring of ``ab_stages`` it does not admit, where it repairs one
+    (``normalize_pre_pid_type``): the deepest ring it admits for the config,
+    or three stages where it admits none."""
+    return next(
+        (
+            depth
+            for depth in range(ab_stages, 3, -1)
+            if _grouped_worklist_nm_ab_config_matches(state, config, depth)
+        ),
+        3,
+    )
+
+
 def _grouped_worklist_nm_ab_config_mismatch(
-    state: CuteTcgen05Config, config: dict[str, object], ab_stages: object
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    ab_stages: object,
+    *,
+    shallowest: int = 4,
 ) -> str | None:
     """Why ``config`` at ``ab_stages`` is not an admitted N,M worklist ring.
 
     ``None`` when it is: the worklist shape (a 256x128 logical tile with a
     resolvable MMA profile, ``tcgen05_cluster_n=1``, two accumulator and
-    C stages, four to seven AB stages) whose exact per-CTA footprint
+    C stages, at least four AB stages) whose exact per-CTA footprint
     (``tcgen05_grouped_worklist_smem_bytes``) fits the target capacity.
-    The shape and the footprint are reported apart, so a rejected explicit
-    config learns which one it missed.
+    The footprint bounds the ring's depth in both orientations, except that
+    an N,M ring beside a statement of the kernel's own
+    (``grouped_worklist_owns_every_write``), in a kernel without static
+    shapes (``grouped_worklist_traced_strides_hold``) or in a kernel one of
+    whose tensors is not proven to lie within the reach of its row indices,
+    or that is not held (``cute_mma._held_bind_proven``)
+    (``grouped_worklist_index_reach_proven``), or over a table of records
+    whose store has the mask of its loads
+    (``grouped_worklist_stores_unloaded_rows``), stops at
+    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, the depth it had.
+    The shape, those four and the footprint are reported apart, so a
+    rejected explicit config learns which one it missed.
+
+    ``shallowest`` is the ring from which the shape is a worklist's: four in
+    the envelope that normalization admits, and three for the footprint of
+    the ring that normalization gives a config it admits no ring of
+    (``grouped_worklist_nm_ring_exceeds_footprint``).
     """
     config_view = facts._matmul_config_view(state, config)
     if config_view is None:
@@ -1353,13 +1421,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
     )
     if not (
         type(ab_stages) is int
-        and 4
-        <= ab_stages
-        <= (
-            32
-            if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
-            else 7
-        )
+        and shallowest <= ab_stages <= TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
         and profile is not None
         and config.get("tcgen05_cluster_n", 1)
         in (
@@ -1378,6 +1440,18 @@ def _grouped_worklist_nm_ab_config_mismatch(
         and block_sizes[n_index] == 128
     ):
         return TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
+    if (
+        ab_stages > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
+    ):
+        if not state.grouped_worklist_owns_every_write:
+            return TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
+        if not state.grouped_worklist_traced_strides_hold:
+            return TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
+        if not state.grouped_worklist_index_reach_proven:
+            return TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+        if state.grouped_worklist_stores_unloaded_rows:
+            return TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
     constraints = state.ab_stages_three_search_constraints
     if constraints is None:
         # Fixed configs can be normalized before their input device is known.

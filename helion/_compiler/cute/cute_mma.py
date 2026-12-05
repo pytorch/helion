@@ -20,11 +20,13 @@ Features:
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from itertools import starmap
 import os
 import textwrap
 from typing import TYPE_CHECKING
@@ -180,6 +182,10 @@ from .tcgen05.knobs import cluster_n_knob
 from .tcgen05.knobs import epi_subtile_n_knob
 from .tcgen05.knobs import int_knob
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
 from .tcgen05_config import facts
 from .tcgen05_config import knobs
 from .tcgen05_config import parse_tcgen05_grouped_static_problem_signature
@@ -231,8 +237,10 @@ from .tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_K
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_SPECIALIZATION_MAX_GROUPS
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CHOICES
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
@@ -667,6 +675,22 @@ class _Rank3RhsGroupedProof:
     # (``_per_row_layout_root_covers_operands``) keeps the pipeline over its
     # root's own tiles.
     grouped_schedule_runs_root: bool = True
+    # Whether the output of a matrix that the groups share can have a storage
+    # that the kernel must not write (``_grouped_sink_can_be_read``), asked
+    # of a kernel whose reach is not proven, which is a grouped kernel
+    # without the proof of a fresh output. Such a kernel keeps the plan it
+    # had; a lowering that runs a grouped schedule by this proof refuses the
+    # config it compiles (``grouped_read_sink_refusal``).
+    sink_can_be_read: bool = False
+    # Whether the launch has to ask what the bind does not know: such a
+    # kernel's output is not proved fresh (``_grouped_worklist_has_fresh_sink``),
+    # so a launch can hand the kernel an output with the storage of one of
+    # its reads that the trace did not show (a Python function of the host
+    # code returns or re-points a tensor by what it is given at that launch).
+    # A lowering that runs a grouped schedule by this proof gives the wrapper
+    # the alias guard over the kernel's loads and the output
+    # (``grouped_sink_alias_plan``).
+    sink_guarded_at_launch: bool = False
 
     @property
     def is_worklist(self) -> bool:
@@ -732,6 +756,81 @@ class Tcgen05GroupedWorklistAnalysis:
     dense_row_union_paired_clc_supported: bool = False
     ab_k_fusion_supported: bool = False
     d_shift_supported: bool = False
+    # False when a tensor of the kernel is not proven to lie within the reach
+    # of its row indices (``_index_reach_proven``): a tensor known to lie out
+    # of it, a size or stride that the bind holds as a symbol, and every
+    # kernel without static shapes. The generic lowering addresses a tensor
+    # out of that reach outside its storage, so such a bind keeps the
+    # worklist plan it had whatever the facts below hold against its
+    # layouts: the seeds as they were listed and the promoted default, which
+    # compiles or is refused as it was, where without them the default would
+    # be the generic lowering's, which compiles. Nothing is withheld from it
+    # or added to it, nothing that is new is admitted for it, and the
+    # judgments of a destination that stand behind what is withheld (a
+    # descriptor of the worklist that does not address it) are not made of
+    # it: the launcher makes them at each launch, as it did. False too
+    # where the bind is not held (``_held_bind_proven``): host code that is
+    # written in more than the constructs that the key holds, under either
+    # index type, and every bind under 64-bit row indices, where no key
+    # holds the caller. The sizes, strides and storages of its trace are
+    # then no launch's, and the bind keeps its plan in the same way.
+    # The heuristic, normalization
+    # (``CuteTcgen05Config.grouped_worklist_index_reach_proven``) and the
+    # planner each ask this one fact. Two rules have nothing to do with
+    # extents and hold for every kernel: the proof of a fresh output that
+    # an immutable input descriptor needs
+    # (``_grouped_worklist_has_fresh_sink``) and the refusal of an M,N
+    # worklist over weights stored along N.
+    index_reach_proven: bool = True
+    retire_idle_supported: bool = False
+    # True when the worklist's root loop holds nothing but the contraction
+    # and its store (``_shared_rhs_region_is_exclusive``) and its output is
+    # fresh (``_grouped_worklist_has_fresh_sink``) or a caller's tensor
+    # behind the launch guard (``_guarded_grouped_output``): what the
+    # planner asks of the region and of the output before an N,M worklist
+    # takes an immutable input descriptor (a one-CTA worklist,
+    # full-allocation A).
+    immutable_inputs_proved: bool = False
+    # False when the worklist's store targets a tensor this bind is known to
+    # give a layout no TensorMap store addresses (a base, storage offset or
+    # outer stride off a 16-byte multiple, columns that are not contiguous:
+    # ``tcgen05_tma_store_destination_problems``). The grouped store is not
+    # part of ``host_function_matmul_operands_tma_provable``, which exempts
+    # it, and codegen refuses every worklist config of such a bind.
+    store_tma_addressable: bool = True
+    # False when that tensor is known not to be what a host worklist's fixed
+    # full-allocation descriptor maps: the whole of a compact D[M, N] in the
+    # operands' dtype, any other being refused by the launcher at every
+    # launch (``_grouped_fixed_d_descriptor_problems``).
+    store_fits_fixed_descriptor: bool = True
+    # False when this bind stores the packed input or the grouped weights in
+    # a layout the planner's ``contiguous_a_packed`` and
+    # ``contiguous_b_grouped`` checks refuse
+    # (``_grouped_worklist_operands_compact``), whatever their alignment.
+    operands_compact: bool = True
+    # The groups share one rank-2 matrix instead of indexing grouped weights.
+    shared_rhs: bool = False
+    # Something is known against the output of such a matrix
+    # (``_Rank3RhsGroupedProof.sink_can_be_read``): every grouped schedule
+    # of the bind is refused where it is compiled, so none is its default.
+    sink_can_be_read: bool = False
+    # The K64 proof of ``d_shift_supported`` with the fresh output replaced
+    # by a caller's output behind the launch guard (``_guarded_grouped_output``).
+    # It admits the M,N worklist's immutable input descriptors and the
+    # retiring workers on that output, not the bounded D shift.
+    guarded_d_shift_supported: bool = False
+    # False when the worklist's root loop holds an effect that is not the
+    # worklist's own (``_grouped_worklist_owns_every_write``: a store, an
+    # atomic, a print, a prefetch, an impure instruction): a statement beside
+    # the contraction, which no proof above looks at and which the collective
+    # path runs once a thread. It refuses a store that reads per-element
+    # tile coordinates and prints a zero in place of an element.
+    owns_every_write: bool = True
+    # True for a worklist over a table of records whose store has the mask of
+    # its loads (``_worklist_stores_unloaded_rows``): it stores zero into the
+    # rows between the rows that a record loads and its extent, which the
+    # source does not store. Such a bind keeps the N,M rings it had.
+    stores_unloaded_rows: bool = False
 
     @property
     def input_kind(self) -> Literal["device_split_sizes", "external_worklist"]:
@@ -1157,6 +1256,421 @@ def _kernel_writes_tensor(cg: GenerateAST, tensor: torch.Tensor) -> bool:
     )
 
 
+def _grouped_worklist_load_bases(cg: GenerateAST) -> Iterator[torch.Tensor | None]:
+    from ...language import memory_ops
+
+    for graph in cg.codegen_graphs:
+        for node in graph.graph.nodes:
+            if node.op == "call_function" and node.target is memory_ops.load:
+                base = node.args[0]
+                tensor = base.meta.get("val") if isinstance(base, Node) else None
+                yield tensor if isinstance(tensor, torch.Tensor) else None
+
+
+def _grouped_worklist_has_fresh_sink(
+    cg: GenerateAST, env: CompileEnvironment, output: torch.Tensor
+) -> bool:
+    # A host conditional can create a synthetic fake storage for one of several
+    # runtime tensors. A factory fact is positive evidence; a missing input
+    # identity is not. A load could also read that very allocation or a view.
+    origins = env.tensor_storage_provenance(output)
+    if not origins or not all(fresh for _, fresh in origins):
+        return False
+    if not env.tensor_storage_is_compiler_allocated(output):
+        # The merged fake may start at byte zero even if one branch returns
+        # an underaligned slice. Prove the physical layout of each alternative.
+        alternatives = env.tensor_layout_alternatives(output)
+        if not alternatives or not all(
+            env.traced_strides_hold(owner)
+            and not env.tensor_has_runtime_layout(owner)
+            and owner.ndim == output.ndim
+            and all(
+                starmap(
+                    env.known_equal,
+                    zip(
+                        (*owner.shape, *owner.stride()),
+                        (*output.shape, *output.stride()),
+                        strict=True,
+                    ),
+                )
+            )
+            and isinstance(offset := owner.storage_offset(), int)
+            and offset * owner.element_size() % 16 == 0
+            for owner in alternatives
+        ):
+            return False
+    return all(
+        read is not None and tensors_have_proven_disjoint_storage(env, output, read)
+        for read in _grouped_worklist_load_bases(cg)
+    )
+
+
+def _grouped_sink_can_be_read(
+    cg: GenerateAST, env: CompileEnvironment, output: torch.Tensor
+) -> bool:
+    """Whether the output of a grouped schedule can have, at a launch, a
+    storage that the kernel must not write: something known against an
+    output that must be none of the kernel's reads, where
+    ``_grouped_worklist_has_fresh_sink`` asks for the proof that it is none.
+
+    A kernel whose host code points a tensor at another storage, or calls,
+    once it holds a selection of tensors, a Python function that can do so
+    unseen (``CompileEnvironment.host_changed_tensor_storage``), does not
+    know which storage its tensors have at a launch, and the answer is yes,
+    whichever tensor it is and wherever the statement stands: the tensors of
+    the trace have the storages that the statements it ran left them, a
+    launch may run others, and a view keeps the storage that its tensor had
+    when it was taken. The answer is yes for an output that no launch can
+    give the storage of a read, too.
+
+    Otherwise the storages that the output can have
+    (``CompileEnvironment.tensor_storage_alternatives``: its own and, of an
+    output that the kernel picks on the host, the storage of each tensor
+    that the selection can return) are asked against two kinds of storage.
+    That of a tensor from outside the kernel, an argument or a tensor of the
+    module's scope: the caller may read it, and may have passed it twice.
+    And each storage that a tensor loaded by the kernel can have, a tensor
+    that the host code computes and the layout that the schedule reads among
+    them. A view shares the storage of what it views, and the bind keeps the
+    storages of a selection behind a call of the host code, where it has
+    discarded what it knew of them.
+    """
+    if env.host_changed_tensor_storage:
+        return True
+    kept = {id(tensor.untyped_storage()) for tensor in env.input_sources}
+    for read in _grouped_worklist_load_bases(cg):
+        if read is not None:
+            kept.update(
+                id(storage) for storage in env.tensor_storage_alternatives(read)
+            )
+    return any(
+        id(storage) in kept for storage in env.tensor_storage_alternatives(output)
+    )
+
+
+def grouped_sink_alias_plan(
+    cg: GenerateAST,
+    df: DeviceFunction,
+    output: torch.Tensor,
+    *,
+    worklist_layout: torch.Tensor | None = None,
+) -> dict[str, object]:
+    """The wrapper plan of the launcher's alias guard (``MmaDagAliasGuard``)
+    for a grouped schedule into an output that is not proved fresh
+    (``_Rank3RhsGroupedProof.sink_guarded_at_launch``): every tensor that the
+    kernel loads, the reads that ``_grouped_worklist_has_fresh_sink`` asks
+    the proof for, and ``output``, the stored one, which is none of them (a
+    kernel that loads its output is refused, ``_grouped_sink_can_be_read``).
+    A launch that hands the kernel an output overlapping one of them is
+    refused. The guard is asked about arguments of the device function, so
+    each name stays one.
+
+    The guard measures the tensors of the launch, and the kernel addresses
+    them by the layout it was compiled with. So the plan names that layout,
+    and the guard refuses a launch that lays a tensor out otherwise than
+    the kernel addresses it: the element type of the trace
+    (``compiled_dtypes``), the sizes that the trace holds as constants
+    (``compiled_sizes``, None for a size that the kernel reads at the
+    launch), and what the emitter of a schedule adds of the tensors that it
+    compiled more of: their strides (``grouped_sink_compiled_strides``).
+    The guard takes an output with elements to spare, and a loaded tensor
+    of integers in a signed type that is narrower than the trace's signed
+    one: the operands of a grouped schedule are floating types, so such a
+    tensor is one that the kernel indexes by, whose elements it loads by
+    the launch's width as signed numbers and converts to the trace's type,
+    which changes a value that the trace's type does not hold and one in
+    the upper half of an unsigned type. Each value of the narrower type is
+    read right, and the source's arithmetic then runs in the trace's type.
+
+    ``worklist_layout`` is the layout of a worklist that reads its groups on
+    the device. This plan names no type for it: the worklist's own plan
+    names the type where its config holds a launch to it
+    (``_worklist_names_layout_type``), and a worklist that the bind had
+    without the guard is launched on an int32 or an int64 layout, as it
+    was: the two types that the launcher's own check of a worklist's
+    layout takes (int32 alone on the 64-row source tile)."""
+    from .cute_mma_dag_codegen import ALIAS_KIND
+
+    env = CompileEnvironment.current()
+    output_name = df.tensor_arg(output).name
+    reads = {
+        df.tensor_arg(read).name: read
+        for read in _grouped_worklist_load_bases(cg)
+        if read is not None
+    }
+    df.placeholder_args.update((*reads, output_name))
+    guarded = (*reads.items(), (output_name, output))
+    unnamed = None if worklist_layout is None else df.tensor_arg(worklist_layout).name
+    return {
+        "kind": ALIAS_KIND,
+        "tensor_names": [*reads, output_name],
+        "stored": [*(False for _ in reads), True],
+        "compiled_dtypes": {
+            name: str(tensor.dtype) for name, tensor in guarded if name != unnamed
+        },
+        "compiled_sizes": {
+            name: [_trace_constant(env, size) for size in tensor.shape]
+            for name, tensor in guarded
+        },
+    }
+
+
+def _trace_constant(env: CompileEnvironment, size: int | torch.SymInt) -> int | None:
+    """A size that the trace holds as a constant (every size of a tensor with
+    static shapes), or None for one that it holds as a symbol."""
+    if isinstance(size, int):
+        return size
+    expr = env.specialize_expr(env.shape_env.simplify(size._sympy_()))
+    return None if expr.free_symbols else int(expr)
+
+
+def _grouped_sink_plan_of(
+    cg: GenerateAST, df: DeviceFunction, tensor: torch.Tensor
+) -> tuple[dict[str, object], str]:
+    """The alias plan of a grouped schedule's output that is guarded at the
+    launch (``grouped_sink_alias_plan``) and the name under which it guards
+    ``tensor``. The emitters that tell the guard what they compiled run after
+    the plan is emitted, in a kernel that has one: asked of another kernel,
+    or of a tensor that the plan does not guard, this fails."""
+    name = df.tensor_arg(tensor).name
+    found = [
+        plan
+        for plan in cute_codegen_state(cg).wrapper_plans
+        if isinstance(sizes := plan.get("compiled_sizes"), dict) and name in sizes
+    ]
+    assert len(found) == 1, f"no plan of the alias guard guards {name!r}"
+    return found[0], name
+
+
+def grouped_sink_compiled_strides(
+    cg: GenerateAST, df: DeviceFunction, tensor: torch.Tensor, strides: Sequence[int]
+) -> None:
+    """Tells the alias guard of a grouped schedule's output, in a kernel
+    whose proof has one (``_Rank3RhsGroupedProof.sink_guarded_at_launch``),
+    that the kernel addresses ``tensor`` by ``strides``, the ones it was
+    compiled with, where the guard would measure the launch's."""
+    plan, name = _grouped_sink_plan_of(cg, df, tensor)
+    compiled = plan.setdefault("compiled_strides", {})
+    assert isinstance(compiled, dict)
+    compiled[name] = [int(stride) for stride in strides]
+
+
+def grouped_read_sink_refusal(env: CompileEnvironment) -> exc.BackendUnsupported:
+    """The refusal of a config that runs a grouped schedule of a matrix that
+    the groups share into an output that can be one of the kernel's reads
+    (``_Rank3RhsGroupedProof.sink_can_be_read``), with what is known against
+    the output (``_grouped_sink_can_be_read``)."""
+    known = (
+        "the host code points a tensor at another storage, or calls a Python "
+        "function after it selects one of several tensors, which can do so "
+        "unseen (any call but a native torch operation, a tensor method or a "
+        "builtin), and which storage this output has at a launch is not known "
+        "(the ways out: host code that leaves every tensor its storage and "
+        "makes such calls before it selects a tensor, or 64-bit row indices, "
+        "index_dtype=torch.int64)"
+        if env.host_changed_tensor_storage
+        else "this output can have the storage of a tensor that the kernel is "
+        "given or loads"
+    )
+    return exc.BackendUnsupported(
+        "cute",
+        "a grouped schedule of a matrix that the groups share needs an output "
+        f"that is none of the kernel's reads: {known}",
+    )
+
+
+def _grouped_worklist_operands_compact(
+    env: CompileEnvironment, proof: _Rank3RhsGroupedProof
+) -> bool:
+    """The worklist planner's ``contiguous_a_packed`` and
+    ``contiguous_b_grouped`` checks (``plan_tcgen05_pipeline``) on this
+    bind's sizes and strides.
+
+    The planner reads them with ``int()``, which guards a dynamic one on its
+    hint. This reads the hints themselves and installs no guard.
+    """
+    hint = env.size_hint
+    lhs = proof.lhs.source_fake
+    rhs = proof.rhs.source_fake
+    if not (
+        lhs.ndim == 2
+        and hint(lhs.stride(1)) == 1
+        and hint(lhs.stride(0)) == hint(lhs.shape[1])
+    ):
+        return False
+    strides = tuple(hint(rhs.stride(dim)) for dim in range(rhs.ndim))
+    if rhs.ndim == 3:
+        # [G, N, K] weights, K-major or N-major.
+        n = hint(rhs.shape[1])
+        k = hint(rhs.shape[2])
+        return strides in ((n * k, k, 1), (n * k, 1, n))
+    # A matrix the groups share, stored along either dimension.
+    return (
+        proof.rhs.rhs_shared_group_count is not None
+        and rhs.ndim == 2
+        and strides in ((hint(rhs.shape[1]), 1), (1, hint(rhs.shape[0])))
+    )
+
+
+def _grouped_worklist_owns_every_write(
+    cg: GenerateAST, proof: _Rank3RhsGroupedProof
+) -> bool:
+    """Whether every effect in the root loop of a worklist is the worklist's
+    own (``write_beside_collective_matmul``): no store, atomic, print,
+    prefetch or impure instruction of the kernel stands beside the
+    contraction.
+
+    No proof of the worklist looks at such a statement, and the collective
+    path runs it once a thread, not once an element: it refuses a store that
+    reads per-element tile coordinates and prints a zero in place of an
+    element. A worklist beside one keeps the configs it had; a ring past
+    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, the launch guard of
+    a caller's output and what stands behind it (``_guarded_grouped_output``)
+    ask this fact, at bind time for what is offered and here again for the
+    config that is compiled."""
+    owned = _grouped_worklist_owned_effects(proof)
+    return (
+        bool(owned) and write_beside_collective_matmul(cg.codegen_graphs, owned) is None
+    )
+
+
+def _worklist_stores_unloaded_rows(proof: _Rank3RhsGroupedProof) -> bool:
+    """Whether a worklist of the proof stores rows that its source does not:
+    a worklist over a table of records (one without a device layout) whose
+    store has the mask of its loads.
+
+    Such a worklist stores a record's tiles whole: zero into the rows between
+    the rows that the record loads and its extent (KNOWN_GAPS.md,
+    ``cute-segment-worklist-zero-fills-unloaded-rows``). A store with a mask
+    of its own takes its extent from the table
+    (``uses_scheduler_store_extent``) and stores its rows alone. The kernel
+    keeps the worklist configs it had: a ring past
+    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES`` asks this fact, at
+    bind time for what normalization admits and again for the config that is
+    compiled."""
+    return (
+        proof.is_worklist
+        and proof.packed_split is None
+        and proof.worklist_store is not None
+        and not proof.worklist_store.uses_scheduler_store_extent
+    )
+
+
+def _grouped_fixed_d_descriptor_problems(
+    env: CompileEnvironment,
+    output: torch.Tensor,
+    *,
+    n_size: int,
+    operand_dtype: torch.dtype,
+) -> list[str]:
+    """What is known of a host worklist's destination that its fixed
+    full-allocation descriptor cannot address.
+
+    That descriptor maps the whole of ``output`` once, as a compact
+    D[M, N] of the operands' dtype: the launcher takes rows exactly
+    ``n_size`` elements apart on a 16-byte base, in the dtype of A
+    (``_validate_tcgen05_grouped_fixed_tensormaps``), and refuses any other
+    at every launch. The answer is read for a held bind alone, which has
+    static shapes: its strides are the bound ones."""
+    from .tcgen05.store_epilogue import tcgen05_tma_store_destination_problems
+
+    problems = tcgen05_tma_store_destination_problems(
+        env, output, grouped_worklist=True
+    )
+    if output.dtype != operand_dtype:
+        problems.append(
+            f"dtype {output.dtype} (the fixed descriptor stores the "
+            f"operands' {operand_dtype})"
+        )
+    if output.ndim == 2:
+        stride = output.stride(0)
+        if type(stride) is int and stride != n_size:
+            problems.append(
+                f"stride(0)={stride} (the fixed descriptor maps rows {n_size} apart)"
+            )
+    return problems
+
+
+@dataclass(frozen=True)
+class _BorrowedGroupedOutput:
+    output: torch.Tensor
+    # Dtype and exact bound strides, in logical A, weights, layout order.
+    reads: tuple[tuple[str, tuple[int, ...]], ...]
+    layout_alignment: int
+
+
+def _guarded_grouped_output(
+    cg: GenerateAST,
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    *,
+    registering: bool = False,
+) -> _BorrowedGroupedOutput | None:
+    from .memory_ops import tensor_proven_base_alignment
+
+    if (
+        proof.worklist_store is None
+        or proof.packed_split is None
+        or proof.rhs.rhs_shared_group_count is not None
+        or proof.tail_epilogue is not None
+        or proof.k_mask is not None
+        # The guard keeps the output disjoint from the three reads. It says
+        # nothing of a statement beside the contraction.
+        or not _grouped_worklist_owns_every_write(cg, proof)
+        # The guard and the descriptors behind it read the traced strides
+        # of a caller's output, which hold for a kernel with static shapes
+        # (``CuteTcgen05Config.grouped_worklist_traced_strides_hold``).
+        or not env.settings.static_shapes
+        # A kernel one of whose tensors is not proven to lie within the
+        # reach of its row indices, or whose host code is not held by
+        # its key, keeps the worklist configs it had
+        # (``CuteTcgen05Config.grouped_worklist_index_reach_proven``).
+        or not _held_bind_proven(env)
+    ):
+        return None
+    store = proof.worklist_store.store_node
+    base = store.args[0]
+    if not isinstance(base, Node) or any(user is not store for user in base.users):
+        return None
+    output = base.meta.get("val")
+    if (
+        not isinstance(output, torch.Tensor)
+        or output not in env.input_sources
+        or output.ndim != 2
+        or not output.is_contiguous()
+    ):
+        return None
+    reads = (proof.lhs.source_fake, proof.rhs.source_fake, proof.layout_tensor)
+    if not all(tensor in env.input_sources for tensor in reads):
+        return None
+    if any(
+        all(read is not t for t in reads) for read in _grouped_worklist_load_bases(cg)
+    ):
+        return None
+    # Matmul registration already specializes the binding's input spans, even
+    # when argument positions alias on the first call. Only these three reads
+    # may depend on moving this store; unused arguments are not emitted.
+    if not all(
+        tensors_have_proven_disjoint_storage(env, output, t, allow_unbound=registering)
+        for t in reads
+    ):
+        return None
+    layouts = []
+    for t in reads:
+        strides: list[int] = []
+        for dim in range(t.ndim):
+            stride = env.known_stride(t, dim)
+            if stride is None or stride <= 0:
+                return None
+            strides.append(stride)
+        layouts.append((str(t.dtype), tuple(strides)))
+    layout = proof.layout_tensor
+    alignment = max(
+        tensor_proven_base_alignment(env, layout) or 1, layout.element_size()
+    )
+    return _BorrowedGroupedOutput(output, tuple(layouts), alignment)
+
+
 def _grouped_ab_k_loop_supported(
     cg: GenerateAST,
     mma: Node,
@@ -1164,6 +1678,7 @@ def _grouped_ab_k_loop_supported(
     *,
     static_k: int | None,
     k_multiple: int = 128,
+    borrowed: _BorrowedGroupedOutput | None = None,
 ) -> bool:
     """Retain the complete native worklist proof before grouping K iterations."""
     from ..compile_environment import CompileEnvironment
@@ -1202,7 +1717,10 @@ def _grouped_ab_k_loop_supported(
     if not (
         isinstance(output, torch.Tensor)
         and output.is_contiguous()
-        and _worklist_stores_own_tensor(env, proof)
+        and (
+            (borrowed is not None and borrowed.output is output)
+            or _worklist_stores_own_tensor(env, proof)
+        )
         and all(
             0 < env.size_hint(tensor.numel()) <= (1 << 31) - 1
             for tensor in (proof.lhs.source_fake, rhs, output)
@@ -5665,6 +6183,36 @@ def _index_reach_limit(env: CompileEnvironment) -> int | None:
     return None if rows.itemsize >= 8 else 2 ** (8 * rows.itemsize - 1) - 1
 
 
+def launch_index_reach(env: CompileEnvironment) -> int | None:
+    """The reach that a launch of this bind's kernels is held to
+    (``<kernel>._helion_cute_index_reach``,
+    ``launcher._validate_index_reach``), or None for a bind whose launches
+    are held to none.
+
+    A bind every grouped schedule of which is refused, where that takes
+    the place of a worklist that the heuristic would have promoted
+    (``CuteTcgen05Config.grouped_worklist_default_displaced``), has the
+    default it has without the worklist, where it had the promoted
+    worklist: the generic lowering, which addresses a tensor out of the reach of its row
+    indices outside its storage (``_index_reach_limit``). The worklist's
+    launch checked the rows of its destination; the bind's reach is not
+    proven (a tensor that the host code re-points or selects has the
+    trace's strides at no launch, and a module global has whatever strides
+    it has then), so nothing at the bind says that the tensors of a launch
+    lie within it. The kernels of such a bind state the limit, and the
+    launcher refuses a launch with a tensor that lies past it. A bind
+    for which the heuristic would have promoted no worklist without the
+    refusal either (the heuristics off, or one of ``should_promote``'s
+    other conditions failing: a K extent that the worklist's fact holds as
+    no number, seeds that are not ranked) has the default and the launches
+    it had, and states nothing. The promotion decides, not the
+    static-shapes setting: a kernel without static shapes whose worklist
+    would have been promoted states the limit as one with them does."""
+    if not env.config_spec.tcgen05.grouped_worklist_default_displaced:
+        return None
+    return _index_reach_limit(env)
+
+
 def _index_reach_proven(env: CompileEnvironment) -> bool:
     """Whether every tensor of the kernel (``_reach_tensors``) is proven to
     lie within the reach of the row indices (``_index_reach_limit``) in every
@@ -5728,6 +6276,46 @@ def _index_reach_proven(env: CompileEnvironment) -> bool:
             for tensor in _reach_tensors(env)
         )
     )
+
+
+def _held_bind_proven(env: CompileEnvironment) -> bool:
+    """``_index_reach_proven`` of a bind that is held, which is what is
+    asked before a bind is planned otherwise than it was.
+
+    A bind is held where its host code is written in the constructs that a
+    bind's key holds and the key holds its caller (``unheld_host_value`` is
+    None): only then are the sizes, the strides and the storages of its
+    trace those of every launch of the key, and a plan, a seed or a guard
+    that a bind did not have rests on those. What no key holds of a call,
+    the classes of its tensors and its torch modes, a held bind asks of
+    every call before it launches (``host_values.refuse_unheld_launches``).
+    The key takes the caller only
+    under static shapes and row indices with a limit
+    (``ir_passes.key_host_values_pass``). So under 64-bit row indices no
+    bind is held, although every tensor lies within reach there: the
+    function is False for every such bind, which keeps the worklist configs
+    it had but for the rules that hold for every bind (an immutable input
+    descriptor needs the proof of a fresh output, no M,N worklist runs over
+    weights stored along N, and the output of a matrix that the groups
+    share is judged, ``_grouped_sink_can_be_read``), and nothing that is
+    added is offered under 64-bit row indices; what is judged of a held
+    bind's destination when it is compiled is left to the launcher there,
+    as it was.
+
+    The proof holds two facts of a worklist's destination that a plan
+    added to a bind rests on, so that neither is asked apart. Its rows lie
+    inside the index type: a grouped store forms a group's row offset, its
+    first row times the row stride, in the type of the row indices, and a
+    destination whose last row lies past that type is a tensor out of
+    their reach. And its base is known: the constructs that a key holds
+    make no tensor but an allocation of the kernel's own, which starts on
+    a 16-byte boundary, so a held bind's destination is such an allocation
+    or an argument, whose bound residue says whether it lies on one
+    (``tcgen05_tma_store_destination_problems`` refuses the store of one
+    that does not). A destination that the host code makes otherwise (a
+    view, a slice, one of several tensors, an operator's result) is no
+    held bind's."""
+    return _index_reach_proven(env) and cute_env_state(env).unheld_host_value is None
 
 
 def _analyze_rank3_rhs_grouped_mma(
@@ -5838,6 +6426,8 @@ def _analyze_rank3_rhs_grouped_mma(
     worklist_store = None
     packed_split = None
     grouped_schedule_runs_root = True
+    sink_can_be_read = False
+    sink_guarded_at_launch = False
     if rhs_info.rhs_packed_group is not None:
         packed_group = rhs_info.rhs_packed_group
         if axes.segment_block_id is None or canonical_block_id(
@@ -5875,10 +6465,34 @@ def _analyze_rank3_rhs_grouped_mma(
             output = (
                 output_node.meta.get("val") if isinstance(output_node, Node) else None
             )
-            if not isinstance(output, torch.Tensor) or id(output.untyped_storage()) in {
+            if not isinstance(output, torch.Tensor):
+                return None
+            # A grouped schedule of a matrix that the groups share
+            # reschedules the contraction, which is sound only while the
+            # output is none of the kernel's reads: without the proof of
+            # that a kernel is no grouped kernel. A kernel whose reach is not
+            # proven is one by the storage of its output alone, the storage
+            # of no input: without its grouped plan its default is the
+            # generic lowering's, which addresses a tensor out of reach
+            # outside its storage. What is known against the output of such
+            # a kernel is asked here, once, and kept in the proof: whoever
+            # plans by the proof keeps the plan the kernel had, and whoever
+            # runs a grouped schedule by it refuses the config it compiles.
+            # What the bind does not know of such an output, one that is not
+            # proved fresh, is left to the launch: the schedule's wrapper
+            # gets the alias guard over the kernel's reads and the output.
+            if _index_reach_proven(env):
+                if not _grouped_worklist_has_fresh_sink(cg, env, output):
+                    return None
+            elif id(output.untyped_storage()) in {
                 id(tensor.untyped_storage()) for tensor in env.input_sources
             }:
                 return None
+            else:
+                sink_can_be_read = _grouped_sink_can_be_read(cg, env, output)
+                sink_guarded_at_launch = not _grouped_worklist_has_fresh_sink(
+                    cg, env, output
+                )
             if not _shared_rhs_region_is_exclusive(cg, node, worklist_store.store_node):
                 return None
         if not _rank3_rhs_packed_split_consumers_are_exclusive(
@@ -5983,6 +6597,8 @@ def _analyze_rank3_rhs_grouped_mma(
         worklist_store=worklist_store,
         packed_split=packed_split,
         grouped_schedule_runs_root=grouped_schedule_runs_root,
+        sink_can_be_read=sink_can_be_read,
+        sink_guarded_at_launch=sink_guarded_at_launch,
     )
 
 
@@ -6651,6 +7267,54 @@ def analyze_tcgen05_grouped_worklist(
                 env.tensor_input_source(proof.layout_tensor)
                 env.tensor_input_source(proof.lhs.source_fake)
                 env.tensor_input_source(proof.rhs.source_fake)
+                store_base = (
+                    proof.worklist_store.store_node.args[0]
+                    if proof.worklist_store is not None
+                    else None
+                )
+                destination = (
+                    store_base.meta.get("val") if isinstance(store_base, Node) else None
+                )
+                store_tma_addressable = True
+                store_fits_fixed_descriptor = True
+                if isinstance(destination, torch.Tensor):
+                    from .tcgen05.store_epilogue import (
+                        tcgen05_tma_store_destination_problems,
+                    )
+
+                    # The bound base residue is read as the operand proofs
+                    # read it, from this bind's argument values.
+                    with _host_function_tma_proof_scope(env, host_function):
+                        store_tma_addressable = (
+                            not tcgen05_tma_store_destination_problems(
+                                env, destination, grouped_worklist=True
+                            )
+                        )
+                        store_fits_fixed_descriptor = store_tma_addressable and not (
+                            _grouped_fixed_d_descriptor_problems(
+                                env,
+                                destination,
+                                n_size=n,
+                                operand_dtype=proof.lhs.source_fake.dtype,
+                            )
+                        )
+                # A caller's output cannot be proved fresh, but the launch
+                # guard keeps it disjoint from the three reads: the same K64
+                # worklist proof then holds with that output borrowed.
+                borrowed = _guarded_grouped_output(
+                    cast("GenerateAST", graph_view), env, proof, registering=True
+                )
+                guarded_d_shift_supported = (
+                    borrowed is not None
+                    and _grouped_ab_k_loop_supported(
+                        cast("GenerateAST", graph_view),
+                        node,
+                        proof,
+                        static_k=fact.static_k,
+                        k_multiple=64,
+                        borrowed=borrowed,
+                    )
+                )
                 return Tcgen05GroupedWorklistAnalysis(
                     seed_facts=Tcgen05GroupedWorklistSeedFacts(
                         groups,
@@ -6683,6 +7347,38 @@ def analyze_tcgen05_grouped_worklist(
                         static_k=fact.static_k,
                         k_multiple=64,
                     ),
+                    retire_idle_supported=(
+                        proof.packed_split is not None
+                        and proof.packed_split.layout_kind == "offsets"
+                        and guarded_d_shift_supported
+                    ),
+                    immutable_inputs_proved=(
+                        proof.worklist_store is not None
+                        and _shared_rhs_region_is_exclusive(
+                            cast("GenerateAST", graph_view),
+                            node,
+                            proof.worklist_store.store_node,
+                        )
+                        and (
+                            borrowed is not None
+                            or (
+                                isinstance(destination, torch.Tensor)
+                                and _grouped_worklist_has_fresh_sink(
+                                    cast("GenerateAST", graph_view), env, destination
+                                )
+                            )
+                        )
+                    ),
+                    store_tma_addressable=store_tma_addressable,
+                    store_fits_fixed_descriptor=store_fits_fixed_descriptor,
+                    operands_compact=_grouped_worklist_operands_compact(env, proof),
+                    shared_rhs=proof.rhs.rhs_shared_group_count is not None,
+                    sink_can_be_read=proof.sink_can_be_read,
+                    guarded_d_shift_supported=guarded_d_shift_supported,
+                    owns_every_write=_grouped_worklist_owns_every_write(
+                        cast("GenerateAST", graph_view), proof
+                    ),
+                    stores_unloaded_rows=_worklist_stores_unloaded_rows(proof),
                     full_coverage_supported=_grouped_full_coverage_semantics(
                         cast("GenerateAST", graph_view), node, proof
                     ),
@@ -6718,6 +7414,7 @@ def analyze_tcgen05_grouped_worklist(
                         )
                         is not None
                     ),
+                    index_reach_proven=_held_bind_proven(env),
                 )
     return None
 
@@ -11098,6 +11795,26 @@ def _tcgen05_full_allocation_b_index_domain(m: int, k: int, tile_m: int) -> bool
     )
 
 
+def grouped_packed_input_in_index_domain(
+    analysis: Tcgen05GroupedWorklistAnalysis, tile: int
+) -> bool:
+    """Whether the planner's index bound lets this bind's packed input sit
+    behind an immutable descriptor (``_tcgen05_full_allocation_b_index_domain``):
+    its element offsets, and its row coordinates padded by ``tile``, the
+    physical tile along the rows, stay signed 32-bit.
+
+    With ``immutable_inputs_proved`` this is what the planner asks of
+    a bind before an N,M device worklist takes an immutable input descriptor
+    (a one-CTA worklist, full-allocation A). The worklist heuristic asks
+    both of the seeds of such profiles, so that a bind is given none that
+    every compile refuses.
+    """
+    facts = analysis.seed_facts
+    return _tcgen05_full_allocation_b_index_domain(
+        facts.packed_m_hint, facts.k_hint, tile
+    )
+
+
 def _tcgen05_grouped_b_rank3_index_domain(
     groups: int, n: int, k: int, tile_n: int
 ) -> bool:
@@ -11681,6 +12398,7 @@ class Tcgen05PipelinePlan:
     tcgen05_grouped_dynamic_d_tensormap: bool
     tcgen05_grouped_full_allocation_b: bool
     tcgen05_grouped_full_allocation_b_rank3: bool
+    tcgen05_guarded_output: _BorrowedGroupedOutput | None
     tcgen05_grouped_full_allocation_a: bool
     tcgen05_grouped_two_cta_full_allocation_b: bool
     tcgen05_grouped_d_shift: bool
@@ -12365,6 +13083,7 @@ def plan_tcgen05_pipeline(
                 )
             groups, row_m, row_n, row_k = metadata
             row_union_plan = GroupedRowUnionPlan(
+                guarded_output=rhs_rank3_grouped_proof.sink_guarded_at_launch,
                 groups=groups,
                 m=row_m,
                 n=row_n,
@@ -13877,6 +14596,16 @@ def plan_tcgen05_pipeline(
                     and rhs_rank3_grouped_proof.packed_split is not None
                 )
             ),
+            # The M,N schedule walks the rows that the device splits. Over
+            # the rows of a host worklist there is no such schedule, and the
+            # plan below has no form for one (its constructor asserted).
+            "mn_device_metadata": (
+                requested_schedule is not Tcgen05Orientation.MN
+                or (
+                    rhs_rank3_grouped_proof is not None
+                    and rhs_rank3_grouped_proof.packed_split is not None
+                )
+            ),
             "f16_or_bf16_operands": input_dtype in (torch.float16, torch.bfloat16),
             "input_or_accumulator_store": epi_elem_dtype_str
             in (input_dtype_str, "cutlass.Float32"),
@@ -13904,6 +14633,12 @@ def plan_tcgen05_pipeline(
             "contiguous_a_packed": lhs_contiguous_mk,
             "contiguous_b_grouped": (
                 rhs_contiguous_gnk or rhs_contiguous_gkn or rhs_contiguous_shared
+            ),
+            # The launcher takes grouped weights stored along N on the N,M
+            # route alone and refuses them at every M,N launch.
+            "k_major_b_grouped_for_mn": (
+                requested_schedule is not Tcgen05Orientation.MN
+                or not rhs_contiguous_gkn
             ),
             "aligned_shared_rhs_bases": (
                 not tcgen05_shared_rhs
@@ -14359,6 +15094,34 @@ def plan_tcgen05_pipeline(
             and k_total_size % bk == 0
         )
         if tcgen05_grouped_fixed_tensormaps:
+            assert rhs_rank3_worklist_store_info is not None
+            fixed_d_node = rhs_rank3_worklist_store_info.store_node.args[0]
+            fixed_d = (
+                fixed_d_node.meta.get("val") if isinstance(fixed_d_node, Node) else None
+            )
+            fixed_d_problems = (
+                _grouped_fixed_d_descriptor_problems(
+                    env,
+                    fixed_d,
+                    n_size=n_size,
+                    operand_dtype=lhs_info.source_fake.dtype,
+                )
+                # (a kernel that is not proven keeps the configs it had: the
+                # launcher refuses such a destination)
+                if isinstance(fixed_d, torch.Tensor) and _held_bind_proven(env)
+                else []
+            )
+            if fixed_d_problems:
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute",
+                        "the host worklist's fixed full-allocation TensorMap "
+                        "cannot address its destination: "
+                        + ", ".join(fixed_d_problems)
+                        + " (it maps a compact D[M, N] of the operands' dtype "
+                        "on a 16-byte base, and the launcher refuses any other)",
+                    )
+                )
             # The host wrapper builds full-allocation descriptors.  Per-group
             # starts and valid extents remain scheduler metadata, but no longer
             # require rebasing A/B/D descriptors in the kernel.
@@ -14440,9 +15203,11 @@ def plan_tcgen05_pipeline(
         nm_deep_ab = (
             requested_schedule is not None
             and grouped_worklist_supported
+            # The worklist's exact per-CTA footprint bounds the ring in both
+            # orientations (the resolved allocation check below this plan).
             and 4
             <= tcgen05_ab_stage_count_value
-            <= (32 if requested_schedule is Tcgen05Orientation.MN else 7)
+            <= TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
             and tcgen05_c_stage_count_value
             in ((2, 3, 4) if requested_schedule is Tcgen05Orientation.MN else (2,))
             and knobs.int_or(knobs.acc_stages, _tcgen05_acc_stage_count(tcgen05_mma_bn))
@@ -14472,6 +15237,43 @@ def plan_tcgen05_pipeline(
                 c_stages=tcgen05_c_stage_count_value,
             )
         )
+        if (
+            nm_deep_ab
+            and requested_schedule is Tcgen05Orientation.NM
+            and tcgen05_ab_stage_count_value
+            > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        ):
+            deep_ring_mismatch = None
+            if rhs_rank3_grouped_proof is None or not (
+                _grouped_worklist_owns_every_write(cg, rhs_rank3_grouped_proof)
+            ):
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
+            elif not env.settings.static_shapes:
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
+            elif not _held_bind_proven(env):
+                # A ring this deep is no config the worklist had, and none
+                # of a kernel one of whose tensors is not proven to lie
+                # within the reach of its row indices, the destination or
+                # any other, or whose host code is not held by its key:
+                # such a kernel keeps the worklist configs it had. (The
+                # rows and the base of a held bind's destination are held
+                # by that proof, ``_held_bind_proven``; a destination that
+                # no TensorMap addresses is refused by what is known of
+                # it, where its store is compiled.)
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+            elif _worklist_stores_unloaded_rows(rhs_rank3_grouped_proof):
+                # (the worklist of such a kernel stores zero into rows that
+                # the source does not store, at every depth it had: it is
+                # given no depth beyond them)
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
+            if deep_ring_mismatch is not None:
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute",
+                        f"tcgen05_ab_stages={tcgen05_ab_stage_count_value} "
+                        f"{deep_ring_mismatch}",
+                    )
+                )
         if tcgen05_ab_stage_count_value > 3 and not (
             nm_deep_ab or grouped_dynamic_deep_ab
         ):
@@ -14479,8 +15281,8 @@ def plan_tcgen05_pipeline(
                 exc.BackendUnsupported(
                     "cute",
                     f"{TCGEN05_GROUPED_MODE_CONFIG_KEY} admits explicit "
-                    "tcgen05_ab_stages>3 only for the generated N,M-oriented "
-                    "worklist schedule up to 7 stages within target-device SMEM "
+                    "tcgen05_ab_stages>3 only for the generated worklist "
+                    "schedules within target-device SMEM "
                     "headroom, or an admitted deep pipeline for the FP16/BF16 rank3 "
                     "grouped-NT dynamic TensorMap 128x64x64 CtaGroup.ONE "
                     "path with cluster_m=cluster_n=1, acc_stages=2, "
@@ -14680,6 +15482,7 @@ def plan_tcgen05_pipeline(
             and tcgen05_cluster_n == 1
         )
     )
+    guarded_output = None
     full_coverage_output: torch.Tensor | None = None
     if tcgen05_grouped_full_allocation_b or tcgen05_grouped_two_cta_full_allocation_b:
         # In N,M orientation physical B is the packed input. Its device
@@ -14687,7 +15490,7 @@ def plan_tcgen05_pipeline(
         # TensorMap immutable and add the interval start to its coordinates,
         # rather than replacing its base/extent while TMA uses the descriptor.
         # Padding may read a different interval, so require a pure contraction
-        # into a fresh output. The dynamic D TensorMap still masks that padding.
+        # into a fresh or proven-disjoint output. The D TensorMap still masks padding.
         # Bound both the old signed element offset and the new TMA coordinates;
         # this is not pointer reassociation across an overflowing Int32 product.
         assert rhs_rank3_worklist_store_info is not None
@@ -14696,6 +15499,14 @@ def plan_tcgen05_pipeline(
         output = output_node.meta.get("val") if isinstance(output_node, Node) else None
         if isinstance(output, torch.Tensor):
             full_coverage_output = output
+        if (
+            isinstance(output, torch.Tensor)
+            and rhs_rank3_grouped_proof is not None
+            and (
+                grouped_worklist_one_cta or tcgen05_grouped_full_allocation_a_requested
+            )
+        ):
+            guarded_output = _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
         full_allocation_b_checks = (
             tcgen05_nm_orientation
             and tcgen05_grouped_dynamic_ab_tensormaps
@@ -14707,8 +15518,10 @@ def plan_tcgen05_pipeline(
                 m_size, k_total_size, tcgen05_mma_bn
             )
             and isinstance(output, torch.Tensor)
-            and id(output.untyped_storage())
-            not in {id(tensor.untyped_storage()) for tensor in env.input_sources}
+            and (
+                (guarded_output is not None and guarded_output.output is output)
+                or _grouped_worklist_has_fresh_sink(cg, env, output)
+            )
             and _shared_rhs_region_is_exclusive(
                 cg, fx_node, rhs_rank3_worklist_store_info.store_node
             )
@@ -14719,7 +15532,7 @@ def plan_tcgen05_pipeline(
                     "cute",
                     "one-CTA device worklists require an immutable full-allocation "
                     "packed B TensorMap: contiguous signed-Int32-sized input, "
-                    "a pure contraction into a fresh output, and dynamic D tail masking",
+                    "a pure contraction into a fresh or proven-disjoint output, and dynamic D tail masking",
                 )
             )
         # ONE retains its existing mandatory proof. The new TWO profile opts
@@ -14759,6 +15572,15 @@ def plan_tcgen05_pipeline(
         assert fx_node is not None
         output_node = rhs_rank3_worklist_store_info.store_node.args[0]
         output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+        # The packed input and the grouped weights keep one immutable
+        # descriptor each, so a tile may read rows of another interval.
+        # That is unobservable for a pure contraction whose output is fresh,
+        # or is a caller's tensor that the launch guard keeps disjoint from
+        # the three reads (as the N,M worklist admits above): the store
+        # still writes exactly the interval's rows.
+        guarded_output = _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
+        if guarded_output is not None and guarded_output.output is not output:
+            guarded_output = None
         packed_input_checks = (
             tcgen05_grouped_device_split_sizes
             and tcgen05_grouped_dynamic_ab_tensormaps
@@ -14772,8 +15594,10 @@ def plan_tcgen05_pipeline(
                 m_size, k_total_size, tcgen05_mma_bm
             )
             and isinstance(output, torch.Tensor)
-            and id(output.untyped_storage())
-            not in {id(tensor.untyped_storage()) for tensor in env.input_sources}
+            and (
+                guarded_output is not None
+                or _grouped_worklist_has_fresh_sink(cg, env, output)
+            )
             and _shared_rhs_region_is_exclusive(
                 cg, fx_node, rhs_rank3_worklist_store_info.store_node
             )
@@ -14795,6 +15619,7 @@ def plan_tcgen05_pipeline(
                 rhs_rank3_grouped_proof,
                 static_k=k_total_size,
                 k_multiple=64,
+                borrowed=guarded_output,
             )
         )
         tcgen05_grouped_full_allocation_b = (
@@ -14825,7 +15650,7 @@ def plan_tcgen05_pipeline(
                 "cute",
                 "full-allocation physical A requires contiguous K-major grouped "
                 "weights in a signed-Int32-sized allocation, whole output feature "
-                "tiles, and the pure fresh-output device worklist proof",
+                "tiles, and a pure contraction into a fresh or proven-disjoint output",
             )
         )
     tcgen05_grouped_d_shift = knobs.grouped_d_shift is True
@@ -14868,12 +15693,26 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_dynamic_d_tensormap = False
         # Both inputs and D are fixed TensorMaps; no mutable workspace is read.
         tcgen05_grouped_ab_tensormaps = None
-    if knobs.grouped_balanced_workers is True:
+    retire_idle = knobs.grouped_balanced_workers == "retire_idle"
+    if retire_idle and rhs_rank3_grouped_proof is not None:
+        guarded_output = _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
+    if retire_idle or knobs.grouped_balanced_workers is True:
         if (
             tcgen05_grouped_plan is None
             or rhs_rank3_grouped_proof is None
             or fx_node is None
-            or tcgen05_nm_orientation
+            or tcgen05_nm_orientation != retire_idle
+            or (
+                retire_idle
+                and (
+                    guarded_output is None
+                    or tcgen05_grouped_full_allocation_a
+                    or tcgen05_grouped_full_allocation_b
+                    or tcgen05_cluster_n != 1
+                    or tcgen05_grouped_plan.device_layout_kind != "offsets"
+                    or tcgen05_l2_swizzle_size_value != 1
+                )
+            )
             or not tcgen05_grouped_plan.device_split_sizes
             or tcgen05_cluster_m != 2
             or tcgen05_cluster_n not in (1, 2)
@@ -14893,11 +15732,12 @@ def plan_tcgen05_pipeline(
                 rhs_rank3_grouped_proof,
                 static_k=k_total_size,
                 k_multiple=64,
+                borrowed=guarded_output if retire_idle else None,
             )
             or not balanced_workers_index_domain(
                 int(tcgen05_grouped_plan.count),
-                m_size,
-                n_size,
+                n_size if retire_idle else m_size,
+                m_size if retire_idle else n_size,
                 tcgen05_mma_bm,
                 tcgen05_mma_bn * tcgen05_cluster_n,
             )
@@ -14905,7 +15745,10 @@ def plan_tcgen05_pipeline(
             return refused(
                 exc.BackendUnsupported(
                     "cute",
-                    "balanced workers require a pure fresh-output signed device "
+                    "grouped worker retirement needs a closed device worklist, a "
+                    "guarded destination and bounded physical scheduler tile counts"
+                    if retire_idle
+                    else "balanced workers require a pure fresh-output signed device "
                     "M,N worklist with complete feature clusters and bounded SDK "
                     "tile counts",
                 )
@@ -14913,6 +15756,7 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_plan = replace(
             tcgen05_grouped_plan,
             worker_balance=GroupedBalancedWorkersPlan(
+                retire_idle=retire_idle,
                 total_tiles=df.new_var("tcgen05_grouped_total_tiles"),
                 workers=df.new_var("tcgen05_grouped_balanced_workers"),
                 grid=df.new_var("tcgen05_grouped_virtual_grid"),
@@ -15342,6 +16186,15 @@ def plan_tcgen05_pipeline(
         if tcgen05_runtime_n_specialization
         else None
     )
+    # A grouped schedule of a matrix that the groups share is sound only
+    # while its output is none of the kernel's reads. A kernel whose reach is
+    # not proven is a grouped kernel without the proof of that
+    # (``_analyze_rank3_rhs_grouped_mma``), and its proof holds what is known
+    # against its output. The schedule is refused here, behind every refusal
+    # above (what they refuse, they refuse first): the worklists and the
+    # dense row union are lowered by this plan.
+    if rhs_rank3_grouped_proof is not None and rhs_rank3_grouped_proof.sink_can_be_read:
+        return refused(grouped_read_sink_refusal(env))
     return Tcgen05PipelinePlan(
         tcgen05_cp_async_a_layout=tcgen05_cp_async_a_layout,
         tcgen05_cp_async_a=tcgen05_cp_async_a,
@@ -15487,6 +16340,11 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_dynamic_d_tensormap=tcgen05_grouped_dynamic_d_tensormap,
         tcgen05_grouped_full_allocation_b=tcgen05_grouped_full_allocation_b,
         tcgen05_grouped_full_allocation_b_rank3=tcgen05_grouped_full_allocation_b_rank3,
+        tcgen05_guarded_output=guarded_output
+        if tcgen05_grouped_full_allocation_a
+        or tcgen05_grouped_full_allocation_b
+        or retire_idle
+        else None,
         tcgen05_grouped_full_allocation_a=tcgen05_grouped_full_allocation_a,
         tcgen05_grouped_two_cta_full_allocation_b=tcgen05_grouped_two_cta_full_allocation_b,
         tcgen05_grouped_d_shift=tcgen05_grouped_d_shift,
@@ -15511,6 +16369,70 @@ def plan_tcgen05_pipeline(
     )
 
 
+def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
+    """Whether the plan of a worklist that reads its groups on the device
+    names the element type of its layout (``device_layout_dtype``), which
+    holds a launch to that type (``launcher._validate_held_layouts``).
+
+    The prologue loads each entry of the layout by the width of the launch's
+    type, as a signed number, and converts it to the type of the bind before
+    the source's arithmetic runs, which changes an entry that the bind's
+    type does not hold (KNOWN_GAPS.md,
+    ``cute-grouped-launch-reads-offsets-of-another-integer-type``). A
+    worklist of the three kinds that a held bind is offered beyond the
+    kinds it had names the type, and its launch on a layout of another type
+    is refused:
+
+    - an N,M ring past seven stages
+      (``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``);
+    - a row tile above 128 rows on a buffer whose tile the heuristic
+      reopened to the CTA pair
+      (``CuteTcgen05Config.grouped_offset_m_pair_reopened``);
+    - an M,N worklist of a bind that is seeded with M,N worklists beyond
+      the fresh-output proof (``CuteTcgen05Config.grouped_d_shift_supported``):
+      a held bind with static shapes whose worklist owns every effect of
+      its root loop, without that proof. The heuristic lists the M,N tiles
+      for it (``CuteTcgen05GroupedWorklistHeuristic._seed_configs``): on
+      the worklist's mutable descriptors, or behind the guard of a caller's
+      output where the bind has one, and a search that starts from those
+      samples the mutable descriptors too. These are the facts it lists
+      them by, which it registers with the bind: none holds of a bind
+      whose worklist it has not analyzed.
+
+    A guarded caller's output needs no name: its launch is held to the bound
+    layout of every read (``borrowed_read_layouts``). Any other worklist
+    names none and is launched on an int32 or an int64 layout, as it was:
+    the launcher's own check of a worklist's layout takes those two types
+    (int32 alone on the 64-row source tile)."""
+    if plan.tcgen05_guarded_output is not None:
+        return False
+    state = CompileEnvironment.current().config_spec.tcgen05
+    if state.grouped_offset_m_pair_reopened and plan.bm > 128:
+        return True
+    if plan.requested_schedule is Tcgen05Orientation.NM:
+        return (
+            plan.tcgen05_ab_stage_count_value
+            > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        )
+    return (
+        plan.requested_schedule is Tcgen05Orientation.MN
+        and state.grouped_device_worklist_supported
+        and state.grouped_worklist_owns_every_write
+        and state.grouped_worklist_traced_strides_hold
+        and state.grouped_worklist_index_reach_proven
+        and not state.grouped_d_shift_supported
+    )
+
+
+def _device_layout_dtype(plan: Tcgen05PipelinePlan) -> str:
+    """The integer type of the layout that a worklist which reads its groups
+    on the device was bound with (``device_layout_dtype`` of the wrapper
+    plan, where ``_worklist_names_layout_type`` names it)."""
+    proof = plan.rhs_rank3_grouped_proof
+    assert proof is not None and proof.packed_split is not None
+    return str(proof.packed_split.layout_tensor.dtype)
+
+
 def _grouped_static_persistent_wrapper_plan(
     plan: Tcgen05PipelinePlan,
     *,
@@ -15529,7 +16451,11 @@ def _grouped_static_persistent_wrapper_plan(
         "kind": "tcgen05_grouped_static_persistent",
         "scheduler_mode": grouped_plan.scheduler_mode.value,
         **(
-            {"balanced_workers": True}
+            {
+                "balanced_workers": "retire_idle"
+                if grouped_plan.worker_balance.retire_idle
+                else True
+            }
             if grouped_plan.worker_balance is not None
             else {}
         ),
@@ -15612,6 +16538,11 @@ def _grouped_static_persistent_wrapper_plan(
             {
                 "device_split_sizes": True,
                 "device_layout_kind": grouped_plan.device_layout_kind,
+                **(
+                    {"device_layout_dtype": _device_layout_dtype(plan)}
+                    if _worklist_names_layout_type(plan)
+                    else {}
+                ),
                 "m_size": cast("int", grouped_plan.m_size),
             }
             if grouped_plan.device_split_sizes
@@ -20184,7 +21115,18 @@ def _emit_mma_pipeline(
                     grouped_wrapper_params.append(grouped_plan.runtime_total_clusters)
                 grouped_wrapper_params.extend(grouped_plan.static_group_quota_args)
                 df.wrapper_only_params.extend(grouped_wrapper_params)
-                grouped_alias_plan = _grouped_worklist_alias_plan(cg, plan)
+                # A kernel carries one plan of the alias guard. A worklist
+                # into a guarded caller's output, and one whose sink is
+                # guarded at the launch, get theirs below: it names these
+                # tensors, and the sink's also the layout that the kernel
+                # was compiled with.
+                guarded_below = plan.tcgen05_guarded_output is not None or (
+                    plan.rhs_rank3_grouped_proof is not None
+                    and plan.rhs_rank3_grouped_proof.sink_guarded_at_launch
+                )
+                grouped_alias_plan = (
+                    None if guarded_below else _grouped_worklist_alias_plan(cg, plan)
+                )
                 if grouped_alias_plan is not None:
                     cute_codegen_state(cg).wrapper_plans.append(grouped_alias_plan)
                 source64_profile: dict[str, object] = {}
@@ -20215,12 +21157,60 @@ def _emit_mma_pipeline(
                             ),
                         }
                     }
+                grouped_wrapper = _grouped_static_persistent_wrapper_plan(
+                    plan,
+                    grouped_plan=grouped_plan,
+                    source64_profile=source64_profile,
+                    l2_swizzle_size=tcgen05_l2_swizzle_size_value,
+                )
+                if plan.tcgen05_guarded_output is not None:
+                    from .cute_mma_dag_codegen import ALIAS_KIND
+
+                    guarded = plan.tcgen05_guarded_output
+                    output = guarded.output
+                    output_name = df.tensor_arg(output).name
+                    grouped_wrapper["d_name"] = output_name
+                    grouped_wrapper["borrowed_d_dtype"] = str(output.dtype)
+                    grouped_wrapper["borrowed_read_layouts"] = guarded.reads
+                    grouped_wrapper["borrowed_layout_alignment"] = (
+                        guarded.layout_alignment
+                    )
+                    cute_codegen_state(cg).wrapper_plans.append(
+                        {
+                            "kind": ALIAS_KIND,
+                            "tensor_names": [
+                                plan.lhs_arg_name,
+                                plan.rhs_arg_name,
+                                grouped_plan.layout,
+                                output_name,
+                            ],
+                            "stored": [False, False, False, True],
+                        }
+                    )
+                cute_codegen_state(cg).wrapper_plans.append(grouped_wrapper)
+            sink_proof = plan.rhs_rank3_grouped_proof
+            if sink_proof is not None and sink_proof.sink_guarded_at_launch:
+                # The worklists and the dense row union of a matrix that the
+                # groups share, into an output that the bind has not proved
+                # fresh: the launch asks whether it overlaps a tensor that
+                # the kernel loads. (A guarded caller's output, which has
+                # the guard of its own above, is one of a proven bind.)
+                assert sink_proof.worklist_store is not None
+                sink_node = sink_proof.worklist_store.store_node.args[0]
+                assert isinstance(sink_node, Node)
                 cute_codegen_state(cg).wrapper_plans.append(
-                    _grouped_static_persistent_wrapper_plan(
-                        plan,
-                        grouped_plan=grouped_plan,
-                        source64_profile=source64_profile,
-                        l2_swizzle_size=tcgen05_l2_swizzle_size_value,
+                    grouped_sink_alias_plan(
+                        cg,
+                        df,
+                        sink_node.meta["val"],
+                        worklist_layout=(
+                            sink_proof.packed_split.layout_tensor
+                            if plan.row_union_plan is None
+                            and grouped_plan is not None
+                            and grouped_plan.device_split_sizes
+                            and sink_proof.packed_split is not None
+                            else None
+                        ),
                     )
                 )
             ab_kernel_args = (
@@ -20229,18 +21219,34 @@ def _emit_mma_pipeline(
                 else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
             )
             df.wrapper_only_params.extend(ab_kernel_args)
-            cute_codegen_state(cg).wrapper_plans.append(
-                _ab_tma_wrapper_plan(
-                    plan,
-                    matmul_plan=tcgen05_matmul_plan,
-                    tma_atom_a=tma_atom_a,
-                    tma_tensor_a=tma_tensor_a,
-                    tma_atom_b=tma_atom_b,
-                    tma_tensor_b=tma_tensor_b,
-                    smem_swizzle_a=tcgen05_smem_swizzle_a,
-                    smem_swizzle_b=tcgen05_smem_swizzle_b,
-                )
+            ab_wrapper_plan = _ab_tma_wrapper_plan(
+                plan,
+                matmul_plan=tcgen05_matmul_plan,
+                tma_atom_a=tma_atom_a,
+                tma_tensor_a=tma_tensor_a,
+                tma_atom_b=tma_atom_b,
+                tma_tensor_b=tma_tensor_b,
+                smem_swizzle_a=tcgen05_smem_swizzle_a,
+                smem_swizzle_b=tcgen05_smem_swizzle_b,
             )
+            if (
+                plan.row_union_plan is not None
+                and not plan.row_union_plan.guarded_output
+            ):
+                # Into an output that is proved fresh the row union has no
+                # alias plan, and no guard holds a launch's offsets. The
+                # kernel loads one entry more than it has groups, a count
+                # that its text holds, whatever tensor a launch brings:
+                # past the end of a shorter one. So this plan names the
+                # offsets (``layout_name``, which resolves to
+                # ``layout_idx``) and their sizes, and the launcher holds a
+                # launch to them (``_validate_held_layouts``). The kernel
+                # reads the stride at the launch, so none is named.
+                assert sink_proof is not None
+                offsets = sink_proof.layout_tensor
+                ab_wrapper_plan["layout_name"] = df.tensor_arg(offsets).name
+                ab_wrapper_plan["layout_sizes"] = [plan.row_union_plan.groups + 1]
+            cute_codegen_state(cg).wrapper_plans.append(ab_wrapper_plan)
             if plan.tcgen05_fallback_cluster:
                 # The fallback body's A/B atoms: a pair loads its own A,
                 # without the multicast across the cluster's N lanes

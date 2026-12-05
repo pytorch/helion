@@ -56,8 +56,12 @@ from .knobs import TCGEN05_C_STAGES_SEARCH_CHOICES
 from .knobs import TCGEN05_GROUPED_DYNAMIC_AB4_STAGE
 from .knobs import TCGEN05_GROUPED_DYNAMIC_RESERVED_SMEM_BYTES
 from .knobs import TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
 from .knobs import TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
 from .knobs import TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
 from .knobs import TCGEN05_L2_SWIZZLE_SEARCH_SIZES
 from .knobs import TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES
 from .knobs import Tcgen05AbStagesThreeSearchConstraints
@@ -216,6 +220,79 @@ class CuteTcgen05Config:
         ) = None
         self.grouped_worklist_smem_facts: Tcgen05GroupedWorklistSmemFacts | None = None
         self.grouped_device_worklist_supported: bool = False
+        # False when this bind's worklist (the device's or the host's)
+        # cannot have its TensorMaps: an operand fails the TensorMap proof
+        # (``matmul_inputs_tma_provable``), or the worklist's store
+        # destination has a layout no TensorMap store addresses
+        # (``Tcgen05GroupedWorklistAnalysis.store_tma_addressable``). The
+        # planner refuses every worklist config of such a bind, so the
+        # worklist heuristic offers it no seed and promotes no default
+        # (``CuteTcgen05GroupedWorklistHeuristic``).
+        self.grouped_device_worklist_tma_provable: bool = True
+        # False when the worklist's root loop holds an effect that is not
+        # the worklist's own
+        # (``Tcgen05GroupedWorklistAnalysis.owns_every_write``): a statement
+        # of the kernel's beside the contraction. Such a bind keeps the
+        # worklist configs it had: its N,M rings stop at
+        # ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, and the
+        # guarded-output proofs and the flat warp fields below stay off. True
+        # until an analysis says otherwise: a spec normalized without one has
+        # no worklist to judge, and codegen judges the kernel it compiles.
+        self.grouped_worklist_owns_every_write: bool = True
+        # False for the worklist of a kernel without static shapes. The
+        # Inductor lowering binds such a kernel at placeholder strides and
+        # may render its code for a graph that keeps a stride symbolic, the
+        # destination's among them, while the worklist's store needs
+        # contiguous columns and rows a multiple of 16 bytes apart. The
+        # bind cannot see that (the lowering names the symbolic strides at
+        # the render); with static shapes no such render exists. Such a
+        # bind keeps the worklist configs it had, as one with a statement
+        # beside the worklist does.
+        self.grouped_worklist_traced_strides_hold: bool = True
+        # False when a tensor of the kernel is not proven to lie within the
+        # reach of its row indices
+        # (``Tcgen05GroupedWorklistAnalysis.index_reach_proven``): one known
+        # to lie out of it, a size or stride that the bind holds as a
+        # symbol; every kernel without static shapes; and a bind that is
+        # not held: under either index type, host code that is written in
+        # more than the constructs that the key holds, and under 64-bit row
+        # indices every bind. Such a bind keeps the
+        # worklist plan it had (its seeds as they were listed, its default)
+        # and is offered nothing that is added to it, as with the four facts
+        # above.
+        self.grouped_worklist_index_reach_proven: bool = True
+        # True for a worklist over a table of records whose store has the
+        # mask of its loads
+        # (``Tcgen05GroupedWorklistAnalysis.stores_unloaded_rows``): it
+        # stores zero into the rows between the rows that a record loads and
+        # its extent, which the source does not store. Such a bind keeps the
+        # N,M rings it had, as with the facts above. False until an analysis
+        # says otherwise, as theirs are True.
+        self.grouped_worklist_stores_unloaded_rows: bool = False
+        # False when the worklist heuristic's families hold candidates for
+        # the bind and rank none of them: each is past its per-CTA footprint
+        # (the device group tables of some thousands of groups leave the
+        # families no ring). The bind's default is promoted from the seed
+        # that leads that ranking, so such a bind keeps the default it has
+        # without the worklist; the seeds of the other builders, which fit,
+        # stay listed for its searches.
+        self.grouped_worklist_seed_ranked: bool = True
+        # True for a bind every grouped schedule of which is refused where
+        # it is compiled, for what is known against its output
+        # (``cute_mma._grouped_sink_can_be_read``): its seeds stay listed,
+        # and its default is the one it has without the worklist, which
+        # compiles.
+        self.grouped_worklist_default_refused: bool = False
+        # True where that took the place of a worklist that the heuristic
+        # would have promoted (``should_promote``): the launches of such a
+        # bind are held to the reach of its row indices
+        # (``cute_mma.launch_index_reach``). A bind for which no worklist
+        # would have been promoted is not (the heuristics off, or a K
+        # extent that the worklist's fact holds as no number): what
+        # decides is the promotion, not the static-shapes setting, and a
+        # kernel without static shapes whose worklist would have been
+        # promoted is held as one with them is.
+        self.grouped_worklist_default_displaced: bool = False
         self.grouped_device_rhs_n_major: bool = False
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
@@ -224,7 +301,14 @@ class CuteTcgen05Config:
         # the knob as a search coordinate (``grouped_d_shift.d_shift_searched``).
         # ``grouped_d_shift_supported`` alone admits a config that names it.
         self.grouped_d_shift_search_enabled: bool = False
+        # The same proof on a caller's output behind the launch alias guard:
+        # an M,N worklist may then read its inputs through their immutable
+        # descriptors (full-allocation A). The bounded D shift itself stays
+        # with the fresh-output proof above.
+        self.grouped_guarded_d_shift_supported: bool = False
+        self.grouped_warp_mma_search_supported: bool = False
         self.grouped_balanced_workers_supported: bool = False
+        self.grouped_retire_idle_supported: bool = False
         self.grouped_prefix_adaptive_n_supported: bool = False
         self.grouped_prefix_adaptive_n_search_enabled: bool = False
         self.grouped_prefix_adaptive_n_profile: GroupedPrefixAdaptiveNProfile | None = (
@@ -252,6 +336,15 @@ class CuteTcgen05Config:
         # (K block id, owned max_size revision, exact owning object) of the
         # native K128 search cap that a proved dense pipeline may widen.
         self._native_k_search_cap: tuple[int, int, BlockSizeSpec] | None = None
+        # The M128 cap the dense planner placed on a dimension-limited row axis.
+        self._native_m_search_cap: tuple[int, BlockSizeSpec, int | None] | None = None
+        # True once the worklist heuristic has reopened that cap to the
+        # 256-row pair (``surface.expose_grouped_offset_m_pair``). The pair is
+        # then in reach of the bind's seeds, and never the bind's default
+        # (``CuteTcgen05GroupedWorklistHeuristic.should_promote``); its
+        # worklists name the type of their layout
+        # (``cute_mma._worklist_names_layout_type``).
+        self.grouped_offset_m_pair_reopened: bool = False
         # The K block widened from that cap; seeds keep its former K128 geometry.
         self._native_k_widened_block: BlockSizeSpec | None = None
         self.full_tile_schedule_facts: Tcgen05FullTileScheduleFacts | None = None
@@ -394,8 +487,12 @@ __all__ = [
     "TCGEN05_GROUPED_DYNAMIC_AB4_STAGE",
     "TCGEN05_GROUPED_DYNAMIC_RESERVED_SMEM_BYTES",
     "TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES",
+    "TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH",
     "TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH",
+    "TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH",
+    "TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH",
     "TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH",
+    "TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH",
     "TCGEN05_L2_SWIZZLE_SEARCH_SIZES",
     "TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES",
     "_TWO_CTA_PERSISTENT_PID_VETO",

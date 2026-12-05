@@ -445,6 +445,315 @@ these labelled lines.
   in
   `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`.
 
+## cute-grouped-launch-reads-offsets-of-another-integer-type
+
+- Area: CuTe backend, the grouped schedules of a kernel that reads its
+  groups on the device (the tcgen05 worklists over an offsets or a
+  split-sizes layout, and the dense row union and the register-MMA row
+  union of a matrix that the groups share), launched with a layout of
+  another integer type than the one their bind had. Two launches reach it:
+  the function that a bind compiled, called with other tensors than the
+  bind's (`BoundKernel.compile_config` returns it), and host code that
+  retypes the layout at the launch alone. A call of the kernel or of a
+  bound kernel binds for the tensors of the call and does not reach it: a
+  bind for a layout of another type than int32 gets neither row union, and
+  the generic lowering reads each entry in its type. Three kinds of
+  launch are held to the bind's type and, but for the one case that the
+  first names, do not reach it either: a row union whose output the
+  launch guards (`MmaDagAliasGuard`: the guard refuses every other type
+  but a narrower signed one, which reaches the arithmetic in the bind's
+  type alone, the last consequence below); a worklist behind the launch's
+  guard of a caller's output (one on immutable descriptors, or one with
+  `tcgen05_grouped_balanced_workers="retire_idle"`), which is held to the
+  bound layout of every read; and
+  a worklist whose plan names the type of its layout
+  (`device_layout_dtype`), whose launch on a layout of any other type is
+  refused by name: an N,M ring past seven stages, a row tile above 128
+  rows on a buffer whose row tile the worklist heuristic reopened, and an
+  M,N worklist of a held bind with static shapes whose worklist owns its
+  root loop and has no fresh-output proof
+  (`cute_mma._worklist_names_layout_type`). A worklist on the 64-row
+  source tile does not reach it either: its launch takes an int32 layout
+  alone ("source64 device offsets require the proved Int32 layout
+  dtype"). Every other worklist config reaches it, the default and the
+  other seeds of a bind among them, and so does each row union into an
+  output that is proved fresh.
+- What is wrong: the kernel loads each entry of the layout by the width of
+  the launch's type, as a signed number, and converts it to the type of
+  the bind before the source's arithmetic runs (`cutlass.Int32(load)` in
+  the code of an int32 bind). Two kinds of entry become another number.
+  One that the bind's type does not hold, in a wider type: the launcher's
+  own check takes an int32 and an int64 layout for any worklist but the
+  one on the 64-row source tile. And one
+  in the upper half of an unsigned type: the two row unions, whose launch
+  takes every integer type that the launcher has a pointer type for, read
+  128 of eight unsigned bits as -128. And where every entry converts
+  exactly, the source's arithmetic still runs in the type of the bind and
+  not in the launch's. Under a wider layout a difference of two entries
+  that the bind's type holds can wrap in it: with the int64 offsets
+  `[-2**31, 256, 256, 256, 256]` under an int32 bind of the kernel below,
+  the source gives group 0 its 256 rows, and the kernel's subtraction
+  wraps and gives it none. Under a narrower signed layout a difference
+  that wraps in the launch's type is computed without the wrap. Both by
+  reading the kernel: neither was launched.
+
+  ```python
+  for g, tm, tn in hl.tile(
+      [groups, a.size(0), n], block_size=[1, None, None]
+  ):
+      group = g.index.sum()
+      start = offsets[group]
+      count = offsets[group + 1] - start
+      first = torch.clamp_min(start, 0)
+      size = torch.clamp_min(
+          torch.clamp_min(count, 0) + torch.clamp_max(start, 0), 0
+      )
+      idx = first + tm.index
+      live = tm.index < size
+      acc = hl.zeros([tm, tn], dtype=torch.float32)
+      for tk in hl.tile(k):
+          x = hl.load(a, [idx, tk], extra_mask=live[:, None])
+          acc = torch.addmm(acc, x, b[tk, tn])
+      hl.store(out, [idx, tn], acc.to(out.dtype), extra_mask=live[:, None])
+  ```
+
+  With 256 rows of BF16, a 128x128 matrix `b` that the four groups share,
+  static shapes, `cute_segmented_matmul_tiling=True` and int32 offsets,
+  the bind's default config is the N,M worklist. Its compiled function,
+  called with the int64 offsets `[3 - 2**32, 7, 7, 7, 7]`: by the source,
+  in 64 bits, group 0 starts at row 0 and has 7 rows; the kernel reads the
+  first entry as 3. Measured on a GB300 with an output that the kernel
+  allocates filled with a sentinel (`out = torch.full((a.size(0), n),
+  sentinel, dtype=a.dtype, device=a.device)`, which the bind proves fresh
+  and no launch guards): rows 3 to 6 hold the product and rows 0 to 2 the
+  sentinel.
+
+  The same bind under the dense row union
+  (`tcgen05_grouped_dense_row_union=True`, block sizes 128, 64, 128) or
+  the register-MMA row union, its compiled function called with the uint8
+  offsets `[0, 64, 128, 192, 255]`: the kernel reads 0, 64, -128, -64 and
+  -1. Not launched: origin/main offers the two schedules at device
+  capability (10, 0) alone, and no such device was at hand. Read from the
+  kernel that the launch compiles, without a device: its PTX loads the
+  five entries with `ld.global.s8` and is, byte for byte, the PTX of the
+  same launch with int8 offsets.
+- Since: on `main` when this entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find): each repair alters what launches that work today are served,
+  or what their kernels compute, in the load and the conversion of a
+  layout's entries in the prologues of the worklists and row unions that
+  binds have today, which the commit that added this entry leaves as they
+  are, and judging it takes device runs of each schedule. Four repairs
+  were weighed. Refusing a layout by its type turns away launches that are
+  right today: a wider layout whose entries and their differences the
+  bind's type holds, an unsigned one whose entries lie in its lower half
+  and do not decrease, a narrower signed one whose own arithmetic does
+  not wrap. Where a launch
+  is refused that way, it is one of a worklist that no bind has for its
+  default or among its seeds without the commit that added this entry, or
+  one of a row union whose output the launch guards: a launch into memory
+  that the kernel does not own, where the guard holds each tensor to the
+  layout that the kernel addresses, the offsets' type with the rest. Here
+  the launches would be those of the default and the seeds of every bind
+  of these schedules. Reading the entries at the launch, and refusing an
+  entry that the bind's type does not hold, copies the layout from the
+  device at every launch of a schedule whose point is that the device
+  reads its groups, and judges a CUDA graph by the entries of its capture,
+  which the layout of a replay need not hold. Converting the layout to
+  the bind's type on the host before a launch repairs an unsigned table
+  alone (a wider entry is narrowed there as in the kernel, and the
+  arithmetic stays in the bind's type), needs the bind's type in the plan
+  of every kernel of these schedules, and launches the kernel on a copy
+  that has to outlive the launch, under a CUDA graph for as long as the
+  graph is replayed; by reading, nothing of it was built. Clamping an
+  entry in the type of the launch before the conversion, or loading it by
+  the launch's signedness (which also needs a pointer type of every
+  unsigned width in what the launcher marshals), changes the generated
+  code of every kernel of these schedules, and with it the code of every
+  such kernel that is cached or tuned.
+- Pinned by: no test launches an entry that the conversion changes. The
+  launches that are taken, on a CPU (the launcher's path, with what it
+  builds and issues stubbed):
+  `test/test_cute_grouped_admissions.py::test_a_worklist_beyond_those_a_bind_had_names_the_type_of_its_layout`
+  (a worklist that names no type, on 64-bit offsets) and
+  `test/test_cute_grouped_read_sink.py::test_a_row_union_into_a_fresh_output_is_held_to_its_offsets`
+  (both row unions, on 64-bit and 16-bit offsets). On a device,
+  `test/test_cute_grouped_output_guard.py::test_a_ring_past_seven_stages_is_launched_on_the_type_of_its_binds_layout`
+  (64-bit offsets that 32 bits hold store the bind's result under a
+  worklist that names no type). The refusals of a row union whose output
+  the launch guards:
+  `test/test_cute_grouped_read_sink.py::test_the_launch_refuses_other_tensors_than_the_bind`
+  (the offsets of 64 bits and of 8 unsigned bits) and
+  `test_the_layout_check_takes_spare_elements_and_reads_narrower_signed_values`
+  of that module.
+
+## cute-worklist-default-ignores-statements-beside-it
+
+- Area: CuTe backend, grouped tcgen05 worklists in a kernel whose root loop
+  holds a statement of its own beside the grouped matmul and its store: the
+  worklist that the autotuner's heuristic promotes to the default of a 256-row
+  bind, that bind's worklist seeds, and a worklist config given explicitly to
+  any bind. A 128-row bind is offered no worklist beside such a statement. An
+  N,M ring past seven stages and a guarded caller's output are neither offered
+  nor compiled there, and the collective-MMA coordinates stay out of such a
+  bind's search (`Tcgen05GroupedWorklistAnalysis.owns_every_write`).
+- What is wrong: the heuristic's proofs look at the matmul and at what reads
+  its nodes, not at such a statement. The collective path decides about it
+  when it generates the code. It runs the rest of the loop body once a
+  thread: it keeps a statement over values that are uniform across the work
+  tile, and it refuses one that reads per-element tile coordinates and,
+  under a CTA pair, an `hl.atomic_add`. A statement that runs for every row
+  or column of the tile under every K block that a worklist of the bind
+  can take leaves the kernel no worklist plan (one under some K blocks
+  alone leaves it the worklists of the others), and so does
+  the `hl.atomic_add` of one element that was measured below, which runs
+  once a tile: such a bind lists no worklist and its default is a generic
+  one. Two things are left.
+  A statement that the collective path keeps runs once a thread of every
+  CTA, not once a tile. And a worklist config given explicitly to a bind
+  with a refused statement raises `BackendUnsupported` where it is
+  compiled.
+
+  ```python
+  for g, tm, tn in hl.tile([groups, rows, n], block_size=[1, bm, bn]):
+      group = g.index.sum()
+      start = offsets[group]
+      size = offsets[group + 1] - start
+      idx = start + tm.index
+      live = tm.index < size
+      acc = hl.zeros([tm, tn], dtype=torch.float32)
+      for tk in hl.tile(k, block_size=bk):
+          x = hl.load(a, [idx, tk], extra_mask=live[:, None])
+          acc = torch.addmm(acc, x, weights[group, tn, tk].T)
+      hl.store(out, [idx, tn], acc.to(out.dtype), extra_mask=live[:, None])
+      hl.device_print("tile")
+  ```
+
+  With BF16 operands of 256 rows, 256 reduction columns and four groups of
+  512 output columns, an output the kernel allocates, static shapes, 32-bit
+  row indices and registered block sizes of 256, 128 and 64, the default is
+  the promoted N,M worklist (`block_sizes=[256, 128, 64]`,
+  `tcgen05_grouped_mode="worklist_nm"`, a CTA pair); it and the bind's 11
+  seeds compile, and the print stands at the top level of the kernel
+  function: it runs once a thread of every CTA, not once a tile. The
+  generic lowering does not print it once a tile either: under
+  `block_sizes=[128, 16, 16]`, the default that this bind has without a
+  worklist, the print stands in the loop over a thread's lanes
+  (`for lane_0 in range(8):`), outside every test of a row or a column,
+  and every thread of every CTA prints it once a lane. A
+  statement that the collective path refuses leaves the kernel no worklist
+  plan: with
+  `hl.atomic_add(counts, [0], 1)`, `hl.atomic_add(kept, [tn], other[tn])`,
+  `kept[tn] = other[tn]` or `hl.device_print("column ", kept[tn])` as the
+  last statement the bind's default is a generic config
+  (`block_sizes=[128, 16, 16]`) that compiles the statement per element,
+  and it lists no worklist seed. Measured by binding and rendering on a
+  CPU.
+- Since: on `main` when this entry was added.
+- Why deferred: too large by the first meaning in `AGENTS.md` (Fix What You
+  Find): the fix is a redesign of how the collective path runs a statement
+  that it keeps, not a local correction. The bind already plans no worklist
+  beside a statement that reads per-element tile coordinates
+  (`_per_element_statement_beside_the_product`, asked by
+  `analyze_tcgen05_grouped_worklist`), which is why those forms have a
+  generic default. What is left is a statement that the collective path
+  keeps: it emits the rest of the loop body at the top level of the kernel
+  function, where every thread of every CTA runs it. Running it once a
+  tile means choosing one thread of one CTA of the tile for each kind of
+  statement that is kept (a print, a store of a constant, a store of a
+  worklist entry), in the code that the collective path emits for every
+  worklist. A gate at bind on every kept statement instead takes the
+  worklist, and the default promoted from it, from kernels that run
+  exactly today: a store of a worklist entry beside a host worklist among
+  them (the tests below), and a store of a constant, whose value does not
+  depend on how often it runs. A gate on the print alone (no worklist
+  planned or promoted beside a kept print, or the refusal of a print of
+  an element widened to every print) does not repair the print: the
+  kernel then has the generic default measured above, which prints the
+  text once a lane of every thread, and it loses a worklist whose stores
+  are exact. Printing once a tile is a change to how this backend runs a
+  statement of a tile's body that reads no element, in the generic
+  lowering as in the collective path.
+- Pinned by: on a device,
+  `test/test_cute_grouped_worklist_runtime.py::test_promoted_grouped_worklist_seed_runs_exactly`
+  (the promoted default launches beside a store of a worklist entry, and
+  the store is exact) and
+  `test/test_cute_grouped_worklist_runtime.py::test_side_store_of_rewritten_worklist_scaffolding_is_refused`
+  (code generation refuses a store it cannot keep). On a CPU,
+  `test/test_cute_grouped_worklist_tma_binds.py::test_statement_beside_a_256_row_worklist_adds_no_seed`
+  holds the generic default and the empty seed list beside `kept[tn] =
+  other[tn]` and beside the print of an element, and the promoted worklist
+  beside a prefetch and the store of a constant,
+  `test_statement_beside_the_worklist_keeps_the_128_row_tile` of that
+  module the generic default of a 128-row buffer beside each statement, and
+  `test/test_cute_grouped_admissions.py::test_disqualified_bind_gets_neither_the_offer_nor_the_kernel`
+  what such a bind is offered and what an explicit config meets beside a
+  copy, a print and the store of a constant.
+  `test/test_cute_grouped_worklist_tma_binds.py::test_a_kept_print_is_printed_once_a_thread_by_either_lowering`
+  holds where the print of a text stands under the promoted worklist and
+  under the generic config.
+
+## bound-tensor-builtin-typed-as-any-callable
+
+- Area: host type propagation (`CallableType.propagate_call`), under every
+  backend: a method of a tensor that reaches a host call through a value.
+- What is wrong: the value is the tensor's bound builtin (`getattr(x,
+  name)(...)`, a name that holds `getattr(x, name)`,
+  `torch.Tensor.name.__get__(x)(...)`), and its call is typed as any
+  callable's, with the tensor none of the call's tensors, where
+  `x.name(...)` is typed as the method call.
+  - With a tensor argument and a tensor result the bind aborts. The host
+    statements `out = torch.zeros((m, n), dtype=a.dtype, device=a.device)`
+    and `getattr(out, "set_")(a)`, ahead of a device loop that stores to
+    `out`, raise `TorchOpTracingError: AttributeError: 'NoneType' object
+    has no attribute 'startswith'` under the Triton and the CuTe backend:
+    once the call has run, the check for a torch operation in the wrapper
+    reads the callable's `__module__`, which is None for a bound builtin.
+  - Without a tensor argument the call binds, and the host trace does not
+    track the receiver as it tracks the tensors of a method call. `value =
+    torch.zeros_like(x)` for a 5x7 `x`, then `if flag > 0: getattr(value,
+    "t_")()`: bound with `flag == 1` under static shapes, the generated
+    host code launches a grid of 7 rows for a call with `flag == 0`, whose
+    tensor has 5 rows. With `value.t_()` it launches 5.
+  - Measured on a CPU against the source of `main` by 25 cases, not in the
+    tree, that bind kernels in the two spellings: 12 fail under the CuTe
+    backend and 10 of the 21 that Triton runs, by the abort, by the launch
+    above, or by a TensorOperationInWrapper warning that `getattr(x,
+    "neg")()` does not give and `x.neg()` does.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the first meaning in `AGENTS.md` (Fix What You
+  Find): the fix is a redesign of how host typing types a call of a
+  tensor's method, one path where there are two, not a local correction.
+  The two paths differ in more than the receiver: the method path
+  (`TensorAttributeType.propagate_call`, `helion/_compiler/type_info.py`)
+  has its own argument handling and lacks checks that the callable path
+  makes (`CallableType.propagate_call` of that file: a collection that
+  stands for its elements, the wrong-device warning), and the callable
+  path gives the host trace's trackers the call's arguments alone
+  (`track_runtime_layout_mutations`, `propagate_runtime_tensor_layout` and
+  `register_tensor_factory_layout` of `CompileEnvironment`,
+  `helion/_compiler/compile_environment.py`). Each local correction moves
+  one difference and leaves the others. Typing the bound call as the
+  method call changes host typing and diagnostics for both spellings,
+  under every backend: the bound spelling would lose the callable path's
+  checks or the method spelling gain them. Keeping the callable's typing,
+  reading a `__module__` that is None and handing the receiver to the
+  trackers lets the programs that abort today bind, and has to settle what
+  the trackers do with the receiver of a bound call, as they act on a
+  method call's: the storage offset behind a conditional `set_`, a change
+  of rank under an `if` on a compile-time value in a bound call that binds
+  today, and the layout of the `new_*` factories of a receiver whose
+  layout the launch chooses.
+- Pinned by: for the grouped CuTe schedules, three tests of
+  test/test_cute_grouped_read_sink.py,
+  `test_a_method_called_through_a_value_proves_nothing`,
+  `test_a_method_called_through_a_value_is_held_under_no_index_type` and
+  `test_a_result_with_its_receivers_storage_is_no_fresh_output`. A bind
+  that calls a method through a value is not held
+  (`cute_mma._held_bind_proven`), under 32-bit row indices or 64-bit ones:
+  it keeps the plan it had and takes nothing that asks for a held bind. No
+  test holds the abort or the launch.
+
 ## triton-native-nested-range-width
 
 - Area: Ordinary nested `hl.grid` and `hl.tile` on Triton, Gluon and TileIR.
@@ -2756,6 +3065,12 @@ these labelled lines.
   that allocates a tensor of more elements than any argument has. The other
   mechanism is CuTe's alone: under `index_dtype=torch.uint32` an offset of
   2**31 or more is added to a tensor's pointer as a negative number.
+  One kind of CuTe bind does not reach the gap: a bind every grouped
+  schedule of which is refused for what is known against its output, whose
+  default is the generic lowering where it was a worklist. Its kernels
+  state the limit (`cute_mma.launch_index_reach`), and a launch with a
+  tensor whose last element lies past it is refused
+  (`launcher._validate_index_reach`).
 - What is wrong: a view with few elements whose last element lies past
   2**31 - 1 elements from its first gets 32-bit indices, because the index
   type is chosen from the element count, and the generated code multiplies an
@@ -4730,7 +5045,12 @@ these labelled lines.
     N and K sizes of a kernel that has them. The launcher reads each of
     those itself and takes a tensor of int32 or of int64 for it,
     whichever the bind's was (`_tcgen05_grouped_static_layout_arg`,
-    `_tcgen05_grouped_static_size_arg`). The two tables of external
+    `_tcgen05_grouped_static_size_arg`). A layout is held to the bind's
+    type in the launches that
+    cute-grouped-launch-reads-offsets-of-another-integer-type lists: a
+    worklist whose plan names the type (`device_layout_dtype`), a
+    worklist on the 64-row source tile, and what the launch's guard
+    compares. The two tables of external
     direct pointers are not among them: the launcher holds them to int64
     and int32 on every such launch
     (`_tcgen05_grouped_external_direct_metadata_args`);
@@ -4768,7 +5088,16 @@ these labelled lines.
       (`tma_wrapper_plan`), the second with each element's size in
       bytes;
     - every tensor of its program: `helion_mma_dag_alias`
-      (`mma_dag_alias_plan`);
+      (`mma_dag_alias_plan`). One plan of this kind does name types:
+      the one that guards the output of a grouped schedule at the launch
+      (`grouped_sink_alias_plan`) names the type of every tensor that
+      the kernel loads and of the output, and the guard refuses a launch
+      on another (`_check_compiled_layout`,
+      `helion/runtime/cute/host_wrappers/mma_dag.py`), but for a loaded
+      tensor of a narrower signed integer type and for the worklist's
+      own layout. Behind that guard the operands and the output of a
+      register-MMA row union and the output of a dense one are compared,
+      whatever their own plans name;
     - no tensor: `helion_mma_dag_fixup` (`codegen_mma_dag_tcgen05`) and
       `helion_register_subblocks` (`codegen_register_subblocks`);
   - the tensors of a kernel of any family that has no wrapper plan and
@@ -4828,7 +5157,8 @@ these labelled lines.
     epilogue that a tcgen05 kernel reads without a TensorMap; and the
     N and K sizes that a grouped plan names. By reading the launcher's
     marshalling and the host wrapper emitters of the eight kinds,
-    neither compares a tensor's element type.
+    neither compares a tensor's element type, but for the guard of a
+    grouped output's plan named above (`_check_compiled_layout`).
   - Not part of the gap: two kinds of the tcgen05 family that name no
     type of their own (`tcgen05_grouped_static_persistent`,
     `helion_tcgen05_split_k`). The operands and outputs of their kernels

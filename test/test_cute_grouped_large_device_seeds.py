@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
+from itertools import pairwise
 from unittest.mock import patch
 
 import pytest
@@ -12,13 +14,24 @@ from test.cute_population_contracts import _target
 import helion
 from helion import exc
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
+from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
+from helion._compiler.cute.tcgen05_config import smem
+from helion._compiler.cute.tcgen05_constants import (
+    TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES,
+)
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
+from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
-from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
+from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
+from helion._testing.cute_launcher import MARSHALLED_STEPS
+from helion._testing.cute_launcher import marshalled_launch
+from helion.autotuner.aot_cache import AOTAutotuneCache
+import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 
@@ -31,6 +44,246 @@ HEIGHT = "tcgen05_grouped_worklist_mma_m"
 ROUNDS = "tcgen05_epi_round_subtiles"
 REGISTERS = "tcgen05_consumer_regs"
 REALLOCATION = "tcgen05_warp_register_reallocation"
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _grouped_offsets_m128(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    # The kernel's author caps the row tile at 128 rows.
+    block_m = hl.register_block_size(128)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    out = torch.empty((rows, columns), device=a.device, dtype=a.dtype)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(out, [row_indices, column_tile], acc, extra_mask=valid[:, None])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _grouped_offsets_into(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        extent = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < extent
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+def _kernel(borrowed: bool = False):
+    # A fresh bind is needed when comparing seed-generation policies.
+    return helion.kernel(
+        (_grouped_offsets_into if borrowed else _grouped_offsets_k64).fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+
+
+def test_small_grouped_warp_seeds_survive_the_native_search_surface() -> None:
+    args = (
+        torch.empty((128, 256), dtype=torch.bfloat16),
+        torch.empty((4, 256, 256), dtype=torch.bfloat16),
+        torch.tensor([0, 8, 16, 24, 32], dtype=torch.int64),
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(with_index_type(_kernel()), args)
+        gen = bound.config_spec.create_config_generation().initial_population_view()
+        choices = [
+            seed
+            for _, seed in gen.seed_flat_config_pairs()
+            if seed.get("cute_collective_mma")
+            and not seed.get("cute_collective_static_layouts")
+        ]
+        assert [c["num_threads"] for c in choices] == [[4, 32, 1], [2, 64, 1]]
+        assert all(c.get("pid_type") == "flat" for c in choices)
+        native = bound.config_spec.compiler_seed_configs[0]
+        assert not native.get("cute_collective_mma")
+        warp = choices[0]
+        _, rebuilt = gen.strict_config_pair(warp)
+        assert bound.to_code(warp) == bound.to_code(rebuilt)
+        assert "MmaF16BF16Op(" in bound.to_code(rebuilt)
+
+
+def test_user_warp_seed_survives_disabled_grouped_worklist_heuristics() -> None:
+    requested = helion.Config(
+        block_sizes=[64, 32, 32],
+        num_threads=[4, 32, 1],
+        loop_orders=[[0, 1, 2]],
+        pid_type="flat",
+        cute_collective_mma=True,
+    )
+    args = (
+        torch.empty((128, 256), dtype=torch.bfloat16),
+        torch.empty((4, 256, 256), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int64) * 32,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        kernel = helion.kernel(
+            _grouped_offsets_k64.fn,
+            backend="cute",
+            static_shapes=True,
+            disable_autotuner_heuristics=True,
+            autotune_seed_configs=[requested],
+        )
+        bound = cpu_bind(with_index_type(kernel), args)
+        spec = bound.config_spec
+        assert (
+            spec.tcgen05.search_enabled
+            and spec.tcgen05.grouped_warp_mma_search_supported
+        )
+        assert not spec.compiler_seed_configs
+        gen = spec.create_config_generation().initial_population_view()
+        ((flat, configured),) = gen.user_seed_flat_config_pairs(
+            bound.settings.autotune_seed_configs
+        )
+        assert gen.unflatten(flat) == configured
+        assert (
+            configured["num_threads"] == [4, 32, 1]
+            and configured["cute_collective_mma"]
+        )
+        assert bound.to_code(requested) == bound.to_code(configured)
+        assert "nvgpu.warp.MmaF16BF16Op(" in bound.to_code(configured)
+
+
+@helion.kernel(backend="cute", static_shapes=False)
+def _offsets_with_known_rows(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.shape
+    m = hl.specialize(m)
+    groups, n, k2 = weights.shape
+    assert k == k2
+    assert groups == 8
+    assert offsets.size(0) == 9
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for group_tile, tm, tn in hl.tile([groups, m, n], block_size=[1, bm, bn]):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        rows = offsets[group + 1] - offsets[group]
+        index = start + tm.index
+        live = tm.index < rows
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=bk):
+            lhs = hl.load(a, [index, tk], extra_mask=live[:, None])
+            acc = torch.addmm(acc, lhs, weights[group, tn, tk].T)
+        hl.store(out, [index, tn], acc.to(out.dtype), extra_mask=live[:, None])
+    return out
+
+
+def test_kernel_without_static_shapes_gets_no_flat_warp_field() -> None:
+    """The flat warp fields and seeds are offered to a kernel with static
+    shapes, as every worklist this heuristic adds is: the Inductor lowering
+    may render a kernel without them for a graph that keeps a stride
+    symbolic. The contraction of which only the packed rows are known binds
+    without the fields and without a collective seed, and the heuristic does
+    not ask the collective site about it."""
+    args = (
+        torch.empty((128, 256), dtype=torch.bfloat16),
+        torch.empty((8, 256, 256), dtype=torch.bfloat16),
+        torch.arange(9, dtype=torch.int64) * 16,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        with patch.object(heuristics, "_grouped_warp_mma_search_supported") as eligible:
+            bound = cpu_bind(_offsets_with_known_rows, args)
+        eligible.assert_not_called()
+        spec = bound.config_spec
+        assert not spec.tcgen05.grouped_worklist_traced_strides_hold
+        assert not spec.tcgen05.grouped_warp_mma_search_supported
+        gen = spec.create_config_generation()
+        assert not any(
+            config.get("cute_collective_mma")
+            for _, config in gen.seed_flat_config_pairs()
+        )
+
+
+def test_packed_row_seed_cutoff_does_not_depend_on_reachable_m_tiles() -> None:
+    args = (
+        torch.empty((128, 256), dtype=torch.bfloat16),
+        torch.empty((4, 256, 256), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int64) * 32,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(with_index_type(_kernel()), args)
+        spec = bound.config_spec
+        assert bound.host_function is not None
+        with bound.env:
+            fact = heuristics._tcgen05_grouped_worklist_structural_fact(bound.env)
+            assert fact is not None
+            analysis = analyze_tcgen05_grouped_worklist(
+                bound.env, bound.host_function.device_ir, fact
+            )
+            assert analysis is not None
+
+            def threads(m: int) -> list[list[int]]:
+                hints = analysis.seed_facts._replace(packed_m_hint=m)
+                return [
+                    c["num_threads"]
+                    for c in heuristics._small_grouped_warp_seeds(
+                        spec, replace(analysis, seed_facts=hints)
+                    )
+                ]
+
+            assert threads(256) == [[4, 32, 1], [2, 64, 1]]
+            assert threads(257) == []
+
+
+def test_split_sizes_native_worklist_does_not_admit_the_offsets_warp_family() -> None:
+    args = (
+        torch.empty((128, 256), dtype=torch.bfloat16),
+        torch.empty((8, 256, 256), dtype=torch.bfloat16),
+        torch.full((8,), 16, dtype=torch.int32),
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_device_split_sizes_kernel, args)
+        spec = bound.config_spec
+        assert (
+            spec.tcgen05.search_enabled
+            and not spec.tcgen05.grouped_warp_mma_search_supported
+        )
+        fields = spec.create_config_generation()._flat_fields()
+        assert "cute_collective_mma" not in fields
+        assert "cute_collective_static_layouts" not in fields
+        assert not any(c.get("cute_collective_mma") for c in spec.compiler_seed_configs)
 
 
 def _matching(seeds, source=256):
@@ -49,11 +302,12 @@ def _matching(seeds, source=256):
     ]
 
 
-def test_sparse_user_seed_keeps_its_grouped_worklist_pipeline():
+@pytest.mark.parametrize("rows", [128, 256])
+def test_sparse_user_seed_keeps_its_grouped_worklist_pipeline(rows):
     args = (
-        torch.empty((256, 512), dtype=torch.bfloat16),
+        torch.empty((rows, 512), dtype=torch.bfloat16),
         torch.empty((8, 1024, 512), dtype=torch.bfloat16),
-        torch.arange(9, dtype=torch.int64) * 32,
+        torch.arange(9, dtype=torch.int64) * (rows // 8),
     )
     seed = helion.Config(
         block_sizes=[256, 128, 64],
@@ -66,7 +320,7 @@ def test_sparse_user_seed_keeps_its_grouped_worklist_pipeline():
         tcgen05_num_epi_warps=4,
     )
     with forbid_cuda_work(), _target(), mock_cuda_unavailable():
-        bound = cpu_bind(_kernel(), args)
+        bound = cpu_bind(with_index_type(_kernel()), args)
         gen = bound.config_spec.create_config_generation()
         [(flat, transferred)] = gen.user_seed_flat_config_pairs([seed])
         gen.encode_config(flat)
@@ -271,6 +525,162 @@ def _searched(columns: int, *, shift_proposed: bool):
         return cpu_bind(_kernel(), _ragged_groups(columns=columns))
 
 
+def test_grouped_offset_pair_respects_an_authored_m128_ceiling():
+    args = (
+        torch.empty((128, 512), dtype=torch.bfloat16),
+        torch.empty((8, 1024, 512), dtype=torch.bfloat16),
+        torch.arange(9, dtype=torch.int64) * 16,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_grouped_offsets_m128, args)
+        spec = bound.config_spec
+        axis = spec.block_sizes[0]
+        assert axis.max_size == axis.declared_max_size == 128
+        # No pair is reachable there, so no seed replaces the scalar tile.
+        assert spec.compiler_default_config is None
+        assert spec.default_config().block_sizes == [64, 16, 16]
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_small_masked_row_buffer_keeps_its_tile_and_is_seeded_the_pair(
+    borrowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A masked device-offset buffer of 128 rows: its row tile is reopened to
+    the CTA pair of the N,M worklist, which leads its seeds, and its default
+    stays the scalar tile that it has without them. A call without
+    autotuning runs the tile it ran, and a search reaches the pair through
+    its seeds.
+
+    The pair's plan names the type of the bind's layout, and its launch on
+    a layout of another type is refused by name, into a caller's output as
+    into the kernel's own: the pair runs on its mutable descriptors there
+    too, behind no guard of the launch. The default has no worklist plan:
+    its launch on a wider layout is taken, as it was."""
+
+    def operands(rows: int, layout: torch.dtype) -> tuple[torch.Tensor, ...]:
+        a = torch.empty((rows, 512), dtype=torch.bfloat16)
+        args = [
+            a,
+            torch.empty((8, 1024, 512), dtype=a.dtype),
+            torch.arange(9, dtype=layout) * (rows // 8),
+        ]
+        if borrowed:
+            args.append(torch.empty((rows, 1024), dtype=a.dtype))
+        return tuple(args)
+
+    def bind(rows: int, layout: torch.dtype = torch.int64):
+        return cpu_bind(with_index_type(_kernel(borrowed)), operands(rows, layout))
+
+    launch = marshalled_launch(monkeypatch)
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = bind(128)
+        spec = bound.config_spec
+        assert spec.tcgen05.grouped_offset_m_pair_reopened
+        # The default is the scalar tile, which the flat search starts from
+        # as well: no seed is promoted for the reopened tile ...
+        default = spec.default_config()
+        assert default.block_sizes == [64, 16, 16]
+        assert default.get("tcgen05_grouped_mode") is None
+        assert spec.compiler_default_config is None
+        assert spec.autotune_reference_config().block_sizes == [64, 16, 16]
+        # ... and the pair leads the seeds: the config that a 256-row
+        # buffer runs without autotuning.
+        pair = spec.compiler_seed_configs[0]
+        assert pair.block_sizes == [256, 128, 64]
+        assert pair["tcgen05_grouped_mode"] == "worklist_nm"
+        assert pair["tcgen05_cluster_m"] == 2 and pair[SOURCE] == 224
+        wide = bind(256).config_spec
+        assert wide.compiler_default_config == wide.compiler_seed_configs[0] == pair
+        code = bound.to_code(pair)
+        plans = wrapper_plans(code)
+        (group,) = (
+            plan
+            for plan in plans
+            if plan["kind"] == "tcgen05_grouped_static_persistent"
+        )
+        assert group["device_layout_kind"] == "offsets" and group["m_size"] == 128
+        assert (group["orientation"], group["cluster_m"]) == ("nm", 2)
+        assert "CtaGroup.TWO, (256, 224)" in code
+        position = group["layout_idx"]
+        of = {
+            dtype: (*(None,) * position, torch.arange(9, dtype=dtype) * 16)
+            for dtype in (torch.int32, torch.int64)
+        }
+        assert group.get("device_layout_dtype") == "torch.int64"
+        assert "borrowed_read_layouts" not in group
+        assert launch(plans, of[torch.int64]) == MARSHALLED_STEPS
+        with pytest.raises(
+            exc.BackendUnsupported,
+            match="has the element type torch.int32, and its kernel was compiled "
+            "for torch.int64",
+        ):
+            launch(plans, of[torch.int32])
+        tile = bound.to_code(default)
+        assert "tcgen05_grouped_static_persistent" not in tile
+        plans = wrapper_plans(tile) if "_helion_cute_wrapper_plans" in tile else []
+        assert launch(plans, of[torch.int32]) == MARSHALLED_STEPS
+        # Bound over 32-bit offsets, the default is launched on 64-bit
+        # ones whose entries 32 bits hold.
+        over32 = bind(128, torch.int32)
+        assert over32.config_spec.default_config() == default
+        tile = over32.to_code(default)
+        plans = wrapper_plans(tile) if "_helion_cute_wrapper_plans" in tile else []
+        assert launch(plans, of[torch.int64]) == MARSHALLED_STEPS
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_small_masked_row_buffer_pair_matches_the_reference_on_device(
+    borrowed: bool,
+) -> None:
+    """The pair that leads the seeds of a 128-row buffer, compiled as a
+    search compiles it, and the buffer's default, the scalar tile that a
+    call without autotuning runs: each stores the reference's rows."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    generator = torch.Generator(device=DEVICE).manual_seed(128)
+    # Ternary operands: every product and K256 sum is exact in BF16.
+    a = torch.randint(-1, 2, (128, 256), generator=generator, device=DEVICE).bfloat16()
+    weights = torch.randint(
+        -1, 2, (4, 256, 256), generator=generator, device=DEVICE
+    ).bfloat16()
+    offsets = torch.zeros(5, dtype=torch.int64, device=DEVICE)
+    out = torch.empty_like(a)
+    args = (a, weights, offsets, out) if borrowed else (a, weights, offsets)
+    kernel = with_index_type(_kernel(borrowed))
+    bound = kernel.bind(args)
+    default = bound.config_spec.default_config()
+    assert default.get("tcgen05_grouped_mode") is None
+    pair = bound.config_spec.compiler_seed_configs[0]
+    assert pair.block_sizes == [256, 128, 64]
+    assert pair["tcgen05_grouped_mode"] == "worklist_nm"
+    assert pair["tcgen05_cluster_m"] == 2
+    paired = bound.compile_config(pair)
+    # Empty, one-row and unaligned groups; live rows short of the buffer; one
+    # group that owns it; no live row.
+    for ends in (
+        [0, 0, 1, 77, 128],
+        [0, 33, 33, 34, 101],
+        [0, 128, 128, 128, 128],
+        [0] * 5,
+    ):
+        offsets.copy_(torch.tensor(ends, device=DEVICE))
+        a.neg_()
+        expected = torch.full_like(out, -4096)
+        for group, (lo, hi) in enumerate(pairwise(ends)):
+            expected[lo:hi] = (a[lo:hi].float() @ weights[group].float().T).to(a.dtype)
+        # A returned output owns no row beyond the last group.
+        live = 128 if borrowed else ends[-1]
+        for launch in (paired, kernel):
+            out.fill_(-4096)
+            result = launch(*args)
+            torch.testing.assert_close(result[:live], expected[:live], rtol=0, atol=0)
+    assert bound._config == default
+
+
 def test_sampled_descriptor_is_judged_on_the_promoted_pair() -> None:
     """The search runs a 224 or 256 row tile on the CTA pair, whatever
     cluster the sample carries, and the pair's physical M tile of 256 output
@@ -406,8 +816,14 @@ def test_actual_k1_metadata_adds_deep_immutable_seed_without_changing_the_prefix
         return original(*arguments, **keywords)
 
     with forbid_cuda_work(), _target(), mock_cuda_unavailable():
-        with patch.object(
-            heuristics, "_tcgen05_grouped_device_tile_seeds", side_effect=legacy
+        with (
+            patch.object(
+                heuristics, "_tcgen05_grouped_device_tile_seeds", side_effect=legacy
+            ),
+            # The deepest-ring witnesses follow the larger profiles.
+            patch.object(
+                heuristics, "_tcgen05_grouped_deep_ring_seeds", return_value=[]
+            ),
         ):
             before = cpu_bind(_kernel(), args)
             old_seeds = [
@@ -443,6 +859,241 @@ def test_actual_k1_metadata_adds_deep_immutable_seed_without_changing_the_prefix
         assert len(transferred_match) == 1
         assert transferred_match[0]["tcgen05_ab_stages"] == 6
         assert bound.to_code(transferred_match[0]) == code
+
+
+def test_deepest_ring_witnesses_follow_each_nm_device_profile():
+    """Each N,M device profile (CTA group, row tile, physical K block,
+    immutable A) is also seeded at the deepest AB ring that its per-CTA
+    footprint and the reduction admit, where the established seeds stop
+    below it. Seven stages no longer bound these rings: the footprint does,
+    as for M,N, and weights that stream from DRAM gain from each stage. The
+    established seeds keep their order and the default. The immutable
+    profile's bounded D shift is a seed, and so has a deepest ring of its
+    own, only in a search that proposes the shift."""
+    args = (
+        torch.empty((256, 3584), dtype=torch.bfloat16),
+        torch.empty((4, 1024, 3584), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int64) * 64,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        for proposed in (False, True):
+            with d_shift_proposals() if proposed else nullcontext():
+                with patch.object(
+                    heuristics, "_tcgen05_grouped_deep_ring_seeds", return_value=[]
+                ):
+                    before = cpu_bind(with_index_type(_kernel()), args)
+                    old_seeds = list(before.config_spec.compiler_seed_configs)
+                    old_default = before.config_spec.compiler_default_config
+                bound = cpu_bind(with_index_type(_kernel()), args)
+                spec = bound.config_spec
+                seeds = spec.compiler_seed_configs
+                assert spec.compiler_default_config == old_default
+                added = [seed for seed in seeds if seed not in old_seeds]
+                assert [seed for seed in seeds if seed in old_seeds] == old_seeds
+
+                def profile(seed):
+                    return (
+                        seed.get("tcgen05_cluster_m"),
+                        seed.get(SOURCE),
+                        seed.get(IMMUTABLE) is True,
+                        seed.get(SHIFTED) is True,
+                    )
+
+                deepest = {profile(seed): seed["tcgen05_ab_stages"] for seed in added}
+                # one CTA of 32 rows; two CTAs of 128 rows, plain, with
+                # immutable A, and that one's bounded D shift where the
+                # search proposes it
+                assert deepest == {
+                    (1, 32, False, False): 10,
+                    (2, 128, False, False): 8,
+                    (2, 128, True, False): 8,
+                } | ({(2, 128, True, True): 8} if proposed else {})
+                for seed in added:
+                    assert seed.get("tcgen05_grouped_worklist_orientation") is None
+                    assert seed.block_sizes == [256, 128, 64]
+                    # deeper than every established seed of its profile ...
+                    assert seed["tcgen05_ab_stages"] > max(
+                        old["tcgen05_ab_stages"]
+                        for old in old_seeds
+                        if profile(old) == profile(seed)
+                        and old.block_sizes == seed.block_sizes
+                        and old.get(PHYSICAL_K) is None
+                        and old.get("tcgen05_grouped_worklist_orientation") is None
+                    )
+                    # ... at the last stage that fits
+                    cluster_m = seed["tcgen05_cluster_m"]
+
+                    def footprint(ab_stages, seed=seed, cluster_m=cluster_m):
+                        return tcgen05_grouped_worklist_smem_bytes(
+                            group_count=4,
+                            device_split_sizes=True,
+                            sched_stage_count=1,
+                            bm=128 * cluster_m,
+                            bn=seed[SOURCE],
+                            bk=64,
+                            dtype_bytes=2,
+                            output_dtype_bytes=2,
+                            ab_stages=ab_stages,
+                            acc_stages=2,
+                            c_stages=2,
+                            cluster_m=cluster_m,
+                            immutable_ab_tensormaps=seed.get(IMMUTABLE) is True,
+                            immutable_d_tensormap=seed.get(SHIFTED) is True,
+                        )
+
+                    assert footprint(seed["tcgen05_ab_stages"]) <= 232448 - 4096
+                    assert footprint(seed["tcgen05_ab_stages"] + 1) > 232448 - 4096
+                    normalized = spec.normalized_config(seed)
+                    assert normalized["tcgen05_ab_stages"] == seed["tcgen05_ab_stages"]
+                generation = spec.create_config_generation()
+                transferred = [
+                    config for _, config in generation.seed_flat_config_pairs()
+                ]
+                for key, stages in deepest.items():
+                    match = [
+                        config
+                        for config in transferred
+                        if profile(config) == key
+                        and config["tcgen05_ab_stages"] == stages
+                        and config.get("tcgen05_grouped_worklist_orientation") == "nm"
+                        and config.get(PHYSICAL_K) is None
+                    ]
+                    assert match, key
+                    if key[2:] == (False, False):
+                        code = bound.to_code(match[0])
+                        assert f"'ab_stage_count': {stages}" in code
+                        assert "'kind': 'tcgen05_grouped_static_persistent'" in code
+
+        # Eight K blocks bound the one-CTA ring before its footprint does.
+        short = cpu_bind(
+            with_index_type(_kernel()),
+            (
+                torch.empty((256, 512), dtype=torch.bfloat16),
+                torch.empty((4, 1024, 512), dtype=torch.bfloat16),
+                torch.arange(5, dtype=torch.int64) * 64,
+            ),
+        )
+        assert {
+            seed["tcgen05_ab_stages"]
+            for seed in short.config_spec.compiler_seed_configs
+            if seed.get("tcgen05_cluster_m") == 1
+            and seed.get(SOURCE) == 32
+            and seed.get("tcgen05_grouped_worklist_orientation") is None
+            and seed["tcgen05_ab_stages"] > 7
+        } == {8}
+
+
+def test_a_bind_that_an_aot_cache_holds_compiles_what_its_export_does():
+    """An AOT cache exports a binding's code into a module that is launched
+    without the binding's dispatch, generated without the facts of a call,
+    and it times the code that it exports. A held bind's N,M ring past
+    seven stages rests on those facts: the export refuses it. So from the
+    cache's hold on (``AOTAutotuneCache._hold_to_exported_code``) the
+    binding refuses it wherever it compiles, as its export does, and no
+    measurement can pick a config that the export then fails on. The seed
+    stays listed; the default, a seven-stage ring, compiles as it did, and
+    what the binding compiled before the hold is dropped."""
+    args = (
+        torch.empty((256, 3584), dtype=torch.bfloat16),
+        torch.empty((4, 1024, 3584), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int64) * 64,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(with_index_type(_kernel()), args)
+        spec = bound.config_spec
+        (eight,) = (
+            config
+            for config in spec.compiler_seed_configs
+            if config.get("tcgen05_cluster_m") == 2
+            and config.get(SOURCE) == 128
+            and config["tcgen05_ab_stages"] == 8
+            and config.get(IMMUTABLE) is None
+            and config.get(PHYSICAL_K) is None
+            and config.get("tcgen05_grouped_worklist_orientation") is None
+        )
+        default = spec.default_config()
+        assert default["tcgen05_ab_stages"] == 7
+        assert "'ab_stage_count': 8" in bound.to_code(eight)
+        refusal = "tcgen05_ab_stages=8 is more than the 7 stages an N,M worklist"
+        with (
+            bound.env.without_per_call_facts(),
+            pytest.raises(exc.BackendUnsupported, match=refusal),
+        ):
+            bound.to_code(eight)
+        assert bound.env.per_call_facts_enforced
+        cache = object.__new__(AOTAutotuneCache)
+        cache.kernel = bound
+        with patch.object(bound, "_forget_compiled_configs") as forgotten:
+            cache._hold_to_exported_code(bound)
+            cache._hold_to_exported_code(bound)
+        assert forgotten.call_count == 1
+        assert bound.env.per_call_facts_released
+        assert not bound.env.per_call_facts_enforced
+        with pytest.raises(exc.BackendUnsupported, match=refusal):
+            bound.to_code(eight)
+        assert eight in spec.compiler_seed_configs
+        assert "'ab_stage_count': 7" in bound.to_code(default)
+
+
+def test_nm_ring_depth_is_bounded_by_its_footprint_not_by_seven_stages():
+    """An N,M worklist ring is as deep as its per-CTA footprint admits, the
+    rule the M,N orientation has: eight stages of a 128-row tile and ten of
+    a one-CTA 32-row tile render, the 224-row default still ends at seven.
+    An explicit config a stage deeper is refused by name of the footprint,
+    and a sampled one is clamped to the deepest ring of its profile."""
+    args = (
+        torch.empty((256, 3584), dtype=torch.bfloat16),
+        torch.empty((4, 1024, 3584), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int64) * 64,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(with_index_type(_kernel()), args)
+        spec = bound.config_spec
+        generation = spec.create_config_generation()
+
+        def seed(cluster_m, source, stages):
+            return next(
+                config
+                for config in spec.compiler_seed_configs
+                if config.get("tcgen05_cluster_m") == cluster_m
+                and config.get(SOURCE) == source
+                and config["tcgen05_ab_stages"] == stages
+                and config.get(IMMUTABLE) is None
+                and config.get(PHYSICAL_K) is None
+                and config.get("tcgen05_grouped_worklist_orientation") is None
+            )
+
+        for cluster_m, source, deepest in ((2, 128, 8), (2, 224, 7), (1, 32, 10)):
+            base = seed(cluster_m, source, deepest)
+            assert f"'ab_stage_count': {deepest}" in bound.to_code(base)
+            for stages in (deepest + 1, 12):
+                deeper = helion.Config.from_dict(
+                    base.config | {"tcgen05_ab_stages": stages}
+                )
+                with pytest.raises(
+                    helion.exc.InvalidConfig,
+                    match=f"tcgen05_ab_stages={stages} exceeds the grouped N,M "
+                    "worklist per-CTA SMEM footprint",
+                ):
+                    bound.to_code(deeper)
+                clamped = generation.unflatten(generation.flatten(deeper))
+                assert clamped["tcgen05_ab_stages"] == deepest
+                assert clamped.get(SOURCE) == source
+                assert clamped.get("tcgen05_cluster_m") == cluster_m
+        # The worklist shape itself still starts at four stages and ends at
+        # the largest ring any footprint could hold.
+        default_ring = dict(seed(2, 224, 7).config)
+        tcgen05 = spec._cute_tcgen05_config
+        for stages in (3, TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES + 1):
+            mismatch = smem._grouped_worklist_nm_ab_config_mismatch(
+                tcgen05, default_ring, stages
+            )
+            assert mismatch is not None
+            assert "outside the grouped N,M worklist envelope" in mismatch
+        assert (
+            smem._grouped_worklist_nm_ab_config_mismatch(tcgen05, default_ring, 7)
+            is None
+        )
 
 
 @pytest.mark.parametrize("offset_dtype", [torch.int32, torch.int64])
@@ -521,3 +1172,98 @@ def test_large_source_helper_keeps_feature_signed_domain_and_resource_guards(
                 )
                 <= 232448
             )
+
+
+def test_retire_idle_seeds_take_the_family_ring_and_the_direct_ring():
+    """Where idle workers can retire, the default source tile's two-CTA
+    pipeline is seeded with them twice: on the ring this family's physical
+    sizes leave it (six stages of a 3,584-column reduction) under the full
+    register grant, and on the worklist's direct ring and register ceiling
+    (seven stages, 240), the config a launch whose workers all have work
+    runs under. A reduction of four 64-column tiles has one ring."""
+    idle_key = "tcgen05_grouped_balanced_workers"
+    args = (
+        torch.empty((512, 256), dtype=torch.bfloat16),
+        torch.empty((2, 256, 256), dtype=torch.bfloat16),
+        torch.tensor([0, 256, 512], dtype=torch.int32),
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(), args)
+        state = bound.config_spec._cute_tcgen05_config
+
+        def rings(supported: bool, reduction: int) -> list[tuple[int, int]]:
+            with patch.object(state, "grouped_retire_idle_supported", supported):
+                seeds = heuristics._tcgen05_grouped_device_tile_seeds(
+                    bound.config_spec,
+                    groups=4,
+                    n=6144,
+                    k=reduction,
+                    b_major="k",
+                    dtype_bytes=2,
+                    output_dtype_bytes=2,
+                    capacity_bytes=232448,
+                    source_m_tile=224,
+                )
+            return [
+                (seed["tcgen05_ab_stages"], seed["tcgen05_consumer_regs"])
+                for seed in seeds
+                if seed.get(idle_key) == "retire_idle"
+            ]
+
+        assert rings(True, 3584) == [(6, 256), (7, 240)]
+        assert rings(True, 256) == [(4, 256)]
+        assert rings(False, 3584) == []
+
+
+def test_retire_idle_direct_ring_stays_inside_shared_memory():
+    """The direct ring's seventh stage takes the kilobyte of headroom the
+    family's budget keeps. The group tables of 21 groups put it past the
+    232,448 bytes of the target, where the key's normalization refuses the
+    config: such a bind is seeded with the family ring alone."""
+    idle_key = "tcgen05_grouped_balanced_workers"
+    groups = 32
+    args = (
+        torch.empty((32 * groups, 512), dtype=torch.bfloat16),
+        torch.empty((groups, 1024, 512), dtype=torch.bfloat16),
+        torch.arange(groups + 1, dtype=torch.int32) * 32,
+        torch.empty((32 * groups, 1024), dtype=torch.bfloat16),
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(with_index_type(_kernel(borrowed=True)), args)
+        spec = bound.config_spec
+        assert spec._cute_tcgen05_config.grouped_retire_idle_supported
+
+        def rings(count: int) -> list[tuple[int, int]]:
+            seeds = heuristics._tcgen05_grouped_device_tile_seeds(
+                spec,
+                groups=count,
+                n=1024,
+                k=512,
+                b_major="k",
+                dtype_bytes=2,
+                output_dtype_bytes=2,
+                capacity_bytes=232448,
+                source_m_tile=224,
+            )
+            return [
+                (seed["tcgen05_ab_stages"], seed["tcgen05_consumer_regs"])
+                for seed in seeds
+                if seed.get(idle_key) == "retire_idle"
+            ]
+
+        assert rings(20) == [(6, 256), (7, 240)]
+        assert rings(21) == [(6, 256)]
+        # The bind's own seeds: the family ring renders, and the direct
+        # ring, asked for, is refused.
+        (idle,) = (
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.get(idle_key) == "retire_idle"
+        )
+        assert (idle["tcgen05_ab_stages"], idle["tcgen05_consumer_regs"]) == (6, 256)
+        bound.to_code(idle)
+        direct = helion.Config(
+            **{**idle.config, "tcgen05_ab_stages": 7, "tcgen05_consumer_regs": 240}
+        )
+        with pytest.raises(exc.InvalidConfig, match="tcgen05_ab_stages=7 exceeds"):
+            bound.to_code(direct)
