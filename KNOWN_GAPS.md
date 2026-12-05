@@ -5315,3 +5315,34 @@ these labelled lines.
 - Pinned by: test_inductor_passes.py,
   `test_a_kernel_that_stores_complex_parts_asks_ptxas_for_o2` (the kernels
   helion.inductor assembles at -O2); none for the miscompile itself.
+
+## kernel-timer-trace-falls-one-event-short-under-load
+
+- Area: the kernel timer of `helion/autotuner/benchmarking.py`, which reads
+  windows from the CUDA activity trace (the flush's footprint in
+  `_traced_flush_events`, a window's calls in `_do_bench_kernel_durations`)
+  and which better-benchmark's `--cold-timer trace` uses; NVIDIA devices.
+- What is wrong: now and then a profiling session's trace comes back one
+  event short of the work it ran, and the timer refuses it.
+  `test/test_better_benchmark.py::test_a_trace_cold_round_reads_a_graph_from_the_kernel_trace`
+  in the GPU lane's form (`HELION_BACKEND=triton pytest -n 11 -m '(not
+  cpu_only or cuda) and not slow' test/test_better_benchmark.py`, whose 11
+  workers take the module's 9 GPU tests one per fresh worker), beside a
+  CPU-heavy job on a 184-core H100 host, failed 1 of 10 runs on `origin/main`
+  4c10a917f and 1 of 10 with the change that adds this entry. It failed in
+  learning the flush ("the CUDA activity trace shows 3 events for two
+  flushed markers", then `RuntimeError: --cold-timer trace needs the kernel
+  timer: the CUDA activity trace is held by another tool or shows other
+  work`) or in the window ("kernel timer could not split 399 trace events
+  into 100 flushed calls", `KernelTraceUnreadable`). Serially in module
+  order without the extra job, it passed 10 of 10 runs on each tree. Where
+  the event goes missing (CUPTI, Kineto or torch.profiler's event list) is
+  not known.
+- Since: on `main` when the entry was added; the test came with fc994c57a
+  (#4642), the window's split with 5737deda5 (#4347).
+- Why deferred: a fix has to find the cause in the profiler's activity
+  collection, or change how the timer treats a trace one event short (a
+  retry, or a warm-up session per process). Either changes the kernel
+  timer's behavior in the autotuner, and judging it takes repeated GPU runs
+  under load.
+- Pinned by: none; the test above fails when a trace comes back short.
