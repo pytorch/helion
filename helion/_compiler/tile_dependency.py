@@ -918,13 +918,84 @@ def _canonical_piece(
             )
         return cast("sympy.Expr", bound.replace(lambda e: e.func in clips, unclipped))
 
-    return _CoordinateRelationPiece(
+    folded = _CoordinateRelationPiece(
         source_bounds,
         tuple(
             (axis, bounded(begin), bounded(end), step)
             for axis, begin, end, step in piece.target_ranges
         ),
     )
+    tightened = _without_emptying_clips(folded, source_domain)
+    return folded if tightened is None else _canonical_piece(tightened, source_domain)
+
+
+def _without_emptying_clips(
+    piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
+) -> _CoordinateRelationPiece | None:
+    """A one-element range ``[b, Min(c, b + 1))`` or ``[Max(c, b), b + 1)`` is
+    empty exactly where its clip wins: where ``b`` moves monotonically with
+    one source coordinate of constant bounds, that coordinate keeps the values
+    where it does not (the piece pairs nothing at the others), and the range
+    drops its clip (None: no such range)."""
+    coordinates = {
+        coordinate_axis_symbol(axis): axis for axis in source_domain.axis_order
+    }
+    for index, (axis, begin, end, step) in enumerate(piece.target_ranges):
+        below = end.func is sympy.Min  # (else the clip keeps b at least c)
+        clip = end if below else begin
+        if step != 1 or clip.func not in (sympy.Min, sympy.Max) or len(clip.args) != 2:
+            continue
+        for unclipped, edge in (clip.args, tuple(reversed(clip.args))):
+            point = begin if below else unclipped
+            if (
+                not edge.free_symbols
+                # pyrefly: ignore [unsupported-operation]
+                and sympy.simplify((unclipped if below else end) - point - 1) == 0
+            ):
+                break
+        else:
+            continue
+        point = cast("sympy.Expr", point)
+        if len(point.free_symbols) != 1 or not point.free_symbols <= coordinates.keys():
+            continue
+        symbol = cast("sympy.Symbol", next(iter(point.free_symbols)))
+        source_axis = coordinates[symbol]
+        ((low, high, source_step),) = (
+            tuple(map(sympy.sympify, (b, e, st)))
+            for a, b, e, st in piece.source_bounds_items
+            if a == source_axis
+        )
+        direction = _monotonicity(point, symbol)
+        if not (low.is_Integer and high.is_Integer and source_step == 1 and direction):
+            continue
+        # b stays below the edge (at least at it) on a prefix of the
+        # coordinate's values or on a suffix: their boundary, by bisection.
+        prefix = (direction > 0) == below
+        lo, hi = int(low), int(high)
+        while lo < hi:
+            middle = (lo + hi) // 2
+            at = point.xreplace({symbol: middle})
+            # pyrefly: ignore [unsupported-operation]
+            if bool(at < edge if below else at >= edge) == prefix:
+                lo = middle + 1
+            else:
+                hi = middle
+        first, stop = (int(low), lo) if prefix else (lo, int(high))
+        if first >= stop:
+            continue
+        return _CoordinateRelationPiece(
+            tuple(
+                (a, sympy.Integer(first), sympy.Integer(stop), 1)
+                if a == source_axis
+                else (a, b, e, st)
+                for a, b, e, st in piece.source_bounds_items
+            ),
+            tuple(
+                (axis, point, point + 1, 1) if i == index else target_range  # pyrefly: ignore [unsupported-operation]
+                for i, target_range in enumerate(piece.target_ranges)
+            ),
+        )
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
