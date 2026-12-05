@@ -11,6 +11,7 @@ import torch
 
 from .pipeline_smem import has_other_store
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from .tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from .tcgen05_constants import tcgen05_role_local_schedule
 
@@ -221,6 +222,12 @@ class NativeGemm:
     # kernel argument the kernel never reads -- written by the plain
     # (non-fragment) epilogue.
     owns_output_ring: bool
+    # The row-reduction sinks' hand-off on the bm=128 CTA pair
+    # (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per sink).
+    exchange_bytes: int = 0
+    # Each row-reduction sink's partial columns
+    # (``tcgen05.row_reduction.row_reduction_sink_partials``).
+    row_reduction_partials: tuple[int | None, ...] = ()
 
 
 def _tensor_base(tensor: torch.Tensor) -> torch.Tensor:
@@ -255,6 +262,8 @@ def analyze_native_gemm(
     from .cute_mma import _tcgen05_tma_destination_is_legal
     from .cute_mma import analyze_cute_mma_node
     from .promote_output_axis import _fresh_tensors
+    from .tcgen05.row_reduction import row_reduction_sink_partials
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
     state = env.config_spec._cute_tcgen05_config
     host = device_ir.host_function
@@ -297,7 +306,7 @@ def analyze_native_gemm(
         store, chain = stores[0]
         output = _output_tensor_from_store_node(store)
         # Another output would add a store ring that no allocation proof prices.
-        if output is None or has_other_store(device_ir.graphs, store):
+        if output is None or has_other_store(device_ir.graphs, store, node):
             return None
         owns_output_ring = (
             cute_env_state(env).fission_plan is None
@@ -320,6 +329,11 @@ def analyze_native_gemm(
                 owns_output_ring = _tcgen05_tma_destination_is_legal(
                     env, store, output_column_major=candidate.output_column_major
                 )
+        # The sinks as codegen finds them: inside the host function, whose
+        # storage proofs decide them, and the environment, whose recorded
+        # helper calls give their partial columns.
+        sinks = tcgen05_row_reduction_sinks(device_ir.graphs, node)
+        partials = row_reduction_sink_partials(sinks)
     return NativeGemm(
         axes,
         cast("tuple[int, int, int]", shape),
@@ -327,6 +341,8 @@ def analyze_native_gemm(
         chain,
         output,
         owns_output_ring,
+        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(sinks),
+        row_reduction_partials=partials,
     )
 
 

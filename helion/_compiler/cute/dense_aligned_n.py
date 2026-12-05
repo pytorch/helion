@@ -17,6 +17,7 @@ from .pipeline_smem import deepest_fitting_ab_stages
 from .pipeline_smem import max_one_cta_pipeline_ab_stages
 from .pipeline_smem import paired_pipeline_max_ab_stages
 from .pipeline_smem import pipeline_smem_bytes
+from .pipeline_smem import row_reduction_partials_take
 from .strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from .tcgen05_constants import TCGEN05_ALIGNED_N_MN_B_ROW_BYTES
 from .tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
@@ -847,11 +848,22 @@ def dense_aligned_n_plan(
     (``cute_flat_edge_tma``: ``cute_mma._ragged_batched_tcgen05_config``
     declines them without it, and the tile takes the generic lowering).
     """
+    width = config.get(TILE_N_KEY, 0)
+    if (
+        facts is not None
+        and type(width) is int
+        and width > 0
+        and not row_reduction_partials_take(
+            facts.row_reduction_partials, facts.shape[1], width
+        )
+    ):
+        # A row-reduction sink's partial buffer must take the physical N
+        # tiles, the one-CTA tile's included (``row_reduction_partials_take``).
+        return None
     if one_cta_aligned_n_config(config):
         return one_cta_aligned_n_plan(
             facts, config, tile, bounds=bounds, sm_count=sm_count or 2 * sm_pairs
         )
-    width = config.get(TILE_N_KEY, 0)
     block_ms = (
         ()
         if facts is None
@@ -987,6 +999,7 @@ def dense_aligned_n_plan(
         facts.output_dtype.itemsize,
         facts.capacity_bytes,
         output_column_major=facts.output_column_major,
+        exchange_bytes=facts.exchange_bytes,
     )
     epi_warp_groups = config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
     configured_subtile_n = config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)

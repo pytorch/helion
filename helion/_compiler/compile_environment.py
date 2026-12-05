@@ -903,6 +903,16 @@ class CompileEnvironment:
         # that symbol so a fixed block size derived from a user tunable can still
         # be resolved for each candidate configuration.
         self.config_value_expressions: dict[sympy.Expr, ConfigValueExpression] = {}
+        # The host helper call (``cdiv``, ``next_power_of_2``) behind each
+        # unbacked symbol such a helper returned over other symbols, such as
+        # block sizes, that are no config values: the operation and its
+        # arguments, an integer or a SymInt's expression each
+        # (``record_host_helper_call``).  A backend that must know what an
+        # allocation's extent counts reads it here; the symbol's own origin is
+        # only the tensor size it became.
+        self.host_helper_calls: dict[
+            sympy.Expr, tuple[str, tuple[int | sympy.Expr, ...]]
+        ] = {}
         self.block_sizes: list[BlockSizeInfo] = []
         # The reduction dims a subscript's static extent allocated
         # (``new_index_result``) and, for each one a reduction was lowered
@@ -3829,6 +3839,27 @@ class CompileEnvironment:
         if not isinstance(hinted, sympy.Integer):
             return None
         return max(int(hinted), 2)
+
+    def record_host_helper_call(
+        self, result: torch.SymInt, operation: str, args: Sequence[object]
+    ) -> None:
+        """Record ``result``, the unbacked symbol the host helper
+        ``operation`` returned for ``args``, in ``host_helper_calls``; an
+        argument other than an integer or a SymInt records nothing."""
+        operands: list[int | sympy.Expr] = []
+        for arg in args:
+            if (
+                isinstance(arg, torch.SymInt)
+                and (expr := _symint_expr(arg)) is not None
+            ):
+                operands.append(expr)
+            elif type(arg) is int:
+                operands.append(arg)
+            else:
+                return
+        expr = _symint_expr(result)
+        assert expr is not None
+        self.host_helper_calls[expr] = (operation, tuple(operands))
 
     def config_value_symint(self, expression: ConfigValueExpression) -> torch.SymInt:
         """The unbacked symbol of the value ``expression`` computes from the

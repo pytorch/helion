@@ -2094,3 +2094,10 @@ def tcgen05_grouped_worklist_smem_bytes(
         c_stages=c_stages,
     )
     return _append_aligned_tcgen05_smem(offset, c_smem_bytes, 1024)
+
+
+# Shared memory a row-reduction sink's walk hands a half row through on the
+# bm=128 CTA pair, whose warps w and w + 2 hold the two column halves of each
+# of the CTA's 64 rows: one FP32 value per row
+# (``tcgen05.row_reduction_epilogue``).
+TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES = 64 * 4

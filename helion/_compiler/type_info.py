@@ -2095,7 +2095,10 @@ class CallableType(LiteralType):
                             ),
                         )
                 if origin.is_host():
-                    return SymIntType.new_unbacked(origin)
+                    result = SymIntType.new_unbacked(origin)
+                    if operation is not None and not proxy_kwargs:
+                        env.record_host_helper_call(result.value, operation, proxy_args)
+                    return result
                 # In device code ``next_power_of_2`` would run on the tunables'
                 # hints (``next_power_of_2(foo + n)`` beside a dynamic ``n``),
                 # or on the hint of a value a helper computes from them;
