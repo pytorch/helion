@@ -6,12 +6,15 @@ points for common kernel patterns while also being runnable examples for people
 who want to quickly try Helion.
 
 The checked-in heuristics let these kernels run immediately without online
-autotuning.  Each entry lists the NVIDIA architecture it supports (currently
-H100, B200, GB300, or several of them; seven entries are for SM120, the RTX
-50xx and RTX PRO Blackwell GPUs, alone), and Helion picks the matching file at
-runtime.  Treat the files as kernel recipes: copy the kernel and its local
-`_helion_aot_*` heuristic into your code, then retune when your target shapes
-or hardware differ materially from the included sweep.
+autotuning. Each entry below lists its supported NVIDIA architectures. The
+tables cover H100, B200 and GB300, and seven SM120 entries target RTX 50xx
+and RTX PRO Blackwell GPUs. Helion picks the matching file at runtime.
+To use an entry in your own code, copy its local
+`_helion_aot_*` heuristic along with the kernel. Example-based wrappers
+also import `pretuned_kernels/_example_kernel.py` and load their kernel
+from `examples/`. Keep those files available at the paths used by the
+wrapper, or import the entry from a Helion checkout. Retune when your
+shapes or hardware differ materially from the included sweep.
 
 Each kernel module has a `main()` that benchmarks against one or more named
 reference baselines, with these exceptions. The Llama, Qwen3-8B and DeepSeek-V3
@@ -93,10 +96,11 @@ pretuned_kernels/
 
 Each kernel ships with one heuristic file per supported compute capability.
 At runtime Helion picks the file matching the current GPU for AOT kernels.
-The fixed `flash_mla_cute` preset is declared on the public kernel in
-`megakernels/flash_mla/flash_mla.py`; its SM100 heuristic exposes that same
-config and input guard to the benchmark registry. Retune the public preset
-there rather than replacing the discovery file.
+The fixed `flash_mla_cute` presets are declared on the public kernels in
+`megakernels/flash_mla/flash_mla.py` (one per GPU: SM100 and SM103); each
+heuristic file exposes its GPU's config and input guard to the benchmark
+registry. Retune the public presets there rather than replacing the
+discovery files.
 
 | Kernel | Shape sweep | Reference baseline |
 |---|---|---|
@@ -142,8 +146,8 @@ there rather than replacing the discovery file.
 | `qwen3_decode_layer_bf16` | Qwen3-8B BF16 batch-1 decode, contexts 576 and 1088 (B2/B4 configs checked, not benchmarked) | compiled vLLM `Qwen3DecoderLayer` with default backends |
 | `llama32_1b_decode_layer_bf16` | Llama-3.2-1B BF16 batch-1 decode, contexts 576 and 1088 (B2/B4 configs checked, not benchmarked) | compiled vLLM `LlamaDecoderLayer` with default backends |
 | `qwen3_30b_a3b_moe` | Qwen3-30B-A3B BF16 MoE block (RMSNorm, router, top-8 experts, residual), batch 1 | vLLM's compiled RMSNorm + `Qwen3MoeSparseMoeBlock` with default backend selection (its residual add is fused into the next layer) |
-| `flash_mla` | DeepSeek-V3 MLA decode, one request, 16 heads (TP8), context 1024 (checked up to 64K); shipped Triton preset | FlashInfer TRT-LLM-gen MLA decode, as vLLM's decode CUDA graph calls it (`max_seq_len` = `max_model_len`) |
-| `flash_mla_cute` | Same decode on B200: one query token, a contiguous (1, 1024) int32 block table, 16-byte aligned query and KV pointers, int32 indexing (at most 2³¹ − 1 KV elements), and compiler support for CUDA cooperative groups. Materialize lazy negative views first. | Shipped Helion Triton preset and FlashInfer TRT-LLM-gen, measured with the same graph timer |
+| `flash_mla` | DeepSeek-V3 MLA decode, one request, 16 heads (TP8), context 1024 (checked up to 64K); shipped Triton preset | FlashInfer’s default MLA decode dispatcher with vLLM’s CUDA-graph capacity (`max_seq_len` = `max_model_len`) |
+| `flash_mla_cute` | Same decode on B200 (1,024 tokens) and GB300 (1,024 and 4,096 tokens with one shared config). One query token, a contiguous (1, 1,024) int32 block table, 16-byte aligned query and KV pointers, int32 indexing (at most 2³¹ − 1 KV elements), and compiler support for CUDA cooperative groups. Materialize lazy negative views first. | Fixed Helion Triton preset for each GPU and FlashInfer’s `trtllm_batch_decode_with_kv_cache_mla` with default backend selection, measured with the same graph timer |
 | `deepseek_v3_moe_nvfp4_tp` | DeepSeek-V3 NVFP4 MoE batch-1 decode at TP4, fused all-reduce + residual + RMSNorm | vLLM's router kernel + FlashInfer MoE (PDL) + FlashInfer fused all-reduce/RMSNorm |
 | `gpt_oss_decode_layer` | GPT-OSS-120B MXFP4 batch-1 decode layer, positions 1000 and 4000, sliding-window and full attention | FP32 PyTorch reference (check); timed alone (it replaces SGLang's per-layer launches) |
 | `gpt_oss_verify_layer` | GPT-OSS-120B EAGLE3 verify layer, 4 tokens, positions 400 and 4000, sliding-window and full attention | FP32 PyTorch reference (check); timed alone |
@@ -157,7 +161,17 @@ there rather than replacing the discovery file.
 | `gemma4_a4b_moe` | Gemma 4 26B-A4B BF16 batch-1 MoE | vLLM Gemma 4 router + fused MoE with default backend selection |
 | `gemma4_a4b_moe_cute` | Gemma 4 26B-A4B, batch one, three routes on a 148-SM B200 | Shipped Helion Triton preset, using the same inputs and cold-L2 CUDA graph timer |
 
-The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200`. The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
+The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200` (or `gb300` on a GB300; no GB300 benchmark job runs it yet). The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
+
+Importing the Triton or B200 entry leaves the GB300 structural policy unselected.
+An explicit lookup of `flash_mla_cute_gb300` constructs its fixed kernel and
+checks the recorded policy against the current settings.
+
+On GB300 the shared CuTe preset writes single-page split products directly
+and parallelizes the merge. The length and physical page IDs remain device
+inputs. Its Triton comparator uses the independent GB300 full-search winner
+from the 4,096-token fixture at both lengths. The benchmark compiles each
+fixed config explicitly before capturing its graph.
 
 Most kernels additionally benchmark against `torch.compile` of the listed
 PyTorch baseline (a speedup-comparison baseline only -- correctness is checked

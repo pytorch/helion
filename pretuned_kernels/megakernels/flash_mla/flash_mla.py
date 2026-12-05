@@ -1,5 +1,5 @@
 # pyrefly: ignore-errors
-"""DeepSeek-V3 MLA decode megakernel (one request), pretuned for NVIDIA B200.
+"""DeepSeek-V3 MLA decode for one request on NVIDIA B200 and GB300.
 
 TP8 shapes: 16 heads, one query token (16 query rows), kv_lora 512 + rope 64,
 BF16 paged KV (64-token pages), FP32 softmax / accumulation / LSE.  The kernel
@@ -17,20 +17,22 @@ in one dynamic cross-loop launch:
   compiled kernel (dynamic shapes, no host-side bucketing);
 * log-sum-exp combine of the live splits into the BF16 output.
 
-The default Triton preset targets short decode contexts. Its column slices
-repeat QK^T at long contexts. The optional ``flash_mla_cute`` entry targets
-one query on SM100 with 16-byte aligned query and KV pointers and matching
-NVRTC and CUDA cooperative-groups headers for SM100. Each preset
-runs in one launch, without programmatic dependent launch. The benchmark
-compares with FlashInfer TRT-LLM-gen as vLLM calls it in its decode graph
-(see MAX_MODEL_LEN).
+The default Triton entry uses its B200 short-decode preset. The CuTe
+benchmark selects a B200 or GB300 preset for one query with 16-byte
+aligned query and KV pointers and matching cooperative-groups headers.
+On GB300 it uses one fixed configuration at both context lengths and
+compares with the cold-tuned Triton schedule. Each preset runs in one
+launch. The FlashInfer reference uses its default backend selection and
+the production maximum sequence length (see MAX_MODEL_LEN).
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING
 
 import torch
@@ -49,8 +51,7 @@ ROPE_DIM = 64
 QK_DIM = KV_LORA_RANK + ROPE_DIM
 CACHE_BLOCK_SIZE = 64
 MLA_SCALE = QK_DIM**-0.5
-# The benchmarked decode context; the correctness check also covers longer
-# contexts (one compiled kernel serves every length up to MAX_CONTEXT).
+# The default benchmark context. One kernel serves device lengths up to MAX_CONTEXT.
 CONTEXTS = (1024,)
 CHECK_CONTEXTS = (1, 63, 1024, 4096, 16384, 65536)
 MAX_CONTEXT = 65536
@@ -174,28 +175,31 @@ def flash_mla(
     return output.view(1, query_len, num_heads, value_dim)
 
 
-def _cute_grid_available() -> bool:
+def _cute_grid_available(capability: tuple[int, int] = (10, 0)) -> bool:
     # Load this CuTe-only prerequisite when the opt-in preset is requested.
     from helion._compiler.cute.cooperative_grid_ptx import GridCompilerUnavailable
     from helion._compiler.cute.cooperative_grid_ptx import grid_sync_asm
 
     try:
-        return grid_sync_asm((10, 0)) is not None
+        return grid_sync_asm(capability) is not None
     except GridCompilerUnavailable:
         return False
 
 
-def _cute_key(
+def _cute_key_for(
+    capability: tuple[int, int],
+    get_kernel: Callable[[], helion.Kernel],
     query: torch.Tensor,
     kv_cache: torch.Tensor,
     block_tables: torch.Tensor,
     seq_lens: torch.Tensor,
     scale: float,
 ) -> int:
-    """The one-query B200 preset keeps sequence lengths and page IDs on device."""
+    """The one-query preset key for one Blackwell capability: the preset
+    keeps sequence lengths and page IDs on device."""
     if (
         query.device.type != "cuda"
-        or torch.cuda.get_device_capability(query.device) != (10, 0)
+        or torch.cuda.get_device_capability(query.device) != capability
         or query.shape != (1, 1, NUM_HEADS, QK_DIM)
         or query.dtype != torch.bfloat16
         or kv_cache.ndim != 4
@@ -212,7 +216,8 @@ def _cute_key(
         )
     ):
         raise ValueError(
-            "flash_mla_cute requires SM100 and the single-query BF16 decode layout"
+            f"flash_mla_cute requires SM{capability[0]}{capability[1]} and the "
+            "single-query BF16 decode layout"
         )
     # The compiled kernel reads the physical storage of all four operands.
     # A lazy negative view shares that storage but has different logical values.
@@ -220,7 +225,7 @@ def _cute_key(
     # indexing widens that range when any input exceeds the int32 limit.
     if kv_cache.numel() > torch.iinfo(
         torch.int32
-    ).max or flash_mla_cute.settings.index_dtype not in (None, torch.int32):
+    ).max or get_kernel().settings.index_dtype not in (None, torch.int32):
         raise ValueError(
             "flash_mla_cute requires int32 indexing and a KV pool with at most "
             "2**31 - 1 elements; use flash_mla for wider indexing"
@@ -238,12 +243,38 @@ def _cute_key(
             raise ValueError(
                 "flash_mla_cute requires 16-byte aligned query and KV pointers"
             )
-    if not _cute_grid_available():
+    if not _cute_grid_available(capability):
         raise RuntimeError(
             "flash_mla_cute requires matching NVRTC and CUDA cooperative-groups headers "
-            "for SM100; use flash_mla for the Triton preset"
+            f"for SM{capability[0]}{capability[1]}; use flash_mla for the Triton preset"
         )
     return int(has_fake_operand)
+
+
+def _cute_key(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+) -> int:
+    """The one-query B200 preset's key."""
+    return _cute_key_for(
+        (10, 0), lambda: flash_mla_cute, query, kv_cache, block_tables, seq_lens, scale
+    )
+
+
+def _cute_key_gb300(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+) -> int:
+    """The one-query GB300 preset's key."""
+    return _cute_key_for(
+        (10, 3), _gb300_preset, query, kv_cache, block_tables, seq_lens, scale
+    )
 
 
 # B200, one query / 16 heads: stage eight aligned Q/K panels, then combine
@@ -264,6 +295,156 @@ flash_mla_cute = helion.kernel(
         cute_in_kernel_grid_init=True,
     ),
     key=_cute_key,
+)
+
+
+# One ordinary full search minimized the worst latency relative to the fixed
+# GB300 Triton reference across two values of the device length. Keep the
+# structural policy with its knobs so every binding uses the measured code.
+_GB300_CUTE_CONFIG = helion.CuteStructuralConfig.from_dict(
+    {
+        "config": {
+            "block_sizes": [16, 1, 256, 2, 32],
+            "cross_loop_pipeline": "barrier",
+            "cute_collective_compute": "warp",
+            "cute_collective_copy": "async",
+            "cute_collective_epilogue": "scalar",
+            "cute_collective_mma": False,
+            "cute_collective_native_seeded": False,
+            "cute_collective_operand_packets": False,
+            "cute_collective_recipe": "scalar",
+            "cute_collective_stages": 2,
+            "cute_collective_tmem_a": False,
+            "cute_collective_tmem_seed": False,
+            "cute_compiler_pipeline": "opt2",
+            "cute_fragment_half_mma": True,
+            "cute_gathered_mma_n": 256,
+            "cute_gathered_mma_stages": 3,
+            "cute_gathered_page_direct_store": True,
+            "cute_gathered_page_pipeline": True,
+            "cute_gathered_page_stages": 8,
+            "cute_in_kernel_grid_init": True,
+            "cute_lane_layouts": [
+                "blocked",
+                "blocked",
+                "blocked",
+                "blocked",
+                "blocked",
+                "strided",
+                "blocked",
+                "blocked",
+            ],
+            "cute_min_blocks_per_mp": 0,
+            "cute_parallel_split_merge": True,
+            "cute_pdl": False,
+            "cute_reduction_reloads": ["auto", "auto"],
+            "cute_register_chain": False,
+            "cute_scalar_load_hints": True,
+            "cute_store_policy": "default",
+            "cute_vector_widths": [8, 16, 1, 1, 1, 1, 1, 4],
+            "cute_wide_packet_hints": True,
+            "load_eviction_policies": [
+                "l2_last",
+                "l2_last",
+                "l2_last",
+                "l2_last",
+                "",
+                "l2_last",
+                "l2_last",
+                "l2_last",
+                "l2_last",
+            ],
+            "loop_orders": [[1, 0], [1, 0]],
+            "num_threads": [1, 1, 128, 1, 1, 1, 1],
+            "pid_type": "persistent_interleaved",
+        },
+        "policy": {
+            "schema": "helion.cute.structural_policy",
+            "settings": {
+                "cute_flatten_nested_reductions": True,
+                "cute_full_slice_matmul_tiling": True,
+                "cute_materialize_transformed_operands": True,
+                "cute_region_fission": True,
+                "cute_segmented_matmul_tiling": True,
+            },
+            "version": 1,
+        },
+        "schema": "helion.cute.structural_config",
+        "version": 1,
+    }
+)
+_GB300_CUTE_CONTEXTS = (1024, 4096)
+
+
+@functools.cache
+def _gb300_preset() -> helion.Kernel:
+    # Applying a recorded structural policy can reject the caller's settings.
+    # Only an explicit SM103 selection should apply this device's policy.
+    return helion.kernel(
+        flash_mla.fn,
+        backend="cute",
+        static_shapes=False,
+        fast_math=False,
+        triton_do_not_specialize=False,
+        config=_GB300_CUTE_CONFIG,
+        key=_cute_key_gb300,
+    )
+
+
+def __getattr__(name: str) -> helion.Kernel:
+    if name == "flash_mla_cute_gb300":
+        return _gb300_preset()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), "flash_mla_cute_gb300"})
+
+
+# Independent GB300 full-search Triton winner, checked at both device lengths.
+_GB300_TRITON_CONFIG = helion.Config.from_dict(
+    {
+        "atomic_indexing": [],
+        "block_sizes": [256, 64, 256, 2, 32],
+        "cross_loop_pipeline": "dynamic",
+        "host_tensor_descriptors": False,
+        "indexing": [
+            "pointer",
+            "tensor_descriptor",
+            "pointer",
+            "pointer",
+            "pointer",
+            "pointer",
+            "pointer",
+            "tensor_descriptor",
+            "pointer",
+            "pointer",
+            "tensor_descriptor",
+            "pointer",
+        ],
+        "l2_groupings": [4, 1],
+        "load_eviction_policies": [
+            "last",
+            "last",
+            "",
+            "last",
+            "first",
+            "last",
+            "last",
+            "last",
+            "",
+        ],
+        "loop_orders": [[1, 0], [1, 0]],
+        "num_sm_multiplier": 4,
+        "num_stages": 4,
+        "num_warps": 2,
+        "pid_type": "persistent_blocked",
+        "range_flattens": [False, True, True, False, False],
+        "range_multi_buffers": [True, False, False, False, None],
+        "range_num_stages": [0, 0, 2, 1, 4],
+        "range_unroll_factors": [2, 0, 1, 1, 0],
+        "range_warp_specializes": [None, None, False, None, True],
+    }
 )
 
 
@@ -332,8 +513,7 @@ _FLASHINFER_WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
 def has_flashinfer() -> bool:
-    """Whether FlashInfer's trtllm-gen MLA decode (the vLLM/SGLang B200 backend) is
-    importable."""
+    """Whether the public FlashInfer MLA decode dispatcher is available."""
     try:
         from flashinfer.decode import (  # noqa: F401
             trtllm_batch_decode_with_kv_cache_mla,
@@ -356,7 +536,7 @@ def _require_sm100() -> None:
 def _make_flashinfer_call(
     tensors: dict[str, torch.Tensor], enable_pdl: bool | None = None
 ) -> Callable[[], torch.Tensor]:
-    """The production B200 MLA decode of vLLM and SGLang: FlashInfer trtllm-gen,
+    """Use the FlashInfer MLA dispatcher with its default backend selection,
     called as vLLM's decode CUDA graph calls it (max_seq_len and block-table width
     from MAX_MODEL_LEN).  ``enable_pdl=None`` keeps FlashInfer's default
     (programmatic dependent launch on sm90+, as both frameworks ship)."""
@@ -417,22 +597,65 @@ def correctness_check() -> None:
             )
 
 
+def _fixed_benchmark_call(
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    config: helion.Config | helion.CuteStructuralConfig,
+) -> Callable[[], torch.Tensor]:
+    """Compile exactly the declared benchmark config, even during a forced search."""
+    program = kernel.bind(args).compile_config(config)
+    return lambda: program(*args)
+
+
 @torch.inference_mode()
 def main(verbose: bool = True, *, include_cute: bool = False) -> dict:
-    """Compare captured graphs; request CuTe to also time the shipped Triton preset."""
-    _require_sm100()
+    """Compare captured graphs, using the device's fixed Triton control for CuTe."""
+    capability = (
+        torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+    )
+    if capability != (10, 0) and not (include_cute and capability == (10, 3)):
+        raise RuntimeError(
+            "The Triton benchmark requires SM100 and the CuTe benchmark also supports SM103"
+        )
     if not has_flashinfer():
         raise RuntimeError("FlashInfer is required for this comparison")
-    if include_cute and not _cute_grid_available():
+    if include_cute and not _cute_grid_available(capability):
         raise RuntimeError(
             "The CuTe benchmark requires NVRTC and matching cooperative-groups headers"
         )
 
-    import sys
+    from pretuned_kernels._bench import capture_cuda_graph
+    from pretuned_kernels._bench import run_sweep
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from _bench import capture_cuda_graph
-    from _bench import run_sweep
+    contexts: tuple[int, ...] = CONTEXTS
+    triton_label = "helion_triton"
+    controls = None
+    if include_cute:
+        cute_config: helion.CuteStructuralConfig | helion.Config
+        if capability == (10, 3):
+            contexts = _GB300_CUTE_CONTEXTS
+            cute_kernel = _gb300_preset()
+            cute_config = _GB300_CUTE_CONFIG
+            triton_config = _GB300_TRITON_CONFIG
+            triton_label = "helion_triton_gb300"
+        else:
+            from pretuned_kernels.megakernels.flash_mla import (
+                _helion_aot_flash_mla_cuda_sm100 as b200,
+            )
+
+            cute_kernel = flash_mla_cute
+            (cute_config,) = cute_kernel.configs
+            triton_config = helion.Config.from_dict(b200.CONFIG)
+        triton_kernel = helion.kernel(
+            flash_mla.fn,
+            backend="triton",
+            static_shapes=False,
+            triton_do_not_specialize=False,
+            fast_math=False,
+            force_autotune=False,
+            config=triton_config,
+        )
+        controls = (triton_kernel, triton_config, cute_kernel, cute_config)
 
     # CUDA graphs store raw addresses, not ownership of captured Python
     # tensors. Keep the callable (including FlashInfer's private table,
@@ -460,17 +683,25 @@ def main(verbose: bool = True, *, include_cute: bool = False) -> dict:
         tensors = _make_inputs(context, seed=context)
         args = _kernel_args(tensors)
         expected = reference(tensors).float()
-        triton = capture(lambda: flash_mla(*args), expected)
+        cute_call = None
+        if controls is None:
+            triton = capture(lambda: flash_mla(*args), expected)
+        else:
+            native, native_config, cute, preset = controls
+            triton = capture(
+                _fixed_benchmark_call(native, args, native_config), expected
+            )
+            cute_call = _fixed_benchmark_call(cute, args, preset)
         baseline = capture(_make_flashinfer_call(tensors), expected)
-        baselines = [("flashinfer_trtllm_gen", baseline)]
+        baselines = [("flashinfer_mla_auto", baseline)]
         selected = triton
-        if include_cute:
-            selected = capture(lambda: flash_mla_cute(*args), expected)
-            baselines.insert(0, ("helion_triton", triton))
+        if cute_call is not None:
+            selected = capture(cute_call, expected)
+            baselines.insert(0, (triton_label, triton))
         return selected, baselines, f"{context:>8d}"
 
     result = run_sweep(
-        CONTEXTS,
+        contexts,
         make_calls,
         use_cudagraph=False,
         pre_captured_cudagraph=True,
@@ -483,10 +714,14 @@ def main(verbose: bool = True, *, include_cute: bool = False) -> dict:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        # Direct execution puts this kernel's directory on Python's import
+        # path. The benchmark helpers and sibling presets live in the checkout.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--cute",
         action="store_true",
-        help="compare CuTe, shipped Triton and FlashInfer",
+        help="compare the device-specific CuTe and Triton presets with FlashInfer",
     )
     main(include_cute=parser.parse_args().cute)
