@@ -1935,6 +1935,10 @@ class ConfigSpec:
         self.cute_fragment_half_mma_search_enabled = False
         # Validated lane carrier of an ordinary-barrier gathered phase pair.
         self.cute_gathered_phase_carriers: tuple[dict[str, object], ...] = ()
+        # Row, column and split block IDs, output extents and static split capacity.
+        self.cute_parallel_split_merge_axes: (
+            tuple[int, int, int, int, int, int] | None
+        ) = None
         self.cute_gathered_page_value_bid: int | None = None
         self.cute_gathered_phase_search_lanes: frozenset[tuple[int, ...]] = frozenset()
         self.cute_fp32_dot_seed_worthy = False

@@ -11,6 +11,10 @@ from . import _gathered_panel_runtime as panel
 from . import gathered_panel_layout as panels
 from ._flash_row_mma_runtime import mma_bf16
 from ._flash_row_mma_runtime import pack_bf16x2
+from ._split_weighted_merge_runtime import (
+    parallel_split_weighted_merge as parallel_split_weighted_merge,
+)
+from .device.ptx import stg_v2_f32
 from .reduce_helpers import _cute_nan_max
 from .reduce_helpers import _warp_reduce_max
 from .reduce_helpers import _warp_reduce_sum
@@ -63,17 +67,37 @@ def _zero_pair(
 
 
 @cute.jit
+def _store_normalized_pair(
+    address: cute.Numeric,
+    a: cute.Numeric,
+    b: cute.Numeric,
+    denominator: cute.Numeric,
+    fast_math: cutlass.Constexpr,
+) -> None:
+    empty = denominator == cutlass.Float32(0)
+    safe = cutlass.Float32(1) if empty else denominator
+    if cutlass.const_expr(fast_math):
+        a = cute.math.div(a, safe, approx=True, ftz=True)
+        b = cute.math.div(b, safe, approx=True, ftz=True)
+    else:
+        a, b = a / safe, b / safe
+    stg_v2_f32(
+        address, cutlass.Float32(0) if empty else a, cutlass.Float32(0) if empty else b
+    )
+
+
+@cute.jit
 def gathered_softmax_page(
     q: cute.Tensor,
     keys: cute.Tensor,
     vals: cute.Tensor,
     limit: cute.Tensor,
-    prev_m: cute.Tensor,
-    prev_l: cute.Tensor,
-    prev_a: cute.Tensor,
+    prev_m: cute.Tensor | None,
+    prev_l: cute.Tensor | None,
+    prev_a: cute.Tensor | None,
     out_m: cute.Tensor,
     out_l: cute.Tensor,
-    out_a: cute.Tensor,
+    out_a: cute.Tensor | None,
     probs: cute.Tensor,
     scratch: cute.Tensor,
     tid: cute.Numeric,
@@ -105,6 +129,8 @@ def gathered_softmax_page(
     panel_storage: cute.Tensor | None = None,
     panel_stages: cutlass.Constexpr = 2,
     fast_math: cutlass.Constexpr = False,
+    direct_out: cute.Tensor | None = None,
+    direct_split: cute.Numeric | int = 0,
 ) -> None:
     warp = tid // 32
     lane = tid % 32
@@ -228,7 +254,10 @@ def gathered_softmax_page(
         cute.arch.sync_threads()
         if tid < 16:
             h = 16 * group + tid
-            incoming_max = cutlass.Float32(prev_m[h])
+            incoming_max = cutlass.Float32(float("-inf"))
+            if cutlass.const_expr(direct_out is None):
+                assert prev_m is not None
+                incoming_max = cutlass.Float32(prev_m[h])
             mm = incoming_max
             for w in cutlass.range_constexpr(W):
                 mm = _cute_nan_max(mm, cutlass.Float32(scratch[16 * w + tid]))
@@ -276,27 +305,50 @@ def gathered_softmax_page(
             for w in cutlass.range_constexpr(W):
                 total = total + scratch[16 * w + tid]
             h = group * 16 + tid
+            incoming_sum = cutlass.Float32(0)
+            if cutlass.const_expr(direct_out is None):
+                assert prev_l is not None
+                incoming_sum = cutlass.Float32(prev_l[h])
             out_l[h] = (
-                cutlass.Float32(prev_l[h])
-                * cutlass.Float32(scratch[16 * (W + 1) + tid])
-                + total
+                incoming_sum * cutlass.Float32(scratch[16 * (W + 1) + tid]) + total
             )
         if cutlass.const_expr(panel_storage is not None):
             cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
+        direct = None
+        if cutlass.const_expr(direct_out is not None):
+            assert direct_out is not None and panel_storage is not None
+            strides = cast(
+                "tuple[cute.Numeric | int, ...]",
+                cast("cute.Layout", direct_out.layout).stride,
+            )
+            base = cutlass.Int64(cast("cute.Pointer", direct_out.iterator).toint())
+            split = cutlass.Int64(direct_split) * cutlass.Int64(strides[0])
+            row = cutlass.Int64(strides[1])
+            direct = (
+                base + (split + cutlass.Int64(h0) * row + cutlass.Int64(dim0)) * 4,
+                base + (split + cutlass.Int64(h1) * row + cutlass.Int64(dim0)) * 4,
+                cutlass.Float32(out_l[h0]),
+                cutlass.Float32(out_l[h1]),
+            )
         alpha0 = cutlass.Float32(scratch[16 * (W + 1) + g])
         alpha1 = cutlass.Float32(scratch[16 * (W + 1) + g + 8])
         for nc in cutlass.range_constexpr(D // (8 * W)):
             base = 8 * (nc * W + warp)
             col = base + 2 * t
-            c0, c1 = (
-                prev_a[h0 * A_IN + col] * alpha0,
-                prev_a[h0 * A_IN + col + 1] * alpha0,
-            )
-            c2, c3 = (
-                prev_a[h1 * A_IN + col] * alpha1,
-                prev_a[h1 * A_IN + col + 1] * alpha1,
-            )
+            if cutlass.const_expr(direct_out is not None):
+                c0, c1 = cutlass.Float32(0), cutlass.Float32(0)
+                c2, c3 = cutlass.Float32(0), cutlass.Float32(0)
+            else:
+                assert prev_a is not None
+                c0, c1 = (
+                    prev_a[h0 * A_IN + col] * alpha0,
+                    prev_a[h0 * A_IN + col + 1] * alpha0,
+                )
+                c2, c3 = (
+                    prev_a[h1 * A_IN + col] * alpha1,
+                    prev_a[h1 * A_IN + col + 1] * alpha1,
+                )
             if cutlass.const_expr(panel_storage is not None):
                 steps_per_panel = panels.VALUE_PANEL // (8 * W)
                 c0, c1, c2, c3 = panel.probability_value(
@@ -325,8 +377,19 @@ def gathered_softmax_page(
                         vals.iterator, basev + (k + 8) * v_row, v_row, valid_col
                     )
                     c0, c1, c2, c3 = mma_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3)
-            out_a[h0 * A_OUT + col], out_a[h0 * A_OUT + col + 1] = c0, c1
-            out_a[h1 * A_OUT + col], out_a[h1 * A_OUT + col + 1] = c2, c3
+            if cutlass.const_expr(direct is not None):
+                assert direct is not None
+                first, second, den0, den1 = direct
+                _store_normalized_pair(
+                    first + cutlass.Int64(col) * 4, c0, c1, den0, fast_math
+                )
+                _store_normalized_pair(
+                    second + cutlass.Int64(col) * 4, c2, c3, den1, fast_math
+                )
+            else:
+                assert out_a is not None
+                out_a[h0 * A_OUT + col], out_a[h0 * A_OUT + col + 1] = c0, c1
+                out_a[h1 * A_OUT + col], out_a[h1 * A_OUT + col + 1] = c2, c3
         # All users of P and the row scratch must finish before another
         # iteration/row group can recycle either allocation.
         cute.arch.sync_threads()

@@ -1808,6 +1808,8 @@ def _half_mma_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     from ..computed_fragment import computed_fragment_supported
     from .heuristics.cute_gathered_bf16_mma import gathered_phase_carrier
     from .heuristics.cute_gathered_bf16_mma import streaming_phase_carriers
+    from .split_merge import split_merge_axes
+    from .split_merge import split_merge_carriers
 
     roots = {
         region.root
@@ -1821,7 +1823,10 @@ def _half_mma_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
         carrier = gathered_phase_carrier(env, ir, region)
         if carrier is not None:
             roots.add(ir.root_ids[0])
-            carriers = (carrier, *streaming_phase_carriers(env, ir, carrier, region))
+            streaming = streaming_phase_carriers(env, ir, carrier, region)
+            axes = split_merge_axes(env, ir) if streaming else None
+            parallel = split_merge_carriers(env, ir, streaming, axes) if axes else []
+            carriers = (carrier, *streaming, *parallel)
             return RootFacts(
                 frozenset(roots),
                 (
@@ -1830,6 +1835,7 @@ def _half_mma_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
                         frozenset(tuple(c.num_threads) for c in carriers),
                     ),
                     ("cute_gathered_phase_carriers", tuple(c.config for c in carriers)),
+                    ("cute_parallel_split_merge_axes", axes if parallel else None),
                     (
                         "cute_gathered_page_value_bid",
                         ir.grid_block_ids[0][1]
