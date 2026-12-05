@@ -42,6 +42,36 @@ are pointer steps from the first one.  A narrower tier aligns the first lane
 to its own packet only, so where the whole-loop alignment is not proven each
 of its packets takes the offset the scalar code computes for the packet's
 first lane.
+
+Device pointers (``cute_pointer_packets``).  A stack tensor
+(``hl.stacktensor_like``) is accessed through an address the kernel read on
+the device: ``cute.make_ptr(T, cutlass.Int64(address), gmem) + offset``.
+Nothing about that address is known when the kernel is compiled, so with the
+knob on every fact a tensor root has a proof for is a guard of the fast arm
+instead: the address is a multiple of the packet's bytes, and the fragment
+of every store is apart from the fragment of every other access whose
+tensors are not proven disjoint (two fragments that do not overlap read and
+write the same bytes in packets as lane by lane).  The second guard is
+dropped where the first already decides it: two fragments that are each one
+packet of the same size on its own boundary are the same bytes or apart,
+and the same bytes are safe unless a store precedes the load of them
+(``_fragments_coincide_or_apart``).  A fragment that fails a guard runs the
+scalar loop, so a row at an odd address, or one that overlaps its
+destination by part of a fragment, is copied as before.  A load of unsigned
+words stays scalar: the DSL reads through a pointer to an unsigned integer
+as the signed integer of its width, which the lanes of a packet are not.
+A loop with a device pointer takes neither of two forms that a loop of
+tensors has.  A load of one address for every lane, which has no packet and
+would keep its place in the loop, keeps such a loop scalar; and no load of
+it takes a packet under a mask of its own: every mask is a guard of the
+fast arm, in front of every pointer the arm evaluates.
+The knob reaches this pass in a kernel with static shapes and
+``index_dtype=torch.int32`` only
+(``passes.pipeline._vectorize_affine_tile_lanes``): a device pointer's offset
+is of the index type, and the pass takes a pointer offset of the 32-bit one
+only (``_i32_offset``).  The condition is the kernel's index type as it is
+bound, not the type of the offsets: a narrower index type, which the backend
+widens to 32 bits in generated code, does not get the knob.
 """
 
 from __future__ import annotations
@@ -67,6 +97,7 @@ from .cache_policy_loads import LOAD_POLICY_KEYWORDS
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_packet_policy
+from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .lane_invariant_division import LaunchExtents
 from .lane_invariant_division import uniform_load_predicates
 from .memory_ops import tensor_proven_base_alignment
@@ -289,6 +320,32 @@ def _store_list_append(node: ast.AST) -> bool:
     )
 
 
+def _device_pointer_call(node: ast.AST) -> ast.Call | None:
+    """``cute.make_ptr(cutlass.T, cutlass.Int64(address), cute.AddressSpace.gmem)``:
+    the pointer the stack-tensor lowering builds from a device address
+    (``memory_ops._cute_stack_tensor_pointer_expr``), else ``None``."""
+    if (
+        isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cute.make_ptr"
+        and len(node.args) == 3
+        and not node.keywords
+        and ast.unparse(node.args[2]) == "cute.AddressSpace.gmem"
+        and isinstance(node.args[1], ast.Call)
+        and ast.unparse(node.args[1].func) == "cutlass.Int64"
+        and len(node.args[1].args) == 1
+        and not node.args[1].keywords
+    ):
+        return node
+    return None
+
+
+def _device_pointer_root(node: ast.AST) -> ast.Call | None:
+    """The device pointer a pointer expression offsets (``pointer + offset``)."""
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    return _device_pointer_call(node)
+
+
 def _affine_loop_candidate(loop: ast.For) -> bool:
     return (
         isinstance(loop.target, ast.Name)
@@ -417,6 +474,38 @@ def _pure_boolean_guard(
     The caller must retain operand order and short-circuit evaluation.
     """
 
+    def address(value: ast.expr, *, of_tensor: bool) -> bool:
+        # ``pointer.toint()``: pointer arithmetic, no memory access.  The
+        # pointer is a device pointer plus scalar offsets, or (``of_tensor``)
+        # a tensor's iterator plus scalar offsets.
+        if not (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "toint"
+            and not value.args
+            and not value.keywords
+        ):
+            return False
+        pointer = value.func.value
+        while isinstance(pointer, ast.BinOp) and isinstance(pointer.op, ast.Add):
+            if not scalar(pointer.right):
+                return False
+            pointer = pointer.left
+        if (
+            isinstance(pointer, ast.Attribute)
+            and pointer.attr == "iterator"
+            and isinstance(pointer.value, ast.Name)
+        ):
+            return of_tensor
+        device = _device_pointer_call(pointer)
+        # The element type scales the offsets: a packet element type, never
+        # a call.
+        return (
+            device is not None
+            and ast.unparse(device.args[0]) in _DTYPE_INFO
+            and scalar(device.args[1])
+        )
+
     def scalar(value: ast.expr) -> bool:
         if isinstance(value, ast.Constant):
             return type(value.value) in (bool, int, float)
@@ -426,6 +515,16 @@ def _pure_boolean_guard(
             value.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)
         ):
             return scalar(value.operand)
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Sub):
+            # The distance of two fragments, which an overlap guard of the
+            # device pointers compares: one of them is at a device pointer,
+            # the other at one or at a tensor.  The distance of two tensors
+            # is no scalar here, as it was none before the device pointers.
+            sides = (value.left, value.right)
+            if all(address(side, of_tensor=True) for side in sides) and any(
+                address(side, of_tensor=False) for side in sides
+            ):
+                return True
         if isinstance(value, ast.BinOp) and isinstance(
             value.op,
             (
@@ -460,6 +559,13 @@ def _pure_boolean_guard(
                     and not value.keywords
                     and all(scalar(argument) for argument in value.args)
                 )
+            if address(value, of_tensor=False):
+                # A device address computed from another device pointer.
+                # The address of a tensor's iterator on its own is no scalar
+                # here: it was none before the device pointers, and a guard
+                # that holds one (the alignment check of a vector epilogue,
+                # ``out.iterator.toint() % 16 == 0``) keeps its grouping.
+                return True
             return (
                 ast.unparse(value.func) in _CASTS
                 and len(value.args) == 1
@@ -514,6 +620,15 @@ def _pure_boolean_guard(
         isinstance(node, ast.Call)
         and ast.unparse(node.func) in _COMPARISON_CALLS | {"cutlass.Boolean"}
         and scalar(node)
+    )
+
+
+def _pure_address(address: ast.expr) -> bool:
+    """Whether a device address is arithmetic on scalar values, by the bar
+    of ``_pure_boolean_guard``: no call but a cast and no memory read, so
+    that evaluating it in a guard and again behind it reads one value."""
+    return _pure_boolean_guard(
+        ast.Compare(left=address, ops=[ast.Eq()], comparators=[ast.Constant(value=0)])
     )
 
 
@@ -807,6 +922,7 @@ class _Vectorizer:
         store_tiers: bool = False,
         divided: Mapping[int, ast.For] | None = None,
         packet_policies: Mapping[str, CachePolicy | None] | None = None,
+        device_pointers: bool = False,
     ) -> None:
         self.store_tiers = store_tiers
         # ``CuteDeviceFunctionState.element_packet_policies``: the hint of a
@@ -816,6 +932,10 @@ class _Vectorizer:
         # vector loop whose lane quotients and remainders divide the lane
         # base, by the ``id`` of the loop, tried where the loop declines.
         self.divided = dict(divided or {})
+        # ``cute_pointer_packets``: packets through device pointers too, their
+        # alignment and their distance from the other accesses checked at run
+        # time (see the module docstring).
+        self.device_pointers = device_pointers
         self.strides = strides
         self.alignments = alignments
         self.dtypes = dtypes
@@ -1071,6 +1191,9 @@ class _Vectorizer:
             and isinstance(node.value, ast.Name)
         ):
             return []
+        if self.device_pointers and _device_pointer_call(node) is not None:
+            # The address itself is guarded where the site is emitted.
+            return []
         if (
             not isinstance(node, ast.BinOp)
             or not isinstance(node.op, ast.Add)
@@ -1278,12 +1401,39 @@ class _Vectorizer:
             sites = self.accesses(loop.body)
             if not sites:
                 return None
-            roots = [_single_tensor_iterator_root(site.pointer) for site in sites]
-            if any(root is None or root not in self.dtypes for root in roots):
+            tensors = [_single_tensor_iterator_root(site.pointer) for site in sites]
+            if not self.device_pointers and any(
+                tensor is None or tensor not in self.dtypes for tensor in tensors
+            ):
                 return None
             snapshots = self.snapshots(loop.body)
             if snapshots is None:
                 return None
+            # A site's root is the device pointer its pointer offsets, under
+            # ``cute_pointer_packets`` (``devices``; keyed by its text, which
+            # is no tensor's name), or else the tensor it offsets.  The
+            # device pointer is looked for first, by what the pointer's
+            # additions start from: a tensor that its address reads is no
+            # root of the site.
+            roots: list[str] = []
+            devices: dict[int, ast.Call] = {}
+            for index, (site, tensor) in enumerate(zip(sites, tensors, strict=True)):
+                device = (
+                    _device_pointer_root(
+                        _expand(site.pointer, snapshots[site.statement], lane)
+                    )
+                    if self.device_pointers
+                    else None
+                )
+                if device is not None:
+                    if ast.unparse(device.args[0]) not in _DTYPE_INFO:
+                        return None
+                    devices[index] = device
+                    roots.append(ast.unparse(device))
+                elif tensor is None or tensor not in self.dtypes:
+                    return None
+                else:
+                    roots.append(tensor)
             # Every store's tensor must be disjoint from every other access's
             # tensor, except another store into the same tensor whose
             # addresses provably never meet this one's for any pair of lanes
@@ -1292,20 +1442,35 @@ class _Vectorizer:
             # the loop in site order, so two sites that never alias may
             # reorder freely.  A narrower store tier takes the distance as
             # the Int32 offsets see it.
+            # A pair with a device pointer has no proof of either kind: the
+            # fast arm then checks that the two fragments are apart
+            # (``overlaps``), which is what the lane order needs here: a
+            # store's fragment that meets no other access's fragment writes
+            # no byte another lane of this loop reads or writes.  Two
+            # accesses through one device pointer stay scalar, as two through
+            # one tensor do.
+            overlaps: list[tuple[int, int]] = []
             for left, site in enumerate(sites):
                 if not site.store:
                     continue
                 for index, (other, root) in enumerate(zip(sites, roots, strict=True)):
                     if index == left or frozenset((roots[left], root)) in self.disjoint:
                         continue
-                    if not (
+                    if (
                         other.store
                         and root == roots[left]
                         and self._disjoint_store_pair(
                             site, other, snapshots, outer, lane, width, bool(tier)
                         )
                     ):
+                        continue
+                    if root == roots[left] or (
+                        left not in devices and index not in devices
+                    ):
                         return None
+                    pair = (min(left, index), max(left, index))
+                    if pair not in overlaps:
+                        overlaps.append(pair)
             writes = {
                 name
                 for statement in loop.body
@@ -1340,7 +1505,13 @@ class _Vectorizer:
                 )
                 > 1
             )
-            for site, root in zip(sites, roots, strict=True):
+            # The bytes each site accesses in this arm, for the overlap
+            # guards: the pointer and the size of each contiguous piece.
+            fragments: dict[int, list[tuple[str, int]]] = {}
+            # The bytes of a site whose fragment is one packet on its own
+            # boundary (``_fragments_coincide_or_apart``).
+            whole: dict[int, int] = {}
+            for position, (site, root) in enumerate(zip(sites, roots, strict=True)):
                 assert root is not None
                 if (
                     not site.store
@@ -1354,17 +1525,42 @@ class _Vectorizer:
                     # is, under its own predicate, and the lanes' copies of
                     # it read one element.  The stores, which move after
                     # the loop, write no tensor it reads (checked above).
+                    if devices:
+                        # Not in a loop with a device pointer.  The load
+                        # that stays is kept apart from the stores by a
+                        # proof about the one tensor its pointer names,
+                        # which says nothing of an address read on the
+                        # device or of what else the pointer reads, and the
+                        # fast arm checks the bytes of packets, of which
+                        # this load has none.  Such a loop keeps its
+                        # element accesses.
+                        raise _Decline
                     continue
-                dtype = self.dtypes[root]
+                device = devices.get(position)
+                dtype = (
+                    self.dtypes[root] if device is None else ast.unparse(device.args[0])
+                )
                 info = _DTYPE_INFO.get(dtype)
                 if info is None:
+                    raise _Decline
+                if (
+                    device is not None
+                    and not site.store
+                    and dtype in CUTLASS_UNSIGNED_DTYPE_NAMES
+                ):
+                    # The DSL reads through a pointer to an unsigned integer
+                    # as the signed integer of its width, and the lanes of a
+                    # packet have the element's type: a word with its high
+                    # bit set would be one value in a packet and another in
+                    # the scalar loop.  The load stays scalar.
                     raise _Decline
                 carrier, itemsize, helper = info
                 memory_width = self.memory_width(width, itemsize)
                 if (
                     memory_width * itemsize > 16
                     or width % memory_width
-                    or self.alignments.get(root, 1) % (memory_width * itemsize)
+                    or device is None
+                    and self.alignments.get(root, 1) % (memory_width * itemsize)
                 ):
                     raise _Decline
                 local = snapshots[site.statement]
@@ -1379,18 +1575,47 @@ class _Vectorizer:
                 splittable = False
                 if site.store:
                     tiers = self._tiers(width, memory_width)
-                    index = self._store_tier(
-                        tiers,
-                        tier,
-                        pointer,
-                        lane,
-                        writes,
-                        outer,
-                        multiples,
-                        int32_names,
+                    index = (
+                        # No tier proves a device address: every arm guards it.
+                        min(tier, len(tiers) - 1)
+                        if device is not None
+                        else self._store_tier(
+                            tiers,
+                            tier,
+                            pointer,
+                            lane,
+                            writes,
+                            outer,
+                            multiples,
+                            int32_names,
+                        )
                     )
                     aligned_width, memory_width = tiers[index]
                     splittable = index + 1 < len(tiers)
+                if device is not None:
+                    # The address is a value of the enclosing scope: one for
+                    # all lanes, and what the scalar loop dereferences.  The
+                    # guard and the fast arm each evaluate it, so it is
+                    # arithmetic on such values, with no call but a cast and
+                    # no memory read (``_pure_address``).
+                    address = device.args[1]
+                    if set(ReadWrites.from_ast(address).reads) & (
+                        writes | {lane}
+                    ) or not _pure_address(address):
+                        raise _Decline
+                    inactive_proven = False
+                    narrower_tier |= splittable
+                    alignment_guards.append(
+                        ast.Compare(
+                            left=ast.BinOp(
+                                left=_clone_expr(address),
+                                op=ast.Mod(),
+                                right=ast.Constant(value=memory_width * itemsize),
+                            ),
+                            ops=[ast.Eq()],
+                            comparators=[ast.Constant(value=0)],
+                        )
+                    )
                 site_prefix_guards = self.pointer_prefix_guards(
                     pointer.left, aligned_width, lane, writes, outer, int32_names
                 )
@@ -1446,6 +1671,11 @@ class _Vectorizer:
                 if (
                     predicate_loads
                     and not site.store
+                    # In a loop with a device pointer every mask stays
+                    # among the guards, which stand before every pointer
+                    # the fast arm evaluates: an address is evaluated
+                    # where its mask holds, as in the scalar loop.
+                    and not devices
                     and uniform
                     and site_guards
                     and aligned
@@ -1466,6 +1696,9 @@ class _Vectorizer:
                 base = ast.BinOp(
                     left=_clone_expr(pointer.left), op=ast.Add(), right=offset
                 )
+                fragments[position] = [(ast.unparse(base), width * itemsize)]
+                if memory_width == width:
+                    whole[position] = width * itemsize
                 if site.store:
                     values = self.fresh("_helion_affine_store")
                     before.append(
@@ -1504,6 +1737,10 @@ class _Vectorizer:
                     stepped = aligned_width == width or self.divisible(
                         offset, width, outer, multiples
                     )
+                    if not stepped:
+                        # Packets that are not pointer steps apart are
+                        # separate pieces of memory.
+                        fragments[position] = []
                     for start in range(0, width, memory_width):
                         selected = values
                         if memory_width != width:
@@ -1524,6 +1761,10 @@ class _Vectorizer:
                                         ast.Constant(value=start),
                                     ),
                                 )
+                            )
+                        if not stepped:
+                            fragments[position].append(
+                                (address, memory_width * itemsize)
                             )
                         after.extend(ast.parse(f"{helper}({address}, {selected})").body)
                 else:
@@ -1625,10 +1866,32 @@ class _Vectorizer:
             for mask in uniform_masks:
                 rewritten = self.specialize_mask(rewritten, mask, lane, True)
             fast = [*before, rewritten, *after]
+            # Two pieces of memory are apart when the first one starts at or
+            # past the end of the second or ends at or before its start; the
+            # accesses of a pair without a disjointness proof are apart when
+            # all their pieces are.
+            overlap_guards: list[ast.expr] = []
+            for first, second in overlaps:
+                if self._fragments_coincide_or_apart(
+                    sites[first], sites[second], whole.get(first), whole.get(second)
+                ):
+                    continue
+                for first_base, first_bytes in fragments[first]:
+                    for second_base, second_bytes in fragments[second]:
+                        distance = f"(({first_base}).toint() - ({second_base}).toint())"
+                        overlap_guards.append(
+                            ast.parse(
+                                f"{distance} >= {second_bytes}"
+                                f" or {distance} <= {-first_bytes}",
+                                mode="eval",
+                            ).body
+                        )
             # Both final offsets and pointer prefixes may contain arithmetic
             # protected by the original memory masks. Prove all lanes active
             # before evaluating either alignment check.
-            guard = _conjunction([*guards, *alignment_guards, *prefix_guards])
+            guard = _conjunction(
+                [*guards, *alignment_guards, *prefix_guards, *overlap_guards]
+            )
             if guard is not None and any(
                 _store_list_append(node) for node in ast.walk(original)
             ):
@@ -1647,6 +1910,32 @@ class _Vectorizer:
             return [ast.If(test=guard, body=fast, orelse=orelse)]
         except _Decline:
             return None
+
+    @staticmethod
+    def _fragments_coincide_or_apart(
+        first: _Access,
+        second: _Access,
+        first_bytes: int | None,
+        second_bytes: int | None,
+    ) -> bool:
+        """Whether two accesses of the fast arm need no overlap guard: each
+        moves its whole fragment as one packet on that packet's boundary
+        (``first_bytes``, ``second_bytes``; None for several packets or a
+        narrower tier) and the packets are the same size, so the two
+        fragments are the same bytes or apart, and where they are the same
+        the packets leave what the lanes leave.  Lane ``l`` of both accesses
+        is then one element, which no other lane of the two touches: two
+        stores flush in site order, the order each lane stores in, and a
+        load reads what the lanes read when no store of the pair precedes it
+        in the body (the packet is loaded before any store of the arm).  A
+        store before the load of the same bytes is what the lanes read back
+        and the packet does not, so that pair keeps its guard."""
+        if first_bytes is None or first_bytes != second_bytes:
+            return False
+        if first.store and second.store:
+            return True
+        store, load = (first, second) if first.store else (second, first)
+        return load.statement <= store.statement
 
     def _disjoint_store_pair(
         self,
@@ -1965,12 +2254,15 @@ def vectorize_affine_tile_lanes(
     integer_names: frozenset[str] = frozenset(),
     store_tiers: bool = False,
     launch: LaunchExtents | None = None,
+    device_pointers: bool = False,
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
     (see the module docstring).  ``launch``: the launch's proven extents,
     which bound the lane offsets ``uniform_load_predicates`` proves
-    nonnegative."""
+    nonnegative.  ``device_pointers`` (``cute_pointer_packets``): the
+    accesses through a device pointer take packets too, guarded at run time
+    (see the module docstring)."""
     from ..device_function import TensorArg
     from ..device_function import TensorPropertyArg
 
@@ -2104,6 +2396,7 @@ def vectorize_affine_tile_lanes(
             rename_groups=renames,
             launch=launch,
         ),
+        device_pointers=device_pointers,
     )
     result = vectorizer.body(body)
     _unsplit_chunked_lanes(result, originals)

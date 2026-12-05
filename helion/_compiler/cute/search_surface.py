@@ -409,6 +409,23 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     config_spec.cute_new_axis_stores = not config_spec.matmul_facts and new_axis_stores(
         device_ir
     )
+    # A load or store through a stack tensor (an address read on the device):
+    # its lanes take packets under ``cute_pointer_packets``, which the search
+    # sets on the configs it decodes.  Only with static shapes and
+    # ``index_dtype=torch.int32`` (the index type the kernel is bound with,
+    # ``env.index_dtype``; a 64-bit one has no site, and neither has a
+    # narrower one, which the backend widens to 32 bits in generated code):
+    # elsewhere the knob is read as off (``_vectorize_affine_tile_lanes``),
+    # so the configs and the code of such a kernel are the ones it had
+    # before the knob.
+    from .pointer_packets import has_device_pointer_accesses
+
+    config_spec.cute_pointer_packet_sites = (
+        env.settings.static_shapes
+        and env.index_dtype == torch.int32
+        and not config_spec.matmul_facts
+        and has_device_pointer_accesses(device_ir)
+    )
     # A device loop whose reductions over its own tile are all sums added to
     # a value it carries: combining the sums' threads once after the loop is
     # tunable (``cute_defer_tile_reduce``), not in a kernel with a matmul.

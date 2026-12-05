@@ -763,6 +763,17 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import vectorize_affine_tile_lanes
 
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
+    # ``cute_pointer_packets`` acts in a kernel with static shapes and
+    # ``index_dtype=torch.int32`` only (``register_search_surface`` offers
+    # it to no other): elsewhere the lanes of a stack tensor stay single
+    # elements whatever a config names.  The index type is the one the
+    # kernel is bound with (``env.index_dtype``): a narrower one, which the
+    # backend widens to 32 bits in generated code, does not get the knob.
+    device_pointers = (
+        s.ctx.config.cute_pointer_packets
+        and s.ctx.env.settings.static_shapes
+        and s.ctx.env.index_dtype == torch.int32
+    )
     if s.bounded_cache_request is not None:
         s.kernel_body = vectorize_affine_tile_lanes(
             s.kernel_body,
@@ -771,6 +782,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             private_fragments=s.private_fragments,
             store_tiers=store_tiers,
             launch=_launch_extents(s),
+            device_pointers=device_pointers,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -779,6 +791,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             s.ctx.constexpr_values,
             store_tiers=store_tiers,
             launch=_launch_extents(s),
+            device_pointers=device_pointers,
         )
 
 
