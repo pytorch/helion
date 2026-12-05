@@ -3088,6 +3088,41 @@ class TestTileDependency(TestCase):
             ),
         )
 
+    def test_a_clip_that_only_empties_a_point_bounds_the_source(self) -> None:
+        # [c // 2, Min(4, c // 2 + 1)) is empty for c >= 8 and [Max(0, c // 2
+        # - 4), c // 2 - 3) for c < 8: each is one point on the other values.
+        consumers = CoordinateDomain((1,), ((1, 16),))
+        producers = CoordinateDomain((4,), ((4, 4),))
+        c = coordinate_axis_symbol(1)
+        for begin, end, kept, point in (
+            (FloorDiv(c, 2), sympy.Min(4, FloorDiv(c, 2) + 1), (0, 8), FloorDiv(c, 2)),
+            (
+                sympy.Max(0, FloorDiv(c, 2) - 4),
+                FloorDiv(c, 2) - 3,
+                (8, 16),
+                FloorDiv(c, 2) - 4,
+            ),
+        ):
+            with self.subTest(begin=begin, end=end):
+                relation = CoordinateRelation(
+                    consumers,
+                    producers,
+                    (
+                        _CoordinateRelationPiece(
+                            ((1, 0, 16, 1),), ((4, begin, end, 1),)
+                        ),
+                    ),
+                )
+                self.assertEqual(
+                    relation.pieces,
+                    (
+                        _CoordinateRelationPiece(
+                            ((1, *kept, 1),), ((4, point, point + 1, 1),)
+                        ),
+                    ),
+                )
+                self.assertTrue(relation.is_single_valued())
+
     def test_fiber_counts_are_the_fiber_sizes(self) -> None:
         keys = CoordinateDomain.scalar(1, kind="event")
         items = CoordinateDomain.scalar(5, axis=1)
