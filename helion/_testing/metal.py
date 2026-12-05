@@ -378,6 +378,44 @@ def centered_column_sums(
     return rows, cols
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_scale_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Each row of x times w: with a block wider than its threads, a lane
+    loop whose loads and store move four lanes at a time
+    (``metal/lane_vectors.py``)."""
+    r, h = x.size()
+    out = torch.empty([r, h], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] * w[tile_c][None, :]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_scale_rows_into(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """lane_scale_rows converted to out's type, which may be an integer's."""
+    r, h = x.size()
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = (x[tile_r, tile_c] * w[tile_c][None, :]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """A row's sum of squares over its one tile, whose loads the store pass
+    reads back from the lane stash (``lane_reduction``)."""
+    r, h = x.size()
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(r):
+        for tile_c in hl.tile(h):
+            xf = x[tile_r, tile_c].to(torch.float32)
+            inv = torch.rsqrt(torch.sum(xf * xf, dim=-1) / h + 1e-5)
+            normed = (xf * inv[:, None]).to(x.dtype)
+            out[tile_r, tile_c] = (w[tile_c].to(torch.float32) * normed).to(x.dtype)
+    return out
+
+
 def no_mpp_lines() -> mock._patch[mock.MagicMock]:
     """A patch under which MPP plans keep row values in the Scalar layout,
     as for ops whose layout keeps none in registers (``metal/mpp_lines.py``):
