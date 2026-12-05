@@ -2325,7 +2325,7 @@ class DeviceFunction:
             changed |= dead_lane_loop_elimination(self.preamble, rename_groups)
             if self.pre_wait:
                 changed |= dead_assignment_elimination(
-                    self.pre_wait, self.dce_vars, 1, rw
+                    cast("list[ast.AST]", self.pre_wait), self.dce_vars, 1, rw
                 )
             if not changed:
                 break

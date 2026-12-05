@@ -806,8 +806,8 @@ class ForEachProgramID(ProgramIDs):
         if not self.pre_wait:
             return []
         if isinstance(self.pid_init, ast.Assign):
-            self.pid_init.value = expr_from_string(
-                self.past_pre_wait(typed_program_id(0))
+            self.pid_init.value = cast(
+                "ast.expr", expr_from_string(self.past_pre_wait(typed_program_id(0)))
             )
         pre = DeviceFunction.current().new_var("pre_wait_pid")
         count = self._case_sum(self.cases[: self.pre_wait], is_device=True)
