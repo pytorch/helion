@@ -63,6 +63,9 @@ from helion._compiler.cute.attention_plan import SLIDING_WINDOW_MASK_KIND
 from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_aux import flash_env
 
+# (renders only, under ``cpu_codegen``: the CuTe CPU lane runs these)
+pytestmark = pytest.mark.cpu_only
+
 GOLDEN = Path(__file__).parent / "data" / "cute_flash_render_golden.json"
 
 _SRC_COMMENT = re.compile(r"# src\[[^\]]*\]")
