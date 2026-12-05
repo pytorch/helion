@@ -823,6 +823,7 @@ def prepare_normalization(
         and state.search_enabled
         and not state.grouped_d_shift_supported
         and not state.grouped_guarded_d_shift_supported
+        and not state.grouped_placed_full_allocation_supported
         and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
         == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"

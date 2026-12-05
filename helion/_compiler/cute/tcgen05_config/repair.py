@@ -2197,13 +2197,22 @@ def _fix_grouped_mn_worklist_search_config(
     worklist's complete-N-cluster check and the persistent scheduler's grid
     of whole clusters), which cost such a search the candidate after its
     render. Explicit configs keep the strict refusals.
+
+    A worklist whose rows are placed through a table renders in the M,N
+    orientation alone (``grouped_row_placement``): a sample of it in N,M
+    crosses over here, and keeps the one output ring depth a placed store,
+    which has no ring, is seeded with.
     """
     if (
         not state.search_enabled
         or config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
         != TCGEN05_GROUPED_MODE_WORKLIST_NM
-        or config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
     ):
+        return
+    if state.grouped_row_placement:
+        config["tcgen05_grouped_worklist_orientation"] = "mn"
+        config["tcgen05_c_stages"] = 2
+    if config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn":
         return
     # Only N,M fuses two logical K tiles into one operand tile.
     config.pop(TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY, None)

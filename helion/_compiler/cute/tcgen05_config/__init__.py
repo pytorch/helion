@@ -306,6 +306,12 @@ class CuteTcgen05Config:
         # descriptors (full-allocation A). The bounded D shift itself stays
         # with the fresh-output proof above.
         self.grouped_guarded_d_shift_supported: bool = False
+        # The device worklist places its rows through a table
+        # (``grouped_row_placement``): only its M,N orientation renders.
+        self.grouped_row_placement: bool = False
+        # ... and the launch guard covers its destinations and tables, so its
+        # inputs may keep their immutable descriptors (full allocation A).
+        self.grouped_placed_full_allocation_supported: bool = False
         self.grouped_warp_mma_search_supported: bool = False
         self.grouped_balanced_workers_supported: bool = False
         self.grouped_retire_idle_supported: bool = False

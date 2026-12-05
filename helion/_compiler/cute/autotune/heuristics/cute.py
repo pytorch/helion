@@ -9837,6 +9837,11 @@ def _tcgen05_grouped_mn_device_tile_seeds(
         spec._cute_tcgen05_config.grouped_d_shift_supported
         or spec._cute_tcgen05_config.grouped_guarded_d_shift_supported
     )
+    # Placed rows have no output descriptor: their guarded worklist keeps the
+    # immutable inputs alone.
+    placed_immutable = (
+        spec._cute_tcgen05_config.grouped_placed_full_allocation_supported
+    )
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
         or not spec._cute_tcgen05_config.matmul_operands_tma_provable
@@ -9927,6 +9932,10 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         ] = True
                         if shifted:
                             candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
+                    elif placed_immutable:
+                        candidate.config[
+                            TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
+                        ] = True
                     if not led:
                         leaders.append(candidate)
                         led = True
@@ -9994,6 +10003,65 @@ def _tcgen05_grouped_mn_device_tile_seeds(
             )
         )
     return dedupe_configs([*leaders, *seeds])
+
+
+def _tcgen05_grouped_placed_row_seeds(seeds: list[Config]) -> list[Config]:
+    """The seeds of a worklist whose rows are placed through a table.
+
+    Such a worklist's lanes store its rows themselves
+    (``grouped_row_placement``), which only the M,N orientation renders: each
+    of its lanes holds one row. The N,M worklists are left out, and so are
+    the M,N seeds that differ in the depth of the output ring alone, which a
+    placed store does not have.
+
+    Where the M,N seeds hold the 192-column tile on 128 rows it leads,
+    whatever the rows of a group: the M,N tile the searches of plain
+    worklists settle on. The seeds behind it keep the order of the M,N
+    seeds, which puts the 256-row tiles first where the groups average 256
+    rows or more (``_tcgen05_grouped_mn_device_tile_seeds``). That order was
+    measured with a placed store, so on such a shape the leading seed is
+    not the tile it prefers: 39.6 us against 37.6 for 256x192 on 2,048 rows
+    of four groups. The 256-row tiles are the seeds a search reads next.
+
+    The M,N seeds hold the tiles that fit the shared memory beside the
+    groups' layout, each sized on its own: where the 192-column tile does
+    not fit, the seeds keep their order and a narrower tile leads. The seed
+    that leads is the bind's default where the heuristic promotes one
+    (``should_promote``). It promotes none where the families that it ranks
+    have no ring beside the group tables of some thousands of groups: such
+    a bind has these seeds and the plain default of the search surface.
+
+    A placed bind has M,N seeds. One this heuristic would leave without
+    (896 rows, whose row block cannot be 256; operands no TensorMap
+    addresses; M,N tiles that ``_tcgen05_grouped_mn_device_tile_seeds``
+    leaves out) is not placed: the store proof declines it
+    (``cute_mma._placed_rows_bind_is_seeded``), and the kernel keeps its
+    generic lowering with that lowering's seeds and default. That proof runs
+    ahead of the search surface and restates what this heuristic and the
+    planner ask of a bind, so a change of what gets an M,N seed here goes
+    with one there: the test of the two together is
+    ``test_the_seeding_proof_declines_what_gets_no_worklist_seed``
+    (``test/test_cute_grouped_row_placement.py``).
+    """
+    placed = [
+        seed
+        for seed in seeds
+        if seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        or (
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and seed.get("tcgen05_c_stages", 2) == 2
+        )
+    ]
+
+    def leads(seed: Config) -> bool:
+        return (
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and seed.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY) == 192
+            and seed.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, 128) == 128
+            and seed.get("tcgen05_cluster_n", 1) == 1
+        )
+
+    return sorted(placed, key=lambda seed: not leads(seed))
 
 
 def _tcgen05_grouped_prefix_adaptive_n_m128_seeds(spec: ConfigSpec) -> list[Config]:
@@ -10542,6 +10610,10 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         )
         spec._cute_tcgen05_config.grouped_guarded_d_shift_supported = (
             seeded and analysis.guarded_d_shift_supported
+        )
+        spec._cute_tcgen05_config.grouped_row_placement = analysis.row_placement
+        spec._cute_tcgen05_config.grouped_placed_full_allocation_supported = (
+            analysis.placed_full_allocation_supported
         )
         # The pure typed device-worklist palette can exceed the nominal search
         # population as physical layouts/panel policies compose. Keep its legal
@@ -11174,7 +11246,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             # Keep the primary worklist schedule; add the inexpensive flat
             # alternatives before the larger native scheduling portfolio.
             seeds[1:1] = _small_grouped_warp_seeds(spec, analysis)
-        return dedupe_configs(
+        seeds = dedupe_configs(
             [
                 *seeds,
                 *at_a_k_block_that_stands(
@@ -11182,6 +11254,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 ),
             ]
         )
+        if analysis.row_placement:
+            seeds = _tcgen05_grouped_placed_row_seeds(seeds)
+        return seeds
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:

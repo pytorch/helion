@@ -39,6 +39,7 @@ from ..host_function import ReproValues
 from ..output_code_utils import _check_kernel_name_not_shadowed
 from ..output_code_utils import _GlobalToNonlocal
 from ..runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
+from .grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
 from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
 
 if TYPE_CHECKING:
@@ -515,10 +516,12 @@ def _schema_repr(value: object) -> str:
 def _input_specializations(
     bound: BoundKernel[Any],
 ) -> tuple[dict[torch.UntypedStorage, int], list[ast.stmt]]:
-    """Preserve the compiler's input alignment and aliasing assumptions."""
+    """Preserve the compiler's input alignment, aliasing and device
+    assumptions."""
     if bound.env.runtime_input_specializations.keys() - {
         _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
         _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY,
+        PLACED_ROWS_ONE_DEVICE_KEY,
     }:
         raise NotImplementedError(
             "Standalone CuTe export cannot preserve runtime input specializations"
@@ -539,8 +542,24 @@ def _input_specializations(
         return f"{base}[{source.index!r}]"
 
     for key, specialization in bound.env.runtime_input_specializations.items():
-        facts = bound.env.bound_runtime_input_specialization_results[key]
         source_args = ", ".join(map(source_expression, specialization.sources))
+        if key == PLACED_ROWS_ONE_DEVICE_KEY:
+            # The fact of a placed worklist's bind, whatever config is
+            # exported: the module holds no key, so it asks its call what
+            # the kernel's key held, the answer of the bind's own tensors.
+            one_device = specialization.classifier(
+                tuple(
+                    _replay_tensor_input_source(source, fake_by_name)
+                    for source in specialization.sources
+                )
+            )
+            guards.extend(
+                ast.parse(
+                    f"_standalone_validate_one_device(({source_args},), {one_device!r})"
+                ).body
+            )
+            continue
+        facts = bound.env.bound_runtime_input_specialization_results[key]
         if key == _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY:
             residues = []
             for item, signature in zip(

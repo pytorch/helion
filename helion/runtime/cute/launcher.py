@@ -1497,7 +1497,9 @@ def _tcgen05_grouped_device_split_total_clusters(
     """Return a value-independent bound for device split-size metadata.
 
     The kernel clips every raw group interval to the packed ``[0, M)`` extent,
-    so any one group can expose at most ``ceil(M / source_m_tile)`` row tiles,
+    and a worklist that places its rows, which keeps the rows of a group
+    behind that extent, takes the M rows of the source's row loop at most.
+    So any one group can expose at most ``ceil(M / source_m_tile)`` row tiles,
     regardless of split signs, sums, or overlaps.  Multiply that bound by G
     and by the output-column cluster count.  The wrapper caps the physical grid
     at the active-cluster limit, so this conservative logical bound does not
@@ -1987,6 +1989,91 @@ def _validate_tcgen05_grouped_direct_d_tensormap(
         )
 
 
+def _validate_tcgen05_grouped_placed_rows(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    lhs: torch.Tensor,
+    dtype: object,
+) -> None:
+    """Refuse tensors a placed worklist would address outside their memory.
+
+    With or without the launch guard, the kernel reads ``routes[group, row]``
+    for every group and the rows below the compiled tag stride, and
+    ``owners[peer, slot]`` below the compiled slot count, and stores rows of
+    the compiled byte count at ``slot`` of either destination, as elements of
+    the compiled ``dtype``.
+    The launch tensors keep what the bind proved of the bound ones
+    (``match_row_placement``, and the worklist's output-store analysis for
+    the destinations' dtype and width): contiguous int32 tables, ``routes``
+    with a row for every group, and two contiguous destinations of one dtype
+    and shape.
+    """
+    routes = _tcgen05_grouped_dynamic_ab_tensor_arg(
+        plan, args, "route_index_idx", "routes"
+    )
+    owners = _tcgen05_grouped_dynamic_ab_tensor_arg(
+        plan, args, "inverse_owner_idx", "owners"
+    )
+    first = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "d_idx", "D")
+    other = _tcgen05_grouped_dynamic_ab_tensor_arg(
+        plan, args, "other_out_idx", "second D"
+    )
+    groups = _plan_int_value(plan, "group_count")
+    n = _plan_int_value(plan, "n_size")
+    slots = _plan_int_value(plan, "row_placement_slots")
+    tag_stride = _plan_int_value(plan, "row_placement_tag_stride")
+    if (
+        any(t.device != lhs.device for t in (routes, owners, first, other))
+        or any(t.dtype != torch.int32 for t in (routes, owners))
+        or routes.ndim != 2
+        or routes.shape[0] < groups
+        or routes.shape[1] != tag_stride
+        or owners.shape != (2, slots)
+        or any(str(t.dtype) != dtype or t.shape != (slots, n) for t in (first, other))
+        or not all(t.is_contiguous() for t in (routes, owners, first, other))
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "placed grouped rows need their bound route and owner tables "
+            "and two destinations of one dtype and layout",
+        )
+
+
+def _tcgen05_grouped_descriptor_plan(cute_kernel: object) -> dict[str, object] | None:
+    """The plan of the one output descriptor of a kernel with one matmul, or
+    ``None``: a kernel whose lanes store its values has no such descriptor,
+    one that names its output in several has no one plan (a static layout
+    with a tail in one direction alone names it in two), and in a kernel
+    with several matmuls a descriptor is not known to be this worklist's.
+
+    One matmul may have several operand plans, which name the same two
+    operands: a prefix-adaptive worklist holds a second set of operand
+    descriptors beside the first. A second matmul names others."""
+    plans = getattr(cast("Any", cute_kernel), "_helion_cute_wrapper_plans", ())
+    descriptors = [other for other in plans if other.get("kind") == "tcgen05_d_tma"]
+    operands = {
+        (other.get("lhs_idx"), other.get("rhs_idx"))
+        for other in plans
+        if other.get("kind") == "tcgen05_ab_tma"
+    }
+    if len(descriptors) != 1 or len(operands) != 1:
+        return None
+    return descriptors[0]
+
+
+def _tcgen05_grouped_descriptor_output(
+    cute_kernel: object, args: tuple[object, ...]
+) -> torch.Tensor | None:
+    """The tensor behind the output descriptor of a kernel with one matmul
+    (``_tcgen05_grouped_descriptor_plan``), or ``None``."""
+    descriptor = _tcgen05_grouped_descriptor_plan(cute_kernel)
+    index = None if descriptor is None else descriptor.get("d_idx")
+    if not isinstance(index, int) or index >= len(args):
+        return None
+    output = args[index]
+    return output if isinstance(output, torch.Tensor) else None
+
+
 def _tcgen05_grouped_row_span_fits_index_type(
     cute_kernel: object, rows: int, row_stride: int
 ) -> bool:
@@ -2451,6 +2538,84 @@ def _tcgen05_grouped_b_staged_along_k(
     return None
 
 
+def _validate_tcgen05_grouped_descriptor_output(
+    plan: dict[str, object], output: torch.Tensor | None
+) -> None:
+    """What a grouped launch asks of the output that the kernel stores
+    through its descriptors, beside the descriptors' own validation.
+    ``output`` is the tensor behind the one descriptor of a kernel with one
+    matmul (``_tcgen05_grouped_descriptor_output``), or ``None``. (A
+    worklist with placed rows has no descriptor of an output: its lanes
+    store, at two destinations that ``_validate_tcgen05_grouped_placed_rows``
+    holds to their shape.)
+
+    Where the device builds each group's descriptor
+    (``dynamic_d_tensormap`` without direct pointer metadata),
+    ``_validate_tcgen05_grouped_dynamic_d_tensormap`` has held the output to
+    what the kernel addresses: two dimensions, contiguous columns, a base
+    and a row stride on the 16-byte grid, the rows and columns that the
+    kernel reaches, and row offsets that its index type holds. One fact is
+    left to this check, which runs after it, so that the output it reads is
+    a matrix.
+
+    Rows that overlap (a row stride below the kernel's columns: an
+    expanded row, rows 16 bytes apart), of a device worklist: each would be
+    stored over the others. A kernel whose schedule the host builds is not
+    asked: it keeps the launches it had over such rows, as its bind keeps
+    its configs (``tcgen05_tma_store_destination_problems``).
+
+    A worklist with a bounded output shift stores through one fixed
+    descriptor over the whole output, which that validation is not for, so
+    the whole is asked here: the compiled shape, by whose rows the kernel
+    places the tiles of each group (``bounded_d_shift_index_domain``),
+    contiguous columns in rows that do not overlap, a 16-byte-aligned base
+    and a row stride that is a 16-byte multiple, which a TensorMap needs.
+
+    The bind judges the same layout of the tensor it sees where its layout
+    facts show it (``tcgen05_tma_store_destination_problems`` for the rows
+    each group's descriptor starts at, in either orientation, asked with
+    ``worklist_rows`` in a bind that is held), and the dispatch binds again
+    when the layout changes: there this is the check of a launch with new
+    tensors. A traced row stride of one element in a kernel without static
+    shapes may stand for a symbolic stride and is not judged, and a bind
+    that is not held keeps the configs it had: such a bind keeps its
+    worklist, and its launches meet this check on the output it was bound
+    for as on any other. (The output's element type is compared with the
+    compiled one where the operands' are, in
+    ``_validate_tcgen05_grouped_compiled_dtypes``.)"""
+    device_worklist = _tcgen05_grouped_device_split_sizes(plan)
+    shifted = plan.get("bounded_output_shift") is True
+    if output is None or not device_worklist:
+        return
+    m, n = _plan_int_value(plan, "m_size"), _plan_int_value(plan, "n_size")
+    if not shifted:
+        if m > 1 and output.stride(0) < n:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a device worklist stores each group at a row of its output: "
+                "rows that overlap would be stored over each other",
+            )
+        return
+    if output.shape != (m, n):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a device worklist with a bounded output shift launches on an "
+            "output of the shape it was compiled for",
+        )
+    if (
+        output.stride(1) != 1
+        or (m > 1 and output.stride(0) < n)
+        or int(output.data_ptr()) % 16
+        or int(output.stride(0)) * output.element_size() % 16
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a device worklist stores through its descriptor an output of "
+            "contiguous columns in rows that do not overlap, a 16-byte-aligned "
+            "base and a 16-byte row stride",
+        )
+
+
 def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     plan: dict[str, object],
     args: tuple[object, ...],
@@ -2459,7 +2624,11 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     """Hold a grouped worklist's A and B to the layouts its A/B TensorMaps
     take.  ``kernel_plans`` are all the wrapper plans of the kernel, ``plan``
     among them: the A/B plan says along which axis the wrapper stages B
-    (``_tcgen05_grouped_b_staged_along_k``)."""
+    (``_tcgen05_grouped_b_staged_along_k``).
+
+    A worklist that places its rows is held here to its two tables and its
+    two destinations as well (``_validate_tcgen05_grouped_placed_rows``),
+    behind the launch guard and without it."""
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     rank = _tcgen05_grouped_dynamic_ab_tensormap_rank(plan)
@@ -2477,31 +2646,47 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         tensors = (lhs, rhs, layout)
         bound = plan.get("borrowed_read_layouts")
         actual = tuple((str(t.dtype), t.stride()) for t in tensors)
+        # A placed worklist stores rows of ``slots`` destination rows in two
+        # tensors, through two int32 tables; its lanes address the rows
+        # themselves, so the destinations need no TensorMap alignment, and
+        # the first one is contiguous as the bind asked of it
+        # (``_validate_tcgen05_grouped_placed_rows``), which a single row is
+        # under any row stride.
+        placed = plan.get("row_placement_slots") is not None
+        output_rows = _plan_int_value(plan, "row_placement_slots") if placed else m
         if (
             actual != bound
             or (lhs.shape, rhs.shape, layout.shape)
             != ((m, k), (groups, n, k), (length,))
             or any(t.device != lhs.device for t in (rhs, layout, output))
             or str(output.dtype) != dtype
-            or output.shape != (m, n)
-            or output.stride() != (n, 1)
+            or output.shape != (output_rows, n)
+            or (not placed and output.stride() != (n, 1))
         ):
             raise exc.BackendUnsupported(
                 "cute",
                 "grouped borrowed A/B/layout/D must match their bound device, dtype and layout",
             )
+        if placed:
+            _validate_tcgen05_grouped_placed_rows(plan, args, lhs, dtype)
         layout_alignment = _plan_int_value(plan, "borrowed_layout_alignment")
         if (
             layout_alignment not in (4, 8, 16)
             or layout.data_ptr() % layout_alignment
-            or output.data_ptr() % 16
-            or n * output.element_size() % 16
+            or (not placed and output.data_ptr() % 16)
+            or (not placed and n * output.element_size() % 16)
         ):
             raise exc.BackendUnsupported(
                 "cute",
                 "grouped borrowed D needs a 16-byte-aligned base and row stride "
                 "and the layout must keep its proven alignment",
             )
+    elif plan.get("row_placement_slots") is not None:
+        # A placed worklist without the guard addresses its tables and
+        # destinations with the same compiled sizes.
+        _validate_tcgen05_grouped_placed_rows(
+            plan, args, lhs, plan.get("row_placement_dtype")
+        )
     if lhs.ndim != 2:
         raise exc.BackendUnsupported(
             "cute",
@@ -3995,10 +4180,15 @@ def _build_cute_schema_and_args(
     ) -> None:
         workspace_name: str | None = None
         tensormap_count = 0
+        # The output behind the kernel's one descriptor: a device worklist is
+        # asked more of it than its descriptor's validation asks, behind the
+        # validations that were there, so that their refusals keep their texts.
+        descriptor_output = _tcgen05_grouped_descriptor_output(cute_kernel, args)
         if plan.get("bounded_output_shift") is True:
             _validate_tcgen05_grouped_dynamic_ab_tensormaps(
                 plan, args, descriptor.plans
             )
+            _validate_tcgen05_grouped_descriptor_output(plan, descriptor_output)
             return
         if bool(plan.get("dynamic_ab_tensormaps")):
             _validate_tcgen05_grouped_dynamic_ab_tensormaps(
@@ -4010,6 +4200,7 @@ def _build_cute_schema_and_args(
             workspace_name = _plan_str_value(plan, "d_tensormaps_arg")
             tensormap_count = 1
         _validate_tcgen05_grouped_dynamic_d_tensormap(cute_kernel, plan, args, schedule)
+        _validate_tcgen05_grouped_descriptor_output(plan, descriptor_output)
         if workspace_name is not None:
             workspace = _tcgen05_grouped_dynamic_tensormap_workspace(
                 cute_kernel,

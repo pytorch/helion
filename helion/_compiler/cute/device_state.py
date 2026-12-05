@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from .fragment_shared_arena import SharedArenaRequest
     from .grouped_balanced_workers import GroupedBalancedWorkersPlan
     from .grouped_full_coverage import Tcgen05GroupedFullCoveragePlan
+    from .grouped_row_placement import GroupedRowPlacement
     from .grouped_row_union import GroupedRowUnionPlan
     from .published_scalars import PublishedScalarRequest
     from .register_producers import RegisterProducerRequest
@@ -303,6 +304,7 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     bm: int = 0
     bn: int = 0
     bk: int = 0
+    tiled_mma: str = ""
     thr_mma: str = ""
     # Epilogue warps per warp group (the four TMEM datapath warps the CUTLASS
     # partition helpers address through ``epi_tidx``).
@@ -371,6 +373,10 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     orientation: Tcgen05Orientation = Tcgen05Orientation.MN
     output_column_major: bool = False
     row_union: GroupedRowUnionPlan | None = None
+    # The worklist's rows go to table-read destinations
+    # (``grouped_row_placement``): the epilogue stores each row itself
+    # (``tcgen05/row_placement_store.py``) and no TMA store is issued.
+    row_placement: GroupedRowPlacement | None = None
     # ``tcgen05_split_k``: CTA-uniform predicate naming the tile's last
     # arriving split (the only CTA that runs the output stores).
     split_k_last: str = ""

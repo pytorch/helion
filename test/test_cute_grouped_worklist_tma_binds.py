@@ -60,6 +60,7 @@ from helion._testing import import_example
 from helion._testing import skipUnlessTcgen05RuntimeNPtx
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import marshal_grouped_raw_launch
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
@@ -887,6 +888,93 @@ def test_one_group_of_padded_weights_out_of_reach_keeps_its_recipes() -> None:
             bound.to_code(default)
 
 
+def _bind_off_at_launch(rows: int, form: str):
+    args: tuple[object, ...] = (
+        _tensor(rows, 256),
+        _tensor(4, 512, 256),
+        torch.arange(5, dtype=torch.int64) * (rows // 8),
+    )
+    if form == "transposed":
+        # Stored along M: consecutive rows are one element (two bytes) apart.
+        out = _tensor(512, rows).T
+    elif form == "spaced columns":
+        # Every eighth column of a wider tensor: strides of 8,192 and 16
+        # bytes.
+        out = _tensor(rows, 8 * 512)[:, ::8]
+    else:
+        # One row for every row: a row stride of zero.
+        out = _tensor(1, 512).expand(rows, 512)
+    # (32-bit row indices, whatever ``HELION_INDEX_DTYPE`` says: under 64-bit
+    # ones no bind is held, and each of these keeps the plan it had)
+    kernel = helion.kernel(
+        _into.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=torch.int32,
+    )
+    return cpu_bind(kernel, (*args, out))
+
+
+_UNADDRESSED = {
+    "transposed": r"stride\(0\)=1",
+    "spaced columns": r"stride\(1\)=8 \(columns that are not contiguous\)",
+    "expanded": r"stride\(0\)=0 \(rows overlap\)",
+}
+
+
+@pytest.mark.parametrize("rows", [128, 256])
+@pytest.mark.parametrize("form", _UNADDRESSED)
+def test_callers_output_that_no_group_map_addresses_keeps_a_default_that_compiles(
+    form: str, rows: int
+) -> None:
+    """A caller's output whose own base and strides pass while a device
+    worklist's store cannot address it. An output stored along M has a row
+    stride of one element, and the worklist starts each group's TensorMap at
+    the group's first row. That TensorMap addresses a row as consecutive
+    elements and the rows as apart: columns 16 bytes apart and an expanded
+    row have strides on the 16-byte grid, and the worklist's launch refuses
+    both. Each bind has the fallback default, the one without the
+    worklist's seeds (``before``), which compiles, and has no worklist seed.
+    The outputs stored along M and of spaced columns had that default; the
+    expanded output of 256 rows had a worklist default, promoted from its
+    seeds. The worklist given explicitly is refused where it is compiled,
+    by what the rows of a device worklist need."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        with (
+            patch.object(surface, "expose_grouped_offset_m_pair"),
+            patch.object(
+                heuristics.CuteTcgen05GroupedWorklistHeuristic,
+                "_seed_configs",
+                return_value=[],
+            ),
+        ):
+            before = _bind_off_at_launch(rows, form).config_spec.default_config()
+        bound = _bind_off_at_launch(rows, form)
+        spec = bound.config_spec
+        facts = spec.tcgen05
+        assert facts.matmul_inputs_tma_provable
+        assert not facts.grouped_device_worklist_tma_provable
+        default = spec.default_config()
+        assert default == before
+        assert default.get("tcgen05_grouped_mode") is None
+        assert default.block_sizes[0] == rows // 2
+        assert not _is_worklist(bound.to_code(default))
+        seeds = spec.compiler_seed_configs
+        assert not any(seed.get("tcgen05_grouped_mode") for seed in seeds)
+        # An explicit worklist request is refused where it is compiled: the
+        # pair that leads the seeds of the same kernel on an output that a
+        # worklist addresses.
+        pair = _leading_pair(_bind(rows, _into, index=torch.int32))
+        with pytest.raises(
+            BackendUnsupported,
+            match=f"TMA store cannot address out: {_UNADDRESSED[form]} ",
+        ) as refused:
+            bound.to_code(pair)
+        # (what a device worklist's rows need)
+        assert "apart that do not overlap, and contiguous columns" in str(refused.value)
+
+
 def _flat_operands(rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         _tensor(rows, 256),
@@ -1330,6 +1418,238 @@ def test_host_worklist_bind_that_is_not_compact_keeps_a_default_that_compiles(
         assert _is_worklist(bound.to_code(default)) is compact
         seeds = spec.compiler_seed_configs
         assert any(seed.get("tcgen05_grouped_mode") for seed in seeds) is compact
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _external_into(
+    a: torch.Tensor, weights: torch.Tensor, worklist: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``_external`` into the caller's ``out``."""
+    _, reduction = a.shape
+    _, columns, _ = weights.shape
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64, 128)
+    for work_tile, row_tile, column_tile in hl.tile(
+        [worklist.size(0), 256, columns], block_size=[1, block_m, block_n]
+    ):
+        work = work_tile.begin
+        group = worklist[work, 0]
+        start = worklist[work, 1]
+        valid = worklist[work, 2]
+        stored = worklist[work, 3]
+        local = row_tile.index
+        row_indices = start + local
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=(local < valid)[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=(local < stored)[:, None],
+        )
+    return out
+
+
+# (the heuristic seeds a host worklist on the validated CuTe DSL release alone)
+@skipUnlessTcgen05RuntimeNPtx
+def test_host_worklist_over_rows_that_overlap_keeps_what_it_had() -> None:
+    """Rows that overlap are judged of a device worklist, whose launch
+    refuses them. A worklist whose rows the host gives keeps what it had
+    over them, where it is bound, where a config is compiled and at its
+    launch.
+
+    Over 352 columns, no whole number of column tiles, the device builds
+    each group's descriptor: no default and no seed names the worklist
+    there, over compact rows or over rows 16 bytes apart, and a config that
+    names it compiles over both. Its launch asks nothing of the rows, and
+    an output of two dimensions, as every launch of a kernel that builds
+    its descriptors on the device. Over 512 columns the worklist maps the
+    whole destination with one fixed descriptor, which refuses such rows as
+    it did, for the rows it maps."""
+    a = _tensor(512, 256)
+    worklist = torch.tensor(
+        [[g, g * 128, 128, 128] for g in range(4)], dtype=torch.int32
+    )
+
+    def bind(out: torch.Tensor):
+        # (32-bit row indices, in which the schedule reads the int32 worklist)
+        kernel = helion.kernel(
+            _external_into.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+            index_dtype=torch.int32,
+        )
+        return cpu_bind(kernel, (a, _tensor(4, out.size(1), 256), worklist, out))
+
+    def launch(plans: list[dict[str, object]], output: torch.Tensor) -> None:
+        """A raw launch of ``plans`` on ``output``, under a stand-in for the
+        schedule that the host builds: its four groups of 128 rows end at
+        row 512, and the last starts at row 384."""
+        (grouped,) = (plan for plan in plans if plan["kind"] == WORKLIST)
+        (store,) = (plan for plan in plans if plan["kind"] == "tcgen05_d_tma")
+        arguments = {
+            grouped["layout_idx"]: worklist,
+            grouped["lhs_idx"]: a,
+            grouped["rhs_idx"]: _tensor(4, 352, 256),
+            store["d_idx"]: output,
+        }
+        marshal_grouped_raw_launch(
+            plans,
+            [arguments[index] for index in range(4)],
+            host_schedule=(512, 352, 384),
+        )
+
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        named = bind(_tensor(512, 512)).config_spec.default_config()
+        assert named["tcgen05_grouped_mode"] == "worklist_nm"
+        for row_stride in (352, 8):
+            out = _spread((512, 352), (row_stride, 1))
+            bound = bind(out)
+            spec = bound.config_spec
+            assert spec.tcgen05.grouped_device_worklist_tma_provable
+            assert not any(
+                config.get("tcgen05_grouped_mode")
+                for config in (spec.default_config(), *spec.compiler_seed_configs)
+            )
+            plans = wrapper_plans(bound.to_code(named))
+            (grouped,) = (plan for plan in plans if plan["kind"] == WORKLIST)
+            assert grouped["dynamic_d_tensormap"] is True
+            assert "device_split_sizes" not in grouped
+            # What the launch of that plan asks of the output: nothing of its
+            # rows; and two dimensions, by the descriptors' own validation,
+            # since the kernel starts each group's descriptor along the
+            # first axis of the tensor it is given.
+            launch(plans, out)
+            for shape in ((512, 352, 1), (1, 352, 1), (512 * 352,)):
+                with pytest.raises(BackendUnsupported, match="of two dimensions"):
+                    launch(plans, torch.empty(shape, dtype=out.dtype))
+        # Every eighth column of a wider tensor is refused of it as before:
+        # the refusal names what such a worklist's rows need, and rows that
+        # do not overlap are not among it.
+        with pytest.raises(
+            BackendUnsupported,
+            match=r"cannot address out: stride\(1\)=8 \(columns that are not "
+            r"contiguous\) .*apart and contiguous columns\)",
+        ):
+            bind(_tensor(512, 8 * 352)[:, ::8]).to_code(named)
+        overlapping = bind(_spread((512, 512), (8, 1)))
+        assert (
+            overlapping.config_spec.default_config().get("tcgen05_grouped_mode") is None
+        )
+        with pytest.raises(
+            BackendUnsupported, match="the fixed descriptor maps rows 512 apart"
+        ) as refused:
+            overlapping.to_code(named)
+        assert "rows overlap" not in str(refused.value)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _static_layout(
+    a: torch.Tensor,
+    weights: torch.Tensor,
+    layout: torch.Tensor,
+    widths: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """A static layout: ``layout`` names the group of every row, and a
+    group's columns end at its entry of ``widths``. The store keeps what
+    ``out`` held past the rows and the columns of a group."""
+    rows, reduction = a.size()
+    _, columns, _ = weights.size()
+    for row_tile, column_tile in hl.tile([rows, columns]):
+        group = layout[row_tile.begin]
+        safe = torch.where(group >= 0, group, 0)
+        in_group = layout[row_tile] == safe
+        in_width = column_tile.index < widths[safe]
+        valid = in_group[:, None] & in_width[None, :]
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction):
+            acc = torch.addmm(
+                acc, a[row_tile, inner], weights[safe, column_tile, inner].T
+            )
+        out[row_tile, column_tile] = torch.where(
+            valid, acc.to(out.dtype), out[row_tile, column_tile]
+        )
+    return out
+
+
+def _static_layout_render() -> tuple[list[dict[str, object]], dict[str, torch.Tensor]]:
+    """The plans of ``_static_layout`` over two groups of 128 rows, 192 and
+    160 columns wide, bound for BF16 and rendered under its static seed, and
+    its tensors by role. Under the seed's 64-column tile the second group
+    has a tail along N alone."""
+    bf16 = torch.bfloat16
+    tensors = {
+        "a": torch.zeros((256, 192), dtype=bf16),
+        "weights": torch.zeros((2, 192, 192), dtype=bf16),
+        "layout": torch.arange(256, dtype=torch.int32) // 128,
+        "widths": torch.tensor((192, 160), dtype=torch.int32),
+        "out": torch.zeros((256, 192), dtype=bf16),
+    }
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        # (the tails are read from the bound layout's values)
+        bound = cpu_bind(_static_layout, tuple(tensors.values()))
+        (static,) = (
+            seed
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.get("tcgen05_grouped_mode") == "static"
+        )
+        assert static["block_sizes"] == [128, 64, 64]
+        plans = wrapper_plans(bound.to_code(static))
+    return plans, tensors
+
+
+def test_static_layout_with_one_tail_launches_on_a_matrix() -> None:
+    """A static layout whose groups have a tail in one direction alone names
+    its output in two descriptors: a fixed one for the full tiles, and one
+    that the device builds for the tail tiles, at each group's first row
+    along the first axis of the tensor it is given. Its launch asks two
+    dimensions of that output, as of every kernel that builds its
+    descriptors on the device: the descriptors' own validation asks them of
+    the one argument that every descriptor names, however many name it.
+
+    Two groups of 128 rows, 192 and 160 columns wide, under a 64-column
+    tile: the second group has a tail along N alone."""
+    plans, tensors = _static_layout_render()
+    (grouped,) = (plan for plan in plans if plan["kind"] == WORKLIST)
+    (operands,) = (plan for plan in plans if plan["kind"] == "tcgen05_ab_tma")
+    stores = [plan for plan in plans if plan["kind"] == "tcgen05_d_tma"]
+    assert grouped["dynamic_d_tensormap"] is True
+    assert "direct_pointer_metadata" not in grouped
+    assert "device_split_sizes" not in grouped
+    assert len(stores) == 2
+    (stored,) = {store["d_idx"] for store in stores}
+
+    def launch(out: torch.Tensor) -> None:
+        """Marshal a raw launch of the layout on its bound tensors and
+        ``out``, under a stand-in for the schedule that the host builds: the
+        row its groups end at, the columns of the wider and the first row of
+        the last."""
+        arguments = {
+            grouped["layout_idx"]: tensors["layout"],
+            operands["lhs_idx"]: tensors["a"],
+            operands["rhs_idx"]: tensors["weights"],
+            grouped["n_sizes_idx"]: tensors["widths"],
+            stored: out,
+        }
+        marshal_grouped_raw_launch(
+            plans,
+            [arguments[index] for index in range(len(arguments))],
+            host_schedule=(256, 192, 128),
+        )
+
+    bf16 = torch.bfloat16
+    launch(tensors["out"])
+    launch(torch.zeros((264, 200), dtype=bf16))
+    with pytest.raises(BackendUnsupported, match="at least the rows and columns"):
+        launch(torch.zeros((255, 192), dtype=bf16))
+    for shape in ((1, 192, 1), (256, 192, 1), (256 * 192,)):
+        with pytest.raises(BackendUnsupported, match="of two dimensions"):
+            launch(torch.zeros(shape, dtype=bf16))
 
 
 def test_compact_n_major_weights_keep_their_worklist() -> None:

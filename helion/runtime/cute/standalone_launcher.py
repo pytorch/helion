@@ -182,6 +182,16 @@ def _standalone_validate_aliases(
         raise ValueError("Tensor aliasing does not match the exported CuTe workload")
 
 
+def _standalone_validate_one_device(
+    args: Sequence[torch.Tensor], expected: bool
+) -> None:
+    """The one-device fact of a grouped worklist whose rows are placed
+    through a table: whether the packed rows, the tables and the
+    destinations are on one device, as at the export."""
+    if (len({tensor.device for tensor in args}) <= 1) != expected:
+        raise ValueError("Tensor devices do not match the exported CuTe workload")
+
+
 def _standalone_validate_mma_dag_aliases(
     args: Sequence[object], indices: tuple[int, ...], stored: tuple[bool, ...]
 ) -> None:
