@@ -359,16 +359,54 @@ class TestFragmentNax(TestCase):
                 for absent in ("floor_divide", "remainder", "w["):
                     self.assertNotIn(absent, loop)
 
+    def test_vector_reads(self) -> None:
+        """A half view whose fragment elements lie four at a time along a
+        unit-stride dim it doesn't mask (x's K, its rows clamped past an M
+        tail) reads each four as one vector load, at the 2-byte alignment
+        any half view has (``packed_half4``, ``fragment_mma.vector_view``);
+        a bfloat view keeps its element loads, as does a K tail's masked K."""
+        vector = (
+            r"const half4 _fv = half4\(\*reinterpret_cast<device const "
+            r"packed_half4\*>\(x \+ "
+        )
+        config = fragment_config([64, 64, 64], metal_fragment_row_split=4)
+        args = affine_args(4, 32, 100, 256, 512)
+        msl = _render(affine_mm_f16, args, config)
+        loop = msl[msl.index("for (int offset_2") :]
+        # Two steps of 64 elements a lane, read four at a time.
+        self.assertEqual(len(re.findall(vector, loop)), 32)
+        self.assertIsNone(re.search(r"\bx\[", loop))
+        self.assertIn(
+            "(((offset_0 + _e_m) < 100) ? (offset_0 + _e_m) : offset_0)", loop
+        )
+        x, *weight = args
+        for name, case in (
+            ("bfloat", (x.to(torch.bfloat16), *weight)),
+            ("K tail", affine_args(4, 32, 100, 256, 480)),
+        ):
+            with self.subTest(case=name):
+                msl = _render(affine_mm_f16, case, config)
+                loop = msl[msl.index("for (int offset_2") :]
+                self.assertIsNone(re.search(vector, loop))
+                self.assertIsNotNone(re.search(r"\bx\[", loop))
+
     def test_early_loads(self) -> None:
         """A K loop that loads a tile ahead (``range_num_stages=2``) over whole
         tiles issues a 4-bit weight's word, scale and bias loads early, as
         x's; not a side whose codes read windows of words, which keeps its
         windows beside a side that loads early: 6-bit codes beside a staged
         x, an unstaged x and a computed rhs, at 0 and 2 stages; nor a shared
-        side, whose SIMD groups each build only some of its fragments."""
+        side, whose SIMD groups each build only some of its fragments.  x, a
+        half view whose K runs along its rows, loads its four-element vectors
+        early (``fragment_mma.vector_view``)."""
 
         def early(msl: str, tensor: str) -> bool:
-            return re.search(rf"auto _early_\d+_next = {tensor}\[", msl) is not None
+            scalar = rf"auto _early_\d+_next = {tensor}\["
+            vector = (
+                rf"_early_v\d+_next = half4\(\*reinterpret_cast<device const "
+                rf"packed_half4\*>\({tensor} \+ "
+            )
+            return any(re.search(p, msl) is not None for p in (scalar, vector))
 
         msl = _render(
             affine_mm_f16,
