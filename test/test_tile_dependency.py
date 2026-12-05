@@ -625,6 +625,38 @@ class TestTileDependency(TestCase):
         # Every piece pair apart: the dense path decides the edge.
         self.assertIsNone(_rectangular_overlap_sources(owner, query((0, 4, 0))))
 
+    def test_one_set_has_one_spelling(self) -> None:
+        # A strided range of one element is a unit-step range, and a clip the
+        # source box proves never binds is no clip: equal sets, equal relations.
+        source = CoordinateDomain((10,), ((10, 4),))
+        target = CoordinateDomain((20,), ((20, 16),))
+        tile = coordinate_axis_symbol(10)
+
+        def relation(begin: object, end: object, step: int) -> CoordinateRelation:
+            return CoordinateRelation(
+                source,
+                target,
+                (
+                    _CoordinateRelationPiece(
+                        ((10, 0, 4, 1),), ((20, begin, end, step),)
+                    ),
+                ),
+            )
+
+        self.assertEqual(
+            relation(2 * tile, 2 * tile + 1, 3), relation(2 * tile, 2 * tile + 1, 1)
+        )
+        self.assertEqual(
+            relation(tile, sympy.Min(tile + 2, 16), 1), relation(tile, tile + 2, 1)
+        )
+        self.assertNotEqual(
+            relation(tile, sympy.Min(tile + 2, 4), 1), relation(tile, tile + 2, 1)
+        )
+        # A clip inside a sum folds as the whole bound does: one point stays
+        # one point.
+        clip = sympy.Min(16 - tile, 8)
+        self.assertEqual(relation(clip, clip + 1, 1), relation(8, 9, 1))
+
     def test_relation_axis_renaming_preserves_positional_coordinates(self) -> None:
         source = CoordinateDomain((10, 20), ((10, 2), (20, 3)))
         target = CoordinateDomain((30, 40), ((30, 2), (40, 3)))
