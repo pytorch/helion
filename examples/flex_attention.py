@@ -11,13 +11,16 @@ with support for both static and dynamic input shapes.
 # -------
 from __future__ import annotations
 
-import functools
+import copy
+import inspect
 import math
 from typing import Any
 from typing import Callable
+from typing import TypeVar
 from typing import cast
 
 import torch
+from torch._guards import detect_fake_mode
 from torch.nn.attention.flex_attention import BlockMask
 from torch.nn.attention.flex_attention import _create_empty_block_mask
 from torch.nn.attention.flex_attention import _identity
@@ -210,24 +213,112 @@ def helion_flex_attention_kernel(
     return out, lse
 
 
-@functools.cache
-def _zero_block_table(
-    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
-) -> torch.Tensor:
-    """An all-zero BlockMask table (block counts or indices) for a mask that
-    has no full blocks.
+def _capturing(device: torch.device) -> bool:
+    """Whether work queued on ``device`` (its current stream) is being recorded
+    into a graph."""
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            return torch.cuda.is_current_stream_capturing()
+    # XPU graphs, and the query, came with PyTorch 2.11: before, no XPU
+    # stream captures.
+    xpu_capturing = getattr(torch.xpu, "is_current_stream_capturing", None)
+    if device.type == "xpu" and xpu_capturing is not None:
+        with torch.xpu.device(device):
+            return xpu_capturing()
+    return False
 
-    The kernel only reads it, so one tensor per shape, dtype and device serves
-    every call: allocating and zero-filling fresh tables per call would put
-    that work on the launch path (and into CUDA-graph replays) and hand the
-    fused CuTe plan a new table identity on every call.  The cache holds the
-    tables for the life of the process.
+
+_T = TypeVar("_T")
+
+
+def _device_constant(
+    cache: dict[Any, Any],
+    key: object,
+    device: torch.device,
+    make: Callable[[], _T],
+    inputs: tuple[torch.Tensor, ...],
+) -> _T:
+    """``make()``, a value of read-only tensors on ``device`` for a call with
+    the tensors ``inputs``, made once per ``key`` and kept in ``cache`` for
+    the life of the process.
+
+    - The call that makes the value waits for the stream that filled it
+      (CUDA, XPU) before keeping it, once per key, so every later call, on
+      any stream and in a graph capture too, reads complete tables.  Like the
+      allocation of the tables, that wait is a call that CUDA refuses while
+      another thread captures a graph in its default ``global`` mode
+      (``torch.cuda.graph``'s ``capture_error_mode``).
+    - A value made while the current stream of ``device`` captures a graph
+      serves that call alone: the graph fills it only when it replays.
+    - Under ``torch.compile`` and fake tensors (an active fake mode or fake
+      ``inputs``: export, shape inference) the cache is neither read nor
+      filled: the compiler traces ``make``, and a fake table holds no data.
+    - A table is made with inference mode off: one made in it would be an
+      inference tensor for every later call, which autograd does not save
+      for backward.
     """
-    return torch.zeros(shape, dtype=dtype, device=device)
+    if torch.compiler.is_compiling() or detect_fake_mode(inputs) is not None:
+        return make()
+    value = cache.get(key)
+    if value is not None:
+        return value
+    if _capturing(device):
+        return make()
+    with torch.inference_mode(False):
+        value = make()
+    if device.type == "cuda":
+        torch.cuda.current_stream(device).synchronize()
+    elif device.type == "xpu":
+        torch.xpu.current_stream(device).synchronize()
+    return cache.setdefault(key, value)
+
+
+_ZERO_BLOCK_TABLES: dict[
+    tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor
+] = {}
 
 
 def _zero_block_table_like(table: torch.Tensor) -> torch.Tensor:
-    return _zero_block_table(tuple(table.shape), table.dtype, table.device)
+    """An all-zero BlockMask table (block counts or indices) of ``table``'s
+    shape, dtype and device, for a mask that has no full blocks.
+
+    The kernel only reads it, so one tensor per shape, dtype and device serves
+    every call (``_device_constant``): allocating and zero-filling fresh
+    tables per call would put that work on the launch path (and into
+    CUDA-graph replays) and hand the fused CuTe plan a new table identity on
+    every call.
+    """
+    shape, dtype, device = tuple(table.shape), table.dtype, table.device
+    return _device_constant(
+        _ZERO_BLOCK_TABLES,
+        (shape, dtype, device),
+        device,
+        lambda: torch.zeros(shape, dtype=dtype, device=device),
+        (table,),
+    )
+
+
+_EMPTY_BLOCK_MASKS: dict[torch.device, BlockMask] = {}
+
+
+def _empty_block_mask(query: torch.Tensor, key: torch.Tensor) -> BlockMask:
+    """The BlockMask ``block_mask=None`` stands for: one sparse block spanning
+    every query and key, without a mask (``_create_empty_block_mask``).
+
+    That mask depends only on the device, and the kernels only read it, so one
+    mask per device serves every call (``_device_constant``).  Building it
+    takes about twenty small GPU launches (its KV tables, then the Q tables
+    the backward reads), which would otherwise sit on every call's launch path
+    and in every CUDA-graph replay: tens of microseconds, more than the kernel
+    itself at short sequence lengths.
+    """
+    return _device_constant(
+        _EMPTY_BLOCK_MASKS,
+        query.device,
+        query.device,
+        lambda: _create_empty_block_mask(query, key),
+        (query, key),
+    )
 
 
 def helion_flex_attention(
@@ -244,7 +335,7 @@ def helion_flex_attention(
     if score_mod is None:
         score_mod = _identity
     if block_mask is None:
-        block_mask = _create_empty_block_mask(query, key)
+        block_mask = _empty_block_mask(query, key)
     scale = 1.0 / math.sqrt(D) if scale is None else scale
     # The fused CuTe plan folds ``scale`` into the softmax multiplier of a
     # mask-only kernel, which is only an identity for a positive scale
@@ -252,7 +343,7 @@ def helion_flex_attention(
     assert scale > 0, "flex attention requires a positive scale"
     # Always pass both block lists so one kernel specialization serves every
     # mask: a BlockMask without full blocks gets cached zero-count full tables
-    # (``_zero_block_table``), so the launch path allocates nothing.
+    # (``_zero_block_table_like``), so the launch path allocates nothing.
     full_kv_num_blocks = block_mask.full_kv_num_blocks
     full_kv_indices = block_mask.full_kv_indices
     if full_kv_num_blocks is None or full_kv_indices is None:
@@ -289,7 +380,63 @@ def flex_attention_tritonbench(
     mod_type: str,
     kernel_options: dict[str, Any],
 ) -> Callable | None:
+    block_mask = _tritonbench_block_mask(block_mask, mod_type)
     return lambda: helion_flex_attention(q, k, v, score_mod, block_mask)
+
+
+def generate_doc_mask_mod(
+    mask_mod: Callable, offsets: torch.Tensor, document_id: torch.Tensor
+) -> Callable:
+    """The packed-document mask of attention-gym and TritonBench
+    (``generate_doc_mask_mod``), written for :func:`helion_flex_attention`: a
+    query and a key see each other when they are in the same document of the
+    packed sequence and ``mask_mod`` allows their positions within it.
+
+    ``offsets`` holds each document's first position and then the total length
+    (``[0, 2, 6, 9]`` for documents of 2, 4 and 3 tokens), ``document_id`` the
+    document of each position.  A mask_mod runs as device code, where a
+    subscript of a captured tensor by the position tensors
+    (``document_id[q_idx]``) does not compile, so this one reads the tensors
+    with ``hl.load``.  A tile can reach past the last position: the reads of
+    ``document_id`` are masked to it, and a position past it sees nothing.
+    """
+    num_positions = document_id.size(0)
+
+    def doc_mask_mod(
+        b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
+    ) -> torch.Tensor:
+        q_in = q_idx < num_positions
+        kv_in = kv_idx < num_positions
+        q_doc = hl.load(document_id, [q_idx], extra_mask=q_in)
+        kv_doc = hl.load(document_id, [kv_idx], extra_mask=kv_in)
+        q_logical = q_idx - hl.load(offsets, [q_doc])
+        kv_logical = kv_idx - hl.load(offsets, [kv_doc])
+        same_doc = q_in & kv_in & (q_doc == kv_doc)
+        return same_doc & mask_mod(b, h, q_logical, kv_logical)
+
+    return doc_mask_mod
+
+
+def _tritonbench_block_mask(
+    block_mask: BlockMask | None, mod_type: str
+) -> BlockMask | None:
+    """``block_mask`` with TritonBench's document mask rewritten by
+    :func:`generate_doc_mask_mod`, which Helion compiles; other masks as they
+    are.
+
+    TritonBench's ``document_mask`` mask_mod closes over ``document_id``,
+    ``offsets`` and the inner ``mask_mod`` and subscripts the tensors by the
+    position tensors.  The rewritten mask reads the same tensors and keeps the
+    block tables TritonBench computed.
+    """
+    if mod_type != "document_mask" or block_mask is None:
+        return block_mask
+    captured = inspect.getclosurevars(block_mask.mask_mod).nonlocals
+    helion_mask = copy.copy(block_mask)
+    helion_mask.mask_mod = generate_doc_mask_mod(
+        captured["mask_mod"], captured["offsets"], captured["document_id"]
+    )
+    return helion_mask
 
 
 # %%
@@ -567,7 +714,7 @@ def helion_flex_attention_backward(
     """
     B, H, M, D = query.size()
     if block_mask is None:
-        block_mask = _create_empty_block_mask(query, key)
+        block_mask = _empty_block_mask(query, key)
     scale = 1.0 / math.sqrt(D) if scale is None else scale
     assert scale > 0, "flex attention requires a positive scale"
     delta, lse2 = _flex_attention_bwd_preprocess(out, grad_out, lse)
