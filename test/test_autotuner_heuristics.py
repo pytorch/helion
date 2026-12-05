@@ -4507,6 +4507,7 @@ class TestHeuristicRegistry(TestCase):
             ),
             "metal": (
                 "metal_row_reduction",
+                "metal_streaming_reduction",
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
                 "metal_nax_matmul",

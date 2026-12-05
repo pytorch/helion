@@ -54,7 +54,7 @@ from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import SIMD_WIDTH
 from .c10_helpers import c10_source
-from .deferred_reduction import defer_group_sums
+from .deferred_reduction import defer_group_reductions
 from .export import MetalArgument
 from .export import MetalLaunch
 from .fma_fusion import fuse_multiply_adds
@@ -628,7 +628,9 @@ def _generate_msl_kernel(
         requested=bool(fn_globals.get(ONLINE_SOFTMAX_GLOBAL)),
         element_bytes={name: d.itemsize for name, d in tensor_dtypes.items()},
     )
-    body_stmts = defer_group_sums(body_stmts, param_names)
+    # Row folds and the max/min helper depend on the kernel's fast_math setting.
+    fast_math = fn_globals.get(FAST_MATH_GLOBAL) is True
+    body_stmts = defer_group_reductions(body_stmts, param_names, fast_math=fast_math)
     # The threads each SIMD group lays the tiles out over when SIMD groups
     # split the fragment or register runs' K loops (``fragment_mma``,
     # ``mpp_registers``) or the fragment grids' rows: the launch stacks one
@@ -870,9 +872,6 @@ def _generate_msl_kernel(
     # An MPP plan's line layouts (``mpp_lines``); its line code reads the
     # lane and SIMD group indices.
     mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
-    # A kernel compiled under its fast_math setting folds row values and
-    # takes max and min as MSL's own (``c10_helpers.FAST_HELPERS``).
-    fast_math = fn_globals.get(FAST_MATH_GLOBAL) is True
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
     if simdgroups == 1:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))

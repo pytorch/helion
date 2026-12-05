@@ -38,6 +38,7 @@ from ..inductor_lowering import ReductionLowering
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
 from .backend import MetalBackend
+from .loop_counter import steps_fit_int
 
 if TYPE_CHECKING:
     from ...autotuner.config_fragment import BlockSizeFragment
@@ -49,6 +50,11 @@ _SIMD_GROUPS_PER_ROW = (1, 4)
 # Threadgroups of one SIMD group measured 6-10% slower than four rows of them
 # on 12672-wide fp16 rows.
 _SIMD_GROUPS_PER_THREADGROUP = 4
+# The streaming default's pass layout: a threadgroup of threads of 4
+# consecutive 2-byte lanes, 8 bytes a thread a tile (one vector move where
+# ``lane_vectors`` vectorizes the run), 4096-element pass blocks.
+_STREAM_THREADS = MAX_THREADS_PER_THREADGROUP
+_STREAM_LANES = 4
 
 
 def _occupancy_floor(rows: int, fragment: BlockSizeFragment) -> int:
@@ -200,3 +206,108 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 )
             )
         return seeds
+
+
+class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
+    """Use a group per outer element for very long contiguous streaming passes.
+
+    Serializing an entire inner extent in one thread gives adjacent lanes the
+    stride of the outer dimension. When there is enough outer work, the
+    no-search schedule is one row per threadgroup of 1024 threads, each
+    taking 4 consecutive lanes of a 4096-element pass block.  The layout is
+    sized for 2-byte elements, 8 bytes a thread a tile, so only rows whose
+    passes load nothing but 2-byte elements qualify, and only where the
+    passes' ``int`` counters cannot step past ``INT_MAX``
+    (``steps_fit_int``).  As for ``metal_row_reduction``'s seeds, the
+    kernel's blocks are the row and its passes, with no matmul or rolled
+    reduction.  A pass reduced after its loop needs one element per thread
+    (``MetalBlockReductionStrategy._needs_loop_carried_accumulator``) and
+    keeps the search.
+    """
+
+    name = "metal_streaming_reduction"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        spec = env.config_spec
+        if not env.settings.static_shapes or spec.matmul_facts or spec.reduction_loops:
+            return []
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        outer, passes = plan
+        blocks = {b.block_id: b.size_hint for b in spec.block_sizes}
+        if set(blocks) != {outer, *passes}:
+            return []
+        # Require passes of at least 128 x 1024 elements, 32 steps of the
+        # 4096-element tile, and 256 independent groups; outside this region
+        # retain normal search.
+        if blocks.get(outer, 0) < 256 or any(
+            blocks.get(p, 0) < 128 * 1024 for p in passes
+        ):
+            return []
+        # The default's 4 lanes a thread are sized for 2-byte elements: every
+        # load the passes index must be one.
+        loads = [
+            m
+            for m in spec.memory_op_facts
+            if m.kind == "load"
+            and {*m.subscript_block_ids, *m.subscript_affine_block_ids} & set(passes)
+        ]
+        width = _STREAM_THREADS * _STREAM_LANES
+        if (
+            not loads
+            or any(m.dtype is None or m.dtype.itemsize != 2 for m in loads)
+            or not steps_fit_int(device_ir, dict.fromkeys(passes, width))
+            or _reduces_pass_after_loop(device_ir, passes)
+        ):
+            return []
+        stores = [m for m in spec.memory_op_facts if m.kind == "store"]
+        if len(stores) != 1 or stores[0].subscript_block_ids not in {
+            (outer, p) for p in passes
+        }:
+            return []
+        for m in spec.memory_op_facts:
+            if m.row_gather is not None or m.gather_numel is not None:
+                return []
+            for bid, stride, scale in zip(
+                m.subscript_affine_block_ids,
+                m.subscript_strides,
+                m.subscript_index_scales,
+                strict=True,
+            ):
+                if bid in passes and stride * scale not in (0, 1):
+                    return []
+        # The threads must all take the passes: no reduction axis of the
+        # kernel reserves threads of its own, each pass block reaches the
+        # width, and the row block admits one row.
+        backend = env.backend
+        assert isinstance(backend, MetalBackend)
+        full = Config.from_dict(
+            {
+                **spec.default_config().config,
+                "num_warps": MAX_THREADS_PER_THREADGROUP // SIMD_WIDTH,
+            }
+        )
+        if backend._reserved_reduction_threads(full, device_ir=device_ir) != 1:
+            return []
+        items = {b.block_id: b for b in spec.block_sizes}
+        if items[outer]._fragment(spec).low > 1 or not all(
+            (f := items[p]._fragment(spec)).low <= width <= f.high for p in passes
+        ):
+            return []
+        return [
+            Config(
+                block_sizes=[
+                    1 if b.block_id == outer else width for b in spec.block_sizes
+                ],
+                num_threads=[
+                    0 if b.block_id == outer else _STREAM_THREADS
+                    for b in spec.num_threads
+                ],
+                num_warps=_STREAM_THREADS // SIMD_WIDTH,
+            )
+        ]

@@ -1,4 +1,5 @@
-"""Sum a loop's cross-thread partials once, after the loop.
+"""Combine a loop's cross-thread partials once, after the loop: a sum, or a
+max whose result feeds only precise ``exp``.
 
 A contraction whose K tile spreads over a threadgroup's threads (a GEMV on
 the scalar contraction) sums each tile across the threads, then adds the sum
@@ -60,6 +61,12 @@ only by its add; and the chain's names read and assigned only by its links,
 and, but for the carried name, nowhere outside the loop: a name off the
 chain, or one read after the loop, would see each tile's sum where the
 rewrite adds them all to the carried name at the end.
+
+A single strict FP32 maximum can use the same proof with ``-inf`` and
+``c10.metal.max`` in place of ``0`` and addition. Changing the order of
+maxima may change the sign of tied zero, so the rewrite also requires all
+post-loop uses of the max to flow into precise exp (possibly through one
+subtraction). Fast-math max uses different NaN semantics and is not moved.
 """
 
 from __future__ import annotations
@@ -68,25 +75,42 @@ import ast
 import collections
 import copy
 import dataclasses
+import enum
 from typing import Iterable
 from typing import Iterator
 from typing import TypeGuard
 from typing import cast
 
-GROUP_SUM = "group_sum"
-_NS = "helion_red"
+
+class _Kind(enum.Enum):
+    SUM = ("group_sum", "float(0)")
+    MAX = ("group_max", "float(float('-inf'))")
+
+    @property
+    def helper(self) -> str:
+        return self.value[0]
+
+    @property
+    def identity(self) -> str:
+        return self.value[1]
 
 
-def defer_group_sums(stmts: list[ast.stmt], params: Iterable[str]) -> list[ast.stmt]:
-    """``stmts`` with every deferrable loop sum moved after its loop, the
-    innermost loops first.  ``params`` are the kernel's parameter names,
-    which a carry's name must not take, as it must not take any name of
-    ``stmts``."""
+def defer_group_reductions(
+    stmts: list[ast.stmt], params: Iterable[str], *, fast_math: bool
+) -> list[ast.stmt]:
+    """Move proven reductions after their loops, processing inner loops first.
+
+    ``params`` are the kernel's parameter names, which a new carry must not
+    take.  Max uses the NaN-propagating helper and additionally proves that
+    the consumer cannot observe a change in a tied zero's sign; under
+    ``fast_math`` the max helper has a different NaN contract, so no max
+    moves.
+    """
     root = ast.Module(body=list(stmts), type_ignores=[])
     taken = {*params, *(n.id for n in ast.walk(root) if isinstance(n, ast.Name))}
     for block, loop in list(_loops(root.body)):
-        before, after = _defer(loop, root, taken)
         at = next(i for i, s in enumerate(block) if s is loop)
+        before, after = _defer(loop, root, taken, block[:at], fast_math=fast_math)
         block[at : at + 1] = [*before, loop, *after]
     return root.body
 
@@ -111,44 +135,48 @@ def _uncast(node: ast.expr) -> ast.expr:
     return node
 
 
-def _is_float_cast(node: ast.expr) -> bool:
+def _is_float_cast(node: ast.AST) -> TypeGuard[ast.Call]:
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "static_cast"
         and len(node.args) == 2
+        and not node.keywords
         and isinstance(node.args[0], ast.Name)
         and node.args[0].id == "float"
     )
 
 
-def _is_group_sum(node: ast.expr) -> TypeGuard[ast.Call]:
-    """Whether ``node`` is a ``helion_red.group_sum(...)`` call."""
+def _group_call(node: ast.expr, kind: _Kind) -> TypeGuard[ast.Call]:
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == GROUP_SUM
+        and node.func.attr == kind.helper
         and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == _NS
+        and node.func.value.id == "helion_red"
         and len(node.args) >= 3
+        and not node.keywords
     )
 
 
-def _group_sum(stmt: ast.stmt) -> tuple[str, ast.Call] | None:
-    """(target, call) of ``target = helion_red.group_sum(...)``."""
+def _group_reduction(stmt: ast.stmt) -> tuple[str, ast.Call, _Kind] | None:
+    """A supported group reduction, optionally cast back to float."""
     target = _target(stmt)
     if target is None:
         return None
     assert isinstance(stmt, ast.Assign)
-    call = stmt.value
-    return (target, call) if _is_group_sum(call) else None
+    call = _uncast(stmt.value)
+    for kind in _Kind:
+        if _group_call(call, kind):
+            return target, call, kind
+    return None
 
 
 def _name_inline_sums(body: list[ast.stmt], taken: set[str]) -> None:
     """Give a sum that is an operand of an add, ``target = [cast] (other +
     [cast] sum)`` or the reverse, its own statement before the add,
     ``target_sum = sum``, which the add then reads: the form
-    :func:`_group_sum` matches.  An add of two sums names the first, which
+    :func:`_group_reduction` matches.  An add of two sums names the first, which
     the rewrite then leaves in the loop, as an add of no name it does.  The
     statement runs where the add did, so the kernel computes the same
     whether or not the sum moves."""
@@ -164,8 +192,8 @@ def _name_inline_sums(body: list[ast.stmt], taken: set[str]) -> None:
                 operand = getattr(add, side)
                 while _is_float_cast(operand):
                     holder = operand
-                    operand = cast("ast.Call", operand).args[1]
-                if not _is_group_sum(operand):
+                    operand = operand.args[1]
+                if not _group_call(operand, _Kind.SUM):
                     continue
                 name = f"{target}_sum"
                 while name in taken:
@@ -221,14 +249,13 @@ def _alias(stmt: ast.stmt) -> tuple[str, str] | None:
 
 
 @dataclasses.dataclass
-class _Sum:
-    """A deferrable sum: its statement and result, its call, the statements
-    that copy or cast its result on the way to its add, and the add's
-    statement, target and other operand, the accumulator name it reads."""
+class _Reduction:
+    """A deferrable collective and its same-kind update to a carry."""
 
     at: int
     result: str
     call: ast.Call
+    kind: _Kind
     passes: list[int]
     add: int
     target: str
@@ -236,7 +263,12 @@ class _Sum:
 
 
 def _defer(
-    loop: ast.For, root: ast.Module, taken: set[str]
+    loop: ast.For,
+    root: ast.Module,
+    taken: set[str],
+    preceding: list[ast.stmt],
+    *,
+    fast_math: bool,
 ) -> tuple[list[ast.stmt], list[ast.stmt]]:
     """Rewrite ``loop`` in place; return the statements to put before and
     after it.  ``root`` holds the kernel, whose reads outside the loop a
@@ -266,26 +298,31 @@ def _defer(
             return None
         return uses[0]
 
-    sums: list[_Sum] = []
+    reductions: list[_Reduction] = []
     for i in range(len(body)):
-        found = _group_sum(body[i])
+        found = _group_reduction(body[i])
         if found is None:
             continue
-        result, call = found
+        result, call, kind = found
+        if kind is _Kind.MAX and fast_math:
+            continue
         site, scratch, value, *rest = call.args
         if not _is_float_cast(value):
             # The carry is a float.
             continue
         if any(name in assigned for a in (site, scratch, *rest) for name in _reads(a)):
             continue
-        # The add: target = [cast] (other + operand) or (operand + other),
-        # the operand the result or a copy or float cast of it.
+        # The update must combine the carried value and the collective using
+        # the very same operation. Follow only copies and same-type casts.
         operand, at, passes = result, i, []
         use = only_use(operand, at)
         while use is not None:
-            add = _add(body[use], operand)
-            if add is not None:
-                sums.append(_Sum(i, result, call, passes, use, *add))
+            combine = _add if kind is _Kind.SUM else _maximum
+            update = combine(body[use], operand)
+            if update is not None:
+                reductions.append(
+                    _Reduction(i, result, call, kind, passes, use, *update)
+                )
                 break
             passed = _passed(body[use], operand)
             if passed is None:
@@ -301,8 +338,8 @@ def _defer(
         alias = _alias(s)
         if alias is not None:
             links[alias[1]].append((j, alias[0]))
-    by_add = {entry.add: entry for entry in sums}
-    for entry in sums:
+    by_add = {entry.add: entry for entry in reductions}
+    for entry in reductions:
         links[entry.other].append((entry.add, entry.target))
     before: list[ast.stmt] = []
     after: list[ast.stmt] = []
@@ -316,10 +353,18 @@ def _defer(
         users = {
             j for j, s in enumerate(body) if names & ({*_reads(s)} | _assigned([s]))
         }
+        kinds = {entry.kind for entry in mine}
         if (
-            not mine
+            len(kinds) != 1
             or users != {j for j, _ in chain}
             or not all(map(local, names - {acc}))
+        ):
+            continue
+        (kind,) = kinds
+        if kind is _Kind.MAX and (
+            len(mine) != 1
+            or not _has_max_identity(acc, preceding, root, loop)
+            or not _zero_sign_unobserved(root, loop, acc)
         ):
             continue
         for entry in mine:
@@ -331,19 +376,17 @@ def _defer(
             hoisted = copy.deepcopy(entry.call)
             value = hoisted.args[2]
             hoisted.args[2] = _parse_expr("static_cast(float, p)", p=carry)
-            before.append(_parse(f"{part} = float(0)"))
-            body[entry.at] = _assign(
-                part, _parse_expr("p + static_cast(float, v)", p=carry, v=value)
-            )
+            before.append(_parse(f"{part} = {kind.identity}"))
+            partial = _parse_expr("static_cast(float, v)", v=value)
+            body[entry.at] = _assign(part, _combine(kind, carry, partial))
             body[entry.add] = _assign(entry.target, ast.Name(entry.other, ast.Load()))
             dropped.update(entry.passes)
+            previous = _parse_expr(f"static_cast(float, {acc})")
+            combined = _combine(kind, previous, ast.Name(entry.result, ast.Load()))
             after.extend(
                 [
                     _assign(entry.result, hoisted),
-                    _parse(
-                        f"{acc} = static_cast(float, "
-                        f"static_cast(float, {acc}) + {entry.result})"
-                    ),
+                    _assign(acc, _parse_expr("static_cast(float, v)", v=combined)),
                 ]
             )
     loop.body = [s for j, s in enumerate(body) if j not in dropped]
@@ -449,6 +492,140 @@ def _add(stmt: ast.stmt, result: str) -> tuple[str, str] | None:
     if not isinstance(other, ast.Name):
         return None
     return stmt.targets[0].id, other.id
+
+
+def _combine(kind: _Kind, left: ast.expr, right: ast.expr) -> ast.expr:
+    if kind is _Kind.SUM:
+        return ast.BinOp(left=left, op=ast.Add(), right=right)
+    return _parse_expr("c10.metal.max(a, b)", a=left, b=right)
+
+
+def _maximum(stmt: ast.stmt, result: str) -> tuple[str, str] | None:
+    target = _target(stmt)
+    if target is None:
+        return None
+    assert isinstance(stmt, ast.Assign)
+    call = _uncast(stmt.value)
+    if not _named_call(call, "c10.metal.max", 2):
+        return None
+    left, right = map(_uncast, call.args)
+    # torch.maximum's emitter harmonizes the two operands with an identical
+    # decltype(a + b). Strip this form only for those same two operands; the
+    # resulting types are both proved FP32 (collective and carried identity).
+    if all(_is_promoting_cast(arg) for arg in (left, right)):
+        assert isinstance(left, ast.Call) and isinstance(right, ast.Call)
+        a, b = left.args[1], right.args[1]
+        if not isinstance(a, ast.Name) or not isinstance(b, ast.Name):
+            return None
+        dtype = f"decltype({a.id} + {b.id})"
+        if any(ast.unparse(arg.args[0]) != dtype for arg in (left, right)):
+            return None
+        left, right = a, b
+    # Match the carry's form, ``max(carry, result)`` with ``result`` the
+    # collective's; which operand wins a tie does not matter, since
+    # ``_zero_sign_unobserved`` proves that no consumer sees the sign of a
+    # tied zero.
+    if (
+        isinstance(left, ast.Name)
+        and isinstance(right, ast.Name)
+        and right.id == result
+    ):
+        return target, left.id
+    return None
+
+
+def _named_call(node: ast.AST, name: str, arity: int) -> TypeGuard[ast.Call]:
+    return (
+        isinstance(node, ast.Call)
+        and not node.keywords
+        and len(node.args) == arity
+        and ast.unparse(node.func) == name
+    )
+
+
+def _is_promoting_cast(node: ast.expr) -> bool:
+    return _named_call(node, "static_cast", 2) and _named_call(
+        node.args[0], "decltype", 1
+    )
+
+
+def _has_max_identity(
+    acc: str, preceding: list[ast.stmt], root: ast.Module, loop: ast.For
+) -> bool:
+    defs = [stmt for stmt in preceding if _target(stmt) == acc]
+    if len(defs) != 1:
+        return False
+    (stmt,) = defs
+    assert isinstance(stmt, ast.Assign)
+    if ast.unparse(stmt.value) != _Kind.MAX.identity:
+        return False
+    # Reject an intervening write (including conditional writes), and names
+    # reused in a different scope, rather than assuming the initial type.
+    excluded = set(ast.walk(loop)) | set(ast.walk(stmt))
+    return not any(
+        isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Store)
+        and node.id == acc
+        and node not in excluded
+        for node in ast.walk(root)
+    )
+
+
+def _zero_sign_unobserved(root: ast.Module, loop: ast.For, acc: str) -> bool:
+    """Prove all post-loop reads discard the sign of a tied zero.
+
+    c10's strict max propagates NaNs; which of two equal operands it returns
+    is unspecified, so moving the collective can change which of -0 and +0
+    wins. For now prove only the softmax-shaped consumers: precise exp,
+    optionally after one subtraction and any simple aliases. A store,
+    reciprocal, or an unknown op can observe the sign and so keeps the
+    original reduction order.
+    """
+    parents = {
+        child: node for node in ast.walk(root) for child in ast.iter_child_nodes(node)
+    }
+    inside = set(ast.walk(loop))
+    loads: dict[str, list[ast.Name]] = collections.defaultdict(list)
+    defs: collections.Counter[str] = collections.Counter()
+    for node in parents:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                loads[node.id].append(node)
+            elif isinstance(node.ctx, ast.Store):
+                defs[node.id] += 1
+
+    pending: list[tuple[ast.expr, bool]] = [
+        (read, True) for read in loads[acc] if read not in inside
+    ]
+    if not pending:
+        return False
+    seen: set[tuple[ast.expr, bool]] = set()
+    while pending:
+        use, may_subtract = pending.pop()
+        if (use, may_subtract) in seen:
+            continue
+        seen.add((use, may_subtract))
+        parent = parents.get(use)
+        if parent is None:
+            return False
+        if _named_call(parent, "metal.precise.exp", 1) and parent.args[0] is use:
+            continue
+        if _is_float_cast(parent) and parent.args[1] is use:
+            pending.append((parent, may_subtract))
+        elif (
+            may_subtract
+            and isinstance(parent, ast.BinOp)
+            and isinstance(parent.op, ast.Sub)
+        ):
+            pending.append((parent, False))
+        elif isinstance(parent, ast.Assign) and parent.value is use:
+            name = _target(parent)
+            if name is None or defs[name] != 1:
+                return False
+            pending.extend((read, may_subtract) for read in loads[name])
+        else:
+            return False
+    return True
 
 
 def _exposed(stmts: list[ast.stmt]) -> set[str]:

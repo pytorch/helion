@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import helion
-from helion._compiler.metal.deferred_reduction import defer_group_sums
+from helion._compiler.metal.deferred_reduction import defer_group_reductions
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 import helion.language as hl
@@ -170,7 +170,7 @@ def test_inline_sum_takes_a_free_name(cast_sum: bool):
             acc = static_cast(float, static_cast(float, acc_copy) + {operand})
         """
     )
-    stmts = defer_group_sums(ast.parse(source).body, ())
+    stmts = defer_group_reductions(ast.parse(source).body, (), fast_math=False)
     text = "\n".join(ast.unparse(s) for s in stmts)
     loop = next(s for s in stmts if isinstance(s, ast.For))
     assert not any("group_sum" in ast.unparse(s) for s in loop.body), text
@@ -218,6 +218,31 @@ def test_cast_sum_threads_once_after_k_loop():
     assert inside == 0 and after > 0
 
 
+def test_one_element_per_thread_cast_sum_moves_after_loop():
+    x = torch.empty(4, 4096, dtype=torch.bfloat16)
+    config = helion.Config(block_sizes=[1, 1024], num_threads=[1, 1024], num_warps=32)
+    assert _sums_in_k_loop(render_msl(row_sums, (x,), config)) == (0, 1)
+
+
+@pytest.mark.parametrize("cast", ["float", "bfloat", "half", "int"])
+def test_named_group_sum_only_defers_through_float_cast(cast: str):
+    source = textwrap.dedent(
+        f"""\
+        for offset in range(0, 1024, 32):
+            copy = acc
+            partial = static_cast({cast}, helion_red.group_sum(
+                site, scratch, static_cast(float, part), tid))
+            acc = copy + partial
+        """
+    )
+    stmts = defer_group_reductions(ast.parse(source).body, (), fast_math=False)
+    loop = next(s for s in stmts if isinstance(s, ast.For))
+    assert ("group_sum" in ast.unparse(loop)) == (cast != "float")
+    assert (
+        "group_sum" in "\n".join(ast.unparse(s) for s in stmts if s is not loop)
+    ) == (cast == "float")
+
+
 def test_carry_names_avoid_kernel_names():
     """A carry takes a name no parameter or statement of the kernel has."""
     args = (torch.zeros(4, 1024, dtype=torch.float16), torch.zeros(4))
@@ -261,7 +286,7 @@ def _deferred(loop_head: str) -> str:
             acc = static_cast(float, acc_copy + tile_sum)
         """
     )
-    stmts = defer_group_sums(ast.parse(source).body, ())
+    stmts = defer_group_reductions(ast.parse(source).body, (), fast_math=False)
     return "\n".join(ast.unparse(s) for s in stmts)
 
 
@@ -277,3 +302,83 @@ def test_only_ascending_range_loops_defer():
     ):
         kept = _deferred(head)
         assert "_carry" not in kept, kept
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def shifted_exps(x: torch.Tensor, observe_peak: hl.constexpr) -> torch.Tensor:
+    m, k = x.size()
+    out = torch.empty_like(x)
+    for row in hl.tile(m):
+        peak = hl.full([row], float("-inf"), dtype=torch.float32)
+        for col in hl.tile(k):
+            chunk_peak = x[row, col].to(torch.float32).amax(-1)
+            peak = torch.maximum(peak, chunk_peak)
+        for col in hl.tile(k):
+            expanded = peak.reshape([-1, 1])
+            value = (x[row, col].to(torch.float32) - expanded).exp()
+            if observe_peak:
+                value = value + expanded.reciprocal()
+            out[row, col] = value.to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize("observe_peak", [False, True])
+def test_wide_max_only_defers_if_tied_zero_sign_is_unobserved(observe_peak: bool):
+    args = (torch.empty(4, 4096, dtype=torch.bfloat16), observe_peak)
+    config = helion.Config(
+        block_sizes=[1, 1024, 1024], num_threads=[1, 1024, 1024], num_warps=32
+    )
+    msl = render_msl(shifted_exps, args, config)
+    kernel = msl[msl.index("kernel void _helion_shifted_exps(") :]
+    calls = [line for line in kernel.splitlines() if "helion_red::group_max(" in line]
+    assert len(calls) == 1
+    assert calls[0].startswith("        ") == observe_peak
+    assert ("_carry = c10::metal::max(" in kernel) == (not observe_peak)
+    assert "::metal::isunordered(a, b) ? NAN" in msl
+    assert "static_cast<bfloat>" in kernel
+
+
+@pytest.mark.parametrize(
+    "variant", ["ok", "live", "mixed", "wrong_combine", "narrow", "wrong_init", "fast"]
+)
+def test_max_deferral_requires_proven_kind_carry_and_consumers(variant: str):
+    initial = "float(0)" if variant == "wrong_init" else "float(float('-inf'))"
+    body = ["copy = acc"]
+    if variant == "live":
+        body.append("tl.store(other_output, copy)")
+    carry = "copy"
+    if variant == "mixed":
+        body.extend(
+            (
+                "part_sum = helion_red.group_sum(site, scratch, static_cast(float, value), tid)",
+                "sum_copy = copy + part_sum",
+            )
+        )
+        carry = "sum_copy"
+    cast = "half" if variant == "narrow" else "float"
+    body.extend(
+        (
+            f"part = static_cast({cast}, helion_red.group_max(site, scratch, static_cast(float, value), tid))",
+            "acc = copy + part"
+            if variant == "wrong_combine"
+            else f"acc = c10.metal.max({carry}, part)",
+        )
+    )
+    source = (
+        f"acc = {initial}\nfor offset in range(0, k, 32):\n"
+        + textwrap.indent("\n".join(body), "    ")
+        + "\nafter = acc\nshift = value - after\nout = metal.precise.exp(shift)\n"
+    )
+    stmts = defer_group_reductions(
+        ast.parse(source).body, (), fast_math=variant == "fast"
+    )
+    loop = next(s for s in stmts if isinstance(s, ast.For))
+    if variant == "ok":
+        assert "group_max" not in ast.unparse(loop)
+        guard = stmts[stmts.index(loop) + 1]
+        assert isinstance(guard, ast.If) and ast.unparse(guard.test) == "0 < k"
+        assert "group_max" in ast.unparse(guard)
+        assert "part_carry = c10.metal.max(" in ast.unparse(loop)
+    else:
+        assert "group_max" in ast.unparse(loop)
+        assert "_carry" not in ast.unparse(loop)
