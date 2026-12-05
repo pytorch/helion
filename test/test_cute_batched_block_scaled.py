@@ -2007,11 +2007,23 @@ def test_paired_seeds_require_dense_output_and_complete_worker_groups() -> None:
 
 
 @pytest.mark.parametrize(
-    "form", ["glu4", "glu8", "glu16", "swapped_glu", "shifted_glu", "other_half"]
+    "form",
+    # The last is the gate's unrounded FP32 product, which only the whole-K
+    # MXFP8 form stores (test_cute_batched_mxfp8).
+    [
+        "glu4",
+        "glu8",
+        "glu16",
+        "swapped_glu",
+        "shifted_glu",
+        "other_half",
+        "product_glu",
+    ],
 )
 def test_gated_column_proof(form: str) -> None:
     args = list(batched_operands("cpu", m=137, columns=256))
-    args[4] = torch.empty((3, 137, 128), dtype=torch.bfloat16)
+    stored = torch.float32 if form == "product_glu" else torch.bfloat16
+    args[4] = torch.empty((3, 137, 128), dtype=stored)
     with cpu_target():
         bound = cpu_bind(gated_batched_contraction, (*args, form))
         if form in ("glu4", "glu8", "glu16"):
@@ -2044,6 +2056,13 @@ def test_gated_column_proof(form: str) -> None:
                 inexact = cpu_bind(batched_contraction, (*args, form))
                 with pytest.raises(exc.BackendUnsupported, match=_GATE_ARITHMETIC):
                     inexact.to_code(batched_config())
+        elif form == "product_glu":
+            # A gate this plan matches, stored as its FP32 product: the
+            # limit of what a gated epilogue is stored into, whole. (The
+            # 32-bit row indices a gate keeps its form under, by name.)
+            narrow = cpu_bind(_NARROW_GATE, (*args, form))
+            with pytest.raises(exc.BackendUnsupported, match=_GATE_ARITHMETIC):
+                narrow.to_code(batched_config())
         else:
             with pytest.raises(
                 exc.BackendUnsupported, match="contraction proof declined"
@@ -2075,10 +2094,12 @@ def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> No
             assert type(restored) is type(value) and restored == value
             (plan,) = wrapper_plans(bound.to_code(choice))
             assert plan == base_plan | {flag: True}
+            # Either policy is a batched MXFP8 choice too; relabelling these
+            # NVFP4 operands fails that format's layout proof instead.
             for altered, error in (
                 (plan | {flag: 1}, reason),
                 (plan | {"fused": None}, reason),
-                (plan | {"format": "mxfp8"}, reason),
+                (plan | {"format": "mxfp8"}, "wrapper geometry"),
                 (
                     {k: v for k, v in plan.items() if k != "block_scaled_batch_size"},
                     reason,

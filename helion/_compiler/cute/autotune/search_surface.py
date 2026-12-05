@@ -6664,7 +6664,21 @@ def normalize_after_defaults(
         num_sm=config_spec.num_sm,
         # ``pid_type`` is filled after this phase: an omitted one is the first allowed choice.
         pid_type=cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
+        batched_mxfp8=config_spec.tcgen05.batched_mxfp8_available,
+        k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
+        gate_window=config_spec.tcgen05.gate_window,
+        flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
     )
+    if (
+        config_spec.tcgen05.gate_window
+        and config.get("cute_scaled_mma") is True
+        and config.get("reduction_loops")
+    ):
+        # The native contraction replays the window's reduction on the
+        # registers of the lane that owns the row
+        # (``block_scaled_window_program``): no loop of it exists to roll,
+        # whatever chunk its extent's hint would give the generic lowering.
+        config["reduction_loops"] = [None] * len(config_spec.reduction_loops)
 
 
 def _normalize_enum_fragment(
@@ -8228,6 +8242,10 @@ def cute_flat_fields(
                 gated_lane_pairs=config_spec.tcgen05.gated_lane_pairs_available,
                 placement=possible_row_placement(config_spec),
                 single_output=len(config_spec.store_indices) == 1,
+                batched_mxfp8=config_spec.tcgen05.batched_mxfp8_available,
+                k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
+                gate_window=config_spec.tcgen05.gate_window,
+                flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
             ).items()
         )
     elif (

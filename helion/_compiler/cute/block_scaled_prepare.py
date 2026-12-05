@@ -81,8 +81,22 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             ", routes: cute.Tensor, owners: cute.Tensor, other_out: cute.Tensor"
         )
         scale_call += ", placement=(routes, owners, other_out)"
+    if "window_program" in plan:
+        scale_args += ", codes: cute.Tensor"
+        scale_call += ", window_codes=(codes,)"
+    if "k_prefix_block" in plan:
+        # The bound of each batch's K blocks (``block_scaled_k_prefix``).
+        scale_args += ", k_bounds: cute.Tensor"
+        scale_call += ", k_prefix=(k_bounds,)"
+    if "row_base_index" in plan:
+        # The device offset of the first row (``block_scaled_row_base``).
+        scale_args += ", row_base: cute.Tensor"
+        scale_call += ", row_base=(row_base,)"
     if plan.get("fused") is not None:
-        calls = f"    _consumer.fused_entry(a, b, sa, sb, output, alpha, stream{prefix_arg}{scale_call})\n"
+        # E4M3 rows and E8M0 atoms need no transform: the batched MXFP8
+        # consumer reads both sources as they are (``direct_entry``).
+        entry = "direct_entry" if plan.get("format") == "mxfp8" else "fused_entry"
+        calls = f"    _consumer.{entry}(a, b, sa, sb, output, alpha, stream{prefix_arg}{scale_call})\n"
         return (
             "@cute.jit\n"
             "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, "
@@ -318,7 +332,7 @@ def preparation_source(plan: Mapping[str, object]) -> str:
 
 
 def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
-    if plan.get("format") == "mxfp8":
+    if plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan:
         from .mxfp8_prepare import make_mxfp8_entry
 
         return make_mxfp8_entry(plan)
@@ -348,6 +362,7 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
                 }[name]
                 for name in cast("tuple[str, ...]", plan["round_dtypes"])
             ),
+            operand_format="mxfp8" if plan.get("format") == "mxfp8" else "nvfp4",
             pdl=bool(plan.get("pdl", False)),
             block_scaled_batch_size=cast(
                 "int | None", plan.get("block_scaled_batch_size")
@@ -368,10 +383,24 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             stream_rhs=plan.get("stream_rhs") is True,
             idle_exit=plan.get("idle_exit") is True,
             pooled=plan.get("pooled") is True,
+            rows_first=plan.get("rows_first") is True,
             mixed_rows=plan.get("mixed_rows") is True,
             epilogue_teams=cast("int", plan.get("epilogue_teams", 1)),
+            window_program=cast("tuple | None", plan.get("window_program")),
             warp_route=plan.get("warp_route") is True,
             epilogue_n=int(cast("int", plan.get("epilogue_n", 64))),
+            rhs_k_leading=plan.get("rhs_k_leading") is True,
+            k_prefix_block=cast("int", plan.get("k_prefix_block", 0)),
+            k_prefix_comparison_int32=plan.get("k_prefix_comparison_int32") is True,
+            balanced_workers=plan.get("balanced_workers") is True,
+            row_base=(
+                (
+                    cast("int", plan["row_base_index"]),
+                    cast("int", plan["row_base_shift"]),
+                )
+                if "row_base_index" in plan
+                else None
+            ),
         )
 
     namespace: dict[str, Any] = {

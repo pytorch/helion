@@ -109,6 +109,7 @@ def batched_contraction(
             "swapped_glu",
             "shifted_glu",
             "other_half",
+            "product_glu",
             "clamped_glu",
             "unequal_clamp",
         ):
@@ -134,7 +135,7 @@ def batched_contraction(
             hl.store(
                 out,
                 [e, m.index if form == "indexed_glu" else m, col],
-                gate.to(torch.bfloat16),
+                gate if form == "product_glu" else gate.to(torch.bfloat16),
                 extra_mask=(m.index < span)[:, None],
             )
         elif routes is not None and owners is not None and other is not None:

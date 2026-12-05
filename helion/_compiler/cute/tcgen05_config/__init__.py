@@ -94,12 +94,32 @@ class CuteTcgen05Config:
         # Set by the scaled-contraction rewrite: the root stores a rounded
         # eight-column gate, so the lane-paired block-scaled store is a choice.
         self.gated_lane_pairs_available: bool = False
-        # Set by the scaled-contraction rewrite: the kernel has one root and
-        # no statement with an effect that the contraction does not own
-        # (``block_scaled_mma.batch_offered``), so a contraction under a
-        # leading batch index is offered the batched forms.
+        # Set by the scaled-contraction rewrite and by ``expose_scaled_dot``:
+        # the kernel has one root and no statement with an effect that the
+        # contraction does not own (``block_scaled_mma.batch_offered``), so a
+        # contraction under a leading batch index is offered the batched
+        # forms.
         # ``batched_block_scaled_grid`` is zero without it.
         self.batched_scaled_offered: bool = False
+        # Set by ``expose_scaled_dot``: the root's block-scaled contraction is
+        # a whole-K E4M3 / E8M0 ``hl.dot_scaled`` under a leading batch index,
+        # so the batched direct consumer's vocabulary is the MXFP8 one.
+        self.batched_mxfp8_available: bool = False
+        # Also set there: that contraction reads its right operand along the
+        # leading matrix axis. (One CTA a tile or two contract it; the starts
+        # leave out the paired 128 by 256 tile, which was measured on the
+        # K-contiguous operand alone: ``batched_dot_seeds``.)
+        self.batched_mxfp8_leading_rhs: bool = False
+        # Also set there: the K block of that contraction's operand mask
+        # (``block_scaled_k_prefix``), which the K tiles divide; 0 without one.
+        self.batched_mxfp8_k_block: int = 0
+        # Also set there: a store of that contraction has one index, a flat
+        # destination (rows behind a device offset, ``block_scaled_row_base``).
+        self.batched_mxfp8_flat_store: bool = False
+        # Set by ``expose_scaled_dot``: the gated values of one window where
+        # the root quantizes its gate again (``block_scaled_window_program``),
+        # a dense result with one plane of codes; else zero.
+        self.gate_window: int = 0
         # ``register_search_surface`` has planned the search: from then on
         # ``search_enabled`` and ``matmul_block_ids`` name the GEMM it took,
         # and a batched fp32 dot it did not take gets no operand analysis

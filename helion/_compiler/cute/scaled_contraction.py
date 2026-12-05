@@ -554,7 +554,10 @@ def expose_scaled_contractions(device_ir: DeviceIR) -> int:
         # Enable a search axis on the actual rounded paired-column store, for
         # every group the matcher proves: a lane's registers hold whole pairs
         # of a row whatever the group. The final MMA matcher must still prove
-        # the column indices, scales, layout and bounds.
-        if len(stores) == 1 and match_gated_columns(stores[0]) is not None:
-            env.config_spec.tcgen05.gated_lane_pairs_available = True
+        # the column indices, scales, layout and bounds. A gate stored as its
+        # FP32 product has no BF16 pairs to pack.
+        if len(stores) == 1 and (gated := match_gated_columns(stores[0])) is not None:
+            env.config_spec.tcgen05.gated_lane_pairs_available = (
+                gated.dtype == torch.bfloat16
+            )
     return count

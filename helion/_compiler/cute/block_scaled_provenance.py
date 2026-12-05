@@ -27,6 +27,8 @@ from ..indexing_strategy import subscript_tile_info
 from ..variable_origin import TileBeginOrigin
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from torch.fx import Node
 
     from .scaled_contraction import _ScaledPair
@@ -257,14 +259,41 @@ def packed_store_axis(value: object, env: CompileEnvironment) -> int | None:
     return None
 
 
+def _full_range(node: Node) -> int | None:
+    """The literal extent of ``arange(extent)`` counting 0, 1, ... in int32/int64."""
+    extent = node.args[0] if len(node.args) == 1 else None
+    kw = node.kwargs
+    if (
+        node.target is not torch.ops.prims.iota.default
+        or type(extent) is not int
+        or extent <= 0
+        or type(kw.get("start")) is not int
+        or kw.get("start") != 0
+        or type(kw.get("step")) is not int
+        or kw.get("step") != 1
+        or kw.get("dtype") not in (torch.int32, torch.int64)
+    ):
+        return None
+    return extent
+
+
 def integer_recipe(
     node: object,
     env: CompileEnvironment,
     *,
     subscript: bool = False,
     budget: int = 512,
+    ranges: bool = False,
+    leaves: Mapping[Node, IntegerRecipe] | None = None,
 ) -> IntegerRecipe | None:
-    """Translate a bounded, typed integer DAG without evaluating input data."""
+    """Translate a bounded, typed integer DAG without evaluating input data.
+
+    ``ranges`` also admits a full ``arange(extent)`` as the coordinate
+    ``IntegerRecipe("range", value=extent)``: the K groups of a contraction
+    that takes its whole K extent in one operation, where no tile names them.
+    ``leaves`` are nodes the caller has proved to be a coordinate of its own:
+    each stands for its recipe instead of being translated.
+    """
     memo: dict[torch.fx.Node, IntegerRecipe | None] = {}
     remaining = budget
     depth = 0
@@ -276,6 +305,8 @@ def integer_recipe(
             return None
         if type(value) is int:
             return IntegerRecipe("constant", value=value)
+        if leaves and isinstance(value, torch.fx.Node) and value in leaves:
+            return leaves[value]
         if as_subscript:
             coordinate = packed_subscript_coordinate(value, env)
             if coordinate is not None:
@@ -324,6 +355,8 @@ def integer_recipe(
             return visit(node.args[0])
         if bits is None:
             return None
+        if ranges and (extent := _full_range(node)) is not None:
+            return IntegerRecipe("range", value=extent, bits=bits)
         if (
             node.target is torch.ops.prims.convert_element_type.default
             and len(node.args) == 2
@@ -380,6 +413,101 @@ def subscript_tile(index: object) -> object:
     ):
         return index.args[0]
     return index
+
+
+def index_dimensions(
+    node: object,
+    env: CompileEnvironment,
+    *,
+    ranges: bool = False,
+    budget: int = 512,
+) -> tuple[frozenset[tuple[str, int]], ...] | None:
+    """For each dimension of an index tensor, the coordinates that count
+    along it: ``("coordinate", axis)`` for a tile's index and, with
+    ``ranges``, ``("range", extent)`` for a full ``arange``.
+
+    ``integer_recipe`` gives the formula of an index and drops its shape:
+    ``m.index[:, None]`` and ``m.index[None, :]`` have one recipe. A gather
+    whose value has a row axis and a group axis needs both facts. A scalar
+    has no dimension. None for an expression the recipe does not follow.
+    """
+    memo: dict[torch.fx.Node, tuple[frozenset[tuple[str, int]], ...] | None] = {}
+    remaining = budget
+
+    def visit(value: object) -> tuple[frozenset[tuple[str, int]], ...] | None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            return None
+        if type(value) is int:
+            return ()
+        if not isinstance(value, torch.fx.Node) or value.op != "call_function":
+            return None
+        if value not in memo:
+            memo[value] = None
+            dimensions = translate(value)
+            shape = value.meta.get("val")
+            if dimensions is not None and len(dimensions) != (
+                shape.ndim if isinstance(shape, torch.Tensor) else 0
+            ):
+                dimensions = None
+            memo[value] = dimensions
+        return memo[value]
+
+    def translate(node: Node) -> tuple[frozenset[tuple[str, int]], ...] | None:
+        if (
+            node.target is tile_ops.tile_index
+            and len(node.args) == 1
+            and not node.kwargs
+        ):
+            axis = _size_axis(node.args[0], env)
+            return None if axis is None else (frozenset({("coordinate", axis)}),)
+        if node.target in (memory_ops.load, view_ops.subscript):
+            if len(node.args) not in (2, 4) or node.kwargs:
+                return None
+            if len(node.args) == 4 and node.args[2:] != (None, None):
+                return None
+            indices = node.args[1]
+            source = visit(node.args[0])
+            if source is None or not isinstance(indices, (tuple, list)):
+                return None
+            kept = list(source)
+            dimensions: list[frozenset[tuple[str, int]]] = []
+            for item in indices:
+                if item is None:
+                    dimensions.append(frozenset())
+                elif item == slice(None) and kept:
+                    dimensions.append(kept.pop(0))
+                else:
+                    return None
+            return (*dimensions, *kept)
+        if ranges and (extent := _full_range(node)) is not None:
+            return (frozenset({("range", extent)}),)
+        if (
+            node.target is torch.ops.prims.convert_element_type.default
+            and len(node.args) == 2
+            and not node.kwargs
+        ):
+            return visit(node.args[0])
+        binary = (node.target in _INTEGER_BINARY and not node.kwargs) or (
+            node.target is torch.ops.aten.div.Tensor_mode
+            and node.kwargs == {"rounding_mode": "floor"}
+        )
+        if binary and len(node.args) == 2:
+            left, right = (visit(argument) for argument in node.args)
+            if left is None or right is None:
+                return None
+            # The operands broadcast from their last dimension.
+            rank = max(len(left), len(right))
+            padded = [
+                (frozenset(),) * (rank - len(side)) + side for side in (left, right)
+            ]
+            return tuple(a | b for a, b in zip(*padded, strict=True))
+        if node.target in (_tracing_ops._get_symnode, torch.ops.aten.sym_size.int):
+            return ()
+        return None
+
+    return visit(node)
 
 
 def _plain_load(node: object, dtype: torch.dtype) -> Node | None:

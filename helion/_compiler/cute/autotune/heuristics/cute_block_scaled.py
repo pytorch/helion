@@ -23,12 +23,13 @@ from ...block_scaled_config import batched_block_scaled_grid
 from ...block_scaled_config import batched_projection_shape
 from ...block_scaled_config import block_scaled_choices
 from ...block_scaled_config import epilogue_teams_fit
+from ...block_scaled_config import launch_within_reservation
 from ...block_scaled_config import nvfp4_accumulator_schedule_fits
 from ...block_scaled_config import nvfp4_max_stages
 from ...block_scaled_config import paired_direct_geometry
-from ...block_scaled_config import pooled_batches_fit
 from ...block_scaled_config import possible_row_placement
 from ...block_scaled_config import shared_batch_workers
+from .cute_batched_dot import batched_dot_seeds
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -61,13 +62,13 @@ def _launch_stays_in_budget(
     bn = _seed_geometry_int(config, "cute_scaled_tile_n")
     rows = 128 * cluster
     tiles = ((m_extent + rows - 1) // rows) * ((n_extent + bn - 1) // bn)
-    if config.get("cute_scaled_persistent") == POOLED_SCHEDULE:
-        return pooled_batches_fit(batches, tiles, cluster, available)
-    return (
-        shared_batch_workers(
-            available, batches, tiles, reserved=reserved, cluster=cluster
-        )
-        is not None
+    return launch_within_reservation(
+        config.get("cute_scaled_persistent"),
+        batches,
+        tiles,
+        cluster,
+        available,
+        reserved,
     )
 
 
@@ -120,6 +121,13 @@ class CuteBlockScaledMmaHeuristic(AutotunerHeuristic):
             and spec.target_device_capability[0] == 10
             and len(device_ir.root_ids) == 1
         )
+
+    @classmethod
+    def should_promote(cls, env: CompileEnvironment) -> bool:
+        """Without a search, the batched whole-K MXFP8 contraction runs its
+        first native start: no generic lowering has an axis for the K groups
+        of its scale gather. Every other form keeps the generic default."""
+        return env.config_spec.tcgen05.batched_mxfp8_available
 
     @staticmethod
     def gated_accumulator_seed(
@@ -326,6 +334,9 @@ class CuteBlockScaledMmaHeuristic(AutotunerHeuristic):
         base = env.config_spec._base_default_config().config
         if (partition_key := env.config_spec.cute_mxfp8_partition_key) is not None:
             base[partition_key] = 1
+        if env.config_spec.tcgen05.batched_mxfp8_available:
+            # The batched whole-K contraction has starts of its own.
+            return batched_dot_seeds(env, device_ir, base)
         variants = (
             (
                 (1, 128, 128, 2, True),
