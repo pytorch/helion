@@ -6942,6 +6942,22 @@ def lane_chunk_softmax(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def lane_chunk_softmax_and_exponentials(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n = x.size()
+    out = torch.empty_like(x)
+    exps = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            e = torch.exp(v - v.amax(-1)[:, None])
+            exps[tile_m, tile_n] = e
+            out[tile_m, tile_n] = e / e.sum(-1)[:, None]
+    return out, exps
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def lane_chunk_welford(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     m, n = x.size()
     mean_out = torch.empty([m], dtype=torch.float32, device=x.device)
@@ -7278,6 +7294,25 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
                 torch.testing.assert_close(out, expected)
                 self.assertEqual(lane_loops, 3)
 
+    def test_store_between_dependent_reductions(self) -> None:
+        """A store of the exponentials, which need only the max, runs in the
+        sum's pass: on lanes alone, and on threads x lanes, where that pass
+        reads the max combined over the threads."""
+        x = torch.randn(32, 200, device=DEVICE)
+        chunks = _chunks(x, 16)
+        expected = torch.cat([c.softmax(-1) for c in chunks], -1)
+        expected_exps = torch.cat(
+            [torch.exp(c - c.amax(-1, keepdim=True)) for c in chunks], -1
+        )
+        for config in (_LANE_CONFIG, _THREADS_AND_LANES):
+            with self.subTest(config=config):
+                (out, exps), lane_loops = self._run(
+                    lane_chunk_softmax_and_exponentials, config, x
+                )
+                torch.testing.assert_close(out, expected)
+                torch.testing.assert_close(exps, expected_exps)
+                self.assertEqual(lane_loops, 3)
+
     def test_welford_chunks(self) -> None:
         """A masked integer count beside a sum, then a centred sum of squares
         that needs the chunk mean, merged into carries once per tile."""
@@ -7290,9 +7325,10 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
         )
         self.assertEqual(lane_loops, 2)
 
-    def test_group_collective_in_two_passes(self) -> None:
-        """The reduction input needs a mean over the threaded column dim, so
-        the fold pass and the store's pass both run that group collective."""
+    def test_group_collective_beside_its_store(self) -> None:
+        """The reduction input needs a mean over the threaded column dim: the
+        pass that folds the sums runs that group collective, and the store,
+        whose value needs no fold, runs beside them in that one pass."""
         x = torch.randn(250, 128, device=DEVICE)
         config = helion.Config(block_sizes=[16, 16], num_threads=[0, 1])
         (out, sums), lane_loops = self._run(lane_center_and_column_sums, config, x)
@@ -7304,7 +7340,7 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
             rtol=1e-4,
             atol=1e-4,
         )
-        self.assertEqual(lane_loops, 2)
+        self.assertEqual(lane_loops, 1)
 
     def test_carries_update_once_per_tile(self) -> None:
         """A sum carry, a max carry with a -inf init and a lane-invariant tile
@@ -7528,7 +7564,8 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
         x = torch.randn(32, 40, device=DEVICE)
         out = torch.empty_like(x)
         sums, lane_loops = self._run(lane_store_beside_argument, _LANE_CONFIG, x, out)
-        self.assertEqual(lane_loops, 2)
+        # The store's value needs no fold: it runs in the fold's pass.
+        self.assertEqual(lane_loops, 1)
         torch.testing.assert_close(out, x * 2.0)
         torch.testing.assert_close(sums, x.sum(-1))
 

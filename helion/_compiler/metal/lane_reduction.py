@@ -18,8 +18,12 @@ CuTe's ``split_lane_loop_reductions`` does for CuTe DSL:
   latest stage it reads;
 - each stage's markers get a pass over the lanes that recomputes the variant
   statements their inputs need and folds them.  Invariant statements run once,
-  between the passes, after the markers they read, and a final pass runs every
-  variant statement no pass folded, stores included;
+  between the passes, after the markers they read.  A store runs in the first
+  pass that has every value it reads, unless a later pass also needs a value
+  it would add to that pass beyond the folds': then it waits, so that it adds
+  no recomputation.  A final pass runs every variant statement no pass ran:
+  the stores that read the last stage's folds or still wait, and any
+  assignment that nothing reads;
 - a fold over a block that also has threads folds each thread's lanes into a
   partial, and one collective after the pass combines the threads.  The
   collective runs outside every lane loop, at the top level of the device
@@ -619,8 +623,48 @@ def _schedule(body: LaneBody, lane_var: str) -> list[int | LanePass]:
         return sorted(needed)
 
     last = max(stage[index] for index in body.reductions)
+    read = {
+        definitions[index][name]
+        for index in range(count)
+        for name in body.reads[index]
+        if name in definitions[index]
+    }
+    # The variant statements whose values no statement here reads: the
+    # stores, and any assignment left unread, which the final pass runs too.
+    roots = [index for index in range(count) if variant[index] and index not in read]
+    stores = [index for index in roots if _is_store(body.statements[index])]
     schedule: list[int | LanePass] = []
-    folded: set[int] = set()
+    ran: set[int] = set()
+
+    def early_stores(current: int, folds: list[int]) -> list[int]:
+        """The stores that run in the pass of ``folds``, beside them.
+
+        A store in a later pass recomputes the values it shares with the
+        folds, once more per element.  A store whose inputs are ready runs
+        here instead, unless a later pass also needs a value it would add
+        beyond the folds' (for a later fold, a store that waits, or an
+        unread assignment): then it waits, so that it never adds a
+        recomputation.  A store that waits can make another one's values
+        needed later, so the choice repeats until it holds."""
+        computed = set(variant_slice(folds))
+        later_folds = [index for index in body.reductions if stage[index] > current + 1]
+        early = [
+            index for index in stores if index not in ran and stage[index] <= current
+        ]
+        while True:
+            waiting = [
+                index for index in roots if index not in ran and index not in early
+            ]
+            later = set(variant_slice(later_folds + waiting))
+            keep = [
+                index
+                for index in early
+                if not later & (set(variant_slice([index])) - computed)
+            ]
+            if keep == early:
+                return early
+            early = keep
+
     for current in range(last + 1):
         schedule.extend(
             index
@@ -632,12 +676,10 @@ def _schedule(body: LaneBody, lane_var: str) -> list[int | LanePass]:
         if current == last:
             break
         folds = [index for index in body.reductions if stage[index] == current + 1]
-        statements = variant_slice(folds)
-        folded.update(statements)
+        statements = variant_slice(folds + early_stores(current, folds))
+        ran.update(statements)
         schedule.append(LanePass(statements, folds))
-    rest = variant_slice(
-        [index for index in range(count) if variant[index] and index not in folded]
-    )
+    rest = variant_slice([index for index in roots if index not in ran])
     if rest:
         schedule.append(LanePass(rest, []))
     return schedule
