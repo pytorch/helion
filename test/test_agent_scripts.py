@@ -9,6 +9,7 @@ import contextlib
 from dataclasses import replace
 import errno
 import fcntl
+import gc
 import importlib.metadata
 import importlib.util
 import json
@@ -118,7 +119,7 @@ def board(tmp_path, monkeypatch):
         lambda info: FAKE_OWNERS.get((info.st_dev, info.st_ino), "me"),
     )
     root = gpu_board.board_dir()
-    gpu_board.BoardDir(root)  # creates the directories
+    gpu_board.BoardDir(root).close()  # creates the directories
     return root
 
 
@@ -261,6 +262,58 @@ def test_durations():
 
 # --------------------------------------------------------------------------
 # gpu_board: the files
+
+
+def test_board_dir_releases_descriptors(board):
+    directory = gpu_board.BoardDir(board)
+    fds = (directory.fd, directory.claims_fd, directory.chat_fd)
+    del directory
+    gc.collect()
+    for fd in fds:
+        with pytest.raises(OSError) as error:
+            os.fstat(fd)
+        assert error.value.errno == errno.EBADF
+
+
+def test_board_dir_closes_descriptors_once(board, monkeypatch):
+    closed = []
+    real_close = os.close
+
+    def record_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", record_close)
+        directory = gpu_board.BoardDir(board)
+        directory.close()
+        directory.close()
+    assert sorted(closed) == sorted(
+        (directory.fd, directory.claims_fd, directory.chat_fd)
+    )
+
+
+def test_board_dir_releases_descriptors_on_validation_error(board, monkeypatch):
+    opened = []
+    real_fstat = os.fstat
+
+    def fail_on_chat(fd):
+        if fd not in opened:
+            opened.append(fd)
+            if len(opened) == 3:
+                raise OSError("injected validation failure")
+        return real_fstat(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fail_on_chat)
+        with pytest.raises(OSError) as failure:
+            gpu_board.BoardDir(board)
+    # The traceback keeps the partially initialized object alive during the checks.
+    assert str(failure.value) == "injected validation failure"
+    for fd in opened:
+        with pytest.raises(OSError) as error:
+            real_fstat(fd)
+        assert error.value.errno == errno.EBADF
 
 
 def test_board_directories_and_own_files(board):
