@@ -605,11 +605,21 @@ def _finalize_shared_reduce_groups(s: _DeviceBodyState) -> None:
 
 
 def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
+    from ..early_sweep_loads import copy_early_sweep_loads
+    from ..early_sweep_loads import drop_unused_early_loads
     from ..fuse_two_pass_loads import fuse_two_pass_loads
 
     ctx = s.ctx
     exact_thread_block_dims = ctx.exact_thread_block_dims
     assert exact_thread_block_dims is not None
+    # A later sweep's load of an operand no reduction reads goes in the first
+    # sweep too, where the fuser below caches it; a copy it does not cache is
+    # removed again after it.
+    early = ctx.config.get("cute_early_sweep_loads", False) is True
+    if early:
+        s.kernel_body = copy_early_sweep_loads(
+            s.kernel_body, ctx.tensor_dtypes_str_skip
+        )
     s.kernel_body = fuse_two_pass_loads(
         s.kernel_body,
         ctx.constexpr_values,
@@ -630,6 +640,8 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
         # rolled vector sums and the rolled cluster online pair.
         carry_vector_values=not (_independent_reduction(s) or _cluster_warp_online(s)),
     )
+    if early:
+        s.kernel_body = drop_unused_early_loads(s.kernel_body)
 
 
 def _unroll_proved_warp_rows(s: _DeviceBodyState) -> None:

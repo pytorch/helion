@@ -251,6 +251,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     register_lane_vector_width_specs(config_spec)
     from .analysis.indexed_row_phases import indexed_row_phases
     from .analysis.routed_row_schema import register_row_schema
+    from .early_sweep_loads import has_late_read_operands
     from .guarded_lanes import has_guarded_lane_sites
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
@@ -304,6 +305,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # which is tunable at every extent of a reduction kernel
     # (``predicated_element_loads_offered``).
     config_spec.cute_window_tap_sites = has_window_taps(env, device_ir)
+    # A row reduction that loads an operand none of its reductions reads (a
+    # BatchNorm's residual): loading it in the first sweep, beside the
+    # reductions' loads, is tunable at every extent
+    # (``early_sweep_loads_offered``).
+    config_spec.cute_late_read_sites = has_late_read_operands(env, device_ir)
     # A row reduction that loads an operand indexed by the reduction dimension
     # alone (a LayerNorm's weight and bias, ``w[:]``) beside the rows it
     # tiles: staging it once per CTA of several row groups is tunable at

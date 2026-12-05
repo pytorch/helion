@@ -108,6 +108,7 @@
  "test/test_cute_dot_scaled.py": 1.3,
  "test/test_cute_dynamic_reduction_seeds.py": 19.1,
  "test/test_cute_dynamic_vector_reduction.py": 8.6,
+ "test/test_cute_early_sweep_loads_cuda.py": 14.1,
  "test/test_cute_epi_tma_aux.py": 17.3,
  "test/test_cute_epi_warp_groups.py": 8.2,
  "test/test_cute_epilogue.py": 1.9,

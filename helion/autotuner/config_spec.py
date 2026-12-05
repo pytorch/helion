@@ -1442,6 +1442,12 @@ class ConfigSpec:
         # has_window_taps``), so ``cute_predicated_element_loads`` is tunable
         # at every extent of a kernel with a reduction and no matmul.
         self.cute_window_tap_sites = False
+        # Set by DeviceIR analysis: a reduction kernel that loads, indexed by
+        # the reduction dimension and every grid dimension, a tensor no
+        # reduction reads (``early_sweep_loads.has_late_read_operands``), so
+        # ``cute_early_sweep_loads`` is tunable at every extent of a kernel
+        # without a matmul.
+        self.cute_late_read_sites = False
         self.cute_scaled_mma_available = False
         self.cute_mxfp8_fused_scales_available = False
         self.cute_mxfp8_sf_tma_available = False

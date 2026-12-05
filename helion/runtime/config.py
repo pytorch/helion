@@ -190,6 +190,7 @@ class Config(Mapping[str, object]):
         cute_guarded_lanes: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
+        cute_early_sweep_loads: bool | None = None,
         cute_store_packet_tiers: bool | None = None,
         cute_defer_tile_reduce: bool | None = None,
         cute_accumulate_stores: bool | None = None,
@@ -542,8 +543,26 @@ class Config(Mapping[str, object]):
                 kernels with a reduction and no matmul that load one tensor
                 at subscripts a constant apart (the taps of a window,
                 such as a 2 x 2 average pool's ahead of a BatchNorm's
-                statistics), and elsewhere rejected (an explicit False is
-                dropped).
+                statistics), or, where ``cute_early_sweep_loads`` is
+                offered, that load any tensor through a gathered or computed
+                coordinate or under an ``extra_mask`` (the element loads the
+                early sweep issues beside the reductions' own are masked
+                where the row pads), and elsewhere rejected (an explicit
+                False is dropped).
+            cute_early_sweep_loads: In a reduction that sweeps its rows
+                several times, load an operand that only a later sweep reads
+                (the residual a BatchNorm adds to its normalized rows) in the
+                first sweep, beside the loads the reductions read, and keep
+                it in registers until the later sweep, instead of loading it
+                after the reductions.  The same elements are read, so every
+                value is unchanged; a load the register cache cannot take
+                (``cute_reduction_reloads`` ``"gmem"``, a store in between
+                that may write the element) stays in the later sweep.  Off
+                by default; offered to the autotuner on kernels with a
+                reduction and no matmul that load a tensor no reduction reads,
+                indexed by the reduction dimension and every dimension of the
+                grid (not a tensor every tile along a grid dimension shares),
+                and elsewhere rejected (an explicit False is dropped).
             cute_store_packet_tiers: Store a vector lane loop's elements in
                 narrower packets where a row fails the full packet's
                 alignment check at run time (an output whose row stride is
@@ -1040,6 +1059,7 @@ class Config(Mapping[str, object]):
             "cute_guarded_lanes": cute_guarded_lanes,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
+            "cute_early_sweep_loads": cute_early_sweep_loads,
             "cute_store_packet_tiers": cute_store_packet_tiers,
             "cute_defer_tile_reduce": cute_defer_tile_reduce,
             "cute_accumulate_stores": cute_accumulate_stores,
