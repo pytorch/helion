@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 import math
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 import torch
 from torch._decomp.decompositions import silu as core_silu
 import torch._inductor.decomposition as inductor_decomp
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn.attention.flex_attention import create_block_mask
 from torch.nn.attention.flex_attention import create_mask
 import torch.nn.functional as F
@@ -66,6 +68,7 @@ from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
 from helion._testing.paged_attention_batch import paged_batch
+import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
 from helion.runtime.settings import is_pallas_interpret
@@ -2076,6 +2079,36 @@ class TestExamples(RefEagerTestBase, TestCase):
         check_example(
             "fp8_attention",
             args,
+            expected,
+            fn_name="fp8_attention_kernel",
+            block_sizes=[64, 64],
+            atol=0.2,
+            rtol=0.1,
+        )
+
+    @onlyBackends(["triton"])
+    @skipIfCudaCapabilityLessThan((9, 0), reason="FP8 requires CUDA capability >= 9.0")
+    def test_fp8_attention_long_uniform_rows(self):
+        """At 2048 equal scores every softmax weight is 2**-11, below FP8's
+        smallest subnormal (2**-9).  The kernel casts the weights relative to
+        the row max (here 1) to FP8, and so does the reference: both give the
+        mean of V, where normalized weights cast to FP8 would give zero."""
+        batch, heads, seq_len, head_dim = 1, 2, 2048, 64
+        shape = (batch, heads, seq_len, head_dim)
+        q = torch.zeros(shape, dtype=HALF_DTYPE, device=DEVICE)
+        k = torch.randn(shape, dtype=HALF_DTYPE, device=DEVICE)
+        v = 1.0 + 0.5 * torch.randn(shape, dtype=HALF_DTYPE, device=DEVICE)
+        mod = import_path(EXAMPLES_DIR / "fp8_attention.py")
+        q_fp8, k_fp8, v_fp8 = mod.preprocess_fp8_attention_inputs(q, k, v)
+        expected = mod.fp8_attention_pytorch(q, k, v)()
+        # Each row is the mean of V, within half an FP8 step near 1.
+        mean_v = v_fp8.float().mean(dim=-1).reshape(batch, heads, 1, head_dim)
+        torch.testing.assert_close(
+            expected.float(), mean_v.expand(shape), atol=0.0625, rtol=0.0
+        )
+        check_example(
+            "fp8_attention",
+            (q_fp8, k_fp8, v_fp8, batch, heads),
             expected,
             fn_name="fp8_attention_kernel",
             block_sizes=[64, 64],
@@ -4284,6 +4317,84 @@ class TestExamples(RefEagerTestBase, TestCase):
         out = mod.helion_flex_attention(q, k, v)
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
         torch.testing.assert_close(out, expected, atol=1e-1, rtol=1e-1)
+        # ``block_mask=None`` reuses one empty mask per device rather than
+        # building one on every call.
+        self.assertIs(mod._empty_block_mask(q, k), mod._empty_block_mask(q, k))
+
+    @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @onlyOn(["cuda", "rocm"])
+    def test_flex_attention_empty_mask_in_cuda_graph(self):
+        """A captured call without a mask reads the cached empty mask (no mask
+        construction in the graph), as does a call on another stream; a
+        capture with nothing cached builds a mask and zero tables for itself
+        and leaves the caches empty; fake tensors and torch.compile neither
+        read nor fill the caches; tables made in inference mode are ordinary
+        tensors."""
+        q, k, v = [
+            torch.randn((2, 4, 256, 64), dtype=HALF_DTYPE, device=DEVICE)
+            for _ in range(3)
+        ]
+        mod = import_path(EXAMPLES_DIR / "flex_attention.py")
+        original_configs = mod.helion_flex_attention_kernel.configs
+        self.addCleanup(
+            setattr, mod.helion_flex_attention_kernel, "configs", original_configs
+        )
+        mod.helion_flex_attention_kernel.configs = [helion.Config(block_sizes=[64, 64])]
+        self.addCleanup(mod._EMPTY_BLOCK_MASKS.update, dict(mod._EMPTY_BLOCK_MASKS))
+        self.addCleanup(mod._ZERO_BLOCK_TABLES.update, dict(mod._ZERO_BLOCK_TABLES))
+        mod._EMPTY_BLOCK_MASKS.clear()
+        mod._ZERO_BLOCK_TABLES.clear()
+
+        with torch.inference_mode():
+            eager = mod.helion_flex_attention(q, k, v)
+        cached = mod._empty_block_mask(q, k)
+        self.assertIs(mod._EMPTY_BLOCK_MASKS[q.device], cached)
+        self.assertFalse(cached.kv_num_blocks.is_inference())
+        self.assertTrue(mod._ZERO_BLOCK_TABLES)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.assertIs(mod._empty_block_mask(q, k), cached)
+            captured = mod.helion_flex_attention(q, k, v)
+        captured.zero_()
+        graph.replay()
+        torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+        # Another stream reads the same, filled, mask.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            self.assertIs(mod._empty_block_mask(q, k), cached)
+            other = mod.helion_flex_attention(q, k, v)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(other, eager, rtol=0, atol=0)
+
+        with FakeTensorMode() as fake_mode:
+            fake_q, fake_k = fake_mode.from_tensor(q), fake_mode.from_tensor(k)
+            self.assertIsNot(mod._empty_block_mask(fake_q, fake_k), cached)
+        # Fake inputs outside their mode do not read the cache either.
+        self.assertIsNot(mod._empty_block_mask(fake_q, fake_k), cached)
+        self.assertIs(mod._empty_block_mask(q, k), cached)
+        # torch.compile traces the construction of a table (no graph break).
+        compiled = torch.compile(
+            mod._zero_block_table_like, backend="eager", fullgraph=True
+        )
+        torch.testing.assert_close(
+            compiled(cached.kv_num_blocks), torch.zeros_like(cached.kv_num_blocks)
+        )
+
+        # A capture with nothing cached makes its tables inside the graph and
+        # keeps none of them.
+        mod._EMPTY_BLOCK_MASKS.clear()
+        mod._ZERO_BLOCK_TABLES.clear()
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            self.assertIsNot(mod._empty_block_mask(q, k), cached)
+            mod.helion_flex_attention(q, k, v)
+        self.assertEqual(mod._EMPTY_BLOCK_MASKS, {})
+        self.assertEqual(mod._ZERO_BLOCK_TABLES, {})
+        with FakeTensorMode() as fake_mode:
+            fake_q, fake_k = fake_mode.from_tensor(q), fake_mode.from_tensor(k)
+            mod._empty_block_mask(fake_q, fake_k)
+        mod._empty_block_mask(fake_q, fake_k)
+        self.assertEqual(mod._EMPTY_BLOCK_MASKS, {})
 
     def _flex_attention_block_mask_cases(self):
         """Run the example with multi-block causal and 2D-neighborhood BlockMasks.
@@ -4391,6 +4502,85 @@ class TestExamples(RefEagerTestBase, TestCase):
             torch.testing.assert_close(
                 grad.float(), expected_grad.float(), atol=2e-2, rtol=2e-2
             )
+
+    @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @xfailIfTileIR("tileir fails to compile flex attention")
+    @onlyBackends(["triton"])
+    def test_flex_attention_document_mask(self):
+        """TritonBench's document mask, a mask_mod that subscripts the tensors
+        it captures by the positions, runs through the TritonBench adapter
+        (which rewrites it with ``hl.load``) and matches the dense mask:
+        documents of uneven lengths, the last tile partial."""
+        lengths = [100, 37, 238, 125]
+        n_ctx = sum(lengths)
+
+        def prefix_lm(b, h, q_idx, kv_idx):
+            # Depends on the positions within the document, not only on
+            # their difference: the first 16 keys of a document are visible
+            # from all of it.
+            return (kv_idx < 16) | (q_idx >= kv_idx)
+
+        # A per-position table sized to the longest document: every seventh
+        # key of a document is visible from all of it.
+        table = (torch.arange(max(lengths), device=DEVICE) % 7 == 0).to(torch.int32)
+
+        def global_keys(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) | (table[kv_idx] != 0)
+
+        def global_keys_hl(b, h, q_idx, kv_idx):
+            # The same mask reading its table with hl.load, which the kernel
+            # compiles: it must get positions within the table, the lanes of
+            # the partial last tile included.
+            return (q_idx >= kv_idx) | (hl.load(table, [kv_idx]) != 0)
+
+        def generate_doc_mask_mod(mask_mod, offsets):
+            # As TritonBench's (and attention-gym's) generate_doc_mask_mod.
+            counts = offsets[1:] - offsets[:-1]
+            document_id = torch.repeat_interleave(
+                torch.arange(len(counts), device=DEVICE, dtype=torch.int32), counts
+            )
+
+            def doc_mask_mod(b, h, q_idx, kv_idx):
+                same_doc = document_id[q_idx] == document_id[kv_idx]
+                q_logical = q_idx - offsets[document_id[q_idx]]
+                kv_logical = kv_idx - offsets[document_id[kv_idx]]
+                return same_doc & mask_mod(b, h, q_logical, kv_logical)
+
+            return doc_mask_mod
+
+        offsets = torch.cumsum(
+            torch.tensor([0, *lengths], dtype=torch.int32, device=DEVICE), dim=-1
+        )
+        q, k, v = [
+            torch.randn((1, 2, n_ctx, 64), dtype=HALF_DTYPE, device=DEVICE)
+            for _ in range(3)
+        ]
+        mod = import_path(EXAMPLES_DIR / "flex_attention.py")
+        original_configs = mod.helion_flex_attention_kernel.configs
+        self.addCleanup(
+            setattr, mod.helion_flex_attention_kernel, "configs", original_configs
+        )
+        mod.helion_flex_attention_kernel.configs = [helion.Config(block_sizes=[64, 64])]
+        # The inner mask of the dense mask and the block tables, and the one
+        # of the mask Helion runs.
+        for inner, helion_inner in [
+            (prefix_lm, prefix_lm),
+            (global_keys, global_keys_hl),
+        ]:
+            doc_mask_mod = generate_doc_mask_mod(inner, offsets)
+            block_mask = copy.copy(
+                create_block_mask(doc_mask_mod, 1, 1, n_ctx, n_ctx, device=DEVICE)
+            )
+            block_mask.mask_mod = generate_doc_mask_mod(helion_inner, offsets)
+            run = mod.flex_attention_tritonbench(
+                None, q, k, v, None, block_mask, "document_mask", {}
+            )
+            out = run()
+            dense = create_mask(doc_mask_mod, 1, 1, n_ctx, n_ctx, device=DEVICE)
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                q.float(), k.float(), v.float(), attn_mask=dense
+            )
+            torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
 
     @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
     @xfailIfPallas(
