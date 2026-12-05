@@ -398,13 +398,6 @@ def _is_count(node: torch.fx.Node) -> bool:
     return _is_count(operand)
 
 
-def _node_arg(node: torch.fx.Node) -> torch.fx.Node:
-    """A reduction node's operand."""
-    operand = node.args[0]
-    assert isinstance(operand, torch.fx.Node)
-    return operand
-
-
 class MetalBlockReductionStrategy(BlockReductionStrategy):
     """A tile-block reduction that also combines after the block's loop exits.
 
@@ -463,7 +456,8 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
         - An argmax or argmin: its positions count from the loop's index,
           which ends with the loop.
         - On the axis the block's loops recorded, an operand computed from
-          anything but those loops' carry and the enclosing tiles' values
+          anything but those loops' carry, the enclosing tiles' values and
+          values a reduction combined away to the enclosing tiles
           (``reduction.carry_only_operand``): a sibling block may share the
           axis, which leaves each thread only the two blocks' diagonal.  A
           node that is not a reduction (a scalar dot reducing its product
@@ -490,7 +484,10 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
         assert node is not None
         reduction = isinstance(node.meta.get("lowering"), ReductionLowering)
         if not reduction or not carry_only_operand(
-            self.fn, block_id, _node_arg(node), Graphs(state.codegen.codegen_graphs)
+            self.fn,
+            block_id,
+            node.all_input_nodes,
+            Graphs(state.codegen.codegen_graphs),
         ):
             raise exc.BackendUnsupported(
                 "metal",
