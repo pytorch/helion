@@ -526,6 +526,7 @@ class FragmentContext:
         self.threads = cast("int", self.df.config.get("cute_fragment_threads", 128))
         self.used_gathered_bf16_fold = False
         self.used_async_gathered_page = False
+        self.used_gathered_direct_store = False
         self.needs_gathered_softmax_runtime = False
         self.thread = ""
         self.block_volume: str | None = None

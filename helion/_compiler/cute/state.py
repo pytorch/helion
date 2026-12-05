@@ -830,6 +830,7 @@ class CuteLaneState:
     owned_root_block_dims: tuple[int, int, int] | None = None
     # A folded fragment producer shares the ordinary persistent launch.
     gathered_phase_threads: int | None = None
+    gathered_phase_smem_bytes: int = 0
     # The fused body may run one CTA per (grid index, lane): the launch
     # grid is the PID strategy's grid times this factor (``tcgen05_split_k``
     # sets it to the split as well).
