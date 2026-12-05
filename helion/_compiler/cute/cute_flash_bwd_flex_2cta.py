@@ -116,13 +116,14 @@ _TMEM_DQ = 64
 
 _WAIT = "_helion_flash_rt.mbar_spin_wait({ptr}, {phase}, 10000000)"
 # A wait on a barrier the peer CTA's threads arrive on to publish shared
-# memory the leader's 2-CTA MMA reads (``ds_smem_full``): cluster scope, then
-# the acquire of the released shared memory (``device.sync``, "cluster-scope
-# handoff of shared memory"); a CTA-scoped wait does not synchronize with a
-# peer CTA's arrival.
+# memory the leader's 2-CTA MMA reads (``ds_smem_full``, ``ds_cl_leader``) or
+# that the relay forwards (``ds_cl_full``): cluster scope, then the acquire of
+# the released shared memory (``device.sync``, "cluster-scope handoff of
+# shared memory"); a CTA-scoped wait does not synchronize with a peer CTA's
+# arrival.
 _WAIT_CLUSTER = "_helion_flash_rt.mbar_wait_shared_cluster({ptr}, {phase})"
 # The barriers the leader's MMA warp waits on with ``_WAIT_CLUSTER``.
-_PEER_PUBLISHED = ("fbwd_ds_smem_full_ptr",)
+_PEER_PUBLISHED = ("fbwd_ds_smem_full_ptr", "fbwd_ds_cl_leader_ptr")
 _COMMIT = (
     "with cute.arch.elect_one():\n"
     "{ind}    cute_tcgen05_flash.commit({ptr}, fbwd_mcast, cute_tcgen05_flash.CtaGroup.TWO)"
@@ -1194,10 +1195,11 @@ def emit_flash_bwd_flex_2cta_device_body(
         if fbwd_steps > 0:
             fbwd_rphase = cutlass.Int32(0)
             for fbwd_i in cutlass.range(fbwd_steps, unroll=1):
-                {_WAIT.format(ptr="fbwd_ds_cl_full_ptr", phase="fbwd_rphase")}
+                {_WAIT_CLUSTER.format(ptr="fbwd_ds_cl_full_ptr", phase="fbwd_rphase")}
                 fbwd_rphase ^= 1
+                _helion_flash_rt.fence_release_shared_cluster()
                 with cute.arch.elect_one():
-                    _helion_flash_rt.mbarrier_arrive(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
+                    _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
     if warp_idx == 13:
 {tma_steps}{fbwd_tmem_warp(mma_region)}    if warp_idx < 4:
         {setmaxreg(regs_reduce)}

@@ -1562,10 +1562,11 @@ def emit_flash_bwd_2cta_device_body(
     # chain (inside its ``if fbwd_is_leader:``), the reduce warps' drain loop.
     relay_region = _fbwd2_persistent_tiles(
         """        for fbwd_i in cutlass.range(fbwd_steps, unroll=1):
-            _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_full_ptr, fbwd_rphase, 10000000)
+            _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_cl_full_ptr, fbwd_rphase)
             fbwd_rphase ^= 1
+            _helion_flash_rt.fence_release_shared_cluster()
             with cute.arch.elect_one():
-                _helion_flash_rt.mbarrier_arrive(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
+                _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
 """,
         plan,
         persistent,
@@ -1660,7 +1661,7 @@ def emit_flash_bwd_2cta_device_body(
                     cute_tcgen05_flash.commit(fbwd_dp_full_ptr, fbwd_mcast, cute_tcgen05_flash.CtaGroup.TWO)
                 _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_smem_full_ptr, fbwd_dss_phase)
                 fbwd_dss_phase ^= 1
-                _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase, 10000000)
+                _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase)
                 fbwd_dcl_phase ^= 1
                 _helion_flash_ptx.gemm_ptx_dyn_qk(fbwd_dqa_addr, fbwd_st_dsmn, fbwd_dsmn_base, tDQrDS[None, None, None, 0].layout, fbwd_st_kt, fbwd_kt_base, tDQrKt[None, None, None, 0].layout, "helion_fbwd_dq_idesc", zero_init=True, cta_group=2)
                 with cute.arch.elect_one():
@@ -1689,7 +1690,7 @@ def emit_flash_bwd_2cta_device_body(
                 fbwd_dqe_phase ^= 1
             _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_smem_full_ptr, fbwd_dss_phase)
             fbwd_dss_phase ^= 1
-            _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase, 10000000)
+            _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase)
             fbwd_dcl_phase ^= 1
             _helion_flash_ptx.gemm_ptx_dyn_qk(fbwd_dqa_addr, fbwd_st_dsmn, fbwd_dsmn_base, tDQrDS[None, None, None, 0].layout, fbwd_st_kt, fbwd_kt_base, tDQrKt[None, None, None, 0].layout, "helion_fbwd_dq_idesc", zero_init=True, cta_group=2)
             with cute.arch.elect_one():
