@@ -24,6 +24,7 @@ from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from ..grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
@@ -434,6 +435,7 @@ CUTE_TCGEN05_GROUPED_CONFIG_KEYS: frozenset[str] = frozenset(
         TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY,
         GROUPED_PANEL_ALTERNATE_KEY,
         GROUPED_PANEL_RATIO_KEY,
+        GROUPED_MIXED_ROWS_KEY,
     }
 )
 

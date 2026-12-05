@@ -6,6 +6,9 @@ goes to the row of one of two tensors that a table names, and the M,N
 worklist's lanes then store the rows themselves: each epilogue subtile is
 staged in shared memory and stored in 16-byte chunks, whole row runs to a
 store instruction, without an output ring or an output TensorMap.
+
+The M,N worklist, placing rows or storing its own, also contracts weights
+that are the transposed view of stored ones (its MN-major B).
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ from helion._compiler._inductor.template_buffer import render_inductor_ast
 from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 from helion._compiler.compile_environment import tensor_input_sources
 from helion._compiler.cute import cute_mma
+from helion._compiler.cute import grouped_panel_raster
 from helion._compiler.cute import grouped_row_placement
 from helion._compiler.cute import standalone
 from helion._compiler.cute import target_facts
@@ -57,6 +61,7 @@ from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing.cuda_page_touch import tensor_at_block_end
+from helion._testing.cute_codegen import HostStorage
 from helion._testing.cute_codegen import grouped_raw_launch_kernel
 from helion._testing.cute_codegen import marshal_grouped_raw_launch
 from helion._testing.cute_codegen import priced_smem_allocations
@@ -64,8 +69,13 @@ from helion._testing.cute_codegen import require_cute_codegen
 from helion._testing.cute_codegen import smem_allocations
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion._testing.cute_device_layout import device_layout_table
 from helion._testing.cute_launcher import MARSHALLED_STEPS
 from helion._testing.cute_launcher import marshalled_launch
+from helion._testing.cute_worklist_program import plain
+from helion._testing.cute_worklist_program import plain_fresh
+from helion._testing.cute_worklist_program import worklist_config
+from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 from helion.runtime.cute import launcher
@@ -276,10 +286,24 @@ def _operands(
     )
 
 
-def test_capability_marker_keeps_its_module_name_and_value() -> None:
-    """Kernels outside the repository probe the marker by module and name
-    and write the placed form only where it reads 1."""
+def _transposed(weights: torch.Tensor) -> torch.Tensor:
+    """Weights of the same shape and values as ``weights`` [G, N, K] that
+    are the transposed view of ones stored [G, K, N]: the output dimension
+    is the contiguous one, as in the contraction of an input gradient."""
+    return weights.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def test_capability_markers_keep_their_module_name_and_value() -> None:
+    """Kernels outside the repository probe the markers by module and name:
+    they write the placed form only where the first reads 1, place the rows
+    of a contraction with transposed weights only where the second does,
+    name the panel of a guarded worklist, or of one on transposed weights,
+    only where the third does, and ask for a panel's mixed row order only
+    where the fourth does."""
     assert vars(grouped_row_placement)["GROUPED_ROW_PLACEMENT_ABI"] == 1
+    assert vars(grouped_row_placement)["GROUPED_ROW_PLACEMENT_MN_MAJOR_B"] == 1
+    assert vars(grouped_panel_raster)["GROUPED_NAMED_MN_PANEL"] == 1
+    assert vars(grouped_panel_raster)["GROUPED_MIXED_ROWS"] == 1
 
 
 @functools.cache
@@ -878,20 +902,23 @@ _FACTS: dict[str, bool] = {
     "an operand below the fetch window": False,
     # The worklist heuristic seeds no M,N worklist: extents that are not
     # whole tiles, an operand no TensorMap addresses, operands that are not
-    # compact, weights that are not K-major, a tensor that is not proven
-    # within the reach of the row indices.
+    # compact, a tensor that is not proven within the reach of the row
+    # indices.
     "896 rows": False,
     "480 columns": False,
     "A off a boundary": False,
     "rows of A padded": False,
     "every second element of a row of A": False,
-    "weights stored along N": False,
     "every second group of the weights": False,
     "weight rows padded": False,
     "group ends from an outer trace": False,
     # ... which is the tensor of another trace, not how far apart its
     # entries lie: the same entries are placed in a tensor of the caller's.
     "every second entry of the group ends": True,
+    # Placed, on the descriptors the worklist rewrites for every group
+    # (``_MUTABLE``): the transposed view of stored weights is the M,N
+    # worklist's MN-major B, and an immutable A is that of K-major weights.
+    "weights stored along N": True,
     # A lane stores a run of consecutive elements at a destination row, and
     # a launch takes contiguous destinations alone.
     "destination rows padded": False,
@@ -900,6 +927,9 @@ _FACTS: dict[str, bool] = {
     # rows in pieces as wide as the alignment its tensor is passed with.
     "a destination off a boundary": True,
 }
+# The placed binds whose worklist keeps its mutable descriptors: no seed
+# carries an immutable input, and the config that names one is refused.
+_MUTABLE = frozenset({"weights stored along N"})
 
 
 def _fact_bind(fact: str) -> tuple[tuple[object, ...], dict[str, object]]:
@@ -936,8 +966,9 @@ def _fact_bind(fact: str) -> tuple[tuple[object, ...], dict[str, object]]:
     elif fact == "every second element of a row of A":
         a = torch.empty((256, 512), dtype=a.dtype)[:, ::2]
     elif fact == "weights stored along N":
-        # weights stored [G, K, N]
-        weights = weights.transpose(1, 2).contiguous().transpose(1, 2)
+        # weights stored [G, K, N]: the M,N worklist's MN-major B, seeded as
+        # stored weights are
+        weights = _transposed(weights)
     elif fact == "every second group of the weights":
         weights = torch.empty((8, 512, 256), dtype=weights.dtype)[::2]
     elif fact == "weight rows padded":
@@ -1007,15 +1038,19 @@ def test_a_placed_worklist_is_offered_where_its_facts_hold(
     """A placed kernel is a tcgen05 candidate: the search surface narrows its
     block sizes to tcgen05 tiles and the collective heuristic leaves it to
     the worklist heuristic, which seeds an M,N worklist on whole tiles of
-    256 rows, 128 columns and 64 of K over compact, K-major operands that
-    a TensorMap addresses. A bind without a fact that the placed worklist
+    256 rows, 128 columns and 64 of K over compact operands that a
+    TensorMap addresses, the weights stored K-major or the transposed view
+    of such. A bind without a fact that the placed worklist
     rests on would have neither a worklist nor the seeds it had, so the
     store proof declines it: the kernel is not placed and has its generic
     lowering, with the collective heuristic's seeds and default, which
     compiles, and each config of the placed form is refused by name. The
     search is enabled exactly where the worklist is the default, and there
     the default and every seed carry the immutable inputs, and both configs
-    of the form render the placed store.
+    of the form render the placed store. Over weights stored along N the
+    worklist keeps the descriptors it rewrites for every group: no seed
+    carries an immutable input, and the config that names one is refused by
+    the proof of the immutable A.
 
     (That is with the compiler's heuristics. Under
     ``disable_autotuner_heuristics`` no heuristic seeds anything, and a
@@ -1037,15 +1072,23 @@ def test_a_placed_worklist_is_offered_where_its_facts_hold(
             assert "tcgen05" not in code
             return
         seeds = spec.compiler_seed_configs
+        immutable = fact not in _MUTABLE
         assert seeds and all(
             config["tcgen05_grouped_worklist_orientation"] == "mn"
-            and config["tcgen05_grouped_full_allocation_a"] is True
+            and (config.get("tcgen05_grouped_full_allocation_a") is True) == immutable
             for config in (default, *seeds)
         )
         stored = "_helion_tc_place.store_staged_rows("
         assert stored in code
-        for config, _ in _PLACED_CONFIGS:
-            assert stored in bound.to_code(spec.normalized_config(config))
+        (plain, _), (immutable_a, _) = _PLACED_CONFIGS
+        assert stored in bound.to_code(spec.normalized_config(plain))
+        if immutable:
+            assert stored in bound.to_code(spec.normalized_config(immutable_a))
+            return
+        with pytest.raises(
+            exc.BackendUnsupported, match="full-allocation physical A requires"
+        ):
+            bound.to_code(spec.normalized_config(immutable_a))
 
 
 # The rows of ``_FACTS`` that are facts of the worklist heuristic and the
@@ -1057,14 +1100,13 @@ _UNSEEDED = (
     "A off a boundary",
     "rows of A padded",
     "every second element of a row of A",
-    "weights stored along N",
     "every second group of the weights",
     "weight rows padded",
     "group ends from an outer trace",
 )
 
 
-# 18 cases: the nine rows of ``_UNSEEDED``, one bind each, on both device
+# 16 cases: the eight rows of ``_UNSEEDED``, one bind each, on both device
 # models. A row is one condition of the proof's copy (each is a line of
 # the heuristic's or the planner's), and a model is needed because what
 # the heuristic seeds is read from the model's shared memory and SM count.
@@ -1835,10 +1877,10 @@ def test_placed_seeds_lead_with_one_tile_whatever_the_group_rows() -> None:
     placed bind whose shared memory holds it and whose default is promoted
     (``test_groups_past_the_shared_memory_are_not_placed`` binds the
     others), whatever the rows of its groups. Where
-    they average 256 rows or more (1,024 rows of four groups) the M,N seeds
-    lead with their 256-row tiles, 224 columns at seven stages first on this
-    shape: here that tile follows the leader. Below that (768 rows) a 128-row
-    tile follows it."""
+    they average 256 rows or more (1,024 rows of four groups) the 256-row
+    tiles follow the leader, the longest row runs first
+    (``test_tall_placed_groups_lead_with_the_longest_row_runs``): 192 columns
+    at seven stages. Below that (768 rows) a 128-row tile follows it."""
     require_cute_codegen()
     _, weights, ends, _routes, owners, first, second = _operands()
     keys = (
@@ -1868,7 +1910,7 @@ def test_placed_seeds_lead_with_one_tile_whatever_the_group_rows() -> None:
                 )
             )
             assert tiles[0] == (128, 192, 10)
-            assert tiles[1] == (256, 224, 7) if rows == 1024 else tiles[1][0] == 128
+            assert tiles[1] == (256, 192, 7) if rows == 1024 else tiles[1][0] == 128
 
 
 def test_footprint_bound_prices_the_staged_subtile_alone() -> None:
@@ -1929,6 +1971,52 @@ def test_footprint_bound_prices_the_staged_subtile_alone() -> None:
     assert depths[256, 192] == {6, 7} and depths[128, 224] == {9, 10}
     # (128 rows by 192 columns, the default, fit ten stages either way)
     assert depths[128, 192] == {10} and depths[256, 224] == {7}
+
+
+def test_tall_placed_groups_lead_with_the_longest_row_runs() -> None:
+    """Where the groups average a 256-row tile or more, the 256-row seeds of
+    a placed worklist follow its default, ranked by what a lane stores at a
+    time: the tiles with 64-column subtiles first (128-byte runs of a BF16
+    row, which a destination behind a link takes faster than 64-byte ones),
+    then the deeper ring, each at the ring the staged subtile leaves room
+    for. The default stays 128 rows by 192 columns, and shorter groups keep
+    the tile order at the depths that fit beside an output ring."""
+    require_cute_codegen()
+    row_tile = "tcgen05_grouped_worklist_source_m_tile"
+    width = "tcgen05_grouped_worklist_mma_n"
+
+    def head(rows: int) -> list[tuple[int, int, int]]:
+        operands = _operands(rows=rows, route_rows=rows)
+        spec = _placed.bind((*operands, "idiom", *_ALONE)).config_spec
+        default = spec.default_config()
+        assert (default[row_tile], default[width]) == (128, 192)
+        assert default["tcgen05_ab_stages"] == 10
+        return [
+            (seed[row_tile], seed[width], seed["tcgen05_ab_stages"])
+            for seed in spec.compiler_seed_configs[:8]
+        ]
+
+    with _target():
+        assert head(4 * 256) == [
+            (128, 192, 10),
+            (256, 192, 7),
+            (256, 256, 6),
+            (256, 128, 9),
+            (256, 224, 7),
+            (128, 128, 13),
+            (128, 256, 8),
+            (128, 224, 9),
+        ]
+        assert head(256) == [
+            (128, 192, 10),
+            (128, 128, 13),
+            (128, 224, 9),
+            (128, 256, 8),
+            (256, 128, 8),
+            (256, 192, 6),
+            (256, 224, 7),
+            (256, 256, 6),
+        ]
 
 
 def test_guarded_placed_rows_keep_immutable_inputs() -> None:
@@ -2266,6 +2354,234 @@ def test_a_placed_worklist_holds_its_layout_to_the_type_of_its_bind(
         launch(plans, (ends.to(other_type),))
 
 
+def test_placed_rows_contract_the_transposed_view_of_stored_weights() -> None:
+    """Weights whose output dimension is the contiguous one are the M,N
+    worklist's physical B in MN-major order: the tiled MMA and the B stages
+    take that layout and nothing else of the kernel changes. The descriptors
+    stay the ones rewritten per group (the immutable ones are those of a
+    K-major contraction), and the launch admits the layout the kernel was
+    bound to. An M,N schedule that is not the device worklist is still
+    refused it. The compiler seeds this worklist as it seeds the one of
+    stored weights, on the mutable descriptors and on the column tiles that
+    are whole swizzle units of such weights, each also in panels of eight
+    column tiles; the 192-column tile on 128 rows leads and is the default,
+    as it is for stored weights.
+
+    The layout is read by the statements of the worklist on stored weights,
+    in the type of the source's row indices
+    (``test_placed_rows_are_the_rows_of_the_source``): the kernel's generic
+    lowering, its only one before, adds a 64-bit offset to its 32-bit row
+    indices as the offset's low 32 bits."""
+    require_cute_codegen()
+    a, weights, ends, routes, owners, first, second = _operands()
+    transposed = _transposed(weights)
+    assert transposed.shape == weights.shape and not transposed.is_contiguous()
+    k_major = "cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K, "
+    mn_major = "cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN, "
+    stage = "make_smem_layout_b(tiled_mma, (128, 192, 64), cutlass.BFloat16, 4"
+    stages = (f"{stage}, is_k_major=True)", f"{stage})")
+    with _target():
+        stored = _placed.bind(
+            (a, weights, ends, routes, owners, first, second, "idiom", *_ALONE)
+        )
+        bound = _placed.bind(
+            (a, transposed, ends, routes, owners, first, second, "idiom", *_ALONE)
+        )
+        assert bound is not stored
+        assert bound.config_spec.tcgen05.grouped_row_placement
+        config = bound.config_spec.normalized_config(_config(192))
+        source = bound.to_code(config)
+        reference = stored.to_code(stored.config_spec.normalized_config(_config(192)))
+        assert k_major in reference and mn_major not in reference
+        assert mn_major in source and k_major not in source
+        assert stages[0] in reference and stages[1] in source
+        changed = [
+            line
+            for line in set(source.splitlines()) ^ set(reference.splitlines())
+            if "_helion_cute_wrapper_plans" not in line
+        ]
+        assert len(changed) == 4 and all(
+            "make_trivial_tiled_mma(" in line or "make_smem_layout_b(" in line
+            for line in changed
+        )
+        assert "_helion_tc_place.store_staged_rows(" in source
+        assert source.count("update_tensormap(") == 1
+        # Offsets beyond 32 bits: 2**32 is row 0 and 2**32 + 5 row 5, a
+        # difference of 2**31 - 5 is every row of the loop, and those of -5
+        # and of -(2**32) are no row.
+        beyond = torch.tensor([2**32, 2**32 + 10, 2**32 + 5, 2**32 + 2**31, 2**31])
+        assert (
+            device_layout_table(source, "ends", beyond, orientation="mn")
+            == device_layout_table(reference, "ends", beyond, orientation="mn")
+            == [(0, 10), (10, 0), (5, 256), (0, 0)]
+        )
+        seeds = bound.config_spec.compiler_seed_configs
+        assert seeds and all(
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and "tcgen05_grouped_full_allocation_a" not in seed.config
+            and "tcgen05_grouped_d_shift" not in seed.config
+            for seed in seeds
+        )
+        tiles = {
+            (
+                seed.get("tcgen05_grouped_worklist_source_m_tile"),
+                seed.get("tcgen05_grouped_worklist_mma_n"),
+            )
+            for seed in seeds
+        }
+        # 224 columns of 2-byte elements are no whole 128-byte swizzle unit.
+        assert tiles == {(m, n) for m in (128, 256) for n in (128, 192, 256)}
+        paneled = [seed for seed in seeds if "tcgen05_l2_swizzle_size" in seed.config]
+        assert len(paneled) == len(tiles) and all(
+            seed.get("tcgen05_l2_swizzle_size") == 8
+            and seed.get("tcgen05_cluster_n", 1) == 1
+            and "tcgen05_grouped_l2_swizzle_alternate" not in seed.config
+            for seed in paneled
+        )
+        default = bound.config_spec.default_config()
+        assert default.get("tcgen05_grouped_mode") == "worklist_nm"
+        assert default.get("tcgen05_grouped_worklist_orientation") == "mn"
+        assert default.get("tcgen05_grouped_worklist_mma_n") == 192
+        assert default.get("tcgen05_grouped_worklist_source_m_tile") == 128
+        assert default.get("tcgen05_l2_swizzle_size", 1) == 1
+        placed_default = bound.to_code(default)
+        assert "_helion_tc_place.store_staged_rows(" in placed_default
+        assert mn_major in placed_default
+
+        # (the launch order of the render without the guard: the tables
+        # ahead of the destinations)
+        plans = wrapper_plans(source)
+        marshal_grouped_raw_launch(
+            plans, (ends, a, transposed, routes, owners, first, second)
+        )
+        # Without the guard the launch on this layout compares the
+        # destinations with the bound ones as on stored weights: a second
+        # destination of one row would be stored past its end.
+        with pytest.raises(exc.BackendUnsupported, match="placed grouped rows"):
+            marshal_grouped_raw_launch(
+                plans, (ends, a, transposed, routes, owners, first, second[:1])
+            )
+    # The same layout under an M,N schedule that is no device worklist.
+    schedule: dict[str, object] = {
+        "fixed_ab_tensormaps": True,
+        "dynamic_ab_tensormap_rank": 2,
+        "orientation": "mn",
+        "lhs_idx": 0,
+        "rhs_idx": 1,
+    }
+    operands = (a.as_subclass(HostStorage), transposed.as_subclass(HostStorage))
+    with pytest.raises(exc.BackendUnsupported, match="M,N device worklist"):
+        launcher._validate_tcgen05_grouped_dynamic_ab_tensormaps(schedule, operands)
+    launcher._validate_tcgen05_grouped_dynamic_ab_tensormaps(
+        {**schedule, "orientation": "nm"}, operands
+    )
+
+
+@pytest.mark.parametrize("case", ["print", "padded_weights", "padded_a"])
+def test_transposed_weights_are_placed_where_stored_ones_are(case: str) -> None:
+    """The placement's proof asks of the weights that they are compact in one
+    of their two layouts, and nothing of which one. Beside a statement with
+    an effect of its own, or over weights or an ``A`` whose rows lie apart
+    in their storage, the kernel on the transposed view is not placed
+    either: it has the generic lowering with the collective heuristic's
+    seeds and default, as on stored weights
+    (``test_a_statement_beside_the_contraction_is_not_placed``,
+    ``test_a_placed_worklist_is_offered_where_its_facts_hold``),
+    and the printed value is the element the statement loads."""
+    require_cute_codegen()
+    a, weights, *tables = _operands()
+    weights = _transposed(weights)
+    beside: tuple[object, ...] = _ALONE
+    if case == "print":
+        kept, other = torch.empty(512), torch.empty(512)
+        beside = (kept, other, "print")
+    elif case == "padded_weights":
+        # stored [G, K, N] in rows 8 elements apart (16 bytes: a TensorMap
+        # addresses them)
+        weights = torch.empty((4, 256, 520), dtype=weights.dtype)[:, :, :512]
+        weights = weights.transpose(1, 2)
+        assert weights.shape == (4, 512, 256) and weights.stride() == (133120, 1, 520)
+    else:
+        a = torch.empty((256, 264), dtype=a.dtype)[:, :256]
+    with _target():
+        bound = _placed.bind((a, weights, *tables, "idiom", *beside))
+        _assert_generic_bind(bound)
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05" not in code
+        if case == "print":
+            assert len(_PRINTED_ELEMENT.findall(code)) == 1
+
+
+@pytest.mark.parametrize(("orientation", "worklist"), [("mn", "M,N"), ("nm", "N,M")])
+def test_a_worklist_launches_on_the_weight_layout_it_was_compiled_for(
+    orientation: str, worklist: str
+) -> None:
+    """A device worklist is compiled for one layout of its weights: the MMA's
+    major mode (the weights are its B operand in M,N and its A operand in
+    N,M), its stages of the weights and the descriptor it rewrites per group.
+    A kernel launched again with new tensors, without a bind in between,
+    keeps that layout: stored weights for a worklist compiled on stored ones,
+    the transposed view for one compiled on it. With an output of the
+    kernel's own no guard compares the layouts, so the launch does.
+
+    It keeps the shapes too. The worklist addresses the weights of every
+    group its layout names, at the group's stride and over the columns and
+    the reduction it was compiled with, and the rows of A and of its output
+    over the reduction and the columns: weights of fewer groups at the same
+    strides, or a tensor narrower in any dimension, would be addressed past
+    its end. (What the output's descriptor can address is
+    ``test_a_raw_relaunch_keeps_what_the_worklist_was_compiled_for``.)"""
+    require_cute_codegen()
+    bf16 = torch.bfloat16
+    rows = torch.empty((768, 256), dtype=bf16)
+    stored = torch.empty((4, 512, 256), dtype=bf16)
+    offsets = torch.tensor(_PLAIN_ENDS)
+    out = torch.empty((768, 512), dtype=bf16)
+    layouts = {"K-major": stored, "MN-major": _transposed(stored)}
+    with _target():
+        for compiled, other in (("K-major", "MN-major"), ("MN-major", "K-major")):
+            weights = layouts[compiled]
+            bound = plain_fresh.bind((rows, weights, offsets))
+            config = bound.config_spec.normalized_config(worklist_config(orientation))
+            plans = wrapper_plans(bound.to_code(config))
+            assert all(plan["kind"] != "helion_mma_dag_alias" for plan in plans)
+            marshal_grouped_raw_launch(plans, (offsets, rows, weights, out))
+            # (weights along N meet an M,N worklist compiled for stored
+            # ones by name; every other pairing meets the axis that the
+            # worklist's binding stages)
+            refusal = (
+                "MN-major grouped B at the launch of an M,N worklist"
+                if (orientation, other) == ("mn", "MN-major")
+                else "grouped B stored along "
+                f"{'K' if compiled == 'K-major' else 'N'}, the axis its binding"
+            )
+            with pytest.raises(exc.BackendUnsupported, match=refusal):
+                marshal_grouped_raw_launch(plans, (offsets, rows, layouts[other], out))
+            # One group of the same layout, allocated on its own: the strides
+            # of the compiled weights, a quarter of their storage.
+            one_group = torch.empty_like(stored[:1])
+            if compiled == "MN-major":
+                one_group = _transposed(one_group)
+            assert one_group.stride() == weights.stride()
+            for a, b in (
+                (rows, one_group),
+                (rows, weights[:, :256]),
+                (rows, weights[:, :, :128]),
+                (rows[:512], weights),
+                (rows[:, :128], weights),
+            ):
+                with pytest.raises(
+                    exc.BackendUnsupported, match="of the shapes it was compiled for"
+                ):
+                    marshal_grouped_raw_launch(plans, (offsets, a, b, out))
+            # (the output is held to the descriptor the device builds for it)
+            for d in (out[:512], out[:, :256]):
+                with pytest.raises(
+                    exc.BackendUnsupported, match="at least the rows and columns"
+                ):
+                    marshal_grouped_raw_launch(plans, (offsets, rows, weights, d))
+
+
 _UNADDRESSABLE = (
     "contiguous columns in rows that do not overlap, a 16-byte-aligned base "
     "and a 16-byte row stride"
@@ -2597,6 +2913,288 @@ def test_a_raw_relaunch_on_one_weights_descriptor_keeps_k_major_weights() -> Non
             launch(mn_major)
 
 
+def test_guarded_worklists_name_the_panel_their_tiles_walk() -> None:
+    """The order of a group's tiles is free where no tile reads what another
+    stores. Placed rows hold that behind the launch guard of both
+    destinations and both tables, and a worklist that stores its own rows
+    into a caller's output behind the guard of that output, on stored and on
+    transposed weights alike: a config may then name the panel the M,N tiles
+    walk, and at a panel of every column tile a row tile's column tiles go
+    first. The plan emits the guard with the panel, and only with it.
+    Destinations that overlap have no guard and are refused the panel, as
+    the alternate width is. The policies are neither searched nor seeded;
+    transposed weights alone are seeded the plain panel of eight column
+    tiles."""
+    require_cute_codegen()
+    a, weights, ends, routes, owners, first, second = _operands()
+    panel = "tcgen05_l2_swizzle_size"
+    local = "tcgen05_grouped_panel_local_index"
+    selected = "tcgen05_grouped_selected_cta_tile_idx"
+    guarded = ["a", "weights", "ends", "first", "routes", "owners", "second"]
+    with _target():
+        for layout in (weights, _transposed(weights)):
+            bound = _placed.bind(
+                (a, layout, ends, routes, owners, first, second, "idiom", *_ALONE)
+            )
+            facts = bound.config_spec.tcgen05
+            assert facts.grouped_row_placement
+            assert facts.grouped_named_mn_panel_supported
+            assert not facts.grouped_device_mn_swizzle_supported
+            source = bound.to_code(
+                bound.config_spec.normalized_config(_config(192, **{panel: 32}))
+            )
+            row, column = [
+                line.strip() for line in source.splitlines() if local in line
+            ][-2:]
+            # 512 columns in tiles of 192: three column tiles a row tile.
+            assert row == f"{selected}_m = {local} // cutlass.Int32(3)"
+            assert column.startswith(f"{selected}_n = {local} % cutlass.Int32(3)")
+            assert "_helion_tc_place.store_staged_rows(" in source
+            plans = wrapper_plans(source)
+            assert plans[0]["kind"] == "helion_mma_dag_alias"
+            assert plans[0]["tensor_names"] == guarded
+            marshal_grouped_raw_launch(
+                plans, (ends, a, layout, first, routes, owners, second)
+            )
+            with pytest.raises(exc.BackendUnsupported, match="(?i)alias|overlap"):
+                marshal_grouped_raw_launch(
+                    plans, (ends, a, layout, first, routes, owners, first)
+                )
+            # The kernel's own order has no panel and needs no guard.
+            plain_order = bound.to_code(_config(192))
+            assert local not in plain_order
+            assert all(
+                plan["kind"] != "helion_mma_dag_alias"
+                for plan in wrapper_plans(plain_order)
+            )
+            with pytest.raises(exc.InvalidConfig):
+                bound.to_code(_config(192, tcgen05_grouped_l2_swizzle_alternate=2))
+            panels = {
+                seed.get(panel, 1) for seed in bound.config_spec.compiler_seed_configs
+            }
+            assert panels == ({1} if layout is weights else {1, 8})
+            assert not any(
+                "tcgen05_grouped_l2_swizzle_alternate" in seed.config
+                for seed in bound.config_spec.compiler_seed_configs
+            )
+        # Destinations that overlap: no guard, so no panel.
+        shared = torch.empty((321, 512), dtype=first.dtype)
+        bound = _placed.bind(
+            (
+                a,
+                weights,
+                ends,
+                routes,
+                owners,
+                shared[:-1],
+                shared[1:],
+                "idiom",
+                *_ALONE,
+            )
+        )
+        assert not bound.config_spec.tcgen05.grouped_named_mn_panel_supported
+        with pytest.raises(exc.InvalidConfig, match="tcgen05_l2_swizzle_size>1"):
+            bound.to_code(_config(192, **{panel: 32}))
+
+        # A worklist that stores its own rows into a caller's output.
+        rows, stored, offsets, out = (
+            torch.empty((768, 256), dtype=torch.bfloat16),
+            torch.empty((4, 512, 256), dtype=torch.bfloat16),
+            torch.tensor(_PLAIN_ENDS),
+            torch.empty((768, 512), dtype=torch.bfloat16),
+        )
+        for layout in (stored, _transposed(stored)):
+            bound = plain.bind((rows, layout, offsets, out))
+            facts = bound.config_spec.tcgen05
+            assert facts.grouped_named_mn_panel_supported
+            config = worklist_config("mn", **{panel: 2})
+            source = bound.to_code(bound.config_spec.normalized_config(config))
+            assert local in source
+            (alias,) = [
+                plan
+                for plan in wrapper_plans(source)
+                if plan["kind"] == "helion_mma_dag_alias"
+            ]
+            assert alias["stored"] == [False, False, False, True]
+            with pytest.raises(exc.InvalidConfig):
+                bound.to_code(worklist_config("nm", **{panel: 2}))
+
+        # The pure worklist (an output of its own) needs no guard. On stored
+        # weights the panel is one of its searched policies; on transposed
+        # ones a config names it and the plain panel of eight column tiles is
+        # seeded, and the policies and their seeds stay with stored weights.
+        for layout, searched in ((stored, True), (_transposed(stored), False)):
+            bound = plain_fresh.bind((rows, layout, offsets))
+            facts = bound.config_spec.tcgen05
+            assert facts.grouped_named_mn_panel_supported
+            assert facts.grouped_device_mn_swizzle_supported is searched
+            config = worklist_config("mn", **{panel: 2})
+            source = bound.to_code(bound.config_spec.normalized_config(config))
+            assert local in source
+            assert all(
+                plan["kind"] != "helion_mma_dag_alias" for plan in wrapper_plans(source)
+            )
+            if not searched:
+                assert "cute.nvgpu.OperandMajorMode.MN" in source
+                seeds = bound.config_spec.compiler_seed_configs
+                assert {seed.get(panel, 1) for seed in seeds} == {1, 8}
+                assert not any(
+                    "tcgen05_grouped_l2_swizzle_alternate" in seed.config
+                    or "tcgen05_grouped_full_allocation_a" in seed.config
+                    for seed in seeds
+                    if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+                )
+                with pytest.raises(exc.InvalidConfig):
+                    bound.to_code(
+                        worklist_config("mn", tcgen05_grouped_l2_swizzle_alternate=2)
+                    )
+
+
+def test_tall_placed_groups_are_seeded_panels_with_mixed_rows() -> None:
+    """A placed worklist stores a group's rows in runs of one destination,
+    and a panel runs them in that order. Where the groups average eight
+    256-row tiles or more, every 256-row tile gets one seed in panels of
+    eight column tiles whose row tiles come from the two halves of a group in
+    turn, at the ring of the tile's leader, on stored and on transposed
+    weights; shorter groups keep their seeds. The search samples the order
+    with the panel, a sample without a panel drops it, and the seed renders
+    the placed store behind the panel's guard."""
+    require_cute_codegen()
+    mixed = grouped_panel_raster.GROUPED_MIXED_ROWS_KEY
+    panel = "tcgen05_l2_swizzle_size"
+    fields = (
+        "tcgen05_grouped_worklist_source_m_tile",
+        "tcgen05_grouped_worklist_mma_n",
+        "tcgen05_ab_stages",
+        "tcgen05_cluster_n",
+        panel,
+    )
+    # (tile rows, tile columns, operand ring) of the 256-row leaders; a
+    # 224-column tile of transposed 2-byte weights is not seeded.
+    leaders = {
+        False: [(256, 128, 9), (256, 192, 7), (256, 224, 7), (256, 256, 6)],
+        True: [(256, 128, 9), (256, 192, 7), (256, 256, 6)],
+    }
+    with _target():
+        for transposed in (False, True):
+            for rows in (8 * 256 * 4, 7 * 256 * 4):
+                a, weights, *tables = _operands(rows=rows, route_rows=rows)
+                if transposed:
+                    weights = _transposed(weights)
+                bound = _placed.bind((a, weights, *tables, "idiom", *_ALONE))
+                spec = bound.config_spec
+                seeds = [seed for seed in spec.compiler_seed_configs if seed.get(mixed)]
+                if rows < 8 * 256 * 4:
+                    assert not seeds
+                    continue
+                assert [tuple(seed[field] for field in fields) for seed in seeds] == [
+                    (*leader, 1, 8) for leader in leaders[transposed]
+                ]
+                # the same tile's first seed, in the mixed panels
+                for seed in seeds:
+                    leader = next(
+                        other
+                        for other in spec.compiler_seed_configs
+                        if all(other[f] == seed[f] for f in fields[:2])
+                    )
+                    assert seed.config == leader.config | {panel: 8, mixed: True}
+                assert isinstance(spec._flat_fields()[mixed], BooleanFragment)
+                generation = spec.create_config_generation()
+                kept = generation.unflatten(generation.flatten(seeds[0]))
+                assert kept[panel] == 8 and kept[mixed] is True
+                dropped = generation.unflatten(
+                    generation.flatten(
+                        helion.Config.from_dict(seeds[0].config | {panel: 1})
+                    )
+                )
+                assert mixed not in dropped.config
+                source = bound.to_code(seeds[0])
+                assert "tcgen05_grouped_mixed_m_clusters" in source
+                assert "_helion_tc_place.store_staged_rows(" in source
+                assert wrapper_plans(source)[0]["kind"] == "helion_mma_dag_alias"
+                with pytest.raises(exc.InvalidConfig, match=mixed):
+                    bound.to_code(_config(192, **{mixed: True}))
+                # One device does not see what the order changes (the rows it
+                # would wait for are stored elsewhere), so a kernel states the
+                # panel and the order for every candidate of its search: each
+                # worklist start then carries both, the tile's leader among
+                # them, and the fragment default (the kernel's generic
+                # lowering, which has no panel) still decodes, without them.
+                stated = spec.create_config_generation(
+                    overrides={panel: 8, mixed: True}
+                )
+                starts = [config for _, config in stated.seed_flat_config_pairs()]
+                worklists = [
+                    start
+                    for start in starts
+                    if start.get("tcgen05_grouped_mode") == "worklist_nm"
+                ]
+                assert worklists and len(worklists) == len(starts)
+                assert all(
+                    start[panel] == 8 and start[mixed] is True for start in worklists
+                )
+                ((_, own),) = stated.user_seed_flat_config_pairs([seeds[0]])
+                assert own in starts
+                default = stated.unflatten(stated.default_flat())
+                assert default.get("tcgen05_grouped_mode") is None
+                assert mixed not in default.config
+        # The lowering takes a panel inside the index domain of its raster,
+        # rows times columns in a signed 32-bit integer, and the rows of a
+        # placement are bounded by nothing else (its destinations have their
+        # own row count). One row tile past the domain the binding keeps its
+        # seeds in the worklist's order and gets none in panels.
+        for rows, paneled in ((131072, True), (262144, False)):
+            a, weights, *tables = _operands(rows=rows, route_rows=rows, n=8192)
+            for layout in (weights, _transposed(weights)):
+                bound = _placed.bind((a, layout, *tables, "idiom", *_ALONE))
+                assert bound.config_spec.tcgen05.grouped_named_mn_panel_supported
+                seeds = bound.config_spec.compiler_seed_configs
+                assert any(seed.get(mixed) for seed in seeds) is paneled
+                assert any(seed.get(panel, 1) > 1 for seed in seeds) is paneled
+                assert any(
+                    seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+                    for seed in seeds
+                )
+                if not paneled:
+                    with pytest.raises(exc.BackendUnsupported, match="Int32"):
+                        bound.to_code(_config(256, **{panel: 8}))
+                # A search's samples stay inside the same domain: one that
+                # names a panel past it is repaired to the worklist's order,
+                # and the row order of the panel goes with it.
+                generation = bound.config_spec.create_config_generation()
+                start = next(
+                    seed
+                    for seed in seeds
+                    if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+                )
+                sample = generation.unflatten(
+                    generation.flatten(
+                        helion.Config.from_dict(start.config | {panel: 8, mixed: True})
+                    )
+                )
+                assert sample.get("tcgen05_grouped_worklist_orientation") == "mn"
+                assert sample.get(panel, 1) == (8 if paneled else 1)
+                assert sample.get(mixed, False) is paneled
+        # Destinations that overlap have no guard: no panel, and no order.
+        a, weights, ends, routes, owners, first, _ = _operands()
+        shared = torch.empty((321, 512), dtype=first.dtype)
+        bound = _placed.bind(
+            (
+                a,
+                weights,
+                ends,
+                routes,
+                owners,
+                shared[:-1],
+                shared[1:],
+                "idiom",
+                *_ALONE,
+            )
+        )
+        with pytest.raises(exc.InvalidConfig):
+            bound.to_code(_config(192, **{panel: 32, mixed: True}))
+
+
 def _tables(
     groups: list[tuple[int, int]], *, slots: int, route_rows: int, seed: int
 ) -> tuple[torch.Tensor, torch.Tensor, dict[tuple[int, int], int]]:
@@ -2719,16 +3317,18 @@ def _blackwell_device() -> None:
         pytest.skip("requires Blackwell datacenter tensor cores")
 
 
-# 10 cases: a whole last tile, a partial last tile (192 columns on 512),
+# 12 cases: a whole last tile, a partial last tile (192 columns on 512),
 # routes wider than the packed rows, the 256-row source tile (224 columns:
 # a 64-column last tile), two column tiles to a cluster, the immutable
 # inputs on whole column tiles (flat weights) and with a feature tail (the
 # rank-3 weights), a layout of split sizes (the others read offsets),
 # offsets whose start the source clamps (the placed store then counts rows
-# ahead of ``a`` only where the layout is wider than the row indices), and
-# the deepest operand ring beside the staged subtile (ten stages of 128 rows
-# by 224 columns, 2,304 bytes under the capacity of a CTA: a footprint
-# priced too low does not launch).
+# ahead of ``a`` only where the layout is wider than the row indices), the
+# tiles in panels (two of the four column tiles a panel, and one panel of
+# every column tile with the immutable inputs), and the deepest operand ring
+# beside the staged subtile (ten stages of 128 rows by 224 columns, 2,304
+# bytes under the capacity of a CTA: a footprint priced too low does not
+# launch).
 @pytest.mark.cuda
 @pytest.mark.parametrize(
     ("width", "route_rows", "override", "form"),
@@ -2742,11 +3342,97 @@ def _blackwell_device() -> None:
         (192, 256, {"tcgen05_grouped_full_allocation_a": True}, "idiom"),
         (128, 256, {}, "split_sizes"),
         (128, 256, {}, "clamped_start"),
+        (128, 256, {"tcgen05_l2_swizzle_size": 2}, "idiom"),
+        (
+            192,
+            256,
+            {"tcgen05_l2_swizzle_size": 32, "tcgen05_grouped_full_allocation_a": True},
+            "idiom",
+        ),
         (224, 256, {"tcgen05_ab_stages": 10}, "idiom"),
     ],
 )
 def test_placed_rows_land_at_their_owners_on_device(
     width: int, route_rows: int, override: dict[str, object], form: str
+) -> None:
+    _check_placed_rows_on_device(width, route_rows, override, form, transposed=False)
+
+
+# 6 cases, the tiles and clusters of the cases above on weights that are the
+# transposed view of stored ones: a partial last column tile, the 256-row
+# source tile, two column tiles to a cluster, routes wider than the packed
+# rows, and the tiles in panels: one panel of every column tile, and two of
+# the three column tiles a panel under the 256-row source tile. (The
+# immutable descriptors are those of K-major weights.)
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("width", "route_rows", "override"),
+    [
+        (192, 256, {}),
+        (224, 256, {"tcgen05_grouped_worklist_source_m_tile": 256}),
+        (128, 256, {"tcgen05_cluster_n": 2}),
+        (128, 320, {}),
+        (192, 256, {"tcgen05_l2_swizzle_size": 32}),
+        (
+            224,
+            256,
+            {
+                "tcgen05_grouped_worklist_source_m_tile": 256,
+                "tcgen05_l2_swizzle_size": 2,
+            },
+        ),
+    ],
+)
+def test_placed_rows_of_transposed_weights_land_at_their_owners_on_device(
+    width: int, route_rows: int, override: dict[str, object]
+) -> None:
+    _check_placed_rows_on_device(width, route_rows, override, transposed=True)
+
+
+# 2 cases: the row tiles of groups three and four tiles tall, which a panel
+# takes from the two halves of a group in turn: one panel of every column
+# tile on stored weights, two panels (two column tiles and one) on
+# transposed ones.
+@pytest.mark.cuda
+@pytest.mark.parametrize(("transposed", "panel"), [(False, 32), (True, 2)])
+def test_placed_rows_of_mixed_panels_land_at_their_owners_on_device(
+    transposed: bool, panel: int
+) -> None:
+    _check_placed_rows_on_device(
+        192,
+        512,
+        {
+            "tcgen05_l2_swizzle_size": panel,
+            grouped_panel_raster.GROUPED_MIXED_ROWS_KEY: True,
+        },
+        transposed=transposed,
+        rows=512,
+        layouts=_TALL_GROUPS,
+    )
+
+
+# Offsets of 512 packed rows whose groups are three and four 128-row tiles
+# tall (385, 449 and 295 rows), beside empty, one-row and shorter ones, and
+# groups behind ``a``: one of four row tiles that runs 188 rows past its
+# last row and one of 150 rows wholly behind it.
+_TALL_GROUPS = (
+    [0, 0, 1, 386, 512],
+    [0, 449, 449, 450, 512],
+    [0] * 5,
+    [5, 5, 300, 300, 512],
+    [300, 300, 700, 700, 850],
+)
+
+
+def _check_placed_rows_on_device(
+    width: int,
+    route_rows: int,
+    override: dict[str, object],
+    form: str = "idiom",
+    *,
+    transposed: bool,
+    rows: int = 256,
+    layouts: tuple[list[int], ...] | None = None,
 ) -> None:
     _blackwell_device()
     slots, n = 320, 512
@@ -2757,10 +3443,13 @@ def test_placed_rows_land_at_their_owners_on_device(
         index_dtype=torch.int32,
         config=_config(width, **override),
     )
-    a = torch.randint(-2, 3, (256, 256), device=DEVICE).bfloat16()
+    a = torch.randint(-2, 3, (rows, 256), device=DEVICE).bfloat16()
     weights = torch.randint(-2, 3, (4, n, 256), device=DEVICE).bfloat16()
+    if transposed:
+        weights = _transposed(weights)
     split = form == "split_sizes"
-    layouts = {"split_sizes": _SIZES, "clamped_start": _CLAMPED}.get(form, _OFFSETS)
+    if layouts is None:
+        layouts = {"split_sizes": _SIZES, "clamped_start": _CLAMPED}.get(form, _OFFSETS)
     ends = torch.tensor(
         layouts[0], dtype=torch.int32 if split else torch.int64, device=DEVICE
     )
@@ -2813,11 +3502,31 @@ def test_placed_rows_land_at_their_owners_on_device(
 
 
 # The rows behind the packed operand, where the pages behind it show what a
-# launch touched (``helion._testing.cuda_page_touch``): the row map of each
-# group, and the immutable one.
-_BEHIND_CASES: dict[str, dict[str, object]] = {
-    "group_maps": {},
-    "immutable": {"tcgen05_grouped_full_allocation_a": True},
+# launch touched (``helion._testing.cuda_page_touch``).
+# (tile columns, config, transposed weights): the row map of each group and
+# the immutable one, and both again as the tall groups of a placement run
+# them, in panels of column tiles with the row tiles in the mixed order: the
+# map of each group on transposed weights, the immutable one on stored ones.
+_BEHIND_CASES: dict[str, tuple[int, dict[str, object], bool]] = {
+    "group_maps": (128, {}, False),
+    "immutable": (128, {"tcgen05_grouped_full_allocation_a": True}, False),
+    "mixed_transposed": (
+        192,
+        {
+            "tcgen05_l2_swizzle_size": 2,
+            grouped_panel_raster.GROUPED_MIXED_ROWS_KEY: True,
+        },
+        True,
+    ),
+    "mixed_immutable": (
+        192,
+        {
+            "tcgen05_l2_swizzle_size": 32,
+            grouped_panel_raster.GROUPED_MIXED_ROWS_KEY: True,
+            "tcgen05_grouped_full_allocation_a": True,
+        },
+        False,
+    ),
 }
 
 
@@ -2833,9 +3542,12 @@ def test_cuda_rows_behind_the_operand_are_stored_from_zeros(
     is stored as the result of zeros, and no launch touches a page there.
     The pages the launches took are recorded with the test's result."""
     _blackwell_device()
+    width, override, transposed = _BEHIND_CASES[case]
     rows, slots, n = 32768, 1024, 512
     packed = torch.randint(-2, 3, (rows, 256)).bfloat16()
     weights = torch.randint(-2, 3, (4, n, 256), device=DEVICE).bfloat16()
+    if transposed:
+        weights = _transposed(weights)
     layouts = (
         [rows - 300, rows - 100, rows + 60, rows + 60, rows + 200],
         [rows - 700, rows - 300, rows + 200, rows + 200, rows + 700],
@@ -2855,7 +3567,7 @@ def test_cuda_rows_behind_the_operand_are_stored_from_zeros(
         backend="cute",
         static_shapes=True,
         index_dtype=torch.int32,
-        config=_config(128, **_BEHIND_CASES[case]),
+        config=_config(width, **override),
     )
     with tensor_at_block_end(packed.shape, packed.dtype) as block:
         block.write(packed)
@@ -2898,3 +3610,121 @@ def test_cuda_rows_behind_the_operand_are_stored_from_zeros(
     )
     if not touches.observable:
         pytest.skip("the kernel's page touches are not observable here")
+
+
+# The words of the N,M worklist on the transposed weights of
+# ``_plain_operands``, which that worklist has always taken: one launch for
+# the M,N cases below.
+_NM_WORDS: list[torch.Tensor] = []
+_PLAIN_ENDS = [0, 0, 301, 525, 700]
+
+
+def _plain_operands() -> tuple[torch.Tensor, ...]:
+    generator = torch.Generator(device=DEVICE).manual_seed(19)
+    a = torch.randn((768, 256), generator=generator, device=DEVICE).bfloat16()
+    stored = torch.randn((4, 256, 512), generator=generator, device=DEVICE).bfloat16()
+    return a, stored.transpose(1, 2), torch.tensor(_PLAIN_ENDS, device=DEVICE)
+
+
+def _plain_words(config: helion.Config) -> torch.Tensor:
+    a, weights, ends = _plain_operands()
+    out = torch.full((768, 512), _SENTINEL, dtype=a.dtype, device=DEVICE)
+    # 32-bit row indices named: no bind is held under 64-bit ones, and an
+    # M,N worklist on transposed weights is offered to a held bind alone.
+    kernel = helion.kernel(
+        plain.fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int32,
+        config=config,
+    )
+    kernel(a, weights, ends, out)
+    torch.cuda.synchronize()
+    return out
+
+
+# 6 cases: the 256-row source tile with a 64-column last tile, the 128-row
+# one with a partial last column tile, two column tiles to a cluster, the
+# first two in panels (the caller's output behind the launch guard): two of
+# the three column tiles a panel, and one panel of every column tile, and the
+# last with its row tiles in the mixed order (a group of three row tiles).
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {
+            "tcgen05_grouped_worklist_source_m_tile": 128,
+            "tcgen05_grouped_worklist_mma_n": 192,
+        },
+        {
+            "tcgen05_grouped_worklist_source_m_tile": 128,
+            "tcgen05_grouped_worklist_mma_n": 128,
+            "tcgen05_cluster_n": 2,
+        },
+        {"tcgen05_l2_swizzle_size": 2},
+        {
+            "tcgen05_grouped_worklist_source_m_tile": 128,
+            "tcgen05_grouped_worklist_mma_n": 192,
+            "tcgen05_l2_swizzle_size": 32,
+        },
+        {
+            "tcgen05_grouped_worklist_source_m_tile": 128,
+            "tcgen05_grouped_worklist_mma_n": 192,
+            "tcgen05_l2_swizzle_size": 32,
+            grouped_panel_raster.GROUPED_MIXED_ROWS_KEY: True,
+        },
+    ],
+)
+def test_mn_worklist_contracts_transposed_weights_on_device(
+    override: dict[str, object],
+) -> None:
+    """The M,N worklist that stores its own rows reads the transposed view
+    of stored weights as the N,M worklist does: every element accumulates
+    over the same reduction steps, so the words are equal, for an empty
+    group, groups shorter and longer than a row tile and rows past the last
+    group, which stay as they were."""
+    _blackwell_device()
+    if not _NM_WORDS:
+        _NM_WORDS.append(_plain_words(worklist_config("nm")))
+    (reference,) = _NM_WORDS
+    a, weights, _ = _plain_operands()
+    live = _PLAIN_ENDS[-1]
+    expected = torch.cat(
+        [
+            a[lo:hi].float() @ weights[g].float().T
+            for g, (lo, hi) in enumerate(pairwise(_PLAIN_ENDS))
+        ]
+    )
+    torch.testing.assert_close(reference[:live].float(), expected, rtol=2e-2, atol=0.3)
+    assert (reference[live:] == _SENTINEL).all()
+    words = _plain_words(worklist_config("mn", **override))
+    assert torch.equal(words.view(torch.int16), reference.view(torch.int16))
+
+
+# 2 cases: two of the three column tiles a panel, and one panel of every
+# column tile.
+@pytest.mark.cuda
+@pytest.mark.parametrize("panel", [2, 32])
+def test_pure_mn_worklist_walks_panels_on_transposed_weights_on_device(
+    panel: int,
+) -> None:
+    """The worklist with an output of its own walks its tiles in panels on
+    transposed weights too: the live rows hold the words of the N,M
+    worklist."""
+    _blackwell_device()
+    if not _NM_WORDS:
+        _NM_WORDS.append(_plain_words(worklist_config("nm")))
+    (reference,) = _NM_WORDS
+    a, weights, ends = _plain_operands()
+    live = _PLAIN_ENDS[-1]
+    kernel = helion.kernel(
+        plain_fresh.fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int32,
+        config=worklist_config("mn", tcgen05_l2_swizzle_size=panel),
+    )
+    out = kernel(a, weights, ends)
+    torch.cuda.synchronize()
+    assert torch.equal(out[:live].view(torch.int16), reference[:live].view(torch.int16))

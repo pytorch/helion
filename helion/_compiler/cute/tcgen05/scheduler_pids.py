@@ -40,6 +40,7 @@ from ..emitters.role_item_loop import RoleItemLoop
 from ..emitters.role_item_loop import StaticSchedulerHandle
 from ..emitters.role_item_loop import persistent_tile_scheduler_params_stmt
 from ..fallback_cluster import fallback_cluster_select
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from ..loop_nesting import k_loop_branches
@@ -4753,6 +4754,34 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 ),
             ]
 
+        def mn_mixed_rows_stmts() -> list[ast.stmt]:
+            """Take the panel's row index as a position in the mixed order.
+
+            ``grouped_mixed_row_tile`` on the device: the panel above left
+            the index of a row cluster of the matched group, every one of
+            them once, and this maps them onto themselves.
+            """
+            if device_function.config.get(GROUPED_MIXED_ROWS_KEY) is not True:
+                return []
+            backend = CompileEnvironment.current().backend
+            m_clusters = device_function.new_var("tcgen05_grouped_mixed_m_clusters")
+            return [
+                statement_from_string(
+                    f"{m_clusters} = "
+                    + backend.cdiv_expr(
+                        f"{group_info_var}.problem_shape_m",
+                        f"cutlass.Int32({plan.bm})",
+                        is_device=True,
+                    )
+                ),
+                statement_from_string(
+                    f"{cta_tile_idx_m_var} = "
+                    f"({cta_tile_idx_m_var} >> cutlass.Int32(1)) + "
+                    f"({cta_tile_idx_m_var} & cutlass.Int32(1)) * "
+                    f"(({m_clusters} + cutlass.Int32(1)) >> cutlass.Int32(1))"
+                ),
+            ]
+
         def publish_current_tile_leader_stmts() -> list[ast.stmt]:
             return publish.leader_stmts(
                 [
@@ -4804,7 +4833,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                         else []
                     ),
                     *(
-                        mn_panel_choice_stmts()
+                        [*mn_panel_choice_stmts(), *mn_mixed_rows_stmts()]
                         if plan.accumulator_view == "mn"
                         and (
                             self._tcgen05_l2_swizzle_size() > 1

@@ -215,7 +215,8 @@ _BASE_VALID_KEYS = """
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
     tcgen05_grouped_external_direct_strides tcgen05_grouped_full_allocation_a
     tcgen05_grouped_full_coverage tcgen05_grouped_l2_swizzle_alternate
-    tcgen05_grouped_l2_swizzle_mn_ratio tcgen05_grouped_mode
+    tcgen05_grouped_l2_swizzle_mn_ratio tcgen05_grouped_mixed_rows
+    tcgen05_grouped_mode
     tcgen05_grouped_prefix_adaptive_n tcgen05_grouped_row_union_ab_stages
     tcgen05_grouped_row_union_schedule tcgen05_grouped_runtime_direct
     tcgen05_grouped_static_problem_signature tcgen05_grouped_static_reserved_sms
@@ -420,7 +421,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
     tcgen05_grouped_external_direct_strides tcgen05_grouped_full_allocation_a
     tcgen05_grouped_full_coverage tcgen05_grouped_l2_swizzle_alternate
-    tcgen05_grouped_l2_swizzle_mn_ratio tcgen05_grouped_mode
+    tcgen05_grouped_l2_swizzle_mn_ratio tcgen05_grouped_mixed_rows
+    tcgen05_grouped_mode
     tcgen05_grouped_prefix_adaptive_n tcgen05_grouped_row_union_ab_stages
     tcgen05_grouped_row_union_schedule tcgen05_grouped_runtime_direct
     tcgen05_grouped_static_problem_signature tcgen05_grouped_static_reserved_sms
@@ -698,7 +700,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_grouped_dense_row_union tcgen05_grouped_external_direct_pointers
     tcgen05_grouped_external_direct_strides tcgen05_grouped_full_allocation_a
     tcgen05_grouped_full_coverage tcgen05_grouped_l2_swizzle_alternate
-    tcgen05_grouped_l2_swizzle_mn_ratio tcgen05_grouped_mode
+    tcgen05_grouped_l2_swizzle_mn_ratio tcgen05_grouped_mixed_rows
+    tcgen05_grouped_mode
     tcgen05_grouped_prefix_adaptive_n tcgen05_grouped_row_union_ab_stages
     tcgen05_grouped_row_union_schedule tcgen05_grouped_runtime_direct
     tcgen05_grouped_static_problem_signature tcgen05_grouped_static_reserved_sms

@@ -35,6 +35,7 @@ from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import FANOUT_MODES
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_CHOICES
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
@@ -812,6 +813,22 @@ def prepare_normalization(
             not in repair._grouped_worklist_search_projection(state, config)
         ):
             config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
+    # In M,N orientation transposed weights are the worklist's MN-major B,
+    # which the launch reads through the descriptor it rewrites for every
+    # group and refuses beside an immutable one. The compiler's own M,N seeds
+    # of such a binding carry no immutable option
+    # (``_tcgen05_grouped_mn_device_tile_seeds``), and a sampled M,N worklist
+    # keeps its tiles on the mutable descriptors with them, where the bind
+    # has those seeds (``grouped_device_mn_major_b_offered``).
+    if (
+        fix_invalid
+        and state.grouped_device_mn_major_b_offered
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+    ):
+        config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
     # In M,N orientation the immutable input descriptors (full-allocation A)
     # need the pure worklist proof, on a fresh output or on a caller's
     # output behind the launch guard (for a worklist without an output
@@ -973,8 +990,9 @@ def prepare_normalization(
     l2_swizzle_size = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
     device_mn_swizzle = (
         state.grouped_device_mn_swizzle_supported
-        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
-    )
+        or state.grouped_program_mn_panel_supported
+        or state.grouped_named_mn_panel_supported
+    ) and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
     if (
         grouped_mode == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and type(l2_swizzle_size) is int
@@ -992,6 +1010,8 @@ def prepare_normalization(
                 f"{runtime_direct_key}=True so the host runtime tile table "
                 "owns panel rastering"
             )
+    # (after the panel width is final: the mixed rows are a named panel's)
+    repair._normalize_grouped_mixed_rows(state, config, fix_invalid=fix_invalid)
     if signature_key in config:
         try:
             parse_tcgen05_grouped_static_problem_signature(config[signature_key])
@@ -1611,6 +1631,14 @@ def optional_fragments(
             GROUPED_PANEL_RATIO_CHOICES,
             search_choices=(None, 1, 2, 4),
         )
+    if not for_search or (
+        state.grouped_row_placement and state.grouped_named_mn_panel_supported
+    ):
+        # The row tiles of a panel from the two halves of a group in turn
+        # (``GROUPED_MIXED_ROWS_KEY``). Searched where the rows have
+        # destinations: a placement stores a group's rows in runs of one
+        # destination, which is what the order is for.
+        fragments[GROUPED_MIXED_ROWS_KEY] = BooleanFragment()
     if state.matmul_has_leading_passthrough:
         # The persistent walk over a batched grid (see
         # ``TCGEN05_BATCH_RASTER_CONFIG_KEY``); plain grids raster through

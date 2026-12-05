@@ -107,6 +107,14 @@ if TYPE_CHECKING:
 # store when it is missing or not 1.
 GROUPED_ROW_PLACEMENT_ABI = 1
 
+# A second marker of the same kind: the M,N worklist that places rows takes
+# weights whose output dimension is the contiguous one (the transposed view
+# of stored weights, which an input gradient contracts) as its MN-major B.
+# Its launch refused that layout before the marker existed, so a kernel
+# outside the repository places the rows of such a contraction only where it
+# reads 1 and keeps its N,M worklist and its own scatter elsewhere.
+GROUPED_ROW_PLACEMENT_MN_MAJOR_B = 1
+
 # Element types the placed store writes: the 16-bit outputs of the worklist.
 PLACED_DTYPES = (torch.bfloat16, torch.float16)
 

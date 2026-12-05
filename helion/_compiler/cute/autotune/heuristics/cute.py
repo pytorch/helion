@@ -86,8 +86,10 @@ from ...grouped_full_coverage import FULL_COVERAGE_PIPELINES
 from ...grouped_full_coverage import full_coverage_index_domain
 from ...grouped_full_coverage import full_coverage_pipeline_supported
 from ...grouped_full_coverage import full_coverage_smem_upper_bound
+from ...grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ...grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ...grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
+from ...grouped_panel_raster import grouped_device_panel_index_domain
 from ...grouped_row_union import PAIRED_CLC
 from ...grouped_row_union import PAIRED_CLC_SCHEDULE
 from ...grouped_row_union import SCHEDULE_KEY as GROUPED_ROW_UNION_SCHEDULE_KEY
@@ -140,12 +142,14 @@ from ...tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE
 from ...tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL
+from ...tcgen05_constants import TCGEN05_GROUPED_MIXED_ROWS_SEED_ROW_TILES
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_DYNAMIC
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_STATIC
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ...tcgen05_constants import TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
 from ...tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
+from ...tcgen05_constants import TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE
 from ...tcgen05_constants import TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CLC_MAX_CLUSTERS
 from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
@@ -9846,8 +9850,12 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     ``rows`` is the binding's row count, a ranking hint (0: unknown). Where
     the groups average a 256-row tile or more, the plain seeds lead with the
     256-row tiles, the tile whose ring holds the most operand columns first;
-    otherwise they come in tile order. None, for a kernel without static
-    shapes, leaves the seeds in the order they had: no plain seed leads.
+    otherwise they come in tile order. A worklist that places its rows
+    (``output_staging``: a staged subtile) ranks the tiles of one height by
+    the run of a row a lane stores at a time, then by ring depth, and leads
+    the 256-row tiles at the ring its staged subtile admits. None, for a
+    kernel without static shapes, leaves the seeds in the order they had:
+    no plain seed leads.
 
     Every tile takes the deepest operand ring that fits beside an output ring.
     A worklist whose lanes store its values keeps less than that ring in
@@ -9874,6 +9882,32 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     program) has no output descriptor: under its proof the seeds keep
     full-allocation A.
 
+    Weights that are the transposed view of stored ones (``b_major == "n"``,
+    the worklist's MN-major B: an input gradient) take the same tiles on the
+    mutable descriptors, at a bind that is offered the M,N worklist on them
+    (``grouped_device_mn_major_b_offered``: static shapes, compact operands,
+    every tensor proven within the reach of the row indices, a destination
+    whose base is proved and whose last row is known to fit the index type,
+    and no statement of the kernel's own beside the worklist) and none
+    elsewhere: the launch reads such weights through the descriptor
+    it rewrites for every group and refuses the immutable ones beside them.
+    A stage of those weights is a column tile to a row of shared memory, so
+    only the column tiles that are whole 128-byte swizzle units are seeded
+    (a condition of ``tcgen05_grouped_mn_tile_unseeded``, which the proofs
+    ahead of the seeds ask too):
+    a 224-column tile of 2-byte elements reads at a fraction of the
+    bandwidth (the input gradient of 24,576 rows by 6,144 columns on a
+    GB300: 632 us for 539 under 256 columns).
+
+    Their tiles are independent, so a config may name a panel of column
+    tiles for them (``grouped_named_mn_panel_supported``); the panel policies
+    are searched on K-major weights only. Every tile of transposed weights
+    therefore also gets one seed in panels of eight column tiles: in its own
+    order the worklist walks a group's row tiles fast, and each wave reads
+    all of the group's rows again, which the wide rows of an input gradient
+    do not leave in the L2 (the same contraction: 547 us in the worklist's
+    order, 513 to 516 in panels of 8 to 32).
+
     ``established`` asks for the list as a bind had it before the plain seeds
     led and before an edge shape lost the variants of its two N peers: the
     same seeds in the same order, for a bind that keeps the worklist plan it
@@ -9889,13 +9923,48 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     based on the group's first row inside the output.
     """
     shifted = spec._cute_tcgen05_config.grouped_d_shift_search_enabled
-    immutable = (
+    transposed = b_major == "n"
+    immutable = not transposed and (
         spec._cute_tcgen05_config.grouped_d_shift_supported
         or spec._cute_tcgen05_config.grouped_guarded_d_shift_supported
     )
     # A worklist whose lanes store its values (placed rows, a program) has no
     # output descriptor: under its proof it keeps the immutable inputs alone.
-    inputs_immutable = spec._cute_tcgen05_config.grouped_mn_full_allocation_supported
+    inputs_immutable = (
+        not transposed
+        and spec._cute_tcgen05_config.grouped_mn_full_allocation_supported
+    )
+    named_panels = (
+        transposed and spec._cute_tcgen05_config.grouped_named_mn_panel_supported
+    )
+    # A placed worklist stores a group's rows in runs of one destination
+    # (the rows that stay, then the rows that leave), and a launch works on a
+    # window of neighbouring tiles. Where a group is many row tiles tall its
+    # own order (a group's row tiles fast) reads all of the group's rows
+    # again in every wave, and a panel runs the rows of one destination
+    # after those of the other: the stores of a destination behind a link
+    # then fill whole rounds, with nothing cheaper under them. Each 256-row
+    # tile of such a worklist gets one seed in panels of eight column tiles
+    # whose rows come from the two halves of a group in turn
+    # (``GROUPED_MIXED_ROWS_KEY``), at the ring of the tile's leader.
+    # Measured inside a two-rank training step of 24,576 rows whose second
+    # destination is the peer's memory (GB300, microseconds of the kernel).
+    # Stored weights, 256x224, 14 column tiles: with four groups of 6,144
+    # rows 257 to 260 in the worklist's order, 285 to 291 in panels of eight
+    # and 256 to 266 with the mixed rows; with all rows in two of the groups
+    # 284 to 288, 291 to 301 and 256 to 263. Transposed weights, 256x256 in
+    # panels of eight: 509 to 511 and, with the mixed rows, 503 to 505; two
+    # groups, 515 to 519 and 495 to 505. One device alone does not see the
+    # difference (the rows it waits for are stored at the other one), so a
+    # search of one device keeps the order only where the kernel states it.
+    mixed_panels = (
+        output_staging == TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE
+        and spec._cute_tcgen05_config.grouped_named_mn_panel_supported
+        and rows is not None
+        and rows >= TCGEN05_GROUPED_MIXED_ROWS_SEED_ROW_TILES * 256 * groups
+    )
+    # (the M,N worklist on weights stored along N: where the bind is offered it)
+    mn_major_b_offered = spec._cute_tcgen05_config.grouped_device_mn_major_b_offered
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
         or not spec._cute_tcgen05_config.matmul_operands_tma_provable
@@ -9907,6 +9976,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
             dtype_bytes=dtype_bytes,
             output_dtype_bytes=output_dtype_bytes,
             capacity_bytes=capacity_bytes,
+            mn_major_b_offered=mn_major_b_offered,
         )
         is not None
         or not all(
@@ -9915,6 +9985,20 @@ def _tcgen05_grouped_mn_device_tile_seeds(
         )
     ):
         return []
+
+    def panel_admitted(row_tile: int, column_tile: int, cluster_n: int) -> bool:
+        """Whether the lowering takes a panel of this tile: the index domain
+        of its raster at the binding's rows. The pure worklist's proof bounds
+        its output, and with it the domain; a worklist that places its rows
+        has destinations of their own row count, which bound nothing here.
+        Unknown rows (0, or None for a kernel without static shapes) exclude
+        no seed: such a bind keeps the panel seeds it had, and so does one
+        that keeps the list it had (``established``)."""
+        if established or rows is None or rows <= 0:
+            return True
+        return grouped_device_panel_index_domain(
+            groups, rows, n, row_tile, column_tile, cluster_n
+        )
 
     def deepest_ring(
         row_tile: int, column_tile: int, c_stages: int, staging: str
@@ -9941,6 +10025,11 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     seeds: list[Config] = []
     # The first seed of every tile, in tile order.
     leaders: list[Config] = []
+    # Per tile: the bytes of a row one lane stores at a time (the width of an
+    # epilogue subtile), and the tile's first seed at the deeper ring the
+    # kernel's own staging admits, where it admits one.
+    row_runs: dict[tuple[int, int], int] = {}
+    deep_leaders: dict[tuple[int, int], Config] = {}
     for row_tile in (128, 256):
         for column_tile in (128, 192, 224, 256):
             # A tile has seeds where two operand stages of it fit beside an
@@ -9962,6 +10051,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                     column_tile=column_tile,
                     immutable=shifted,
                     output_staging=output_staging,
+                    mn_major_b_offered=mn_major_b_offered,
                 )
                 is not None
             ):
@@ -9974,6 +10064,7 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                 output_dtype_bytes=output_dtype_bytes,
                 orientation="mn",
             )
+            row_runs[row_tile, column_tile] = epi_n * output_dtype_bytes
             subtiles = (row_tile // 2 // epi_m) * (column_tile // epi_n)
             preferred_c_stages = max(
                 value for value in (2, 3, 4) if value == 2 or subtiles % value == 0
@@ -10027,7 +10118,8 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         candidate.config[
                             TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
                         ] = True
-                    if not led:
+                    leads = not led
+                    if leads:
                         leaders.append(candidate)
                         led = True
                     variants = [candidate]
@@ -10044,6 +10136,8 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         deep = deepcopy(candidate)
                         deep.config["tcgen05_ab_stages"] = staged
                         seeds.append(deep)
+                        if leads:
+                            deep_leaders[row_tile, column_tile] = deep
                     # Two N peers on an edge shape (rows that do not fill the
                     # logical M tile: a 128-row buffer) run the split
                     # full/fringe scheduler, which takes no L2 swizzle and no
@@ -10056,8 +10150,31 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                             spec._cute_tcgen05_config, candidate.config
                         )
                     )
+                    paneled = panel_admitted(row_tile, column_tile, cluster_n)
+                    if paneled and named_panels and cluster_n == 1 and c_stages == 2:
+                        panel = deepcopy(candidate)
+                        panel.config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = 8
+                        seeds.append(panel)
                     if (
-                        spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
+                        paneled
+                        and mixed_panels
+                        and row_tile == 256
+                        and cluster_n == 1
+                        and c_stages == 2
+                    ):
+                        mixed = deepcopy(
+                            deep_leaders.get((row_tile, column_tile), candidate)
+                        )
+                        mixed.config.update(
+                            {
+                                TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 8,
+                                GROUPED_MIXED_ROWS_KEY: True,
+                            }
+                        )
+                        seeds.append(mixed)
+                    if (
+                        paneled
+                        and spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
                         and c_stages == preferred_c_stages
                         and not edge_pair
                     ):
@@ -10089,16 +10206,50 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     # leads: 224 columns at seven stages ahead of 256 at six. Measured on
     # 2,048 rows of four groups with a placed store, microseconds a launch:
     # 256x192 37.6, 256x224 37.7, 256x128 38.1, 128x192 39.6, 128x224 39.9.
+    #
+    # A placed store is ranked by what its lanes store instead. A lane holds
+    # one row of a staged subtile and stores it as one run: of the 256-row
+    # tiles of BF16, 128 bytes at 192 and 256 columns (64-column subtiles)
+    # and 64 bytes at 128 and 224 columns. A destination behind a link
+    # takes the longer runs faster, and one in local memory takes both
+    # alike, so the tiles with the longest runs lead, the deepest ring
+    # first, and the 256-row ones at the ring their staged subtile leaves
+    # room for (a stage more than beside an output ring was faster on
+    # every tile). Measured inside a two-rank call of 512-row groups whose
+    # second destination is the peer's memory, 256x192 at seven stages
+    # against 256x224 at seven: 50.1 against 56.4 microseconds of the
+    # kernel, 4.5% of the call; 256x192 at six stages gave 3% of it back.
+    # The 128-row tiles keep their seeds: the first of them is such a
+    # worklist's default.
     if rows is None or established:
         return dedupe_configs(seeds)
     if rows >= 256 * groups:
-        leaders.sort(
-            key=lambda seed: (
-                -cast("int", seed[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY]),
-                -cast("int", seed["tcgen05_ab_stages"])
-                * cast("int", seed[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY]),
+
+        def tile(seed: Config) -> tuple[int, int]:
+            return (
+                cast("int", seed[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY]),
+                cast("int", seed[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY]),
             )
-        )
+
+        if output_staging == TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE:
+            leaders = [
+                deep_leaders.get(tile(seed), seed) if tile(seed)[0] == 256 else seed
+                for seed in leaders
+            ]
+            leaders.sort(
+                key=lambda seed: (
+                    -tile(seed)[0],
+                    -row_runs[tile(seed)],
+                    -cast("int", seed["tcgen05_ab_stages"]),
+                )
+            )
+        else:
+            leaders.sort(
+                key=lambda seed: (
+                    -tile(seed)[0],
+                    -cast("int", seed["tcgen05_ab_stages"]) * tile(seed)[1],
+                )
+            )
     return dedupe_configs([*leaders, *seeds])
 
 
@@ -10719,6 +10870,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         spec._cute_tcgen05_config.grouped_device_rhs_n_major = (
             seed_facts.device_split_sizes and seed_facts.b_major == "n"
         )
+        spec._cute_tcgen05_config.grouped_device_mn_major_b_offered = (
+            seed_facts.device_split_sizes and analysis.mn_major_b_offered
+        )
         # A worklist, of the device or of the host, loads A and the weights
         # and stores its output through TensorMaps only: where this bind
         # gives one of the three a layout no TensorMap addresses, the planner
@@ -10859,6 +11013,40 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             and analysis.device_layout_kind == "offsets"
             and seed_facts.device_split_sizes
             and seed_facts.b_major == "k"
+        )
+        # (the panels below are added to a kernel with static shapes whose
+        # reach is proven; any other bind names the pure worklist's panels
+        # alone)
+        panels_added = env.settings.static_shapes and analysis.index_reach_proven
+        spec._cute_tcgen05_config.grouped_program_mn_panel_supported = (
+            panels_added
+            and analysis.program_k64_supported
+            and analysis.device_layout_kind == "offsets"
+            and seed_facts.device_split_sizes
+            and seed_facts.b_major == "k"
+        )
+        # A config may also name the panel where the proof holds behind the
+        # launch guard, and on transposed weights (MN-major B): the order of
+        # the tiles reads neither operand's layout, with a program in the
+        # epilogue as without one. The seeds and the panel policies stay
+        # those of the pure worklist on K-major weights.
+        spec._cute_tcgen05_config.grouped_named_mn_panel_supported = (
+            panels_added
+            and (
+                analysis.guarded_k64_supported
+                or analysis.d_shift_supported
+                or analysis.program_k64_supported
+            )
+            and analysis.device_layout_kind == "offsets"
+            and seed_facts.device_split_sizes
+        )
+        # The extents the panel seeds below are admitted at
+        # (``panel_admitted``); a sample's panel is judged at the same ones.
+        # A bind the panels are not added to has none: its panel seeds and
+        # its samples stay the ones it had.
+        extents = (seed_facts.groups_hint, seed_facts.packed_m_hint, seed_facts.n_hint)
+        spec._cute_tcgen05_config.grouped_panel_extents = (
+            extents if panels_added and min(extents) > 0 else None
         )
         if (
             seed_facts.device_split_sizes

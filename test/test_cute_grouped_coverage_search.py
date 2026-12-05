@@ -14,6 +14,7 @@ import helion
 from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_worklist_program import plain_fresh
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.metrics import AutotuneMetrics
@@ -418,6 +419,41 @@ def test_sampled_nm_worklist_drops_epilogue_rounds() -> None:
         assert config == generator.unflatten(generator.flatten(seed))
         with pytest.raises(InvalidConfig, match="tcgen05_grouped_d_shift=True"):
             spec.normalized_config(sampled)
+    # A weight all groups share launches on the N,M route alone: the binding
+    # has no M,N seed.
+    assert not any(
+        seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        for seed in spec.compiler_seed_configs
+    )
+    # The M,N worklist of transposed weights of a group each has no output
+    # shift either: a config of one of its seeds with rounds is refused for
+    # the same reason, and a repair drops the rounds.
+    a = torch.empty((2560, 512), dtype=torch.bfloat16)
+    transposed = torch.empty((8, 512, 512), dtype=a.dtype).transpose(1, 2)
+    # (32-bit row indices: the M,N seeds on such weights are a held bind's,
+    # and no bind is held under 64-bit ones)
+    grouped = helion.kernel(
+        plain_fresh.fn,
+        backend="cute",
+        static_shapes=True,
+        fast_math=False,
+        index_dtype=torch.int32,
+    ).bind((a, transposed, torch.arange(9) * 320))
+    spec = grouped.config_spec
+    assert spec.tcgen05.grouped_device_rhs_n_major
+    seed = next(
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        and seed.get("tcgen05_c_stages", 2) == 2
+    )
+    assert seed.get("tcgen05_grouped_d_shift") is not True
+    asked = seed.config | {rounds: 2}
+    with grouped.env:
+        with pytest.raises(InvalidConfig, match="tcgen05_grouped_d_shift=True"):
+            spec.normalized_config(helion.Config.from_dict(asked))
+        spec.normalize(asked, _fix_invalid=True)
+    assert rounds not in asked
 
 
 @pytest.mark.parametrize("shape", (0, 1))

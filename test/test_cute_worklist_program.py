@@ -93,6 +93,7 @@ from helion._testing import cute_worklist_program as wp
 from helion._testing import default_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import held_proof_given
 from helion._testing.cute_codegen import marshal_grouped_raw_launch
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import priced_smem_allocations
@@ -1361,22 +1362,42 @@ def test_program_that_only_an_mn_lane_holds_is_the_mn_worklist() -> None:
     """Operands four columns apart are in one M,N lane's registers and in no
     N,M lane's, whose registers hold columns eight apart.  The kernel is the
     program of an M,N worklist and of no other: its default and every seed
-    are M,N worklists, and the default renders the program.  (Weights stored
-    along N have no M,N worklist, so that bind is no program and keeps the
-    lowering it had: ``_DISQUALIFIED``.)"""
+    are M,N worklists, and the default renders the program.  So it is on
+    weights stored along N, which the M,N worklist takes where a program is
+    bound: in the MMA's MN major mode, through the descriptors the worklist
+    rewrites for every group, and on the column tiles such weights are
+    seeded (whole swizzle units: no seed of 224 columns).  A sample of the
+    search that names the N,M worklist there crosses over to one of those
+    tiles, as it does on stored weights
+    (``test_sample_of_a_program_only_an_mn_lane_holds_crosses_over``)."""
     require_cute_codegen()
     with cute_epilogue.gb300_render_target():
-        bound = wp.near_pairs._bind_isolated(_bind_operands("whole"))
-        spec = bound.config_spec
-        assert spec.tcgen05.grouped_worklist_program
-        assert spec.tcgen05.epilogue_decline is None
-        default = spec.default_config()
-        seeds = list(spec.compiler_seed_configs)
-        assert seeds and all(
-            config.get("tcgen05_grouped_worklist_orientation") == "mn"
-            for config in (default, *seeds)
-        )
-        assert wp.WORKLIST_PROGRAM in bound.to_code(default, output_origin_lines=False)
+        for case in ("whole", "n_major"):
+            bound = wp.near_pairs._bind_isolated(_bind_operands(case))
+            spec = bound.config_spec
+            assert spec.tcgen05.grouped_worklist_program, case
+            assert spec.tcgen05.epilogue_decline is None, case
+            default = spec.default_config()
+            seeds = list(spec.compiler_seed_configs)
+            assert seeds and all(
+                config.get("tcgen05_grouped_worklist_orientation") == "mn"
+                for config in (default, *seeds)
+            ), case
+            widths = {seed["tcgen05_grouped_worklist_mma_n"] for seed in seeds}
+            assert (224 in widths) == (case == "whole"), case
+            code = bound.to_code(default, output_origin_lines=False)
+            assert wp.WORKLIST_PROGRAM in code, case
+            assert ("cute.nvgpu.OperandMajorMode.MN" in code) == (case == "n_major")
+            if case == "n_major":
+                generation = spec.create_config_generation()
+                sample = generation.unflatten(
+                    generation.flatten(wp.worklist_config("nm"))
+                )
+                assert sample["tcgen05_grouped_worklist_orientation"] == "mn"
+                assert sample["tcgen05_grouped_worklist_mma_n"] in widths
+                code = bound.to_code(sample, output_origin_lines=False)
+                assert wp.WORKLIST_PROGRAM in code
+                assert "cute.nvgpu.OperandMajorMode.MN" in code
 
 
 def test_program_only_an_mn_lane_holds_needs_a_seeded_mn_tile(
@@ -1436,7 +1457,9 @@ def test_mn_tile_is_seeded_by_the_seed_functions_conditions() -> None:
     of a flat buffer up to 7,113: the first seed of a tile takes the
     shallower of the two rings, so both are asked.  Groups whose columns
     together pass what 32 bits count have no M,N seed, and weights stored
-    along N have none at any count.  (A bind of 2**31 columns is 256 GiB of
+    along N have none at any count but at a bind that is offered the M,N
+    worklist on them: there the same bounds hold, on the column tiles that
+    are whole swizzle units.  (A bind of 2**31 columns is 256 GiB of
     weights: the numbers alone.)"""
     table = TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS
 
@@ -1448,6 +1471,7 @@ def test_mn_tile_is_seeded_by_the_seed_functions_conditions() -> None:
         b_major: str = "k",
         column_tile: int = 128,
         output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+        offered: bool = False,
     ) -> str | None:
         return tcgen05_grouped_mn_tile_unseeded(
             groups=groups,
@@ -1459,6 +1483,7 @@ def test_mn_tile_is_seeded_by_the_seed_functions_conditions() -> None:
             capacity_bytes=232448,
             column_tile=column_tile,
             output_staging=output_staging,
+            mn_major_b_offered=offered,
         )
 
     assert unseeded(9133) is None and unseeded(9134) is not None
@@ -1477,6 +1502,19 @@ def test_mn_tile_is_seeded_by_the_seed_functions_conditions() -> None:
     assert unseeded(2048, n=2**20 - 32, k=64) is None
     assert "pass 2**31 - 1" in str(unseeded(2048, n=2**20, k=64))
     assert "weights stored along N" in str(unseeded(4, b_major="n"))
+    # Offered the M,N worklist, such weights are seeded on whole swizzle
+    # units, 128, 192 and 256 columns of 2-byte elements, under the bounds of
+    # weights stored along K.
+    for column_tile in (128, 192, 256):
+        assert unseeded(4, b_major="n", offered=True, column_tile=column_tile) is None
+    unit = "no whole 128-byte swizzle unit of weights stored along N"
+    assert unit in str(unseeded(4, b_major="n", offered=True, column_tile=224))
+    assert unseeded(4, column_tile=224) is None
+    assert unseeded(9133, b_major="n", offered=True) is None
+    assert unseeded(9134, b_major="n", offered=True) is not None
+    assert "pass 2**31 - 1" in str(
+        unseeded(2048, n=2**20, k=64, b_major="n", offered=True)
+    )
 
 
 def test_nm_tile_is_seeded_by_the_seed_functions_conditions() -> None:
@@ -5782,6 +5820,35 @@ def _departing_bind(
     return wp.departing, (*wp.operands(n=512, width=width), form)
 
 
+def _pairs_in_weights_bind(
+    fresh: bool = False,
+) -> tuple[helion.Kernel, tuple[object, ...]]:
+    """``near_pairs`` over 256 packed rows and transposed weights
+    [4, 128, 128] (stored along N), into group 0's stored matrix,
+    ``weight[0].T.reshape(256, 64)``, or into a ``fresh`` output of that
+    shape.  The source reads its one 256-row tile's weights ahead of its
+    stores; an M,N worklist of 128-row tiles would store the first while the
+    second still contracts those weights."""
+    a = torch.empty([256, 128], dtype=torch.bfloat16)
+    weight = torch.empty([4, 128, 128], dtype=torch.bfloat16).transpose(1, 2)
+    offsets = torch.empty([5], dtype=torch.int64)
+    out = torch.empty([256, 64], dtype=torch.bfloat16)
+    if not fresh:
+        out = weight[0].T.reshape(256, 64)
+        assert out.data_ptr() == weight.data_ptr()
+    return wp.near_pairs, (a, weight, offsets, out)
+
+
+def _padded_pairs_bind(weights: str) -> tuple[helion.Kernel, tuple[object, ...]]:
+    """``near_pairs_padded`` over 896 product columns, four tiles of the 224
+    columns its program repeats in, on ``stored`` weights or on weights
+    stored ``along_n``."""
+    a, weight, *rest = wp.operands(n=896, width=480)
+    if weights == "along_n":
+        weight = weight.transpose(1, 2).contiguous().transpose(1, 2)
+    return wp.near_pairs_padded, (a, weight, *rest)
+
+
 def _selected_bind(other: str = "") -> tuple[helion.Kernel, tuple[object, ...]]:
     """``gated_selected`` on two outputs of one layout, or with the second
     one's columns ``apart`` or its rows ``padded``."""
@@ -5951,11 +6018,14 @@ _DISQUALIFIED: dict[
         "reads accumulator elements that two lanes hold",
         _SPLIT,
     ),
-    # Operands four columns apart are an M,N lane's alone, and weights stored
-    # along N have no M,N worklist: no worklist config of the bind renders.
-    "operands only an M,N lane holds, weights stored along N": (
-        lambda: (wp.near_pairs, _bind_operands("n_major")),
-        "in the M,N orientation alone, which has no worklist for weights",
+    # Operands four columns apart are an M,N lane's alone, and this
+    # destination's padding leaves that lane the one column tile of 224
+    # columns: no whole swizzle unit of 2-byte weights stored along N,
+    # which are seeded the M,N worklist on such units alone.  No seed of
+    # the bind would render the program.
+    "operands only an M,N lane of 224 columns holds, weights stored along N": (
+        lambda: _padded_pairs_bind("along_n"),
+        "which has no seed on a column tile that is no whole 128-byte swizzle unit",
         _SPLIT,
     ),
     # The heuristic prices its M,N seeds against a CTA's shared memory, and
@@ -6208,6 +6278,15 @@ _DISQUALIFIED: dict[
         _IN_OPERAND + "packed rows",
         _SPLIT,
     ),
+    # The same proof where the M,N worklist is the only one: operands four
+    # columns apart on weights stored along N, into group 0's stored matrix.
+    # (Into an output of its own the bind is a program:
+    # ``test_pairs_on_weights_stored_along_n_store_into_memory_of_their_own``.)
+    "a destination inside weights stored along N, an M,N lane's operands": (
+        _pairs_in_weights_bind,
+        _IN_OPERAND + "weights",
+        _SPLIT,
+    ),
     # A tensor of the lanes whose strides a launch chooses: the one a host
     # ``if`` selects among tensors of other layouts.  (The planner reads the
     # buffer of a window first: its elements are not known to be
@@ -6235,7 +6314,7 @@ _DISQUALIFIED: dict[
 }
 
 
-# 2 x 64 cases.  The rows are the table: one bind for each fact that takes
+# 2 x 65 cases.  The rows are the table: one bind for each fact that takes
 # the program away (the comments in ``_DISQUALIFIED`` group them); the four
 # admissions are checked inside a case.  The device model is an axis because
 # a bind's candidates and its seeds are the model's: the B200 has families
@@ -6289,9 +6368,116 @@ def test_destination_of_the_most_columns_32_bits_count_keeps_the_program() -> No
     assert state.grouped_worklist_program and state.epilogue_decline is None
 
 
+def test_pairs_on_weights_stored_along_n_store_into_memory_of_their_own() -> None:
+    """The control of the table's row ``a destination inside weights stored
+    along N, an M,N lane's operands``: into an output of its own the same
+    bind is a program, every seed of it an M,N worklist.  The row's bind
+    was one too before a program's destinations were proved apart from the
+    contraction's operands."""
+    kernel, args = _pairs_in_weights_bind(fresh=True)
+    with cute_epilogue.gb300_render_target():
+        spec = kernel._bind_isolated(args).config_spec
+    state = spec.tcgen05
+    assert state.grouped_worklist_program and state.epilogue_decline is None
+    seeds = [seed.config for seed in spec.compiler_seed_configs]
+    assert seeds and all(
+        seed["tcgen05_grouped_worklist_orientation"] == "mn" for seed in seeds
+    )
+
+
+def test_pairs_on_weights_stored_along_n_address_far_rows_in_64_bits() -> None:
+    """Under 64-bit row indices every tensor lies within their reach, and a
+    [256, 64] destination whose rows lie 2**24 elements apart (its row 128
+    starts 2**31 elements in) is a bind of the M,N worklist on weights
+    stored along N: a program that only an M,N lane holds, each of its seeds
+    an M,N worklist.  Its lanes store the single elements (the columns lie
+    two apart) at offsets formed in 64 bits, the products of the row and of
+    the column with the output's strides, in every one of the 16 stores.
+    No bind is held under 64-bit row indices, and the M,N worklist on such
+    weights is offered to a bind that is held: the bind is made where the
+    held proof answers as the reach proof does (``held_proof_given``)."""
+    require_cute_codegen()
+    _, (a, weight, offsets, out) = _pairs_in_weights_bind(fresh=True)
+    kernel = helion.kernel(
+        wp.near_pairs.fn, **{**_SETTINGS, "index_dtype": torch.int64}
+    )
+    with cute_epilogue.gb300_render_target(), held_proof_given():
+        bound = kernel._bind_isolated((a, weight, offsets, apart(out, 1 << 24, 2)))
+        assert bound.env.index_dtype is torch.int64
+        spec = bound.config_spec
+        assert spec.tcgen05.grouped_worklist_program
+        seeds = list(spec.compiler_seed_configs)
+        assert seeds and all(
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn" for seed in seeds
+        )
+        code = bound.to_code(wp.worklist_config("mn"), output_origin_lines=False)
+    assert "cute.nvgpu.OperandMajorMode.MN" in code
+    stores = [line for line in code.splitlines() if "out.iterator +" in line]
+    assert len(stores) == 16
+    for line in stores:
+        assert "* cutlass.Int64(out.layout.stride[0])" in line
+        assert "* cutlass.Int64(out.layout.stride[1])" in line
+
+
+def test_pairs_on_weights_stored_along_n_keep_out_of_a_destination_out_of_reach() -> (
+    None
+):
+    """A [256, 64] destination whose rows lie 2**24 elements apart has its
+    row 128 2**31 elements in, out of the reach of the kernel's 32-bit
+    indices.  The reach of such a bind is not proven, so it has no M,N seed
+    and is not offered the M,N worklist on weights stored along N: a program
+    that only an M,N lane holds is declined, by the reach, and no lane of
+    this worklist forms an offset into such a tensor.  With the rows 2**22
+    apart every element lies within 32 bits: the same bind is a program, and
+    its lanes form the offsets of its single elements in the index type."""
+    require_cute_codegen()
+    kernel, (a, weight, offsets, out) = _pairs_in_weights_bind(fresh=True)
+    with cute_epilogue.gb300_render_target():
+        far = kernel._bind_isolated((a, weight, offsets, apart(out, 1 << 24, 2)))
+        assert far.env.index_dtype is torch.int32
+        state = far.config_spec.tcgen05
+        assert not state.grouped_worklist_program
+        assert "within the reach of its row indices" in str(state.epilogue_decline)
+        default = far.config_spec.default_config()
+        assert not any(key.startswith("tcgen05") for key in default.config)
+        near = kernel._bind_isolated((a, weight, offsets, apart(out, 1 << 22, 2)))
+        assert near.env.index_dtype is torch.int32
+        assert near.config_spec.tcgen05.grouped_worklist_program
+        code = near.to_code(wp.worklist_config("mn"), output_origin_lines=False)
+    assert "cute.nvgpu.OperandMajorMode.MN" in code
+    stores = [line for line in code.splitlines() if "out.iterator +" in line]
+    assert len(stores) == 16
+    assert not any("cutlass.Int64" in line for line in stores)
+
+
+@pytest.mark.parametrize("model", ["gb300", "b200"])
+def test_program_of_one_mn_column_tile_is_seeded_where_the_weights_are(
+    model: str,
+) -> None:
+    """The control of the table's row ``operands only an M,N lane of 224
+    columns holds, weights stored along N``: stored weights are seeded the
+    M,N worklist on every column tile, so there the same kernel is a
+    program, each of its seeds an M,N worklist of 224 columns, and its
+    default renders it."""
+    require_cute_codegen()
+    kernel, args = _padded_pairs_bind("stored")
+    with _device_model(model):
+        bound = kernel._bind_isolated(args)
+        spec = bound.config_spec
+        assert spec.tcgen05.grouped_worklist_program
+        assert spec.tcgen05.epilogue_decline is None
+        default = spec.default_config()
+        seeds = list(spec.compiler_seed_configs)
+        assert seeds and all(
+            config.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and config.get("tcgen05_grouped_worklist_mma_n") == 224
+            for config in (default, *seeds)
+        )
+        assert wp.WORKLIST_PROGRAM in bound.to_code(default, output_origin_lines=False)
+
+
 _SUBTILES_REFUSED = "the form of the subtile loop is named only where"
 _GROUPS_REFUSED = "epilogue warp groups run on a grouped matmul only where"
-_MN_AT_RENDER = "failed checks: k_major_b_grouped_for_mn"
 # bind -> (its kernel and arguments, the cell of each admission).  A cell is
 # ``offered`` (the bind's default or a seed carries the admission, and its
 # explicit config renders the program), ``program`` (the explicit config
@@ -6320,12 +6506,11 @@ _ADMITTED: dict[
         lambda: (wp.gated_saved_window, _window_args()),
         ("offered", "offered", "program", "program"),
     ),
-    # The launcher takes weights stored along N on the N,M route alone: the
-    # bind is seeded N,M worklists, and a config that names the M,N worklist
-    # is refused by the worklist's own check where it is rendered.
+    # The launcher takes weights stored along N on either route (the M,N
+    # device worklist names them as stored): the bind is seeded both.
     "weights stored along N": (
         lambda: _gate_bind(*_bind_operands("n_major")),
-        ("offered", _MN_AT_RENDER, "program", "program"),
+        ("offered", "offered", "program", "program"),
     ),
     # A host ``if`` selects among tensors of one layout: the strides the
     # lanes are compiled with are every call's.
@@ -6355,9 +6540,9 @@ def test_every_admission_is_offered_where_its_facts_hold(name: str, model: str) 
     """The controls of the table: a bind with the facts is a program in both
     orientations, its default the N,M worklist; a long program is seeded the
     two keys as well, a short one takes them when a config names them;
-    weights stored along N have the N,M worklist alone, the other refused by
-    name where it is rendered; and the kernel without a program keeps its
-    worklists and is refused both keys by name."""
+    weights stored along N are a program in both orientations too; and the
+    kernel without a program keeps its worklists and is refused both keys by
+    name."""
     require_cute_codegen()
     make, cells = _ADMITTED[name]
     kernel, args = make()
@@ -6372,13 +6557,6 @@ def test_every_admission_is_offered_where_its_facts_hold(name: str, model: str) 
         for admission, cell in zip(_ADMISSIONS, cells, strict=True):
             offered = any(_carries(admission, config.config) for config in configs)
             config = _admission(admission)
-            if cell == _MN_AT_RENDER:
-                assert not offered
-                with pytest.raises(exc.BackendUnsupported, match=cell):
-                    bound.to_code(
-                        spec.normalized_config(config), output_origin_lines=False
-                    )
-                continue
             if cell not in ("offered", "program", "worklist"):
                 assert not offered
                 with pytest.raises(exc.InvalidConfig, match=cell):
@@ -6877,6 +7055,48 @@ def test_guarded_seed_of_the_gate_is_the_two_kernel_form_on_device(kind: str) ->
 
 
 @_once
+def _fresh_gate(panel: int) -> helion.Kernel:
+    """``gated_fresh`` in M,N with a panel of ``panel`` column tiles (1: the
+    default order): one compile of each per module."""
+    options = {"tcgen05_l2_swizzle_size": panel} if panel > 1 else {}
+    return helion.kernel(
+        wp.gated_fresh.fn,
+        config=wp.worklist_config("mn", **options),
+        **_SETTINGS,
+    )
+
+
+# 2 cases: one panel of every column tile, whose row tiles go in order, and
+# two panels, whose second walks the row tiles backwards.
+@pytest.mark.cuda
+@pytest.mark.parametrize("panel", [32, 2])
+def test_panel_width_keeps_what_the_lanes_store_on_device(panel: int) -> None:
+    """A panel width only reorders a group's tiles: the worklist stores, bit
+    for bit, what it stores in the default order.  640 columns are three
+    column tiles."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 640, 128
+    generator = torch.Generator(device=DEVICE).manual_seed(29)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    weight = torch.randn((4, n, k), generator=generator, device=DEVICE) * 0.25
+    weight = weight.bfloat16()
+    for table in _OFFSETS:
+        offsets = torch.tensor(table, device=DEVICE)
+        # (the gate with its instruction over single lanes)
+        expected = _fresh_gate(1)(a, weight, offsets, "quartered")
+        actual = _fresh_gate(panel)(a, weight, offsets, "quartered")
+        owned = slice(table[0], table[-1])
+        assert torch.equal(
+            actual[owned].view(torch.int16), expected[owned].view(torch.int16)
+        )
+    assert expected[owned].float().abs().max() > 1.0e-3
+
+
+@_once
 def _program_kernel(
     kernel_name: str, orientation: str, groups: int = 1
 ) -> helion.Kernel:
@@ -6947,6 +7167,75 @@ def test_gate_with_its_saved_product_is_the_two_kernel_form_on_device(
                 actual[owned].view(torch.int16), expected[owned].view(torch.int16)
             )
             assert (actual[~owned] == _SENTINEL).all()
+
+
+# 4 cases: stored weights and the transposed view of stored ones, each with
+# the destinations the kernel allocates and with a caller's.
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("fresh", [True, False])
+def test_program_into_fresh_tensors_takes_a_named_panel(
+    transposed: bool, fresh: bool
+) -> None:
+    """A group's tiles are independent when every store of the program goes
+    to storage the kernel allocates: no tile's store reaches what another
+    reads (its rows, the weights).  A config may then name a panel of
+    column tiles for the M,N worklist, on the transposed view of stored
+    weights too.  One caller's destination, and the order stays the
+    worklist's own.  The panel is all the several stores add: the seeds are
+    those of the mutable descriptors."""
+    rows, n, k = 1024, 512, 128
+    a = torch.empty((rows, k), dtype=torch.bfloat16)
+    weight = torch.empty((4, k, n) if transposed else (4, n, k), dtype=a.dtype)
+    operands: tuple[object, ...] = (
+        a,
+        weight.transpose(1, 2) if transposed else weight,
+        torch.tensor([0, 0, 1, 300, 700]),
+    )
+    kernel = wp.gated_saved_fresh if fresh else wp.gated_saved
+    if not fresh:
+        operands = (
+            *operands,
+            torch.empty((rows, n // 2), dtype=a.dtype),
+            torch.empty((rows, n), dtype=a.dtype),
+        )
+    operands = (*operands, "swiglu")
+    with cute_epilogue.gb300_render_target():
+        bound = helion.kernel(kernel.fn, **_SETTINGS)._bind_isolated(operands)
+        facts = bound.config_spec.tcgen05
+        assert facts.grouped_worklist_program
+        assert facts.grouped_named_mn_panel_supported is fresh
+        if not fresh:
+            assert not facts.grouped_program_mn_panel_supported
+        panel = wp.worklist_config("mn", tcgen05_l2_swizzle_size=8)
+        if not fresh:
+            with pytest.raises(exc.InvalidConfig, match="tcgen05_l2_swizzle_size"):
+                bound.config_spec.normalized_config(panel)
+            return
+        code = bound.to_code(panel, output_origin_lines=False)
+        # The immutable inputs and the K tile of two MMA steps stay with the
+        # programs of one store: this one's seeds ask for neither, and its
+        # M,N seeds render on the descriptors the worklist rewrites.
+        assert not facts.grouped_mn_full_allocation_supported
+        assert not facts.grouped_ab_k_fusion_supported
+        seeds = bound.config_spec.compiler_seed_configs
+        mn = [
+            seed
+            for seed in seeds
+            if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        ]
+        assert mn and not any(
+            "tcgen05_grouped_full_allocation_a" in seed.config for seed in mn
+        )
+        assert not any("tcgen05_grouped_ab_tile_k" in seed.config for seed in seeds)
+        assert wp.WORKLIST_PROGRAM in bound.to_code(mn[0], output_origin_lines=False)
+        with pytest.raises(exc.BackendUnsupported, match="full-allocation"):
+            bound.to_code(
+                wp.worklist_config("mn", tcgen05_grouped_full_allocation_a=True)
+            )
+    assert wp.WORKLIST_PROGRAM in code and "tcgen05_grouped_panel" in code
+    assert ("cute.nvgpu.OperandMajorMode.MN" in code) is transposed
+    # The panel policies a search walks stay those of stored weights.
+    assert facts.grouped_program_mn_panel_supported is not transposed
 
 
 # Elements the buffers of the device test hold beside 1,024 rows, and the
@@ -7257,3 +7546,55 @@ def test_a_programs_seed_list_keeps_worklists_of_its_tiles_alone() -> None:
     for seeds in ([flat, held, other], [other, held, flat]):
         assert _tcgen05_grouped_program_seeds(seeds, tiles) == [held]
     assert _tcgen05_grouped_program_seeds([flat], tiles) == []
+
+
+@_once
+def _fresh_saved(panel: int) -> helion.Kernel:
+    """``gated_saved_fresh`` in M,N on 256-column tiles (the tile of
+    transposed weights) with a panel of ``panel`` column tiles (1: the
+    worklist's own order): one compile of each per module."""
+    options: dict[str, object] = {
+        "tcgen05_grouped_worklist_mma_n": 256,
+        "tcgen05_ab_stages": 6,
+    }
+    if panel > 1:
+        options["tcgen05_l2_swizzle_size"] = panel
+    return helion.kernel(
+        wp.gated_saved_fresh.fn,
+        config=wp.worklist_config("mn", **options),
+        **_SETTINGS,
+    )
+
+
+# 2 cases: one panel of every column tile, and two panels, whose second
+# walks the row tiles backwards.
+@pytest.mark.cuda
+@pytest.mark.parametrize("panel", [32, 2])
+def test_panel_on_transposed_weights_keeps_a_fresh_program_on_device(
+    panel: int,
+) -> None:
+    """A named panel only reorders a group's tiles: on the transposed view
+    of stored weights, the program that stores the gate and the product it
+    gates into two tensors of its own stores, bit for bit, what it stores in
+    the worklist's order.  768 columns are three column tiles."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    rows, n, k = 1024, 768, 128
+    generator = torch.Generator(device=DEVICE).manual_seed(31)
+    a = torch.randn((rows, k), generator=generator, device=DEVICE).bfloat16()
+    stored = torch.randn((4, k, n), generator=generator, device=DEVICE) * 0.25
+    weight = stored.bfloat16().transpose(1, 2)
+    assert not weight.is_contiguous()
+    for table in _OFFSETS:
+        offsets = torch.tensor(table, device=DEVICE)
+        expected = _fresh_saved(1)(a, weight, offsets, "swiglu")
+        actual = _fresh_saved(panel)(a, weight, offsets, "swiglu")
+        owned = slice(table[0], table[-1])
+        for mine, theirs in zip(actual, expected, strict=True):
+            assert torch.equal(
+                mine[owned].view(torch.int16), theirs[owned].view(torch.int16)
+            )
+    assert all(part[owned].float().abs().max() > 1.0e-3 for part in expected)

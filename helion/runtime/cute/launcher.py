@@ -2590,9 +2590,10 @@ def _validate_index_reach(cute_kernel: object, args: tuple[object, ...]) -> None
 def _tcgen05_grouped_b_staged_along_k(
     plan: dict[str, object], kernel_plans: Sequence[dict[str, object]]
 ) -> bool | None:
-    """Whether the kernel's wrapper stages the worklist's B along K, where B
-    is the MMA's A; None where no plan of ``kernel_plans`` builds A/B
-    TensorMaps that take that tensor for the MMA's A.
+    """Whether the kernel's wrapper stages the worklist's B along K; None
+    where no plan of ``kernel_plans`` builds A/B TensorMaps that take that
+    tensor for the MMA's A (an N,M worklist) or, with the worklist's A for
+    the MMA's A, for its B (an M,N one).
 
     The N,M orientation computes ``C.T = B @ A.T``: the worklist's B (the
     grouped ``(G, N, K)`` tensor, or the one shared ``(K, N)`` matrix) is the
@@ -2601,14 +2602,23 @@ def _tcgen05_grouped_b_staged_along_k(
     (``a_k_major``: K unless the plan says otherwise).  A tensor of the same
     sizes stored along the other axis is another layout, which the wrapper
     would stage along the plan's axis all the same.  Under the M,N
-    orientation the MMA's A is the worklist's A, and B is taken stored along
-    K alone.
+    orientation the MMA's A is the worklist's A and its B the worklist's B,
+    whose axis the plan records the other way round (``b_k_major``: N
+    unless the plan says otherwise): the MMA's major mode, its stages of
+    the weights and the descriptors that a device worklist rewrites per
+    group are that layout's, so a launch with new weights keeps it.
     """
     for candidate in kernel_plans:
-        if candidate.get("kind") == "tcgen05_ab_tma" and candidate.get(
-            "lhs_idx"
-        ) == plan.get("rhs_idx"):
+        if candidate.get("kind") != "tcgen05_ab_tma":
+            continue
+        if candidate.get("lhs_idx") == plan.get("rhs_idx"):
             return bool(candidate.get("a_k_major", True))
+        if (
+            _tcgen05_plan_orientation(plan) != "nm"
+            and candidate.get("lhs_idx") == plan.get("lhs_idx")
+            and candidate.get("rhs_idx") == plan.get("rhs_idx")
+        ):
+            return candidate.get("b_k_major") is True
     return None
 
 
@@ -3151,11 +3161,29 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         and rhs.stride(2) == rhs.size(1)
         and rhs.stride(0) == rhs.size(1) * rhs.size(2)
     )
-    if rhs_mn_contiguous and _tcgen05_plan_orientation(plan) != "nm":
-        raise exc.BackendUnsupported(
-            "cute",
-            "MN-major grouped B is validated only for the N,M worklist path",
-        )
+    # Weights whose output dimension is the contiguous one (the transposed
+    # view of stored weights).  The N,M worklist reads them as its physical
+    # A; the M,N device worklist as its physical B, through the descriptors
+    # it rewrites per group, where it was compiled for them (the staged
+    # axis below; a kernel without an A/B plan of them was not).  No other
+    # M,N schedule has been run on that layout.
+    if (
+        rhs_mn_contiguous
+        and not rhs_k_contiguous
+        and _tcgen05_plan_orientation(plan) != "nm"
+    ):
+        if not _tcgen05_grouped_device_source_m_tile_supported(plan):
+            raise exc.BackendUnsupported(
+                "cute",
+                "MN-major grouped B is validated only for the N,M worklist path "
+                "and the M,N device worklist",
+            )
+        if _tcgen05_grouped_b_staged_along_k(plan, kernel_plans) is not False:
+            raise exc.BackendUnsupported(
+                "cute",
+                "MN-major grouped B at the launch of an M,N worklist that was "
+                "not compiled for it",
+            )
     if not (rhs_k_contiguous or rhs_mn_contiguous):
         raise exc.BackendUnsupported(
             "cute",

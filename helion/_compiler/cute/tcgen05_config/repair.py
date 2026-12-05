@@ -54,9 +54,11 @@ from ..epilogue_fanout import FANOUT_MODES
 from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..grouped_full_coverage import full_coverage_pipeline_supported
 from ..grouped_full_coverage import full_coverage_smem_upper_bound
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_CHOICES
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
+from ..grouped_panel_raster import grouped_device_panel_index_domain
 from ..grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
 from ..grouped_row_union import AB_STAGES_MIN
 from ..grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
@@ -2254,6 +2256,13 @@ def _fix_grouped_mn_worklist_search_config(
     orientation and keeps that depth too; an N,M sample of it whose lanes do
     not hold the program crosses over as well
     (``_fix_grouped_program_tile_search_config``).
+
+    A panel is rastered inside the index domain of its tile at the binding's
+    rows and columns (``grouped_device_panel_index_domain``), which the rows
+    of a worklist that places its rows are bounded by nothing else to stay
+    in. A sample whose profile leaves it walks the worklist's own order; the
+    mixed row order of its panel then goes with the panel
+    (``_normalize_grouped_mixed_rows``).
     """
     if (
         not state.search_enabled
@@ -2329,6 +2338,31 @@ def _fix_grouped_mn_worklist_search_config(
         config.get(width_key, 256)
     ):
         config["tcgen05_cluster_n"] = 1
+    # The panel's index domain, on the profile the sample ends on: after the
+    # row tile, the width and the N cluster above.
+    extents = state.grouped_panel_extents
+    swizzle = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
+    if (
+        extents is not None
+        and (
+            (type(swizzle) is int and swizzle > 1)
+            or config.get(GROUPED_PANEL_ALTERNATE_KEY) is not None
+        )
+        and not grouped_device_panel_index_domain(
+            *extents,
+            *(
+                value if type(value) is int else 0
+                for value in (
+                    config.get(row_key, 128),
+                    config.get(width_key, 256),
+                    config.get("tcgen05_cluster_n", 1),
+                )
+            ),
+        )
+    ):
+        config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = 1
+        config.pop(GROUPED_PANEL_ALTERNATE_KEY, None)
+        config.pop(GROUPED_PANEL_RATIO_KEY, None)
 
 
 def _fix_grouped_nm_weight_descriptor_search_config(
@@ -3494,6 +3528,97 @@ def _normalize_grouped_panel_adaptation(
     )
 
 
+def _normalize_grouped_mixed_rows(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``tcgen05_grouped_mixed_rows`` reorders the row tiles a named panel of
+    an M,N device worklist walks, so it takes what the panel takes and stays
+    with a config that names one (a panel width above one, or the adaptive
+    pair). Absent means False, and False is stored as absent.
+
+    A config of another lowering than the device worklist has no panel, and
+    loses the order as it loses the panel width: a search that states the
+    order for every candidate (``autotune_config_overrides``: one device does
+    not see what the order of a row placement's rows changes) then still
+    decodes the kernel's other lowerings, its fragment default among them.
+    A worklist that names the order without a panel is refused.
+
+    The prefix-adaptive recipes (``tcgen05_grouped_prefix_adaptive_n``) decode
+    a group's tiles themselves, in the panel's own row order: a recipe that
+    names the mixed order is refused, and a repair keeps the recipe and drops
+    the order (the recipe is judged before this runs).
+
+    The order is added to the panels a bind had: it is refused, and a
+    repair drops it and keeps the panel, in a kernel without static shapes
+    and at a bind that is not held (a tensor not proven within the reach
+    of its row indices, or host code or a caller that the bind's key does
+    not hold)."""
+    key = GROUPED_MIXED_ROWS_KEY
+    value = config.get(key, False)
+    if value is False or value is None:
+        config.pop(key, None)
+        return
+    if value is not True:
+        if fix_invalid:
+            config.pop(key)
+            return
+        raise InvalidConfig(f"{key} must be a boolean, got {value!r}")
+    if config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM:
+        config.pop(key)
+        return
+    if not state.grouped_worklist_traced_strides_hold:
+        # A kernel without static shapes names the panels it had, in the
+        # order they had.
+        if fix_invalid:
+            config.pop(key)
+            return
+        raise InvalidConfig(
+            f"{key}=True is refused in a kernel without static shapes, which "
+            "keeps the worklist configs it had"
+        )
+    if not state.grouped_worklist_index_reach_proven:
+        # A bind that is not held names the panels it had, in the order
+        # they had.
+        if fix_invalid:
+            config.pop(key)
+            return
+        raise InvalidConfig(
+            f"{key}=True is refused where a tensor of the kernel is not proven "
+            "to lie within the reach of its row indices"
+        )
+    swizzle = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
+    valid = (
+        (
+            state.grouped_device_mn_swizzle_supported
+            or state.grouped_program_mn_panel_supported
+            or state.grouped_named_mn_panel_supported
+        )
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY, False) is False
+        and (
+            (type(swizzle) is int and swizzle > 1)
+            or config.get(GROUPED_PANEL_ALTERNATE_KEY) is not None
+        )
+    )
+    recipe = config.get(TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY, False) is True
+    if valid and not recipe:
+        return
+    if fix_invalid:
+        config.pop(key, None)
+        return
+    if valid:
+        raise InvalidConfig(
+            f"{key}=True is not taken beside "
+            f"{TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY}=True: the recipe "
+            "decodes a panel's rows in the panel's own order"
+        )
+    raise InvalidConfig(
+        f"{key}=True requires an M,N device worklist whose config names a "
+        f"panel ({TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY} above 1 or "
+        f"{GROUPED_PANEL_ALTERNATE_KEY})"
+    )
+
+
 def _normalize_grouped_d_shift(
     state: CuteTcgen05Config,
     config: dict[str, object],
@@ -4485,17 +4610,24 @@ def epi_subtile_refusal(
     return None
 
 
-def epi_round_subtiles_refusal(config: dict[str, object]) -> str | None:
+def epi_round_subtiles_refusal(
+    config: dict[str, object], *, mn_worklists: bool = True
+) -> str | None:
     """Why ``tcgen05_epi_round_subtiles`` is refused for ``config``; None if
     admitted.  The round must be a choice; outside the grouped row-union
     profiles (whose normalizer sizes the C ring from it) it must divide
     ``tcgen05_c_stages``, the subtile buffers the bulk-group pipeline is
-    cut into rounds of.  An N,M grouped worklist bounds the rows of each
-    segment in its store, which is not the plain store the rounds render,
-    unless its output shift (``tcgen05_grouped_d_shift``) stores whole
-    tiles.  The store lowering refuses the remaining shapes (fan-out,
-    auxiliary chains, store warps, paired tails) when it renders
-    (``tcgen05_epilogue_rounds``)."""
+    cut into rounds of.  A grouped worklist, in either orientation, bounds
+    the rows of each segment in its store, which is not the plain store the
+    rounds render, unless its output shift (``tcgen05_grouped_d_shift``)
+    stores whole tiles.  (The M,N worklist of transposed weights has no
+    such shift: rounds beside it are refused here, and dropped by a
+    repair.)  ``mn_worklists`` says the M,N worklist is judged here too: it
+    is in a kernel with static shapes where every tensor of the kernel is
+    proven within the reach of its row indices, and elsewhere the store
+    lowering refuses it when it renders, as it did before.  The store lowering refuses the remaining
+    shapes (fan-out, auxiliary chains, store warps, paired tails) when it
+    renders (``tcgen05_epilogue_rounds``)."""
     value = config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1)
     if type(value) is not int or value not in TCGEN05_EPI_ROUND_SUBTILES_CHOICES:
         return f"must be one of {TCGEN05_EPI_ROUND_SUBTILES_CHOICES!r}"
@@ -4503,13 +4635,19 @@ def epi_round_subtiles_refusal(config: dict[str, object]) -> str | None:
         return None
     if (
         config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
-        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
         and config.get(TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY) is not True
     ):
-        return (
-            "an N,M grouped worklist stores in rounds only with "
-            f"{TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY}=True"
-        )
+        orientation = config.get("tcgen05_grouped_worklist_orientation", "nm")
+        if orientation == "nm":
+            return (
+                "an N,M grouped worklist stores in rounds only with "
+                f"{TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY}=True"
+            )
+        if mn_worklists:
+            return (
+                "an M,N grouped worklist stores in rounds only with "
+                f"{TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY}=True"
+            )
     c_stages = config.get("tcgen05_c_stages", 2)
     if type(c_stages) is not int or c_stages % value != 0:
         return f"must divide tcgen05_c_stages={c_stages!r}"
@@ -4813,7 +4951,11 @@ def _normalize_epilogue_groups(
                 f"{TCGEN05_EPI_SUBTILE_N_CONFIG_KEY}="
                 f"{config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)!r}: {reason}"
             )
-    reason = epi_round_subtiles_refusal(config)
+    reason = epi_round_subtiles_refusal(
+        config,
+        mn_worklists=state.grouped_worklist_traced_strides_hold
+        and state.grouped_worklist_index_reach_proven,
+    )
     if reason is not None:
         if fix_invalid:
             config.pop(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, None)
@@ -7004,6 +7146,7 @@ def normalize_pre_pid_type(
         )
         _normalize_grouped_panel_adaptation(state, config, fix_invalid=fix_invalid)
         _clamp_l2_swizzle_size_to_shape(state, config)
+        _normalize_grouped_mixed_rows(state, config, fix_invalid=fix_invalid)
         _validate_cta_group_config(state, config, fix_invalid=fix_invalid)
         _normalize_region_launches(state, config, fix_invalid=fix_invalid)
         _validate_direct_entry_ab_stage_envelope(state, config, fix_invalid=fix_invalid)
@@ -7516,6 +7659,9 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     # entry, so the repaired config has to carry the clamped value to be
     # a fixed point of ``normalize(fix_invalid=False)``.
     _clamp_l2_swizzle_size_to_shape(state, config)
+    # (after the clamp and the edge fix: the mixed rows of a panel that a
+    # projection dropped go with it)
+    _normalize_grouped_mixed_rows(state, config, fix_invalid=True)
     # (after the clamp: the one-tile test reads the final swizzle)
     _fix_one_tile_ab_stages_search_config(state, config)
     # (after the one-tile clamp: the load warps need the final ring)
