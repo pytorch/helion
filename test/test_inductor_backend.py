@@ -3079,33 +3079,37 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
         self.assertIn("for tile_r in hl.tile(12544):", source)
 
-    def test_late_read_keeps_a_padded_rdim_looped(self):
+    def test_late_read_loops_a_padded_rdim_over_even_runs(self):
         # A residual the normalized output adds, which the kernel reads along
-        # r only after its reductions (HelionScheduling.late_reads()): one
-        # block loads it after the reductions, where a loop's first trip
-        # loads it first, so past the default's padded block of 2048 the
-        # kernel keeps the loop on CuTe
-        # (Backend.prefers_persistent_padded_reduction()). Over 96 runs of 49
-        # (4704), where the same BatchNorm without the residual is one block
-        # (test_batch_norm_rolls_a_padded_rdim), each pass loops; over 32
-        # runs of 49 (1568) it keeps the one block the default holds.
+        # r only after its reductions (HelionScheduling.late_reads()), in
+        # runs of an even length: one block loads it after the reductions,
+        # where a loop's first trip reads it in packets, so past the
+        # default's padded block of 2048 the kernel keeps the loop on CuTe
+        # (Backend.prefers_persistent_padded_reduction()). Over 96 runs of 64
+        # (6144) each pass loops. Over runs of an odd length, 96 runs of 49
+        # (4704), which the loop reads an element at a time, the kernel is one
+        # block, as the same BatchNorm without the residual is
+        # (test_batch_norm_rolls_a_padded_rdim); over 32 runs of 49 (1568) it
+        # keeps the one block the default holds.
         w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
-        x = torch.randn(96, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+        x = torch.randn(96, 64, 8, 8, device=DEVICE, dtype=torch.bfloat16)
         res = torch.randn_like(x)
         (source,) = self.compile(
             bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
         )
-        self.assertEqual(source.count("for tile_r in hl.tile(4704):"), 2)
-        x = torch.randn(32, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
-        res = torch.randn_like(x)
-        (source,) = self.compile(
-            bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
-        )
-        self.assertIn("rdim = hl.zeros([tile_x, 1568]).size(1)", source)
-        self.assertNotIn("for tile_r", source)
+        self.assertEqual(source.count("for tile_r in hl.tile(6144):"), 2)
+        for n in (96, 32):
+            x = torch.randn(n, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+            res = torch.randn_like(x)
+            (source,) = self.compile(
+                bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
+            )
+            self.assertIn(f"rdim = hl.zeros([tile_x, {49 * n}]).size(1)", source)
+            self.assertNotIn("for tile_r", source)
         # Not only a BatchNorm's: a flipped rdim of 3000 plus a tensor read
         # after the reduction loops, and is one block where that tensor moves
-        # with x alone (a per-x value).
+        # with x alone (a per-x value); a contiguous rdim of 3001, one odd run,
+        # is one block with the late read.
         x = torch.randn(64, 3000, device=DEVICE)
         for z, one_block in ((torch.randn_like(x), False), (x[:, :1].clone(), True)):
             with config.patch(split_reductions=False):
@@ -3114,6 +3118,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
                 self.assertIn("rdim = hl.zeros([tile_x, 3000]).size(1)", source)
             else:
                 self.assertEqual(source.count("for tile_r in hl.tile(3000):"), 2)
+        x = torch.randn(64, 3001, device=DEVICE)
+        with config.patch(split_reductions=False):
+            (source,) = self.compile(
+                flip_centered, x, torch.randn_like(x), tol=1e-2, backend="cute"
+            )
+        self.assertIn("rdim = hl.zeros([tile_x, 3001]).size(1)", source)
 
     def test_batch_norm_unrolls_runs_a_buffer_splits(self):
         # packet_runs() asks every buffer the kernel moves: runs of 196

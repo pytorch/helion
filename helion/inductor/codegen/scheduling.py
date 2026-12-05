@@ -52,6 +52,7 @@ from .tiling import UNROLLED_RDIM_MAX
 from .tiling import natural_tiling
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Sequence
 
@@ -641,7 +642,11 @@ class HelionScheduling(SIMDScheduling):
                 or (
                     long_rdim
                     and not self.rolls_factory_rdim(
-                        kernel, masked, self.late_reads(group, earlier, kernel)
+                        kernel,
+                        masked,
+                        lambda: self.late_read_runs(
+                            group, earlier, kernel, kernel_features
+                        ),
                     )
                 )
             )
@@ -680,20 +685,24 @@ class HelionScheduling(SIMDScheduling):
         return [kernel]
 
     @staticmethod
-    def rolls_factory_rdim(kernel: HelionKernel, masked: bool, late_reads: int) -> bool:
+    def rolls_factory_rdim(
+        kernel: HelionKernel, masked: bool, late: Callable[[], tuple[int, int]]
+    ) -> bool:
         """Whether the persistent `kernel`, whose rdim past UNROLLED_RDIM_MAX
         no input names, stays one block: it loads a tensor along the rdim
         (HelionKernel.rdim_reads), stock Inductor compiles the kernel
         persistent as well (HelionKernel.stock_persistent(): its multi_kernel
         bound, inner rdims of up to 16384), and the backend runs that block
         faster than the loop (Backend.prefers_persistent_padded_reduction(),
-        given whether the kernel has `masked` parts and how many tensors it
-        reads along the rdim only after its reductions, `late_reads`
-        (late_reads()): CuTe measured its own bound, with masked parts too,
-        but keeps the default for a kernel with a late read; the default,
-        which the other backends keep, is a padded block of at most 2048 and a
-        loop for masked parts and for a power of two). A factory's dim of no
-        power of two is a reduction dim of its own
+        given whether the kernel has `masked` parts, how many tensors it reads
+        along the rdim only after its reductions and the length of the rdim's
+        contiguous runs, which `late` computes (late_read_runs()) once the
+        cheaper tests pass: CuTe measured its own bound, with masked parts
+        too, but keeps the default for a kernel with a late read over a power
+        of two, whatever its runs, or in runs of an even or an unknown length;
+        the default, which the other backends keep, is a padded block of at
+        most 2048 and a loop for masked parts and for a power of two). A factory's
+        dim of no power of two is a reduction dim of its own
         (CompileEnvironment.padded_extent_dim()) that Config.reduction_loops
         rolls; a power of two is its own dim, one block whatever the config,
         as stock's persistent kernel is: DenseNet's BatchNorm over a cat of 16 +
@@ -737,7 +746,7 @@ class HelionScheduling(SIMDScheduling):
             # still add only the cat's 16-bit values (rdim_sums_exact): a
             # reduction of other values fused beside it keeps the loop.
             return bool(kernel.rdim_reads) and kernel.rdim_sums_exact
-        return (
+        if not (
             # A reduction of a value broadcast over the rdim, which no load
             # indexes (x.expand(64, 3000).sum(-1)), keeps its loop: one block
             # of it is the Helion form of KNOWN_GAPS.md's
@@ -746,10 +755,38 @@ class HelionScheduling(SIMDScheduling):
             bool(kernel.rdim_reads)
             and (extent & (extent - 1) != 0 or kernel.rdim_reads_sum_exactly())
             and kernel.stock_persistent()
-            and get_backend(helion_config.backend).prefers_persistent_padded_reduction(
-                extent, masked=masked, late_reads=late_reads
-            )
+        ):
+            return False
+        late_reads, run = late()
+        return get_backend(helion_config.backend).prefers_persistent_padded_reduction(
+            extent, masked=masked, late_reads=late_reads, run=run
         )
+
+    @classmethod
+    def late_read_runs(
+        cls,
+        group: list[SchedulerNode],
+        earlier: list[BaseSchedulerNode],
+        kernel: HelionKernel,
+        features: SIMDKernelFeatures,
+    ) -> tuple[int, int]:
+        """How many buffers `kernel` reads along its rdim only after its
+        reductions (late_reads()), and, where it reads one, the length of the
+        contiguous runs it reads the rdim in: natural_tiling()'s innermost
+        reduction dim, the HW of an NCHW BatchNorm's runs over N (49 for a
+        [96, 160, 7, 7] input). 0 for no late read, an rdim read strided (an
+        outer reduction, HelionKernel.reads_strided_rdim()) or of sizes that
+        are not constants."""
+        late = cls.late_reads(group, earlier, kernel)
+        if not late or HelionKernel.reads_strided_rdim(features):
+            return late, 0
+        dims = natural_tiling(
+            features.node_schedule,
+            features.numel,
+            features.reduction_numel,
+            max_reduction_dims=2,
+        )
+        return late, 0 if dims is None else int(dims[1][-1])
 
     @staticmethod
     def late_reads(
