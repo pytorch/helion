@@ -439,6 +439,7 @@ def detect_warp_mma_gemm(
     traded for another lowering).
     """
     from ..host_function import HostFunction
+    from .cute_mma import _BATCH_OFF_ITS_BEGIN_REFUSAL
     from .cute_mma import _tcgen05_tma_matrix_major
 
     env = CompileEnvironment.current()
@@ -550,6 +551,13 @@ def detect_warp_mma_gemm(
         k_block_ids=block_ids,
         store_nodes={store.store_node for store in stores},
     )
+    if (
+        candidate.output_store_analysis is not None
+        and candidate.output_store_analysis.batch_off_its_begin
+    ):
+        # The family walks the batch of the operands and of the output by
+        # its own tile: ``a[batch.end]`` would be the tile's own batch.
+        raise exc.BackendUnsupported("cute", _BATCH_OFF_ITS_BEGIN_REFUSAL)
     fn.cute_state.root_plans.warp_mma_gemm_plan = CuteWarpMmaGemmMatch(
         mma_node=mma_node,
         lhs_fake=lhs_fake,

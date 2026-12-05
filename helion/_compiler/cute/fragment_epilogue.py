@@ -26,6 +26,7 @@ import sympy
 import torch
 from torch.fx.node import Node
 
+from ... import exc
 from ...language import _tracing_ops
 from ...language import memory_ops
 from ...language import tile_index
@@ -60,6 +61,10 @@ _TCGEN05_FRAGMENT_DTYPES = (torch.float16, torch.bfloat16)
 
 class _UnsupportedFragment(Exception):
     pass
+
+
+class _UnplannedLoad(_UnsupportedFragment):
+    """A load of one entry at a scalar of a tile, which no plan renders."""
 
 
 def _tcgen05_fragment_dtype_supported(dtype: torch.dtype) -> bool:
@@ -701,7 +706,7 @@ def _has_fresh_output_allocation(node: Node) -> bool:
     return False
 
 
-def _validate_host_load(node: Node, output_node: Node) -> None:
+def _validate_host_load(node: Node, output_node: Node, keep_unplanned: bool) -> None:
     source = node.args[0] if node.args else None
     indices = node.args[1] if len(node.args) > 1 else None
     source_value = source.meta.get("val") if isinstance(source, Node) else None
@@ -749,8 +754,15 @@ def _validate_host_load(node: Node, output_node: Node) -> None:
         elif isinstance(index, Node) and isinstance(
             index.meta.get("val"), torch.SymInt
         ):
-            if (block_id := env.get_block_id(index.meta["val"])) is not None:
-                block_ids = {block_id}
+            if (block_id := env.get_block_id(index.meta["val"])) is None:
+                # ``scale[batch.begin + 1]``: an integer that is no tile and
+                # no scalar of one.  The renderer takes every integer
+                # subscript for a tile, and the load's result has no
+                # coordinate for this one: no plan renders the load.
+                if keep_unplanned:
+                    continue
+                raise _UnsupportedFragment
+            block_ids = {block_id}
         elif index == slice(None) and output_dim < output_value.ndim:
             if (
                 block_id := env.resolve_block_id(output_value.shape[output_dim])
@@ -767,6 +779,10 @@ def _validate_host_load(node: Node, output_node: Node) -> None:
                 raise _UnsupportedFragment
             (block_id,) = block_ids
             canonical = env.canonical_block_id(block_id)
+            if not tensor_indices and output_dim >= output_value.ndim:
+                # A scalar of a tile indexes its dimension away: the load's
+                # result has no dimension left that could be this tile's.
+                raise _UnplannedLoad
             expected = (
                 None
                 if tensor_indices
@@ -787,7 +803,9 @@ def _validate_host_load(node: Node, output_node: Node) -> None:
         raise _UnsupportedFragment
 
 
-def _node_inputs(node: Node, output_node: Node) -> tuple[Node, ...] | None:
+def _node_inputs(
+    node: Node, output_node: Node, keep_unplanned: bool
+) -> tuple[Node, ...] | None:
     if node.op != "call_function":
         return None
     if _is_literal_scalar(node):
@@ -806,7 +824,7 @@ def _node_inputs(node: Node, output_node: Node) -> tuple[Node, ...] | None:
             return None
         if not _is_host_tensor(source):
             return (source,) if _shape_only_subscript(node) else None
-        _validate_host_load(node, output_node)
+        _validate_host_load(node, output_node, keep_unplanned)
         indices = node.args[1] if len(node.args) > 1 else ()
         if not isinstance(indices, (list, tuple)):
             raise _UnsupportedFragment
@@ -830,7 +848,13 @@ def _extract_region(
     graphs: Sequence[GraphInfo],
     anchor: Node,
     expected_output_block_ids: tuple[int, ...],
+    *,
+    keep_unplanned: bool = False,
 ) -> _Region:
+    """The region between ``anchor``'s accumulators and its one store.
+    ``keep_unplanned`` takes a load at an integer that is no scalar of a
+    tile into the region, though no plan renders it: the preflight's, which
+    leaves the refusal to the plan."""
     inner_outputs = build_inner_outputs_index_from_graphs(graphs)
     reachable = [
         (store, value)
@@ -882,7 +906,7 @@ def _extract_region(
             raise _UnsupportedFragment(
                 f"unsupported region node {node.name}: {node.target}"
             )
-        dependencies = _node_inputs(node, output_node)
+        dependencies = _node_inputs(node, output_node, keep_unplanned)
         if dependencies is None:
             raise _UnsupportedFragment(
                 f"unsupported region node {node.name}: {node.target}"
@@ -948,18 +972,37 @@ def _extract_region(
     return _Region(store, value, frozenset(owned), frozenset(boundaries))
 
 
+# The end of a bind whose kernel loads one entry at a scalar of a tile under
+# a value that a fragment epilogue would store.
+_UNPLANNED_LOAD_REFUSAL = (
+    "a load of one entry at a scalar of a tile, such as scale[tile.begin], "
+    "under a value that a tcgen05 fragment epilogue would store"
+)
+
+
 def analyze_tcgen05_fragment_epilogue_candidate(
     graphs: Sequence[GraphInfo],
     anchor: Node,
     *,
     expected_output_block_ids: tuple[int, ...],
-) -> bool:
-    """Side-effect-free preflight sharing the fragment planner's extraction."""
+) -> Node | None:
+    """Side-effect-free preflight sharing the fragment planner's extraction:
+    the store of the region that the extraction takes, or None.
+
+    Raises ``BackendUnsupported`` (``_UNPLANNED_LOAD_REFUSAL``) for a load of
+    one entry at a tile's scalar, which no plan renders: the extraction has
+    no dimension of the load's result to match with the scalar's tile.  A
+    load at an integer that is no scalar of a tile stays in the region; the
+    plan refuses it under each config (``keep_unplanned``)."""
     try:
-        _extract_region(graphs, anchor, expected_output_block_ids)
+        region = _extract_region(
+            graphs, anchor, expected_output_block_ids, keep_unplanned=True
+        )
+    except _UnplannedLoad:
+        raise exc.BackendUnsupported("cute", _UNPLANNED_LOAD_REFUSAL) from None
     except _UnsupportedFragment:
-        return False
-    return True
+        return None
+    return region.store
 
 
 def _interpret_index(
