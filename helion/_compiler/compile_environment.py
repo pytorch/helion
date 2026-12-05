@@ -49,6 +49,7 @@ from .._compat import shape_env_size_hint
 from .._compat import target_device_capability
 from .._compat import tensor_descriptor_supports_dtype
 from .._utils import triton_is_available
+from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
 from .backend import BackendState
 from .backend_registry import get_backend
@@ -3563,6 +3564,14 @@ class CompileEnvironment:
 
             if isinstance(obj, JITFunction):
                 return user_defined_triton_kernel_transitive_closure_source_code(obj)
+        if is_api_func_itself(obj):
+            # An API function is the object the compiler knows: the device
+            # graph's nodes name it, and its side effect is registered for
+            # it.  A lifted copy is another function, and it has no closure
+            # of the user's to lift.  A user's wrapper that carries an API
+            # function's attributes (``functools.wraps``) has one: it is a
+            # helper, lifted below.
+            return obj
         # Handle functions and Kernel objects
         from ..runtime.kernel import Kernel
 

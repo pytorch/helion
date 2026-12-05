@@ -87,23 +87,26 @@ def prefetch_code() -> None:
 
 
 def _pdl_type(origin: Origin, kind: str) -> PdlResultType:
+    # The placement is refused before the type functions below read an
+    # argument, so that a user's wrapper that carries a PDL function's
+    # attributes is refused like it, whatever its calling convention.
     if origin.is_device():
         raise exc.PdlPlacement
     return PdlResultType(origin=origin, value=kind)
 
 
 @_decorators.type_propagation(pdl_wait)
-def _(origin: Origin, **kwargs: object) -> PdlResultType:
+def _(*args: object, origin: Origin, **kwargs: object) -> PdlResultType:
     return _pdl_type(origin, "wait")
 
 
 @_decorators.type_propagation(pdl_launch_dependents)
-def _(origin: Origin, **kwargs: object) -> PdlResultType:
+def _(*args: object, origin: Origin, **kwargs: object) -> PdlResultType:
     return _pdl_type(origin, "launch_dependents")
 
 
 @_decorators.type_propagation(prefetch_code)
-def _(origin: Origin, **kwargs: object) -> PdlResultType:
+def _(*args: object, origin: Origin, **kwargs: object) -> PdlResultType:
     return _pdl_type(origin, "prefetch_code")
 
 

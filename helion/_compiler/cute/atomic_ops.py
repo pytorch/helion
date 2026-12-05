@@ -244,6 +244,12 @@ def _cute_fence_barrier(role: str) -> ast.stmt:
     return barrier
 
 
+def _cute_atomic_value_operands(state: CodegenState) -> list[object]:
+    """The traced operands between the index and the memory order: ``val``,
+    and ``expected`` for atomic_cas."""
+    return [state.proxy_arg(i) for i in range(2, len(state.ast_args) - 1)]
+
+
 def _codegen_cute_atomic_rmw(
     cute_func: str,
     state: CodegenState,
@@ -340,6 +346,8 @@ def _codegen_cute_atomic_rmw(
     )
     if tensor_index_stmt is not None:
         return tensor_index_stmt
+    # The pointer form uses its values as they stand.
+    state.refuse_unloaded_host_operands(*_cute_atomic_value_operands(state))
     from .emitters.memory_access import _cute_access_regions
     from .emitters.memory_access import _cute_index_exprs
     from .emitters.memory_access import _cute_tag_access_regions
@@ -1879,6 +1887,9 @@ def _codegen_tensor_index_common_cute(
             callee,
         )
 
+    # The loop helper above reads a host value per entry, through the host's
+    # name for it; this direct form uses its values as they stand.
+    state.refuse_unloaded_host_operands(*_cute_atomic_value_operands(state))
     tensor_name = state.device_function.tensor_arg(target).name
     resolved_kwargs = _resolve_cute_atomic_kwargs(cute_func, keyword_names)
     values_section = ", ".join(

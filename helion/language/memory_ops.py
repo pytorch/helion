@@ -615,9 +615,25 @@ def _(
     return None
 
 
+def prefetch_value_operands(state: CodegenState) -> list[object]:
+    """The traced operands that the prefetch being lowered would use as they
+    stand: its mask, and its index entries of rank 1 or more (a rank-0 entry
+    is loaded where the index is built)."""
+    subscript = state.proxy_arg(1)
+    assert isinstance(subscript, (list, tuple))
+    entries = [e for e in subscript if isinstance(e, torch.Tensor) and e.ndim > 0]
+    return [state.proxy_arg(2), *entries]
+
+
 @_decorators.codegen(prefetch, "common")
 def _(state: CodegenState) -> None:
-    return None  # a hint: targets without a prefetch drop it
+    # A hint: targets without a prefetch drop it, with a tensor of the host
+    # that it takes as its mask or as an index entry.  A name that device
+    # code gave such a tensor is a copy whose own statement stays.
+    state.refuse_unloaded_host_operands(
+        *prefetch_value_operands(state), copies_only=True
+    )
+    return None
 
 
 @_decorators.ref(prefetch)

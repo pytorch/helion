@@ -98,12 +98,18 @@ def specialize(value: _T) -> _T:
 
 
 @_decorators.type_propagation(specialize)
-def _(value: TypeInfo, *, origin: Origin) -> TypeInfo:
-    from .._compiler.compile_environment import CompileEnvironment
-    from .._compiler.compile_environment import _symint_free_symbols
-
+def _(*args: TypeInfo, origin: Origin, **kwargs: TypeInfo) -> TypeInfo:
+    # Refused before the arguments are read: a user's wrapper that carries
+    # ``hl.specialize``'s attributes is taken for it, and is refused in
+    # device code like the function, whatever its calling convention.
     if origin.is_device():
         raise exc.SpecializeOnDevice
+    return _specialize_type(*args, **kwargs)
+
+
+def _specialize_type(value: TypeInfo) -> TypeInfo:
+    from .._compiler.compile_environment import CompileEnvironment
+    from .._compiler.compile_environment import _symint_free_symbols
 
     proxy = value.proxy()
     env = CompileEnvironment.current()

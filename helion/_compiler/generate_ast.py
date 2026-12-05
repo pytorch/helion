@@ -22,6 +22,7 @@ from .ast_extension import NodeVisitor
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
+from .ast_read_writes import ReadWrites
 from .ast_read_writes import dead_assignment_elimination
 from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import definitely_does_not_have_side_effects
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
     from torch.fx.node import Node
 
@@ -140,7 +142,10 @@ def _is_pure_scalar_expr(expr: ast.expr) -> bool:
 
 
 def _drop_dead_lane_derived_assignments(
-    body: list[ast.AST], preamble: list[ast.AST], lane_names: set[str]
+    body: list[ast.AST],
+    preamble: list[ast.AST],
+    lane_names: set[str],
+    rename_groups: Mapping[str, str],
 ) -> None:
     """Delete the dead assignments computed from lane-loop definitions.
 
@@ -148,55 +153,71 @@ def _drop_dead_lane_derived_assignments(
     lowering of what it took over (the masks of its operand loads and of the
     store its epilogue performs, the K loop's copies of them) still reads the
     per-element coordinates, which nothing defines any more: executed, those
-    statements fail at launch.  Only pure scalar assignments that no
-    statement reads are deleted (each becomes ``pass``).
-    """
-    from .ast_read_writes import ReadWrites
+    statements fail at launch.  Only pure scalar assignments whose value
+    reaches no other statement are deleted (each becomes ``pass``).
 
-    def target(node: ast.AST) -> str | None:
+    Names are not yet variables here.  ``rename_groups`` maps each name that
+    the final rename merges with others to its group's name
+    (``DeviceFunction.variable_renames``): a loop or branch that carries a
+    value binds it under one name and reads it under another.  So what is
+    read is asked of variables: an assignment is dead when its variable
+    reaches no statement other than pure scalar assignments that are dead
+    themselves (a carried value's snapshots).
+    """
+
+    def variable(name: str) -> str:
+        return rename_groups.get(name, name)
+
+    module = ast.Module(body=cast("list[ast.stmt]", body), type_ignores=[])
+    # The pure scalar assignments: the name each binds and the names it reads.
+    pure: list[tuple[ast.Assign, str, dict[str, int]]] = []
+    for node in ast.walk(module):
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
+            and isinstance(target := node.targets[0], ast.Name)
             and _is_pure_scalar_expr(node.value)
         ):
-            return node.targets[0].id
-        return None
-
-    module = ast.Module(body=cast("list[ast.stmt]", body), type_ignores=[])
+            pure.append((node, target.id, ReadWrites.from_ast(node.value).reads))
+    # Derived: computed from a lane-loop definition, through any number of
+    # pure scalar assignments.
+    readers: dict[str, list[str]] = collections.defaultdict(list)
+    for _node, name, reads in pure:
+        for read in reads:
+            readers[read].append(name)
     derived = set(lane_names)
-    changed = True
-    while changed:
-        changed = False
-        for node in ast.walk(module):
-            name = target(node)
-            if (
-                name is not None
-                and name not in derived
-                and set(ReadWrites.from_ast(cast("ast.Assign", node).value).reads)
-                & derived
-            ):
+    todo = list(lane_names)
+    while todo:
+        for name in readers.get(todo.pop(), ()):
+            if name not in derived:
                 derived.add(name)
-                changed = True
-    removable = derived - lane_names
+                todo.append(name)
+    # Live: the variables that the other statements read, then those that a
+    # pure scalar assignment of a live variable reads, and so on.
+    counts = collections.Counter(ReadWrites.from_list([*preamble, *body]).reads)
+    read_by: dict[str, list[str]] = collections.defaultdict(list)
+    for _node, name, reads in pure:
+        counts.subtract(reads)
+        read_by[variable(name)].extend(reads)
+    live: set[str] = set()
+    todo = [name for name, count in counts.items() if count > 0]
+    while todo:
+        if (found := variable(todo.pop())) not in live:
+            live.add(found)
+            todo.extend(read_by.get(found, ()))
+    dead = {
+        id(node)
+        for node, name, _reads in pure
+        if name in derived and name not in lane_names and variable(name) not in live
+    }
 
     class DropDead(ast.NodeTransformer):
-        def __init__(self, reads: set[str]) -> None:
-            self.reads = reads
-            self.changed = False
-
         def visit_Assign(self, node: ast.Assign) -> ast.AST:
-            name = target(node)
-            if name in removable and name not in self.reads:
-                self.changed = True
+            if id(node) in dead:
                 return ast.copy_location(ast.Pass(), node)
             return node
 
-    while True:
-        drop = DropDead(set(ReadWrites.from_list([*preamble, *body]).reads))
-        drop.visit(module)
-        if not drop.changed:
-            break
+    DropDead().visit(module)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1241,6 +1262,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                         self.device_function.body,
                         self.device_function.preamble,
                         self.suppressed_lane_names,
+                        self.device_function.variable_renames(),
                     )
                 if self.device_function.pid is not None:
                     persistent_body = self.device_function.pid.setup_persistent_kernel(
@@ -1518,6 +1540,11 @@ def generate_ast(
     per-pass state of the memory transforms lives on the pass's
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
     """
+    from .device_ir import refuse_unloaded_host_tensors
+
+    with func:
+        for graph in func.device_ir.graphs:
+            refuse_unloaded_host_tensors(graph.graph)
     prefix_length = len(_host_prefix) if _host_prefix is not None else 0
     backend = CompileEnvironment.current().backend
     policy = backend.retry_policy()
