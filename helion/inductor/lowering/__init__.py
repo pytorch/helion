@@ -20,6 +20,9 @@ from .max_pool_gradient import SCATTER_ADD
 from .max_pool_gradient import lowering_of_max_pool_gradient
 from .mm import register_bmm
 from .mm import register_mm
+from .padded_softmax import ONLINE
+from .padded_softmax import lowering_of_padded_softmax
+from .padded_softmax import record_softmax_scores
 from .reduction_order import REDUCTIONS
 from .reduction_order import reduce_in_memory_order
 from .transposed_pads import PAD
@@ -30,16 +33,20 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS, of aten.constant_pad_nd and of
-    prims.convert_element_type with the lowering that wraps it, once: registering again (helion.inductor._register() runs
-    again in tests) keeps the one wrapper, where wrapping it would apply it
-    twice (reduce_in_memory_order() would permute its input twice, which
-    undoes a swap of two dims, the [0, 1, 3, 2] of an H/W-swapped tensor)."""
+    reduction of REDUCTIONS, of aten.constant_pad_nd, of
+    prims.convert_element_type and of prepare_softmax_online with the
+    lowering that wraps it, once: registering again (helion.inductor._register()
+    runs again in tests) keeps the one wrapper, where wrapping it would apply
+    it twice (reduce_in_memory_order() would permute its input twice, which
+    undoes a swap of two dims, the [0, 1, 3, 2] of an H/W-swapped tensor). A
+    pad tries the padded softmax first, then the transposed pads; online
+    softmax records its scores for it."""
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
-        (PAD, lowering_of_pads),
+        (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
         (CONVERT, lowering_of_complex_conversion),
+        (ONLINE, record_softmax_scores),
     ]:
         current = inductor_lowering.user_lowerings.get(op)
         if not getattr(current, _WRAPPER, False):

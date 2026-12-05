@@ -494,6 +494,35 @@ class InductorBackendTestCase(TestCase):
         torch._dynamo.reset()
         return result
 
+    def check_padded_softmax(self, backend):
+        """Swin's windowed attention pads the softmax of its scores, a bias
+        and a mask over rdims of 49 to the 56 x 56 tiles of its batched
+        matmul: the softmax of the scores padded with -inf
+        (helion.inductor.lowering.padded_softmax) is one kernel over rdims of
+        56 that writes the pad's zeros too, where the reductions and the pad
+        took two. An rdim of -inf is NaN in eager's softmax, and stays NaN
+        padded."""
+        scores = torch.randn(16, 4, 56, 56, device=DEVICE, dtype=torch.bfloat16)
+        bias = torch.randn(4, 49, 49, device=DEVICE, dtype=torch.bfloat16)
+        mask = torch.randn(16, 49, 49, device=DEVICE, dtype=torch.bfloat16)
+
+        def fn(scores, bias, mask):
+            x = scores[:, :, :49, :49] + bias + mask[:, None]
+            p = torch.softmax(x.float(), -1).to(torch.bfloat16)
+            return F.pad(p.reshape(-1, 49, 49), [0, 7, 0, 7])
+
+        (source,) = self.compile(fn, scores, bias, mask, tol=1e-2, backend=backend)
+        self.assertIn("torch.amax(", source)
+        x = torch.randn(4, 8, device=DEVICE)
+        x[1] = float("-inf")
+        (source,) = self.compile(
+            lambda x: F.pad(torch.softmax(x, -1), [0, 2, 0, 1]),
+            x,
+            tol=1e-5,
+            backend=backend,
+        )
+        self.assertIn("torch.amax(", source)
+
     def check_transposed_pads(self, case, backend):
         """A pad and its transpose of a pointwise value Inductor stores for
         them (helion.inductor.lowering.transposed_pads): the CE backward is
@@ -2319,6 +2348,11 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # The CE backward of a padded vocabulary computed into its pad, and
         # the pad's transposed copy, compiled and run by the CuTe backend.
         self.check_transposed_pads("bf16", "cute")
+
+    def test_padded_softmax(self):
+        # Swin's padded softmax as one kernel, compiled and run by the CuTe
+        # backend.
+        self.check_padded_softmax("cute")
 
     def test_unsupported_op(self):
         # Helion's CuTe backend compiles no lgamma.
@@ -4171,6 +4205,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("in0[tile_y, tile_x, :]", source)
         self.assertIn("torch.maximum(", source)
         self.assertNotIn("extra_mask", source)
+
+    def test_padded_softmax(self):
+        # Swin's padded softmax as one kernel, compiled and run by the
+        # Triton backend.
+        self.check_padded_softmax("triton")
 
     def test_proven_mask(self):
         # (cat([x, y], -1) * 2)[:, :50] reads only x, inside its part, which
