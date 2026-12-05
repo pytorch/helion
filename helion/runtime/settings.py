@@ -472,6 +472,9 @@ class _Settings:
     fast_math: bool = dataclasses.field(
         default_factory=functools.partial(_env_get_bool, "HELION_FAST_MATH", False)
     )
+    fp_contraction: bool = dataclasses.field(
+        default_factory=functools.partial(_env_get_bool, "HELION_FP_CONTRACTION", True)
+    )
     split_k_reduction: SplitKReduction = dataclasses.field(
         default_factory=functools.partial(
             _env_get_literal,
@@ -845,6 +848,20 @@ class Settings(_Settings):
             "flash-attention polynomial exp2 packets, and Inductor-level). "
             "May reduce numerical precision and change NaN/Inf behavior. "
             "Set HELION_FAST_MATH=1 to enable."
+        ),
+        "fp_contraction": (
+            "If True (the default), the backend compilers may contract a "
+            "floating-point multiply and the add or subtract that reads it into "
+            "one fused multiply-add (FMA), rounding once where the source rounds "
+            "twice. If False, every product and every sum the kernel writes "
+            "separately is rounded on its own: Triton compiles the kernel with "
+            "enable_fp_fusion=False and CuTe with libNVVM's -fma=0, and CuTe's "
+            "own FMA-forming rewrites skip it (its attention templates keep the "
+            "FMAs they write). An FMA the program asks for "
+            "(torch.addcmul) and the internal steps of math functions (exp, erf, "
+            "IEEE division) stay fused. Triton, Gluon and CuTe only: other "
+            "backends raise for False. Set HELION_FP_CONTRACTION=0 to disable "
+            "contraction."
         ),
         "split_k_reduction": (
             "The split-K reductions the compiler may introduce into a dot's K loop: "

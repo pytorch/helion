@@ -5463,7 +5463,9 @@ def normalize_knobs(
         and config.get("cute_parallel_row_sum") is True
         and config_spec.target_device_capability is not None
         and config_spec.target_device_capability[0] == 10,
-        requirement="a full-CTA BF16 row square-sum on SM100",
+        requirement=(
+            "a full-CTA BF16 row square-sum on SM100 and Settings.fp_contraction"
+        ),
         fix_invalid=fix_invalid,
         fill=False,
     )

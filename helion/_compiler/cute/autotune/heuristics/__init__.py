@@ -479,7 +479,13 @@ def register_seed_facts(
                     pair.producer,
                     pair.consumer,
                 )
-    env.config_spec.cute_packed_publication_pattern = possible_row_rms(device_ir)
+    # The paired square sum contracts the scalar path's
+    # acc + cutlass.Float32(load * load) into
+    # cute.arch.fma_packed_f32x2((lo, hi), (lo, hi), (sq0, sq1)): not offered
+    # without Settings.fp_contraction.
+    env.config_spec.cute_packed_publication_pattern = (
+        possible_row_rms(device_ir) and env.settings.fp_contraction
+    )
     env.config_spec.cute_single_row_publication_roots = publication_roots(
         env, device_ir
     )
