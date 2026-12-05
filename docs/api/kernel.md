@@ -91,6 +91,37 @@ Format a declared field instead, such as `f"shape: {record.tensor.shape}"`.
 Plain list and tuple concatenation or repetition also remain supported;
 these outer operations do not invoke the contained records' binary protocols.
 
+A CuTe grouped worklist (for example a config whose `tcgen05_grouped_mode` is
+`"worklist_nm"`) splits its work into items that each store on their own, so
+where the output shares memory with a tensor the kernel loads, a later item can
+load what an earlier item stored. Where the binding cannot prove a stored
+tensor separate from every tensor the kernel loads, the kernel still compiles,
+and each launch compares the byte spans of its tensor arguments, from a
+tensor's first element to its last: a call whose output's span overlaps
+another's raises `helion.exc.BackendUnsupported`, and needs an output with
+memory of its own. The comparison is of spans, so it also refuses an output
+that overlaps elements the kernel never loads, or whose elements lie between
+another tensor's; two tensors of one allocation whose spans do not overlap are
+accepted. A tensor that the kernel both loads and stores is one argument, which
+is not compared with itself, so that case is settled when the kernel is
+compiled: a kernel that stores into a tensor that its own tile loads, or
+updates one atomically, is not compiled as a grouped worklist. It takes the
+lowering that it has without one (or does not compile, where that lowering
+refuses it as well), and a config that names
+`tcgen05_grouped_mode="worklist_nm"` for it, valid for the kernel but for this
+store, raises `helion.exc.BackendUnsupported` when the kernel is compiled with
+it. An error that is raised ahead of this check, such as
+`helion.exc.InvalidConfig` from the validation of a config, is raised as
+before. The one
+such store that a worklist keeps is the product's into its left operand, where
+the product's load is the kernel's only load of that tensor. The comparison is
+the one that CuTe's MMA DAG kernels (the `cute_mma_dag` family) run at each
+launch. Inside a function
+compiled by `torch.compile` the binding sees example tensors in place of the
+function's buffers, so there a launch also runs the comparison where the
+output is neither a tensor that the kernel allocates nor a copy that the
+compiled function makes of an argument for the call.
+
 When disjointness cannot be proved, optional optimizations are disabled. A
 lowering that requires independent buffers instead raises
 `helion.exc.BackendUnsupported` during binding or code generation. Unsafe or

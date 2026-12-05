@@ -317,15 +317,28 @@ def test_shared_rhs_worklist_rejects_other_device_writes(effect: str) -> None:
     fact = bound.config_spec.matmul_facts[0]
     assert analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact) is None
     # This mutation is independent of the offset/MMA dataflow. Prove that
-    # operand/scaffold use counts alone would otherwise admit it.
+    # operand/scaffold use counts alone would otherwise admit it: two checks
+    # decline it, each alone. The region of a shared right operand has no
+    # other effect, and no worklist stores into a tensor that its tile
+    # loads (the weights and the offsets here).
     with patch(
         "helion._compiler.cute.cute_mma._shared_rhs_region_is_exclusive",
         return_value=True,
     ):
-        assert (
-            analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact)
-            is not None
-        )
+        assert analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact) is None
+        with patch(
+            "helion._compiler.cute.cute_mma._worklist_stores_into_a_loaded_tensor",
+            return_value=False,
+        ):
+            assert (
+                analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact)
+                is not None
+            )
+    with patch(
+        "helion._compiler.cute.cute_mma._worklist_stores_into_a_loaded_tensor",
+        return_value=False,
+    ):
+        assert analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact) is None
 
 
 def test_shared_rhs_worklist_rejects_input_alias_output() -> None:

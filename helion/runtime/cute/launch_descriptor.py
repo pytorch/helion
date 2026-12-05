@@ -155,6 +155,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         # Paged attention uses the guarded shape/stride schema. The alias
         # guard is shared by all MMA-DAG kernels and contributes no runtime-
         # layout requirement; alias-only plans can therefore specialize too.
+        # A grouped worklist carries the same guard under its own family.
         "helion_paged_attention",
         "helion_mma_dag_alias",
         "helion_small_biased_attention",

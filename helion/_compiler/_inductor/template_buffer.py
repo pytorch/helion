@@ -56,6 +56,7 @@ from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
 from .._dynamo.variables import _REQUIRES_ISOLATED_LOWERING
+from .._dynamo.variables import _bind_param_tensors
 from .._dynamo.variables import _get_flat_output
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
@@ -144,22 +145,34 @@ def inductor_call_facts(
     *,
     symbolic_input_layouts: bool,
     symbolic_strides: Collection[Source] = (),
+    cloned_inputs: Collection[str] = (),
 ) -> Iterator[None]:
     """The facts every call of ``bound_kernel``'s code holds when Inductor
     runs it (``render_inductor_ast``): inputs aligned only to
-    ``GPU_ALIGN_BYTES``, and, in a graph with symbolic sizes or strides, none
-    of the binding's dispatch guards, nor the traced strides of its inputs in
-    ``symbolic_strides``.  Tuning a config for the graph sees them too, so it
-    times the code the render emits and keeps no config the render would
-    refuse.  A binding whose code reads none of these facts
-    (``BoundKernel.reads_inductor_call_facts``) renders under its own."""
+    ``GPU_ALIGN_BYTES``; inputs that are the graph's buffers and not the
+    binding's example tensors, of which only those named in
+    ``cloned_inputs`` are copies that the caller makes for the call
+    (``lower_helion_kernel_functional``); and, in a graph with symbolic
+    sizes or strides, none of the binding's dispatch guards, nor the traced
+    strides of its inputs in ``symbolic_strides``.  Tuning a config for the
+    graph sees them too, so it times the code the render emits and keeps no
+    config the render would refuse.  A binding whose code reads none of
+    these facts (``BoundKernel.reads_inductor_call_facts``) renders under
+    its own."""
     env = bound_kernel.env
     assert symbolic_input_layouts or not symbolic_strides
     if not bound_kernel.reads_inductor_call_facts:
         yield
         return
+    host_function = bound_kernel.host_function
+    assert host_function is not None
     with (
         env.limit_input_alignment(GPU_ALIGN_BYTES),
+        env.graph_buffer_inputs(
+            tensor
+            for name, tensor in _bind_param_tensors(host_function).items()
+            if name in cloned_inputs
+        ),
         env.without_dispatch_guards(symbolic_strides)
         if symbolic_input_layouts
         else nullcontext(),
@@ -173,6 +186,7 @@ def render_inductor_ast(
     *,
     symbolic_input_layouts: bool,
     symbolic_strides: Collection[Source] = (),
+    cloned_inputs: Collection[str] = (),
     store_transform: Callable[..., ast.AST] | None = None,
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
@@ -185,7 +199,10 @@ def render_inductor_ast(
     modulo that, so no wider base alignment is proven from them.  A graph
     with symbolic sizes or strides (``symbolic_input_layouts``) passes every
     size it accepts, so nothing the binding's dispatch guards check holds,
-    and its inputs in ``symbolic_strides`` come at any strides.
+    and its inputs in ``symbolic_strides`` come at any strides.  The graph's
+    buffers may share memory whatever the storages of the binding's example
+    tensors say; an input in ``cloned_inputs`` is a copy that the caller
+    makes for the call.
     """
     # Work on a copy so the caller's Config is not mutated with
     # normalize defaults specific to this BoundKernel's config_spec.
@@ -209,6 +226,7 @@ def render_inductor_ast(
             bound_kernel,
             symbolic_input_layouts=symbolic_input_layouts,
             symbolic_strides=symbolic_strides,
+            cloned_inputs=cloned_inputs,
         ),
     ):
         # A config the backend refuses with a reduction kept persistent (an
@@ -292,6 +310,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         autotune_args: tuple[object, ...] | None = None,
         symbolic_input_layouts: bool = False,
         symbolic_strides: Collection[Source] = (),
+        cloned_inputs: Collection[str] = (),
         mutated_inputs: Iterable[IRNode] | None = None,
         allowed_prologue_inps: OrderedSet[str] | None = None,
         named_inputs: dict[str, IRNode] | None = None,
@@ -307,6 +326,10 @@ class HelionTemplateBuffer(TemplateBuffer):
         # cache key.  The inputs in ``symbolic_strides`` come at any strides.
         self._symbolic_input_layouts = symbolic_input_layouts
         self._symbolic_strides = frozenset(symbolic_strides)
+        # The inputs that the lowering copies for each call
+        # (``lower_helion_kernel_functional``); every other input is a buffer
+        # of the graph's, which may share memory with another.
+        self._cloned_inputs = frozenset(cloned_inputs)
         self._tuning_bound_kernel: BoundKernel | None = None
         self._fusion_metadata: _FusionMetadata | None = None
         # What the generated code reads, beyond the device loads a fused
@@ -462,6 +485,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             bound_kernel,
             symbolic_input_layouts=self._symbolic_input_layouts,
             symbolic_strides=self._symbolic_strides,
+            cloned_inputs=self._cloned_inputs,
         )
 
     def _tunes_on_own_binding(self) -> bool:
@@ -1013,6 +1037,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             config,
             symbolic_input_layouts=self._symbolic_input_layouts,
             symbolic_strides=self._symbolic_strides,
+            cloned_inputs=self._cloned_inputs,
             store_transform=self._codegen_epilogue_fusion
             if fm.epilogue_idx_by_param
             else None,
@@ -1800,8 +1825,14 @@ def lower_helion_kernel(
     constant_args: dict[str, object],
     tensor_args: dict[str, TensorBox],
     output_spec: dict[str, object],
+    cloned_inputs: Collection[str] = (),
 ) -> tuple[TensorBox, ...]:
-    """Lower a Helion kernel HOP to a ``HelionTemplateBuffer``."""
+    """Lower a Helion kernel HOP to a ``HelionTemplateBuffer``.
+
+    ``cloned_inputs`` names the inputs in ``tensor_args`` that the caller
+    copied for this call (``lower_helion_kernel_functional``); every other
+    input is a buffer of the graph's.
+    """
     kernel = get_helion_kernel(kernel_idx)
     mutated_inputs_list = cast("list[str]", output_spec.get("mutated_inputs", []))
 
@@ -1975,6 +2006,7 @@ def lower_helion_kernel(
             autotune_args=tuple(fake_tensors),
             symbolic_input_layouts=has_symbolic_shapes,
             symbolic_strides=symbolic_strides,
+            cloned_inputs=cloned_inputs,
         )
         buf.epilogue_fusable_outputs = {}
         return ()
@@ -2064,6 +2096,7 @@ def lower_helion_kernel(
         autotune_args=tuple(fake_tensors),
         symbolic_input_layouts=has_symbolic_shapes,
         symbolic_strides=symbolic_strides,
+        cloned_inputs=cloned_inputs,
     )
 
     # Validate on_tensor_leaf was called during build_multi_outputs.
@@ -2126,5 +2159,8 @@ def lower_helion_kernel_functional(
         constant_args=constant_args,
         tensor_args=cloned,
         output_spec=output_spec,
+        cloned_inputs=[
+            n for n in tensors_to_clone if isinstance(tensor_args.get(n), TensorBox)
+        ],
     )
     return (outputs, {n: cloned[n] for n in tensors_to_clone if n in cloned})
