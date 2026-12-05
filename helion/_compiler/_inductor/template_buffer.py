@@ -167,6 +167,9 @@ def inductor_call_facts(
     host_function = bound_kernel.host_function
     assert host_function is not None
     with (
+        # Inductor launches the code itself: no call of it comes through the
+        # binding's dispatch.
+        env.without_per_call_facts(),
         env.limit_input_alignment(GPU_ALIGN_BYTES),
         env.graph_buffer_inputs(
             tensor

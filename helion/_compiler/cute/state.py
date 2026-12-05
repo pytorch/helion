@@ -39,13 +39,16 @@ from .tcgen05_constants import tcgen05_cluster_split_k
 
 if TYPE_CHECKING:
     import ast
+    from typing import Any
     from typing import Hashable
+    import weakref
 
     import sympy
     import torch
     from torch.fx.node import Node
 
     from ...runtime.config import Config
+    from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
     from .attention_plan import AttentionScorePlan
@@ -147,6 +150,26 @@ class CuteEnvState:
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
         default_factory=dict
     )
+    # The first construct of the host code, as the trace left it, that is
+    # not on the list of what the key holds, None where there is none
+    # (``host_values.unheld_host_value``), asked once before the first pass
+    # rewrites that code (``ir_passes.judge_host_values_pass``).
+    unlisted_host_code: str | None = "unjudged"
+    # What the index reach proof may not rest on in this bind, None where
+    # there is nothing: the construct above, or what the caller of the
+    # bind's call brings (``host_values.key_the_caller``), asked by
+    # ``ir_passes.key_host_values_pass`` once the graphs are lowered. Until then
+    # no bind is proven.
+    unheld_host_value: str | None = "unjudged"
+    # The bound kernel that this environment is made for, kept weakly, and
+    # whether the torch modes of its caller run no Python of their own
+    # inside a torch call and none is a fake tensor mode
+    # (``tensor_utils.call_modes_held``), read where the bind begins
+    # (``host_values.remember_the_bind``, from ``CuteBackend.on_bind``): the
+    # index reach proof asks both of the bind (``host_values.key_the_caller``).
+    # None and False for an environment that no bind of a call made.
+    bound_kernel: weakref.ReferenceType[BoundKernel[Any]] | None = None
+    caller_modes_held: bool = False
     # Loops ``expose_scaled_contractions`` rewrote; read after
     # ``prepare_graph_lowerings`` (``cute/ir_passes.py``).
     scaled_contraction_count: int = 0

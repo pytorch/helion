@@ -33,6 +33,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion._compiler.backend import Backend
+from helion._compiler.backend_registry import get_backend
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.compile_environment import RuntimeInputSpecialization
 from helion._compiler.compile_environment import _symint_free_symbols
@@ -440,6 +441,8 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
             _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY: specialization
         }
         env.bound_runtime_input_specialization_results = {}
+        # ``set_config`` hands the compiled callable to the backend.
+        env._backend = get_backend("triton")
         env._runtime_arg_values_by_name = contextvars.ContextVar(
             "test_runtime_arg_values", default=None
         )

@@ -1488,10 +1488,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 # config by its heuristic and asks no call which of its
                 # tensors share memory; under a policy it exports the guard
                 # of those facts (``export_runtime_guards``).
+                # It holds no cache key either, and is generated without the facts
+                # of one (``without_per_call_facts``).
                 with (
                     self.kernel.env.without_storage_facts()
                     if policy is None
-                    else contextlib.nullcontext()
+                    else contextlib.nullcontext(),
+                    self.kernel.env.without_per_call_facts(),
                 ):
                     triton_codes.append(self.kernel.to_triton_code(config))
                 compiled_any = True
@@ -1901,10 +1904,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
             # variant by the call's key and asks no call which of its
             # tensors share memory; under a policy it exports the guard of
             # those facts (``export_runtime_guards``).
+            # It holds no cache key either, and is generated without the facts
+            # of one (``without_per_call_facts``).
             with (
                 self.kernel.env.without_storage_facts()
                 if policy is None
-                else contextlib.nullcontext()
+                else contextlib.nullcontext(),
+                self.kernel.env.without_per_call_facts(),
             ):
                 code = self.kernel.to_triton_code(config)
         except Exception as error:

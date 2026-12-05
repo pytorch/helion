@@ -4958,3 +4958,238 @@ these labelled lines.
 - Pinned by: none. `test/test_inductor_backend.py::TestInductorBackend::
   test_reduction_runs_count_a_broadcast_value`, which reaches it through
   helion.inductor, skips ref mode.
+
+## host-call-trusts-a-fake-mode-with-state-of-the-callers
+
+- Area: the trust of the torch modes around a host `torch.ops` call
+  (`host_modes_trusted`, `helion/_compiler/tensor_utils.py`, asked for a
+  host call by `_is_known_host_call` in `helion/_compiler/type_info.py`
+  and by the binding's key), every backend.
+- What is wrong: a bind under a `FakeTensorMode` of the caller's takes a
+  host `torch.ops` call as known, and code of the caller's can run inside
+  that call at a launch, where it can restride a tensor that the call
+  does not take. Two things make it so. The trace never asks the caller's
+  fake mode: the compiler traces under a fake mode of its own
+  (`CompileEnvironment.__enter__`), which takes the caller's off the
+  dispatch stack until the trace ends, and `_is_known_host_call` asks
+  `host_modes_trusted()` inside it, so no check of the caller's instance
+  there changes the classification. And the key's answer, read outside
+  the trace, is True under a stock `FakeTensorMode` whatever the instance
+  holds: the class's registered `__torch_dispatch__` hands every call to
+  `self.dispatch`, which a caller can replace on the instance
+  (`mode.dispatch = fn`) and which reads the instance's state (its
+  converter, `mode.fake_tensor_converter = obj`, its `shape_env`, its
+  flags). A fake mode that the key does not trust (an instance with a
+  `__torch_dispatch__` of its own, a class that is not registered)
+  shares the key's answer with every other mode that is not trusted, so
+  its bind, which takes the host call as known, and the bind under a
+  mode that the trace sees, whose host call is opaque, are one cache
+  entry: whichever is made first serves both. What was
+  measured, with PyTorch 2.13: the predicate's answer under a mode with a
+  `dispatch` or a converter of the caller's, and a Triton bind on a CPU
+  under a mode with a forwarding `dispatch`, whose host call is
+  classified as known and whose `dispatch` no call of the trace reaches;
+  no kernel was compiled to a wrong result for this entry.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find). Closing it means reading the caller's modes before the
+  trace begins and trusting no fake mode but Helion's own in both
+  places, which changes the classification of host calls, and with it
+  the bindings and the cache keys, of every bind with a host `torch.ops`
+  call under a stock fake mode, on every backend. The CuTe proof of a
+  bind's sizes and strides asks a question of its own before the trace
+  begins, which trusts no fake mode (`call_modes_held`).
+- Pinned by: `test/test_specialize_runtime_metadata.py`,
+  `test_a_fake_mode_of_the_callers_is_trusted_for_host_calls` and
+  `test_a_host_call_is_known_under_a_fake_mode_of_the_callers`.
+
+## capture-trusts-a-dispatch-mode-that-stays-on
+
+- Area: the mode answer in a binding's key while Dynamo captures
+  (`_HostModesTrustedExtractor`, `helion/runtime/kernel.py`, the
+  extractor of a bind with a host `torch.ops` call), a kernel called from
+  a function under `torch.compile`.
+- What is wrong: the captured answer reads the function modes alone, on
+  the premise that Dynamo runs a frame under a dispatch mode eagerly.
+  Dynamo traces a frame under a dispatch mode whose
+  `ignore_compile_internals()` is True. With `pick = lambda x: x + 1 if
+  extractor(()) else x - 1` and a zero, under a passthrough
+  dispatch mode of that kind, `pick` gives -1 eagerly and
+  `torch.compile(pick, fullgraph=True, backend="eager")` gives 1, with
+  PyTorch 2.13 and with the nightly of 2026-12-04. A captured call is
+  then keyed as trusted under a mode whose Python runs inside its host
+  torch calls. What was measured is the answer; no kernel was compiled to
+  a wrong result for this entry.
+- Since: on `main` when the entry was added.
+- Why deferred: Dynamo of PyTorch 2.13 does not trace a read of the
+  dispatch stack (`_len_torch_dispatch_stack` ends the capture of a
+  `fullgraph` function), so the captured answer cannot ask it there. A
+  fix either runs the mode extractor outside the traced frame for every
+  captured call, which changes how each backend's captured launch
+  dispatches, or refuses the trusted answer under capture, which gives
+  every captured bind with a host `torch.ops` call the opaque call.
+- Pinned by: `test/test_specialize_runtime_metadata.py`,
+  `test_the_modes_key_under_capture_misses_a_compile_ignored_mode`.
+
+## untrusted-torch-modes-share-one-binding
+
+- Area: the key of a bind with a host `torch.ops` call
+  (`host_modes_trusted`, `helion/_compiler/tensor_utils.py`, read by
+  `_HostModesTrustedExtractor` in `helion/runtime/kernel.py`), every
+  backend.
+- What is wrong: the key holds one answer of the torch modes of a call,
+  trusted or not, so every call under modes that are not trusted shares
+  one binding. A trace under such a mode takes that mode's host-call
+  results as they come (a function mode that answers
+  `torch.ops.aten.clone(x)` in another element type folds a branch on
+  that type into the code), and a later call under another mode that is
+  not trusted gets that code. The predicate, besides, asks a mode's class
+  and `__dict__` by their own answers: a `torch.device` context whose
+  `__dict__` is a `dict` subclass that denies the hook it holds, one whose
+  hook is stored under a `str` subclass key that answers `==` as it
+  likes, and a dispatch mode whose class a metaclass makes equal to a
+  registered one are all trusted, and share the binding of the calls
+  under no mode while their Python runs inside the host call. What was
+  measured is the predicate's answers under those modes, with PyTorch
+  2.13; no kernel was compiled to a wrong result for this entry.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find). The fix stops sharing bindings between calls under modes
+  that are not trusted (a compile for each, or a key of the mode's
+  identity) and then makes the predicate ask builtin objects alone; both
+  change the bindings and the cache keys of working programs with a host
+  `torch.ops` call, on every backend.
+- Pinned by: `test/test_specialize_runtime_metadata.py`,
+  `test_the_proofs_mode_question_asks_builtin_objects_alone` (the
+  predicate's answers; it binds no kernel).
+
+## call-without-a-default-is-keyed-without-it
+
+- Area: the lookup of a call that leaves a default out
+  (`Kernel._bind` and its `_specialization_aliases`,
+  `helion/runtime/kernel.py`), every backend.
+- What is wrong: a call that leaves a default out is looked up by the key
+  of the arguments it passes, and the bind that was made for it is kept
+  under that key. The key holds nothing of the default, so what the key of
+  all the arguments holds of it is lost to every later call that leaves it
+  out:
+  - a tensor default, `def k(x, y=d)`: `k(d.clone())` and then
+    `k(d.view_as(d))` get one bind, traced for an `x` that lies apart from
+    `y`, where the key of both arguments holds that they overlap (the
+    Triton backend orders the accesses of inputs that overlap, and that
+    bind has no such order);
+  - a list default that grows in place between two calls: the second call
+    gets the bind that was traced over the shorter list;
+  - an accelerator device default without an index, `device=torch.device("cuda")`,
+    where no passed argument has a device: the key of the passed
+    arguments holds no device, and the key of all of them holds the
+    device's kind and the capability of the current device. The sequence
+    that goes wrong: a call that leaves the default out while the current
+    device is of one capability, then the same call after the current
+    device changed to one of another capability, which gets the first
+    device's bind by the shorter key. That sequence was not measured (it
+    needs two devices of different capabilities in one process).
+
+  What was measured, on a CPU: which bind each of the calls gets under the
+  Triton backend, for the first two; for the third only that the key of
+  the passed arguments holds no device entry where the key of all the
+  arguments holds one (with a CPU device, which cannot reach a stale
+  bind). No kernel was run to a wrong result for this entry.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find). The fix applies every default that is not a constant before
+  any key of the call is read, in the call path's dispatch cache as in the
+  bind: it changes the keys and the bindings of working programs with
+  such defaults, on every backend.
+- Pinned by: `test/test_specialize_runtime_metadata.py`,
+  `test_a_call_that_leaves_a_default_out_is_keyed_without_the_default`.
+
+## bind-kept-under-a-shorter-key-that-disagrees-with-its-own
+
+- Area: the lookup of a call that leaves a default out
+  (`Kernel._bind` and its `_specialization_aliases`,
+  `helion/runtime/kernel.py`), every backend.
+- What is wrong: a call that leaves a default out is keyed twice, before
+  the default is applied and after, and the bind is kept under both keys
+  without a comparison of what the two hold of the passed arguments.
+  Reading a key runs code that a caller can supply (it iterates the
+  `_dynamo_static_indices` of every tensor argument). Where that code
+  changes an argument between the readings (it moves one of two
+  overlapping views onto storage of its own), the bind is traced for the
+  arguments as they became and kept under the shorter key of the
+  arguments as they were: a later call with
+  overlapping views gets the bind that was traced for tensors that lie
+  apart. What was measured, on a CPU under the Triton backend: which bind
+  the later call gets. No kernel was run to a wrong result for this entry.
+  A restride of a tensor between the readings was measured under the CuTe
+  backend at each reading of a call: there the later call with the far
+  strides gets a bind of its own
+  (`test/test_cute_grouped_index_width.py`,
+  `test_a_far_call_is_never_served_by_a_bind_of_a_compact_trace`).
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find). The fix keeps a bind under the shorter key only where that
+  key's entries for the passed arguments, and its entries of which tensors
+  overlap and which fragments are one, are the ones of the bind's own key;
+  it changes which calls share a binding for every kernel with a default,
+  on every backend.
+- Pinned by: `test/test_specialize_runtime_metadata.py`,
+  `test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with`.
+
+## cute-held-bind-launches-a-tensor-with-a-method-of-its-own
+
+- Area: the launch check of a CuTe bind that the index reach proof holds
+  (`host_values.refuse_unheld_launches`,
+  `helion/_compiler/cute/host_values.py`): a kernel with a grouped layout
+  under static shapes and 32-bit row indices.
+- What is wrong: a held bind asks every call its torch modes and, of each
+  tensor, its class, element type, sizes and strides; it does not ask
+  whether the tensor holds an attribute of its own. A caller who assigns
+  a method to the instance of a plain tensor after the bind was made,
+
+  ```python
+  out = kernel(a, weights, ends)          # makes the held bind
+  later = a.clone()
+  later.size = lambda *args: other_sizes
+  kernel(later, weights, ends)            # reaches the held bind
+  ```
+
+  gets the held bind for the second call, and host code of the bind that
+  calls that method on the tensor runs the caller's function where the
+  trace ran torch's. The call that a bind is made for is not held with
+  such a tensor. What was measured, on a CPU with a stand-in for the
+  compiled callable: that the second call reaches the held bind and is
+  launched. No kernel was run to a wrong result for this entry; the host
+  code that a held bind is written in calls no method of a tensor but
+  `size`.
+- Since: the commit that added the launch check. The check asked for an
+  empty `__dict__` at first, which refused calls that ran before it: an
+  `nn.Buffer` is a plain tensor that holds `persistent` and `_is_buffer`,
+  and `torch._dynamo.mark_dynamic` leaves its marks on a plain tensor.
+- Why deferred: by the user's decision on this change's last review
+  round. A narrower question (an attribute of the tensor's own whose
+  value can be called) was not reviewed.
+- Pinned by: `test/test_cute_grouped_index_width.py`,
+  `test_a_later_call_with_a_method_assigned_to_a_tensor_is_not_modelled`.
+
+## cute-held-bind-unchecked-where-the-aot-workflow-measures
+
+- Area: the ahead-of-time cache's `measure_fn` workflow
+  (`_run_measure_fn_workflow`, `helion/autotuner/aot_cache.py`) over a
+  CuTe bind that the index reach proof holds.
+- What is wrong: the workflow binds each argument set that `measure_fn`
+  yields and times the callable that `bound.compile_config` returns,
+  not the bound kernel's own launch, so what a held bind asks of every
+  call (`host_values.refuse_unheld_launches`) is not asked there. A
+  generator that yields plain tensors first, which makes the bind held,
+  and then an instance of a tensor subclass of the same metadata has
+  the second set launched by the held bind's code. The same holds of a
+  search's candidates where an `autotune_benchmark_fn` enters a torch
+  mode around one: the search is asked once, where it begins
+  (`refuse_an_unheld_search`). Found by reading; not run.
+- Since: the commit that added the launch check; no plan read the proof
+  in that commit.
+- Why deferred: by the user's decision on this change's last review
+  round. The fix hands the workflow's callable to
+  `Backend.guard_launches`, or generates it without the per-call facts.
+- Pinned by: none.
