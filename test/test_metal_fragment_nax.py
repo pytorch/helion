@@ -29,6 +29,8 @@ from helion._testing.metal_fragment import chained_half
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import grouped_scale_args
+from helion._testing.metal_fragment import grouped_scale_attention_2d
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import views_epilogue
@@ -167,6 +169,45 @@ class TestFragmentNax(TestCase):
         # The hoisted q's 16 elements of each of its two steps, kept as
         # bfloat bits (test_element_storage).
         self.assertIn("ushort _frag_h0_0[32];", msl)
+
+    def test_copies_and_fences(self) -> None:
+        """A run of bfloat fragments over a computed operand works around
+        Metal's compiler (``fragment_mma.MMA_FENCE``) in this 2-D attention
+        over nibble-packed K and V with a K tail, which
+        ``test_metal_fragment_mma.py``'s ``test_grouped_scales`` runs on the
+        GPU in half and in other forms: its copies into an op's
+        cooperative tensors name each element by a constant
+        (``fragment_mma._nax_mmas``), each B fragment's ops follow an MMA
+        fence, and its elements' selects of bfloat values, a K tail's and a
+        tile mask's, are made in float (``msl_expr.float_selects``).  A half
+        run, which never met the defect, keeps its copies in loops, with no
+        fence, and its selects in half."""
+        for dtype in (BF16, torch.float16):
+            with self.subTest(dtype=dtype):
+                args, _ = grouped_scale_args(4000, "nibbles", False, dtype)
+                config = fragment_config([16, 64])
+                msl = _render(grouped_scale_attention_2d, (*args, 8, 1), config)
+                bf16 = dtype == BF16
+                # QK^T: four B fragments of 16 keys at each of four steps;
+                # PV: eight of 16 head-dim columns at each of two.
+                self.assertEqual(msl.count("_nax_op.run("), 32)
+                fences = msl.count("simdgroup_barrier(mem_flags::mem_none);")
+                self.assertEqual(fences, 32 if bf16 else 0)
+                self.assertEqual("for (short _e" in msl, not bf16)
+                self.assertEqual(
+                    "_nax_a[15] = as_type<bfloat>(_frag_a[15]);" in msl, bf16
+                )
+                self.assertEqual(
+                    "for (short _e = 0; _e < 16; _e++) _nax_a[_e] = _frag_a[0 + _e];"
+                    in msl,
+                    not bf16,
+                )
+                self.assertNotRegex(msl, r"\? [^;?]* : static_cast<bfloat>\(")
+                self.assertEqual("static_cast<bfloat>((mask_4 ? " in msl, bf16)
+                self.assertEqual(
+                    "_mask_to_1 = (mask_4 ? v_30 : static_cast<half>(0));" in msl,
+                    not bf16,
+                )
 
     def test_element_storage(self) -> None:
         """A lane keeps bfloat fragment elements as their bits, which the

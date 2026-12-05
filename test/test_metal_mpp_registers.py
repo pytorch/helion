@@ -699,7 +699,10 @@ class TestRegisterCodegen(TestCase):
                 ):
                     msl = render_msl(affine_mm, args, config)
                 loop = _k_loop(msl)
-                self.assertIn("_mr_ones[_e] = static_cast<half>(1.0f);", loop)
+                # Every element at a constant index, none in a loop
+                # (``fragment_mma._nax_mmas``).
+                self.assertIn("_mr_ones[0] = static_cast<half>(1.0f);", loop)
+                self.assertNotIn("_mr_ones[_e]", loop)
                 self.assertIn(
                     "get_right_input_cooperative_tensor<half, half, float>", loop
                 )
