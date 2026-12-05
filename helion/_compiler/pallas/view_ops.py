@@ -37,6 +37,7 @@ from ...language.view_ops import subscript
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_expr
+from .codegen import select_by_mask
 
 if TYPE_CHECKING:
     import ast
@@ -1451,8 +1452,8 @@ def _codegen_resident_subscript(state: CodegenState) -> ast.AST:
         assert isinstance(value, torch.Tensor)
         expand = state.tile_strategy.expand_str([*value.shape], logical_dim)
         dtype = CompileEnvironment.current().backend.dtype_str(value.dtype)
-        result = expr_from_string(
-            f"{{result}} * ({mask_var}.astype({dtype}){expand})", result=result
+        result = select_by_mask(
+            result, f"{mask_var}.astype({dtype}){expand}", value.dtype
         )
     return result
 

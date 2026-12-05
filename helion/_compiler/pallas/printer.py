@@ -35,6 +35,28 @@ class HelionPallasPrinter(HelionTritonPrinter):
         rhs_expr = cast("sympy.Expr", rhs)
         return f"({self.parenthesize(lhs_expr, level)} % {self.parenthesize(rhs_expr, level)})"
 
+    # Python's ``and`` / ``or`` / ``not`` ask their operand for its truth,
+    # which a JAX tracer does not give, and the printer sees names only: it
+    # cannot tell a traced operand from one that Python decides while the
+    # kernel is traced, where kernels rely on Python's own operators.  So the
+    # text calls the helpers of ``truth_ops``, which ask when it runs.  Every
+    # operand is printed once, and the operands after the first are lambdas,
+    # evaluated only where Python would evaluate them.
+
+    def _print_And(self, expr: sympy.Expr) -> str:
+        return self._truth_call("_helion_and", expr.args)
+
+    def _print_Or(self, expr: sympy.Expr) -> str:
+        return self._truth_call("_helion_or", expr.args)
+
+    def _print_Not(self, expr: sympy.Expr) -> str:
+        return self._truth_call("_helion_not", expr.args)
+
+    def _truth_call(self, helper: str, args: tuple[sympy.Basic, ...]) -> str:
+        # pyrefly: ignore [missing-attribute]
+        first, *rest = (self._print(arg) for arg in args)
+        return f"{helper}({', '.join([first, *(f'lambda: {arg}' for arg in rest)])})"
+
 
 def pallas_texpr(expr: sympy.Expr) -> str:
     return HelionPallasPrinter().doprint(expr)

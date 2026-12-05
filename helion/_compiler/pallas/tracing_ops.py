@@ -83,8 +83,11 @@ if TYPE_CHECKING:
 
 @_decorators.codegen(_not, "pallas")
 def _(state: CodegenState) -> ast.AST:
+    # ``jnp.logical_not`` for a tracer and Python's ``not`` for an operand
+    # that Python decides while the kernel is traced, which the test of a
+    # plain ``if`` in a statically unrolled loop needs (``truth_ops``).
     return expr_from_string(
-        "jnp.logical_not({lhs})",
+        "_helion_not({lhs})",
         lhs=state.ast_arg(0),
     )
 
@@ -207,6 +210,27 @@ def _raise_unsupported_dynamic_unroll() -> None:
     )
 
 
+def _inner_loop_block_size(state: CodegenState, block_id: int) -> int:
+    """The block size of the inner loop over ``block_id``, as a number.
+
+    The inner-loop lowerings shape a loop's masks and VMEM buffers by its
+    block size when the kernel is compiled.  The block of an ``hl.grid`` is
+    sized by its step, so a step that is known only when the kernel runs
+    (an int argument, an expression of one) gives them no number.
+    """
+    block_value = state.device_function.resolved_block_size(block_id)
+    if not isinstance(block_value, int):
+        raise BackendUnsupported(
+            "pallas",
+            "an inner loop whose step or block size is a value of the call "
+            f"({HostFunction.current().literal_expr(block_value)}) and no "
+            "number of the kernel's source: the loop's masks and VMEM "
+            "buffers are shaped by it when the kernel is compiled. Write it "
+            "as a number.",
+        )
+    return block_value
+
+
 def _uses_buffered_static_unroll(state: CodegenState) -> bool:
     """Whether a static loop requested the existing depth-two load route."""
     if state.config.get("pallas_loop_type", "unroll") != "unroll":
@@ -232,9 +256,9 @@ def _extract_subscript_vals(subscript: object) -> list[object]:
     return result
 
 
-@_decorators.codegen(_for_loop, "pallas")
-def _(state: CodegenState) -> object:
-    """Emit inner device loops for Pallas/TPU.
+def _codegen_inner_loop(state: CodegenState) -> object:
+    """Emit inner device loops for Pallas/TPU, with steps or without: each
+    lowering reads a loop's steps from its node.
 
     Worklist flattening is handled before the ordinary loop-type dispatch: its
     compact tile is already represented by the work-item grid, while its ordered
@@ -275,50 +299,20 @@ def _(state: CodegenState) -> object:
     return state.get_graph(state.proxy_arg(0)).codegen(state)
 
 
-@_decorators.codegen(_for_loop_step, "pallas")
-def _(state: CodegenState) -> None:
-    """Emit inner stepped device loops for Pallas/TPU."""
-    config = state.config
-    pallas_loop_type = config.get("pallas_loop_type", "unroll")
-    if CompileEnvironment.current().compact_worklist_plan is not None:
-        if _is_compact_ordered_inner_loop(state):
-            if pallas_loop_type == "unroll":
-                _codegen_resident_cache(state)
-                return None
-            if pallas_loop_type == "emit_pipeline":
-                _codegen_emit_pipeline(state)
-                return None
-            assert pallas_loop_type == "fori_loop"
-        if _is_compact_tile_loop(state):
-            plan = CompileEnvironment.current().compact_worklist_plan
-            assert plan is not None
-            if plan.grouping == 2:
-                _codegen_grouped_compact_tile(state)
-                return None
-            if CompileEnvironment.current().compact_worklist_bucket_rows:
-                _codegen_bucketed_compact_tile(state)
-                return None
-        elif _is_compact_static_inner_loop(state):
-            # pyrefly: ignore[bad-return]
-            return state.get_graph(state.proxy_arg(0)).codegen(state)
-        _codegen_fori_loop(state)
-        return None
-    if pallas_loop_type == "emit_pipeline":
-        _codegen_emit_pipeline(state)
-        return None
-    if pallas_loop_type == "fori_loop":
-        _codegen_fori_loop(state)
-        return None
-    if _has_supported_dependent_tile_end(state):
-        _codegen_dynamic_unroll(state)
-        return None
-    if _has_dynamic_unroll_bound(state):
-        _raise_unsupported_dynamic_unroll()
-    if _uses_buffered_static_unroll(state):
-        _codegen_fori_loop(state, static_unroll=True)
-        return None
-    # pyrefly: ignore[bad-return]
-    return state.get_graph(state.proxy_arg(0)).codegen(state)
+# Loops with and without steps share one dispatch: the lowerings take the
+# loop's values from ``_loop_values`` and read its steps from the node.
+_decorators.codegen(_for_loop, "pallas")(_codegen_inner_loop)
+_decorators.codegen(_for_loop_step, "pallas")(_codegen_inner_loop)
+
+
+def _loop_values(state: CodegenState) -> tuple[list[ast.AST], list[object]]:
+    """The values a loop takes, as ASTs and as proxies: argument 3 of its
+    node, ``_for_loop`` or ``_for_loop_step``, whose steps are argument 4."""
+    args, proxies = state.ast_args[3], state.proxy_args[3]
+    assert isinstance(args, list)
+    assert isinstance(proxies, list)
+    assert all(isinstance(arg, ast.AST) for arg in args)
+    return args, proxies
 
 
 def _codegen_resident_cache(state: CodegenState) -> object:
@@ -661,6 +655,35 @@ def _classify_loop_tensors(
                     stored_tensors[key] = (fake, tensor_node, sub_vals)
 
     return loaded_tensors, stored_tensors
+
+
+def _decline_new_axis_write_beside_a_branch(
+    graph_info: object, state: CodegenState
+) -> None:
+    """``_classify_loop_tensors`` reads an inner loop's own statements and
+    not the arms of an ``if`` in its body, so a tensor that only an arm
+    loads or stores is not filled or not copied out (KNOWN_GAPS.md,
+    pallas-inner-loop-staging-misses-branch-accesses).  A store with a
+    ``None`` in its subscript in a loop whose body holds such an ``if``,
+    among the loop's statements or below them, is declined rather than
+    added to the kernels that reach the gap."""
+    if not any(
+        node.op == "call_function" and node.target is _if
+        for node in graph_info.graph.nodes  # type: ignore[union-attr]
+    ):
+        return
+    below = _descendant_memory_accesses(graph_info, state)
+    if not below:
+        return
+    for access in (*_own_memory_accesses(graph_info), *below):
+        if access.kind is MemoryAccessKind.STORE and any(
+            entry is None for entry in access.subscript
+        ):
+            raise BackendUnsupported(
+                "pallas",
+                "a new axis (None) in the subscript of a store in an inner "
+                "loop whose body holds an if",
+            )
 
 
 def _scalar_address_expr(
@@ -1312,8 +1335,8 @@ def _is_compact_tile_loop(state: CodegenState) -> bool:
         return False
     if graph_info.block_ids != [plan.compact_axis.block_id]:
         return False
-    args = state.proxy_args[-1]
-    return isinstance(args, list) and not _loop_carried_indices(state, len(args))
+    _, values = _loop_values(state)
+    return not _loop_carried_indices(state, len(values))
 
 
 def _is_compact_static_inner_loop(state: CodegenState) -> bool:
@@ -2546,8 +2569,7 @@ def _setup_inner_loop_masks(
                     ]
                 )
                 continue
-            block_value = state.device_function.resolved_block_size(bid)
-            assert isinstance(block_value, int)
+            block_value = _inner_loop_block_size(state, bid)
             numel_expr = _get_loop_numel(state, i)
             mask_stmt = strategy._setup_mask(
                 state, bid, block_value, offset_var, numel_expr
@@ -3423,6 +3445,7 @@ def _build_inner_loop_window(
 ) -> InnerLoopWindow:
     """Build the iteration window for an inner tile loop."""
     loaded, stored = _classify_loop_tensors(graph_info, state)
+    _decline_new_axis_write_beside_a_branch(graph_info, state)
     _record_aligned_tiles(
         state,
         env,
@@ -3481,13 +3504,8 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     block_ids = graph_info.block_ids
     env = CompileEnvironment.current()
 
-    args = state.ast_args[-1]
-    assert isinstance(args, list)
-    assert all(isinstance(x, ast.AST) for x in args)
-
     # Check if we have loop-carried state (accumulators etc.)
-    proxy_args = state.proxy_args[-1]
-    assert isinstance(proxy_args, list)
+    args, proxy_args = _loop_values(state)
     has_loop_state = len(args) > 0
 
     loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
@@ -4058,6 +4076,9 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
         )
         idx += 1
 
+    from . import codegen as pallas_codegen
+
+    pallas_codegen.note_staging_loop(state, tensor_to_dma_scratch)
     # Create the pipeline loop state
     pipeline_state = EmitPipelineLoopState(
         strategy=strategy,  # pyrefly: ignore[bad-argument-type]
@@ -4332,11 +4353,7 @@ def _compute_vmem_shapes(
                 if isinstance(block_value_sym, sympy.Integer):
                     parts.append(int(block_value_sym))
                 else:
-                    block_value = state.device_function.resolved_block_size(
-                        block_ids[bid_idx]
-                    )
-                    assert isinstance(block_value, int)
-                    parts.append(block_value)
+                    parts.append(_inner_loop_block_size(state, block_ids[bid_idx]))
             elif bid is not None:
                 outer_block_value = state.device_function.resolved_block_size(bid)
                 if isinstance(outer_block_value, int):
@@ -4749,9 +4766,7 @@ def _codegen_dynamic_unroll(state: CodegenState) -> object:
             "different pallas_loop_type"
         )
 
-    args = state.ast_args[-1]
-    assert isinstance(args, list)
-    assert all(isinstance(arg, ast.AST) for arg in args)
+    args, _ = _loop_values(state)
 
     env = CompileEnvironment.current()
     grid_parts, block_size_vars = _compute_grid_and_block_sizes(state, block_ids, env)
@@ -5120,12 +5135,7 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     block_ids = graph_info.block_ids
     env = CompileEnvironment.current()
 
-    args = state.ast_args[-1]
-    assert isinstance(args, list)
-    assert all(isinstance(x, ast.AST) for x in args)
-
-    proxy_args = state.proxy_args[-1]
-    assert isinstance(proxy_args, list)
+    args, proxy_args = _loop_values(state)
     has_loop_state = len(args) > 0
 
     loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
@@ -5457,6 +5467,9 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
         offset_expr_fn=lambda i, bs: f"{dim_idx_exprs[i]} * {bs} + jnp.arange({bs})",
     )
 
+    from . import codegen as pallas_codegen
+
+    pallas_codegen.note_staging_loop(state, tensor_to_dma_scratch)
     fori_state = ForiLoopState(
         strategy=strategy,  # pyrefly: ignore[bad-argument-type]
         block_id_to_info=block_id_to_info,

@@ -22,6 +22,9 @@ from typing import cast
 
 import torch
 
+from helion import exc
+from helion._compiler.pallas.plan_tiling import NonePattern
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -96,8 +99,6 @@ def check_carry_lowering(
     instead of reporting a backend failure.  ``store_node`` is the store in
     ``graphs``.
     """
-    from helion import exc
-
     reason = _unsupported_reason(env, row_block_id, store, graphs, store_node)
     if reason is not None:
         raise exc.BackendUnsupported("pallas", f"ordered carry: {reason}")
@@ -391,6 +392,15 @@ def emit_carry_store(
     row_block_id = next((bid for bid in block_ids if bid in fn.carry_tiles), None)
     if row_block_id is None:
         return False
+    if any(isinstance(pat, NonePattern) for pat in patterns):
+        # The layout below has one block id per dim of the tensor, which a
+        # ``None`` is none of: it takes the row and the column tile by their
+        # position in the subscript.
+        raise exc.BackendUnsupported(
+            "pallas",
+            "ordered carry: a new axis (None) in the subscript of a store on "
+            "a jagged row tile",
+        )
     env = CompileEnvironment.current()
     check_carry_lowering(
         env,
@@ -445,6 +455,8 @@ def emit_carry_store(
 
     # Zero the over-read rows so an f(0) != 0 op (e.g. bias add) can't corrupt the
     # carried boundary; astype before reshape (Mosaic won't reshape a bool vector).
+    # By a select in both branches: a multiply by the mask's 0 would turn an
+    # infinity or a NaN of an over-read row into NaN.
     dtype_str = env.backend.dtype_str(tensor.dtype)
     row_mask = state.codegen.mask_var(row_block_id)
     assert row_mask is not None, "carry tile must be a masked jagged tile"
@@ -475,7 +487,8 @@ def emit_carry_store(
         )
     else:
         row_off = state.codegen.offset_var(row_block_id)
-        # TODO(tcombes): assumes contiguous group offsets; a gap folds a stale carry.
+        # TODO(tcombes): assumes contiguous group offsets; a gap folds a stale carry
+        # (KNOWN_GAPS.md, pallas-ordered-carry-needs-contiguous-groups-in-row-order).
         fold_guard = f"(({row_off} == {a_start}) & ({begin} % {S} != 0))"
         save_guard = f"(({row_off} + {block_row} >= {a_end}) & ({end} % {S} != 0))"
         # Group's last row block: S-aligned, within [0, block_row - S]. Read through
@@ -487,7 +500,7 @@ def emit_carry_store(
         promoted = f"jnp.pad({carry_slice}, ((0, {block_row - S}), (0, 0)))"
         state.codegen.add_statement(
             statement_from_string(
-                f"{name}[{idx_str}] = (({{value}}) * {owned}) "
+                f"{name}[{idx_str}] = jnp.where({owned}, {{value}}, 0) "
                 f"+ jnp.where({fold_guard}, {promoted}, 0)",
                 value=value,  # pyrefly: ignore[bad-argument-type]
             )

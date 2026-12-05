@@ -1393,8 +1393,8 @@ def recompute_masked_values(graph: torch.fx.Graph) -> None:
 def defer_pallas_load_masks(graph: torch.fx.Graph) -> None:
     """Defer a Pallas load's eager out-of-bounds mask to a downstream ``_mask_to``.
 
-    Pallas load codegen materializes a tile's out-of-bounds mask multiplicatively
-    in the load's own layout (``ref[idx] * mask``).  When the loaded value is only
+    Pallas load codegen materializes a tile's out-of-bounds mask as a select in
+    the load's own layout (``jnp.where(mask, ref[idx], 0)``).  When the value is only
     *relayouted* (an axis permutation; see ``_RELAYOUT_TARGETS``) and then consumed
     by a dot or reduction, that consumer already inserts a ``_mask_to(x, 0)`` which
     can re-materialize the same mask in the consumer's layout.  The mask is dynamic

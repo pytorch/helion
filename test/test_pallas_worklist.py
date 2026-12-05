@@ -22,6 +22,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.backend_registry import repair_backend_codegen
 from helion._compiler.pallas.compact_worklist import Axis
 from helion._compiler.pallas.compact_worklist import CompactWorklistPlan
 from helion._compiler.pallas.compact_worklist import TensorPolicy
@@ -1884,10 +1885,11 @@ class TestStaticInnerLoopWorklist(unittest.TestCase):
 
     @staticmethod
     def _lhs_load(code):
+        # The first load, of ``lhs``: raw, or selected by its tile's mask.
         (line,) = [
             line.strip()
             for line in code.splitlines()
-            if line.strip().startswith("load = lhs")
+            if line.strip().startswith("load = ") and "lhs" in line
         ]
         return line
 
@@ -1913,7 +1915,7 @@ class TestStaticInnerLoopWorklist(unittest.TestCase):
                 code = self._bound(kernel=kernel).to_triton_code(
                     _worklist_config([32, 256, 128], loop_type=loop_type)
                 )
-                self.assertIn("* mask_", self._lhs_load(code))
+                self.assertIn("jnp.where(mask_", self._lhs_load(code))
 
 
 @skipUnlessPallas("compact worklist numerics need Pallas TPU")
@@ -3434,13 +3436,18 @@ class TestResidentPrepHoistCodegen(unittest.TestCase):
         # cache is zero-filled, so the per-tile masks are still required.  Patch the
         # prep-lowering install to return [] (the shape of every fallback branch) and
         # confirm no prep cache is read and the reduction keeps its jnp.where masks.
+        # The first Pallas render of a process reloads the codegen modules, which
+        # would put the patched function back: complete that reload before the patch,
+        # and check that the render asked the patch.
+        repair_backend_codegen("pallas")
         with patch(
             "helion._compiler.pallas.tracing_ops._prepare_resident_prep_lowerings",
             return_value=[],
-        ):
+        ) as prepare:
             code = _fully_jagged_kernel.bind(self._resident_args()).to_triton_code(
                 _worklist_config([8, 8])
             )
+        self.assertGreater(prepare.call_count, 0)
         self.assertNotIn("_prep[", code)  # no prep cache installed -> none read
         self.assertIn("jnp.where", code)  # per-tile masks preserved
 
