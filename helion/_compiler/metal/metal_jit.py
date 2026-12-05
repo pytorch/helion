@@ -205,6 +205,11 @@ class _MetalKernel:
         #: and MPS stream (``metal_launcher.tile_counters``).
         self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
 
+    @property
+    def fn_globals(self) -> dict[str, object]:
+        """The globals of the generated module that defines the kernel."""
+        return self._fn.__globals__
+
     def capture(
         self,
         grid: tuple[int, ...],

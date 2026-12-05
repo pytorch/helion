@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from typing import TYPE_CHECKING
 from typing import TypeVar
+from typing import cast
 
 import sympy
 import torch
@@ -20,6 +21,9 @@ from . import _decorators
 from .tile_proxy import Tile
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from .._compiler.device_ir import GraphInfo
     from .._compiler.inductor_lowering import CodegenState
 
     _T = TypeVar("_T", bound=object)
@@ -124,7 +128,152 @@ def _host_tensor(debug_name: str) -> torch.Tensor:
 
 @_decorators.codegen(_host_tensor, "common")
 def _(state: CodegenState) -> ast.AST:
-    return expr_from_string("_host_tensor")  # should be unused
+    # Device code has no value for the tensor: a memory operation addresses it
+    # through the host's name, and any other use prints this placeholder, which
+    # nothing defines (``host_tensor_placeholders``).
+    node = state.fx_node
+    assert node is not None
+    # The tracer gives the node the host's expression for the tensor; a graph
+    # built without one (an analysis's or a test's) has the node's name.
+    host_name = cast("str", node.args[0]) if node.args else node.name
+    return expr_from_string(
+        state.codegen.unloaded_host_tensor_placeholder(
+            host_name,
+            unloaded_host_tensor_operation(node, state.codegen.codegen_graphs),
+        )
+    )
+
+
+def unloaded_host_tensor_operation(
+    node: torch.fx.Node, graphs: Sequence[GraphInfo]
+) -> str | None:
+    """A use of the host tensor of ``node``, for the record of its
+    placeholder: the operation of its first use that takes its value, past
+    the copies and joins that device code made of it (``v = y``); where every
+    use addresses the tensor, its first use (for a copy, the copy's first
+    consumer), since a lowering may still print the placeholder there (a
+    dropped prefetch leaves the copy's statement).  None only for a node
+    without uses.  Each operand is judged by its place (``_takes_value``),
+    with every copy and join known first, so that a use that holds the
+    tensor under a later copy's name is judged with it; a value stored into
+    the tensor itself counts.  A copy that leaves a branch or a loop body as
+    its result is used by that branch or loop, where its code is (the
+    graph's kind, of ``graphs``, the graphs that the code is generated
+    from).  "First" is the order of the walk, not of the program: breadth
+    first from ``node``, its own users before those reached through a copy.
+    So `a = y; hl.store(out, [tile], a); hl.atomic_add(out, [tile], y)`
+    names `atomic_add`, and an arm whose copy `a` is also its result names
+    the branch before a store of `b = a`."""
+    aliases = {node}
+    pending = [node]
+    while pending:
+        for user in pending.pop().users:
+            if user.target in (_new_var, _phi) and user not in aliases:
+                aliases.add(user)
+                pending.append(user)
+    uses: list[torch.fx.Node] = []
+    queue = list(node.users)
+    seen: set[torch.fx.Node] = set()
+    while queue:
+        user = queue.pop(0)
+        if user in seen:
+            continue
+        seen.add(user)
+        if user in aliases:
+            queue.extend(user.users)
+        else:
+            uses.append(user)
+    for user in uses:
+        if _takes_value(user, aliases):
+            return _operation_name(user, graphs)
+    if uses:
+        return _operation_name(uses[0], graphs)
+    # Only copies of the tensor, without a consumer.
+    return "assignment" if len(aliases) > 1 else None
+
+
+def _operation_name(user: torch.fx.Node, graphs: Sequence[GraphInfo]) -> str:
+    if user.op == "output":
+        # The graph whose result a copy of the tensor is, by the words of the
+        # error; a graph that `graphs` does not hold, or of another kind, is
+        # named by its result alone.
+        from .._compiler.device_ir import ElseGraphInfo
+        from .._compiler.device_ir import ForLoopGraphInfo
+        from .._compiler.device_ir import HelperFunctionGraphInfo
+        from .._compiler.device_ir import IfGraphInfo
+        from .._compiler.device_ir import WhileConditionGraphInfo
+        from .._compiler.device_ir import WhileLoopGraphInfo
+
+        graph = next((info for info in graphs if info.graph is user.graph), None)
+        if isinstance(graph, (IfGraphInfo, ElseGraphInfo)):
+            return "branch"
+        if isinstance(
+            graph, (ForLoopGraphInfo, WhileConditionGraphInfo, WhileLoopGraphInfo)
+        ):
+            return "inner loop"
+        if isinstance(graph, HelperFunctionGraphInfo):
+            return "device helper"
+        return "result"
+    name = getattr(user.target, "__name__", str(user.target))
+    return _CONTROL_FLOW_OPERATIONS.get(name, name)
+
+
+# The control flow that takes a tensor as an operand of its body or arms, by
+# the words of the error (``HostTensorDirectUsage``).
+_CONTROL_FLOW_OPERATIONS = {
+    "_for_loop": "inner loop",
+    "_for_loop_step": "inner loop",
+    "_while_loop": "inner loop",
+    "_if": "branch",
+}
+
+# Of an operation that allows host tensors: the positions that its lowering
+# prints by the host's name for a tensor (the address), and the positions of
+# its index lists whose rank-0 entries the index printer loads.  A memory
+# operation addresses its first argument and indexes by its second; any other
+# position takes the value (a remote copy's indices too: its lowerings print
+# them into the pointer as they are).
+_HOST_OPERAND_POSITIONS: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
+    "inline_triton": ((1,), ()),
+    "triton_kernel": ((1,), ()),
+    "make_async_remote_copy": ((0, 3), ()),
+    "remote_barrier": ((), ()),
+}
+
+
+def _takes_value(user: torch.fx.Node, aliases: set[torch.fx.Node]) -> bool:
+    """Whether ``user`` takes the value of the tensor that ``aliases`` name in
+    an operand that its lowering prints, rather than addressing it by the
+    host's name (``_HOST_OPERAND_POSITIONS``): a member of a stack tensor
+    at an addressed position addresses it too, and so does a rank-0 entry of
+    an index list, which the index printer loads."""
+    if not getattr(user.target, "_allow_host_tensor", False):
+        return True
+    addressed, indexes = _HOST_OPERAND_POSITIONS.get(
+        getattr(user.target, "__name__", ""), ((0,), (1,))
+    )
+    for position, operand in enumerate(user.args):
+        if position in addressed:
+            continue
+        if position in indexes and isinstance(operand, (list, tuple)):
+            if any(
+                entry in aliases and cast("torch.Tensor", entry.meta["val"]).ndim != 0
+                for entry in operand
+                if isinstance(entry, torch.fx.Node)
+            ):
+                return True
+            continue
+        if _holds(operand, aliases):
+            return True
+    return any(_holds(operand, aliases) for operand in user.kwargs.values())
+
+
+def _holds(operand: object, aliases: set[torch.fx.Node]) -> bool:
+    if isinstance(operand, dict):
+        return any(_holds(item, aliases) for item in operand.values())
+    if isinstance(operand, (list, tuple)):
+        return any(_holds(item, aliases) for item in operand)
+    return isinstance(operand, torch.fx.Node) and operand in aliases
 
 
 @_decorators.api()

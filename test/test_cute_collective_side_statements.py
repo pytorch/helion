@@ -163,6 +163,7 @@ def test_uniform_loads_beside_collective_matmul(compute: str, kernel_name: str) 
         torch.testing.assert_close(side, expected_side)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("compute", ["warp", "tcgen05"])
 @pytest.mark.parametrize("kernel", [_tensor_loaded_before, _row_store])
 def test_per_element_statements_beside_collective_matmul_are_refused(
@@ -181,3 +182,100 @@ def test_per_element_statements_beside_collective_matmul_are_refused(
     ):
         bound = kernel._bind_isolated(args)  # pyrefly: ignore [missing-attribute]
         bound.to_code(_config(compute, [64, 64, 32]))
+
+
+@helion.kernel(**_KERNEL)
+def _index_sum_in_a_branch(
+    a: torch.Tensor, b: torch.Tensor, w: torch.Tensor, side: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty((a.size(0), b.size(1)), dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+        rows = hl.zeros([tile_m], dtype=torch.float32)
+        if w[0] > 0:
+            rows = rows + tile_m.index
+        hl.atomic_add(side, [tile_m.id, tile_n.id], rows)
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def _index_sum_in_a_loop(
+    a: torch.Tensor, b: torch.Tensor, w: torch.Tensor, side: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty((a.size(0), b.size(1)), dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+        rows = hl.zeros([tile_m], dtype=torch.float32)
+        for _step in hl.grid(3):
+            rows = rows + tile_m.index
+        hl.atomic_add(side, [tile_m.id, tile_n.id], rows)
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def _unread_index_sum(
+    a: torch.Tensor, b: torch.Tensor, w: torch.Tensor, side: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty((a.size(0), b.size(1)), dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+        rows = hl.zeros([tile_m], dtype=torch.float32)
+        if w[0] > 0:
+            rows = rows + tile_m.index
+        side[tile_m.id, tile_n.id] = w[1] * w[2] + 1.0
+    return out
+
+
+def _carried_side_args() -> tuple[torch.Tensor, ...]:
+    return (
+        torch.empty((256, 512), dtype=torch.float16),
+        torch.empty((512, 256), dtype=torch.float16),
+        torch.empty((16,), dtype=torch.float32),
+        torch.empty((256, 256), dtype=torch.float32),
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("compute", ["warp", "tcgen05"])
+@pytest.mark.parametrize("kernel", [_index_sum_in_a_branch, _index_sum_in_a_loop])
+def test_a_carried_per_element_value_beside_collective_matmul_is_refused(
+    compute: str, kernel: object
+) -> None:
+    # The branch or loop binds the sum of the tile's coordinates under a
+    # name that nothing reads; the rename gives it the name the atomic
+    # reads.  Its statement is no dead leftover of the generic lowering.
+    with (
+        mock_cuda_unavailable(),
+        cpu_target(),
+        pytest.raises(exc.BackendUnsupported, match="beside a collective matmul"),
+    ):
+        bound = kernel._bind_isolated(  # pyrefly: ignore [missing-attribute]
+            _carried_side_args()
+        )
+        bound.to_code(_config(compute, [64, 64, 32]))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("compute", ["warp", "tcgen05"])
+def test_an_unread_carried_value_beside_collective_matmul_is_dropped(
+    compute: str,
+) -> None:
+    # Nothing but the branch's own snapshots reads the sum: it goes, with
+    # the coordinate it read, and the kernel compiles.
+    with mock_cuda_unavailable(), cpu_target():
+        bound = _unread_index_sum._bind_isolated(  # pyrefly: ignore [missing-attribute]
+            _carried_side_args()
+        )
+        code = bound.to_code(_config(compute, [64, 64, 32]))
+    kernel = code[code.index("@cute.kernel") :]
+    assert "cute.gemm(" in kernel
+    assert "indices_0" not in kernel

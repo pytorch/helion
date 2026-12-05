@@ -179,6 +179,11 @@ def _host_tensor_stride(
     env = CompileEnvironment.current()
 
     def symbolic(value: int | torch.SymInt, axis: int) -> int | torch.SymInt:
+        known = env.known_stride(tensor, axis)
+        if known is not None:
+            # A stride that every call has stays the literal that type
+            # propagation gave it (``stride_type``).
+            return known
         stride_origin = TensorStrideOrigin(origin, axis)
         result = (
             env.input_symint(
@@ -1217,6 +1222,12 @@ class RolledReductionInfo(NamedTuple):
     original_graph_id: int
     used_rdim: bool
     can_be_rolled_by_caller: bool
+
+
+# Tensor methods that read the layout of the object they are called on, and
+# whose answer for a copy that the tracer makes of a strided view is another
+# than the view's.
+_LAYOUT_READS = frozenset({"stride", "is_contiguous"})
 
 
 # Why a dim older versions rolled, and no loop computes, keeps its saved slot.
@@ -2712,9 +2723,22 @@ class WalkDeviceAST(NodeVisitor):
             subgraph_walker = WalkDeviceAST(self.device_ir)
             subgraph_walker.scope.update(self._static_scope())
             subgraph_walker.scope_origins.update(self.scope_origins)
-            subgraph_walker.scope.update(
-                inputs.replace_graph_args(args, copy_tensors=copy_tensor_args)
-            )
+            scope = inputs.replace_graph_args(args, copy_tensors=copy_tensor_args)
+            if copy_tensor_args:
+                # A body or an arm reads its inputs through copies.  A name
+                # that the kernel's source binds at most once is not bound
+                # again in the body: its copy holds the object that the name
+                # holds outside, on every trip and in either arm.
+                host_function = HostFunction.current()
+                named_copies = host_function.compiler_state.named_copies
+                for name, value in scope.items():
+                    if (
+                        isinstance(value, torch.Tensor)
+                        and value is not inputs.values[name]
+                        and host_function.binding_counts[name] <= 1
+                    ):
+                        named_copies[value.untyped_storage()] = value
+            subgraph_walker.scope.update(scope)
             result, outputs_holder = build_fn(subgraph_walker)
             return result
 
@@ -3532,7 +3556,20 @@ class WalkDeviceAST(NodeVisitor):
                 and info.origin.is_host()
             ):
                 return info.tree_map(lambda item: item.proxy())
-        return self.visit(node)
+        return self._named_tensor(self.visit(node))
+
+    def _named_tensor(self, value: object) -> object:
+        """The tensor that ``value`` names, else ``value``.
+
+        ``w = y`` binds ``w`` to an SSA copy of ``y`` (``_new_var``): another
+        object, with a dense layout of its own.  What Python decides from the
+        object while the kernel is traced (``w is y``, ``w.stride(0)``) is
+        asked of the tensor that the copy names, where the source binds
+        ``w`` once and ``y`` at most once (``CompilerState.named_tensor``).
+        """
+        if isinstance(value, torch.Tensor) and not isinstance(value, Tile):
+            return HostFunction.current().compiler_state.named_tensor(value)
+        return value
 
     def _host_collection_length(self, node: ast.AST) -> int | torch.SymInt | None:
         if not isinstance(node, ast.Name) or node.id in self.scope:
@@ -3764,6 +3801,17 @@ class WalkDeviceAST(NodeVisitor):
                 and not isinstance(value, Tile)
             ):
                 value = _new_var(value)
+                host_function = HostFunction.current()
+                bindings = host_function.binding_counts
+                if (
+                    isinstance(value, torch.Tensor)
+                    and bindings[target.id] == 1
+                    and bindings[node.value.id] <= 1
+                ):
+                    # The one binding of ``target``, to a name with no
+                    # second binding: the name holds what the value holds.
+                    state = host_function.compiler_state
+                    state.named_copies[value.untyped_storage()] = value
             self._assign(target, value, self._value_origin(node.value))
             return None
         if isinstance(target, ast.Tuple):
@@ -4070,18 +4118,50 @@ class WalkDeviceAST(NodeVisitor):
                 and not isinstance(func_type_info, TensorAttributeType)
                 and not is_api_func(func)
             )
-        if (
-            isinstance(func_type_info, TensorAttributeType)
-            and func_type_info.attr() == "stride"
-            and not CompileEnvironment.current().settings.static_shapes
+        if args and (
+            func is id
+            or any(func is getattr(torch.Tensor, name) for name in _LAYOUT_READS)
+            or (
+                func is getattr
+                and len(args) > 1
+                and isinstance(args[1], str)
+                and args[1] in _LAYOUT_READS
+            )
         ):
-            tensor = cast("torch.Tensor", cast("BuiltinMethodType", func).__self__)
-            origin = HostFunction.current().tensor_to_origin.get(tensor)
-            source = CompileEnvironment.current().tensor_stride_input_source(tensor)
-            if origin is not None and origin.is_host():
-                # Re-evaluate the actual receiver and dimension. The raw fake
-                # stride can be a size expression or lack a host symbol origin.
-                func = functools.partial(_host_tensor_stride, tensor, origin, source)
+            # ``id(w)``, ``torch.Tensor.stride(w, 0)`` and
+            # ``getattr(w, "stride")`` read what ``w is y`` and ``w.stride``
+            # read: the tensor that ``w`` names.
+            args[0] = self._named_tensor(args[0])
+        if not CompileEnvironment.current().settings.static_shapes:
+            # ``x.stride(0)`` and the class's method, ``torch.Tensor.stride(x,
+            # 0)``, whose receiver is its first argument.
+            tensor = None
+            stride_args = args
+            if (
+                isinstance(func_type_info, TensorAttributeType)
+                and func_type_info.attr() == "stride"
+            ):
+                tensor = cast("torch.Tensor", cast("BuiltinMethodType", func).__self__)
+            elif (
+                func is torch.Tensor.stride
+                and args
+                and isinstance(args[0], torch.Tensor)
+            ):
+                tensor, stride_args = args[0], args[1:]
+            if tensor is not None:
+                origin = HostFunction.current().tensor_to_origin.get(tensor)
+                source = CompileEnvironment.current().tensor_stride_input_source(tensor)
+                if origin is not None and origin.is_host():
+                    # Re-evaluate the actual receiver and dimension. The raw
+                    # fake stride can be a size expression or lack a host
+                    # symbol origin.
+                    func = functools.partial(
+                        _host_tensor_stride, tensor, origin, source
+                    )
+                    args = stride_args
+                    # A tensor's method in either spelling: it reads no
+                    # fragment that the call's arguments could hold.
+                    opaque_call = False
 
         if "origin" in kwargs and is_api_func(func):
             bind_compiler_api_call(func, args, kwargs)
@@ -4157,6 +4237,8 @@ class WalkDeviceAST(NodeVisitor):
             )
         ):
             return functools.partial(replacement, value)
+        if node.attr in _LAYOUT_READS:
+            value = self._named_tensor(value)
         return getattr(value, node.attr)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:

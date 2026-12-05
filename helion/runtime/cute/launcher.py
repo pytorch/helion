@@ -73,6 +73,8 @@ from ..._compiler.cute.tcgen05_constants import (
 )
 from ..._compiler.cute.tcgen05_constants import Tcgen05GroupedRuntimeTileField
 from ..._compiler.cute.tensormap_fetch_window import fetch_window_elements
+from ..._compiler.host_tensor_placeholders import module_globals
+from ..._compiler.host_tensor_placeholders import raise_unloaded_host_tensor
 from ..triton.launcher import get_num_sm
 from .arg_signature import ArgSignature
 from .arg_signature import FastpathTensorGuard
@@ -5349,9 +5351,15 @@ def default_cute_launcher(
     if fastpath.__class__ is _CuteFastRelaunch:
         hit, result = fastpath.try_launch_raw(args, grid, kwargs)
     if not hit:
-        result = _default_cute_launcher_normalized(
-            cute_kernel, grid, args, kwargs, dict(kwargs)
-        )
+        try:
+            result = _default_cute_launcher_normalized(
+                cute_kernel, grid, args, kwargs, dict(kwargs)
+            )
+        except Exception as error:
+            # The CuTe DSL traces the kernel here: a use of an unloaded host
+            # tensor that it compiles fails on the placeholder naming it.
+            raise_unloaded_host_tensor(error, lambda: module_globals(cute_kernel))
+            raise
     if pending is not None:
         pending.finish()
     return result

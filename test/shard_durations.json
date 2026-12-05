@@ -590,6 +590,7 @@
  "test/test_triton_selection.py": 0.1,
  "test/test_triton_topk_correctness.py": 62.6,
  "test/test_type_propagation.py": 0.8,
+ "test/test_unloaded_host_tensors.py": 6.4,
  "test/test_unroll_tuples.py": 18.0,
  "test/test_var_mean.py": 36.7,
  "test/test_views.py": 25.5,

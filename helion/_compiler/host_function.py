@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import contextlib
 import dataclasses
+import functools
 import math
 import struct
 import sys
@@ -195,6 +197,34 @@ def _portable_default_expr(value: object, host: HostFunction) -> ast.expr | None
     return None
 
 
+def _binding_counts(args: ast.arguments, body: list[ast.stmt]) -> Counter[str]:
+    """How often the kernel's source binds each name: a parameter, a target
+    of an assignment, an augmented assignment, a loop, a ``with``, a walrus
+    or a comprehension, a nested function or class and its parameters, an
+    import, ``except ... as``, a ``match`` capture.  Nested scopes count
+    for the one name, and ``global`` or ``nonlocal`` as two."""
+    counts: Counter[str] = Counter()
+    for root in (args, *body):
+        for node in ast.walk(root):
+            if isinstance(node, ast.arg):
+                counts[node.arg] += 1
+            elif isinstance(node, ast.Name):
+                counts[node.id] += isinstance(node.ctx, (ast.Store, ast.Del))
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                counts[node.name] += 1
+            elif isinstance(node, ast.alias):
+                counts[(node.asname or node.name).partition(".")[0]] += 1
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                counts.update(dict.fromkeys(node.names, 2))
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                counts[node.name or ""] += 1
+            elif isinstance(node, ast.MatchMapping):
+                counts[node.rest or ""] += 1
+    return counts
+
+
 class SymbolOrigin(NamedTuple):
     origin: Origin
     fake_value: torch.Tensor | None = None
@@ -245,6 +275,13 @@ class CompilerState:
     ambiguous_ssa_inputs: set[torch.UntypedStorage] = dataclasses.field(
         default_factory=set
     )
+    # The copies of ``w = y`` whose name the kernel's source binds once, to a
+    # name that it binds at most once: such a name holds what ``y`` holds.
+    # And the copies that a loop's body or a branch's arm reads its inputs
+    # through, for names with at most one binding.
+    named_copies: dict[torch.UntypedStorage, torch.Tensor] = dataclasses.field(
+        default_factory=dict
+    )
     # get_remote_tensors views -> (local storage, owner rank), None if unmapped.
     peer_views: dict[torch.UntypedStorage, tuple[torch.UntypedStorage, int] | None] = (
         dataclasses.field(default_factory=dict)
@@ -287,6 +324,27 @@ class CompilerState:
         self.ssa_inputs[copy.untyped_storage()] = inputs
         if self.ssa_source(copy) is None:
             self.ambiguous_ssa_inputs.update(t.untyped_storage() for t in inputs)
+
+    def named_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
+        """The object that ``tensor`` is in the kernel's Python: what a
+        copy in ``named_copies`` was made from, else ``tensor`` itself.
+
+        Only those copies are followed.  The kernel's source binds their
+        name once, so the name holds one object wherever it is in scope,
+        and binds the name it was assigned from at most once, so no loop,
+        branch or join gives either name another object.  The copy that a
+        loop's body or a branch's arm gets of such a name is followed for
+        the same reason: the body cannot bind the name again.  A join, a
+        loop's result and a copy of a name with a second binding are
+        themselves.
+
+        The copies are followed object by object, where ``ssa_source``
+        follows storages for the allocation that a read reaches: a view of a
+        copy shares the copy's storage and is another object.
+        """
+        while self.named_copies.get(storage := tensor.untyped_storage()) is tensor:
+            (tensor,) = self.ssa_inputs[storage]
+        return tensor
 
 
 class HostFunction:
@@ -354,6 +412,13 @@ class HostFunction:
     @body.setter
     def body(self, value: list[ast.stmt]) -> None:
         self.definition.body = value
+        self.__dict__.pop("binding_counts", None)
+
+    @functools.cached_property
+    def binding_counts(self) -> Counter[str]:
+        """How often the kernel's source binds each name, counted once for
+        the body that the device code is lowered from."""
+        return _binding_counts(self.args, self.body)
 
     @property
     def params(self) -> inspect.BoundArguments:

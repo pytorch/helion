@@ -1464,21 +1464,26 @@ class TensorAttributeType(TypeInfo):
 
                 def stride_type(value: int | torch.SymInt, dim: int) -> TypeInfo:
                     stride_origin = TensorStrideOrigin(self.tensor.origin, dim)
-                    if not CompileEnvironment.current().settings.static_shapes:
+                    env = CompileEnvironment.current()
+                    if not env.settings.static_shapes:
+                        known = env.known_stride(self.tensor.fake_value, dim)
+                        if known is not None:
+                            # Every call has this stride (the wrapper
+                            # allocates the layout, or the stride is
+                            # specialized): a literal, as with static shapes.
+                            return TypeInfo.from_example(known, stride_origin)
                         try:
                             source = stride_origin.to_source()
                         except NotImplementedError:
                             # Host-created layouts can also vary between
                             # calls. Their stride is replayed by the host,
                             # rather than extracted from a kernel argument.
-                            value = CompileEnvironment.current().cached_create_unbacked_symint(
+                            value = env.cached_create_unbacked_symint(
                                 ("host_tensor_stride", id(self.tensor.fake_value), dim),
-                                CompileEnvironment.current().size_hint(value),
+                                env.size_hint(value),
                             )
                         else:
-                            value = CompileEnvironment.current().input_symint(
-                                value, source
-                            )
+                            value = env.input_symint(value, source)
                     return TypeInfo.from_example(value, stride_origin)
 
                 if literal_args or literal_kwargs:
@@ -1915,6 +1920,32 @@ class CallableType(LiteralType):
             and origin.is_device()
         ):
             raise exc.UnsupportedSplitOperation(op="torch.tensor_split")
+        if (
+            self.value is torch.Tensor.stride
+            and args
+            and isinstance(args[0], TensorType)
+        ):
+            # ``torch.Tensor.stride(x, 0)`` is ``x.stride(0)``: without static
+            # shapes a symbol of the layout that a call has, or the literal
+            # that every call has, where the fake tensor's stride is that of
+            # the layout the kernel was bound with.
+            tensor = args[0]
+            return tensor.propagate_attribute(
+                "stride", AttributeOrigin(tensor.origin, "stride")
+            ).propagate_call(args[1:], kwargs, origin)
+        if (
+            self.value is getattr
+            and len(args) == 2
+            and not kwargs
+            and isinstance(args[0], TensorType)
+            and isinstance(args[1], LiteralType)
+            and args[1].value == "stride"
+        ):
+            # ``getattr(x, "stride")`` is ``x.stride``.
+            tensor = args[0]
+            return tensor.propagate_attribute(
+                "stride", AttributeOrigin(tensor.origin, "stride")
+            )
         if is_api_func(fn := self.value):
             if fn._is_device_only and origin.is_host():
                 raise exc.DeviceAPIOnHost(fn.__qualname__)
