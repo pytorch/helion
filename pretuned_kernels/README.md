@@ -205,6 +205,16 @@ Helion's default lowering, which that program does not match and which runs
 slowly. Correctness is checked against the exact result, at sampled rows, within
 the BF16 bound.
 
+Both entries also have a dynamic-M variant (`int4_int8_gemm_cute_dynamic`,
+`int4_int8_gate_up_cute_dynamic`): the same kernel with M a runtime size
+(`static_shapes=False`; every other size and every stride specialized), whose
+compiled kernel serves every M of an alignment class. At group size 256 each
+weight shape has four ranges of M, each with a config
+(`_m_ranges_<kernel>_cuda_sm120.py`), measured on an RTX 5080; an unlisted
+weight takes the ranges of the nearest listed one, and smaller group sizes take
+Helion's default config. `python <entry>.py --dynamic` benchmarks it at M = 5 to
+4096 beside the static-M kernel (`helion_static`) and the baselines.
+
 `bf16_kv_prefill_attention_cute` is the prefill attention of a BF16 KV cache
 in the batched-sequence layout (ExecuTorch's off-graph KV cache) for RTX
 50-series GPUs (sm120): a chunk of one sequence attends the keys of its
