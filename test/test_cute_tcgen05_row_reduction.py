@@ -416,7 +416,9 @@ def test_the_aligned_n_tile_takes_only_partials_of_its_physical_tiles() -> None:
         )
     code = owned.to_code(pair)
     (store,) = (line for line in code.splitlines() if "part.layout.stride[1]" in line)
-    assert "// cutlass.Int32(192)) * cutlass.Int32(part.layout.stride[1])" in store
+    # (the stride is cast to the index dtype, Int64 under HELION_INDEX_DTYPE=int64)
+    stride = f"{owned.env.index_type()}(part.layout.stride[1])"
+    assert f"// cutlass.Int32(192)) * {stride}" in store
     # (the launch sizes ``part`` from the same projected block size)
     assert re.search(r"^_BLOCK_SIZE_\d+ = 192$", code, re.MULTILINE)
 
