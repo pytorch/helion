@@ -6,9 +6,10 @@ At one concrete instance (sizes at their hints or at a runtime call's values,
 block sizes from a config) it evaluates each memory access's own FX index
 graph for every task, giving the BYTES the task touches: element
 ``(storage_offset + sum(index * stride)) * itemsize`` covers ``itemsize``
-bytes, with the layouts of the tensors the call passes.  Loops start at their
-begin; explicit masks built from indices are evaluated.  It then checks the
-compiler against that truth:
+bytes, with the layouts of the tensors the call passes, in the storage the
+call gives them (arguments that share one are one buffer, whatever the
+compiler's allocations).  Loops start at their begin; explicit masks built
+from indices are evaluated.  It then checks the compiler against that truth:
 
 - ``unsound``: a relation (a consumer task's ``items_by_key``, a producer
   task's ``keys_by_item``) misses a task whose bytes overlap;
@@ -26,10 +27,14 @@ Guards are not evaluated: an access's bytes are those it touches when it
 runs, the contract of regions and relations.  The ordering check is the
 transitive closure, in root order, of every relation and explicit
 ``hl.barrier()`` phase (implicit dependency stages are one persistent
-schedule, not barriers).  A failed relation is a root barrier (all to all); a
-nested site's task acts for its root task (coarser: the relation check sees
-nested sites exactly).  It assumes the scheduler's contract that a task waits
-and publishes on every execution.
+schedule, not barriers).  A failed relation is a root barrier (all to all);
+earlier hops act for whole root tasks, the last one only from a wait at or
+before the later access (the relation check sees nested sites exactly).  It
+assumes the scheduler's contract that a task waits and publishes on every
+execution: a guarded write kills the writes it covers like any other, which
+holds because a task whose writes supersede another root's keeps its waits
+ahead of its guard and publishes whether or not the guard holds
+(test_a_killing_guarded_task_waits_before_its_guard).
 
 A relation that equals the truth is ``exact``, else a ``superset``; a failed
 one (``incidence`` None) is listed with its reason.  What the oracle cannot
@@ -174,7 +179,9 @@ class _Runtime:
     # The call differs from the binding's example: a view of an input the
     # kernel takes on the host has no runtime layout the oracle can derive.
     differs: bool
-    input_storages: frozenset[object]
+    # Per input's fake storage, its arguments' call storages (``_cdata``) and
+    # their element offsets in it less their fakes'.
+    input_storages: dict[object, set[tuple[int, int]]]
 
 
 def instance_values(
@@ -201,18 +208,23 @@ def instance_values(
         except TypeError:
             continue
     by_fake: dict[int, torch.Tensor] = {}
-    storages = set()
+    storages: dict[object, set[tuple[int, int]]] = {}
     for fake, arg in zip(bound.fake_args, runtime_args or args, strict=False):
         if not isinstance(arg, torch.Tensor) or not isinstance(fake, torch.Tensor):
             continue
         by_fake[id(fake)] = arg
-        storages.add(fake.untyped_storage())
+        storages.setdefault(fake.untyped_storage(), set()).add(
+            (
+                arg.untyped_storage()._cdata,
+                arg.storage_offset() - integer(fake.storage_offset(), hints),
+            )
+        )
         for fake_size, size in zip(fake.size(), arg.size(), strict=True):
             if isinstance(fake_size, torch.SymInt):
                 expression = fake_size._sympy_()
                 if expression.is_Symbol:
                     hints[expression] = int(size)
-    return hints, _Runtime(by_fake, runtime_args is not None, frozenset(storages))
+    return hints, _Runtime(by_fake, runtime_args is not None, storages)
 
 
 def integer(value: object, hints: dict[sympy.Symbol, int]) -> int:
@@ -795,12 +807,15 @@ def access_layout(
             tensor.storage_offset(),
             itemsize,
         )
-    if runtime.differs and fake.untyped_storage() in runtime.input_storages:
+    shifts = {
+        shift for _, shift in runtime.input_storages.get(fake.untyped_storage(), ())
+    }
+    if shifts and (runtime.differs or len(shifts) > 1):
         raise Skip("a view of an input whose call layout differs")
     return Layout(
         tuple(integer(v, hints) for v in fake.size()),
         tuple(integer(v, hints) for v in fake.stride()),
-        integer(fake.storage_offset(), hints),
+        integer(fake.storage_offset(), hints) + next(iter(shifts), 0),
         itemsize,
     )
 
@@ -1129,6 +1144,26 @@ class _Oracle:
     def name(self, access: td.TileAccess) -> str:
         return f"{access.tensor_name} {access.kind} (root {access.root}, access {access.access_id})"
 
+    def storage(self, access: td.TileAccess) -> object:
+        """What the access's bytes are offsets in at the call: its argument's
+        storage (arguments the compiler keeps apart may share one), else its
+        allocation."""
+        fake = _accessed_tensor_fake(_access_node(access))
+        fake = (
+            None
+            if fake is None
+            else HostFunction.current().compiler_state.ssa_source(fake)
+        )
+        calls = {
+            storage
+            for storage, _ in self.runtime.input_storages.get(
+                None if fake is None else fake.untyped_storage(), ()
+            )
+        }
+        if len(calls) > 1:
+            raise Skip("a view of inputs in different storages")
+        return ("input", *calls) if calls else access.allocation_id
+
     def attempt(self, what: str, run: Callable[[], None]) -> None:
         try:
             run()
@@ -1159,21 +1194,28 @@ class _Oracle:
     def sites(self, access: td.TileAccess) -> tuple[int | None, ...]:
         return self.graph.site_ids_by_access[access.access_id] or (None,)
 
-    def root_bytes(self, access: td.TileAccess) -> tuple[list[np.ndarray], bool]:
-        """Per task of the access's root, its bytes over every site."""
+    def site_root_bytes(
+        self, access: td.TileAccess, site_id: int | None
+    ) -> list[np.ndarray]:
+        """Per task of the access's root, its bytes at one site."""
         root = Points.of(self.domain(access, None), self.hints)
+        footprints = self.footprints(access, site_id)
         parts: list[list[np.ndarray]] = [[] for _ in range(root.count)]
-        exact = True
-        for site_id in self.sites(access):
-            footprints = self.footprints(access, site_id)
-            exact &= footprints.exact
-            for task, values in zip(
-                footprints.points.index_in(root), footprints.bytes, strict=True
-            ):
-                parts[task].append(values)
+        for task, values in zip(
+            footprints.points.index_in(root), footprints.bytes, strict=True
+        ):
+            parts[task].append(values)
         return [
             np.unique(np.concatenate(p)) if p else np.zeros(0, np.int64) for p in parts
-        ], exact
+        ]
+
+    def root_bytes(self, access: td.TileAccess) -> tuple[list[np.ndarray], bool]:
+        """Per task of the access's root, its bytes over every site."""
+        sites = self.sites(access)
+        per_site = [self.site_root_bytes(access, site_id) for site_id in sites]
+        return [
+            np.unique(np.concatenate(task)) for task in zip(*per_site, strict=True)
+        ], all(self.footprints(access, site_id).exact for site_id in sites)
 
     def check_relation(self, relation: td.TileDependencyRelation) -> None:
         dependency = next(
@@ -1383,23 +1425,37 @@ class _Oracle:
                     )
                 )
 
+    def position(self, site_id: int | None) -> int:
+        """A site's place in its root task's program order: execution sites
+        are numbered in pre-order, and root-level ones come first."""
+        if site_id is None or self.graph.execution_sites[site_id].is_root:
+            return -1
+        return site_id
+
     def check_order(
         self, relations: tuple[td.TileDependencyRelation, ...], phases: tuple[int, ...]
     ) -> None:
         """Tasks of different roots touching common bytes, one writing, are
-        ordered by a chain of relations (or explicit phases)."""
+        ordered by a chain of relations (or explicit phases) whose last wait in
+        the later task sits at or before the later access."""
         roots = [Points.of(domain, self.hints) for domain in self.root_domains]
         if any(points.count > _MAX_ORDER_TASKS for points in roots):
             self.report.unchecked.append("order: a root of too many tasks")
             return
-        direct: dict[tuple[int, int], np.ndarray] = {}
+        # (producer root, consumer root) -> consumer position -> task pairs.
+        direct: dict[tuple[int, int], dict[int, np.ndarray]] = {}
 
-        def edge(first: int, second: int) -> np.ndarray:
+        def edge(first: int, second: int, position: int) -> np.ndarray:
             shape = (roots[first].count, roots[second].count)
-            return direct.setdefault((first, second), np.zeros(shape, bool))
+            by_position = direct.setdefault((first, second), {})
+            return by_position.setdefault(position, np.zeros(shape, bool))
 
         for relation in relations:
-            pairs = edge(relation.producer_root, relation.consumer_root)
+            pairs = edge(
+                relation.producer_root,
+                relation.consumer_root,
+                self.position(relation.consumer_site_id),
+            )
             if relation.incidence is None:
                 pairs[:] = True
                 continue
@@ -1433,26 +1489,41 @@ class _Oracle:
         for first in range(len(roots)):
             for second in range(first + 1, len(roots)):
                 if phases[first] != phases[second]:
-                    edge(first, second)[:] = True
+                    edge(first, second, -1)[:] = True
+
+        def closure(first: int, second: int, limit: int | None) -> np.ndarray:
+            # Float products (BLAS) count paths exactly enough to be > 0.
+            total = np.zeros((roots[first].count, roots[second].count), np.float32)
+            for middle in range(first, second):
+                for position, pairs in direct.get((middle, second), {}).items():
+                    if limit is None or position <= limit:
+                        total += reach[first, middle].astype(np.float32) @ pairs
+            return total > 0
+
+        # Earlier hops at root-task granularity; the last one is checked per
+        # access position (check_pair).
         reach: dict[tuple[int, int], np.ndarray] = {}
         for first in range(len(roots)):
             reach[first, first] = np.eye(roots[first].count, dtype=bool)
             for second in range(first + 1, len(roots)):
-                # Float products (BLAS) count paths exactly enough to be > 0.
-                total = np.zeros((roots[first].count, roots[second].count), np.float32)
-                for middle in range(first, second):
-                    if (middle, second) in direct:
-                        total += reach[first, middle].astype(np.float32) @ direct[
-                            middle, second
-                        ].astype(np.float32)
-                reach[first, second] = total > 0
+                reach[first, second] = closure(first, second, None)
         accesses = self.graph.accesses
+        storages: dict[int, object] = {}
+        for access in accesses:
+            self.attempt(
+                f"storage of {self.name(access)}",
+                lambda access=access: storages.__setitem__(
+                    access.access_id, self.storage(access)
+                ),
+            )
         for earlier in accesses:
             for later in accesses:
+                storage = storages.get(earlier.access_id)
                 if (
                     earlier.root >= later.root
-                    or earlier.allocation_id != later.allocation_id
-                    or earlier.allocation_id < 0
+                    or storage is None
+                    or storage != storages.get(later.access_id)
+                    or (isinstance(storage, int) and storage < 0)
                     or "store" not in (earlier.kind, later.kind)
                     # A hint load waits for earlier writes; later writes need not wait.
                     or (earlier.kind == "load" and earlier.hint)
@@ -1461,20 +1532,26 @@ class _Oracle:
                 self.attempt(
                     f"order {self.name(earlier)} / {self.name(later)}",
                     lambda first=earlier, second=later: self.check_pair(
-                        first, second, reach[first.root, second.root]
+                        first, second, closure
                     ),
                 )
 
     def check_pair(
-        self, earlier: td.TileAccess, later: td.TileAccess, reach: np.ndarray
+        self,
+        earlier: td.TileAccess,
+        later: td.TileAccess,
+        closure: Callable[[int, int, int | None], np.ndarray],
     ) -> None:
-        truth = overlap_matrix(self.root_bytes(earlier)[0], self.root_bytes(later)[0])
+        produced = self.root_bytes(earlier)[0]
         self.report.ordered += 1
-        if missing := int((truth & ~reach).sum()):
-            self.report.findings.append(
-                Finding(
-                    "unordered",
-                    f"{self.name(earlier)} -> {self.name(later)}: {missing} "
-                    "overlapping task pairs with no chain of relations",
+        for site_id in self.sites(later):
+            truth = overlap_matrix(produced, self.site_root_bytes(later, site_id))
+            reach = closure(earlier.root, later.root, self.position(site_id))
+            if missing := int((truth & ~reach).sum()):
+                self.report.findings.append(
+                    Finding(
+                        "unordered",
+                        f"{self.name(earlier)} -> {self.name(later)}: {missing} "
+                        "overlapping task pairs with no chain of relations",
+                    )
                 )
-            )
