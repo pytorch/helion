@@ -28,8 +28,10 @@ loops, branches, carries, views and matmuls), since CuTe lowers by the same
 model.  The rest is Metal's: a tile is any
 non-reduction block whatever its block size (so a refusal does not depend on
 the config), ``torch.zeros``-style factories are the same everywhere as
-``hl.full`` is, a subscript keeps a dim only for a tile, a ``:`` or ``None``,
-and the checks and messages are this module's own.
+``hl.full`` is, a literal-length iota's dim is held by the reduction block
+of its extent (the ``:`` dim's index it lowers to), a subscript keeps a dim
+only for a tile, a ``:`` or ``None``, and the checks and messages are this
+module's own.
 """
 
 from __future__ import annotations
@@ -97,6 +99,18 @@ _FACTORY_TARGETS = frozenset(
     }
 )
 
+# The iotas.  Unlike a factory's, an iota's value varies along its dim, and
+# Metal holds a literal-length iota's dim on the reduction block of its extent
+# (``free_arange._reduction_dim_index``), as a ``:`` slice's.
+_IOTA_TARGETS = frozenset(
+    {
+        torch.ops.prims.iota.default,
+        torch.ops.aten.arange.default,
+        torch.ops.aten.arange.start,
+        torch.ops.aten.arange.start_step,
+    }
+)
+
 # What holds a dim, for messages and hints: a tile, a ``:`` slice's
 # reduction block, or a literal dim held by the reduction block of its extent.
 TILE = "tile"
@@ -142,6 +156,9 @@ class _MetalLiteralDims(LiteralDimAnalysis):
         if node.op == "call_function" and node.target in _FACTORY_TARGETS:
             value = self.value(node)
             return None if value is None else self.default(value, FREE)
+        if node.op == "call_function" and node.target in _IOTA_TARGETS:
+            value = self.value(node)
+            return None if value is None else self.default(value, SIZE)
         return super().compute(info, node)
 
     def kind(self, node: Node, dim: int, holder: Holder) -> str:
