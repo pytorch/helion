@@ -13,7 +13,9 @@ without a device.  The GPU tests (SM120, and SM100, where the kernels bind as fo
 has no SM120-only instruction, compiles for the device) compare the plan with an fp32 reference over the decoded
 cache and with eager Helion, and run one compiled kernel at several positions; the cache rows that hold no key, and
 the memory past each cache tensor, decode to NaN, so a read outside the visible keys (the sweep's last block past
-the query) shows in the output.  The gated epilogue's codes and scales must be bit-identical to the source's gate
+the query) shows in the output; with every row no query sees poisoned too (a ring's slots outside every window), the
+outputs are those of the clean cache bit for bit, and a key the last block clamps onto a visible row whose V decodes
+to inf adds nothing (no 0 * inf = NaN).  The gated epilogue's codes and scales must be bit-identical to the source's gate
 (Triton's ``tl.sigmoid``) and quantizer applied to the plan's bf16 output, NaN gates included, and agree with the
 gated source run eagerly.
 """
@@ -868,3 +870,133 @@ class TestNvfp4AttentionSm120(TestCase):
             ),
             1e-2,
         )
+
+    def _visible_keys(self, args: list[object]) -> tuple[int, int]:
+        """The keys some query row of ``args`` sees: one interval, as consecutive rows' ranges overlap."""
+        q, kq, pos, window = args[0], args[1], args[7], args[8]
+        assert isinstance(q, torch.Tensor) and isinstance(kq, torch.Tensor)
+        assert isinstance(pos, torch.Tensor) and isinstance(window, int)
+        lq, lk = q.shape[1], kq.shape[1]
+        kv_len, q_offset = (int(v) for v in pos.tolist())
+        if window == 0:
+            return 0, min(q_offset + lq - 1, min(kv_len, lk) - 1)
+        return max(q_offset - window + 1, kv_len - lk, 0), min(
+            q_offset + lq - 1, kv_len - 1
+        )
+
+    def _poisoned_unseen(self, args: list[object]) -> list[object]:
+        """A copy of ``args`` whose cache slots no query row sees (slots no key was written to, and a ring's slots
+        outside every row's window), and the memory past each cache tensor, decode to NaN (K: E4M3 NaN block
+        scales, inf row scales) or inf (V: E2M1 -6 codes, block scales 1, inf row scales)."""
+        lo, hi = self._visible_keys(args)
+        kq, window = args[1], args[8]
+        assert isinstance(kq, torch.Tensor) and isinstance(window, int)
+        lk = kq.shape[1]
+        seen = torch.zeros(lk, dtype=torch.bool, device=kq.device)
+        keys = torch.arange(lo, hi + 1, device=kq.device)
+        seen[keys % lk if window else keys] = True
+        poisoned = list(args)
+        inf = float("inf")
+        for index, poison in zip(
+            range(1, 7), (0xFF, 0x7F, inf, 0xFF, 0x38, inf), strict=True
+        ):
+            tensor = args[index]
+            assert isinstance(tensor, torch.Tensor)
+            size = tensor.numel()
+            buffer = torch.full(
+                (size + 64 * 64,), poison, dtype=tensor.dtype, device=tensor.device
+            )
+            view = buffer[:size].view(tensor.shape)
+            view.copy_(tensor)
+            view[:, ~seen] = poison
+            poisoned[index] = view
+        return poisoned
+
+    def test_rows_no_query_sees_are_never_read(self) -> None:
+        # The cache rows that hold no key the chunk sees (past kv_len on a global layer; a wrapped ring's slots
+        # older than every row's window, and its unwritten slots) and the memory past each tensor decode to NaN or
+        # inf: the plain and the gated outputs are those of the clean cache, bit for bit.
+        for shape, bn, rev in (
+            ((256, 1000, 0, 1024), 64, True),
+            ((256, 900, 128, 511), 16, False),
+            ((256, 600, 256, 1024), 64, True),
+        ):
+            lq, kv_len, window, lk = shape
+            args = list(
+                nvfp4_kv_attention_args(
+                    lq, kv_len, window, lk, device=DEVICE, seed=lq + kv_len
+                )
+            )
+            poisoned = self._poisoned_unseen(args)
+            plain = _cached_kernel(nvfp4_kv_prefill_attention, bn, rev, False)
+            out = plain(*poisoned)
+            self.assertTrue(out.isfinite().all(), shape)
+            self.assertTrue(torch.equal(out, plain(*args)), shape)
+            self.assertLess(
+                _relative_error(out, nvfp4_kv_attention_reference(*args)), 5e-3, shape
+            )
+            gate = output_gate_args(lq, row_stride=8704, device=DEVICE, seed=kv_len)
+            fused = _cached_kernel(
+                nvfp4_kv_prefill_attention_gate_mxfp8, bn, rev, False
+            )
+            codes, scales = fused(*poisoned[:8], gate, *poisoned[8:])
+            ref_codes, ref_scales = fused(*args[:8], gate, *args[8:])
+            self.assertTrue(
+                torch.equal(codes, ref_codes) and torch.equal(scales, ref_scales), shape
+            )
+
+    def test_clamped_keys_add_nothing(self) -> None:
+        # The partial block at the end of a warp's sweep reads the rows of keys clamped into its visible range
+        # [lo, hi] (lo newest-first, hi forward), and zeroes their V scales, so a clamped key adds no 0 * inf = NaN
+        # where the row it reads decodes to inf: each row sums exactly its visible keys. With q = 0 every score is
+        # 0 and every V decodes to 1 except key K's, inf (an inf row scale), so the rows that see K give inf and
+        # the others 1 (the source's value for those depends on its query block: the runtime docstring's second
+        # difference). The gated epilogue's codes and scales are the source's gate and quantizer applied to those
+        # outputs.
+        # (shape, K, BN, newest keys first): K is every row's oldest key and the newest-first sweep's clamp target;
+        # the newest key of row 7, the forward sweep's clamp target there; in a ring (positions 32-39, window 4),
+        # the oldest key of the row at position 36 and the newest of the row at 35
+        for shape, key, bn, rev in (
+            ((8, 8, 0, 8), 0, 16, True),
+            ((8, 8, 0, 8), 7, 16, False),
+            ((8, 40, 4, 16), 33, 16, True),
+            ((8, 40, 4, 16), 35, 16, False),
+        ):
+            lq, kv_len, window, lk = shape
+            args = list(nvfp4_kv_attention_args(lq, kv_len, window, lk, device=DEVICE))
+            q, vq, vs, vg = args[0], args[4], args[5], args[6]
+            assert isinstance(q, torch.Tensor) and isinstance(vq, torch.Tensor)
+            assert isinstance(vs, torch.Tensor) and isinstance(vg, torch.Tensor)
+            q.zero_()
+            vq.fill_(0x22)  # E2M1 1.0 in both nibbles
+            vs.fill_(0x38)  # E4M3 1.0
+            vg.fill_(1.0)
+            vg[0, key % lk if window else key] = float("inf")  # kv head 0
+            q_offset = kv_len - lq
+            sees = [
+                (max(q_offset + i - window + 1, kv_len - lk, 0) if window else 0)
+                <= key
+                <= q_offset + i
+                for i in range(lq)
+            ]
+            rows = [i for i in range(lq) if sees[i]]
+            expected = torch.ones(32, lq, 128, dtype=torch.bfloat16, device=DEVICE)
+            expected[:16, rows] = float("inf")
+            out = _cached_kernel(nvfp4_kv_prefill_attention, bn, rev, False)(*args)
+            what = (shape, key, bn, rev)
+            self.assertTrue(torch.equal(out, expected), what)
+            # the fp32 reference has no finite value in kv head 0: its p = 0 multiplies the inf row for every row that
+            # does not see K (and, on the ring, for the older keys of K's slot), and kv head 1 is 1
+            ref = nvfp4_kv_attention_reference(*args)
+            self.assertFalse(ref[:16].isfinite().any(), what)
+            self.assertLess((ref[16:] - 1).abs().max().item(), 1e-6, what)
+            gate = output_gate_args(lq, device=DEVICE, seed=key)
+            fused = _cached_kernel(
+                nvfp4_kv_prefill_attention_gate_mxfp8, bn, rev, False
+            )
+            codes, scales = fused(*args[:8], gate, *args[8:])
+            ref_codes, ref_scales = gate_mxfp8_reference(
+                expected, gate, sigmoid=_triton_sigmoid
+            )
+            self.assertTrue(torch.equal(codes, ref_codes), what)
+            self.assertTrue(torch.equal(scales, ref_scales), what)
