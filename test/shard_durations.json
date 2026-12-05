@@ -184,6 +184,7 @@
  "test/test_cute_grouped_gemm_benchmark.py": 0.2,
  "test/test_cute_grouped_gemm_split_sizes.py": 16.8,
  "test/test_cute_grouped_grid_multiplier.py": 1.5,
+ "test/test_cute_grouped_index_width.py": 22.6,
  "test/test_cute_grouped_launch_d_check.py": 12.7,
  "test/test_cute_grouped_layout_index_type.py": 20.9,
  "test/test_cute_grouped_paired_clc.py": 5.8,

@@ -1195,15 +1195,7 @@ def _grouped_ab_k_loop_supported(
     if not (
         isinstance(output, torch.Tensor)
         and output.is_contiguous()
-        and env.tensor_storage_is_compiler_allocated(output)
-        and all(
-            tensors_have_proven_disjoint_storage(env, output, tensor)
-            for tensor in (
-                *env.input_sources,
-                proof.lhs.source_fake,
-                proof.rhs.source_fake,
-            )
-        )
+        and _worklist_stores_own_tensor(env, proof)
         and all(
             0 < env.size_hint(tensor.numel()) <= (1 << 31) - 1
             for tensor in (proof.lhs.source_fake, rhs, output)
@@ -3417,6 +3409,7 @@ def _owned_scalar_statement_expr_rewrite_plan(
     replacements: dict[Node, str],
     *,
     cast_then_expr_nodes: tuple[Node, ...] = (),
+    cast_type: Literal["Int32", "Int64"] = "Int32",
 ) -> tuple[tuple[list[ast.AST], int, ast.Assign, ast.expr | None], ...] | None:
     import operator
 
@@ -3461,12 +3454,15 @@ def _owned_scalar_statement_expr_rewrite_plan(
         result_name = _assignment_target_name(result_stmt)
         cast_call = cast_stmt.value
         codegen_result = node.meta.get("codegen")
-        is_int32_cast = (
+        # The one cast taken: of a layout's value to the type of the row
+        # indices, which the caller names (``cutlass.Int32``; for an int32
+        # device layout under int64 row indices ``cutlass.Int64``).
+        is_layout_cast = (
             isinstance(cast_call, ast.Call)
             and len(cast_call.args) == 1
             and not cast_call.keywords
             and isinstance(cast_call.func, ast.Attribute)
-            and cast_call.func.attr == "Int32"
+            and cast_call.func.attr == cast_type
             and isinstance(cast_call.func.value, ast.Name)
             and cast_call.func.value.id == "cutlass"
         )
@@ -3480,7 +3476,7 @@ def _owned_scalar_statement_expr_rewrite_plan(
             cast_name is None
             or result_name is None
             or cast_name == result_name
-            or not (is_int32_cast or is_clamp_zero)
+            or not (is_layout_cast or is_clamp_zero)
             or name_access_count(cast_body, cast_name, ast.Store) != 1
             or name_access_count(cast_body, cast_name, ast.Load) != 1
             or name_access_count([result_stmt], cast_name, ast.Load) != 1
@@ -5339,6 +5335,149 @@ def _node_has_static_empty_tensor_result(node: Node) -> bool:
     value = node.meta.get("val")
     return isinstance(value, torch.Tensor) and any(
         type(size) is int and size == 0 for size in value.shape
+    )
+
+
+def _worklist_counts_fit_int32(
+    groups: int, source_rows: int, columns: int, *, row_tile: int, column_tile: int
+) -> bool:
+    """Whether a persistent worklist over a device layout counts in int32
+    all that it counts in that type, for ``groups`` groups of a packed
+    source of ``source_rows`` rows and ``columns`` output columns.
+
+    The prologue of a worklist over an int32 device layout clips a group's
+    rows to the source's row count, an int32 literal of its text, and
+    stores the clipped start and extent as int32
+    (``_emit_tcgen05_device_segments_setup``). And the scheduler
+    (``StaticPersistentGroupTileScheduler`` of the CuTe DSL) counts a
+    group's tiles in int32: the group's rows and the columns, each rounded
+    up to its tile (``row_tile`` and ``column_tile``, the scheduler's
+    cluster tile on the two axes), the product of the two counts, and the
+    sum of the products over the groups. A group has at most ``source_rows``
+    rows after the prologue's clip, and the groups may each hold every row,
+    so the bound is the one ``balanced_workers_index_domain`` gives the same
+    scheduler: each rounding and the product for ``groups`` whole sources
+    stay at or under ``2**31 - 1``.
+
+    ``source_rows`` is the count that the text is compiled for: the bind's
+    own or, where the bind has a symbol, the one that the compile reads for
+    it. The text counts with that literal whatever tensors it is launched
+    on, so the bound is asked for the number that the text holds. The
+    binding's key holds the count too (for a symbol, the tcgen05 search
+    publishes the product's sizes as guards of the bind:
+    ``search_surface._finalize_cute_tcgen05_search_planning``), so a call of
+    the kernel with another count binds anew. The launch of a worklist over
+    a device layout refuses a source of another shape
+    (``_validate_tcgen05_grouped_dynamic_ab_tensormaps`` of the launcher)."""
+    return balanced_workers_index_domain(
+        groups, source_rows, columns, row_tile, column_tile
+    )
+
+
+def _worklist_stores_own_tensor(
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    *,
+    apart_from_layout: bool = False,
+) -> bool:
+    """Whether a worklist stores into a tensor that the kernel allocates and
+    that is proved apart from the bind's inputs and from the product's two
+    operands and, with ``apart_from_layout``, from the layout: the offsets
+    or split sizes that the prologue of every CTA reads, which a kernel can
+    lay out in memory of its own. Such a store lands in no memory that a
+    later load of the worklist reads."""
+    store = proof.worklist_store
+    if store is None:
+        return False
+    output_node = store.store_node.args[0]
+    output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+    return (
+        isinstance(output, torch.Tensor)
+        and env.tensor_storage_is_compiler_allocated(output)
+        and all(
+            tensors_have_proven_disjoint_storage(env, output, tensor)
+            for tensor in (
+                *env.input_sources,
+                proof.lhs.source_fake,
+                proof.rhs.source_fake,
+                *((proof.layout_tensor,) if apart_from_layout else ()),
+            )
+        )
+    )
+
+
+def worklist_schedule_reads_layout(
+    env: CompileEnvironment,
+    layout_dtype: torch.dtype,
+    *,
+    host_worklist: bool = False,
+    stores_own_tensor: bool = False,
+    names_d_shift: bool = False,
+    names_full_coverage: bool = False,
+    counts_fit_int32: bool = False,
+) -> bool:
+    """Whether a grouped worklist's schedule can read a layout of
+    ``layout_dtype`` in this kernel: a device layout's offsets or split sizes
+    or, with ``host_worklist``, the rows of a host worklist.
+
+    A worklist schedule replaces the scalar statements of the row index and of
+    the row masks (``_owned_scalar_statement_expr_rewrite_plan``). The lowering
+    writes them in the type of the row indices, the backend's
+    ``tile_index_dtype`` of the kernel's ``index_dtype``: where the layout has
+    another type it casts a group's start and its sizes to that type first,
+    each in a statement of its own. The rewrite takes the statements without
+    a cast and, for a device layout, behind two casts:
+
+    * the ``cutlass.Int32`` cast of an int64 layout under int32 row indices;
+    * the ``cutlass.Int64`` cast of an int32 layout under int64 row indices
+      (which a kernel has by its ``index_dtype`` or because an input has more
+      than ``2**31 - 1`` elements), where four things hold together. The
+      worklist stores into a tensor that the kernel allocates and that is
+      proved apart from the bind's inputs, from the product's two operands
+      and from the layout itself (``stores_own_tensor``, which
+      ``_worklist_stores_own_tensor`` answers for a plan): the work items
+      of a worklist store while others still load and while the prologue
+      of another CTA still reads the layout, so a worklist that stores
+      into memory of either would read what it has stored. The
+      config does not name ``tcgen05_grouped_d_shift`` (``names_d_shift``):
+      the shift is ``grouped-d-shift-store-below-output`` of KNOWN_GAPS.md.
+      Nor does it name full coverage (``names_full_coverage``: a
+      ``tcgen05_grouped_full_coverage`` of ``fixed_tma_dense`` or
+      ``fixed_tma_dense_local``), whose prologue and store are a text of
+      their own that no test renders or launches under this pair.
+      And the worklist counts in int32 all that it counts in that type
+      (``counts_fit_int32``): a persistent worklist the rows that its
+      prologue clips a group to and the tiles that its scheduler counts,
+      which ``_worklist_counts_fit_int32`` answers for a plan; a dense row
+      union, which has no scheduler of the groups, what the domain of its
+      plan holds (``_grouped_row_union_metadata``).
+
+    It takes no other cast: none of a device layout under unsigned row
+    indices, and none for a host worklist. Every tcgen05 worklist config of
+    a kernel whose layout the schedule does not read is refused when it is
+    compiled, and the kernel is planned as a worklist all the same
+    (KNOWN_GAPS.md, ``grouped-worklist-refused-by-its-layout-type``).
+
+    A layout that is neither int32 nor int64 is read under no row indices,
+    its own type among them: the grouped proofs take a layout of those two
+    types alone (``_rank3_rhs_packed_split_load`` for offsets and split sizes,
+    ``_rank3_rhs_segment_metadata_load`` for the table of a host worklist), so
+    no worklist is planned over another."""
+    if layout_dtype not in (torch.int32, torch.int64):
+        return False
+    rows = env.backend.tile_index_dtype(env.index_dtype)
+    if rows == layout_dtype:
+        return True
+    if host_worklist:
+        return False
+    if rows == torch.int32:
+        return True
+    return (
+        rows == torch.int64
+        and stores_own_tensor
+        and not names_d_shift
+        and not names_full_coverage
+        and counts_fit_int32
     )
 
 
@@ -10436,6 +10575,12 @@ def _emit_tcgen05_device_segments_setup(
     Narrowed values are sign-extended back to the layout's type, in which the
     clipping statements stay as they are.  Row indices no narrower than the
     layout narrow nothing: a group's start and size are the layout's values.
+    Under row indices wider than the layout (an int32 layout under int64
+    ones) the source's difference of two offsets and its running sum of
+    split sizes still wrap in the layout's type, and the source adds a row
+    index to a group's start in the wider type: a group's end is formed in
+    that type (``group_end``), where the layout's would wrap for a start
+    among the rows of a source of more than ``2**30`` rows.
     """
     assert grouped.device_split_sizes
     assert grouped.m_size is not None
@@ -10447,6 +10592,9 @@ def _emit_tcgen05_device_segments_setup(
     )
     # Only 32-bit row indices under a 64-bit layout narrow anything.
     narrow = row_dtype.itemsize < layout_dtype.itemsize
+    # Only 64-bit row indices over a 32-bit layout widen anything: a group's
+    # end (``group_end``).
+    widen = row_dtype.itemsize > layout_dtype.itemsize
 
     def at_rows(value: str) -> str:
         """``value``, of the layout's type or an entry of the layout, as the
@@ -10477,6 +10625,24 @@ def _emit_tcgen05_device_segments_setup(
     visible_start = df.new_var("tcgen05_grouped_visible_start")
     visible_end = df.new_var("tcgen05_grouped_visible_end")
     visible_extent = df.new_var("tcgen05_grouped_visible_extent")
+
+    def group_end(start: str, rows: str) -> tuple[str, str]:
+        """A group's end, ``start`` plus its ``rows`` (each of the layout's
+        type), and the end clipped to the rows of the source, of the layout's
+        type.  The source adds a row index to a group's start in the type of
+        the row indices.  Where that type is wider than the layout's, a start
+        plus a group's rows does not wrap in it as it can in the layout's, so
+        the end is formed and clipped in the wider type; the clipped end is a
+        row count of the source, which the layout's type holds."""
+        end_type = "cutlass.Int64" if widen else layout_int_type
+        end = (
+            f"{end_type}({start}) + {end_type}({rows})"
+            if widen
+            else f"{start} + {rows}"
+        )
+        clipped = f"min(max({source_end}, {end_type}(0)), {end_type}({grouped.m_size}))"
+        return end, f"{layout_int_type}({clipped})" if widen else clipped
+
     prefix.extend(
         [
             statement_from_string(
@@ -10619,22 +10785,19 @@ def _emit_tcgen05_device_segments_setup(
                     ]
                 )
             else:
+                end, clipped_end = group_end(
+                    raw_start,
+                    f"min({raw_extent}, {layout_int_type}({grouped.m_size}))",
+                )
                 setup_lines.extend(
                     [
-                        (
-                            f"    {source_end} = {raw_start} + min({raw_extent}, "
-                            f"{layout_int_type}({grouped.m_size}))"
-                        ),
+                        f"    {source_end} = {end}",
                         (
                             f"    {visible_start} = min(max({raw_start}, "
                             f"{layout_int_type}(0)), "
                             f"{layout_int_type}({grouped.m_size}))"
                         ),
-                        (
-                            f"    {visible_end} = min(max({source_end}, "
-                            f"{layout_int_type}(0)), "
-                            f"{layout_int_type}({grouped.m_size}))"
-                        ),
+                        f"    {visible_end} = {clipped_end}",
                         (
                             f"    {visible_extent} = max({visible_end} - "
                             f"{visible_start}, {layout_int_type}(0)) if "
@@ -10650,25 +10813,22 @@ def _emit_tcgen05_device_segments_setup(
                 at_rows(layout_load) if narrow else f"{layout_int_type}({layout_load})"
             )
             running_end = at_rows(f"{running_start} + {raw_split_value}")
+            end, clipped_end = group_end(
+                running_start,
+                f"min(max({raw_split_value}, {layout_int_type}(0)), "
+                f"{layout_int_type}({grouped.m_size}))",
+            )
             setup_lines.extend(
                 [
                     f"    {raw_split_value} = {split_value}",
                     f"    {raw_end} = {running_end}",
-                    (
-                        f"    {source_end} = {running_start} + min(max("
-                        f"{raw_split_value}, {layout_int_type}(0)), "
-                        f"{layout_int_type}({grouped.m_size}))"
-                    ),
+                    f"    {source_end} = {end}",
                     (
                         f"    {visible_start} = min(max({running_start}, "
                         f"{layout_int_type}(0)), "
                         f"{layout_int_type}({grouped.m_size}))"
                     ),
-                    (
-                        f"    {visible_end} = min(max({source_end}, "
-                        f"{layout_int_type}(0)), "
-                        f"{layout_int_type}({grouped.m_size}))"
-                    ),
+                    f"    {visible_end} = {clipped_end}",
                     (
                         f"    {visible_extent} = max({visible_end} - "
                         f"{visible_start}, {layout_int_type}(0)) if "
@@ -14335,8 +14495,24 @@ def plan_tcgen05_pipeline(
             valid_m_node: "cutlass.Boolean(0)",
         }
         packed_scaffold_pass_rewrite_plan = ()
+        # The casts this rewrite takes are the rule
+        # ``worklist_schedule_reads_layout`` states: change the two together.
         cast_then_expr_nodes: tuple[Node, ...] = ()
+        cast_type: Literal["Int32", "Int64"] = "Int32"
+        row_dtype = env.backend.tile_index_dtype(env.index_dtype)
         if tcgen05_grouped_worklist_persistent or row_union_plan is not None:
+            # The cluster tile of a persistent worklist's scheduler on the
+            # rows' axis and on the columns' (the tile it is created with:
+            # ``_tcgen05_group_search_scheduler_create_expr``; an N,M
+            # worklist counts the columns on the scheduler's first axis).
+            scheduler_row_tile = (
+                tcgen05_mma_bn if tcgen05_nm_orientation else tcgen05_mma_bm
+            )
+            scheduler_column_tile = (
+                tcgen05_mma_bm
+                if tcgen05_nm_orientation
+                else tcgen05_mma_bn * tcgen05_cluster_n
+            )
             if rhs_info.rhs_segment_group is not None:
                 segment_scalar_replacements.update(
                     {
@@ -14350,15 +14526,50 @@ def plan_tcgen05_pipeline(
                     rhs_rank3_grouped_proof is not None
                     and rhs_rank3_grouped_proof.packed_split is not None
                 )
-                if (
-                    rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype
-                    is torch.int64
-                ):
+                layout_dtype = rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype
+                if layout_dtype is torch.int64:
                     # Int64 split sizes lower these exact proof nodes to an
                     # Int32 cast followed by the row/mask operation. The
                     # rewrite helper validates that two-statement shape before
                     # removing the cast temporary.
                     cast_then_expr_nodes = (row_index_node, valid_m_node)
+                elif (
+                    layout_dtype is torch.int32
+                    and row_dtype is torch.int64
+                    and worklist_schedule_reads_layout(
+                        env,
+                        layout_dtype,
+                        stores_own_tensor=_worklist_stores_own_tensor(
+                            env, rhs_rank3_grouped_proof, apart_from_layout=True
+                        ),
+                        names_d_shift=tcgen05_grouped_d_shift,
+                        names_full_coverage=knobs.grouped_full_coverage
+                        in (
+                            TCGEN05_GROUPED_FULL_COVERAGE_DENSE,
+                            TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL,
+                        ),
+                        # A dense row union creates no group scheduler and
+                        # fills no table of the groups' sizes: what its
+                        # text counts in int32 is held where its plan is
+                        # made (``_grouped_row_union_metadata``), under
+                        # either type of the row indices.
+                        counts_fit_int32=row_union_plan is not None
+                        or _worklist_counts_fit_int32(
+                            int(rhs_info.rhs_group_count),
+                            # The count that the prologue clips a group's
+                            # rows to: the one this text is compiled for.
+                            m_size,
+                            n_size,
+                            row_tile=scheduler_row_tile,
+                            column_tile=scheduler_column_tile,
+                        ),
+                    )
+                ):
+                    # An int32 layout under int64 row indices lowers the same
+                    # two nodes to an Int64 cast followed by the row/mask
+                    # operation; the rule takes that cast for this plan.
+                    cast_then_expr_nodes = (row_index_node, valid_m_node)
+                    cast_type = "Int64"
                 if rhs_rank3_grouped_proof.packed_split.clipped_negative_start:
                     # Scalar clamp lowering materializes its zero argument in
                     # an owned temporary before the final max expression.
@@ -14434,6 +14645,7 @@ def plan_tcgen05_pipeline(
             cg,
             segment_scalar_replacements,
             cast_then_expr_nodes=cast_then_expr_nodes,
+            cast_type=cast_type,
         )
         if segment_expr_rewrite_plan is None:
             return _unsupported_schedule("segment scalar scaffold replacement failed")
