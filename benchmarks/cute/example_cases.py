@@ -401,10 +401,14 @@ def collect(module: str, shape_index: int) -> list[Case]:
             if module == "fused_linear_jsd":
                 beta, ignore_index, temperature, sw, tw, sx, tx = cases[0].args
                 # The example's forward precomputes the input and weight
-                # gradients for its backward (chunked over batch rows), so a
-                # forward-only reference does strictly less work. The timed
-                # alternatives take the same two gradients; the first one still
-                # provides the expected loss.
+                # gradients for its backward (chunked over batch rows; check()
+                # marks the student's input and weight as requiring them), so a
+                # forward-only reference does strictly less work. It takes them
+                # for every input that requires grad whatever the grad mode
+                # (ctx.needs_input_grad follows requires_grad), so also under
+                # the torch.no_grad of the timing. The timed alternatives take
+                # the same two gradients; the first one still provides the
+                # expected loss.
                 forward_only = cases[0].baselines["aten"]
                 compiled_forward = torch.compile(forward_only, fullgraph=True)
 
@@ -443,7 +447,14 @@ def collect(module: str, shape_index: int) -> list[Case]:
                 record(
                     m.fused_linear_jsd_kernel,
                     reference_jsd_logits,
-                    (beta, ignore_index, temperature, sx @ sw.T, tx @ tw.T),
+                    # Plain logits: no autograd graph on the loss-only case.
+                    (
+                        beta,
+                        ignore_index,
+                        temperature,
+                        (sx @ sw.T).detach(),
+                        (tx @ tw.T).detach(),
+                    ),
                 )
             if module == "attention":
                 cases[0].kernels["output only"] = m.attention_output

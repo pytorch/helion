@@ -155,6 +155,295 @@ def layer_norm_bwd(
 
 
 # %%
+@helion.kernel(ignore_warnings=[helion.exc.TensorOperationInWrapper])
+def layer_norm_bwd_one_sum(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    weight: torch.Tensor,
+    compute_bias_grad: hl.constexpr = True,  # type: ignore[valid-type]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """
+    ``layer_norm_bwd`` with one host sum for the weight and bias gradients.
+
+    The partial dW rows of all blocks of rows and their partial dB rows are
+    the two halves of one ``[2, num_blocks, n]`` buffer, so a single
+    ``.sum(1)`` after the kernel reduces both: one launch where
+    ``layer_norm_bwd`` takes two.
+
+    Args and returns are those of ``layer_norm_bwd``, except that the weight
+    and bias gradients are views of the rows of the summed tensor: with
+    ``compute_bias_grad`` the two share its storage, where ``layer_norm_bwd``
+    returns two separate tensors.
+    """
+
+    m_block = hl.register_block_size(x.size(0))
+    n = hl.specialize(x.size(1))
+
+    grad_x = torch.empty_like(x)
+    num_blocks = (x.size(0) + m_block - 1) // m_block
+    grad_blocks = x.new_empty(
+        [2 if compute_bias_grad else 1, num_blocks, n], dtype=torch.float32
+    )
+    # The kernel stores through a view of each half, whose offsets stay below
+    # ``num_blocks * n``, within an input's size as in ``layer_norm_bwd``, so
+    # the index width chosen for the inputs holds them. Offsets into the whole
+    # buffer reach twice that.
+    grad_weight_blocks = grad_blocks[0, :, :]
+    if compute_bias_grad:
+        grad_bias_blocks = grad_blocks[1, :, :]
+
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        grad_w_acc = weight.new_zeros(n, dtype=torch.float32)
+        if compute_bias_grad:
+            grad_b_acc = weight.new_zeros(n, dtype=torch.float32)
+        weight_cta = weight[None, :].to(torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_mb = x[mb, :].to(torch.float32)
+            dy_mb = grad_out[mb, :].to(torch.float32)
+            mean_mb = mean[mb].to(torch.float32)
+            rstd_mb = rstd[mb].to(torch.float32)
+
+            x_hat = (x_mb - mean_mb[:, None]) * rstd_mb[:, None]
+
+            grad_w_acc += torch.sum(dy_mb * x_hat, dim=0)
+            if compute_bias_grad:
+                # pyrefly: ignore [unbound-name]
+                grad_b_acc += torch.sum(dy_mb, dim=0)
+
+            wdy = weight_cta * dy_mb
+            c1 = torch.sum(x_hat * wdy, dim=-1) / n
+            c2 = torch.sum(wdy, dim=-1) / n
+            dx = (wdy - (x_hat * c1[:, None] + c2[:, None])) * rstd_mb[:, None]
+            grad_x[mb, :] = dx.to(x.dtype)
+
+        grad_weight_blocks[mb_cta.id, :] = grad_w_acc
+        if compute_bias_grad:
+            # pyrefly: ignore [unbound-name]
+            grad_bias_blocks[mb_cta.id, :] = grad_b_acc
+
+    grads = grad_blocks.sum(1).to(weight.dtype)
+    # Each row is indexed in full: host code cannot yet index ``grads[0]``
+    # (KNOWN_GAPS.md, host-subscript-short-of-the-tensors-rank-is-an-internal-error).
+    if compute_bias_grad:
+        return grad_x, grads[0, :], grads[1, :]
+    return grad_x, grads[0, :], None
+
+
+# %%
+@helion.kernel
+def layer_norm_bwd_partials(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    weight: torch.Tensor,
+    rows_per_block: int,
+    compute_bias_grad: hl.constexpr = True,  # type: ignore[valid-type]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """
+    ``layer_norm_bwd`` with blocks of ``rows_per_block`` rows, returning the
+    partial weight and bias gradients of the blocks instead of their host sums.
+
+    The caller chooses the block, not the config
+    (``layer_norm_bwd_rows_per_block``), so the partials' shape is that of
+    every config the autotuner tries; the rows of a block are taken in tiles
+    of a tuned size.
+
+    Args:
+        grad_out: Gradient w.r.t layer norm output [M, N]
+        x: Original input tensor [M, N]
+        mean: Per-sample mean computed in forward pass [M]
+        rstd: Per-sample reciprocal standard deviation from forward pass [M]
+        weight: Weight parameter [N]
+        rows_per_block: Rows of ``x`` per partial weight and bias gradient
+        compute_bias_grad: Whether to compute the bias gradient (default: True)
+
+    Returns:
+        (grad_x, grad_weight_blocks, grad_bias_blocks): the gradient for the
+            input and the FP32 partial weight and bias gradients of the blocks
+            of rows, shape [ceil(M / rows_per_block), N] each, which
+            ``layer_norm_bwd_sum_partials`` sums. grad_bias_blocks is None if
+            compute_bias_grad is False.
+    """
+
+    rows_per_block = hl.specialize(rows_per_block)
+    rows_per_tile = hl.register_block_size(rows_per_block)
+    n = hl.specialize(x.size(1))
+
+    grad_x = torch.empty_like(x)
+    num_blocks = (x.size(0) + rows_per_block - 1) // rows_per_block
+    grad_weight_blocks = x.new_empty([num_blocks, n], dtype=torch.float32)
+    grad_bias_blocks = (
+        x.new_empty([num_blocks, n], dtype=torch.float32) if compute_bias_grad else None
+    )
+
+    for mb_cta in hl.tile(x.size(0), block_size=rows_per_block):
+        grad_w_acc = weight.new_zeros(n, dtype=torch.float32)
+        if compute_bias_grad:
+            grad_b_acc = weight.new_zeros(n, dtype=torch.float32)
+        weight_cta = weight[None, :].to(torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end, block_size=rows_per_tile):
+            x_mb = x[mb, :].to(torch.float32)
+            dy_mb = grad_out[mb, :].to(torch.float32)
+            mean_mb = mean[mb].to(torch.float32)
+            rstd_mb = rstd[mb].to(torch.float32)
+
+            x_hat = (x_mb - mean_mb[:, None]) * rstd_mb[:, None]
+
+            grad_w_acc += torch.sum(dy_mb * x_hat, dim=0)
+            if compute_bias_grad:
+                # pyrefly: ignore [unbound-name]
+                grad_b_acc += torch.sum(dy_mb, dim=0)
+
+            wdy = weight_cta * dy_mb
+            c1 = torch.sum(x_hat * wdy, dim=-1) / n
+            c2 = torch.sum(wdy, dim=-1) / n
+            dx = (wdy - (x_hat * c1[:, None] + c2[:, None])) * rstd_mb[:, None]
+            grad_x[mb, :] = dx.to(x.dtype)
+
+        grad_weight_blocks[mb_cta.id, :] = grad_w_acc
+        if compute_bias_grad:
+            # pyrefly: ignore [unbound-name]
+            grad_bias_blocks[mb_cta.id, :] = grad_b_acc  # type: ignore[index]
+
+    # One return, which torch.compile requires of a Helion kernel.
+    return grad_x, grad_weight_blocks, grad_bias_blocks
+
+
+# %%
+@helion.kernel
+def layer_norm_bwd_sum_partials(
+    grad_weight_blocks: torch.Tensor,
+    grad_bias_blocks: torch.Tensor | None,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """
+    Sum the rows of the partial weight and bias gradients in FP32.
+
+    Args:
+        grad_weight_blocks: FP32 partial weight gradients, shape [num_blocks, N]
+        grad_bias_blocks: FP32 partial bias gradients, shape [num_blocks, N],
+            or None
+        weight: Weight parameter (used only for dtype/device info) [N]
+        bias: Bias parameter (used only for dtype info) [N], given with
+            grad_bias_blocks
+
+    Returns:
+        (grad_weight, grad_bias): the column sums, shape [N] each, in the
+            dtypes of ``weight`` and ``bias``; grad_bias is None without
+            grad_bias_blocks
+    """
+    grad_weight = torch.empty_like(weight)
+    # Type propagation reads both arms of a conditional expression: the
+    # weight stands in for an absent bias.
+    bias_like = weight if bias is None else bias
+    grad_bias = None if grad_bias_blocks is None else torch.empty_like(bias_like)
+    for tile_n in hl.tile(weight.size(0)):
+        grad_weight[tile_n] = grad_weight_blocks[:, tile_n].sum(0).to(weight.dtype)
+        if grad_bias_blocks is not None:
+            grad_bias[tile_n] = (  # type: ignore[index]
+                grad_bias_blocks[:, tile_n].sum(0).to(bias_like.dtype)
+            )
+    # One return, which torch.compile requires of a Helion kernel.
+    return grad_weight, grad_bias
+
+
+# %%
+_LAYER_NORM_BWD_ROWS_PER_BLOCK: dict[tuple[int, torch.device], int] = {}
+
+
+def layer_norm_bwd_rows_per_block(m: int, device: torch.device) -> int:
+    """
+    The ``rows_per_block`` of ``layer_norm_bwd_partials`` for ``m`` rows on
+    ``device``: the fewest rows, a power of two, that make at most one block
+    per compute unit. The blocks fill the device, and
+    ``layer_norm_bwd_sum_partials`` reads one partial row per compute unit.
+    Cached, since the backward asks on every call.
+    """
+    key = (m, device)
+    rows = _LAYER_NORM_BWD_ROWS_PER_BLOCK.get(key)
+    if rows is None:
+        # The Triton interpreter takes CPU tensors, whose compute units
+        # get_num_sm does not count.
+        num_sm = 1 if device.type == "cpu" else helion.runtime.get_num_sm(device)
+        rows = helion.next_power_of_2(helion.cdiv(m, num_sm))
+        _LAYER_NORM_BWD_ROWS_PER_BLOCK[key] = rows
+    return rows
+
+
+# %%
+def _layer_norm_bwd_kernel() -> helion.Kernel:
+    """
+    The backward kernel that ``LayerNormFunction`` launches where it does not
+    finish the partial sums with ``layer_norm_bwd_sum_partials``
+    (``_layer_norm_bwd_sums_partials_in_helion``).
+
+    On Triton, ``layer_norm_bwd_one_sum``: its one host sum replaces the two
+    sums that ``layer_norm_bwd`` launches after the kernel. The other backends
+    launch ``layer_norm_bwd`` as written: CuTe, for one, tunes where its two
+    partial sums are taken (``cute_host_paired_sum``). The choice reads both
+    kernels' backends when the backward runs, which a caller can set after
+    importing this module (the Metal benchmark sets the backend of the kernels
+    it runs), and takes ``layer_norm_bwd_one_sum`` only where both are Triton.
+    """
+    if (
+        layer_norm_bwd.settings.backend == "triton"
+        and layer_norm_bwd_one_sum.settings.backend == "triton"
+    ):
+        return layer_norm_bwd_one_sum
+    return layer_norm_bwd
+
+
+# %%
+# Inputs of at most this many bytes keep the host sum of ``_layer_norm_bwd_kernel()``:
+# there the backward is bound by host time, and the second Helion launch costs
+# more of it than the ATen sum it replaces (on an MI350 host without CUDA
+# graphs, about 4 us more than the 5 us of ``.sum(1)``).
+_LAYER_NORM_BWD_HOST_SUM_MAX_BYTES = 16 * 2**20
+
+
+def _layer_norm_bwd_partials_on_triton() -> bool:
+    """
+    Whether ``layer_norm_bwd``, ``layer_norm_bwd_partials`` and
+    ``layer_norm_bwd_sum_partials`` are all Triton kernels. It reads their
+    backends when the backward runs, as ``_layer_norm_bwd_kernel()`` does,
+    which a caller can set after importing this module.
+    """
+    return all(
+        kernel.settings.backend == "triton"
+        for kernel in (
+            layer_norm_bwd,
+            layer_norm_bwd_partials,
+            layer_norm_bwd_sum_partials,
+        )
+    )
+
+
+def _layer_norm_bwd_sums_partials_in_helion(x: torch.Tensor) -> bool:
+    """
+    Whether ``LayerNormFunction`` finishes the weight and bias gradients of
+    ``x`` with a second kernel (``layer_norm_bwd_partials`` then
+    ``layer_norm_bwd_sum_partials``) instead of the host sum of the kernel that
+    ``_layer_norm_bwd_kernel()`` returns.
+
+    Only on Triton (``_layer_norm_bwd_partials_on_triton()``), where
+    ``layer_norm_bwd_sum_partials`` takes less device time than the host's
+    column sum, and for inputs larger than
+    ``_LAYER_NORM_BWD_HOST_SUM_MAX_BYTES``. Not under torch.compile, which
+    keeps ``_layer_norm_bwd_kernel()`` as before these kernels: Dynamo cannot
+    read the kernels' settings.
+    """
+    return (
+        not torch.compiler.is_compiling()
+        and x.numel() * x.element_size() > _LAYER_NORM_BWD_HOST_SUM_MAX_BYTES
+        and _layer_norm_bwd_partials_on_triton()
+    )
+
+
+# %%
 class LayerNormFunction(torch.autograd.Function):
     @staticmethod
     def forward(  # pyrefly: ignore [bad-override]
@@ -185,9 +474,29 @@ class LayerNormFunction(torch.autograd.Function):
         # Check if bias gradient is needed
         compute_bias_grad = bias is not None
 
-        grad_x, grad_weight, grad_bias = layer_norm_bwd(
-            grad_out, x, mean, rstd, weight, compute_bias_grad
-        )
+        if _layer_norm_bwd_sums_partials_in_helion(x):
+            grad_x, grad_weight_blocks, grad_bias_blocks = layer_norm_bwd_partials(
+                grad_out,
+                x,
+                mean,
+                rstd,
+                weight,
+                layer_norm_bwd_rows_per_block(x.size(0), x.device),
+                compute_bias_grad,
+            )
+            grad_weight, grad_bias = layer_norm_bwd_sum_partials(
+                grad_weight_blocks, grad_bias_blocks, weight, bias
+            )
+        else:
+            # These kernels take the weight alone and return the bias gradient
+            # in its dtype; for a bias of another dtype, its gradient (the
+            # column sums of grad_out) is taken here in FP32 instead.
+            bias_in_kernel = compute_bias_grad and bias.dtype == weight.dtype
+            grad_x, grad_weight, grad_bias = _layer_norm_bwd_kernel()(
+                grad_out, x, mean, rstd, weight, bias_in_kernel
+            )
+            if compute_bias_grad and not bias_in_kernel:
+                grad_bias = grad_out.sum(0, dtype=torch.float32).to(bias.dtype)
 
         return grad_x, None, grad_weight, grad_bias, None
 

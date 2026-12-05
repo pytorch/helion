@@ -54,6 +54,7 @@ from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
+from .._dynamo.higher_order_ops import plain_constant_args
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
@@ -1840,6 +1841,7 @@ def lower_helion_kernel(
     input is a buffer of the graph's.
     """
     kernel = get_helion_kernel(kernel_idx)
+    constant_args = plain_constant_args(constant_args)
     mutated_inputs_list = cast("list[str]", output_spec.get("mutated_inputs", []))
 
     # Realize inputs: convert TensorBox to buffer / ReinterpretView

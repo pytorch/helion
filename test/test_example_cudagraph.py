@@ -56,7 +56,9 @@ class TestExampleCUDAGraph(TestCase):
         mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
         student_input = torch.randn(16, 64, device=DEVICE)
         teacher_input = torch.randn_like(student_input)
-        student_weight = torch.randn(128, 64, device=DEVICE)
+        # A weight that requires grad makes fused_linear_jsd_fwd's forward take
+        # the gradient kernel and GEMMs too.
+        student_weight = torch.randn(128, 64, device=DEVICE, requires_grad=True)
         teacher_weight = torch.randn_like(student_weight)
         args = (
             0.5,
@@ -67,15 +69,22 @@ class TestExampleCUDAGraph(TestCase):
             student_input,
             teacher_input,
         )
-        kernel = helion.kernel(
-            mod.jsd_kernel.fn,
-            static_shapes=True,
-            config=helion.Config(block_sizes=[4]),
+        loss_kernel, grad_kernel = (
+            helion.kernel(
+                kernel.fn,
+                static_shapes=True,
+                config=helion.Config(block_sizes=[4, 64]),
+            )
+            for kernel in (mod.jsd_loss_kernel, mod.jsd_grad_kernel)
         )
-        with patch.object(mod, "jsd_kernel", kernel):
-            graph, output = _capture(lambda: mod.fused_linear_jsd_fwd(*args))
-            for _ in range(3):
-                student_input.normal_()
-                expected = mod.fused_linear_jsd_pytorch(*args)
-                graph.replay()
-                torch.testing.assert_close(output, expected, rtol=1e-3, atol=1e-5)
+        with (
+            patch.object(mod, "jsd_loss_kernel", loss_kernel),
+            patch.object(mod, "jsd_grad_kernel", grad_kernel),
+        ):
+            for fn in (mod.fused_linear_jsd_fwd, mod.linear_jsd_fwd):
+                graph, output = _capture(lambda fn=fn: fn(*args))
+                for _ in range(3):
+                    student_input.normal_()
+                    expected = mod.fused_linear_jsd_pytorch(*args)
+                    graph.replay()
+                    torch.testing.assert_close(output, expected, rtol=1e-3, atol=1e-5)
