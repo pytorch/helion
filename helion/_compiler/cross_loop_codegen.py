@@ -5394,15 +5394,13 @@ def emit_cross_loop_schedule(
             orelse=[],
         )
 
-    # Where each resident root's lane 0 starts, in tasks: packed, a root starts
-    # where the earlier roots' tasks end when it fits on the workers they leave
-    # idle; a root that would wrap onto busy workers stays W-aligned instead (its
-    # tasks then run on the workers of the earlier root's tasks they most likely
-    # consume, not one rotation away).
+    # Where each resident root's lane 0 starts, in tasks, the roots in source
+    # order ("word wrap"): a root starts where the earlier roots' tasks end when
+    # it fits on the workers they leave idle in the current wave; a root that
+    # would wrap starts the next wave instead (its W-aligned base), which keeps
+    # the wave's idle workers for the roots after it rather than starting the
+    # wrapping root's weight stream, prefetches and polls there early.
     root_lane_origins: dict[int, int] = {}
-    # The roots since the last W-aligned one: their live tasks shift a packed
-    # root's start.
-    packed_runs: dict[int, list[int]] = {}
     lanes_end = 0
     run: list[int] = []
     for resident in static_pipeline_plan.resident_roots:
@@ -5417,7 +5415,6 @@ def emit_cross_loop_schedule(
             or any(earlier in guarded_extents for earlier in run)
         ):
             root_lane_origins[resident] = lanes_end
-            packed_runs[resident] = list(run)
         else:
             root_lane_origins[resident] = static_pipeline_plan.static_base(resident)
             run = []
@@ -5501,16 +5498,11 @@ def emit_cross_loop_schedule(
         # A root begins mid-wave, where the earlier roots' live tasks end
         # (without packing, only trailing roots): rotate workers onto its
         # lanes. Waves and slots stay the plan's; only a lane's worker moves.
-        plan = static_pipeline_plan
         start = root_lane_origins[root]
         skipped = [
             f"({count} - tl.minimum({live}, {count}))"
             for earlier, (live, count) in resident_live_tasks.items()
-            if (
-                earlier in packed_runs[root]
-                if root in packed_runs
-                else plan.static_base(earlier) < start
-            )
+            if earlier < root
         ]
         if skipped:
             # Whole waves keep the dividend nonnegative.
