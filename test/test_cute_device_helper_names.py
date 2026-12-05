@@ -1696,6 +1696,46 @@ INLINE_ASM_FINGERPRINTS: dict[tuple[str, str], _Fingerprint] = {
         )
         for module_name, asm in _BF16_UNPACK_ASM.items()
     },
+    # The cluster-scope handoff of shared memory to a peer CTA's reader
+    # (``device.sync``): a release restricted to this CTA's shared memory and
+    # a relaxed cluster arrival; a relaxed cluster wait and an acquire
+    # restricted to shared::cluster accesses.  CTA-scoped forms do not order
+    # the stores for the peer; the unrestricted cluster-scope forms add a
+    # ``MEMBAR.ALL.GPU`` or a ``CCTL.IVALL``.
+    ("device.sync", "fence_release_shared_cluster"): (
+        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;",
+        "~{memory}",
+        True,
+        (),
+        None,
+        None,
+    ),
+    ("device.sync", "mbar_arrive_relaxed_cluster"): (
+        (
+            "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+            "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra];\n\t}"
+        ),
+        "r,r,~{memory}",
+        True,
+        ("smem_ptr", "i32"),
+        None,
+        None,
+    ),
+    ("device.sync", "mbar_wait_shared_cluster"): (
+        (
+            "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+            "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 "
+            "P1, [$0], $1, 10000000;"
+            "\n\t@!P1 bra LAB_WAIT;\n\t"
+            "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;"
+            "\n\t}"
+        ),
+        "r,r,~{memory}",
+        True,
+        ("smem_ptr", "i32"),
+        None,
+        None,
+    ),
 }
 # The MLIR operand type behind each operand spec; the pointer specs stand for a
 # ``cute.Pointer`` whose ``toint`` is that address.
@@ -1797,6 +1837,48 @@ def test_inline_asm_helpers_trace_to_their_pinned_ops(
             [result_type] if result_type is not None else []
         )
         assert _return_kind(returned) == return_kind
+
+
+def test_mbar_arrive_relaxed_cluster_count_operand() -> None:
+    """``mbar_arrive_relaxed_cluster`` omits the count operand for its default
+    count of 1 and emits the 3-operand ``_, [ra], $2`` form for larger counts
+    (such as a warp's 32-lane direct-stage arrival)."""
+    helper = importlib.import_module(
+        f"{CUTE_PACKAGE}.device.sync"
+    ).mbar_arrive_relaxed_cluster
+    expected_with_count = (
+        "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+        "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra], $2;\n\t}"
+    )
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        with ir.InsertionPoint(module.body):
+            block = func.FuncOp("probe", ([], [])).add_entry_block()
+        with ir.InsertionPoint(block):
+            helper(_operand("smem_ptr"), _operand("i32"), 1)
+            helper(_operand("smem_ptr"), _operand("i32"), 32)
+            func.ReturnOp([])
+        asm_ops = [
+            op for op in block.operations if op.operation.name == "llvm.inline_asm"
+        ]
+        assert len(asm_ops) == 2
+        default_op, counted_op = asm_ops
+        assert (
+            ir.StringAttr(default_op.operation.attributes["asm_string"]).value
+            == INLINE_ASM_FINGERPRINTS["device.sync", "mbar_arrive_relaxed_cluster"][0]
+        )
+        assert tuple(str(v.type) for v in default_op.operands) == ("i32", "i32")
+        assert (
+            ir.StringAttr(counted_op.operation.attributes["asm_string"]).value
+            == expected_with_count
+        )
+        assert (
+            ir.StringAttr(counted_op.operation.attributes["constraints"]).value
+            == "r,r,r,~{memory}"
+        )
+        assert "has_side_effects" in counted_op.operation.attributes
+        assert tuple(str(v.type) for v in counted_op.operands) == ("i32", "i32", "i32")
+        assert list(counted_op.results) == []
 
 
 def test_every_flash_config_field_is_read() -> None:

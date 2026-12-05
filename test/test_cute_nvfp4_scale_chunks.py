@@ -217,15 +217,20 @@ def test_direct_stage_folds_only_in_the_warps_that_hold_a_change(
     after = [blocked(valid_a & 127), blocked(valid_b & 127)]
     events: list[str] = []
     arrivals: list[tuple[object, object, int]] = []
-    folds: list[tuple[int, int, tuple]] = []
+    cluster_arrivals: list[tuple[object, object, int]] = []
+    folds: list[tuple[int, int, tuple, bool]] = []
 
     def arrive(barrier, peer, count):
         events.append("arrive")
         arrivals.append((barrier, peer, count))
 
-    def record(changed, stage, pairs):
+    def arrive_cluster(barrier, peer, count):
+        events.append("arrive_cluster")
+        cluster_arrivals.append((barrier, peer, count))
+
+    def record(changed, stage, pairs, cluster):
         events.append("fold")
-        folds.append((changed, stage, pairs))
+        folds.append((changed, stage, pairs, cluster))
 
     stage_fn = _host_transform(
         runtime._fold_direct_stage,
@@ -235,7 +240,10 @@ def test_direct_stage_folds_only_in_the_warps_that_hold_a_change(
         _fold_changed_pairs=record,
         _commit_direct_stage=_host_transform(
             runtime._commit_direct_stage,
+            cutlass=scalar,
             cute=SimpleNamespace(arch=SimpleNamespace(mbarrier_arrive=arrive)),
+            fence_release_shared_cluster=lambda: events.append("fence_cluster"),
+            mbar_arrive_relaxed_cluster=arrive_cluster,
         ),
     )
     raw_pipe = SimpleNamespace(
@@ -260,12 +268,41 @@ def test_direct_stage_folds_only_in_the_warps_that_hold_a_change(
             "spin",
             "wait",
             "fold",
-            *(["arrive"] if ttid % 32 == 0 else []),
+            *(["fence_cluster", "arrive_cluster"] if ttid % 32 == 0 else []),
             "release",
             "advance",
             "advance",
         ]
-    assert arrivals == [(("stage", 1), "leader", 32)] * len(warps)
+    assert arrivals == []
+    assert cluster_arrivals == [(("stage", 1), "leader", 32)] * len(warps)
+    assert all(cluster for _, _, _, cluster in folds)
+
+    # One-CTA stages (``producer_mask is None``) keep the CTA-scoped arrival.
+    one_cta_pipe = SimpleNamespace(
+        sync_object_full=SimpleNamespace(get_barrier=lambda index: ("stage", index)),
+        producer_mask=None,
+    )
+    one_cta_events: list[str] = []
+    one_cta_arrivals: list[tuple[object, object, int]] = []
+    commit_one_cta = _host_transform(
+        runtime._commit_direct_stage,
+        cutlass=scalar,
+        cute=SimpleNamespace(
+            arch=SimpleNamespace(
+                mbarrier_arrive=lambda b, p, c: (
+                    one_cta_events.append("arrive"),
+                    one_cta_arrivals.append((b, p, c)),
+                )
+            )
+        ),
+        fence_release_shared_cluster=lambda: one_cta_events.append("fence_cluster"),
+        mbar_arrive_relaxed_cluster=lambda *args: one_cta_events.append(
+            "arrive_cluster"
+        ),
+    )
+    commit_one_cta(0, one_cta_pipe, SimpleNamespace(index=1))
+    assert one_cta_events == ["arrive"]
+    assert one_cta_arrivals == [(("stage", 1), None, 32)]
 
     # Every pair of both sides belongs to one thread, which reports a change
     # for exactly the pairs the blocked tensors change.
@@ -273,17 +310,18 @@ def test_direct_stage_folds_only_in_the_warps_that_hold_a_change(
         return 0 if side is sides[0] else 1
 
     for n in (0, 1):
-        owned = [i for _, _, pairs in folds for s, i, _, _ in pairs if which(s) == n]
+        owned = [i for _, _, pairs, _ in folds for s, i, _, _ in pairs if which(s) == n]
         assert sorted(owned) == list(range(before[n].size))
     changes = [
         any(before[which(s)][i] != after[which(s)][i] for s, i, _, _ in pairs)
-        for _, _, pairs in folds
+        for _, _, pairs, _ in folds
     ]
-    assert [changed != 0 for changed, _, _ in folds] == changes
+    assert [changed != 0 for changed, _, _, _ in folds] == changes
     votes = [any(changes[lane] for lane in warp) for warp in warps]
     assert True in votes and False in votes
     lane = SimpleNamespace(index=0)
     fenced: list[int] = []
+    synced: list[int] = []
 
     def vote(predicate):
         assert predicate == changes[lane.index]
@@ -296,27 +334,53 @@ def test_direct_stage_folds_only_in_the_warps_that_hold_a_change(
             arch=SimpleNamespace(
                 vote_any_sync=vote,
                 fence_view_async_shared=lambda: fenced.append(lane.index),
-                sync_warp=lambda: None,
+                sync_warp=lambda: synced.append(lane.index),
             )
         ),
         _direct_scale_fold=fold,
     )
+    # Cluster mode omits the CTA-only async fence (lane 0 issues the cluster
+    # release after sync_warp) while still synchronizing the folding warps.
     for index, call in enumerate(folds):
         lane.index = index
         fold_changed(*call)
-    assert fenced == [i for i in range(threads) if votes[i // 32]]
+    expected_lanes = [i for i in range(threads) if votes[i // 32]]
+    assert fenced == []
+    assert synced == expected_lanes
     assert sides[0].sf_pairs == staged(after[0])
     assert sides[1].sf_pairs == staged(after[1])
     assert sides[0].words64 == staged(placed(data_a, valid_a))
     assert sides[1].words64 == staged(placed(data_b, local_b))
+
+    # One-CTA mode keeps fence_view_async_shared before sync_warp.
+    fenced.clear()
+    synced.clear()
+    fold_changed_noop = _host_transform(
+        runtime._fold_changed_pairs,
+        cutlass=scalar,
+        cute=SimpleNamespace(
+            arch=SimpleNamespace(
+                vote_any_sync=vote,
+                fence_view_async_shared=lambda: fenced.append(lane.index),
+                sync_warp=lambda: synced.append(lane.index),
+            )
+        ),
+        _direct_scale_fold=lambda *args: None,
+    )
+    for index, (changed, stage, pairs, _) in enumerate(folds):
+        lane.index = index
+        fold_changed_noop(changed, stage, pairs, False)
+    assert fenced == expected_lanes
+    assert synced == expected_lanes
 
 
 def test_direct_sides_fold_behind_one_vote_and_commit_once_per_warp() -> None:
     """Two direct sides have nothing to transpose, and real scales carry no
     sign: their stage (``_fold_direct_stage``) waits for the raw stage only
     (TMA loaded the K-major stage in place once the MMA had released it),
-    stores and fences only behind the warp's vote, and commits with one
-    arrival that counts for the warp's 32 lanes."""
+    stores and (on one CTA) fences only behind the warp's vote, and commits
+    with one arrival that counts for the warp's 32 lanes -- at cluster scope
+    on a CTA pair so the leader's 2-CTA MMA acquires both CTAs' shared memory."""
     stage = inspect.getsource(runtime._fold_direct_stage)
     body = stage.split('"""')[2]
     waits = re.findall(
@@ -341,6 +405,7 @@ def test_direct_sides_fold_behind_one_vote_and_commit_once_per_warp() -> None:
         for call in (
             "if cute.arch.vote_any_sync(",
             "_direct_scale_fold(",
+            "if cutlass.const_expr(not cluster):",
             "cute.arch.fence_view_async_shared()",
             "cute.arch.sync_warp()",
         )
@@ -348,15 +413,33 @@ def test_direct_sides_fold_behind_one_vote_and_commit_once_per_warp() -> None:
     assert order == sorted(order)
     commit = inspect.getsource(runtime._commit_direct_stage).split('"""')[2]
     assert re.search(
-        r"if ttid % 32 == 0:.*cute\.arch\.mbarrier_arrive\(\s*"
+        r"if ttid % 32 == 0:.*"
+        r"if cutlass\.const_expr\(ab_pipe\.producer_mask is not None\):.*"
+        r"fence_release_shared_cluster\(\).*"
+        r"mbar_arrive_relaxed_cluster\(\s*"
+        r"full\.get_barrier\(ab_state\.index\), ab_pipe\.producer_mask, 32\s*\).*"
+        r"else:.*"
+        r"cute\.arch\.mbarrier_arrive\(\s*"
         r"full\.get_barrier\(ab_state\.index\), ab_pipe\.producer_mask, 32\s*\)",
         commit,
         re.DOTALL,
     )
+    tile_loop = inspect.getsource(runtime.Sm100BlockScaledGemm._tile_loop)
     # Transposing sides keep the stage that writes every K-major word.
     assert re.search(
         r"fold_stage = \(\s*_transform_stage\s*"
         r"if cutlass\.const_expr\(lhs_transpose or rhs_transpose\)\s*"
         r"else _fold_direct_stage\s*\)",
-        inspect.getsource(runtime.Sm100BlockScaledGemm._tile_loop),
+        tile_loop,
+    )
+    # Leader's MMA warp acquires ``ab_pipe`` at cluster scope on ``paired_direct``.
+    mma_start = tile_loop.index("if warp == 4:")
+    mma_warp = tile_loop[
+        mma_start : tile_loop.index("c_pipe.producer_tail(", mma_start)
+    ]
+    assert re.search(
+        r"if cutlass\.const_expr\(\s*self\.paired_direct\s+or\b.*"
+        r"mbar_wait_shared_cluster\(\s*ab_pipe\.producer_get_barrier\(state\), state\.phase\s*\)",
+        mma_warp,
+        re.DOTALL,
     )

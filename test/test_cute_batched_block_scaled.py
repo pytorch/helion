@@ -2986,7 +2986,7 @@ _SHARED_ACCUMULATORS = {
 
 @pytest.mark.slow
 @pytest.mark.parametrize("case", list(_SHARED_ACCUMULATORS))
-def test_shared_accumulators_trace_for_the_device(case: str) -> None:
+def test_shared_accumulators_trace_for_the_device(case: str, tmp_path: Path) -> None:
     """Trace the batched consumer with two accumulators of 256 columns for
     SM103 without a device: the dense gate and the row placement on two
     CTAs a tile, and one team that drains two shared chunks before it gives
@@ -3054,6 +3054,28 @@ def test_shared_accumulators_trace_for_the_device(case: str) -> None:
         # machine. Set the getter's backing field as well.
         patch.setattr(CuTeDSL._get_dsl().envar, "_arch", "sm_103a")
         compiled = cute.compile(
-            make_block_scaled_entry(plan), *operands, no_jit_engine=True, no_cache=True
+            make_block_scaled_entry(plan),
+            *operands,
+            options=f"--keep-ptx --dump-dir={tmp_path}",
+            no_jit_engine=True,
+            no_cache=True,
         )
     assert "tcgen05" in str(compiled.ir_module)
+    (ptx_path,) = tmp_path.glob("*.ptx")
+    ptx = ptx_path.read_text()
+    if plan["cluster_m"] == 2:
+        assert (
+            "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;"
+            in ptx
+        )
+        assert "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra]," in ptx
+        assert (
+            "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64" in ptx
+            and "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;"
+            in ptx
+        )
+        assert "fence.proxy.async.shared::cta;" not in ptx
+    else:
+        assert "mbarrier.arrive.relaxed.cluster" not in ptx
+        assert "fence.proxy.async::generic.release.sync_restrict" not in ptx
+        assert "fence.proxy.async.shared::cta;" in ptx
