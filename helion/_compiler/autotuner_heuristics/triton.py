@@ -5616,10 +5616,12 @@ class TritonReductionHeuristic(AutotunerHeuristic):
 
         final_warps = cls._choose_reduction_num_warps(env, candidate, pd, num_sm)
         final_widths = dict(candidate.reduction_widths)
+        # A rollable axis that no sized reduction reads (a copied full slice)
+        # has no width to choose.
         rolled_loop_sizes = {
             block_id: final_widths[block_id]
             for block_id in rolled_ids
-            if block_id != primary_block_id
+            if block_id != primary_block_id and block_id in final_widths
         }
         return _LivenessTileAllocation(
             block_sizes=list(candidate.block_sizes),
@@ -5659,25 +5661,37 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             "num_stages": 1,
             "pid_type": "flat",
         }
-        if _is_standard_reduction(pd):
-            # Compiler-rolled reductions have no block_sizes slot. Full width is encoded as
-            # ``None``; a materialized full reduction has no reduction_loops knob at all.
-            rollable_ids = spec.rollable_reduction_block_ids()
-            reduction_loops: list[int | None] = []
-            for rl_spec in spec.reduction_loops:
-                block_id = rl_spec.block_id
-                if block_id not in rollable_ids:
-                    # Preserve the saved-config slot without proposing a chunk
-                    # that normalization would repair with a warning.
-                    reduction_loops.append(None)
-                    continue
-                width = (
-                    alloc.primary_r_block
-                    if block_id == pd.block_id
-                    else alloc.rolled_loop_sizes[block_id]
+        # Compiler-rolled reductions have no block_sizes slot. Full width is encoded as
+        # ``None``; a materialized full reduction has no reduction_loops knob at all.
+        # Every rolled reduction keeps the chunk the allocator chose for it, whatever
+        # the primary's category: a user-tiled primary emits its own width through
+        # block_sizes, but a rolled reduction beside it still needs its chunk.
+        rollable_ids = spec.rollable_reduction_block_ids()
+        reduction_loops: list[int | None] = []
+        for rl_spec in spec.reduction_loops:
+            block_id = rl_spec.block_id
+            if block_id not in rollable_ids:
+                # Preserve the saved-config slot without proposing a chunk
+                # that normalization would repair with a warning.
+                reduction_loops.append(None)
+                continue
+            if block_id == pd.block_id:
+                width = alloc.primary_r_block
+            elif block_id in alloc.rolled_loop_sizes:
+                width = alloc.rolled_loop_sizes[block_id]
+            else:
+                # Rollable but read by no sized reduction (a copied full
+                # slice): keep the default chunk the allocator budgeted for it.
+                reduction_loops.append(
+                    rl_spec._flat_config(spec, lambda fragment: fragment.default())
                 )
-                reduction_loops.append(None if width >= rl_spec.size_hint else width)
+                continue
+            reduction_loops.append(None if width >= rl_spec.size_hint else width)
+        if _is_standard_reduction(pd) or any(
+            width is not None for width in reduction_loops
+        ):
             seed["reduction_loops"] = reduction_loops
+        if _is_standard_reduction(pd):
             if pd.row_reread and cls._has_floor_batched_nonresident_grid(env):
                 evict = cls._reread_eviction_policies(
                     env, device_ir, seed, pd.reread_eviction_index
