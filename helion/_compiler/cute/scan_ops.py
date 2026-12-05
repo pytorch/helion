@@ -80,6 +80,7 @@ from .view_ops import refuse_unlisted_forms
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from ..device_ir import DeviceIR
     from ..device_ir import HelperFunctionGraphInfo
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceGridState
@@ -884,6 +885,54 @@ def _scan_combine_operator(helper_graph_info: HelperFunctionGraphInfo) -> str:
         ):
             return "min"
     raise exc.BackendUnsupported("cute", "associative_scan combine graph")
+
+
+def _combine_regroups_exactly(helper_graph_info: HelperFunctionGraphInfo) -> bool:
+    """Whether a scan may combine its elements in another grouping without
+    changing a bit of the result: every value of its combine graph is an
+    integer or a boolean.
+
+    The values are the streams (the graph's inputs), what the combine
+    function computes between them, and the literals it names.  An
+    associative combine of integers is associative exactly; one that rounds
+    on the way, such as ``(a.float() + b.float()).int()``, is associative
+    only up to its rounding, like a floating-point sum, although its streams
+    are integers.
+    """
+    for node in helper_graph_info.graph.nodes:
+        value = node.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            if value.dtype.is_floating_point or value.dtype.is_complex:
+                return False
+        elif isinstance(value, (float, complex)):
+            return False
+        if node.op == "call_function" and any(
+            isinstance(arg, (float, complex)) for arg in node.args
+        ):
+            return False
+    return True
+
+
+def _combine_emitted_as_written(helper_graph_info: HelperFunctionGraphInfo) -> bool:
+    """Whether the combine emitter writes a scan's combine function as the
+    kernel wrote it, by the five facts of ``_unsigned_warp_scan_refusal``:
+    no call passes a keyword, no operand is a Python number, no call takes
+    the maximum or the minimum of floating-point values, no call takes
+    tensor operands of different element types, and no value, a stream of
+    the scan or one the function computes, has an element type that
+    generated code spells as another type.  The facts are read from the
+    combine graph: ``torch.add(a, b, alpha=1)`` leaves no keyword there
+    (the argument is the call's default) and is the plain sum.
+
+    With one of them the function the kernel runs is another one than the
+    kernel wrote (``torch.add(a, b, alpha=2)`` is emitted as ``a + b``; an
+    emitted floating-point maximum drops a NaN on its left; operands of two
+    element types are promoted by the DSL's rule, not PyTorch's; what is
+    computed from ``a.to(torch.uint64)`` is computed as ``cutlass.Int64``,
+    with the sign PyTorch has wrapped away), and nothing says that one is
+    associative: only the grouping a scan has gives the values it gave.
+    """
+    return _unsigned_warp_scan_refusal(helper_graph_info) is None
 
 
 def cute_rank_sort_lines(
@@ -1813,9 +1862,18 @@ class _CuteScanEmitter:
         """Exchange per-warp totals through shared memory.
 
         Each warp publishes its inclusive total (its last lane in scan order);
-        every thread then folds the totals of the warps preceding its own in
-        scan order into an exclusive prefix and, separately, all of the group's
-        warps into the chunk total used for the lane-step carry.
+        every thread then needs the fold of the totals of the warps preceding
+        its own in scan order (an exclusive prefix) and, separately, of all of
+        the group's warps (the chunk total used for the lane-step carry).  It
+        folds them itself, one shared-memory read per warp of the group
+        (``fold_warp_totals``), or its warp scans them once
+        (``scan_warp_totals``): ``cute_scan_warp_totals`` says which, and a
+        config without it takes the warp scan for a scan that computes in
+        integers and the fold for one with a floating-point value
+        (``_combine_regroups_exactly``).  A kernel without static shapes
+        folds in every case, and so does a scan whose combine function the
+        emitter does not write as the kernel wrote it
+        (``_combine_emitted_as_written``).
         """
         if any(stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES for stream in streams):
             # This scan compiles only since its totals take their type back,
@@ -1870,6 +1928,47 @@ class _CuteScanEmitter:
                     f"if ({inclusive_valid}) else cutlass.Int32(0)"
                 )
         self.emit("cute.arch.sync_threads()")
+        # A config names the exchange or leaves it to the scan.  Left to it,
+        # a scan that computes in integers takes the warp scan, which the
+        # default config and the configs a search decodes name: it combines
+        # the totals in another grouping and gives the fold's values bit for
+        # bit.  A scan with a floating-point value keeps the fold, whose
+        # left-to-right rounding a config written without the knob was run
+        # with.  The warp scan is for a kernel with static shapes and for a
+        # combine function that is emitted as the kernel wrote it, which
+        # another grouping leaves associative: without either every scan
+        # folds, whatever a config names.
+        named = self.state.device_function.config.cute_scan_warp_totals
+        if not self.env.settings.static_shapes or not _combine_emitted_as_written(
+            self.helper_graph_info
+        ):
+            named = False
+        elif named is None:
+            named = _combine_regroups_exactly(self.helper_graph_info)
+        exchange = self.scan_warp_totals if named is True else self.fold_warp_totals
+        prefix, prefix_valid, total, total_valid = exchange(
+            streams, lane, buffers, valid_buffer, warp_in_group, group_warp, warps
+        )
+        # Every thread has read the totals before the next chunk overwrites them.
+        self.emit("cute.arch.sync_threads()")
+        outs, out_valid = self.merge(
+            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
+        )
+        return outs, out_valid, (total, total_valid if self.track_valid else None)
+
+    def fold_warp_totals(
+        self,
+        streams: list[_CuteScanStream],
+        lane: str,
+        buffers: list[str],
+        valid_buffer: str | None,
+        warp_in_group: str,
+        group_warp: str,
+        warps: int,
+    ) -> tuple[list[str], str, list[str], str]:
+        """Every thread folds the group's warp totals itself, in scan order:
+        those of the warps before its own into the prefix, all of them into
+        the total.  ``warps`` shared-memory reads and merges per thread."""
         prefix = [self.new_var("scan_pre") for _ in streams]
         total = [self.new_var("scan_total") for _ in streams]
         for stream, pre_var, total_var in zip(streams, prefix, total, strict=True):
@@ -1932,12 +2031,130 @@ class _CuteScanEmitter:
             self.emit(
                 f"{prefix_valid} = ({merged_prefix_valid}) if {before} else ({prefix_valid})"
             )
-        # Every thread has read the totals before the next chunk overwrites them.
-        self.emit("cute.arch.sync_threads()")
-        outs, out_valid = self.merge(
-            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
+        return prefix, prefix_valid, total, total_valid
+
+    def scan_warp_totals(
+        self,
+        streams: list[_CuteScanStream],
+        lane: str,
+        buffers: list[str],
+        valid_buffer: str | None,
+        warp_in_group: str,
+        group_warp: str,
+        warps: int,
+    ) -> tuple[list[str], str, list[str], str]:
+        """Each warp scans the group's warp totals once (``cute_scan_warp_totals``).
+
+        Lane ``p`` of every warp reads the total of the ``p``-th warp in scan
+        order, the lanes scan them with shuffles (Kogge-Stone, as the warp's
+        own elements), and each thread takes the prefix of the warps before
+        its own and the group total from the lanes that hold them: one read
+        and ``log2(warps)`` merges per thread where the fold makes ``warps``
+        of each.  Every merge keeps the earlier operand on its left, as the
+        fold's.
+        """
+        slot = lane
+        if warps < _CUTE_WARP_SIZE:
+            slot = self.new_var("scan_tot_slot")
+            self.emit(
+                f"{slot} = {lane} if {lane} < {warps} else cutlass.Int32({warps - 1})"
+            )
+        source = self.new_var("scan_tot_warp")
+        self.emit(
+            f"{source} = cutlass.Int32({warps - 1}) - {slot}"
+            if self.reverse
+            else f"{source} = {slot}"
         )
-        return outs, out_valid, (total, total_valid if self.track_valid else None)
+        values: list[str] = []
+        for stream, buffer in zip(streams, buffers, strict=True):
+            value = self.new_var("scan_tot")
+            slot = f"{buffer}[{group_warp} + {source}]"
+            self.emit(f"{value} = {_cute_warp_total(stream, slot)}")
+            values.append(value)
+        # A lane past the group's warps holds no total; it is never read
+        # back, and no lane that holds one takes a value from it.
+        valid: str | None = None
+        if valid_buffer is not None:
+            valid = self.new_var("scan_tot_valid")
+            held = f"{valid_buffer}[{group_warp} + {source}] != cutlass.Int32(0)"
+            self.emit(
+                f"{valid} = ({held}) and ({lane} < {warps})"
+                if warps < _CUTE_WARP_SIZE
+                else f"{valid} = {held}"
+            )
+        distance = 1
+        while distance < warps:
+            peers: list[str] = []
+            for stream, value in zip(streams, values, strict=True):
+                peer = self.new_var("scan_tot_peer")
+                self.emit(
+                    f"{peer} = {self.shuffle('up', value, str(distance), stream.is_bool)}"
+                )
+                peers.append(peer)
+            peer_valid: str | None = None
+            if valid is not None:
+                peer_valid = self.new_var("scan_tot_peer_valid")
+                self.emit(
+                    f"{peer_valid} = {self.shuffle('up', valid, str(distance), True)}"
+                )
+            values, valid = self.merge(
+                streams,
+                peers,
+                values,
+                f"{lane} >= {distance}",
+                left_valid=peer_valid,
+                right_valid=valid,
+            )
+            distance *= 2
+        position = self.new_var("scan_tot_position")
+        self.emit(
+            f"{position} = cutlass.Int32({warps - 1}) - {warp_in_group}"
+            if self.reverse
+            else f"{position} = {warp_in_group}"
+        )
+        before = self.new_var("scan_tot_before")
+        self.emit(
+            f"{before} = ({position} - cutlass.Int32(1)) if {position} > 0 "
+            f"else cutlass.Int32(0)"
+        )
+        prefix: list[str] = []
+        total: list[str] = []
+        for stream, value in zip(streams, values, strict=True):
+            pre_var = self.new_var("scan_pre")
+            self.emit(
+                f"{pre_var} = {self.shuffle('idx', value, before, stream.is_bool)}"
+            )
+            prefix.append(pre_var)
+            total_var = self.new_var("scan_total")
+            self.emit(
+                f"{total_var} = "
+                f"{self.shuffle('idx', value, str(warps - 1), stream.is_bool)}"
+            )
+            total.append(total_var)
+        prefix_valid = self.new_var("scan_pre_valid")
+        total_valid = self.new_var("scan_total_valid")
+        if valid is None:
+            self.emit(f"{prefix_valid} = {position} > 0")
+            self.emit(f"{total_valid} = cutlass.Boolean(True)")
+        else:
+            self.emit(
+                f"{prefix_valid} = ({position} > 0) and "
+                f"{self.shuffle('idx', valid, before, True)}"
+            )
+            self.emit(
+                f"{total_valid} = {self.shuffle('idx', valid, str(warps - 1), True)}"
+            )
+        return prefix, prefix_valid, total, total_valid
+
+
+def has_associative_scan(device_ir: DeviceIR) -> bool:
+    """Whether the kernel scans (``torch.cumsum``, ``hl.associative_scan``).
+    Structure only: whether a scan spans more than one warp, where
+    ``cute_scan_warp_totals`` changes its code, is the config's to decide."""
+    return any(
+        info.graph.find_nodes(op="call_function", target=_associative_scan)
+        for info in device_ir.graphs
+    )
 
 
 def _cute_scan_axis_is_unit(size: object) -> bool:

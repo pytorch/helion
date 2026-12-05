@@ -1362,6 +1362,12 @@ class ConfigSpec:
         # the configs it decodes ``cute_pointer_packets`` where they have
         # vector lanes (``pointer_packets.has_device_pointer_accesses``).
         self.cute_pointer_packet_sites = False
+        # Set by DeviceIR analysis: whether the kernel has a scan
+        # (``torch.cumsum``, ``hl.associative_scan``), none in a kernel with a
+        # matmul or without static shapes.  The search then gives the configs
+        # it decodes ``cute_scan_warp_totals``
+        # (``scan_ops.has_associative_scan``).
+        self.cute_scan_sites = False
         # Set by DeviceIR analysis: the names (``MemoryOpFact.tensor_name``)
         # of the stored tensors whose base is on no 16-byte boundary, none in
         # a kernel with a matmul.  Config normalization reads
