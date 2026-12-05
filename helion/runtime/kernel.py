@@ -5893,10 +5893,35 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             self.set_config(config)
         elif (config := self._implicit_config()) is not None:
             with measure("BoundKernel.set_config"):
-                self.set_config(config)
+                self._set_implicit_config(config)
         else:
             with measure("BoundKernel.autotune"):
                 self.autotune(args, force=False)
+
+    def _set_implicit_config(self, config: Config) -> None:
+        """``set_config(config)``, except that a promoted default the backend
+        refuses to compile falls back to the autotuning reference config where
+        the backend allows it (``Backend.falls_back_from_refused_default``)."""
+        try:
+            self.set_config(config)
+        except (exc.InvalidConfig, exc.BackendUnsupported) as error:
+            if not (
+                self.env.backend.falls_back_from_refused_default
+                and self.kernel._fixed_config_kind() == "default"
+                # Ranks would have to agree on the fallback.
+                and self.env.process_group_name is None
+            ):
+                raise
+            reference = self._unsearched_config(
+                self.config_spec.autotune_reference_config()
+            )
+            if reference == config:
+                raise
+            decorator = self.format_kernel_decorator(reference, self.settings)
+            log.warning(
+                f"The default config failed to compile ({error}); using:\n\t{decorator}"
+            )
+            self.set_config(reference)
 
     # pyrefly: ignore [bad-return]
     def run_ref(self, *args: object) -> _R:
