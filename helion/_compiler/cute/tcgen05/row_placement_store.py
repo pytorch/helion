@@ -7,7 +7,7 @@ tensors, read from a table, so the epilogue stores the rows itself:
 
 * per output tile, ahead of the accumulator wait, each epilogue lane reads
   the route and the owner of the rows whose chunks it will store, at the
-  rows the source reads the tables at (``_rows_ahead``), and keeps the
+  same group-relative rows used by the source, and keeps the
   addresses of their destination rows
   (``_tcgen05_row_placement_runtime.staged_row_addresses``; 0 for a row
   without a destination);
@@ -35,19 +35,15 @@ import ast
 import textwrap
 from typing import TYPE_CHECKING
 
-import torch
-
 from .... import exc
 from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
-from ...device_function import TensorArg
 from ..cutedsl_compat import emit_pipeline_advance
 from ..device_state import Tcgen05Orientation
 from ..strategies import tcgen05_is_two_cta_m128
 
 if TYPE_CHECKING:
     from ...inductor_lowering import CodegenState
-    from ..device_state import CuteTcgen05GroupedPlan
     from ..device_state import CuteTcgen05StoreValue
 
 PLACEMENT_RUNTIME = "_helion_tc_place"
@@ -68,98 +64,6 @@ def _placed_value(state: CodegenState) -> CuteTcgen05StoreValue | None:
         if placement is not None and node in placement.stores:
             return value
     return None
-
-
-def _rows_ahead(
-    grouped: CuteTcgen05GroupedPlan,
-    layout_dtype: torch.dtype,
-    row_dtype: torch.dtype,
-) -> str | None:
-    """The source rows of a group ahead of the worklist's row 0 (an Int32
-    expression), or ``None`` where there are none by construction.
-
-    The source reads the tables at its own row ``m`` of the group, which is
-    row ``start + m`` of ``A``.  The worklist's rows count from the group's
-    first row that is not ahead of ``A`` (the rows at and behind the last
-    row of ``A`` are its rows too): for a group whose ``start`` is negative
-    the prologue leaves out the ``-start`` rows ahead of row 0, and the
-    worklist's row ``r`` is the source's ``r - start``.  A source that clamps
-    its start (``clipped_negative_start``) counts from the clamped row itself.
-
-    A row ahead of ``A`` is an index out of range in the source's gather
-    (KNOWN_GAPS.md, ``index-tensor-out-of-bounds``): the compiled source
-    bounds a gathered row from above only and reads the memory in front of
-    ``A`` there, and reference mode's masked load reads zeros.  The worklist
-    neither reads nor stores such a row.
-
-    The count comes from one entry of the layout tensor, the group's own,
-    read again in the type the prologue reads it in
-    (``cute_mma._emit_tcgen05_device_segments_setup``).  Like the
-    prologue's, the read loads the entry by the width of the launch's type
-    and converts it to ``layout_dtype``, the type of the bind, before it
-    computes.  A launch is held to a layout of that type: the plan of a
-    placed worklist names it (``cute_mma._worklist_names_layout_type``),
-    and behind the launch's guard the bound layout of every read is held.
-    Whatever the number of groups:
-
-    * offsets: ``start`` is the group's offset.  Where the row indices
-      (``row_dtype``) are narrower than the layout, the source narrows the
-      start where it meets them, and so does this read: the offset, or the
-      clamped start (which may be negative again once narrowed, so it then
-      has rows ahead as well).
-    * split sizes: ``start`` is the sum of the sizes ahead of the group,
-      which the prologue has walked (a sum that wraps where the source's
-      does); the epilogue does not add them again.  The prologue clips the
-      group's size to the rows of the loop and keeps those that are not
-      ahead of row 0, so the rows ahead are the clipped size less the rows
-      the group kept (``problem_m``): ``-start`` for a group with rows whose
-      start is negative, and none for one that starts at or behind row 0.
-      The difference is clamped at 0: the size is read a second time, and
-      a store into the layout since the prologue (below) must not make it
-      a negative row.
-
-    In both forms the count lies between 0 and ``A.size(0)`` less the
-    group's rows, whatever the entry holds when it is read again, so a live
-    row reads the tables at a row from 0 to below ``A.size(0)`` (the launch
-    guard keeps the layout disjoint from both destinations; without it, a
-    destination that overlaps the layout is a race between tiles in the
-    source's generic lowering as well, and the second read may see another
-    entry than the prologue did).
-    """
-    narrow = row_dtype.itemsize < layout_dtype.itemsize
-    if grouped.clipped_negative_start and not narrow:
-        return None
-    assert grouped.m_size is not None
-    layout_int = "cutlass.Int64" if layout_dtype is torch.int64 else "cutlass.Int32"
-    # The type the start has where it meets the rows.
-    start_int = "cutlass.Int32" if narrow else layout_int
-
-    def entry(index: str) -> str:
-        return (
-            f"({grouped.layout}.iterator + cutlass.Int64({index}) * "
-            f"cutlass.Int64({grouped.layout}.layout.stride[0])).load()"
-        )
-
-    if grouped.device_layout_kind != "offsets":
-        # The prologue's ``visible_extent`` of the group is its clipped size
-        # plus ``min(start, 0)``.
-        size = f"cutlass.Int64({start_int}({entry(grouped.group_idx)}))"
-        return (
-            f"cutlass.Int32(max(min(max({size}, cutlass.Int64(0)), "
-            f"cutlass.Int64({grouped.m_size})) - cutlass.Int64({grouped.problem_m}), "
-            f"cutlass.Int64(0)))"
-        )
-    start = f"{layout_int}({entry(grouped.group_idx)})"
-    if grouped.clipped_negative_start:
-        start = f"max({start}, {layout_int}(0))"
-    if narrow:
-        start = f"{start_int}({start})"
-    start = f"cutlass.Int64({start})"
-    return (
-        f"cutlass.Int32(min(max(cutlass.Int64(0) - max({start}, "
-        f"cutlass.Int64({-grouped.m_size})), cutlass.Int64(0)), "
-        f"cutlass.Int64({grouped.m_size}) - cutlass.Int64({grouped.problem_m})))"
-    )
 
 
 def codegen_row_placement_store(state: CodegenState) -> ast.AST | None:
@@ -291,27 +195,9 @@ def codegen_row_placement_store(state: CodegenState) -> ast.AST | None:
         ),
     ]
     tile_columns = f"{grouped.cta_tile_idx_n} * cutlass.Int32({bn})"
-    # The tile's first row and the group's row count, both as the source
-    # counts rows (``_rows_ahead``).
+    # Rows of the worklist are in source order, including a zero-filled prefix.
     tile_rows = f"{grouped.cta_tile_idx_m} * cutlass.Int32({bm})"
     live_rows = grouped.problem_m
-    (layout,) = (
-        argument.fake_value
-        for argument in df.arguments
-        if isinstance(argument, TensorArg) and argument.name == grouped.layout
-    )
-    # The rows of the gather, whose type the source computes a group's start
-    # in (``value.segment_store_row_index`` is the worklist proof's row node).
-    assert value.segment_store_row_index is not None
-    source_row = value.segment_store_row_index.meta["val"]
-    assert isinstance(source_row, torch.Tensor)
-    rows_ahead = _rows_ahead(grouped, layout.dtype, source_row.dtype)
-    source_rows: list[str] = []
-    if rows_ahead is not None:
-        row_shift = var("place_row_shift")
-        source_rows = [f"{row_shift} = {rows_ahead}"]
-        tile_rows = f"{tile_rows} + {row_shift}"
-        live_rows = f"{live_rows} + {row_shift}"
     body = [
         # A tile of the right shape: the TMEM copy is partitioned by shape.
         (
@@ -352,7 +238,6 @@ def codegen_row_placement_store(state: CodegenState) -> ast.AST | None:
             f"{addresses} = cute.make_rmem_tensor(cute.make_layout("
             f"cute.size({ttr_racc}) // {packet}), cutlass.Int64)"
         ),
-        *source_rows,
         (
             f"{PLACEMENT_RUNTIME}.staged_row_addresses({addresses}, {tiled_copy}, "
             f"{coordinates}, {value.epi_tidx}, {lanes}, {tile_rows}, "

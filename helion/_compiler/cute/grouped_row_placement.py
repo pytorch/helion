@@ -29,8 +29,7 @@ one, is read at that column for every row).
 
 The stores do not race while the two destinations are disjoint from each
 other and from the five tensors the form reads: ``A``, the weights, the
-layout tensor (the groups' offsets or sizes; the store epilogue reads it
-again where the source does not clamp its start) and the two tables.  Under
+layout tensor (the groups' offsets or sizes) and the two tables.  Under
 the launch guard the bind proves that for its operands and the launch keeps
 it for later ones.  A config without the guard accepts destinations that
 overlap each other, as the kernel's generic lowering does, and they can

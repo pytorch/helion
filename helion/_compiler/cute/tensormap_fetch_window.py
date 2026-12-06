@@ -43,6 +43,9 @@ states the same rule for its own rewrite (``tensormap_replace`` of
 ``cutlass.experimental.primitives.nvvm_wrapper``): keeping the window
 (``keep_oob_fetch_window``) is "only legal when at least 128 KiB of mapped
 memory follows the descriptor's global address after the replacement".
+A placed group that begins before the operand and crosses row zero uses its
+signed first row as the shift. Its map begins at the operand's base and ends
+at the group's last row. Its negative box coordinates read as zeros.
 Where the window cannot be shown to lie inside the operand (rows whose
 strides the kernel learns at launch, a map rewritten to a part of the tensor
 it was built for, pointer tables the caller builds, an operand smaller than
@@ -107,7 +110,9 @@ def fetch_window_rows(
 def row_shift_expr(window_rows: int, group_rows: str, rows_in_front: str) -> str:
     """The rows a group's map starts in front of the group, as a 32-bit device
     expression: the window's rows less the group's own, but at most the rows
-    the operand holds in front of the group."""
+    the operand holds in front of the group. A group crossing row zero has
+    a signed first row in ``rows_in_front``: this returns that row, putting
+    the map at the operand's base and its missing prefix before coordinate 0."""
     return (
         f"min(max(cutlass.Int32({window_rows}) - {group_rows}, cutlass.Int32(0)), "
         f"cutlass.Int32({rows_in_front}))"

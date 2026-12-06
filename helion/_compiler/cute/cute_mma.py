@@ -13972,7 +13972,7 @@ def _emit_tcgen05_device_segments_setup(
     k_size: int,
     layout_dtype: torch.dtype,
     row_dtype: torch.dtype,
-    rows_behind: bool = False,
+    keep_all_rows: bool = False,
 ) -> None:
     """Materialize clipped source intervals from a compact device layout.
 
@@ -14006,44 +14006,22 @@ def _emit_tcgen05_device_segments_setup(
     that type (``group_end``), where the layout's would wrap for a start
     among the rows of a source of more than ``2**30`` rows.
 
-    A group is clipped to the rows of the packed operand.  With
-    ``rows_behind`` it is clipped in front only: it keeps the rows of the
-    source's row loop that lie at or behind the operand's last row.  That is
-    a placed worklist, whose destination rows come from a table: the source's
-    masked gather reads a row behind the last one as zeros and stores its
-    result, and so does the worklist, whose row map ends at the operand's
-    last row.  (A row in front of the operand is an index out of range in
-    that gather, KNOWN_GAPS.md ``index-tensor-out-of-bounds``: the compiled
-    source reads the memory in front of the operand there, and the worklist
-    neither reads nor stores the row.)  The
-    start stays inside ``[0, M]`` and the extent is at most ``M``, the rows
-    of the loop, so a group has no more row tiles than a clipped one can
-    and a tile's row stays below ``2 * M`` plus a tile.  Only the immutable
-    map over the operand counts a tile's row from row 0, and it is given to
-    an operand of fewer than 2**31 elements in rows of 64 or more
-    (``_tcgen05_full_allocation_b_index_domain``), so that row is an Int32.
+    A worklist that stores to a table-selected destination or a flat window
+    keeps the source loop's rows, including rows outside the packed operand.
+    Its extent is at most M. A group wholly outside starts at M, where TMA
+    returns zeros. A placed group crossing row zero starts at its signed
+    source coordinate. Its dynamic map starts at the operand's base and its
+    immutable map already covers the operand. Either map zero-fills the
+    prefix and fetches the remaining rows in the source's order. The route
+    and owner tables are indexed by the group's unchanged row numbers.
+    The signed tensor coordinates, including the tile's padded tail, lie
+    between -M and 2*M + one tile. Placed worklists fit A in fewer than
+    2**31 elements and require at least 64 elements per row, so these
+    coordinates fit the TMA instruction's signed 32-bit type.
 
-    A worklist whose program stores into rows of a flat buffer keeps every
-    row of the loop (``grouped.source_starts``, in either orientation): a
-    store of the source whose index lies inside the buffer writes the
-    program of the zeros that its masked gather reads in a row ahead of the
-    operand as well as behind it.  A group's extent is then its rows of the
-    loop, at most ``M``, and its start one of three:
-
-    * a group that starts at or behind row 0 starts there, or at the
-      operand's end: a placed group's start;
-    * a group that ends at or ahead of row 0 starts at the operand's end,
-      where every box loads zeros;
-    * a group across row 0 starts at row 0 with the rows it has inside the
-      operand, and the rows ahead of the operand follow them, behind the
-      group's row map, where the boxes load zeros.  (A box ahead of a map
-      has no measured behaviour, so no tile's row is negative.)
-
-    The prologue also writes the source's first row of each group, in 64
-    bits, to the table the plan names: the lanes and the row map take from
-    it which of a group's rows the operand has and the source's number of
-    each row (``worklist_program_store._SourceRows``), without a second
-    read of the layout.
+    A flat-window program instead rotates a crossing group's missing prefix
+    behind its group-specific map. Its lanes recover source row numbers
+    from the original start in the separate Int64 source_starts table.
     """
     assert grouped.device_split_sizes
     assert grouped.m_size is not None
@@ -14127,10 +14105,10 @@ def _emit_tcgen05_device_segments_setup(
             ),
         ]
     )
-    rows_ahead = grouped.source_starts is not None
-    assert rows_behind or not rows_ahead
-    kept_start = df.new_var("tcgen05_grouped_kept_start") if rows_ahead else None
-    if rows_ahead:
+    rotate_prefix = grouped.source_starts is not None
+    assert keep_all_rows or not rotate_prefix
+    kept_start = df.new_var("tcgen05_grouped_kept_start") if keep_all_rows else None
+    if rotate_prefix:
         source_starts_ptr = df.new_var("tcgen05_grouped_source_starts_smem_ptr")
         prefix.extend(
             [
@@ -14153,12 +14131,15 @@ def _emit_tcgen05_device_segments_setup(
         assert kept_start is not None
         zero = f"{layout_int_type}(0)"
         rows = f"{layout_int_type}({grouped.m_size})"
+        # Placed rows use a signed TMA coordinate for a crossing group;
+        # a flat-window program rotates that group's prefix behind its map.
+        crossing_start = zero if rotate_prefix else kept_start
         return [
             f"    {visible_extent} = {extent}",
             f"    {kept_start} = {start}",
             (
                 f"    {visible_start} = min({kept_start}, {rows}) if "
-                f"{kept_start} >= {zero} else ({zero} if {kept_start} + "
+                f"{kept_start} >= {zero} else ({crossing_start} if {kept_start} + "
                 f"{visible_extent} > {zero} else {rows})"
             ),
         ]
@@ -14246,32 +14227,13 @@ def _emit_tcgen05_device_segments_setup(
                         f"    {source_extent} = {at_rows(clamped_extent)}",
                     ]
                 )
-                if rows_ahead:
+                if keep_all_rows:
                     setup_lines.extend(
                         kept(
                             source_start,
                             f"min(max({source_extent}, {layout_int_type}(0)), "
                             f"{layout_int_type}({grouped.m_size}))",
                         )
-                    )
-                elif rows_behind:
-                    # As for an unclamped start below: the rows of the loop
-                    # that are not in front of the operand.
-                    setup_lines.extend(
-                        [
-                            (
-                                f"    {visible_start} = min(max({source_start}, "
-                                f"{layout_int_type}(0)), "
-                                f"{layout_int_type}({grouped.m_size}))"
-                            ),
-                            (
-                                f"    {visible_extent} = max(min(max("
-                                f"{source_extent}, {layout_int_type}(0)), "
-                                f"{layout_int_type}({grouped.m_size})) + "
-                                f"min({source_start}, {layout_int_type}(0)), "
-                                f"{layout_int_type}(0))"
-                            ),
-                        ]
                     )
                 else:
                     setup_lines.extend(
@@ -14299,7 +14261,7 @@ def _emit_tcgen05_device_segments_setup(
                             ),
                         ]
                     )
-            elif grouped.clipped_negative_start and rows_ahead:
+            elif grouped.clipped_negative_start and keep_all_rows:
                 # The source's own clamps leave no row ahead of the operand.
                 setup_lines.extend(
                     kept(
@@ -14321,36 +14283,16 @@ def _emit_tcgen05_device_segments_setup(
                             f"    {visible_extent} = min(max({raw_extent} + "
                             f"min({raw_start}, {layout_int_type}(0)), "
                             f"{layout_int_type}(0)), "
-                            f"{layout_int_type}({grouped.m_size})"
-                            + ("" if rows_behind else f" - {visible_start}")
-                            + ")"
+                            f"{layout_int_type}({grouped.m_size}) - {visible_start})"
                         ),
                     ]
                 )
-            elif rows_ahead:
+            elif keep_all_rows:
                 setup_lines.extend(
                     kept(
                         raw_start,
                         f"min({raw_extent}, {layout_int_type}({grouped.m_size}))",
                     )
-                )
-            elif rows_behind:
-                # The rows of the loop that are not in front of the operand:
-                # at most M of them, less those a negative start puts ahead.
-                setup_lines.extend(
-                    [
-                        (
-                            f"    {visible_start} = min(max({raw_start}, "
-                            f"{layout_int_type}(0)), "
-                            f"{layout_int_type}({grouped.m_size}))"
-                        ),
-                        (
-                            f"    {visible_extent} = max(min({raw_extent}, "
-                            f"{layout_int_type}({grouped.m_size})) + "
-                            f"min({raw_start}, {layout_int_type}(0)), "
-                            f"{layout_int_type}(0))"
-                        ),
-                    ]
                 )
             else:
                 end, clipped_end = group_end(
@@ -14392,30 +14334,13 @@ def _emit_tcgen05_device_segments_setup(
                     f"    {raw_end} = {running_end}",
                 ]
             )
-            if rows_ahead:
+            if keep_all_rows:
                 setup_lines.extend(
                     kept(
                         running_start,
                         f"min(max({raw_split_value}, {layout_int_type}(0)), "
                         f"{layout_int_type}({grouped.m_size}))",
                     )
-                )
-            elif rows_behind:
-                setup_lines.extend(
-                    [
-                        (
-                            f"    {visible_start} = min(max({running_start}, "
-                            f"{layout_int_type}(0)), "
-                            f"{layout_int_type}({grouped.m_size}))"
-                        ),
-                        (
-                            f"    {visible_extent} = max(min(max("
-                            f"{raw_split_value}, {layout_int_type}(0)), "
-                            f"{layout_int_type}({grouped.m_size})) + "
-                            f"min({running_start}, {layout_int_type}(0)), "
-                            f"{layout_int_type}(0))"
-                        ),
-                    ]
                 )
             else:
                 setup_lines.extend(
@@ -14459,7 +14384,7 @@ def _emit_tcgen05_device_segments_setup(
                 ),
             ]
         )
-        if rows_ahead:
+        if rotate_prefix:
             setup_lines.append(
                 f"    {grouped.source_starts}[cutlass.Int32({group_idx})] = "
                 f"cutlass.Int64({kept_start})"
@@ -18882,9 +18807,8 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
     - a worklist that stores a program of its accumulator
       (``grouped_worklist_program``), at any tile and ring: its kernel had
       no worklist before, so no launch that worked is turned away;
-    - a worklist whose rows are placed (``grouped_row_placement``), which
-      reads its group's entry a second time in the epilogue, for the rows
-      ahead of the packed operand;
+    - a worklist whose rows are placed (``grouped_row_placement``), whose
+      prologue computes each group's signed start and extent from the entries;
     - an N,M ring past seven stages
       (``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``);
     - a row tile above 128 rows on a buffer whose tile the heuristic
@@ -19734,20 +19658,9 @@ def _emit_mma_pipeline(
         plan.rhs_rank3_worklist_store_info is not None
         and plan.rhs_rank3_worklist_store_info.row_placement is not None
     )
-    # A placed worklist stores the rows of a group that lie behind the packed
-    # operand's last row as the source's masked gather gives them, from
-    # zeros: its groups keep those rows and its row map ends at the
-    # operand's last row, so the boxes behind it load zeros. (The N,M
-    # orientation of a placed worklist is refused below.)  So does a
-    # worklist whose program stores into rows of a flat buffer, which can
-    # hold such a row (``_worklist_program_destination_decline``), in either
-    # orientation: the prologue's rows of a group and the packed operand's
-    # row map are one code for both.  Such a program's groups also keep the
-    # rows that lie ahead of the operand's first row, which the buffer can
-    # hold as well: the prologue schedules them behind the rows the operand
-    # has of the group, where the boxes load zeros too
-    # (``CuteTcgen05GroupedPlan.source_starts``).
-    placed_rows_behind = (placed_plan and not plan.tcgen05_nm_orientation) or (
+    # Both destinations can hold rows outside the packed operand. The
+    # worklist contracts them from TMA zero fill just like an in-range row.
+    keep_group_rows = (placed_plan and not plan.tcgen05_nm_orientation) or (
         plan.rhs_rank3_worklist_store_info is not None
         and _worklist_program_stores_a_window(plan.rhs_rank3_worklist_store_info)
     )
@@ -19770,7 +19683,7 @@ def _emit_mma_pipeline(
             k_size=plan.k_total_size,
             layout_dtype=plan.rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype,
             row_dtype=worklist_lhs.row_index.meta["val"].dtype,
-            rows_behind=placed_rows_behind,
+            keep_all_rows=keep_group_rows,
         )
     emitted = Tcgen05EmittedKernel(prefix=prefix)
 
@@ -23419,31 +23332,24 @@ def _emit_mma_pipeline(
             else grouped_tensormap_a_smem_ptr
         )
 
-    # The first row of a group's map. The shift is at most the group's first
-    # row, so the map starts inside the operand, and a row stride is whole
-    # 16-byte units, as every TensorMap requires, so the moved base is as
-    # aligned as the group's own.
+    # For a placed group that crosses row zero, the shift is its negative
+    # starting coordinate. Subtraction leaves the descriptor base at A's
+    # first row. Other maps start far enough ahead to keep the fetch window.
     grouped_row_map_start = (
         f"{plan.tcgen05_grouped_global_m_start} - {grouped_tensormap_row_shift}"
         if grouped_row_maps_windowed
         else f"{plan.tcgen05_grouped_global_m_start}"
     )
 
-    # A placed group can run past the operand (``placed_rows_behind``). Its
-    # map holds the rows it has inside the operand, ``map_rows``, and ends at
-    # the operand's last row; the shift is counted from those rows, so the
-    # map of a group with few or none of them still holds the window. The
-    # boxes behind the map load zeros. Every placed worklist has such a map
-    # or the immutable one: its proof asks for an operand that holds the
-    # window (``_rank3_rhs_placed_store_info``).  A program that stores into
-    # rows of a flat buffer has such a map alone
-    # (``_worklist_program_keeps_row_maps``; its proof asks for the window in
-    # ``_worklist_program_destination_decline``): the rows of a group that
-    # starts ahead of the operand lie behind the map's end as well.
+    # A kept group can run past the operand. Its descriptor ends no later
+    # than the packed operand's last row. For a placed group crossing row
+    # zero, map_rows includes its missing prefix and the negative row shift
+    # removes it from the actual map extent. A flat-window program instead
+    # puts that prefix behind the group's map (see source_starts).
     grouped_tensormap_map_rows = df.new_var("tcgen05_grouped_tensormap_map_rows")
-    grouped_row_map_clipped = placed_rows_behind and grouped_row_maps_windowed
+    grouped_row_map_clipped = keep_group_rows and grouped_row_maps_windowed
     assert (
-        not placed_rows_behind
+        not keep_group_rows
         or (
             plan.tcgen05_grouped_full_allocation_b
             if plan.tcgen05_nm_orientation
@@ -24289,17 +24195,20 @@ def _emit_mma_pipeline(
                     assert grouped_plan is not None
                     assert plan.tcgen05_grouped_global_m_start is not None
                     assert grouped_row_window_rows is not None
-                    # Rows of the fetch window, less the group's own, but at
-                    # most the rows in front of the group. A placed group may
-                    # run past the operand: its map ends at the operand's
-                    # last row, and its shift is taken from those rows.
+                    # A positive shift keeps the fetch window inside A; a
+                    # negative one keeps the descriptor base at A's start.
                     map_rows = grouped_plan.problem_m
                     if grouped_row_map_clipped:
                         map_rows = grouped_tensormap_map_rows
+                        start = plan.tcgen05_grouped_global_m_start
+                        if placed_plan:
+                            # Negative coordinates are relative to a map at
+                            # row zero. The group has at most M rows, and
+                            # this subtraction must also stay inside Int32.
+                            start = f"max({start}, cutlass.Int32(0))"
                         inside_rows = (
                             f"min({grouped_plan.problem_m}, "
-                            f"cutlass.Int32({plan.m_size}) - "
-                            f"{plan.tcgen05_grouped_global_m_start})"
+                            f"cutlass.Int32({plan.m_size}) - {start})"
                         )
                         if grouped_plan.source_starts is not None:
                             # A group across row 0 starts at row 0 with the
