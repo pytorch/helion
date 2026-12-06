@@ -529,13 +529,12 @@ def glm5_3_attn_out_tp4(
     for rt_t in hl.tile(rows, block_size=1):
         if route:
             rt_token = rt_t.begin
-            # The routing bias first: its load overlaps the rstd's wait.
-            route_bias = correction_bias[:]
             rt_scale = torch.rsqrt(
                 torch.sum(norm_partial[rt_token, :]) / hidden + NORM_EPS
             )
             lg_total = router_sum[rt_token, :] * rt_scale
             router_logits[rt_token, :] = lg_total
+            route_bias = correction_bias[:]
             rt_ids, rt_weights, rt_bits = _route(
                 lg_total,
                 route_bias,
