@@ -681,6 +681,10 @@ def join_roots(
         "tcgen05_grouped_global_m_start + tcgen05_grouped_cta_tile_idx_m * "
         f"cutlass.Int32({row_tile})"
     )
+    if any("row_placement_slots" in plan for plan in root.plans):
+        # A placed group can begin before the row operand. Those TMA rows
+        # are zero-filled and have no producer ticket or count word.
+        first_row = f"max({first_row}, cutlass.Int32(0))"
     end_row = (
         "tcgen05_grouped_global_m_start + min((tcgen05_grouped_cta_tile_idx_m + "
         f"cutlass.Int32(1)) * cutlass.Int32({row_tile}), tcgen05_grouped_problem_m)"

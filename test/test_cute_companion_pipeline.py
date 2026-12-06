@@ -561,6 +561,49 @@ def _copy_project_fn(
     return out
 
 
+def _copy_placed_fn(
+    dense: torch.Tensor,
+    source: torch.Tensor,
+    weights: torch.Tensor,
+    ends: torch.Tensor,
+    routes: torch.Tensor,
+    owners: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row producer followed by a projection into two owner-checked destinations."""
+    bm = hl.register_block_size(256)
+    bn = hl.register_block_size(128)
+    bk = hl.register_block_size(64)
+    for r, d in hl.tile([dense.size(0), dense.size(1)], block_size=[1, None]):
+        row = r.begin
+        live = row < ends[ends.size(0) - 1]
+        value = hl.load(source, [row, d], extra_mask=live)
+        hl.store(dense, [row, d], value, extra_mask=live)
+    hl.barrier()
+    for g, m, n in hl.tile(
+        [weights.size(0), dense.size(0), weights.size(1)], block_size=[1, bm, bn]
+    ):
+        group = g.index.sum()
+        start = ends[group]
+        count = ends[group + 1] - start
+        rows = start + m.index
+        live = m.index < count
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(weights.size(2), block_size=bk):
+            x = hl.load(dense, [rows, k], extra_mask=live[:, None])
+            acc = torch.addmm(acc, x, weights[group, n, k].T)
+        values = acc.to(first.dtype)
+        route = hl.load(routes, [group, m.index], extra_mask=live)
+        slot = route % first.size(0)
+        tag = group * routes.size(1) + m.index
+        for peer in hl.static_range(2):
+            dest = first if peer == 0 else second
+            owns = (route // first.size(0) == peer) & (owners[peer, slot] == tag)
+            hl.store(dest, [slot, n], values, extra_mask=(live & owns)[:, None])
+    return first, second
+
+
 def _counted_rows_fn(
     dense: torch.Tensor,
     source: torch.Tensor,
@@ -1503,6 +1546,22 @@ def _copy_args() -> tuple[torch.Tensor, ...]:
     return dense, torch.empty_like(dense), offsets, weight
 
 
+# The placed projection binds to whole 256-row tiles.
+PLACED_ROWS = 512
+
+
+def _copy_placed_args() -> tuple[torch.Tensor, ...]:
+    dense, _template, _ptrs, _offsets, weight = _args(
+        (PLACED_ROWS, FEATURES, GROUPS, WIDTH)
+    )
+    source = torch.empty_like(dense)
+    ends = torch.tensor([-130, 5, 9, 10, 10], dtype=torch.int32)
+    routes = torch.full((GROUPS, PLACED_ROWS), -1, dtype=torch.int32)
+    owners = torch.full((2, ROWS), -1, dtype=torch.int32)
+    first = torch.empty((ROWS, WIDTH), dtype=dense.dtype)
+    return dense, source, weight, ends, routes, owners, first, torch.empty_like(first)
+
+
 def _copy_copy_args(capacity: int = ROWS) -> tuple[object, ...]:
     extra = torch.empty((ROWS, FEATURES // 2), dtype=torch.bfloat16)
     return (*_copy_args(), extra, torch.empty_like(extra), capacity)
@@ -2391,6 +2450,28 @@ def test_wait_covers_the_rows_of_the_work_tile(
         if line.lstrip().startswith(f"g{row_operand}_tma = cute.local_tile(")
     )
     assert f"({row_tile}, 64), (tcgen05_grouped_cta_tile_idx_m, None)" in tile
+
+
+@cpu_render
+@pytest.mark.parametrize(
+    ("consumer", "row_tile"), [(CONSUMER_MN_INTO, 128), (CONSUMER_MN_GROUPS, 256)]
+)
+def test_placed_work_tiles_wait_only_for_rows_of_the_operand(
+    consumer: dict[str, object], row_tile: int
+) -> None:
+    bound = _bind(_kernel(_copy_placed_fn), _copy_placed_args())
+    (joined,) = stage_sources(bound.to_code(_config(consumer=consumer)))
+    assert (
+        "companion_wait_first = max(tcgen05_grouped_global_m_start + "
+        f"tcgen05_grouped_cta_tile_idx_m * cutlass.Int32({row_tile}), cutlass.Int32(0))"
+    ) in joined
+    # Each end is the signed start plus its own tile extent: a tile wholly
+    # before row zero waits for nothing, a crossing tile waits for its suffix.
+    assert (
+        "companion_wait_end = min(tcgen05_grouped_global_m_start + min(("
+        f"tcgen05_grouped_cta_tile_idx_m + cutlass.Int32(1)) * cutlass.Int32({row_tile}), "
+        f"tcgen05_grouped_problem_m), cutlass.Int32({PLACED_ROWS}))"
+    ) in joined
 
 
 @cpu_render
@@ -6538,6 +6619,37 @@ def test_pipeline_matches_the_two_kernels_on_device(
                     result[:live].view(torch.int16), expected[:live].view(torch.int16)
                 )
         del graphs, graph
+
+
+@pytest.mark.cuda
+def test_placed_work_tiles_wait_only_for_produced_rows_on_device() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires SM100-family")
+    args = tuple(tensor.to(DEVICE) for tensor in _copy_placed_args())
+    dense, source, weight, _ends, routes, owners, first, second = args
+    source.copy_(torch.arange(1, PLACED_ROWS + 1, device=DEVICE)[:, None])
+    dense.fill_(-11)
+    weight.fill_(1)
+    first.fill_(-7)
+    second.fill_(-7)
+    expected = torch.full((2, ROWS, WIDTH), -7, dtype=first.dtype, device=DEVICE)
+    # The first group crosses row zero two rows into its second 128-row tile.
+    # Place rows from both tiles, and an ordinary row from the following group.
+    for group, row, peer, slot, source_row in (
+        (0, 0, 0, 0, -130),
+        (0, 128, 1, 1, -2),
+        (0, 131, 0, 2, 1),
+        (1, 1, 1, 3, 6),
+    ):
+        routes[group, row] = peer * ROWS + slot
+        owners[peer, slot] = group * PLACED_ROWS + row
+        expected[peer, slot] = (source_row + 1) * FEATURES if source_row >= 0 else 0
+
+    kernel = _kernel(_copy_placed_fn)
+    kernel.bind(args).set_config(_config(consumer=CONSUMER_MN_INTO))
+    kernel(*args)
+    assert torch.equal(first, expected[0])
+    assert torch.equal(second, expected[1])
 
 
 @pytest.mark.cuda

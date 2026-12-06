@@ -426,12 +426,9 @@ these labelled lines.
   If the compiler cannot identify the emitted scalar phase, it rejects
   the staged configuration. Other indexed reads do not gain this guard. See
   `test/test_cute_staged_indexed_rows.py::test_fixed_rows_replay_signed_inputs_and_negative_bank_indices`.
-  A CuTe grouped worklist whose rows are placed through a table
-  (`grouped_row_placement`) does not read in front of its packed operand: a
-  row of a group that lies ahead of the operand, which the same kernel's
-  generic lowering gathers from the memory in front of the tensor and
-  reference mode's masked load reads as zeros, is neither read nor stored;
-  a row behind the operand is zeros, as the generic lowering has it.
+  The generic lowering can read before the packed operand at a negative
+  row index. A CuTe grouped worklist that places rows through an
+  owner-checked table zero-fills those inputs before the contraction.
 
   ```python
   for tile in hl.tile(out.size(0)):
