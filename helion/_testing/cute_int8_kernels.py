@@ -37,6 +37,43 @@ def nibble_linear(
     return out
 
 
+def nibble_linear_fixed_layout(
+    codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """``nibble_linear`` with every dim but M and every stride specialized:
+    under ``static_shapes=False`` M alone stays a runtime size."""
+    m = codes.size(0)
+    k = hl.specialize(codes.size(1))
+    n = hl.specialize(qdata.size(0))
+    hl.specialize(qdata.size(1))
+    hl.specialize(scale.size(0))
+    hl.specialize(scale.size(1))
+    hl.specialize(codes.stride(0))
+    hl.specialize(codes.stride(1))
+    hl.specialize(qdata.stride(0))
+    hl.specialize(qdata.stride(1))
+    hl.specialize(scale.stride(0))
+    hl.specialize(scale.stride(1))
+    blocks = k // 256
+    codes_v = codes.view(m, blocks, 2, 128)
+    qdata_v = qdata.view(n, blocks, 128)
+    out = torch.empty([m, n], dtype=torch.float32, device=codes.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for b in hl.grid(blocks):
+            dot = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+            for tile_j in hl.tile(128, block_size=128):
+                packed = qdata_v[tile_n, b, tile_j]
+                lo = ((packed & 15).to(torch.int32) * 16 - 128).to(torch.int8)
+                hi = ((packed >> 4).to(torch.int32) * 16 - 128).to(torch.int8)
+                dot = hl.dot(codes_v[tile_m, b, 0, tile_j], lo.T, acc=dot)
+                dot = hl.dot(codes_v[tile_m, b, 1, tile_j], hi.T, acc=dot)
+            group = scale[tile_n, b].to(torch.float32)
+            acc = acc + dot.to(torch.float32) * group[None, :]
+        out[tile_m, tile_n] = acc
+    return out
+
+
 def nibble_reference(
     codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:

@@ -128,6 +128,7 @@ from .cute_mma_dag import Reason
 from .cute_mma_dag import Store
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
+from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
 from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import staged_store_reason
@@ -454,9 +455,11 @@ def derived_items(
 
 def _tma_dims(access: Access) -> tuple[int, ...]:
     """The tensor dims of ``access`` in TMA order (innermost first), unit
-    dims dropped."""
-    sizes = [int(s) for s in access.fake.shape]
-    dims = [d for d in range(len(sizes)) if sizes[d] != 1]
+    dims dropped.  A dim is a unit dim when it is provably 1
+    (``_static_int``, which installs no guard): reading a runtime size (a
+    dynamic-shape kernel's M) as an int would guard the binding on its
+    hint."""
+    dims = [d for d, size in enumerate(access.fake.shape) if _static_int(size) != 1]
     dims.sort(key=lambda d: access.strides[d])
     return tuple(dims)
 

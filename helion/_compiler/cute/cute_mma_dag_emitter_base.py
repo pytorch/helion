@@ -1731,7 +1731,9 @@ class MmaDagEmitterBase:
         es = access.dtype.itemsize
         if access.tile_dim_strides[cols_pos] != 1:
             return False
-        if not cute_tensor_base_is_aligned(self.env, access.fake, 2 * es):
+        if not cute_tensor_base_is_aligned(
+            self.env, access.fake, 2 * es, symbolic_sizes=True
+        ):
             return False
         return all(
             (stride * es) % (2 * es) == 0 for stride in access.strides if stride != 1
@@ -1893,7 +1895,7 @@ class MmaDagEmitterBase:
         terms = []
         if block < self.plan.size(axis):
             terms.append(f"{coord} < {block}")
-        if axis.extent % block:
+        if not axis.divides(block):
             base = self.axis_base(axis)
             issue_values = self.issue_values
             if (
@@ -1904,9 +1906,18 @@ class MmaDagEmitterBase:
                 # A ragged loop axis checked for an iteration being issued
                 # (a ring prologue or refill): that iteration's base.
                 base = f"({self.axis_product(axis, self.axis_offset(axis, issue_values[axis.loop]))})"
-            terms.append(f"{base} + {coord} < {axis.extent}")
+            terms.append(f"{base} + {coord} < {self.axis_extent(axis)}")
         assert terms, "in_bounds of an axis that is not ragged"
         return f"({' and '.join(terms)})"
+
+    def axis_extent(self, axis: Axis) -> str:
+        """The extent of ``axis`` in the kernel: its literal, or the runtime
+        size of a dynamic root axis (``Axis.dynamic``), a kernel argument."""
+        if not axis.dynamic:
+            return str(axis.extent)
+        size = self.env.block_sizes[axis.block_id].size
+        assert isinstance(size, torch.SymInt)
+        return f"({self.df.sympy_expr(cast('sympy.Expr', size._sympy_()))})"
 
     def bounds(self, access: Access, coords: Coords) -> str | None:
         """The Boolean saying the element of ``access`` at ``coords`` exists
