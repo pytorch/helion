@@ -942,13 +942,6 @@ class TypePropagation(ast.NodeVisitor):
                 "in host code: pass its arguments directly in the call instead."
             )
 
-        if (
-            isinstance(func, CallableType)
-            and self.origin().is_device()
-            and (replacement := get_device_func_replacement(func.value))
-        ):
-            func = CallableType(func.origin, replacement)
-
         unhandled = []
         args = []
         kwargs: dict[int | str, TypeInfo] = {}
@@ -1054,6 +1047,17 @@ class TypePropagation(ast.NodeVisitor):
                 "Failed to unpack */** args to function, got: "
                 + ", ".join(map(str, unhandled))
             )
+        if (
+            isinstance(func, CallableType)
+            and self.origin().is_device()
+            and (replacement := get_device_func_replacement(func.value))
+        ):
+            if func.value is print and "prefix" in kwargs:
+                raise exc.TypeInferenceError(
+                    "'prefix' is an invalid keyword argument for print()"
+                )
+            func = CallableType(func.origin, replacement)
+
         if isinstance(func, NestedFunctionType):
             result = self._call_nested_function(func, args, kwargs)  # pyrefly: ignore [bad-argument-type]
         else:
