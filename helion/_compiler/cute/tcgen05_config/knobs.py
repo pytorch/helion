@@ -420,8 +420,11 @@ CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS: frozenset[str] = frozenset(
 # The grouped (ragged / worklist) family's schedule state: written by its
 # planner, its carriers and the AOT configs, validated per key and searched
 # only through the fragments the planner admits.
+GROUPED_SPECIALIZED_INT = "tcgen05_grouped_specialized_int"
+
 CUTE_TCGEN05_GROUPED_CONFIG_KEYS: frozenset[str] = frozenset(
     {
+        GROUPED_SPECIALIZED_INT,
         TCGEN05_GROUPED_EXTERNAL_DIRECT_POINTERS_CONFIG_KEY,
         TCGEN05_GROUPED_EXTERNAL_DIRECT_STRIDES_CONFIG_KEY,
         TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY,

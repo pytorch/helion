@@ -3310,6 +3310,16 @@ class CuteBackend(Backend):
                 for config in configs
                 if not config_conflicts_with_required_owner(spec, config)
             ]
+        if spec.tcgen05.grouped_scalar_offset_pair_reopened:
+            from .tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
+            from .tcgen05_config.surface import scalar_offset_pair_config
+
+            return [
+                type(seed).from_dict({**seed.config, GROUPED_SPECIALIZED_INT: True})
+                if scalar_offset_pair_config(spec.tcgen05, seed.config)
+                else seed
+                for seed in configs
+            ]
         return configs
 
     def register_coverage_groups(
@@ -3350,7 +3360,15 @@ class CuteBackend(Backend):
 
     def before_codegen(self, bound: BoundKernel[Any], config: Config) -> None:
         from . import runtime_hooks
+        from .tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
 
+        if (
+            config.get(GROUPED_SPECIALIZED_INT) is True
+            and not bound.env.per_call_facts_enforced
+        ):
+            raise exc.InvalidConfig(
+                "a scalar-keyed CuTe worklist requires the ordinary per-call checks"
+            )
         runtime_hooks.begin_codegen(bound)
 
     def after_codegen(self, bound: BoundKernel[Any], config: Config) -> None:
@@ -3857,6 +3875,7 @@ class CuteBackend(Backend):
             "ir": "from cutlass._mlir import ir",
             "mlir_math": "from cutlass._mlir.dialects import math as mlir_math",
             "_default_cute_launcher": "from helion.runtime import default_cute_launcher as _default_cute_launcher",
+            "_cute_check_held_grouped_call": "from helion._compiler.cute.host_values import check_held_grouped_call as _cute_check_held_grouped_call",
             "_cute_checked_block_dims": "from helion._compiler.cute.thread_budget import checked_thread_block_dims as _cute_checked_block_dims",
             "_next_power_of_2": "from helion._utils import next_power_of_2 as _next_power_of_2",
             "_cute_argreduce_index": "from helion._compiler.cute.reduce_helpers import _cute_argreduce_index",
@@ -6470,6 +6489,10 @@ class CuteBackend(Backend):
             use_pdl=dependent,
             compile_options=config_compile_options(fn.config),
         )
+        from .host_values import specialized_grouped_call_guard
+
+        if (guard := specialized_grouped_call_guard(env, fn.config)) is not None:
+            statements = [guard, *statements]
         return statements, [*metadata, *fill_kernels, *copy_kernels]
 
     def canonicalizes_reduction_loop_blocks(self) -> bool:

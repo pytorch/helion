@@ -215,6 +215,7 @@ from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
 from ..tcgen05_config import seeds
 from ..tcgen05_config import surface
+from ..tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
 from ..tcgen05_flat_grouped_config import CONVERTER_WARPS as GROUPED_RNA_WARPS
 from ..tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from ..tcgen05_flat_grouped_config import PREFIX_SCAN_KEY as GROUPED_PREFIX_SCAN_KEY
@@ -6932,6 +6933,23 @@ def normalize_finalize(
     fix_invalid: bool,
     provided_keys: set[str],
 ) -> None:
+    if fix_invalid:
+        # Worklist repair can turn a sampled M128 into a logical M256.
+        # Mark the selection after that repair. A user's config compiled as
+        # written passes strict normalization and keeps its legacy contract.
+        surface.mark_scalar_offset_pair(config_spec.tcgen05, config)
+    if GROUPED_SPECIALIZED_INT in config:
+        checked = config[GROUPED_SPECIALIZED_INT]
+        if checked is False or checked is None:
+            config.pop(GROUPED_SPECIALIZED_INT)
+        elif checked is not True or not surface.scalar_offset_pair_config(
+            config_spec.tcgen05, config
+        ):
+            if not fix_invalid:
+                raise InvalidConfig(
+                    f"{GROUPED_SPECIALIZED_INT} requires the keyed 256-row grouped offsets worklist"
+                )
+            config.pop(GROUPED_SPECIALIZED_INT)
     if GRID_INIT_KEY in config:
         _normalize_gated_boolean(
             config,
@@ -8529,6 +8547,7 @@ def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> N
     ):
         if config.get(key) is None:
             config.pop(key, None)
+    surface.mark_scalar_offset_pair(config_spec.tcgen05, config)
     open_load_hint_forms(config)
     open_pointer_packets(config_spec, config)
     open_asm_packets(config_spec, config)
@@ -9013,6 +9032,9 @@ class CuteSearchSurface(BackendSearchSurface):
         )
         return (
             returned
+            + surface.mark_scalar_offset_pair(
+                config_spec.tcgen05, config, repair_worklist=True
+            )
             + _hold_proposed_capture_policy(config_spec, config, overrides)
             + _hold_proposed_launch_release(config_spec, config, overrides)
         )
@@ -9034,6 +9056,15 @@ class CuteSearchSurface(BackendSearchSurface):
         overrides: Mapping[str, object],
     ) -> None:
         prepare_override_normalization(config_spec, config, overrides)
+        if (
+            GROUPED_SPECIALIZED_INT in overrides
+            and overrides[GROUPED_SPECIALIZED_INT] is not True
+            and surface.scalar_offset_pair_config(config_spec.tcgen05, config)
+        ):
+            raise InvalidConfig(
+                f"a search of this scalar-keyed worklist requires {GROUPED_SPECIALIZED_INT}=True"
+            )
+        surface.mark_scalar_offset_pair(config_spec.tcgen05, config)
         reopen_load_hint_forms(config, overrides)
         reopen_pointer_packets(config_spec, config, overrides)
         reopen_asm_packets(config_spec, config, overrides)

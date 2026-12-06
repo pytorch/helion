@@ -179,6 +179,7 @@ if TYPE_CHECKING:
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
 from .knobs import CUTE_TCGEN05_OPTION_KEYS
+from .knobs import GROUPED_SPECIALIZED_INT
 from .knobs import TCGEN05_C_STAGES_CHOICES
 from .knobs import TCGEN05_C_STAGES_SEARCH_CHOICES
 from .knobs import TCGEN05_L2_SWIZZLE_SEARCH_SIZES
@@ -212,6 +213,49 @@ def cap_m_search(state: CuteTcgen05Config, block: BlockSizeInfo, maximum: int) -
     block.update_max_block(maximum)
     if candidate and spec.max_size == 128:
         state._native_m_search_cap = (spec.max_size_revision, spec, prior)
+
+
+def scalar_offset_pair_config(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> bool:
+    blocks = config.get("block_sizes")
+    # expose_grouped_offset_m_pair checks that the first logical block is M.
+    return (
+        state.grouped_scalar_offset_pair_reopened
+        and config.get("tcgen05_grouped_mode") == "worklist_nm"
+        and isinstance(blocks, (list, tuple))
+        and bool(blocks)
+        and blocks[0] == 256
+    )
+
+
+def mark_scalar_offset_pair(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    repair_worklist: bool = False,
+) -> tuple[str, ...]:
+    # An outside proposal requests normalization only when a feature
+    # returns a changed key. Its worklist repair chooses the logical M256.
+    will_repair = (
+        repair_worklist
+        and state.grouped_scalar_offset_pair_reopened
+        and config.get("tcgen05_grouped_mode") == "worklist_nm"
+    )
+    if (
+        will_repair
+        and config.get(GROUPED_SPECIALIZED_INT) is True
+        and not scalar_offset_pair_config(state, config)
+    ):
+        # The marker is already present, but the outside proposal still needs
+        # normalization to repair its logical row tile.
+        return ("block_sizes",)
+    if (will_repair or scalar_offset_pair_config(state, config)) and config.get(
+        GROUPED_SPECIALIZED_INT
+    ) is not True:
+        config[GROUPED_SPECIALIZED_INT] = True
+        return (GROUPED_SPECIALIZED_INT,)
+    return ()
 
 
 def expose_grouped_offset_m_pair(
