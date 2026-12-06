@@ -20,11 +20,13 @@ from ..cross_loop_codegen import DESCRIPTOR_LOADS
 from ..cross_loop_codegen import _all_names
 from ..cross_loop_codegen import _argument_allocations
 from ..cross_loop_codegen import _effect_kind
+from ..cross_loop_codegen import _hoist_read_only
 from ..cross_loop_codegen import _is_tl_call
 from ..cross_loop_codegen import _is_volatile
 from ..cross_loop_codegen import _may_write
 from ..cross_loop_codegen import _named_allocations
 from ..cross_loop_codegen import _plain_write
+from ..cross_loop_codegen import _ReadOnlyHoist
 from ..cross_loop_codegen import _stored_names
 from . import gluon_ops
 from .gluon_layout import range_bounds
@@ -66,15 +68,32 @@ def software_pipeline(
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
     )
 
+    hoist = _ReadOnlyHoist.of(device_function)
+    prologues: list[list[ast.stmt]] = []
+
     class Pipeline(ast.NodeTransformer):
         def visit_For(self, node: ast.For) -> ast.AST | list[ast.stmt]:
             self.generic_visit(node)
             hoisted = _hoisted(node, stores, next(loops))
             ahead, behind = _carried_in_tmem(node, stores)
             pipelined = _pipelined(node, num_stages, next(loops), allocations)
+            if pipelined and hoist is not None:
+                # Rings of read-only memory: their prologue issues before the
+                # compiler waits it does not need (``_hoist_read_only``).
+                prologue = pipelined[: pipelined.index(node)]
+                rings = [
+                    _named_allocations(call.args[0], allocations)
+                    for statement in prologue
+                    for call in ast.walk(statement)
+                    if _is_tl_call(call, frozenset(["pipe_alloc"]), (gluon_ops.ALIAS,))
+                ]
+                if rings and all(ring and ring <= hoist.read_only for ring in rings):
+                    prologues.append(prologue)
             return [*hoisted, *ahead, *(pipelined or [node]), *behind]
 
     body = Pipeline().visit(create(ast.Module, body=body, type_ignores=[])).body
+    if prologues and hoist is not None:
+        body = _hoist_read_only(body, hoist, allocations, {}, groups=prologues)
     # The TMA copies MMAs read in place (``gluon_ops._descriptor_load``,
     # ``_descriptor_gather``).
     copies = {

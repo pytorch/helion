@@ -720,6 +720,46 @@ def _written_allocations() -> set[int]:
     return {_allocation(target.meta["val"]) for target in _written_targets()}
 
 
+def _read_only_allocations() -> frozenset[int]:
+    """The allocations no access of the launch writes, so no in-kernel wait
+    orders a load of one: the barrier walk's accesses
+    (``loop_dependency_checker.graph_accesses``) only read them, and they are
+    not symmetric memory, which peers' kernels write unordered by this
+    launch.  Empty when a write reaches through pointers (a stack tensor's
+    store, an opaque op given a pointer) or the backend does not order
+    overlapping arguments as one allocation."""
+    from .loop_dependency_checker import _THROUGH_POINTERS
+    from .loop_dependency_checker import graph_accesses
+
+    env, host = CompileEnvironment.current(), HostFunction.current()
+    if not env.backend.orders_overlapping_inputs:
+        return frozenset()
+    tensors: dict[int, torch.Tensor] = {}
+    accesses = [
+        access
+        for root in host.device_ir.root_ids
+        for access in graph_accesses(
+            host.device_ir.graphs, root, tensors=tensors
+        ).accesses
+    ]
+    if any(a.storage == _THROUGH_POINTERS and a.kind != "read" for a in accesses):
+        return frozenset()
+    reads, writes = (
+        {
+            _allocation(tensors[a.storage])
+            for a in accesses
+            if (a.kind == "read") == read and a.storage != _THROUGH_POINTERS
+        }
+        for read in (True, False)
+    )
+    state = host.compiler_state
+    symmetric = {
+        env.input_storage_aliases.get(id(storage), id(storage))
+        for storage in (*state.peer_views, *state.symmetric_locals)
+    }
+    return frozenset(reads - writes - symmetric)
+
+
 def _argument_allocations(device_function: DeviceFunction) -> dict[str, int]:
     return {
         argument.name: _allocation(argument.fake_value)
@@ -1067,6 +1107,7 @@ def _schedule_waits(
     state: frozenset[str],
     guard: ast.If | None = None,
     kept: frozenset[int] = frozenset(),
+    hoist: _ReadOnlyHoist | None = None,
 ) -> list[ast.stmt]:
     """A task body with its scoped ``waits`` (statements, covered
     allocations), waited for in the order the body first names what they
@@ -1082,7 +1123,8 @@ def _schedule_waits(
     order.  ``guard``: the body's trailing write guard (``_write_guard``): a
     wait no statement before it, its test nor a task that fails it (``kept``:
     the waits its publication relies on) needs goes into its body, scheduled
-    there alike."""
+    there alike.  ``hoist``: then each load of read-only memory issues before
+    the compiler waits it does not depend on (``_hoist_read_only``)."""
     prints = _footprints(body, allocations, renames)
     order = sorted(
         range(len(waits)),
@@ -1130,13 +1172,225 @@ def _schedule_waits(
             allocations,
             renames,
             state,
+            hoist=hoist,
         )
     scheduled = [body[i] for i in range(len(body)) if levels[i] < 0]
     for level, (wait, _) in enumerate(waits):
         if level not in needed and guard is not None:
             continue
         scheduled += [*wait, *(body[i] for i in range(len(body)) if levels[i] == level)]
+    if hoist is not None:
+        scheduled = _hoist_read_only(
+            scheduled,
+            hoist,
+            allocations,
+            renames,
+            skip=guard if guard is not None and len(needed) < len(waits) else None,
+        )
     return scheduled
+
+
+@dataclasses.dataclass(frozen=True)
+class _ReadOnlyHoist:
+    """What ``_hoist_read_only`` needs: the read-only allocations and the names
+    the compiler's own ordering assigns (``DeviceFunction.sync_roles``: waits,
+    polls, releases, stamps, dsmem exchanges; and ``spin_ends``), among them
+    the waits a read-only load moves above."""
+
+    read_only: frozenset[int]
+    sync: frozenset[str]
+    waits: frozenset[str]
+    cluster: frozenset[str]
+
+    @staticmethod
+    def of(
+        device_function: DeviceFunction, read_only: frozenset[int] | None = None
+    ) -> _ReadOnlyHoist | None:
+        read_only = _read_only_allocations() if read_only is None else read_only
+        if not read_only:
+            return None
+        roles = device_function.sync_roles
+
+        def named(*kinds: str) -> frozenset[str]:
+            return frozenset(n for n, r in roles.items() if r.kind in kinds)
+
+        waits = named("wait", "poll") | device_function.spin_ends
+        sync = waits | named("release", "stamp", "cluster")
+        return _ReadOnlyHoist(read_only, sync, waits, named("cluster"))
+
+    def ordering(
+        self,
+        statement: ast.stmt,
+        allocations: dict[str, int],
+        renames: Mapping[str, str],
+    ) -> bool:
+        """Whether ``statement`` is the compiler's own ordering: it assigns only
+        sync names (a spin's load, sync and fence; an in-band poll's words and
+        vote; a release's push), or names a sync name and no tensor argument
+        (a poll's rearm store), or is a spin loop or a wait-only guard of
+        such statements."""
+        if isinstance(statement, ast.While):
+            return bool(_renamed(statement.test, renames) & self.sync)
+        if isinstance(statement, ast.If):
+            return not statement.orelse and all(
+                self.ordering(s, allocations, renames) for s in statement.body
+            )
+        if isinstance(statement, ast.Pass):
+            return True
+        if stored := _stored_names([statement], renames):
+            return stored <= self.sync
+        named = _renamed(statement, renames)
+        return bool(named & self.sync) and not (named & allocations.keys())
+
+
+def _renamed(node: ast.AST, renames: Mapping[str, str]) -> set[str]:
+    return {renames.get(n, n) for n in _all_names([node])}
+
+
+# Gluon ops that only compute in registers.
+_REGISTER_GLUON = frozenset(["ksplit_zeros", "view_reshape", "view_permute"])
+
+
+def _hoist_read_only(
+    body: list[ast.stmt],
+    hoist: _ReadOnlyHoist,
+    allocations: dict[str, int],
+    renames: Mapping[str, str],
+    skip: ast.stmt | None = None,
+    groups: Sequence[list[ast.stmt]] | None = None,
+) -> list[ast.stmt]:
+    """``body`` with each load of read-only memory (``hoist.read_only``: no
+    access of the launch writes it, so no in-kernel wait orders it) issued
+    just before the earliest compiler wait it would otherwise follow: walking
+    back from the load (with the pure statements and read-only loads its
+    address needs), past waits and statements that order no read-only memory,
+    to the first statement it cannot pass: one that assigns what it reads or
+    reads or assigns what it assigns, a loop or a branch other than a spin or
+    a wait-only guard, user ordering (inline asm, a helper, an ordered atomic,
+    a volatile load of a user tensor) or anything unknown.  A load that passes
+    no wait stays.  ``groups``: move these runs of statements instead (the
+    prologues of pipelines of read-only memory, ``gluon_pipeline``), which
+    also stop at shared-memory work (a CTA barrier, a TMA copy, a load
+    through an address no tensor argument names, a dsmem exchange) and at
+    any other unknown on-chip operation.  Then the same in each nested block
+    but ``skip`` (scheduled already) and spins."""
+    starts = {id(group[0]): group for group in groups or () if group}
+    units: list[list[ast.stmt]] = []
+    at = 0
+    while at < len(body):
+        group = starts.get(id(body[at]))
+        units.append(
+            group
+            if group and body[at : at + len(group)] == group
+            else body[at : at + 1]
+        )
+        at += len(units[-1])
+    prints = [
+        _footprint(
+            unit[0] if len(unit) == 1 else ast.If(ast.Constant(True), unit, []),
+            allocations,
+            renames,
+        )
+        for unit in units
+    ]
+
+    def plain(index: int) -> bool:
+        current = prints[index]
+        return not (current.compound or current.volatile) and (
+            current.written == frozenset() and current.loaded is not None
+        )
+
+    def read_only_load(index: int) -> bool:
+        loaded = prints[index].loaded
+        return (
+            isinstance(units[index][0], ast.Assign)
+            and plain(index)
+            and bool(loaded)
+            and loaded <= hoist.read_only  # pyrefly: ignore [unsupported-operation]
+        )
+
+    def passable(index: int, group: bool) -> bool:
+        statement, current = units[index][0], prints[index]
+        calls = [c for c in ast.walk(statement) if isinstance(c, ast.Call)]
+        if group and (
+            current.barrier
+            or _renamed(statement, renames) & hoist.cluster
+            or not hoist.ordering(statement, allocations, renames)
+            and (
+                current.loaded is None
+                or any(
+                    _is_tl_call(c, DESCRIPTOR_LOADS) or _is_cluster_recv(c)
+                    for c in calls
+                )
+            )
+        ):
+            return False  # shared memory a ring's slots may share, or its order
+        if current.barrier and isinstance(statement, ast.Expr):
+            return True  # orders the CTA's own accesses only
+        if current.compound or current.volatile:
+            return hoist.ordering(statement, allocations, renames)
+        return (
+            current.written is not None  # loads, a plain store or relaxed atomic
+            or all(
+                not _may_write(c) or _is_tl_call(c, _REGISTER_GLUON, ("_helion_gluon",))
+                for c in calls
+            )
+            or hoist.ordering(statement, allocations, renames)
+        )
+
+    def waits(index: int) -> bool:
+        statement = units[index][0]
+        return bool(_renamed(statement, renames) & hoist.waits) and hoist.ordering(
+            statement, allocations, renames
+        )
+
+    order = list(range(len(units)))
+    for index in range(len(units)):
+        group = len(units[index]) > 1
+        if not (group if groups is not None else read_only_load(index)):
+            continue
+        moving = [index]
+        reads, stores = set(prints[index].reads), set(prints[index].stores)
+        target = None
+        for cursor in range(order.index(index) - 1, -1, -1):
+            current = prints[order[cursor]]
+            if current.stores & stores or current.reads & stores:
+                break
+            if current.stores & reads:
+                if not plain(order[cursor]) or (
+                    current.loaded and not read_only_load(order[cursor])
+                ):
+                    break
+                moving.append(order[cursor])
+                reads |= current.reads
+                stores |= current.stores
+            elif not passable(order[cursor], group):
+                break
+            elif waits(order[cursor]):
+                target = cursor
+        if target is not None:
+            chain = sorted(
+                (i for i in moving if order.index(i) > target), key=order.index
+            )
+            rest = [i for i in order if i not in chain]
+            anchor = rest.index(order[target])
+            order = [*rest[:anchor], *chain, *rest[anchor:]]
+    hoisted = [statement for i in order for statement in units[i]]
+    for statement in hoisted:
+        if statement is skip or (
+            isinstance(statement, ast.While)
+            and hoist.ordering(statement, allocations, renames)
+        ):
+            continue
+        for block in (
+            getattr(statement, "body", None),
+            getattr(statement, "orelse", None),
+        ):
+            if block and isinstance(block, list) and isinstance(block[0], ast.stmt):
+                block[:] = _hoist_read_only(
+                    block, hoist, allocations, renames, groups=groups
+                )
+    return hoisted
 
 
 def _split_publication(
@@ -3892,6 +4146,7 @@ def emit_cross_loop_schedule(
             for dependency in edge.access_dependencies
         )
     argument_allocations = _argument_allocations(device_function)
+    read_only = _read_only_allocations()
     dependencies_by_id = {
         dependency.dependency_id: dependency
         for edge in dependency_graph.edges
@@ -5235,6 +5490,7 @@ def emit_cross_loop_schedule(
                 for position, index in enumerate(order)
                 if transitive or index >= readiness_waits
             ),
+            hoist=_ReadOnlyHoist.of(device_function, read_only),
         )
         tile_body[:] = _batch_waits(device_function, tile_body)
         body[:] = _batch_waits(device_function, body)

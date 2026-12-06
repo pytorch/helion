@@ -296,6 +296,9 @@ class CompilerState:
     symmetric_bases: dict[torch.UntypedStorage, object] = dataclasses.field(
         default_factory=dict
     )
+    # Every get_remote_tensors local storage, mapped or not: peers' kernels
+    # write it unordered by this launch.
+    symmetric_locals: set[torch.UntypedStorage] = dataclasses.field(default_factory=set)
 
     def ssa_source(self, tensor: torch.Tensor) -> torch.Tensor | None:
         """The tensor an SSA fake copies, or None if a join makes it ambiguous."""
