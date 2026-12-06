@@ -1252,6 +1252,21 @@ def test_standalone_helper_name_in_literal_is_not_a_dependency(tmp_path: Path) -
     assert "helion_triton_helpers" not in module
 
 
+def test_standalone_class_local_helper_name_is_not_a_dependency(tmp_path: Path) -> None:
+    source = (
+        "class Label:\n"
+        "    hint: helion_triton_helpers\n"
+        "    helion_triton_helpers = 'local'\n"
+        "    value = helion_triton_helpers.upper()\n"
+        "def label(x):\n"
+        "    return Label.value\n"
+    )
+    path = generate_standalone_file("label", [source], "", tmp_path)
+    module = runpy.run_path(str(path))
+    assert module["label"](None) == "LOCAL"
+    assert "helion_triton_helpers" not in module
+
+
 @onlyBackends(["triton"])
 def test_standalone_resolves_device_helpers_in_their_own_scope(tmp_path: Path) -> None:
     source = (
@@ -1261,12 +1276,17 @@ def test_standalone_resolves_device_helpers_in_their_own_scope(tmp_path: Path) -
         "    return lambda: helion_triton_helpers.size(0)\n"
         "def check():\n"
         "    return helion_triton_helpers.device_error('overflow')\n"
+        "alias = helion_triton_helpers\n"
     )
     path = generate_standalone_file("length", [source], "", tmp_path)
     module = runpy.run_path(str(path))
     x = torch.empty(7)
     assert module["length"](x) == module["nested"](x)() == 7
     assert isinstance(module["helion_triton_helpers"], ModuleType)
+    assert (
+        module["alias"].max_propagate_nan
+        is module["helion_triton_helpers"].max_propagate_nan
+    )
     with pytest.raises(ValueError, match="unsupported standalone Triton helpers.*size"):
         generate_standalone_file(
             "length", [source.replace(".device_error(", ".size(")], "", tmp_path

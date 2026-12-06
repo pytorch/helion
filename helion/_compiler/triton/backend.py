@@ -6,15 +6,13 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
-import dis
 import functools
 import inspect
-import itertools
 import math
 import os
+from pathlib import Path
 import sys
 import tempfile
-from types import CodeType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Sequence
@@ -30,6 +28,8 @@ from ..backend import BackendState
 from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
 from ..backend import log
+from ..output_code_utils import compiled_scopes
+from ..output_code_utils import global_name_accesses
 from ..output_code_utils import private_module_statements
 from .spin_loops import pin_spin_loops_of
 
@@ -71,23 +71,6 @@ def _triton_jit_supports_do_not_specialize() -> bool:
 
 # Triton options a config asked for that this build lacks, warned once each.
 _warned_unavailable_options: set[str] = set()
-
-
-def _global_module_attrs(source: str, module_name: str) -> set[str]:
-    """Find direct module accesses, excluding parameters, locals and closures."""
-    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
-    attrs: set[str] = set()
-    while scopes:
-        scope = scopes.pop()
-        scopes.extend(k for k in scope.co_consts if isinstance(k, CodeType))
-        for name, attr in itertools.pairwise(dis.get_instructions(scope)):
-            if (
-                name.opname in ("LOAD_GLOBAL", "LOAD_NAME")
-                and name.argval == module_name
-                and attr.opname in ("LOAD_ATTR", "LOAD_METHOD")
-            ):
-                attrs.add(attr.argval)
-    return attrs
 
 
 # Under fast_math Triton also lowers torch.sigmoid with libdevice's fast exp
@@ -620,41 +603,6 @@ class TritonBackend(Backend):
     def default_launcher_name(self) -> str:
         return "_default_launcher"
 
-    def embedded_helper_source(self, body: str) -> str:
-        """Inline the Helion device helpers referenced by generated Triton."""
-        statements: list[ast.stmt] = []
-        if "helion_tensor_maps." in body:
-            from ...runtime.triton import tensor_maps
-
-            statements += private_module_statements(
-                inspect.getsource(tensor_maps),
-                "_make_helion_tensor_maps",
-                ["prefetch_map"],
-            )
-            statements += ast.parse(
-                "helion_tensor_maps = _make_helion_tensor_maps()"
-            ).body
-        if "helion_triton_helpers" in body:
-            names = _global_module_attrs(body, "helion_triton_helpers")
-            if unsupported := names - {"device_error"}:
-                raise ValueError(
-                    f"unsupported standalone Triton helpers: {sorted(unsupported)}"
-                )
-            if names:
-                from ...runtime.triton import helpers
-
-                statements += private_module_statements(
-                    "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
-                    + inspect.getsource(inspect.unwrap(helpers.device_error)),
-                    "_make_helion_triton_helpers",
-                    ["device_error"],
-                )
-                statements += ast.parse(
-                    'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
-                    "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
-                ).body
-        return ast.unparse(ast.Module(body=statements, type_ignores=[]))
-
     @property
     def dependency_free_launcher_info(self) -> LauncherInfo:
         # get_num_sm / get_num_xcd / set_triton_allocator are launcher functions
@@ -692,6 +640,93 @@ class TritonBackend(Backend):
             "fast_dividef": "from triton.language.extra.libdevice import fast_dividef",
             "fast_expf": "from triton.language.extra.libdevice import fast_expf",
         }
+
+    def embedded_helper_source(self, body: str) -> str:
+        """Inline the Triton helpers used by a standalone program.
+
+        Keep its functions and their dependencies together in a private scope,
+        including the target-specific wait implementation. Reading the source
+        also supports CPU code generation where Triton cannot be imported.
+        """
+        blocks = []
+        if "helion_tensor_maps." in body:
+            from ...runtime.triton import tensor_maps
+
+            statements = private_module_statements(
+                inspect.getsource(tensor_maps),
+                "_make_helion_tensor_maps",
+                ["prefetch_map"],
+            )
+            statements.extend(
+                ast.parse("helion_tensor_maps = _make_helion_tensor_maps()").body
+            )
+            blocks.append(ast.unparse(ast.Module(body=statements, type_ignores=[])))
+        if "helion_triton_helpers" in body:
+            accesses = {
+                attr
+                for scope in compiled_scopes(
+                    "from __future__ import annotations\n" + body
+                )
+                for name, attr in global_name_accesses(scope)
+                if name == "helion_triton_helpers"
+            }
+            if accesses:
+                blocks.append(
+                    self._embedded_device_helper_source(
+                        {attr for attr in accesses if attr is not None}
+                    )
+                )
+        return "\n\n".join(blocks)
+
+    @staticmethod
+    def _embedded_device_helper_source(names: set[str]) -> str:
+        source = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
+        helpers = ast.parse(source.read_text())
+        module = ast.parse(
+            "def _make_helion_triton_helpers():\n"
+            "    _module = types.ModuleType('helion_triton_helpers')\n"
+            "    return _module\n"
+            "helion_triton_helpers = _make_helion_triton_helpers()\n"
+        )
+        factory = module.body[0]
+        assert isinstance(factory, ast.FunctionDef)
+        exports = next(
+            node.value
+            for node in helpers.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__all__"
+                for target in node.targets
+            )
+        )
+        supported = {*ast.literal_eval(exports), "device_error"}
+        if unsupported := names - supported:
+            raise ValueError(
+                f"unsupported standalone Triton helpers: {sorted(unsupported)}"
+            )
+        # Triton's dependency finder recognizes module namespaces. A generic
+        # container would be deep-copied along with the JIT functions' locks.
+        factory.body[1:1] = [
+            ast.Assign(
+                targets=[
+                    ast.Attribute(
+                        value=ast.Name(id="_module", ctx=ast.Load()),
+                        attr=name,
+                        ctx=ast.Store(),
+                    )
+                ],
+                value=ast.Name(id=name, ctx=ast.Load()),
+            )
+            # A global read can pass the namespace to other code.
+            for name in sorted(supported)
+        ]
+        factory.body[:0] = [
+            node
+            for node in helpers.body
+            if not (isinstance(node, ast.ImportFrom) and node.module == "__future__")
+        ]
+        ast.fix_missing_locations(module)
+        return ast.unparse(module)
 
     def program_id_expr(self, dim: int, *, index_dtype: str) -> str:
         if index_dtype != "tl.int32":
