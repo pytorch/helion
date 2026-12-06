@@ -31,6 +31,7 @@ from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
 from ..backend import log
 from ..output_code_utils import private_module_statements
+from .online_softmax import fold_online_softmax
 from .spin_loops import pin_spin_loops_of
 
 if TYPE_CHECKING:
@@ -95,6 +96,10 @@ def _global_module_attrs(source: str, module_name: str) -> set[str]:
 # torch.maximum / torch.minimum to ``tl.max`` / ``tl.maximum`` without the NaN
 # propagation torch has (``TritonBackend.reduction_expr``, ``overrides.py``);
 # the CuTe backend keeps its sigmoid and the NaN-propagating forms either way.
+# With the config's reduction_fusion, Triton also folds a rolled max and its
+# exp-sum into one online-softmax loop only under fast_math
+# (``finalize_kernel_def``): codegen writes such a pair for torch.amax and
+# torch.exp, which these tables already count.
 _TRITON_FAST_MATH: dict[object, str] = {
     torch.ops.aten.sigmoid.default: "sigmoid",
     torch.ops.aten.amax.default: "max/min reductions",
@@ -499,6 +504,18 @@ class TritonBackend(Backend):
                 },
                 self.name,
             )
+        from ..compile_environment import CompileEnvironment
+
+        if (
+            self.name == "triton"
+            and ctx.device_function.config.reduction_fusion
+            and CompileEnvironment.current().settings.fast_math
+        ):
+            # The config asks to fold reductions that read the same row: a
+            # rolled max and the exp-sum that subtracts it, too, under the
+            # kernel's fast_math, as the online softmax can round the sum of a
+            # smooth ascending row worse than the two loops (and eager) do.
+            fold_online_softmax(fn_def)
         return super().finalize_kernel_def(fn_def, prefix, ctx)
 
     def device_error_stmt(self, message: str) -> str:

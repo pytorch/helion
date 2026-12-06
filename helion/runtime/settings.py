@@ -859,7 +859,8 @@ class Settings(_Settings):
         ),
         "fast_math": (
             "If True, enable fast math approximations (Helion-level, including the CuTe "
-            "flash-attention polynomial exp2 packets, and Inductor-level). "
+            "flash-attention polynomial exp2 packets and, on Triton, reduction_fusion's "
+            "online-softmax fold of a looped max and its exp-sum, and Inductor-level). "
             "May reduce numerical precision and change NaN/Inf behavior. "
             "Set HELION_FAST_MATH=1 to enable."
         ),

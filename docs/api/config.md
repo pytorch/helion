@@ -119,7 +119,7 @@ settings between configurations.
 
 .. autoattribute:: Config.reduction_fusion
 
-   Fold multiple independent looped reductions that read the same operand into one loop with a single shared load. Trades global-memory bandwidth for register pressure, so it is autotuned.
+   Fold multiple independent looped reductions that read the same operand into one loop with a single shared load. On Metal, and on Triton in a kernel that sets ``fast_math``, it also folds a looped max and the sum of ``exp(x - max)`` over the same row (softmax, log_softmax, cross entropy) into one loop with an online softmax; Triton needs the setting as the online softmax's rescales can round a sum less accurately than the two loops. Trades global-memory bandwidth for register pressure and arithmetic, so it is autotuned.
 ```
 
 ### Execution and Indexing

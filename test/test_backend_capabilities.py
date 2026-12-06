@@ -199,8 +199,13 @@ class TestCapabilityHooks(unittest.TestCase):
         kernel's stores, which ``test_metal_repeated_loop.py`` tests, and its
         ``new_device_state`` starts them empty."""
         arg = SimpleNamespace()
+        # Triton's finalize_kernel_def reads the axes it narrows and whether
+        # the config folds a max and its exp-sum (``online_softmax.py``).
         ctx = SimpleNamespace(
-            device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
+            device_function=SimpleNamespace(
+                triton_unbounded_uint64_axes=set(),
+                config=SimpleNamespace(reduction_fusion=False),
+            )
         )
         for name, backend in _backends().items():
             if name == "cute":
