@@ -46,6 +46,10 @@ import torch
 
 from ... import language as hl
 from ... import runtime
+from ..._utils import cdiv
+from ...autotuner.config_fragment import EnumFragment
+from ...autotuner.config_fragment import IntegerFragment
+from ...autotuner.config_fragment import PowerOfTwoFragment
 from ..ast_extension import ExtendedAST
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
@@ -261,6 +265,12 @@ def _metadata_expression(
             # The SM count is a pure function of the device (looked up at call
             # time: the CPU test targets patch the probe).
             return not node.keywords and len(node.args) == 1 and recurse(node.args[0])
+        if function is cdiv:
+            return (
+                not node.keywords
+                and len(node.args) == 2
+                and all(recurse(arg) for arg in node.args)
+            )
         return (
             isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
@@ -351,11 +361,87 @@ def _tensor_dimension(
     return None
 
 
+def _is_positive_integer_tunable(
+    node: ast.expr, host: HostFunction, local_names: set[str]
+) -> bool:
+    """Whether ``node`` is ``hl.register_tunable(name, fragment)`` whose
+    fragment admits only positive integer values (>= 1)."""
+    if not (
+        isinstance(node, ast.Call)
+        and _global_value(node.func, host, local_names) is hl.register_tunable
+        and len(node.args) == 2
+        and not node.keywords
+        and isinstance(node.args[0], ast.Constant)
+        and type(node.args[0].value) is str
+        and isinstance(fragment := node.args[1], ast.Call)
+    ):
+        return False
+    fragment_cls = _global_value(fragment.func, host, local_names)
+    if fragment_cls in (PowerOfTwoFragment, IntegerFragment):
+        if any(keyword.arg is None for keyword in fragment.keywords):
+            return False
+        param_names = ("low", "high", "default_val")
+        if len(fragment.args) > len(param_names):
+            return False
+        bound: dict[str, ast.expr] = dict(zip(param_names, fragment.args, strict=False))
+        for keyword in fragment.keywords:
+            assert keyword.arg is not None
+            if keyword.arg not in param_names or keyword.arg in bound:
+                return False
+            bound[keyword.arg] = keyword.value
+        low_node = bound.get("low")
+        high_node = bound.get("high")
+        if not (
+            isinstance(low_node, ast.Constant)
+            and type(low_node.value) is int
+            and isinstance(high_node, ast.Constant)
+            and type(high_node.value) is int
+            and 1 <= low_node.value <= high_node.value
+        ):
+            return False
+        low_val = low_node.value
+        high_val = high_node.value
+        if fragment_cls is PowerOfTwoFragment and (
+            low_val & (low_val - 1) != 0 or high_val & (high_val - 1) != 0
+        ):
+            return False
+        if (default_node := bound.get("default_val")) is not None:
+            if not isinstance(default_node, ast.Constant):
+                return False
+            if default_node.value is not None:
+                if type(default_node.value) is not int or not (
+                    low_val <= default_node.value <= high_val
+                ):
+                    return False
+                if (
+                    fragment_cls is PowerOfTwoFragment
+                    and default_node.value & (default_node.value - 1) != 0
+                ):
+                    return False
+        return True
+    if fragment_cls is EnumFragment:
+        if len(fragment.args) != 1 or fragment.keywords:
+            return False
+        choices = fragment.args[0]
+        return (
+            isinstance(choices, (ast.Tuple, ast.List))
+            and len(choices.elts) >= 1
+            and all(
+                isinstance(item, ast.Constant)
+                and type(item.value) is int
+                and item.value > 0
+                for item in choices.elts
+            )
+        )
+    return False
+
+
 def _host_prelude(
     host: HostFunction,
     local_names: set[str],
     *,
     allow_block_size_registration: bool = False,
+    allow_tunable_registration: bool = False,
 ) -> _Prelude | None:
     """Do not infer input metadata across arbitrary host code or aliases."""
     prelude = _Prelude(
@@ -422,15 +508,24 @@ def _host_prelude(
             )
             tensors.add(names[0])
         elif (
-            allow_block_size_registration
-            and isinstance(value, ast.Call)
-            and _global_value(value.func, host, local_names) is hl.register_block_size
-            and not value.keywords
-            and all(
-                _metadata_expression(arg, tensors, metadata, host, local_names)
-                for arg in value.args
+            (
+                allow_block_size_registration
+                and isinstance(value, ast.Call)
+                and _global_value(value.func, host, local_names)
+                is hl.register_block_size
+                and not value.keywords
+                and all(
+                    _metadata_expression(arg, tensors, metadata, host, local_names)
+                    for arg in value.args
+                )
             )
-        ) or _metadata_expression(value, tensors, metadata, host, local_names):
+            or (
+                allow_tunable_registration
+                and len(names) == 1
+                and _is_positive_integer_tunable(value, host, local_names)
+            )
+            or _metadata_expression(value, tensors, metadata, host, local_names)
+        ):
             metadata.update(names)
             _record_dimensions(prelude, host, target, value, names)
         else:
