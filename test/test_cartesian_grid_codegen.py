@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import sympy
 import torch
 
 import helion
@@ -26,7 +27,12 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 from helion._testing.cute_output_addresses import generated_output_address_coverage
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import IntegerFragment
+from helion.autotuner.config_fragment import PowerOfTwoFragment
 import helion.language as hl
+from helion.language._tracing_ops import _for_loop_step
+from helion.language.tunable_ops import _same_replayed_fragment
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -390,6 +396,408 @@ def test_keyword_unpacking_in_a_host_api_call_is_refused_at_bind():
         with pytest.raises(helion.exc.InvalidAPIUsage, match=re.escape(expected)):
             cpu_bind(host_unpacked, (x[0], torch.empty(8)))
         bound = cpu_bind(device_unpacked, (x, torch.empty(8)))
+        bound.to_code(bound.config_spec.default_config())
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_device_api_checks_unpacked_keywords():
+    @helion.kernel(backend=_get_backend())
+    def named_first(x):
+        for t in hl.tile(x.size(0)):
+            options = {"index": [0]}
+            x[t] = hl.load(x, index=[t], **options)
+
+    @helion.kernel(backend=_get_backend())
+    def unpacked_first(x):
+        for t in hl.tile(x.size(0)):
+            options = {"index": [0]}
+            x[t] = hl.load(x, **options, index=[t])
+
+    @helion.kernel(backend=_get_backend())
+    def both_unpacked(x):
+        for t in hl.tile(x.size(0)):
+            first = {"index": [t]}
+            second = {"index": [0]}
+            x[t] = hl.load(x, **first, **second)
+
+    @helion.kernel(backend=_get_backend())
+    def non_string(x):
+        for t in hl.tile(x.size(0)):
+            x[t] = hl.load(x, [t], **{0: None})
+
+    @helion.kernel(backend=_get_backend())
+    def unexpected_origin(x):
+        for t in hl.tile(x.size(0)):
+            x[t] = hl.load(x, [t], origin=0)
+
+    @helion.kernel(backend=_get_backend())
+    def positional_duplicate(x):
+        for t in hl.tile(x.size(0)):
+            options = {"index": [t]}
+            x[t] = hl.load(x, [t], **options)
+
+    @helion.kernel(backend=_get_backend())
+    def unknown_keyword(x):
+        for t in hl.tile(x.size(0)):
+            x[t] = hl.load(x, [t], missing=1)
+
+    with cpu_render_target():
+        for kernel, message in (
+            (named_first, "multiple values for keyword argument 'index'"),
+            (unpacked_first, "multiple values for keyword argument 'index'"),
+            (both_unpacked, "multiple values for keyword argument 'index'"),
+            (non_string, "keywords must be strings"),
+            (unexpected_origin, "unexpected keyword argument 'origin'"),
+            (positional_duplicate, "multiple values for argument 'index'"),
+            (unknown_keyword, "unexpected keyword argument 'missing'"),
+        ):
+            with pytest.raises(helion.exc.TypeInferenceError, match=message):
+                cpu_bind(kernel, (torch.empty(4),))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_device_call_uses_each_unrolled_iterations_keyword_mapping():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def disjoint(x):
+        for t in hl.tile(x.size(0)):
+            options = ({"extra_mask": None}, {"eviction_policy": None})
+            for i in hl.static_range(2):
+                x[t] = hl.load(x, [t], **options[i], **options[1 - i])
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def collided(x):
+        for t in hl.tile(x.size(0)):
+            options = ({}, {"index": [0]})
+            for i in hl.static_range(2):
+                x[t] = hl.load(x, index=[t], **options[i])
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def late_origin(x):
+        for t in hl.tile(x.size(0)):
+            options = ({}, {"origin": 0})
+            for i in hl.static_range(2):
+                x[t] = hl.load(x, [t], **options[i])
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def late_tile_collision(x):
+        for t in hl.tile(x.size(0)):
+            options = ({}, {"block_size": 4})
+            for i in hl.static_range(2):
+                for _ in hl.tile(8, block_size=4, **options[i]):
+                    x[t] = x[t] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def late_missing(x):
+        for t in hl.tile(x.size(0)):
+            options = (([t],), ())
+            for i in hl.static_range(2):
+                x[t] = hl.load(x, *options[i])
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def changing_block(x):
+        for _ in hl.grid(1):
+            options = ({"block_size": 1}, {"block_size": 2})
+            for i in hl.static_range(2):
+                for t in hl.tile(4, **options[i]):
+                    x[t] = t.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def nonstring_torch(x):
+        for t in hl.tile(x.size(0)):
+            options = {0: None}
+            x[t] = torch.sum(x[t], **options)
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def cached_fragment(x):
+        for t in hl.tile(x.size(0)):
+            options = {"low": 2}
+            PowerOfTwoFragment(low=1, high=8, **options)
+            x[t] += 1
+
+    with cpu_render_target():
+        x = torch.empty(8)
+        bound = cpu_bind(disjoint, (x,))
+        bound.to_code(bound.config_spec.default_config())
+        for kernel, message in (
+            (collided, "multiple values for keyword argument 'index'"),
+            (late_origin, "unexpected keyword argument 'origin'"),
+            (late_tile_collision, "multiple values for keyword argument 'block_size'"),
+            (late_missing, "missing a required argument: 'index'"),
+            (changing_block, "block_size changed during static unrolling"),
+            (nonstring_torch, "keywords must be strings"),
+            (cached_fragment, "multiple values for keyword argument 'low'"),
+        ):
+            with pytest.raises(helion.exc.TypeInferenceError, match=message):
+                cpu_bind(kernel, (x,))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_device_grid_takes_its_step_from_an_unpacked_mapping():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x):
+        for _ in hl.grid(1):
+            for i in hl.grid(0, 8, **{"step": 2}):  # noqa: PIE804
+                original = {"index": [0]}
+                indices = {**original, "index": [i]}
+                x[i] = hl.load(x, **indices) + 1
+        return x
+
+    with cpu_render_target():
+        x = torch.zeros(8)
+        bound = cpu_bind(write, (x,))
+        bound.to_code(bound.config_spec.default_config())
+    # The explicit traversal stride is represented by the stepped loop operator;
+    # after dict-display expansion the load also reaches code generation.
+    assert bound.host_function is not None
+    stepped = [
+        node
+        for graph in bound.host_function.device_ir.graphs
+        for node in graph.graph.nodes
+        if node.target is _for_loop_step
+    ]
+    assert len(stepped) == 1
+    assert list(stepped[0].args[4]) == [2]
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_nested_unpacked_loops_reuse_registered_sizes_and_device_range():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x):
+        for _ in hl.grid(1):
+            for t in hl.tile(8, **{"block_size": hl.register_block_size(8)}):  # noqa: PIE804
+                x[t] += 1
+            empty = {}
+            for i in range(0, 8, step=2, **empty):
+                x[i] += 1
+            options = {"step": (2, 1)}
+            for i, j in hl.grid([0, 0], [4, 2], **options):
+                x[2 * i + j] += 1
+
+    with cpu_render_target():
+        bound = cpu_bind(write, (torch.empty(8),))
+        bound.to_code(bound.config_spec.default_config())
+    assert bound.host_function is not None
+    steps = [
+        list(node.args[4])
+        for graph in bound.host_function.device_ir.graphs
+        for node in graph.graph.nodes
+        if node.target is _for_loop_step
+    ]
+    assert steps == [[2], [2, 1]]
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_unrolled_metadata_checks_actual_bounds_domains_and_shapes():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def standalone(x):
+        for _ in hl.grid(1):
+            width = hl.register_block_size(8)
+            for t in hl.tile(8, block_size=width):
+                x[t] += 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def unselected(x):
+        for t in hl.tile(x.size(0)):
+            options = ({0: None, "unused_keyword": 1, "tensor": x}, {}, {})
+            for i in hl.static_range(1, 3):
+                x[t] = hl.load(x, [t], **options[i])
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def explicit_step(x):
+        for _ in hl.grid(1):
+            options = ({"step": "not an integer"}, {}, {})
+            for i in hl.static_range(1, 3):
+                for j in hl.grid(8, step=2, **options[i]):
+                    x[j] += 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def bounds(x):
+        for _ in hl.grid(1):
+            options = ((1, 1), (2, 2))
+            for i in hl.static_range(2):
+                width = hl.register_block_size(*options[i])
+                for t in hl.tile(8, block_size=width):
+                    x[t] = t.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def late_origin(x):
+        for _ in hl.grid(1):
+            options = ({}, {"origin": 0})
+            for i in hl.static_range(2):
+                width = hl.register_block_size(8, **options[i])
+                for t in hl.tile(8, block_size=width):
+                    x[t] = t.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def zero_step(x):
+        for _ in hl.grid(1):
+            options = ({"step": 1}, {"step": 0})
+            for i in hl.static_range(2):
+                for j in hl.grid(4, **options[i]):
+                    x[j] = i
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def changing_shape(x):
+        for _ in hl.grid(1):
+            options = ({"block_size": [1]}, {"block_size": 1})
+            for i in hl.static_range(2):
+                for (t,) in hl.tile([4], **options[i]):
+                    x[t] = t.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def changing_fragment(x):
+        for t in hl.tile(x.size(0)):
+            options = ({"high": 4}, {"high": 8})
+            for i in hl.static_range(2):
+                PowerOfTwoFragment(low=1, **options[i])
+                x[t] += 1
+
+    with cpu_render_target():
+        x = torch.empty(8)
+        for kernel in (standalone, unselected, explicit_step):
+            bound = cpu_bind(kernel, (x,))
+            bound.to_code(bound.config_spec.default_config())
+        for kernel, error, match in (
+            (bounds, helion.exc.TypeInferenceError, "bounds changed"),
+            (
+                late_origin,
+                helion.exc.TypeInferenceError,
+                "unexpected keyword argument 'origin'",
+            ),
+            (zero_step, helion.exc.InvalidAPIUsage, "must not be zero"),
+            (
+                changing_shape,
+                helion.exc.IncorrectTileUsage,
+                "type hl.tile args to match",
+            ),
+            (
+                changing_fragment,
+                helion.exc.TypeInferenceError,
+                "fragment constructor arguments changed",
+            ),
+        ):
+            with pytest.raises(error, match=match):
+                cpu_bind(kernel, (x,))
+
+
+_KEYWORD_FRAGMENT_LIMIT = 8
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_expanded_metadata_snapshots_preserve_symbol_and_block_identity():
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def fixed(x):
+        for _ in hl.grid(1):
+            block = hl.register_block_size(8)
+            small = hl.register_block_size(2, block)
+            large = hl.register_block_size(4, block)
+            same = {}
+            EnumFragment(choices=(x.size(0) > 4,), **same)
+            EnumFragment(choices=(torch.float16, torch.float32), **same)
+            EnumFragment(**{"choices": (1, _KEYWORD_FRAGMENT_LIMIT)})  # noqa: PIE804
+            for t in hl.tile(8, block_size=small):
+                for i in hl.grid(8, **{"step": t}):  # noqa: PIE804
+                    x[i] += 1
+            for t1 in hl.tile(8, block_size=large):
+                x[t1] += 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def changing_block(x):
+        for _ in hl.grid(1):
+            first = hl.register_block_size(8)
+            second = hl.register_block_size(8)
+            blocks = (first, second)
+            for i in hl.static_range(2):
+                width = hl.register_block_size(blocks[i])
+                for t in hl.tile(8, block_size=width):
+                    x[t] += 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def changing_symbols(x):
+        m, n = x.shape
+        for t in hl.tile(m):
+            options = ({"high": m}, {"high": n})
+            for i in hl.static_range(2):
+                IntegerFragment(1, **options[i])
+                x[t, 0] += 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def equal_minima(x):
+        for _ in hl.grid(1):
+            a = hl.register_block_size(8, 8)
+            b = hl.register_block_size(8, 8)
+            options = (a, b)
+            for i in hl.static_range(2):
+                block = hl.register_block_size(options[i], 16)
+                for t in hl.tile(8, block_size=block):
+                    x[t] += 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def hidden_zero(x):
+        for t in hl.tile(x.size(0)):
+            domains = (
+                {"choices": (0.0, torch.float16)},
+                {"choices": (-0.0, torch.float16)},
+            )
+            for i in hl.static_range(2):
+                EnumFragment(**domains[i])
+                x[t] += 1
+
+    with cpu_render_target():
+        one = torch.empty(8)
+        for kernel in (fixed, equal_minima):
+            bound = cpu_bind(kernel, (one,))
+            bound.to_code(bound.config_spec.default_config())
+        with pytest.raises(
+            helion.exc.TypeInferenceError,
+            match="fragment constructor arguments changed",
+        ):
+            cpu_bind(hidden_zero, (one,))
+        with pytest.raises(helion.exc.TypeInferenceError, match="bounds changed"):
+            cpu_bind(changing_block, (one,))
+        with pytest.raises(
+            helion.exc.TypeInferenceError,
+            match="fragment constructor arguments changed",
+        ):
+            cpu_bind(changing_symbols, (torch.empty(8, 16),))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_fragment_replay_distinguishes_bool_from_a_symbolic_integer_equal_to_one():
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def increment(x):
+        for t in hl.tile(x.size(0)):
+            x[t] += 1
+
+    with cpu_render_target():
+        bound = cpu_bind(increment, (torch.ones(8),))
+        with bound.env as env:
+            symbol = env.create_unbacked_symint(hint=1)
+            env.shape_env._maybe_guard_rel(sympy.Eq(symbol.node._expr, 1))
+            assert env.known_equal(symbol, 1)
+            assert not _same_replayed_fragment(
+                EnumFragment((True, torch.float16)),
+                EnumFragment((symbol, torch.float16)),
+                env,
+            )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.xfail(
+    strict=True,
+    raises=helion.exc.TorchOpTracingError,
+    reason="unrolled-sequence-index-types-a-library-call-with-an-unselected-mapping",
+)
+def test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        for t in hl.tile(x.size(0)):
+            options = ({"unused_keyword": 1}, {}, {})
+            for i in hl.static_range(1, 3):
+                x[t] = torch.sum(x[t], **options[i])
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(4),))
         bound.to_code(bound.config_spec.default_config())
 
 
