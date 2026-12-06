@@ -1940,7 +1940,12 @@ class MetalBackend(Backend):
         block_size_var: str | None = None,
         threads_in_group: int | None = None,
         dtype: torch.dtype | None = None,
+        operand: torch.Tensor | None = None,
     ) -> str:
+        """``operand``, the reduced value's fake tensor, which Metal's
+        reduction strategies pass (``reduction_strategy.OperandCollective``),
+        lets a value the same along the lower thread axes fold one copy per
+        run (``reduction.uniform_below``)."""
         from .reduction import reduction_expr
 
         # The thread count comes from the strategy that owns block_size_var.
@@ -1950,6 +1955,7 @@ class MetalBackend(Backend):
             reduction_type,
             block_size_var=block_size_var,
             dtype=dtype,
+            operand=operand,
         )
 
     def is_indexed_reduction(self, reduction_type: str) -> bool:

@@ -38,7 +38,10 @@ Contiguous power-of-two axes use the seg/simd/tg helpers at the launched width.
 Strided rows mask all but one row at a time and reduce the entire contiguous
 group with those helpers. Each thread retains its own row's result. Groups
 that are not aligned whole SIMD groups or power-of-two segments use the same
-row masks with a bounded shared-memory tree.
+row masks with a bounded shared-memory tree. A strided reduction of a value
+that is the same along the lower axes (:func:`uniform_below`: the second
+stage of a reduction over two axes) folds one copy per run instead
+(``group_uniform_*``, ``msl_reduction.UNIFORM_PREAMBLE``).
 
 A reduction over a user tile is owned by the tile's strategy, so its axis
 follows loop nesting rather than ``reduction_axis_first``;
@@ -80,9 +83,10 @@ if TYPE_CHECKING:
 TG_BUFFER_GLOBAL_PREFIX = "_METAL_TG_BUF_"
 
 #: Prefix of the generated module-level globals that describe a group
-#: reduction site, ``(site, axis)``, for ``metal_jit``: it picks
+#: reduction site, ``(site, axis, uniform)``, for ``metal_jit``: it picks
 #: the site's ``group_path`` from the launch and declares the site name as that
-#: path's index.
+#: path's index; ``uniform`` (:func:`uniform_below`) lets it call the site's
+#: ``group_uniform_*`` collective instead (``metal_jit._settle_uniform_sites``).
 RED_SITE_GLOBAL_PREFIX = "_METAL_RED_SITE_"
 
 #: MSL constants ``metal_jit`` declares with the launch's threadgroup size.
@@ -541,7 +545,7 @@ def group_scratch_slots(path: str, dims: tuple[int, int, int], axis: int) -> int
     return threads
 
 
-def _group_site(group: ReductionGroup) -> str:
+def _group_site(group: ReductionGroup, uniform: bool = False) -> str:
     """Register a group reduction site for ``metal_jit`` and return its name."""
     from ..device_function import DeviceFunction
 
@@ -549,7 +553,7 @@ def _group_site(group: ReductionGroup) -> str:
     site = device_fn.new_var("_red_site")
     device_fn.codegen.module_statements.append(
         statement_from_string(
-            f"{RED_SITE_GLOBAL_PREFIX}{site} = ({site!r}, {group.axis})"
+            f"{RED_SITE_GLOBAL_PREFIX}{site} = ({site!r}, {group.axis}, {uniform})"
         )
     )
     return site
@@ -583,19 +587,71 @@ def _cast(expr: str, dtype: torch.dtype | None) -> tuple[str, str]:
     return cast_source(metal_type, expr), metal_type
 
 
+def _block_thread_axis(device_fn: DeviceFunction, block_id: int) -> int | None:
+    """The thread axis a block takes: a reduction strategy's own, or the
+    one its tile occupies (:func:`_tile_thread_axis`)."""
+    from ..reduction_strategy import ReductionStrategy
+
+    for strategy in device_fn.tile_strategy.strategies:
+        if isinstance(strategy, ReductionStrategy) and strategy.block_index == block_id:
+            return strategy._get_thread_axis()
+    return _tile_thread_axis(device_fn, block_id)
+
+
+def uniform_below(device_fn: DeviceFunction, operand: torch.Tensor, axis: int) -> bool:
+    """Whether a reduction on thread axis ``axis`` reduces an ``operand`` that
+    is the same on every thread along the axes below it.
+
+    A value's elements lie on the thread axes of its dims' blocks, and every
+    thread of a reduced axis holds the whole result of a collective, so a
+    value with no dim on a lower axis is the same along that axis: the result
+    of a reduction over the lower axes, as in ``x.sum(-1).sum(-1)`` over a
+    tile spread on two axes.  A dim whose size names no block may lie
+    anywhere, and a block whose axis is unknown anywhere below, so either
+    answers ``False``; a block on one thread lies on none.
+    """
+    from ..compile_environment import CompileEnvironment
+
+    if axis == 0:
+        return False
+    env = CompileEnvironment.current()
+    tile_strategy = device_fn.tile_strategy
+    for size in operand.size():
+        if isinstance(size, int) and size == 1:
+            continue
+        block_id = env.get_block_id(size)
+        if block_id is None:
+            return False
+        if (tile_strategy.thread_extent_for_block_id(block_id) or 1) <= 1:
+            continue
+        block_axis = _block_thread_axis(device_fn, block_id)
+        if block_axis is None or block_axis < axis:
+            return False
+    return True
+
+
 def reduction_expr(
     input_name: str,
     reduction_type: str,
     *,
     block_size_var: str | None,
     dtype: torch.dtype | None,
+    operand: torch.Tensor | None = None,
 ) -> str:
+    """A collective reducing ``input_name`` over the thread group of the
+    strategy owning ``block_size_var``.  ``operand``, the reduced value's
+    fake tensor, marks the site of a value the same along the axes below the
+    group's (:func:`uniform_below`), which ``metal_jit`` may then call
+    ``group_uniform_*``: after the passes that match ``group_*`` by name
+    (``deferred_reduction``, ``online_softmax``), whose rewrites keep a
+    value's uniformity."""
     from ..device_function import DeviceFunction
 
     if reduction_type not in SUPPORTED_REDUCTIONS:
         raise exc.BackendUnsupported("metal", f"reduction {reduction_type!r}")
 
-    group = resolve_group(DeviceFunction.current(), block_size_var)
+    device_fn = DeviceFunction.current()
+    group = resolve_group(device_fn, block_size_var)
     value, metal_type = _cast(input_name, dtype)
 
     if group is None:
@@ -608,7 +664,8 @@ def reduction_expr(
     if span & (span - 1) or span > MAX_THREADS_PER_THREADGROUP:
         raise _unsupported_span(reduction_type, span)
 
-    site = _group_site(group)
+    uniform = operand is not None and uniform_below(device_fn, operand, group.axis)
+    site = _group_site(group, uniform)
     partials = alloc_threadgroup_buffer(metal_type, site)
     return (
         f"{NS}.group_{reduction_type}({site}, {partials}, {value}, "
