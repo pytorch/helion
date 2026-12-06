@@ -35,6 +35,7 @@ from ._constants import SIMD_WIDTH
 from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
 from .mask_elision import MppLinesUnavailable
+from .msl_expr import MATH_CALLS
 from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
 from .msl_expr import parse_msl_expression
@@ -895,7 +896,14 @@ class MetalBackend(Backend):
 
     @property
     def pure_device_calls(self) -> frozenset[str]:
-        return PURE_CALLS
+        return PURE_CALLS | MATH_CALLS
+
+    @property
+    def device_range_calls(self) -> frozenset[str]:
+        # A device loop's statements reach the lane-loop passes as
+        # ``for ... in tl.range(...)`` (the Triton printer's form, which
+        # ``msl_ast_walker`` prints as a C for loop).
+        return frozenset({"tl.range"})
 
     def parse_op_expression(self, text: str) -> ast.AST:
         # MetalOverrides writes MSL (``a && b``, ``::metal::precise::atan2``,
