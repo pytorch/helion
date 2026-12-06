@@ -30,18 +30,12 @@ and gates, for inference and training.
   binds and renders each kernel on the CPU with the configuration and argument
   facts of one binding the cells ran (`test/data/cute_dist_moe_kernels.json`),
   three of them (the gather-and-project kernels) at 256 rows instead of
-  24,576; their `shrunk` field lists the changes. Four configurations need Helion changes that land after this directory, and
-  their renders are expected to fail with `InvalidConfig` until then: the M,N
-  worklist panel of "[cutedsl] Let a program into callers' tensors name an
-  M,N panel behind the guard" (`_gather_project`, `_gather_project_gated`,
-  `_gather_project_gated_arena`) and `cute_masked_packets` of "[cutedsl]
-  Condition each lane's packet on its own mask" (`_replay_gate_and_publish`).
+  24,576. Their `shrunk` fields list the changes.
 
-The kernels were measured with Dist-MoE commit `cea504191cec` (a branch, not
-yet in Dist-MoE's repository) and a Helion tree that held the compiler
-changes of the pull requests this directory lands with, the two named above
-among them. The description of the pull request that added these files says
-how they were measured.
+The measurements used Dist-MoE commit `cea504191cec` on a branch that was
+unpublished when these files were added. The Helion tree used for timing
+included the compiler changes for these kernels. The original pull request
+records the measurement procedure. [PR #5056](https://github.com/pytorch/helion/pull/5056)
 
 The one function that differs from Dist-MoE's is the host helper
 `_spread_step` (`helion_mxfp8_batched.py`): where `| 1` rounds an even cap
@@ -51,11 +45,11 @@ returned.
 
 ## Identity with the measured kernels
 
-On a Helion tree that held the two changes named above, every binding the
-benchmark cells ran (332 bindings, 407 captured calls), bound from these files
-with its captured arguments and configuration, generates the code the Dist-MoE
-files generate, after these normalizations (before those changes land, the
-bindings of the four configurations above are refused instead):
+The source comparison used a Helion tree with grouped M,N worklist panels
+and per-lane masked packets before those features landed. For all 332 bindings the
+benchmark cells ran (407 captured calls), these files generated the same
+code as the Dist-MoE files at the captured arguments and configurations.
+The comparison accounted for the source differences below.
 
 - the source module's import path (`import dist_moe.kernels.<module> as
   _source_module` becomes `import benchmarks.cute.dist_moe.kernels.<module>
