@@ -341,6 +341,85 @@ def grouped_gemm_jagged_moe(
 
 
 # %%
+# Grouped GEMM Kernel - Flat Padded Row Space (per-group weights)
+# ----------------------------------------------------------------
+
+
+# %%
+@helion.kernel(static_shapes=False)
+def grouped_gemm_padded(
+    A_packed: torch.Tensor,  # [total_M, K]
+    B: torch.Tensor,  # [G, K, N], one weight matrix per group
+    group_offsets: torch.Tensor,  # [G+1], row offsets into A_packed
+    capacity: int,  # per-group row budget, must bound every group size
+) -> torch.Tensor:  # [total_M, N]
+    """
+    MoE-style grouped GEMM ``cat([A_g @ B_g])`` launched as one dense tile space.
+
+    Unlike ``grouped_gemm_jagged``, no loop is nested under ``hl.grid``: the
+    kernel tiles a *padded* row space of ``G * capacity`` rows with a single
+    top-level 2-D tile, so every output tile gets its own program (a tile
+    nested under ``hl.grid`` would collapse to an in-kernel loop and run all
+    tiles of a group sequentially inside one program; see
+    ``helion.exc.NestedTileUnderGridCollapse``).  The M block size is pinned
+    to ``capacity``, so each program's tile covers exactly one group and the
+    group id is exact scalar arithmetic, ``g = tile_m.begin // capacity``;
+    the N and K block sizes stay autotuned.  Ragged group ends are handled
+    with ``extra_mask``: rows past ``group_offsets[g + 1]`` are masked out of
+    the loads and the store.
+
+    Precondition: every group holds at most ``capacity`` rows
+    (``offsets[g + 1] - offsets[g] <= capacity``).  Exceeding it silently
+    drops the overflow rows, so host code must guarantee it; the host-side
+    assert below only catches the gross violation (a cheap shape check), not
+    a per-group overflow hidden inside a small total.
+
+    Args:
+        A_packed: Row-wise concatenation of per-group inputs, ``[sum(M_i), K]``.
+        B: Per-group weight matrices, ``[G, K, N]``.
+        group_offsets: Row offsets delimiting the groups, ``[G+1]``.
+        capacity: Padded rows reserved per group (the MoE capacity).
+
+    Returns:
+        ``torch.cat([A_g @ B_g for g in groups], dim=0)``, shape ``[total_M, N]``.
+    """
+    total_M, K = A_packed.shape
+    G = group_offsets.size(0) - 1
+    assert B.size(0) == G and B.size(1) == K, "B must be [G, K, N]"
+    assert total_M <= G * capacity, (
+        f"packed rows ({total_M}) exceed the padded space ({G} * {capacity}); "
+        "some group exceeds its capacity"
+    )
+    N = B.size(2)
+
+    out = torch.empty(
+        total_M,
+        N,
+        dtype=torch.promote_types(A_packed.dtype, B.dtype),
+        device=A_packed.device,
+    )
+
+    # block_size[0]=capacity pins the M tile to exactly one group (overrides
+    # autotuning for that axis); None leaves the N block size autotuned.
+    for tile_m, tile_n in hl.tile([G * capacity, N], block_size=[capacity, None]):
+        # Scalar group id shared by every row of the tile (BLOCK_M | capacity).
+        g = tile_m.begin // capacity
+        start = group_offsets[g]
+        end = group_offsets[g + 1]
+        # Padded row -> packed row within group g; rows >= end belong to the
+        # padding tail of group g and are masked out.
+        rows = start + tile_m.index - g * capacity
+        m_ok = rows < end
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(K):
+            a_blk = hl.load(A_packed, [rows, tile_k], extra_mask=m_ok[:, None])
+            b_blk = hl.load(B, [g, tile_k, tile_n])
+            acc = torch.addmm(acc, a_blk, b_blk)
+        hl.store(out, [rows, tile_n], acc.to(out.dtype), extra_mask=m_ok[:, None])
+    return out
+
+
+# %%
 # Data Preparation Utilities
 # --------------------------
 

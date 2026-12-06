@@ -2042,6 +2042,33 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="grouped_gemm_shared_weight",
         )
 
+    @onlyBackends(["triton"])
+    def test_grouped_gemm_padded(self):
+        # Flat padded-row-space formulation with per-group weights: no device
+        # loop is nested under a grid, so the whole product launches as one
+        # dense tile space.  The kernel pins the M block size to the capacity
+        # itself, so the launch is correct under any autotuned N/K configs.
+        torch.manual_seed(0)
+        G = 4
+        capacity = 64
+        K, N = 64, 64
+        dtype = torch.bfloat16
+        counts = [40, 64, 0, 30]  # includes a full group and an empty group
+        group_A = [torch.randn(rows, K, device=DEVICE, dtype=dtype) for rows in counts]
+        starts = [0]
+        for rows in counts:
+            starts.append(starts[-1] + rows)
+        group_offsets = torch.tensor(starts, device=DEVICE, dtype=torch.int32)
+        A_packed = torch.cat(group_A, dim=0).contiguous()
+        B = torch.randn(G, K, N, device=DEVICE, dtype=dtype)
+        expected = torch.cat([a @ B[i] for i, a in enumerate(group_A)], dim=0)
+        check_example(
+            "grouped_gemm",
+            (A_packed, B, group_offsets, capacity),
+            expected,
+            fn_name="grouped_gemm_padded",
+        )
+
     @xfailIfPallas("Pallas scatter: multiple indirect dims are not supported")
     def test_grouped_gemm_jagged_persistent(self):
         # Build small jagged grouped GEMM inputs
