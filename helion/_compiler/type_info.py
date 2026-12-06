@@ -1225,7 +1225,9 @@ class TensorType(TypeInfo):
                 raise exc.RequiresTensorInAssignment(value)
         return self
 
-    def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
+    def propagate_getitem(
+        self, key: TypeInfo, origin: Origin, *, sample_integer_row: bool = False
+    ) -> TypeInfo:
         if origin.is_host():
             try:
                 # Suppress shape guards to prevent symbolic variables from
@@ -1243,6 +1245,11 @@ class TensorType(TypeInfo):
                             )
 
                         def example_index(item: object) -> object:
+                            if sample_integer_row and isinstance(item, torch.SymInt):
+                                # A proven native integer selects one row. Zero
+                                # is in bounds on any nonempty leading axis;
+                                # the actual offset is derived from index below.
+                                return 0
                             if isinstance(item, slice) and isinstance(
                                 item.step, torch.SymInt
                             ):

@@ -751,13 +751,8 @@ def _first_row(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def test_a_host_subscript_short_of_the_tensors_rank_is_an_internal_error() -> None:
-    """A store into ``w[0].flatten()[:n].view(...)`` of a host clone ``w`` of
-    the weights never reaches CuTe: the trace of ``w[0]`` ends in an internal
-    error (KNOWN_GAPS.md,
-    host-subscript-short-of-the-tensors-rank-is-an-internal-error).  This
-    test holds the error for the smallest such kernel; the fix of the gap
-    removes it with the entry."""
+def test_host_integer_subscript_binds_the_first_row_of_an_operand() -> None:
     require_cute_codegen()
-    with cpu_target(), pytest.raises(exc.InternalError, match="AssertionError"):
-        _first_row._bind_isolated((torch.empty([4, 8]),))
+    with cpu_target():
+        bound = _first_row._bind_isolated((torch.empty([4, 8]),))
+        bound.to_code(bound.config_spec.default_config())
