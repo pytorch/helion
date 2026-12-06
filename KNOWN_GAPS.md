@@ -5903,42 +5903,6 @@ these labelled lines.
   under load.
 - Pinned by: none; the test above fails when a trace comes back short.
 
-## cute-placed-rows-fact-refused-by-structural-export
-
-- Area: the structural AOT exporter
-  (`export_runtime_guards`, `helion/autotuner/aot_structural_export.py`)
-  over a CuTe bind whose worklist stores placed rows
-  (`helion/_compiler/cute/grouped_row_placement.py`).
-- What is wrong: a placed bind's key holds whether its packed rows, its
-  tables and its destinations are on one device (`PlacedRowsOneDevice`,
-  registered by `cute_mma._placed_rows_on_one_device`). The exporter
-  relocates a key fact that declares the tensor properties it reads and
-  whose classifier is an importable function; this fact declares none
-  and its classifier is an instance, so the exporter raises
-  `StructuralPolicyError` ("Standalone AOT cannot relocate
-  tensor-content specialization classifiers; retain runtime AOT for
-  this kernel") for the bind, under every config, its generic ones too.
-  Without the placement the same kernel has the generic lowering, two
-  key facts, and an export. What was measured, on a CPU under the GB300
-  model: `export_runtime_guards` raises for the placed bind of the
-  stored order (`_kernel()` of `test/test_cute_grouped_row_placement.py`
-  under `"idiom"`) and for the placed bind of a view of the weights'
-  rows (`_placed_view` of `test/test_cute_operand_row_view.py`), and
-  returns two guards for the view's kernel where the view is not
-  recognized. The export without Helion
-  (`helion/_compiler/cute/standalone.py`) writes the fact as a check
-  and is not refused.
-- Since: the commit that stores a grouped worklist's rows at
-  owner-checked destinations, for the stored order; the commit that
-  reads a worklist's weights through a view of their rows, for a view.
-- Why deferred: by the user's decision on this change's last review
-  round. The exporter's contract names three tensor properties
-  (`data_ptr`, `storage_span`, `int_value`), and a tensor's device is
-  none of them: a fix adds the property and its export, or keys the
-  device agreement by other means.
-- Pinned by: `test/test_cute_operand_row_view.py`,
-  `test_a_placed_view_is_refused_by_the_structural_exporter`.
-
 ## pallas-nested-dma-scratch-binds-outer
 
 - Area: Pallas backend (`helion/_compiler/pallas/codegen.py`,
