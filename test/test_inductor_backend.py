@@ -527,11 +527,13 @@ class InductorBackendTestCase(TestCase):
     def check_softmax_reciprocal(self, backend):
         """A softmax divides its exps by their sum, which lies in [1, rdim]
         or is NaN, so helion.inductor.lowering.softmax_division multiplies
-        them by the sum's reciprocal: the same values bit for bit. Over an
-        rdim of 1000 (one block) with an x of only -inf, one with +inf and one
-        with NaN, the same with an add in the softmax's kernel, and over an
-        rdim of 40000 (a loop): the outputs match eager, and equal those of
-        the division (the lowering declined) bit for bit."""
+        them by the sum's reciprocal: the same values bit for bit. Ref eager
+        mode keeps the division: its kernels run in eager PyTorch, whose
+        float32 division rounds the quotient once. Over an rdim of 1000 (one
+        block) with an x of only -inf, one with +inf and one with NaN, the
+        same with an add in the softmax's kernel, and over an rdim of 40000
+        (a loop): the outputs match eager, and equal those of the division
+        (the lowering declined) bit for bit."""
         x = torch.randn(32, 1000, device=DEVICE)
         x[0] = float("-inf")
         x[1, 3] = float("inf")
@@ -545,7 +547,10 @@ class InductorBackendTestCase(TestCase):
         for i, (fn, args) in enumerate(cases):
             with self.subTest(i):
                 sources = self.compile(fn, *args, tol=1e-5, backend=backend)
-                self.assertIn("torch.reciprocal(", "\n".join(sources))
+                if in_ref_eager_mode():
+                    self.assertNotIn("torch.reciprocal(", "\n".join(sources))
+                else:
+                    self.assertIn("torch.reciprocal(", "\n".join(sources))
                 product = self.result
                 torch._dynamo.reset()
                 with (
@@ -3597,6 +3602,11 @@ class TestInductorBackend(InductorBackendTestCase):
             (source,) = self.compile(fn, x, tol=1e-4)
         self.assertIn("acc1 = acc1 + torch.sum(", source)
 
+    @skipIfRefEager(
+        "ref eager mode keeps the softmax's division (softmax_division."
+        "ieee_division()), where this source multiplies by the reciprocal; "
+        "check_softmax_reciprocal covers that mode"
+    )
     @looped
     def test_online_softmax(self):
         # Softmax is rewritten to prepare_softmax_online, by Inductor's pattern
