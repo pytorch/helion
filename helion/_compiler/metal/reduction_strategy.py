@@ -38,6 +38,7 @@ from ..compile_environment import CompileEnvironment
 from ..reduction_strategy import BlockReductionStrategy
 from ..reduction_strategy import LoopedReductionStrategy
 from ..reduction_strategy import PersistentReductionStrategy
+from ..reduction_strategy import ReductionStrategy
 from ..reduction_strategy import reduction_acc_dtype
 from ..tile_strategy import LoopDimInfo
 from ..tile_strategy import PersistentReductionState
@@ -90,7 +91,38 @@ def check_collective_reached(state: CodegenState, block_id: int) -> None:
     )
 
 
-class MetalPersistentReductionStrategy(PersistentReductionStrategy):
+class OperandCollective(ReductionStrategy):
+    """Hand the collective the reduced value's fake tensor, so that a value
+    the same on every thread along the axes below the reduced one
+    (``reduction.uniform_below``: the second stage of a reduction over two
+    thread axes) folds one copy per run of lanes (``group_uniform_*``)
+    instead of one partial per lane.  Argreductions keep the shared call."""
+
+    def call_reduction_function(
+        self,
+        input_name: str,
+        reduction_type: str,
+        dim: int,
+        fake_input: torch.Tensor,
+        fake_output: torch.Tensor,
+    ) -> str:
+        backend = CompileEnvironment.current().backend
+        if backend.is_indexed_reduction(reduction_type):
+            return super().call_reduction_function(
+                input_name, reduction_type, dim, fake_input, fake_output
+            )
+        assert isinstance(backend, MetalBackend)
+        return backend.reduction_expr(
+            input_name,
+            reduction_type,
+            self.fn.tile_strategy.physical_dim([*fake_input.size()], dim),
+            block_size_var=self.block_size_var(self.block_index),
+            dtype=reduction_acc_dtype(reduction_type, fake_input, fake_output),
+            operand=fake_input,
+        )
+
+
+class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStrategy):
     """A persistent reduction strategy that can serialize across lanes."""
 
     _lane_var: str | None = None
@@ -398,7 +430,7 @@ def _is_count(node: torch.fx.Node) -> bool:
     return _is_count(operand)
 
 
-class MetalBlockReductionStrategy(BlockReductionStrategy):
+class MetalBlockReductionStrategy(OperandCollective, BlockReductionStrategy):
     """A tile-block reduction that also combines after the block's loop exits.
 
     The shared strategy passes each thread's value through whenever the block
@@ -559,7 +591,7 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
         return False
 
 
-class MetalLoopedReductionStrategy(LoopedReductionStrategy):
+class MetalLoopedReductionStrategy(OperandCollective, LoopedReductionStrategy):
     """The shared rolled reduction, refused under an if in its loop's body
     and where threads would diverge at the collective that combines its
     chunks' partials across threads.
