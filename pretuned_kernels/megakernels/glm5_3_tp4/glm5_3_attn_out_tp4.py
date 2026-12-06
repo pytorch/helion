@@ -29,10 +29,11 @@ Per rank: 16 heads. The roots:
   Q_r attn_v + W'[:, slice r] residual[slice r] (FP32 weights as BF16 hi + lo,
   interleaved per 64 experts so that one 128-row tile holds both halves: the
   ring's o_proj tile shape; per (64 experts, 256 K) task, then summed in K order
-  into this rank's symmetric term); in the norm, each token's terms in rank
-  order times its RMSNorm rstd.
-- the next MoE's routing, in the same norm task as its logits (no root or
-  hop of its own): the MoE's ``_route`` (noaux_tc top-8: picks in pick order,
+  into this rank's symmetric term); per token, the ranks' terms summed in rank
+  order as they land (a root of its own, before the all-reduce ends), then
+  times its RMSNorm rstd.
+- the next MoE's routing, per token in a root after the norm's (beside the
+  norm tasks): the MoE's ``_route`` (noaux_tc top-8: picks in pick order,
   their normalized scaled weights, the picks as a bitmap of the experts).
 - the next MoE's input in NVFP4, in every norm task: its 512 columns in groups
   of 16 (the MoE quant root's math: E4M3 block scales at the MoE's input
@@ -145,6 +146,11 @@ def mk_config(bound) -> helion.Config:
         tuple(map(int, bound.fake_args[0].shape[:2])), [8, 8, 8, 8, 0]
     )
     config = dict(CONFIG)
+    # Lamport for every in-band transport of the binding (the all-reduce, and
+    # with ``route`` the ranks' router terms).
+    config["cross_loop_inband_protocol"] = ["lamport"] * len(
+        default["cross_loop_inband_protocol"]
+    )
     if len(default["block_sizes"]) < len(CONFIG["block_sizes"]):
         # ``route=False``: the router fold's roots are empty, so their K loops
         # (block sizes 8 and 10) and its attention term's prefetch are gone.
@@ -295,6 +301,8 @@ def glm5_3_attn_out_tp4(
     )
     remote_routers = torch.ops.symm_mem.get_remote_tensors(symmetric_router, group_name)
     router_logits = torch.empty((rows, experts), dtype=torch.float32, device=dev)
+    # Each token's sum of the ranks' router terms (in rank order), before the rstd.
+    router_sum = torch.empty_like(router_logits)
     output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
     # All-reduce / norm tiles of 512 columns: each task polls every rank's
@@ -451,6 +459,18 @@ def glm5_3_attn_out_tp4(
                 rp_sum = rp_sum + router_parts[rp_c, rp_token, :]
             symmetric_router[rp_token, :] = rp_sum
 
+    # Each token's sum of the ranks' router terms (in rank order), a root of its
+    # own: the terms land long before the all-reduce ends, and a task with no
+    # same-rank wait polls them as they arrive (in the routing's task, the norm
+    # partials' wait issues ahead of the poll: 0.5-0.7 us after the rstd).
+    for rs_t in hl.tile(rows, block_size=1):
+        if route:
+            rs_token = rs_t.begin
+            rs_total = hl.zeros([experts], dtype=torch.float32)
+            for remote_router in remote_routers:
+                rs_total = rs_total + remote_router[rs_token, :]
+            router_sum[rs_token, :] = rs_total
+
     hl.pdl_launch_dependents()
     # Each token's sum over ranks (in rank order), then the residual.
     for comm_tile_t, comm_tile_n in hl.tile(
@@ -503,25 +523,29 @@ def glm5_3_attn_out_tp4(
                 | fp4_nibble(nq_hi * nq_global / nq_div[:, None]) << 4
             ).to(torch.uint8)
             input_scale[norm_token, nq_groups] = nq_scale
-            # The router logits from the token's first column block: the ranks'
-            # terms in rank order times the same rstd; then the next MoE's routing
-            # from them, in this task.
-            if norm_tile_n.begin == 0:
-                lg_total = hl.zeros([experts], dtype=torch.float32)
-                for remote_router in remote_routers:
-                    lg_total = lg_total + remote_router[norm_token, :]
-                lg_total = lg_total * norm_scale
-                router_logits[norm_token, :] = lg_total
-                rt_ids, rt_weights, rt_bits = _route(
-                    lg_total,
-                    correction_bias[:],
-                    hl.arange(8) * 0 + norm_token < rows,
-                    experts,
-                    routed_scale,
-                )
-                topk_ids[norm_tile_t, :] = rt_ids[None, :]
-                topk_weights[norm_tile_t, :] = rt_weights[None, :]
-                token_experts[norm_tile_t, :] = rt_bits[None, :]
+    # The next MoE's routing per token, a root of its own after the norm's
+    # (each column block's norm task, the first one's included, runs beside
+    # it): the ranks' summed terms times the same rstd, then the routing.
+    for rt_t in hl.tile(rows, block_size=1):
+        if route:
+            rt_token = rt_t.begin
+            # The routing bias first: its load overlaps the rstd's wait.
+            route_bias = correction_bias[:]
+            rt_scale = torch.rsqrt(
+                torch.sum(norm_partial[rt_token, :]) / hidden + NORM_EPS
+            )
+            lg_total = router_sum[rt_token, :] * rt_scale
+            router_logits[rt_token, :] = lg_total
+            rt_ids, rt_weights, rt_bits = _route(
+                lg_total,
+                route_bias,
+                hl.arange(8) * 0 + rt_token < rows,
+                experts,
+                routed_scale,
+            )
+            topk_ids[rt_t, :] = rt_ids[None, :]
+            topk_weights[rt_t, :] = rt_weights[None, :]
+            token_experts[rt_t, :] = rt_bits[None, :]
     return output, residual_output, attn_v, router_logits
 
 
