@@ -1724,13 +1724,63 @@ def _lower_scalar_policy_loads(s: _KernelDefState) -> None:
     s.definition.body = lower_scalar_policy_loads(s.definition.body)
 
 
-def _hint_element_loads(s: _KernelDefState) -> None:
-    from ..scalar_policy_loads import hint_element_loads
+def _element_tensor_properties(
+    s: _KernelDefState,
+) -> tuple[dict[str, torch.dtype], dict[str, int]]:
+    # Merge the two proofs independently. Rank-disagreeing tensors may
+    # still have the same element dtype; a descriptor/scalar proves neither.
+    renamed = s.ctx.rename_groups
+    seen: dict[str, tuple[torch.dtype | None, int | None]] = {}
+    for argument in s.param_args:
+        name = renamed.get(argument.name, argument.name)
+        if isinstance(argument, TensorArg) and not isinstance(
+            argument, TensorDescriptorArg
+        ):
+            dtype, rank = argument.fake_value.dtype, argument.fake_value.ndim
+        else:
+            dtype, rank = None, None
+        known_dtype, known_rank = seen.setdefault(name, (dtype, rank))
+        seen[name] = (
+            known_dtype if known_dtype == dtype else None,
+            known_rank if known_rank == rank else None,
+        )
+    return (
+        {n: dtype for n, (dtype, _) in seen.items() if dtype is not None},
+        {n: rank for n, (_, rank) in seen.items() if rank is not None},
+    )
 
+
+def _hint_element_loads(s: _KernelDefState) -> None:
+    from ..scalar_integer import integer_address_parameter_kinds
+    from ..scalar_policy_loads import hint_element_loads
+    from ..scalar_policy_loads import integer_tensor_names
+
+    integers, nonboolean = integer_address_parameter_kinds(
+        s.fn, s.param_args, s.ctx.constexpr_values, renames=s.ctx.rename_groups
+    )
+
+    tensors, ranks = _element_tensor_properties(s)
     s.definition.body = hint_element_loads(
         s.definition,
         s.fn.cute_state.element_load_hints,
         predicate_lowered=s.ctx.config.cute_scalar_load_hints,
+        integer_parameters=integers,
+        nonboolean_parameters=nonboolean,
+        constexpr_names=frozenset(
+            s.ctx.rename_groups.get(name, name) for name in s.ctx.constexpr_values
+        ),
+        constexpr_values={
+            name: value
+            for name, value in s.ctx.constexpr_values.items()
+            if name not in s.ctx.rename_groups
+            and name not in s.ctx.rename_groups.values()
+        },
+        flat_tensors=frozenset(tensors),
+        tensor_ranks=ranks,
+        integer_tensors=integer_tensor_names(tensors),
+        nonboolean_tensors=frozenset(
+            name for name, dtype in tensors.items() if dtype != torch.bool
+        ),
     )
 
 
@@ -1759,18 +1809,29 @@ def _check_mixed_tile_order(s: _KernelDefState) -> None:
 
 def _predicate_element_loads(s: _KernelDefState) -> None:
     from ..predicated_element_loads import predicate_element_loads
+    from ..scalar_integer import integer_address_parameter_kinds
 
-    renamed = s.ctx.rename_groups
+    integers, nonboolean = integer_address_parameter_kinds(
+        s.fn, s.param_args, s.ctx.constexpr_values, renames=s.ctx.rename_groups
+    )
+
+    tensors, ranks = _element_tensor_properties(s)
     s.definition.body = predicate_element_loads(
         s.definition,
-        # Shared and register pointers are no global elements.
-        {
-            renamed.get(argument.name, argument.name): argument.fake_value.dtype
-            for argument in s.param_args
-            if isinstance(argument, TensorArg)
-            and not isinstance(argument, TensorDescriptorArg)
-        },
+        tensors,
         s.fn.cute_state.element_load_hints,
+        integer_parameters=integers,
+        tensor_ranks=ranks,
+        nonboolean_parameters=nonboolean,
+        constexpr_names=frozenset(
+            s.ctx.rename_groups.get(name, name) for name in s.ctx.constexpr_values
+        ),
+        constexpr_values={
+            name: value
+            for name, value in s.ctx.constexpr_values.items()
+            if name not in s.ctx.rename_groups
+            and name not in s.ctx.rename_groups.values()
+        },
     )
 
 
