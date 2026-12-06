@@ -48,6 +48,7 @@ from ..autotuner.config_fragment import _same_scalar
 from ..autotuner.config_spec import BlockSizeSpec
 from ..autotuner.config_spec import NumThreadsSpec
 from ..language._decorators import _TENSOR_METHOD_REPLACEMENTS
+from ..language._decorators import bind_compiler_api_call
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
 from ..language.constexpr import ConstExpr
@@ -1910,10 +1911,18 @@ class CallableType(LiteralType):
         if is_api_func(fn := self.value):
             if fn._is_device_only and origin.is_host():
                 raise exc.DeviceAPIOnHost(fn.__qualname__)
+            if "origin" in kwargs:
+                bind_compiler_api_call(fn, args, kwargs)
             if fn._cache_type and ExtendedAST.current()[-1]._type_info is not None:
                 return ExtendedAST.current()[-1]._type_info
             assert fn._type_function is not None
-            return fn._type_function(*args, **kwargs, origin=origin)
+            try:
+                return fn._type_function(*args, **kwargs, origin=origin)
+            except TypeError:
+                # Preserve the handler's own diagnostic for a correctly bound
+                # call. A Python binding error on the public API is user input.
+                bind_compiler_api_call(fn, args, kwargs)
+                raise
         if origin.is_host():
             native_record_result = _native_record_call(self.value, args, kwargs, origin)
             if native_record_result is not None:
@@ -2679,9 +2688,16 @@ class BlockSizeType(SymIntType):
 
     block_id: int
 
-    def __init__(self, origin: Origin, value: torch.SymInt, block_id: int) -> None:
+    def __init__(
+        self,
+        origin: Origin,
+        value: torch.SymInt,
+        block_id: int,
+        registration_key: tuple[tuple[int, int], int | None, int | None],
+    ) -> None:
         super().__init__(origin, value)
         self.block_id = block_id
+        self.registration_key = registration_key
 
     def __str__(self) -> str:
         return f"{type(self).__name__}({self.block_id})"
