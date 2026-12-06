@@ -75,6 +75,7 @@ import copy
 import dataclasses
 import math
 import operator
+import re
 from typing import TYPE_CHECKING
 from typing import TypeGuard
 from typing import TypeVar
@@ -7778,10 +7779,13 @@ def _loads_first_all(
     tensor_dtypes: Mapping[str, torch.dtype],
     tg_buffers: frozenset[str],
     blocked: frozenset[int] = frozenset(),
+    tg_size: Sequence[int] | None = None,
 ) -> list[ast.stmt]:
     """Rewrite each staging lane loop a split made or a deal made in blocks
     (``split``, the loop objects themselves; ``blocked``, the ``id`` of each
-    of the latter) with ``_loads_first`` where no lane loop encloses it.
+    of the latter) with ``_loads_first`` where no lane loop encloses it, and
+    deal a block's runs whose loop it doesn't rewrite round robin over the
+    threads of ``tg_size`` (:func:`_runs_round_robin`).
     Runs after every splice and jam: a jam's copies are new statements, never
     in ``split``, and an enclosing lane loop may still be jammed or unrolled
     at launch (``unroll_lane_folds``), which would interleave one copy's load
@@ -7806,6 +7810,16 @@ def _loads_first_all(
                     s, coop, tensor_dtypes, tg_buffers, names, id(s) in blocked
                 )
                 continue
+            round_robin = _runs_round_robin(s, tg_size)
+            if round_robin is not None and (
+                in_lane or not any(cast("ast.For", s).body[0] is loop for loop in split)
+            ):
+                # A block's runs that this pass doesn't rewrite: in a lane
+                # loop, or a jam's copy (whose blocked loop isn't in
+                # ``split``).  Blocked without their loads first, they'd be
+                # slower than round robin.
+                out.append(round_robin)
+                continue
             if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
                 inner = in_lane or is_lane_loop(s)
                 s.body = walk(s.body, inner)
@@ -7820,6 +7834,13 @@ def _loads_first_all(
 #: lanes when its K loop runs once (int8, uint8, int16 and float16 loads; 16
 #: and 32 lanes are exact).
 MAX_LOADS_FIRST_LANES = 32
+
+#: The lanes of a run of a block whose whole lane arrays don't fit
+#: (``_Replicas._deal``'s ``run``): a vector load's width
+#: (``lane_vectors``), and the most whose loads fit the 32-byte budget on the
+#: 4-bit attention kernels' K and V tiles (one int32 word and two half
+#: scales a lane).
+_RUN_LANES = 4
 
 
 def _loads_first_plan(
@@ -8125,7 +8146,9 @@ class _Replicas:
             axes.append(ast.literal_eval(term.left.slice))
         return tuple(axes)
 
-    def spread(self, loop: ast.For, blocks: bool = True) -> ast.For:
+    def spread(
+        self, loop: ast.For, blocks: bool = True, run: int | None = None
+    ) -> ast.For:
         """*loop*, a lane loop every thread reaches, with its lanes dealt out
         over the threads of the one axis of more than one thread that its
         staging writes pin to 0 (:meth:`_deal`: thread ``t`` of that
@@ -8137,7 +8160,7 @@ class _Replicas:
         lane (a flat tile index, distinct per lane), no lane reads a name an
         earlier lane assigned (no name is read before or by its assignment),
         and nothing in it but that test varies on that axis; else *loop*
-        itself."""
+        itself.  *blocks* and *run* are :meth:`_deal`'s."""
         extent = loop.iter
         assert isinstance(extent, ast.Call)
         if self.tg_size is None or not (
@@ -8214,9 +8237,11 @@ class _Replicas:
             body.append(s)
         lanes = extent.args[0].value
         assert isinstance(lanes, int)
-        return self._deal(cast("ast.Name", loop.target), axis, lanes, body, blocks)
+        return self._deal(cast("ast.Name", loop.target), axis, lanes, body, blocks, run)
 
-    def spread_nest(self, loop: ast.For, blocks: bool = True) -> ast.For:
+    def spread_nest(
+        self, loop: ast.For, blocks: bool = True, run: int | None = None
+    ) -> ast.For:
         """:meth:`spread`, or for a nest of two lane loops whose staging
         writes pin two axes of more than one thread (an operand over blocks
         that hold no threads, a ``:`` dim's parts beside a lane-only tile),
@@ -8225,8 +8250,9 @@ class _Replicas:
         outer lanes and in each its share of the inner lanes, so each element
         is still written once.  The outer body is register work ahead of the inner
         loop, which :meth:`spread`'s conditions hold for but its writes'
-        two axes; else *loop* itself."""
-        dealt = self.spread(loop, blocks)
+        two axes; else *loop* itself.  *blocks* and *run* are :meth:`_deal`'s
+        (a nest's *run* applies to its outer loop)."""
+        dealt = self.spread(loop, blocks, run)
         if dealt is not loop or self.tg_size is None:
             return dealt
         *pre, inner = loop.body
@@ -8343,7 +8369,15 @@ class _Replicas:
             outer_extent,
             [*copy.deepcopy(pre), *new_inner],
             blocks,
+            run,
         )
+
+    def _fresh(self, name: str) -> str:
+        """*name*, or with underscores appended, unused in the body."""
+        while name in self.seen:
+            name += "_"
+        self.seen.add(name)
+        return name
 
     def _deal(
         self,
@@ -8352,61 +8386,140 @@ class _Replicas:
         extent: int,
         body: list[ast.stmt],
         blocks: bool,
+        run: int | None = None,
     ) -> ast.For:
         """A staging lane loop over the lanes ``0 .. extent - 1`` of
         ``target``, dealt out over the ``n`` threads of ``axis``: with
         ``blocks``, in blocks of adjacent lanes when ``n`` divides ``extent``
         (thread ``t`` runs ``t * b .. t * b + b - 1``, a loop of ``b``
         iterations over a block index that sets the lane, recorded in
-        :attr:`blocked`), else round robin (``t, t + n, ...``).  A staging
-        nest only computes and writes its own lanes' elements, so which
-        thread runs a lane doesn't change the tile; in blocks, a thread's
-        lanes are adjacent, and so are its loads when their index steps with
-        the lane (a K tile's packed words), and the loop's constant trip count
-        lets them be issued first (:func:`_loads_first`)."""
+        :attr:`blocked`), else round robin (``t, t + n, ...``).  With a
+        ``run`` that divides a block of more lanes, the block runs as a loop
+        over its runs of ``run`` lanes, each run the loop of ``run``
+        iterations recorded in :attr:`blocked`, so that each run's loads go
+        first into lane arrays of ``run`` elements.  A staging nest only
+        computes and writes its own lanes' elements, so which thread runs a
+        lane doesn't change the tile; in blocks, a thread's lanes are
+        adjacent, and so are its loads when their index steps with the lane
+        (a K tile's packed words), and the loop's constant trip count lets
+        them be issued first (:func:`_loads_first`)."""
         assert self.tg_size is not None
         n = self.tg_size[axis]
         # Plain ast nodes, which copy.deepcopy copies (:func:`_loads_first`).
         if blocks and extent > n and extent % n == 0:
             b = extent // n
-            block = f"{target.id}_blk"
-            while block in self.seen:
-                block += "_"
-            self.seen.add(block)
+            runs = b // run if run is not None and run < b and b % run == 0 else 1
+            block = self._fresh(f"{target.id}_blk")
+            start: ast.expr = ast.BinOp(_tid(axis), ast.Mult(), ast.Constant(b))
+            counter = ""
+            if runs > 1:
+                # The runs' loop is no lane loop itself, so
+                # ``_loads_first_all`` still rewrites the blocked loop in it.
+                counter = self._fresh(f"_mpp_run_{target.id}")
+                start = ast.BinOp(
+                    start,
+                    ast.Add(),
+                    ast.BinOp(
+                        ast.Name(counter, ast.Load()), ast.Mult(), ast.Constant(run)
+                    ),
+                )
             lane = ast.Assign(
                 [ast.Name(target.id, ast.Store())],
-                ast.BinOp(
-                    ast.BinOp(_tid(axis), ast.Mult(), ast.Constant(b)),
-                    ast.Add(),
-                    ast.Name(block, ast.Load()),
-                ),
+                ast.BinOp(start, ast.Add(), ast.Name(block, ast.Load())),
             )
             loop = ast.For(
                 ast.Name(block, ast.Store()),
-                ast.Call(ast.Name("range", ast.Load()), [ast.Constant(b)], []),
+                ast.Call(
+                    ast.Name("range", ast.Load()),
+                    [ast.Constant(b // runs)],
+                    [],
+                ),
                 [lane, *body],
                 [],
                 None,
             )
             self.blocked.add(id(loop))
-            return loop
-        return ast.For(
-            target,
-            ast.Call(
-                ast.Name("range", ast.Load()),
-                [
-                    ast.Subscript(
-                        ast.Name("tid", ast.Load()), ast.Constant(axis), ast.Load()
-                    ),
-                    ast.Constant(extent),
-                    ast.Constant(n),
-                ],
+            if runs == 1:
+                return loop
+            return ast.For(
+                ast.Name(counter, ast.Store()),
+                ast.Call(ast.Name("range", ast.Load()), [ast.Constant(runs)], []),
+                [loop],
                 [],
-            ),
-            body,
+                None,
+            )
+        return _round_robin(target, axis, extent, n, body)
+
+
+def _round_robin(
+    target: ast.Name, axis: int, extent: int, n: int, body: list[ast.stmt]
+) -> ast.For:
+    """A staging lane loop over the lanes ``0 .. extent - 1`` of ``target``
+    dealt round robin over the ``n`` threads of ``axis``: thread ``t`` runs
+    ``t, t + n, ...``."""
+    return ast.For(
+        target,
+        ast.Call(
+            ast.Name("range", ast.Load()),
+            [
+                ast.Subscript(
+                    ast.Name("tid", ast.Load()), ast.Constant(axis), ast.Load()
+                ),
+                ast.Constant(extent),
+                ast.Constant(n),
+            ],
             [],
-            None,
-        )
+        ),
+        body,
+        [],
+        None,
+    )
+
+
+#: The lane of a block's runs (``_Replicas._deal``): ``lane = tid * b + run *
+#: r + lane_blk``.
+_RUN_LANE = re.compile(
+    r"static_cast\(int, tid\[(\d)\]\) \* (\d+) \+ (\w+) \* (\d+) \+ (\w+)"
+)
+
+
+def _runs_match(loop: ast.stmt) -> tuple[ast.For, str, re.Match[str]] | None:
+    """For a loop over a block's runs (``_Replicas._deal``: ``for run in
+    range(k): for lane_blk in range(r): lane = tid * b + run * r + lane_blk;
+    ...``), recognized by its own statements: its blocked loop, the lane's
+    name, and the match of the lane's expression (axis, ``b``, run, ``r``,
+    block); None for any other statement."""
+    if not (
+        isinstance(loop, ast.For)
+        and isinstance(loop.target, ast.Name)
+        and loop.target.id.startswith("_mpp_run_")
+        and len(loop.body) == 1
+        and isinstance(blk := loop.body[0], ast.For)
+        and isinstance(blk.target, ast.Name)
+        and blk.body
+        and isinstance(lane := blk.body[0], ast.Assign)
+        and len(lane.targets) == 1
+        and isinstance(lane.targets[0], ast.Name)
+        and (m := _RUN_LANE.fullmatch(ast.unparse(lane.value))) is not None
+        and m.group(3) == loop.target.id
+        and m.group(5) == blk.target.id
+    ):
+        return None
+    return blk, lane.targets[0].id, m
+
+
+def _runs_round_robin(loop: ast.stmt, tg_size: Sequence[int] | None) -> ast.For | None:
+    """The lanes of a loop over a block's runs (:func:`_runs_match`) dealt
+    round robin instead (``for lane in range(tid, b * n, n): ...``), from
+    that loop's own statements, so a jam's copy of it, its statements renamed
+    per jammed lane, gives its own; None for any other statement."""
+    runs = _runs_match(loop)
+    if runs is None or tg_size is None:
+        return None
+    blk, lane, m = runs
+    axis, b = int(m.group(1)), int(m.group(2))
+    n = tg_size[axis]
+    return _round_robin(ast.Name(lane, ast.Store()), axis, b * n, n, blk.body[1:])
 
 
 def _tid(axis: int) -> ast.expr:
@@ -8501,22 +8614,36 @@ def _run_lane_loops_once(
     split: list[ast.For] = []
     replicas = _Replicas(stmts, tg_size, tg_buffers)
 
-    def deal(loop: ast.For) -> ast.For:
-        """*loop* dealt over the threads (``_Replicas.spread_nest``), in
-        blocks only where the dealt loop is the outermost one and its loads
-        then go first (:func:`_loads_first_fits`): in blocks alone, its loads
-        still wait behind its staging writes, at addresses a block apart
-        across the SIMD group (0.92-0.95x round robin)."""
-        before = set(replicas.blocked)
-        dealt = replicas.spread_nest(loop)
-        blocked = replicas.blocked - before
-        if blocked and not (
-            id(dealt) in blocked
-            and _loads_first_fits(dealt, coop, tensor_dtypes, tg_buffers)
-        ):
+    def deal(loop: ast.For) -> tuple[ast.For, ast.For | None]:
+        """*loop* dealt over the threads (``_Replicas.spread_nest``), and its
+        loop dealt in blocks, if any.  It is dealt in blocks only where that
+        loop is the outermost one dealt, or the one loop of the runs of a
+        block, and its loads then go first (:func:`_loads_first_fits`): in
+        blocks alone, its loads still wait behind its staging writes, at
+        addresses a block apart across the SIMD group (0.92-0.95x round
+        robin).  Where a whole block is turned down (its lane arrays would
+        pass their budget, or it has more lanes than loads-first takes), it
+        is tried in runs of :data:`_RUN_LANES` lanes, whose loads go first a
+        run at a time; else the lanes are dealt round robin.  Runs that end
+        up where ``_loads_first_all`` can't rewrite them are dealt round robin
+        there."""
+        for run in (None, _RUN_LANES):
+            before = set(replicas.blocked)
+            names = set(replicas.seen)
+            dealt = replicas.spread_nest(loop, run=run)
+            blocked = replicas.blocked - before
+            if not blocked:
+                return dealt, None
+            runs = _runs_match(dealt)
+            inner = dealt if runs is None else runs[0]
+            if id(inner) in blocked and _loads_first_fits(
+                inner, coop, tensor_dtypes, tg_buffers
+            ):
+                return dealt, inner
+            # The attempt's loops and block counters go unused.
             replicas.blocked -= blocked
-            return replicas.spread_nest(loop, blocks=False)
-        return dealt
+            replicas.seen = names
+        return replicas.spread_nest(loop, blocks=False), None
 
     def splice(ss: list[ast.stmt], uniform: bool = True) -> list[ast.stmt]:
         """*uniform*: every thread of the threadgroup runs ``ss``."""
@@ -8531,9 +8658,11 @@ def _run_lane_loops_once(
                     elif _split_schedulable(s, coop):
                         for part in _split_lane_loop(s, lane, coop):
                             if is_lane_loop(part):
-                                dealt = deal(part) if uniform else part
-                                if dealt is part or id(dealt) in replicas.blocked:
-                                    split.append(dealt)
+                                dealt, blocked = deal(part) if uniform else (part, None)
+                                if dealt is part:
+                                    split.append(part)
+                                elif blocked is not None:
+                                    split.append(blocked)
                                 part = dealt
                             out.append(part)
                     elif (
@@ -8541,9 +8670,9 @@ def _run_lane_loops_once(
                     ) is not None:
                         for x in distributed:
                             if uniform and is_lane_loop(x):
-                                x = deal(x)
-                                if id(x) in replicas.blocked:
-                                    split.append(x)
+                                x, blocked = deal(x)
+                                if blocked is not None:
+                                    split.append(blocked)
                             out.append(x)
                     elif (sunk := _sink_lane_loop(s, lane, coop)) is not None:
                         out += splice(sunk, uniform)
@@ -8579,6 +8708,7 @@ def _run_lane_loops_once(
         tensor_dtypes,
         tg_buffers,
         frozenset(replicas.blocked),
+        tg_size,
     )
     leaked = jammed & set().union(*map(names_read, result))
     assert not leaked, f"lane-dependent names read outside their copies: {leaked}"

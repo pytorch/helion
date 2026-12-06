@@ -18439,6 +18439,7 @@ def _spread_loops(msl: str) -> list[tuple[int, int, int, str]]:
     (``mpp_matmul._Replicas._deal``), with its thread axis, extent, thread
     count and body: round robin, from the thread's index by the threads, or
     in blocks of adjacent lanes, ``b`` per thread (``lane = tid * b +
+    lane_blk``, or in runs of ``r`` of them, ``lane = tid * b + run * r +
     lane_blk``), whose loads-first loop of loads alone, without a staging
     write, is left out."""
 
@@ -18461,6 +18462,19 @@ def _spread_loops(msl: str) -> list[tuple[int, int, int, str]]:
         msl,
     ):
         b, axis = int(match.group(2)), int(match.group(3))
+        threads = re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)
+        assert threads is not None, msl
+        n = int(threads.group(1))
+        text = body(match.end())
+        if re.search(_STAGE_WRITE, text):
+            loops.append((axis, b * n, n, text))
+    for match in re.finditer(
+        r"for \(int (\w*lane_\d+)_blk = 0; \1_blk < (\d+); \1_blk \+= 1\) \{\s*"
+        r"auto \1 = \(\(\(static_cast<int>\(tid\[(\d)\]\) \* (\d+)\) \+ "
+        r"\(_mpp_run_\1_* \* \2\)\) \+ \1_blk\);",
+        msl,
+    ):
+        axis, b = int(match.group(3)), int(match.group(4))
         threads = re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)
         assert threads is not None, msl
         n = int(threads.group(1))
@@ -19473,7 +19487,9 @@ class TestStagedMatmulSeedsRun(unittest.TestCase):
                 self.assertRegex(
                     msl,
                     r"for \(int lane_\d+ = tid\[0\];|"
-                    r"auto lane_\d+ = \(\(static_cast<int>\(tid\[0\]\) \* \d+\) \+ lane_\d+_blk\);",
+                    r"auto lane_\d+ = \(\(static_cast<int>\(tid\[0\]\) \* \d+\) \+ lane_\d+_blk\);|"
+                    r"auto lane_\d+ = \(\(\(static_cast<int>\(tid\[0\]\) \* \d+\) \+ "
+                    r"\(_mpp_run_lane_\d+_* \* \d+\)\) \+ lane_\d+_blk\);",
                 )
 
 
