@@ -64,5 +64,5 @@ def _(*args: object, origin: Origin, **kwargs: object) -> TypeInfo:
 
 
 @_decorators.ref(device_print)
-def _(prefix: str, *values: object) -> None:
+def _(prefix: str, values: tuple[object, ...]) -> None:
     print(prefix, *values)

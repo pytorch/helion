@@ -836,6 +836,21 @@ class TestRefEagerMisc(TestCase):
         self.assertEqual(torch.get_default_device(), default_device)
         torch.testing.assert_close(bound.run_ref(x), x)
 
+    @pytest.mark.cpu_only
+    def test_device_print_writes_values_individually(self) -> None:
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def show(x: torch.Tensor) -> None:
+            for t in hl.tile(x.size(0), block_size=2):
+                hl.device_print("begin")
+                hl.device_print("one", x[t])
+                hl.device_print("two", x[t], x[t] + 1)
+
+        x = torch.tensor([2, 3])
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            show(x)
+        self.assertEqual(captured.getvalue(), f"begin\none {x}\ntwo {x} {x + 1}\n")
+
     def test_print_intermediate_tensor(self):
         @helion.kernel(ref_mode=helion.RefMode.EAGER)
         def print_intermediate_tensor_kernel(
