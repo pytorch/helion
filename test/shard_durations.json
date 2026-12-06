@@ -286,6 +286,7 @@
  "test/test_cute_online_to_3pass.py": 5.3,
  "test/test_cute_operand_multiwarp.py": 1.7,
  "test/test_cute_operand_pipeline.py": 8.6,
+ "test/test_cute_operand_row_view.py": 3.5,
  "test/test_cute_operand_transform_plan.py": 1.3,
  "test/test_cute_ordered_metadata.py": 2.6,
  "test/test_cute_ordered_mma.py": 3.0,
