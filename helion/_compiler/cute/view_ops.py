@@ -1166,12 +1166,15 @@ def _pair_coord_info(cg: GenerateAST, node: torch.fx.Node) -> dict[object, objec
 def _(state: CodegenState) -> list[ast.AST]:
     from ..ast_extension import statement_from_string
     from ..generate_ast import GenerateAST
+    from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
     from .cute_reshape import _flat_index_from_coords
     from .cute_reshape import _get_node_dim_local_coord
     from .cute_reshape import _get_tile_shape
+    from .cute_reshape import _subtile_coord_expr
     from .cute_reshape import check_flattened_view_coord
     from .cute_reshape import resolve_cute_shape_chain_value_at
     from .indexing import CuteShapeChainView
+    from .view_subtile import split_result_layout
 
     fx_node = state.fx_node
     assert fx_node is not None
@@ -1193,6 +1196,21 @@ def _(state: CodegenState) -> list[ast.AST]:
         _get_node_dim_local_coord(cg, input_node, output_val, i, strict=True)
         for i in range(len(output_shape))
     ]
+
+    source_layout = input_node.meta.get(CUTE_DIM_LOCAL_COORD_META)
+    if isinstance(source_layout, list):
+        result_layout = split_result_layout(source_layout)
+        if result_layout is not source_layout:
+            for dim, (before, after) in enumerate(
+                zip(source_layout[:-1], result_layout[:-1], strict=True)
+            ):
+                if before != after and isinstance(after, dict):
+                    coord = _subtile_coord_expr(cg, after)
+                    if coord is None:
+                        raise exc.BackendUnsupported(
+                            "cute", "split result dimension without a local coordinate"
+                        )
+                    output_coords[dim] = coord
 
     lo_var = df.new_var("split_lo")
     hi_var = df.new_var("split_hi")

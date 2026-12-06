@@ -1186,8 +1186,8 @@ def _ordinary_forms(
     generic lowering until then, or not at all: a load of one entry at a
     scalar of a tile ended its kernel's bind, and one at another integer
     left its kernel a candidate that no config planned
-    (``_extract_region_before_the_forms``).  The planner takes them only
-    from a kernel that no other lowering compiles
+    (``_extract_region_before_the_forms``). The planner's admission still
+    requires the interleaved split-panel form
     (``cute_mma._ordinary_epilogue_decline``).  ``carriers`` says that a
     carrier of the accumulator sits between the contraction and the
     program.

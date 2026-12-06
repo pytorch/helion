@@ -16,6 +16,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute.device_state import CuteDeviceFunctionState
 from helion._compiler.cute.emitters.memory_access import _cute_combined_mask
 from helion._compiler.cute.memory_ops import _cute_stack_tensor_mask_expr
 from helion._compiler.cute.state import CuteCodegenState
@@ -87,6 +88,11 @@ def _predicate(
         index_dtype=torch.int32,
         backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Int32"),
     )
+    device_state = CuteDeviceFunctionState()
+    if routing == "remap":
+        device_state.tcgen05.matmul_operand_block_remap[2] = 1
+    elif routing == "override":
+        device_state.tcgen05.matmul_operand_index_override[2] = "override"
     state = cast(
         "CodegenState",
         SimpleNamespace(
@@ -104,14 +110,7 @@ def _predicate(
                 tensor_size=lambda tensor, dim: SimpleNamespace(
                     name=str(tensor.size(dim))
                 ),
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={2: 1} if routing == "remap" else {},
-                        matmul_operand_index_override={2: "override"}
-                        if routing == "override"
-                        else {},
-                    )
-                ),
+                cute_state=device_state,
             ),
         ),
     )
