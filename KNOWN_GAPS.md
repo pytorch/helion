@@ -5175,6 +5175,38 @@ these labelled lines.
   of such a kernel for Inductor does not take the pick for apart from the
   tensors it loads).
 
+## precompile-released-process-group-identity
+
+- Area: POSIX autotuning, between a compiler worker's release by the
+  precompile queue and the completion or cancellation of its future.
+- What is wrong: The future retains the numeric group ID after its worker
+  has been reaped. If the group has also finished, the system may assign
+  that number to a different process group. Two paths can signal it:
+  cancelling the released future, and completing one whose exit status
+  was taken by another reaper when its compile result failed or was
+  missing. The latter also runs when SIGCHLD is ignored. Either signal
+  can reach processes outside this compile. On Linux
+  at `6c1191562`, a real worker that started no grandchildren was joined
+  and released. With the group-signal function replaced by a recorder,
+  cancellation still requested the original numeric ID. No group was
+  signalled in this check.
+- Since: `8eec2eff2` (#4891).
+- Why deferred: A fix needs ownership of the process group from launch
+  through the final cleanup decision, across both fork and spawn workers.
+  The queue currently releases completed worker descriptors before starting
+  another compile. Multiprocessing can also reap children during a new
+  process start, and callers can ignore SIGCHLD or reap a child themselves.
+  Merely postponing the queue's own wait cannot keep the identity alive in
+  those cases. Changing the worker lifetime requires preserving bounded
+  descriptors, parallel queue scheduling and cancellation of live compiler
+  descendants across these existing entry points.
+- Pinned by: in `test/test_precompile_shim.py`, the live-grandchild
+  cancellation test covers a group with a surviving member.
+  `test_child_without_an_exit_status_is_dropped_unclosed` records the
+  cleanup signal requested during ordinary completion after an outside
+  reaper consumed the exit status. The numeric-ID reuse window has no
+  direct test.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The
