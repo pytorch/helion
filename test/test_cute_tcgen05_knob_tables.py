@@ -45,8 +45,8 @@ from helion.exc import InvalidConfig
 # The public tcgen05 Config surface: the 71 keys that existed when the
 # diagnostic set was narrowed, minus the retired axes (the seven invalid-output
 # pipeline-edge modes and the clustered CtaGroup.ONE bridge flag), plus the
-# knobs added since (tcgen05_split_k_exchange, tcgen05_fallback_cluster).  The
-# classification may move keys between tables; the surface only shrinks by an
+# knobs added since. The classification may move keys between tables; the
+# surface only shrinks by an
 # explicit retirement, which ``test_retired_tcgen05_knobs_are_rejected`` pins.
 _FORMER_SURFACE = frozenset(
     {
@@ -96,6 +96,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_grouped_row_union_ab_stages",
         "tcgen05_grouped_row_union_schedule",
         "tcgen05_grouped_runtime_direct",
+        "tcgen05_grouped_specialized_int",
         "tcgen05_grouped_static_problem_signature",
         "tcgen05_grouped_static_reserved_sms",
         "tcgen05_grouped_worklist_mma_m",
