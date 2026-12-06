@@ -1596,10 +1596,12 @@ class MmaDagEmitterBase:
         *,
         readonly: bool = False,
         pred_hi: str | None = None,
+        hi_address: str | None = None,
     ) -> tuple[str, str]:
         """Two adjacent elements widened to fp32 or int32 scalars (zeros
         under a false Int32 ``pred``). ``pred_hi``: the second element's own
-        predicate where the two load singly (``pair_preds``)."""
+        predicate where the two load singly (``pair_preds``); ``hi_address``:
+        its address where it does not follow the first (``pair_hi_address``)."""
         lo, hi = self.df.new_var("md_lo"), self.df.new_var("md_hi")
         suffix = "" if pred is None else "_pred"
         args = _load_args(address, pred, readonly)
@@ -1610,8 +1612,10 @@ class MmaDagEmitterBase:
                 f"{lo} = {self.scalar_load(address, dtype, pred, readonly=readonly)}"
             )
             hi_pred = pred if pred_hi is None else pred_hi
+            if hi_address is None:
+                hi_address = f"{address} + {dtype.itemsize}"
             self.emit(
-                f"{hi} = {self.scalar_load(f'{address} + {dtype.itemsize}', dtype, hi_pred, readonly=readonly)}"
+                f"{hi} = {self.scalar_load(hi_address, dtype, hi_pred, readonly=readonly)}"
             )
         elif dtype == torch.float32:
             self.emit(f"{lo}, {hi} = {_RUNTIME}.ldg_v2_f32{suffix}({args})")
@@ -1685,6 +1689,39 @@ class MmaDagEmitterBase:
                     else f"(({word} >> {8 * byte}) & 255)"
                 )
                 self.set_tile_leaf(load, 4 * q + byte, value)
+
+    def pair_hi_address(self, access: Access, coords: Coords) -> str | None:
+        """The address of the second element of a per-lane pair whose first
+        sits at ``coords``: its next column's, where the columns are not
+        contiguous, ``None`` where they are (it follows the first element).
+
+        A register pair holds columns ``col`` and ``col + 1`` of the
+        fragment's row.  Over ``xt = x.t()`` ([K, M] with strides (1, K)),
+        the B fragment's columns are M's: ``col + 1`` sits K elements on,
+        while the element after the first is the next K row's::
+
+            md_lb = (
+                md_p_5
+                + cutlass.Int64(md_L1_rowl) * 2
+                + cutlass.Int64(md_L1_coll) * 1024
+            )
+            md_lo = _helion_mma_dag.ldg_bf16_as_f32(md_lb, nc=True)
+            md_hi = _helion_mma_dag.ldg_bf16_as_f32(md_lb + 1024, nc=True)
+
+        (``md_lb + 2``, row ``rowl + 1`` of column ``coll``, multiplied the
+        wrong products: bf16 ``w @ (x + y).t()`` over [512, 64] views was
+        off by up to 7.6.)"""
+        if access.tile_dim_strides[1] == 1:
+            return None
+        positions = access.tile_positions
+        second = list(coords)
+        # (the column's immediate bumped, so the address folds onto the first
+        # load's base: ``(md_L1_coll + 8)`` becomes ``(md_L1_coll + 9)``)
+        lane, offset = _split_coord(coords[positions[1]])
+        second[positions[1]] = (
+            str(offset + 1) if lane is None else f"({lane} + {offset + 1})"
+        )
+        return self.address(access, tuple(second))
 
     def pairs_aligned(self, access: Access, cols_pos: int) -> bool:
         """Whether adjacent elements along tile dim ``cols_pos`` may move as
