@@ -134,7 +134,7 @@ def kernel(src, out, start, length):
 
 
 def rewrite(
-    source: str,
+    source: str | ast.Module,
     *,
     aligned: bool = True,
     disjoint: bool = True,
@@ -154,16 +154,29 @@ def rewrite(
     (the device function's integer arguments); ``renames``: its rename
     groups, each name to the one its group becomes; ``packet_policies``: the
     hint the packets of a tensor take."""
-    tree = ast.parse(source)
+    tree = ast.parse(source) if isinstance(source, str) else source
     function = tree.body[0]
     assert isinstance(function, ast.FunctionDef)
+    # The model's buffers are flat tensors. Explicit multidimensional
+    # stride fixtures also provide their highest modeled axis.
+    tensor_ranks = dict.fromkeys({"src", "out", *integer_tensors}, 1)
+    for name, axis in strides or {}:
+        tensor_ranks[name] = max(tensor_ranks.get(name, 0), axis + 1)
     rewriter = _Vectorizer(
         function.body,
+        tensor_ranks=tensor_ranks,
         strides=strides if strides is not None else {("src", 0): 1, ("out", 0): 1},
         alignments={"src": 16 if aligned else 1, "out": 16},
         dtypes={"src": "cutlass.Float32", "out": "cutlass.Float32"},
         disjoint={frozenset(("src", "out"))} if disjoint else set(),
         constexpr={},
+        parameter_names=frozenset(arg.arg for arg in function.args.args),
+        non_integer_constexprs=frozenset(
+            arg.arg
+            for arg in function.args.args
+            if arg.annotation is not None
+            and ast.unparse(arg.annotation) == "cutlass.Constexpr"
+        ),
         integer_parameters=integer_parameters,
         integer_tensors=integer_tensors,
         unshadowed_abs=builtin_abs

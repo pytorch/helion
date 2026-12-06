@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import sympy
 import torch
 
 import helion
@@ -16,10 +17,15 @@ from helion._compiler.cute.affine_vector_io import _unsplit_chunked_lanes
 from helion._compiler.cute.affine_vector_io import _Vectorizer
 from helion._compiler.cute.affine_vector_io import vectorize_affine_tile_lanes
 from helion._compiler.cute.lane_invariant_division import LaunchExtents
+from helion._compiler.cute.passes.pipeline import _float_scalar_names
 from helion._compiler.cute.pure_lane_packets import _PacketVectorizer
 from helion._compiler.cute.scalar_integer import _integer_expression
 from helion._compiler.device_function import Argument
+from helion._compiler.device_function import ConstExprArg
+from helion._compiler.device_function import DeviceFunction
+from helion._compiler.device_function import SymbolArgument
 from helion._compiler.device_function import TensorArg
+from helion._compiler.host_function import HostFunction
 from helion._testing.cute_affine_vector_model import SOURCE as _SOURCE
 from helion._testing.cute_affine_vector_model import execute as _execute
 from helion._testing.cute_affine_vector_model import rewrite as _rewrite
@@ -136,6 +142,7 @@ def test_shadowed_abs_does_not_authorize_memory_motion(binding: str) -> None:
 
 def _generated_function(*, binding: str = "none"):
     arguments = [TensorArg(name, torch.empty(80), None) for name in ("src", "out")]
+    arguments.extend([Argument("start"), Argument("length")])
     if binding == "argument":
         arguments.append(Argument("abs"))
     return SimpleNamespace(
@@ -174,6 +181,134 @@ def test_generated_caller_checks_abs_argument_and_module_bindings(binding: str) 
         assert stats["vector_loads"] == stats["vector_stores"] == 4
     else:
         assert ast.dump(module) == ast.dump(ast.parse(source))
+
+
+@pytest.mark.parametrize("pointwise", [False, True])
+def test_a_pointer_prefix_with_a_constexpr_float_keeps_its_source_guard(
+    pointwise: bool,
+) -> None:
+    source = (
+        _SOURCE.replace("vec_lane_1", "synthetic_lane_1")
+        .replace("cutlass.Int32(start) + indices_1", "indices_1")
+        .replace(
+            "src.iterator + cutlass.Int32(address)",
+            "src.iterator + cutlass.Int32(start) + cutlass.Int32(address)",
+        )
+        .replace(
+            "if mask_1 else cutlass.Float32(0)",
+            "if start == start and mask_1 else cutlass.Float32(0)",
+        )
+    )
+    env = SimpleNamespace(
+        input_sources=(),
+        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
+        config_spec=SimpleNamespace(pointwise_facts=pointwise),
+    )
+    device = _generated_function()
+    device.arguments = [arg for arg in device.arguments if arg.name != "start"]
+    device.arguments.append(ConstExprArg("start", "start"))
+    with patch.object(CompileEnvironment, "current", return_value=env):
+
+        def compiled(constants, text=source):
+            function = ast.parse(text).body[0]
+            assert isinstance(function, ast.FunctionDef)
+            function.body = vectorize_affine_tile_lanes(
+                function.body, device, constants
+            )
+            return ast.unparse(function)
+
+        assert "_helion_affine_load" not in compiled({})
+        assert "_helion_affine_load" in compiled({"start": 0})
+        after = source + "    for start in cutlass.range_constexpr(4):\n        pass\n"
+        assert "_helion_affine_load" not in compiled({}, after)
+        for expression in ("cutlass.Float32(start)", "start if start != 0 else 0.0"):
+            local = source.replace(
+                "    for tile_offset_1",
+                f"    prefix = {expression}\n    for tile_offset_1",
+                1,
+            )
+            local = local.replace(
+                "src.iterator + cutlass.Int32(start)",
+                "src.iterator + cutlass.Int32(prefix)",
+            )
+            assert "_helion_affine_load" not in compiled({}, local)
+        runtime_row = source.replace(
+            "src.iterator + cutlass.Int32(start)",
+            "src.iterator + cutlass.Int32(tile_offset_1)",
+        )
+        assert "_helion_affine_load" in compiled({"start": 0}, runtime_row)
+        negative = source.replace(
+            "for tile_offset_1 in range(0, cutlass.Int32(length), 16):",
+            "for tile_offset_1 in cutlass.range_constexpr(4):\n        prefix = tile_offset_1 - 1",
+        ).replace(
+            "src.iterator + cutlass.Int32(start)",
+            "src.iterator + cutlass.Int32(prefix)",
+        )
+        assert "_helion_affine_load" in compiled({"start": 0}, negative)
+
+
+@pytest.mark.parametrize(
+    ("host_value", "comparison"), [("1e+20", "length < limit"), ("False", "not limit")]
+)
+def test_literal_comparison_operands_keep_their_packets(
+    host_value: str, comparison: str
+) -> None:
+    source = _SOURCE.replace("if mask_1 else", f"if mask_1 and {comparison} else")
+    assert comparison in source
+    env = SimpleNamespace(
+        input_sources=(),
+        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
+        config_spec=SimpleNamespace(pointwise_facts=False),
+    )
+    device = _generated_function()
+    device.arguments.append(ConstExprArg("limit", host_value))
+
+    def compiled(text: str) -> str:
+        function = ast.parse(text).body[0]
+        assert isinstance(function, ast.FunctionDef)
+        with patch.object(CompileEnvironment, "current", return_value=env):
+            function.body = vectorize_affine_tile_lanes(function.body, device, {})
+        return ast.unparse(function)
+
+    assert "_helion_affine_load" in compiled(source)
+    # A write to an alias can change what the name will hold once the
+    # code generator merges both names. The literal is no longer evidence.
+    device._variable_renames = {"other": ["limit"]}
+    shadowed = source + "    other = 1 << 64\n"
+    if host_value != "False":
+        assert "_helion_affine_load" not in compiled(shadowed)
+
+
+def test_promoted_host_float_keeps_its_type_in_packet_comparisons() -> None:
+    device = _generated_function()
+    symbol = sympy.Symbol("limit", real=True)
+    argument = SymbolArgument("limit", "limit")
+    device._expr_args[symbol] = argument
+    device.arguments.append(argument)
+    device._constexpr_exprs = set()
+    DeviceFunction.promote_expr_arg_to_constexpr(device, symbol)
+    promoted = device._expr_args[symbol]
+    assert isinstance(promoted, ConstExprArg) and promoted.host_str() == "limit"
+
+    host = SimpleNamespace(params=SimpleNamespace(arguments={"limit": 1e20}))
+    with patch.object(HostFunction, "current", return_value=host):
+        floats = _float_scalar_names(device)
+    assert floats == {"limit"}
+    env = SimpleNamespace(
+        input_sources=(),
+        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
+        config_spec=SimpleNamespace(pointwise_facts=False),
+    )
+    source = _SOURCE.replace(
+        "if mask_1 else", "if mask_1 and length * 0.5 < limit else"
+    )
+    function = ast.parse(source).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    with patch.object(CompileEnvironment, "current", return_value=env):
+        function.body = vectorize_affine_tile_lanes(
+            function.body, device, {}, float_names=floats
+        )
+    assert "_helion_affine_load" in ast.unparse(function)
 
 
 @pytest.mark.parametrize("start", [0, 1])
@@ -700,6 +835,7 @@ def test_integer_parameter_facts_do_not_survive_writes(rebind: bool):
         strides={("src", 0): 1, ("out", 0): 1},
         alignments={"src": 16, "out": 16},
         dtypes={"src": "cutlass.Float32", "out": "cutlass.Float32"},
+        tensor_ranks={"src": 1, "out": 1},
         disjoint={frozenset(("src", "out"))},
         constexpr={},
         integer_parameters=frozenset({"start"}),
@@ -880,6 +1016,7 @@ for vec_lane_1 in cutlass.range_constexpr(4):
         strides={},
         alignments={"src": 16, "out": 16},
         dtypes={"src": "cutlass.Float32", "out": "cutlass.Float32"},
+        tensor_ranks={"src": 1, "out": 1},
         disjoint={frozenset(("src", "out"))},
         constexpr={},
     )
