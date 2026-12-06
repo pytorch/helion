@@ -35,7 +35,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Skip the test jobs for docs-only and the B200 jobs for Metal-only pull requests
+      - name: Skip the test jobs for docs-only and the B200 jobs for Metal, Pallas, and FlyDSL pull requests
         id: changes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,7 +50,7 @@ jobs:
             if (( CHANGED_FILES < 3000 )); then
               # An API failure leaves $files empty, which runs the tests. A
               # renamed file counts under both of its names, so moving code into
-              # docs/ or the Metal backend still runs them.
+              # docs/ or the Metal, Pallas, or FlyDSL backends still runs them.
               files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)') \
                 || { echo "::warning::Could not list the pull request's files; running every test job."; files=""; }
             fi
@@ -58,18 +58,21 @@ jobs:
             # Documentation that tests read (test_autoreview.py, test_backend_api.py)
             # runs the test jobs, the B200 ones aside.
             tested_docs='^((AGENTS|KNOWN_GAPS)\.md|docs/api/backend_api\.md)$'
-            metal='^(helion/_compiler/metal/|helion/_testing/metal(_[^/]*)?\.py$|test/test_metal)'
+            metal='^(helion/_compiler/metal/|helion/_testing/metal(_[^/]*)?\.py$|test/test_metal[._/])'
+            pallas='^(helion/_compiler/pallas/|helion/_compiler/autotuner_heuristics/pallas\.py$|helion/runtime/pallas/|helion/_testing/pallas(_[^/]*)?\.py$|test/test_pallas[._/]|test/test_pretuned_(kernels_pallas|pallas_kernels)\.[^/]+$)'
+            flydsl='^(helion/_compiler/flydsl/|helion/_testing/flydsl(_[^/]*)?\.py$|test/test_flydsl[._/])'
+            non_b200_backends="$metal|$pallas|$flydsl"
             if [[ -n "$files" ]] && ! grep -vE "$docs" <<<"$files" >/dev/null \
                 && ! grep -qE "$tested_docs" <<<"$files"; then
               echo "Only documentation changed; skipping the test jobs."
               run_tests=false
-            elif [[ -n "$files" ]] && ! grep -vE "$docs|$metal" <<<"$files" >/dev/null; then
-              echo "Only Metal files and documentation changed; skipping the B200 jobs."
+            elif [[ -n "$files" ]] && ! grep -vE "$docs|$non_b200_backends" <<<"$files" >/dev/null; then
+              echo "Only Metal, Pallas, or FlyDSL files and documentation changed; skipping the B200 jobs."
               skip_b200=true
             fi
           fi
-          echo "run-tests=$run_tests" >> $GITHUB_OUTPUT
-          echo "skip-b200=$skip_b200" >> $GITHUB_OUTPUT
+          echo "run-tests=$run_tests" >> "$GITHUB_OUTPUT"
+          echo "skip-b200=$skip_b200" >> "$GITHUB_OUTPUT"
 
       - name: Load matrix from file
         id: set-matrix
@@ -80,12 +83,14 @@ jobs:
           # the Triton build (fbtriton).
           # An entry with "shards": n expands into n jobs that set
           # shard-index/shard-count (HELION_TEST_SHARD=i/n in test/conftest.py).
-          # A pull request that changes only the Metal backend and documentation
-          # skips the entries on the B200 runners. There Metal's tests
-          # skip, and Metal code runs only through `import helion`, the
-          # collection of the test_metal modules and the tests that build a
-          # MetalBackend, which the other Triton jobs and the CuTe CPU lane run
-          # as well. The push runs after it lands give the first B200 result.
+          # A pull request that changes only the Metal, Pallas, or FlyDSL
+          # backends and documentation skips the entries on the B200 runners.
+          # There the device-gated tests of those backends skip, and their code
+          # runs only through `import helion`, test collection, backend-agnostic
+          # CPU unit tests, and cross-backend tests that instantiate
+          # MetalBackend, PallasBackend, or FlyDSLBackend — all of which the
+          # other Triton jobs, the backend-specific jobs, and the CuTe CPU lane
+          # run as well. The push runs after it lands give the first B200 result.
           PR="${{ github.event_name == 'pull_request' }}"
           SKIP_B200="${{ steps.changes.outputs.skip-b200 }}"
           matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" '{include: [
@@ -96,7 +101,7 @@ jobs:
                   | ($job + {"shard-index": $i, "shard-count": $job.shards} | del(.shards))
                 else . end
             ]}' .github/matrix.json)
-          echo "matrix=$matrix" >> $GITHUB_OUTPUT
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   test:
     needs: load-matrix
