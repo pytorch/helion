@@ -37,7 +37,11 @@ def test_cold_cache_cudagraph_timing() -> None:
     pytest.importorskip("tritonbench.components.do_bench.run")
     from benchmarks.rocm_utils import do_bench_cudagraph_with_cache_clear
 
-    a = torch.randn((1024, 1024), device=DEVICE, dtype=torch.float16)
+    # Each sample is a [flush, mm] graph's time less the flush graph's, timed
+    # apart. Other work on the GPU (the lane's other tests) can push a sample
+    # below zero, but not the median of a matmul that takes longer than the
+    # flush. torch.median is the statistic the timer reports in median mode.
+    a = torch.randn((4096, 4096), device=DEVICE, dtype=torch.float16)
     b = torch.randn_like(a)
     output = torch.empty_like(a)
     expected = a @ b
@@ -46,5 +50,6 @@ def test_cold_cache_cudagraph_timing() -> None:
     )
     assert isinstance(times, list)
     assert len(times) == 10
-    assert all(math.isfinite(value) and value > 0 for value in times)
+    assert all(math.isfinite(value) for value in times)
+    assert torch.tensor(times).median().item() > 0
     torch.testing.assert_close(output, expected)

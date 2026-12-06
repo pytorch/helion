@@ -48,6 +48,24 @@ import helion.language as hl
 from helion.runtime.settings import Settings
 
 
+@pytest.fixture(autouse=True)
+def _without_rebenchmark_env():
+    """The caller's rebenchmark variables (HELION_CAP_REBENCHMARK_REPEAT caps
+    every repeat count) are not the tests': a test that reads one sets it."""
+    with clean_final_rebenchmark_env():
+        yield
+
+
+def _bare_search() -> PopulationBasedSearch:
+    """A search made without ``__init__``, with what ``__init__`` sets that
+    a rebenchmark reads: no autotune has started, so no autotune budget
+    applies (``HELION_AUTOTUNE_BUDGET_SECONDS`` in the environment sets
+    one)."""
+    search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+    search._autotune_budget_start = None
+    return search
+
+
 @onlyBackends(["triton", "cute"])
 class TestAutotunerRebenchmark(AutotunerTestCase):
     def test_autotune_benchmark_fn(self) -> None:
@@ -109,7 +127,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = ()
         search.log = AutotuningLogger(settings)
@@ -183,7 +201,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = (2, 3)
         search.log = AutotuningLogger(settings)
@@ -239,7 +257,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = ()
         search.log = AutotuningLogger(settings)
@@ -283,7 +301,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 9.0
@@ -327,7 +345,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_finalize_keeps_measured_best_when_worker_is_unkillable(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         best = PopulationMember(
@@ -353,7 +371,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         """The config under verification when the worker hung may be the one
         that hung it: the fallback skips it, and raises when nothing is left."""
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         best = PopulationMember(
@@ -386,7 +404,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         self,
     ) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.kernel = Mock()
@@ -430,7 +448,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 9.0
@@ -464,7 +482,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         self,
     ) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 10.0
@@ -501,7 +519,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_final_rebenchmark_target_ms_env_is_bounded(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
 
@@ -528,7 +546,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_final_rebenchmark_pinned_tolerance_env(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
 
@@ -545,7 +563,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_final_rebenchmark_top_k_default_scoped_to_cute(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
 
@@ -571,7 +589,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 9.0
@@ -613,7 +631,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 9.0
@@ -654,7 +672,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_final_rebenchmark_isolated_env(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
 
@@ -676,7 +694,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 9.0
@@ -725,7 +743,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 1.0
@@ -811,7 +829,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 0.05
@@ -952,7 +970,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         )
 
     def test_mirrored_rebenchmark_attests_batched_call_sizing(self) -> None:
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = Settings(
             autotune_log_level=logging.CRITICAL,
             autotune_progress_bar=False,
@@ -1061,7 +1079,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             repeats.append(repeat)
             return [50.0 for _ in fns]
 
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.settings.autotune_benchmark_fn = custom_benchmark_fn
         search.args = ()
@@ -1082,7 +1100,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0.9,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = ()
         search.log = AutotuningLogger(settings)
@@ -1115,7 +1133,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_rebenchmark_can_use_steady_backend_timer(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = ()
         search.log = AutotuningLogger(settings)
@@ -1158,7 +1176,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_rebenchmark_isolates_mutated_args_when_worker_unavailable(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         original = torch.zeros(1)
         search.args = (original,)
@@ -1318,7 +1336,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
         provider._run_subprocess_benchmark_job = unloadable_wrapper
 
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = ()
         search.log = AutotuningLogger(settings)
@@ -1366,7 +1384,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.args = ()
         search.log = AutotuningLogger(settings)
@@ -1430,7 +1448,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.best_perf_so_far = 0.05
@@ -1461,7 +1479,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_benchmarked_member_history_is_bounded_and_deduped(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search._benchmarked_members = {}
@@ -1490,7 +1508,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_cute_finalist_history_uses_latest_verified_perf(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.config_spec = SimpleNamespace(
@@ -1534,7 +1552,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_non_cute_finalist_history_keeps_low_water_perf(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.config_spec = SimpleNamespace(
@@ -1581,7 +1599,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.config_spec = SimpleNamespace(
@@ -1626,7 +1644,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         self,
     ) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.config_spec = SimpleNamespace(
@@ -1658,7 +1676,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
             autotune_log_level=logging.CRITICAL,
             autotune_suspicious_rebenchmark_ratio=0,
         )
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search.config_spec = SimpleNamespace(
@@ -1732,7 +1750,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
 
     def test_pinned_finalist_survives_benchmarked_member_pruning(self) -> None:
         settings = Settings(autotune_log_level=logging.CRITICAL)
-        search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+        search = _bare_search()
         search.settings = settings
         search.log = AutotuningLogger(settings)
         search._benchmarked_members = {}
@@ -1769,7 +1787,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         ):
             with self.subTest(backend=backend_name):
                 settings = Settings(autotune_log_level=logging.CRITICAL)
-                search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+                search = _bare_search()
                 search.settings = settings
                 search.log = AutotuningLogger(settings)
                 search.config_spec = SimpleNamespace(
@@ -1828,7 +1846,7 @@ class TestAutotunerRebenchmark(AutotunerTestCase):
         ):
             with self.subTest(backend=backend_name):
                 settings = Settings(autotune_log_level=logging.CRITICAL)
-                search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+                search = _bare_search()
                 search.settings = settings
                 search.log = AutotuningLogger(settings)
                 search.config_spec = SimpleNamespace(
@@ -1979,7 +1997,7 @@ def _abandoned_batch_search(
         autotune_log_level=logging.CRITICAL,
         autotune_benchmark_input_banks=3 if route == "mirrored" else 1,
     )
-    search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+    search = _bare_search()
     search.settings = settings
     search.log = AutotuningLogger(settings)
     search.kernel = SimpleNamespace(env=SimpleNamespace(process_group_name=None))
@@ -2299,7 +2317,7 @@ def test_benchmark_batch_numbers_an_abandoned_batch_by_its_configs(
             raise BenchmarkWorkerUnkillable("worker remained alive")
         return 1.5
 
-    search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+    search = _bare_search()
     search.settings = Settings(
         autotune_log_level=logging.CRITICAL,
         autotune_config_filter=(
@@ -2384,7 +2402,7 @@ def _abandoned_multi_shape_search(
     provider.children = children
     provider._collect_effective_source_repairs = False
     settings = Settings(autotune_log_level=logging.CRITICAL)
-    search = PopulationBasedSearch.__new__(PopulationBasedSearch)
+    search = _bare_search()
     search.settings = settings
     search.log = AutotuningLogger(settings)
     search.config_spec = SimpleNamespace(
