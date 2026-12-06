@@ -871,6 +871,15 @@ class Backend(abc.ABC):
         single-word stream (``word0``)."""
         return ("word0",)
 
+    @property
+    def lowers_philox_words(self) -> bool:
+        """Whether this backend generates code for ``random_ops._philox_word``
+        (one Philox4x32-10 output word). The RNG ops then draw their words
+        through it instead of the portable int64 arithmetic of
+        ``random_ops._philox_uint32x4``, whose 16-bit limb products cost
+        several times the instructions of native 32-bit multiplies."""
+        return False
+
     def collective_owns_tile(self, fn: DeviceFunction, block_id: int) -> bool:
         """Whether a typed physical collective owns an axis's element coordinates."""
         return False

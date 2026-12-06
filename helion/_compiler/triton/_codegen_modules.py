@@ -25,6 +25,7 @@ from . import matmul_ops  # noqa: F401
 from . import memory_ops  # noqa: F401
 from . import pdl_ops  # noqa: F401
 from . import quantized_ops  # noqa: F401
+from . import random_ops  # noqa: F401
 from . import reduce_ops  # noqa: F401
 from . import scan_ops  # noqa: F401
 from . import tracing_ops  # noqa: F401

@@ -47,6 +47,9 @@ except ModuleNotFoundError:
 def _assert_uses_philox(testcase: TestCase, code: str) -> None:
     if in_ref_eager_mode():
         return
+    if "tl.randint4x(" in code:
+        # Triton's own Philox4x32-10 (``TritonBackend.lowers_philox_words``).
+        return
     testcase.assertTrue(
         ("3528531795" in code and "3449720151" in code)
         or ("36183" in code and "52638" in code and "8019" in code and "53841" in code),

@@ -241,12 +241,14 @@ def _padded_iota_dims(
     A static non-power-of-2 ``hl.arange`` is emitted as a power-of-2 range, and
     ``[:, None]`` subscripts, views in its own shape (``LANE_PRESERVING_OPS``)
     and pointwise ops (``rows[:, None] * 9 + cols``) keep its padding lanes in
-    place; with ``through_loads``, so does a load indexed by such a range
-    (``_padded_load_dims``).  Entry ``d`` is the iota length behind dim ``d``,
-    or None where no padded iota feeds that dim.
+    place, as does a Philox word drawn at each lane's offset
+    (``random_ops._philox_word``); with ``through_loads``, so does a load
+    indexed by such a range (``_padded_load_dims``).  Entry ``d`` is the iota
+    length behind dim ``d``, or None where no padded iota feeds that dim.
     """
     from ..language import _tracing_ops
     from ..language import memory_ops
+    from ..language import random_ops
     from ..language import view_ops
 
     if not isinstance(node, torch.fx.Node):
@@ -323,6 +325,7 @@ def _padded_iota_dims(
     if not isinstance(val, torch.Tensor) or not (
         torch.Tag.pointwise in getattr(node.target, "tags", ())
         or _is_lowered_pointwise(node)
+        or node.target is random_ops._philox_word
     ):
         return None
     dims = [None] * val.ndim
