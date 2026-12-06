@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ...runtime.config import Config
+    from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..generate_ast import ResidentPrepLowering
     from ..inductor_lowering import CodegenState
@@ -4438,6 +4439,112 @@ def _accesses_share_window(
     return True
 
 
+def _normalize_subscript_atom(item: object) -> object | None:
+    """Normalize one subscript element to a cross-graph hashable key."""
+    from ...language import tile_ops
+
+    if isinstance(item, slice):
+        return ("slice", item.start, item.stop, item.step)
+    if isinstance(item, int) or item is None:
+        return item
+    if isinstance(item, torch.fx.Node):
+        if (
+            item.op == "call_function"
+            and item.target is tile_ops.tile_index
+            and len(item.args) == 1
+        ):
+            inner = _normalize_subscript_atom(item.args[0])
+            return None if inner is None else ("tile_index", inner)
+        val = item.meta.get("val")
+        if isinstance(val, int) and not isinstance(val, bool):
+            return ("int", val)
+        if isinstance(val, torch.SymInt):
+            return ("symint", str(val.node.expr))
+        return item
+    return None
+
+
+def _normalize_subscript_key(subscript: object) -> tuple[object, ...] | None:
+    """Return a hashable cross-graph structural key for a memory-op subscript."""
+    if not isinstance(subscript, (list, tuple)):
+        return None
+    parts: list[object] = []
+    for item in subscript:
+        atom = _normalize_subscript_atom(item)
+        if atom is None and item is not None:
+            return None
+        parts.append(atom)
+    return tuple(parts)
+
+
+def _scan_emit_pipeline_rw_graph(
+    graphs: Sequence[GraphInfo],
+    cur_gid: int,
+    inherited_written: dict[int, set[tuple[object, ...]]],
+    loaded_before_write: set[int],
+    stored_any: set[int],
+) -> None:
+    from ...language.memory_ops import load as _load_op
+    from ...language.memory_ops import store as _store_op
+    from ..device_ir import control_flow_child_graph_ids
+
+    # Copy per child scope so stores inside a nested loop or branch initialize
+    # subsequent loads in that child without counting as unconditional
+    # initialization for the enclosing scope.
+    written = {sid: set(subs) for sid, subs in inherited_written.items()}
+    for node in graphs[cur_gid].graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target is _load_op:
+            t_node = node.args[0]
+            val = t_node.meta.get("val") if isinstance(t_node, torch.fx.Node) else None
+            if isinstance(val, torch.Tensor):
+                sid = id(val.untyped_storage())
+                sub_key = _normalize_subscript_key(node.args[1])
+                if sub_key is None or sub_key not in written.get(sid, ()):
+                    loaded_before_write.add(sid)
+        elif node.target is _store_op:
+            t_node = node.args[0]
+            val = t_node.meta.get("val") if isinstance(t_node, torch.fx.Node) else None
+            if isinstance(val, torch.Tensor):
+                sid = id(val.untyped_storage())
+                stored_any.add(sid)
+                if node.args[3] is None:
+                    sub_key = _normalize_subscript_key(node.args[1])
+                    if sub_key is not None:
+                        written.setdefault(sid, set()).add(sub_key)
+        else:
+            for child_gid in control_flow_child_graph_ids(node):
+                _scan_emit_pipeline_rw_graph(
+                    graphs, child_gid, written, loaded_before_write, stored_any
+                )
+
+
+def _emit_pipeline_read_before_write_storages(device_ir: DeviceIR) -> set[int]:
+    """Return storage ids that any inner loop loads before writing.
+
+    ``pltpu.emit_pipeline`` allocates ``out_specs`` scratches uninitialized:
+    streaming a tensor that is written and then read at the same subscript in
+    one iteration works (the load sees the value just stored), whereas reading
+    before an unconditional covering store sees uninitialized VMEM.  Returning
+    storage ids kernel-wide ensures sibling loops agree on keeping the tensor
+    on the outer ``pallas_call`` BlockSpec rather than marking it HBM in one
+    loop and reading it as VMEM in another.
+    """
+    from ..device_ir import ForLoopGraphInfo
+
+    rw_storages: set[int] = set()
+    graphs = device_ir.graphs
+    for gid, graph_info in enumerate(graphs):
+        if not isinstance(graph_info, ForLoopGraphInfo):
+            continue
+        loaded_before_write: set[int] = set()
+        stored_any: set[int] = set()
+        _scan_emit_pipeline_rw_graph(graphs, gid, {}, loaded_before_write, stored_any)
+        rw_storages.update(loaded_before_write & stored_any)
+    return rw_storages
+
+
 def _classify_pipelined_tensors(
     loaded_tensors: LoopTensors,
     stored_tensors: LoopTensors,
@@ -4519,6 +4626,12 @@ def _classify_pipelined_tensors(
             if isinstance(val, torch.Tensor):
                 atomic_storages.add(id(val.untyped_storage()))
 
+    emit_pipeline_rw_storages: set[int] = (
+        _emit_pipeline_read_before_write_storages(device_ir)
+        if state.config.get("pallas_loop_type", "unroll") == "emit_pipeline"
+        else set()
+    )
+
     pipelined_ids: set[int] = set()
     for (fake, sub_meta, direction), vmem_shape in zip(
         all_tensor_info, vmem_shapes, strict=True
@@ -4572,6 +4685,8 @@ def _classify_pipelined_tensors(
         if id(fake) in outer_access_tensor_ids:
             continue
         if id(fake.untyped_storage()) in atomic_storages:
+            continue
+        if id(fake.untyped_storage()) in emit_pipeline_rw_storages:
             continue
         if range_patterns := contiguous_ranges.get(id(fake)):
             can_render_ranges = all(
