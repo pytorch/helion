@@ -39,6 +39,12 @@ class CuteWarpAtomicHeuristic(AutotunerHeuristic):
     def get_seed_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
+        spec = env.config_spec
         if not cls.is_eligible(env, device_ir):
+            return None
+        # A specialized matmul search can leave this valid explicit option
+        # out of its fields. Transferring such a seed would erase its only
+        # setting and give the search its ordinary default a second time.
+        if "cute_warp_aggregated_atomics" not in spec._flat_fields():
             return None
         return Config(cute_warp_aggregated_atomics=True)

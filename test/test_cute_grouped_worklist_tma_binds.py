@@ -49,6 +49,7 @@ import helion
 from helion._compiler._inductor.template_buffer import render_inductor_ast
 from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 from helion._compiler.compile_environment import tensor_input_sources
+from helion._compiler.cute.atomic_ops import _CUTE_WARP_FETCH_ADD_HELPER
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.cute_mma import _host_function_tma_proof_scope
 from helion._compiler.cute.tcgen05.store_epilogue import (
@@ -66,6 +67,7 @@ from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_device_layout import device_layout_table
 from helion._testing.far_tensors import apart
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -574,6 +576,8 @@ def _beside(
             hl.prefetch(kept, [column_tile])
         elif statement == "constant store":
             kept[0] = 1
+        elif statement == "atomic":
+            hl.atomic_add(kept, [0], 1)
         elif statement == "tile print":
             hl.device_print("tile")
     return out
@@ -1821,6 +1825,31 @@ def test_a_kept_print_is_printed_once_a_thread_by_either_lowering() -> None:
             if line.startswith("    ") and not line.startswith("     ")
         )
         assert loop == "    for lane_0 in range(8):"
+
+
+def test_an_atomic_beside_a_256_row_worklist_has_no_duplicate_generic_seed() -> None:
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = _bind_beside("atomic", rows=256)
+        spec = bound.config_spec
+        default = spec.default_config()
+        assert spec.cute_warp_aggregated_atomics_enabled
+        with bound.env:
+            generation = ConfigGeneration(spec)
+            assert not spec.compiler_seed_configs
+            assert not generation.seed_flat_config_pairs()
+        code = bound.to_code(default, output_origin_lines=False)
+        assert "cute.arch.atomic_add(" in code
+        assert not _is_worklist(code)
+        explicit = helion.Config(
+            **{**default.config, "cute_warp_aggregated_atomics": True}
+        )
+        assert (
+            spec.normalized_config(explicit).config["cute_warp_aggregated_atomics"]
+            is True
+        )
+        assert _CUTE_WARP_FETCH_ADD_HELPER in bound.to_code(
+            explicit, output_origin_lines=False
+        )
 
 
 @pytest.mark.parametrize("statement", ["copy", "print", "prefetch", "constant store"])
