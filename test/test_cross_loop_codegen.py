@@ -1253,6 +1253,47 @@ def guarded_column_fanin(
     static_shapes=True,
     autotune_effort="none",
 )
+def guarded_wide_column_fanin(
+    x: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """guarded_column_fanin with more tasks than workers (16-column tiles): a
+    column tile's tasks run in every wave, one per row."""
+    rows, columns = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty((2, rows, columns), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[16, 1]):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_c in hl.tile([2, columns], block_size=[1, 16]):
+        out[tile_s.begin, :, tile_c] = tmp[:, tile_c] * 2 + tile_s.begin
+    return tmp, out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def wide_column_fanin(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A producer with more tasks than workers read by column tiles over every
+    row (each column tile's last task in the last row) and by its first row."""
+    rows, columns = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty((2, rows, columns), dtype=x.dtype, device=x.device)
+    first = torch.empty((columns,), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[16, 1]):
+        tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_c in hl.tile([2, columns], block_size=[1, 16]):
+        out[tile_s.begin, :, tile_c] = tmp[:, tile_c] * 2 + tile_s.begin
+    for tile_c in hl.tile(columns, block_size=16):
+        first[tile_c] = tmp[0, tile_c] + 3
+    return out, first
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
 def barrier_after_weight_load(
     x: torch.Tensor, w: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3580,9 +3621,10 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
     def test_root_arrival_rides_last_task_arrivals(self) -> None:
-        # Root 0 publishes per-task counters (to root 1) and, forced here, a
-        # root barrier (to root 2): a worker's barrier arrival joins its last
-        # task's shared atomic instead of a second release after the loop.
+        # Root 0 publishes a one-key counter (to root 1) and, forced here, a
+        # root barrier (to root 2): a worker holds the key's arrivals to its
+        # last task (the key's last position is the root's), and its barrier
+        # arrival joins that one release instead of a second after the loop.
         x = torch.arange(4096, device=DEVICE, dtype=torch.float32).reshape(1, 4096)
         original_build = cross_loop_codegen.build_static_pipeline_plan
 
@@ -3622,20 +3664,24 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                 and node.func.attr.startswith("atomic_")
             ]
 
-        task = release_atomics(
-            _generated_function(code, "tile_dependency_root_0_scheduled_task")
-        )
-        self.assertEqual(len(task), 1)
-        self.assertIn("tl.where", ast.unparse(task[0].args[0]))
-        # Only a worker's last task arrives (256 tasks, one per 16 columns).
-        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-        self.assertIn(f"virtual_pid + {workers} >= 256", ast.unparse(task[0]))
         self.assertEqual(
             release_atomics(
-                _generated_function(code, "_helion_nested_load_store_chain")
+                _generated_function(code, "tile_dependency_root_0_scheduled_task")
             ),
             [],
         )
+        launch = _generated_function(code, "_helion_nested_load_store_chain")
+        # Every held key at once, or some: each with the barrier's lane.
+        held = release_atomics(launch)
+        self.assertEqual(len(held), 2)
+        self.assertTrue(
+            all("tl.where" in ast.unparse(atomic.args[0]) for atomic in held)
+        )
+        # Only a worker's last task holds the barrier arrival (256 tasks, one
+        # per 16 columns).
+        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+        self.assertIn(f"virtual_pid + {workers} >= 256", ast.unparse(launch))
+        self.assertIn("tile_dependency_held_lane == 1, 1, 0", ast.unparse(launch))
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -4320,6 +4366,102 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         self.assertIn(
             "((64 - tl.minimum(tile_dependency_live_tasks, 64)) // 4)", launch
         )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_worker_holds_arrivals_until_past_each_keys_last_task(self) -> None:
+        # 32 column tiles x 64 rows: a column tile's tasks run in every wave and
+        # its last in the last row, so a worker holds its arrivals and releases
+        # them once at the end of its loop (live rows end it early).
+        x = torch.randn((64, 512), device=DEVICE, dtype=torch.float32)
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        for live in (0, 5, 64):
+            flags = (torch.arange(64, device=DEVICE) < live).to(torch.int32)
+            code, (tmp, out) = code_and_output(
+                guarded_wide_column_fanin, (x, flags), **config
+            )
+            expected = torch.zeros_like(x)
+            expected[:live] = x[:live] + 1
+            halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
+            # A count off by one leaves the counters off for later launches.
+            for _ in range(10):
+                tmp, out = output_only(guarded_wide_column_fanin, (x, flags), **config)
+                torch.testing.assert_close(tmp, expected)
+                torch.testing.assert_close(out, expected[None] * 2 + halves)
+        launch = ast.unparse(
+            _generated_function(code, "_helion_guarded_wide_column_fanin")
+        )
+        self.assertIn("tile_dependency_held", launch)
+        # Column tile c's last task is row 63's: 32 * 63 + c.
+        self.assertIn("+ 2016", launch)
+        self.assertEqual(
+            [
+                node
+                for node in ast.walk(
+                    _generated_function(code, "tile_dependency_root_0_scheduled_task")
+                )
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr.startswith("atomic_")
+            ],
+            [],
+        )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_held_arrivals_carry_the_root_barrier_arrival(self) -> None:
+        # Root 0 publishes two counters (column tiles, held to the last wave;
+        # the first row's, released in the first) and, forced here, a root
+        # barrier to root 2: one lane more, released with the worker's last
+        # task.
+        x = torch.randn((64, 512), device=DEVICE, dtype=torch.float32)
+        original_build = cross_loop_codegen.build_static_pipeline_plan
+
+        def build_with_extra_root_barrier(**kwargs: Any):
+            plan = original_build(**kwargs)
+            return dataclasses.replace(
+                plan,
+                root_barrier_edges=plan.root_barrier_edges | frozenset(((0, 2),)),
+            )
+
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        with mock.patch.object(
+            cross_loop_codegen,
+            "build_static_pipeline_plan",
+            side_effect=build_with_extra_root_barrier,
+        ):
+            code, _ = code_and_output(wide_column_fanin, (x,), **config)
+            halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
+            for _ in range(10):
+                out, first = output_only(wide_column_fanin, (x,), **config)
+                torch.testing.assert_close(out, (x[None] + 1) * 2 + halves)
+                torch.testing.assert_close(first, x[0] + 4)
+        self.assertIn("tile_dependency_root_barrier_wait", code)
+        launch = ast.unparse(_generated_function(code, "_helion_wide_column_fanin"))
+        self.assertIn("tile_dependency_held_lane == 64, 1, 0", launch)
+        atomics = [
+            ast.unparse(node)
+            for node in ast.walk(ast.parse(launch))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "atomic_add"
+        ]
+        # The barrier's counter is a lane of the held release (twice: every
+        # held key at once, or some), not an atomic of its own.
+        self.assertEqual(len(atomics), 2)
+        self.assertTrue(all("tile_dependency_held" in atomic for atomic in atomics))
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -5727,6 +5869,7 @@ _ORACLE_ARGS = {
         False,
     ),
     "guarded_column_fanin": lambda: (torch.randn(16, 128), _live(16, 5)),
+    "guarded_wide_column_fanin": lambda: (torch.randn(16, 64), _live(16, 5)),
     "guarded_barrier_consumer": lambda: (
         torch.randn(256),
         torch.randn(32, 256),

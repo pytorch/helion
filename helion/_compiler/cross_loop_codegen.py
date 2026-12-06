@@ -529,6 +529,31 @@ class _Inline:
     membership: str = "True"
 
 
+@dataclasses.dataclass(frozen=True)
+class _Held:
+    """A root's arrivals each worker holds and releases in bulk
+    (``held_publication``).  Counter ``i``'s key ``k`` is lane ``offset_i + k``
+    (each counter with the last position of each key, ``last_ordinal_by_source``),
+    the root-barrier arrival lane ``barrier`` after them; ``lanes``, ``pending``,
+    ``next`` and ``high`` name the lane indices, the held counts and the least
+    and the greatest last position among held lanes."""
+
+    root: int
+    counters: tuple[
+        tuple[ReadinessCounterPlan, ReadinessProducer, int, CoordinateRelation], ...
+    ]
+    barrier: int | None
+    width: int
+    lanes: str
+    pending: str
+    next: str
+    high: str
+
+
+# No position: past every task of a root.
+_NO_POSITION = 2**31 - 1
+
+
 def _both(first: str, second: str) -> str:
     if first == "True":
         return second
@@ -5270,6 +5295,7 @@ def emit_cross_loop_schedule(
         invariant_placed: bool = False,
         barrier_waits: Sequence[tuple[list[ast.stmt], frozenset[int]]] = (),
         root_arrival: _Arrival | None = None,
+        held: bool = False,
     ) -> list[ast.stmt]:
         """One task of ``root``; with ``invariant_placed``, the caller waits
         on the counters that are the same for every task (``invariant_wait``).
@@ -5277,7 +5303,9 @@ def emit_cross_loop_schedule(
         invariant counters) and the allocations they cover, placed like the
         covered readiness waits.
         ``root_arrival``: the worker's root-barrier arrival, made with its last
-        task's arrivals."""
+        task's arrivals.
+        ``held``: the task loop holds the task's readiness arrivals
+        (``held_publication``), so the task makes none."""
         body: list[ast.stmt] = []
         if root in dsmem_producers:
             # Before any send, the barriers it reaches are this launch's.
@@ -5292,6 +5320,7 @@ def emit_cross_loop_schedule(
         root_body = case_bodies[root] if extent is None else extent.body
         has_task_scheduling = root in nested_loop_counters_by_consumer
         producer_counters = tuple(root_counters_by_producer.get(root, ()))
+        published_counters = () if held else producer_counters
         scheduled_logical_pid = logical_pid
         scheduled_coordinates = execution_coordinates(root, root_local_pid_task)
         if producer_counters or root in nested_producer_roots:
@@ -5514,7 +5543,7 @@ def emit_cross_loop_schedule(
         guard = (
             write_guard
             if root in kernel_scope_roots
-            and producer_counters
+            and published_counters
             and not peer_counter_adds
             and root_arrival is None
             and arrives_unreleased(root)
@@ -5524,7 +5553,7 @@ def emit_cross_loop_schedule(
             [
                 *(
                     part
-                    for plan, producer in producer_counters
+                    for plan, producer in published_counters
                     for part in emit_readiness_arrivals_from_producer(
                         plan, producer, scheduled_coordinates
                     )
@@ -5575,7 +5604,7 @@ def emit_cross_loop_schedule(
                 _arrival_parts_under(
                     [
                         part
-                        for plan, producer in producer_counters
+                        for plan, producer in published_counters
                         for part in emit_readiness_arrivals_from_producer(
                             plan, producer, scheduled_coordinates
                         )
@@ -5586,7 +5615,7 @@ def emit_cross_loop_schedule(
             )
             body = guard.body
         if not published:
-            if producer_counters or peer_counter_adds or root_arrival is not None:
+            if published_counters or peer_counter_adds or root_arrival is not None:
                 body.extend(
                     _release_sync(device_function)
                     if peer_counter_adds
@@ -6077,6 +6106,244 @@ def emit_cross_loop_schedule(
 
     claim_group_parts: dict[int, _ClaimGroupPart] = {}
 
+    def held_publication(root: int, task_step: int, barrier: bool) -> _Held | None:
+        """The arrivals ``root``'s workers hold instead of releasing per task.
+
+        A worker adds each task's arrivals to its held counts and releases a
+        key's once no later task of its own can arrive on it: once its next
+        position is past the key's last (``last_ordinal_by_source``; positions
+        are the root's task order, which a worker walks upward, statically or
+        by claims), and every held key at the end of its loop.  One drain and
+        one vector release then publish what several tasks wrote.  Every wait
+        is an equality on the total, so counts may rise by more than one.  The
+        root-barrier arrival (``barrier``) is one more lane, held until the
+        worker's last task.
+
+        A consumer waiting on a held key holds nothing that the holder waits
+        for: a worker holding key k at position p has positions up to p
+        behind it, and it waits only for keys whose last position is before
+        p, which their holders have released.
+
+        Not for counters whose arrival runs a continuation (one arrival a
+        task), roots publishing to peers, claim groups, warp specialization
+        without the ring partitions (no task-loop state), a root with a
+        single task a worker (nothing to hold), a key domain with more lanes
+        than the publishing threads, nor a key with no closed-form last
+        position."""
+        counters = root_counters_by_producer.get(root, ())
+        if (
+            not counters
+            or root in claim_group_of
+            or root in deferred_last_task
+            or (root in ws_roots and device_function.ring is None)
+            or static_pipeline_plan.execution_orders[root].task_count <= task_step
+            or any(
+                producer.producer_root == root
+                for plan in peer_counter_plans
+                for producer in plan.producers
+            )
+        ):
+            return None
+        order = static_pipeline_plan.execution_orders[root].ordinal_by_task
+        held: list[
+            tuple[ReadinessCounterPlan, ReadinessProducer, int, CoordinateRelation]
+        ] = []
+        lanes = 0
+        for plan, producer in counters:
+            try:
+                size = plan.readiness_key_domain.size
+            except ValueError:
+                return None
+            last = producer.incidence.items_by_key.last_ordinal_by_source(order)
+            if (
+                plan.continuation_consumer is not None
+                or not isinstance(size, int)
+                or last is None
+            ):
+                return None
+            held.append((plan, producer, lanes, last))
+            lanes += size
+        if lanes + barrier > cta_threads(device_function):
+            return None
+        return _Held(
+            root,
+            tuple(held),
+            lanes if barrier else None,
+            1 << (lanes + barrier - 1).bit_length(),
+            device_function.new_var("tile_dependency_held_lane", dce=False),
+            device_function.new_var("tile_dependency_held", dce=False),
+            device_function.new_var("tile_dependency_held_next", dce=False),
+            device_function.new_var("tile_dependency_held_high", dce=False),
+        )
+
+    def last_position(last: CoordinateRelation, key: str) -> str:
+        """The last position of key ``key`` (a lane vector or a scalar): -1
+        for a key no task arrives on."""
+        coordinates = flat_task_coordinates(
+            key,
+            last.source_domain.axis_order,
+            last.source_domain.axis_count_expressions,
+        )
+        result = "-1"
+        for piece in reversed(last.pieces):
+            ((_axis, value, _end, _step),) = piece.target_ranges
+            conditions = [
+                condition
+                for axis, begin, end, _step in piece.source_bounds_items
+                if (begin, end) != (0, last.source_domain.axis_count_expressions[axis])
+                for condition in (
+                    f"(({coordinates[axis]}) >= {begin})",
+                    f"(({coordinates[axis]}) < {end})",
+                )
+            ]
+            rendered = relation_expression(value, coordinates)
+            result = (
+                f"tl.where({' & '.join(conditions)}, {rendered}, {result})"
+                if conditions
+                else rendered
+            )
+        return result
+
+    def held_init(held: _Held) -> list[ast.stmt]:
+        return [
+            statement_from_string(f"{held.lanes} = tl.arange(0, {held.width})"),
+            statement_from_string(f"{held.pending} = tl.zeros_like({held.lanes})"),
+            statement_from_string(f"{held.next} = tl.cast({_NO_POSITION}, tl.int32)"),
+            statement_from_string(f"{held.high} = tl.cast(-1, tl.int32)"),
+        ]
+
+    def held_arrivals(
+        held: _Held, coordinates: dict[int, str], last_task: str
+    ) -> list[ast.stmt]:
+        """A task's arrivals added to the held counts (``last_task``: whether
+        it is the worker's last, which holds the root-barrier arrival)."""
+        result: list[ast.stmt] = []
+        for _plan, producer, offset, last in held.counters:
+            publication = producer.incidence.keys_by_item
+            assert publication is not None
+            key, membership = relation_flat_target(
+                publication, coordinates, trusted_single_valued=True
+            )
+            position = device_function.new_var("tile_dependency_held_at", dce=True)
+            result.extend(
+                _guarded(
+                    _both(membership, first_cluster(held.root)),
+                    [
+                        statement_from_string(
+                            f"{held.pending} = {held.pending} + "
+                            f"tl.where({held.lanes} == {offset} + ({key}), 1, 0)"
+                        ),
+                        statement_from_string(
+                            f"{position} = tl.cast("
+                            f"{last_position(last, f'({key})')}, tl.int32)"
+                        ),
+                        statement_from_string(
+                            f"{held.next} = tl.minimum({held.next}, {position})"
+                        ),
+                        statement_from_string(
+                            f"{held.high} = tl.maximum({held.high}, {position})"
+                        ),
+                    ],
+                )
+            )
+        if held.barrier is not None:
+            result.extend(
+                _guarded(
+                    last_task,
+                    [
+                        statement_from_string(
+                            f"{held.pending} = {held.pending} + "
+                            f"tl.where({held.lanes} == {held.barrier}, 1, 0)"
+                        ),
+                        statement_from_string(
+                            f"{held.next} = tl.minimum({held.next}, -1)"
+                        ),
+                    ],
+                )
+            )
+        return result
+
+    def held_release(held: _Held, position: str, *, ran: bool) -> list[ast.stmt]:
+        """Release the held keys no position after ``position`` reaches (the
+        worker's next position; ``ran``: the position it just ran; past every
+        position: the end of the loop)."""
+        compare = "<=" if ran else "<"
+        lanes = held.lanes
+        last = (
+            f"tl.where({lanes} == {held.barrier}, -1, {_NO_POSITION})"
+            if held.barrier is not None
+            else str(_NO_POSITION)
+        )
+        counters = root_barrier_counter(held.root) if held.barrier is not None else None
+        for plan, _producer, offset, key_last in reversed(held.counters):
+            size = plan.readiness_key_domain.size
+            key = f"({lanes} - {offset})"
+            last = (
+                f"tl.where(({lanes} >= {offset}) & ({lanes} < {offset + size}), "
+                f"{last_position(key_last, key)}, {last})"
+            )
+            counter = readiness_counter(plan, key)
+            counters = (
+                counter
+                if counters is None
+                else f"tl.where({lanes} < {offset + size}, {counter}, {counters})"
+            )
+        lasts = device_function.new_var("tile_dependency_held_last", dce=True)
+        released = device_function.new_var("tile_dependency_released", dce=True)
+
+        def release(mask: str) -> ast.stmt:
+            return statement_from_string(
+                f"tl.atomic_add({counters}, {held.pending}, mask={mask}, "
+                "sem='release', scope='gpu')"
+            )
+
+        # Every held key at once (the worker is past their latest last
+        # position) needs no reduction for the next one.
+        every = [
+            release(f"{held.pending} > 0"),
+            statement_from_string(f"{held.pending} = tl.zeros_like({held.pending})"),
+            statement_from_string(f"{held.next} = tl.cast({_NO_POSITION}, tl.int32)"),
+            statement_from_string(f"{held.high} = tl.cast(-1, tl.int32)"),
+        ]
+        some = [
+            statement_from_string(f"{lasts} = {last}"),
+            statement_from_string(
+                f"{released} = ({held.pending} > 0) & ({lasts} {compare} {position})"
+            ),
+            release(released),
+            statement_from_string(
+                f"{held.pending} = tl.where({released}, 0, {held.pending})"
+            ),
+            statement_from_string(
+                f"{held.next} = tl.cast(tl.min(tl.where({held.pending} > 0, "
+                f"{lasts}, {_NO_POSITION}), 0), tl.int32)"
+            ),
+        ]
+        return [
+            create(
+                ast.If,
+                test=expr_from_string(f"{held.next} {compare} {position}"),
+                body=[
+                    *ordered_release_sync(held.root),
+                    *(
+                        every
+                        if position == str(_NO_POSITION)
+                        else [
+                            create(
+                                ast.If,
+                                test=expr_from_string(
+                                    f"{held.high} {compare} {position}"
+                                ),
+                                body=every,
+                                orelse=some,
+                            )
+                        ]
+                    ),
+                ],
+                orelse=[],
+            )
+        ]
+
     def claim_group_body(group: tuple[int, ...]) -> list[ast.stmt]:
         """A claim group's roots as one claimed task loop (``_group_ticket``).
 
@@ -6182,12 +6449,23 @@ def emit_cross_loop_schedule(
                 orelse=[],
             )
         )
-        # One release sync covers every root's arrivals after the loop.
-        synced = False
-        for root in group:
-            publication = root_barrier_publication(root, synced=synced)
-            body.extend(publication)
-            synced = synced or bool(publication)
+        # One release sync covers every root's arrivals after the loop: it
+        # orders what each of those roots orders.
+        publishers = [root for root in group if root in root_barrier_indices]
+        if publishers:
+            body.extend(
+                _covering(
+                    device_function,
+                    _release_sync(device_function),
+                    frozenset(
+                        allocation
+                        for root in publishers
+                        for allocation in ordered_allocations.get(root, ())
+                    ),
+                )
+            )
+        for root in publishers:
+            body.extend(root_barrier_publication(root, synced=True))
         log.info(
             "Roots %s claim one interleaved ticket stream (key lags %s rounds)",
             list(group),
@@ -6385,19 +6663,22 @@ def emit_cross_loop_schedule(
         # release atomic instead of a second after the loop (each waits for
         # the previous one's acknowledgment).  Without an extent every member
         # runs a task.
-        root_arrival = (
-            _Arrival(
-                root_barrier_counter(root),
-                membership=f"({strategy.virtual_pid_var}) + {task_step}"
-                f" >= {segment_stop}",
-            )
-            if folds_root_arrival(root)
+        last_task = f"({strategy.virtual_pid_var}) + {task_step} >= {segment_stop}"
+        folds_arrival = bool(
+            folds_root_arrival(root)
             and root_counters_by_producer.get(root)
             and extent is None
             # Every worker of cluster 0 arrives (``root_barrier_dependency``).
             and root not in replicated_producers
             and root not in ws_roots
             and root not in deferred_last_task
+        )
+        # The worker's arrivals held across its tasks (``held_publication``),
+        # its root-barrier arrival among them.
+        held = held_publication(root, task_step, folds_arrival)
+        root_arrival = (
+            _Arrival(root_barrier_counter(root), membership=last_task)
+            if folds_arrival and held is None
             else None
         )
         task_body = task_prologue + scheduled_root_task_body(
@@ -6408,9 +6689,17 @@ def emit_cross_loop_schedule(
             invariant_placed=True,
             barrier_waits=task_barriers,
             root_arrival=root_arrival,
+            held=held is not None,
         )
         if timeline is not None:
             task_body = timeline.task(root, local_task, epoch_var, worker, task_body)
+        if held is not None:
+            task_body = [
+                *task_body,
+                *held_arrivals(
+                    held, execution_coordinates(root, local_task), last_task
+                ),
+            ]
         if root in claim_group_of:
             # A claim group's worker may run any of its roots' tasks: the
             # waits precede the group's loop.
@@ -6463,6 +6752,9 @@ def emit_cross_loop_schedule(
                 f"{claim_indices[root] * _CROSS_LOOP_COUNTER_ALIGNMENT_WORDS}, "
                 f"{tasks}, {launch_worker_count}, {task_count_value})"
             )
+            # A held key is released once a worker ran its last position,
+            # then once the claim is past it (the failing claim is past every
+            # key), before the next task's waits.
             task_loop = create(
                 ast.While,
                 test=expr_from_string(f"{index} < {task_count_value}"),
@@ -6471,7 +6763,13 @@ def emit_cross_loop_schedule(
                         f"{strategy.virtual_pid_var} = {segment_begin} + {index}"
                     ),
                     *task_body,
+                    *(
+                        []
+                        if held is None
+                        else held_release(held, f"({local_task})", ran=True)
+                    ),
                     statement_from_string(take),
+                    *([] if held is None else held_release(held, index, ran=False)),
                 ],
                 orelse=[],
             )
@@ -6482,6 +6780,11 @@ def emit_cross_loop_schedule(
                 )
             )
         else:
+            if held is not None:
+                task_body = [
+                    *task_body,
+                    *held_release(held, f"({local_task}) + {task_step}", ran=False),
+                ]
             task_loop = create(
                 ast.For,
                 target=create(ast.Name, id=strategy.virtual_pid_var, ctx=ast.Store()),
@@ -6522,7 +6825,14 @@ def emit_cross_loop_schedule(
         task_dispatch: list[ast.stmt] = [
             *hoisted,
             *skipped_marks,
+            *([] if held is None else held_init(held)),
             task_loop,
+            # A guarded loop may end before a held key's last position.
+            *(
+                held_release(held, str(_NO_POSITION), ran=False)
+                if held is not None and extent is not None and not claimed
+                else []
+            ),
             *no_task_waits,
             *skipped_dispatch,
         ]
@@ -6548,7 +6858,7 @@ def emit_cross_loop_schedule(
         active_body.extend(task_dispatch)
         if publications:
             active_body.extend(_release_sync(device_function))
-        if root_arrival is None:
+        if root_arrival is None and (held is None or held.barrier is None):
             active_body.extend(
                 root_barrier_publication(root, synced=bool(publications))
             )
