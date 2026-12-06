@@ -13,12 +13,18 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.metal.mpp_support import mpp_available
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import lane_add_int_rows
+from helion._testing.metal import lane_copy
+from helion._testing.metal import lane_copy_of_a_helper_name
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
 from helion._testing.metal import lane_scale_rows_into
+from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
+import helion.language as hl
+from helion.runtime import capture_metal_launches
 
 DEVICE = "mps"
 
@@ -48,8 +54,102 @@ def _view(rows: int, cols: int, offset: int, dtype: torch.dtype) -> torch.Tensor
     return base[:, offset : offset + cols]
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def _add_one_to_uint(uint: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(uint)
+    for tile in hl.tile(uint.size(0)):
+        out[tile] = uint[tile] + 1
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _add_one_to_uint3(uint3: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(uint3)
+    for tile in hl.tile(uint3.size(0)):
+        out[tile] = uint3[tile] + 1
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _matmul_of_tensor(tensor: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, k = tensor.shape
+    _, n = y.shape
+    out = torch.empty([m, n], dtype=torch.float32, device=tensor.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, tensor[tm, tk], y[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
 @_requires_mps
 class TestLaneVectorsMPS(unittest.TestCase):
+    def test_an_input_named_like_a_metal_type_runs(self) -> None:
+        # Metal declares the kernel's sizes and thread positions with these
+        # types, so a parameter of either name failed to compile.
+        x = torch.arange(37, dtype=torch.float32, device=DEVICE)
+        config = helion.Config(block_sizes=[16])
+        for kernel in (_add_one_to_uint, _add_one_to_uint3):
+            with self.subTest(kernel=kernel.name):
+                out = kernel.bind((x,)).compile_config(config)(x)
+                torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
+
+    def test_an_input_named_like_an_mpp_template_runs(self) -> None:
+        # The MPP body spells ``tensor<device float, extents<int32_t, ...>>``
+        # unqualified, which a parameter named ``tensor`` would hide.
+        if not mpp_available(torch.device(DEVICE)):
+            self.skipTest("requires MPP")
+        g = torch.Generator().manual_seed(0)
+        # Small integers keep the product exact.
+        x = torch.randint(-4, 5, (64, 64), generator=g).float().to(DEVICE)
+        y = torch.randint(-4, 5, (64, 64), generator=g).float().to(DEVICE)
+        config = mpp_only(_matmul_of_tensor, (x, y), None)
+        out, _, msl = run_with_msl(_matmul_of_tensor, (x, y), config)
+        self.assertIn("tensor<", msl)
+        torch.testing.assert_close(out, x @ y, rtol=0, atol=0)
+
+    def test_run_name_cannot_shadow_the_input(self) -> None:
+        x = torch.randn(7, device=DEVICE)
+        for kernel in (lane_copy, lane_copy_of_a_helper_name):
+            with self.subTest(kernel=kernel.name):
+                # A fresh module: another test's run of the same kernel source
+                # (a bf16 input, say) would leave its MSL in a shared one.
+                out, _, msl = run_with_msl(
+                    kernel,
+                    (x,),
+                    helion.Config(block_sizes=[8], num_threads=[2]),
+                    module_key="run-name-shadow",
+                )
+                self.assertRegex(
+                    msl[msl.index("kernel void") :],
+                    r"_helion_vload4_selected\(\w+, \w+,",
+                )
+                torch.testing.assert_close(out, x, rtol=0, atol=0)
+
+    def test_an_input_bound_in_constant_memory_loads_vectors(self) -> None:
+        # MLX binds an input of fewer than eight elements in constant memory:
+        # compile the launch's shader that way and run it.
+        x = torch.randn(7, device=DEVICE)
+        (launch,) = capture_metal_launches(
+            lane_copy, (x,), helion.Config(block_sizes=[8], num_threads=[2])
+        )
+        device = "device float* load_run [[buffer(0)]]"
+        self.assertIn(device, launch.source)
+        source = launch.source.replace(device, device.replace("device", "constant"))
+        tensors = [a.value for a in launch.arguments if a.binding == "buffer"]
+        (out,) = [a.value for a in launch.arguments if a.written]
+        out.zero_()
+        kernel = getattr(torch.mps.compile_shader(source), launch.name)
+        kernel(
+            *tensors,
+            threads=[
+                g * t for g, t in zip(launch.grid, launch.threadgroup, strict=True)
+            ],
+            group_size=list(launch.threadgroup),
+        )
+        torch.testing.assert_close(out, x, rtol=0, atol=0)
+
     def test_rows(self) -> None:
         """Rows of whole runs, a ragged last run, and rows one element off a
         vector, each masked by its tile, in halves and floats."""

@@ -48,6 +48,16 @@ def _compiled_msl(module: ModuleType) -> str:
     return msl
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_copy(load_run: torch.Tensor) -> torch.Tensor:
+    """A copy whose input is named like a vector run's temporary (``load_run``
+    for the load ``load``)."""
+    out = torch.empty_like(load_run)
+    for tile in hl.tile(load_run.numel()):
+        out[tile] = load_run[tile]
+    return out
+
+
 def heuristic_seeds(
     heuristic: type[AutotunerHeuristic], bound: BoundKernel
 ) -> list[helion.Config]:
@@ -569,6 +579,15 @@ def lane_scale_rows_into(
     r, h = x.size()
     for tile_r, tile_c in hl.tile([r, h]):
         out[tile_r, tile_c] = (x[tile_r, tile_c] * w[tile_c][None, :]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_copy_of_a_helper_name(_helion_vload4_selected: torch.Tensor) -> torch.Tensor:
+    """``lane_copy`` with its input named like the vector load it calls."""
+    out = torch.empty_like(_helion_vload4_selected)
+    for tile in hl.tile(_helion_vload4_selected.numel()):
+        out[tile] = _helion_vload4_selected[tile]
     return out
 
 

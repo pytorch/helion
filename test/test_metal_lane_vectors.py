@@ -10,13 +10,24 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.metal.lane_fold import BF16_CAST
+from helion._compiler.metal.lane_fold import BF16_TRUNC
+from helion._compiler.metal.lane_fold import MASKED_LOAD
+from helion._compiler.metal.lane_vectors import VECTOR_ALIGNED
+from helion._compiler.metal.lane_vectors import VECTOR_LOADS
+from helion._compiler.metal.lane_vectors import VECTOR_STORE
+from helion._compiler.metal.mpp_matmul import ROUND
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import lane_add_int_rows
+from helion._testing.metal import lane_copy
+from helion._testing.metal import lane_copy_of_a_helper_name
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
 from helion._testing.metal import lane_scale_rows_into
 from helion._testing.metal import render_msl
 import helion.language as hl
+from helion.runtime import capture_metal_launches
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
@@ -62,6 +73,50 @@ def _calls(msl: str, name: str) -> int:
 
 
 class TestLaneVectors(unittest.TestCase):
+    def test_run_temporaries_keep_off_buffer_names(self) -> None:
+        x = torch.empty(7, dtype=torch.float32)
+        msl = render_msl(
+            lane_copy, (x,), helion.Config(block_sizes=[8], num_threads=[2])
+        )
+        body = msl[msl.index("kernel void") :]
+        self.assertIn("device float* load_run [[buffer(0)]]", body)
+        self.assertNotRegex(body, r"\bfloat load_run\[")
+        self.assertRegex(body, r"_helion_vload4_selected\(\w+, load_run,")
+
+    def test_mlx_constant_input_reads_vectors_in_constant_memory(self) -> None:
+        # MLX binds an input of fewer than eight elements in constant memory.
+        config = helion.Config(block_sizes=[8], num_threads=[2])
+        (launch,) = capture_metal_launches(
+            lane_copy, (torch.empty(7, dtype=torch.float32),), config
+        )
+        self.assertEqual(_calls(launch.source, "_helion_vload4_selected"), 1)
+        header = launch.to_mlx(init_value=None).header
+        self.assertIn("_helion_vread4(constant E* p)", header)
+        self.assertIn("*(constant vec<T, 4>*)p", header)
+        # Both vector loads read through the overloads, not a device cast.
+        self.assertEqual(header.count("_helion_vread4<T>(base + o)"), 2)
+        self.assertNotIn("(device const vec<T, 4>*)(base + o)", header)
+
+    def test_helpers_a_kernel_body_calls_are_reserved(self) -> None:
+        with CompileEnvironment(torch.device("cpu"), helion.Settings(backend="metal")):
+            reserved = CompileEnvironment.current().backend.reserved_device_names()
+        helpers = {BF16_CAST, BF16_TRUNC, MASKED_LOAD, ROUND, VECTOR_ALIGNED}
+        assert helpers | VECTOR_LOADS | {VECTOR_STORE} <= reserved
+        # Metal's type names and the other words the MSL spells unqualified.
+        assert {"uint", "uint3", "float2", "bfloat4", "half"} <= reserved
+        assert {"device", "new", "vec", "int32_t", "tensor", "metal"} <= reserved
+
+    def test_an_input_named_like_a_helper_is_renamed(self) -> None:
+        x = torch.empty(7, dtype=torch.float32)
+        msl = render_msl(
+            lane_copy_of_a_helper_name,
+            (x,),
+            helion.Config(block_sizes=[8], num_threads=[2]),
+        )
+        body = msl[msl.index("kernel void") :]
+        self.assertNotIn("_helion_vload4_selected [[buffer(0)]]", body)
+        self.assertEqual(_calls(body, "_helion_vload4_selected"), 1)
+
     def test_rows(self) -> None:
         """Both loads and the store move four lanes at a time: the lane
         loop becomes one run of its four lanes."""
