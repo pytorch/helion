@@ -125,6 +125,7 @@ from torch.utils._pytree import tree_unflatten
 from .. import exc
 from .benchmarking import KernelSequenceWork
 from .benchmarking import _capture_stream
+from .benchmarking import _graph_capture
 from .benchmarking import _positive_median
 from .benchmarking import release_l2_pins
 from .kernel_args import _clone_tensor_leaves
@@ -390,8 +391,6 @@ def time_sequence_cycles(
     any, so interference never makes a candidate best
     (``benchmarking._positive_median``).
     """
-    from ..runtime import cute_cuda_graph
-
     assert prelude.args is not None, "the prelude has not run"
     produced = [
         tensor for outputs in prelude._outputs for tensor in outputs
@@ -454,7 +453,7 @@ def time_sequence_cycles(
         with torch.cuda.stream(stream):
             cycles(with_call, 1)
         torch.cuda.current_stream().wait_stream(stream)
-        with cute_cuda_graph(stream=stream) as graph:
+        with _graph_capture(stream) as graph:
             cycles(with_call, rounds)
         return graph
 

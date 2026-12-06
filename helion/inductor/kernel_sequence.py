@@ -103,7 +103,13 @@ def times_short_kernels(bound: BoundKernel[Any]) -> bool:
     This asks the backend, not
     the search: on CuTe, a search that reads no initial population (the
     LLM-guided one) keeps the event timer and is still timed behind a
-    prelude."""
+    prelude. Triton names a bound on ROCm too, where its searches read a
+    short kernel from batched graph replays instead of the trace
+    (``PopulationBasedSearch._settle_on_graph_replays``, which keeps the
+    events behind a prelude). No ROCm kernel is timed behind a prelude
+    (``benchmark_prelude_unsupported`` refuses ROCm), so this says True
+    there without effect; relaxing that refusal has to settle which timer
+    such a search reads a short kernel with."""
     spec = bound.config_spec
     return spec.backend.autotune_short_kernel_below_us(spec) is not None
 
