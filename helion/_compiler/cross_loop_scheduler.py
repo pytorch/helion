@@ -1879,6 +1879,162 @@ def _coarsen_for_whole_axis_consumers(
     return coarsened
 
 
+def _keyed_canonically(
+    plan: ReadinessCounterPlan, identity: int | None
+) -> ReadinessCounterPlan | None:
+    """``plan`` keyed by its key axes of more than one key, numbered from 0 under
+    ``identity``: one spelling of a key space, whatever size-1 axes (a
+    consumer's single row) and axis numbers its event kept."""
+    domain = plan.readiness_key_domain
+    counts = domain.axis_count_expressions
+    kept = tuple(axis for axis in domain.axis_order if counts[axis] != 1)
+    incidences: list[Incidence | None] = [
+        endpoint.incidence for endpoint in (*plan.producers, *plan.consumers)
+    ]
+    if kept != domain.axis_order:
+        partition = KeyPartition.projection(
+            domain,
+            CoordinateDomain(
+                kept,
+                tuple((axis, counts[axis]) for axis in kept),
+                kind="event",
+                identity=domain.identity,
+            ),
+        )
+        if partition is None:
+            return None
+        incidences = [
+            None if incidence is None else incidence.coarsen(partition)
+            for incidence in incidences
+        ]
+    canonical = CoordinateDomain(
+        tuple(range(len(kept))),
+        tuple((index, counts[axis]) for index, axis in enumerate(kept)),
+        kind="event",
+        identity=identity,
+    )
+    renamed = [
+        None
+        if incidence is None
+        else incidence.rename_domains(canonical, incidence.items_by_key.target_domain)
+        for incidence in incidences
+    ]
+    if any(incidence is None for incidence in renamed):
+        return None
+    renamed = cast("list[Incidence]", renamed)
+    producer_count = len(plan.producers)
+    return dataclasses.replace(
+        plan,
+        producers=tuple(
+            dataclasses.replace(producer, incidence=incidence)
+            for producer, incidence in zip(
+                plan.producers, renamed[:producer_count], strict=True
+            )
+        ),
+        consumers=tuple(
+            dataclasses.replace(consumer, incidence=incidence)
+            for consumer, incidence in zip(
+                plan.consumers, renamed[producer_count:], strict=True
+            )
+        ),
+    )
+
+
+def _same_relation(
+    left: CoordinateRelation | None, right: CoordinateRelation | None
+) -> bool:
+    if left is None or right is None:
+        return left is right
+    return left.covers(right) and right.covers(left)
+
+
+def _same_incidence(left: Incidence, right: Incidence) -> bool:
+    """Equal relations both ways (a count follows from its key's items)."""
+    return _same_relation(left.items_by_key, right.items_by_key) and _same_relation(
+        left.keys_by_item, right.keys_by_item
+    )
+
+
+def _merged_identical_counters(
+    counters: tuple[ReadinessCounterPlan, ...], charge: Callable[[int], bool]
+) -> tuple[ReadinessCounterPlan, ...]:
+    """Counters that are one key space become one: root-level counters whose
+    producers' relations, keyed canonically, are equal (the same arrivals on
+    the same keys).  Their consumers join, a consumer of the same root and keys
+    taking the union of the obligations both waits ordered."""
+    result: list[ReadinessCounterPlan] = []
+    canonical: list[ReadinessCounterPlan | None] = []
+    for plan in counters:
+        mergeable = (
+            plan.continuation_consumer_index is None
+            and all(producer.producer_site_id is None for producer in plan.producers)
+            and all(consumer.consumer_site_id is None for consumer in plan.consumers)
+        )
+        merged = False
+        for index, base in enumerate(canonical):
+            if not mergeable or base is None:
+                continue
+            if base.readiness_key_domain.size != plan.readiness_key_domain.size or [
+                producer.producer_root for producer in base.producers
+            ] != [producer.producer_root for producer in plan.producers]:
+                continue
+            pieces = sum(
+                len(endpoint.incidence.items_by_key.pieces)
+                for endpoint in (*base.producers, *plan.producers)
+            )
+            if not charge(1 + pieces * pieces):
+                break
+            mine = _keyed_canonically(plan, base.readiness_key_domain.identity)
+            if mine is None or not all(
+                _same_incidence(left.incidence, right.incidence)
+                for left, right in zip(base.producers, mine.producers, strict=True)
+            ):
+                continue
+            consumers = list(base.consumers)
+            for consumer in mine.consumers:
+                same = next(
+                    (
+                        position
+                        for position, other in enumerate(consumers)
+                        if other.consumer_root == consumer.consumer_root
+                        and _same_incidence(other.incidence, consumer.incidence)
+                    ),
+                    None,
+                )
+                if same is None:
+                    consumers.append(
+                        dataclasses.replace(
+                            consumer,
+                            consumer_id=1
+                            + max(other.consumer_id for other in consumers),
+                        )
+                    )
+                else:
+                    kept = consumers[same]
+                    consumers[same] = dataclasses.replace(
+                        kept,
+                        # The same relation: either's certified task order.
+                        incidence=kept.incidence
+                        if kept.incidence.grouped_items is not None
+                        else consumer.incidence,
+                        covered_obligations=kept.covered_obligations
+                        | consumer.covered_obligations,
+                    )
+            result[index] = canonical[index] = dataclasses.replace(
+                base, consumers=tuple(consumers)
+            )
+            merged = True
+            break
+        if not merged:
+            result.append(plan)
+            canonical.append(
+                _keyed_canonically(plan, plan.readiness_key_domain.identity)
+                if mergeable
+                else None
+            )
+    return tuple(result)
+
+
 def choose_readiness_counters(
     readiness_graph: ReadinessGraph,
     continuations: tuple[FinalArrivalContinuation, ...],
@@ -3561,12 +3717,15 @@ def build_static_pipeline_plan(
         nested_loop_obligations = _covered_obligations(nested_loop_counters)
 
         all_resident_candidate_counters = (
-            *choose_readiness_counters(
-                readiness_graph,
-                (),
-                excluded_obligations=nested_loop_obligations,
-                charge=charge,
-                skipped=skipped,
+            *_merged_identical_counters(
+                choose_readiness_counters(
+                    readiness_graph,
+                    (),
+                    excluded_obligations=nested_loop_obligations,
+                    charge=charge,
+                    skipped=skipped,
+                ),
+                charge,
             ),
             *nested_loop_counters,
         )
