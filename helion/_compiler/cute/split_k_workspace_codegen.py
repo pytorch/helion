@@ -50,6 +50,7 @@ from .split_k_workspace import torch_dtype_name
 from .split_k_workspace import workspace_schedule
 from .state import cute_env_state
 from .tcgen05_config import facts
+from .tcgen05_prologue import PROLOGUE_RUNTIME_MODULE
 from .tcgen05_schedule_facts import analyze_native_gemm
 
 if TYPE_CHECKING:
@@ -587,7 +588,17 @@ def _rewrite_producer_for_atomic_epilogue(
             "cute", "split-K atomic epilogue expects one producer kernel"
         )
     kernel, wrapper = kernels[0], wrappers[0]
-    geometry = _emitted_epilogue_geometry(kernel, proof, schedule)
+    prologue = next(
+        (
+            alias.asname
+            for statement in module.body
+            if isinstance(statement, ast.Import)
+            for alias in statement.names
+            if alias.name == PROLOGUE_RUNTIME_MODULE
+        ),
+        None,
+    )
+    geometry = _emitted_epilogue_geometry(kernel, proof, schedule, prologue)
     store_params = ("tcgen05_tma_store_atom", "tcgen05_tma_store_tensor")
     names = [argument.arg for argument in kernel.args.args]
     if (
@@ -784,6 +795,7 @@ def _emitted_epilogue_geometry(
     kernel: ast.FunctionDef,
     proof: SplitKWorkspaceProof,
     schedule: SplitKWorkspaceSchedule,
+    prologue: str | None,
 ) -> AtomicEpilogueGeometry:
     """The staged-subtile geometry of the generated producer, read off its
     ``tcgen05_store_epi_tile = compute_epilogue_tile_shape(...)`` statement
@@ -823,7 +835,7 @@ def _emitted_epilogue_geometry(
     cta_m, cta_n = (cast("ast.Constant", element).value for element in shape.elts)
     source_c = keywords.get("elem_ty_c")
     geometry = atomic_epilogue_geometry(
-        rows=_emitted_cta_rows(kernel, schedule),
+        rows=_emitted_cta_rows(kernel, schedule, prologue),
         cta_m=cast("int", cta_m),
         cta_n=cast("int", cta_n),
         use_2cta_instrs=bool(call.args[1].value),
@@ -849,7 +861,7 @@ _TWO_CTA_GROUP = "cute.nvgpu.tcgen05.CtaGroup.TWO"
 
 
 def _emitted_cta_rows(
-    kernel: ast.FunctionDef, schedule: SplitKWorkspaceSchedule
+    kernel: ast.FunctionDef, schedule: SplitKWorkspaceSchedule, prologue: str | None
 ) -> int:
     """The output rows one CTA of the generated producer owns, read off its
     ``tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (M, N), ...)``:
@@ -894,8 +906,8 @@ def _emitted_cta_rows(
         if isinstance(statement, ast.Assign)
         and assigned_name(statement) == "mma_slice_tidx"
     ]
-    if selector != [
-        "_helion_tc_pro.mod_nonneg(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()), 2)"
+    if prologue is None or selector != [
+        f"{prologue}.mod_nonneg(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()), 2)"
     ]:
         raise exc.BackendUnsupported(
             "cute", "split-K atomic epilogue expects the cluster rank MMA slice"

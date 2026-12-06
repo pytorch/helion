@@ -102,6 +102,8 @@ from .target_facts import validate_grid_yz
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
+from .tcgen05_prologue import ALTERNATE_PROLOGUE_IMPORT
+from .tcgen05_prologue import PROLOGUE_RUNTIME_IMPORT
 from .thread_budget import MAX_THREAD_BLOCK_DIMS
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import check_thread_block_dims
@@ -2054,6 +2056,18 @@ class CuteBackend(Backend):
         # The layout proofs read base residues, the dispatch guards and the
         # traced strides (``keyed_hint``, ``traced_strides_hold``).
         return True
+
+    @classmethod
+    def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
+        backend = cls()
+        imports = backend.library_imports
+        launcher = imports.get(backend.default_launcher_name)
+        if launcher is None:
+            return None
+        helpers = [PROLOGUE_RUNTIME_IMPORT, ALTERNATE_PROLOGUE_IMPORT]
+        if allocate := imports.get("_cute_select_small_alloc_class"):
+            helpers.append(allocate)
+        return launcher, tuple(helpers)
 
     @property
     def reads_aot_export_facts(self) -> bool:
