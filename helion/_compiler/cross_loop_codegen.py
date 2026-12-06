@@ -5870,13 +5870,32 @@ def emit_cross_loop_schedule(
         )
         coordinates = execution_coordinates(root, f"({skipped}) - {segment_begin}")
         body = peer_counter_publications(root, coordinates, "relaxed")
+        # Local counters' skipped arrivals without a per-task loop: in closed
+        # form where every tile of the guarded axis arrives alike, else as one
+        # vector over the worker's skipped tasks.  A continuation's elections
+        # keep the loop.  Released, after the worker's waits: a counter wait
+        # then orders what those waits ordered.
+        looped = [
+            (plan, readiness_producer)
+            for plan, readiness_producer in local_counters
+            if plan.continuation_consumer is not None
+            or not skipped_arrivals_vectorize(root, readiness_producer)
+        ]
+        trailer = [
+            statement
+            for plan, readiness_producer in local_counters
+            if (plan, readiness_producer) not in looped
+            for statement in skipped_arrivals(
+                root, plan, readiness_producer, live, first, segment_end
+            )
+        ]
         # A skipped task writes nothing, so its arrivals need no release.
         body.extend(
             _emit_arrivals(
                 device_function,
                 [
                     part
-                    for plan, readiness_producer in local_counters
+                    for plan, readiness_producer in looped
                     for part in emit_readiness_arrivals_from_producer(
                         plan, readiness_producer, coordinates
                     )
@@ -5924,7 +5943,137 @@ def emit_cross_loop_schedule(
                 )
             ]
 
-        return over_skipped(marks), over_skipped(body)
+        return over_skipped(marks), [*over_skipped(body), *trailer]
+
+    def skipped_arrivals_vectorize(
+        root: int, readiness_producer: ReadinessProducer
+    ) -> bool:
+        """Whether one vector can render the producer's arrivals: a total
+        single-piece key map over a single-piece task order."""
+        keys = readiness_producer.incidence.keys_by_item
+        execution = static_pipeline_plan.execution_orders[root].tasks_by_ordinal
+        return (
+            keys is not None
+            and len(keys.pieces) == 1
+            and len(execution.pieces) == 1
+            and keys.is_total_function()
+        )
+
+    def skipped_arrivals_per_key(
+        root: int, readiness_producer: ReadinessProducer, live: str
+    ) -> str | None:
+        """Each key's skipped arrivals in closed form, when every tile of the
+        guarded (slowest) axis arrives on the keys alike: the key does not
+        move with that axis and every key takes the same count.  The skipped
+        tasks are whole tiles (``_GuardedExtent.inner_tasks``)."""
+        inner = guarded_extents[root].inner_tasks
+        execution = static_pipeline_plan.execution_orders[root]
+        task_count = execution.task_count
+        count = readiness_producer.incidence.count_by_key
+        bounds = None if count is None else count.value_bounds()
+        keys = readiness_producer.incidence.keys_by_item
+        if (
+            bounds is None
+            or bounds[0] != bounds[1]
+            or keys is None
+            or task_count % inner
+            or not isinstance(keys.target_domain.size, int)
+        ):
+            return None
+        tiles = task_count // inner
+        ordinal_keys = execution.tasks_by_ordinal.then(keys)
+        if bounds[0] % tiles or ordinal_keys is None or len(ordinal_keys.pieces) != 1:
+            return None
+        (ordinal_axis,) = execution.tasks_by_ordinal.source_domain.axis_order
+        ordinal = coordinate_axis_symbol(ordinal_axis)
+        if any(
+            step != 1
+            or sympy.simplify(
+                begin.xreplace({ordinal: ordinal + inner}) - begin  # pyrefly: ignore[unsupported-operation]
+            )
+            != 0
+            for _axis, begin, _end, step in ordinal_keys.pieces[0].target_ranges
+        ):
+            return None
+        return (
+            f"{bounds[0] // tiles} * (({task_count} - "
+            f"tl.minimum({live}, {task_count})) // {inner})"
+        )
+
+    def skipped_arrivals(
+        root: int,
+        plan: ReadinessCounterPlan,
+        readiness_producer: ReadinessProducer,
+        live: str,
+        first: str,
+        segment_end: int,
+    ) -> list[ast.stmt]:
+        """One release vector add of the root's guard-skipped arrivals on the
+        plan's keys: per key in closed form by one worker (lane 0, after its
+        waits), else over each worker's skipped tasks in chunks of up to 128."""
+        segment_begin = static_pipeline_plan.static_base(root)
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        per_key = skipped_arrivals_per_key(root, readiness_producer, live)
+        if per_key is not None:
+            key_count = cast("int", plan.readiness_key_domain.size)
+            lanes = device_function.new_var("tile_dependency_skipped_keys", dce=True)
+            return [
+                create(
+                    ast.If,
+                    test=expr_from_string(
+                        _both(
+                            _both(f"({root_lane(root)}) == 0", first_cluster(root)),
+                            f"({per_key}) > 0",
+                        )
+                    ),
+                    body=[
+                        statement_from_string(
+                            f"{lanes} = tl.arange(0, {1 << (key_count - 1).bit_length()})"
+                        ),
+                        statement_from_string(
+                            f"tl.atomic_add({readiness_counter(plan, lanes)}, "
+                            f"tl.zeros_like({lanes}) + ({per_key}), "
+                            f"mask={lanes} < {key_count}, sem='release', scope='gpu')"
+                        ),
+                    ],
+                    orelse=[],
+                )
+            ]
+        task_count = static_pipeline_plan.execution_orders[root].task_count
+        share = -(-task_count // launch_worker_count)
+        width = min(1 << (share - 1).bit_length(), 128)
+        chunk = device_function.new_var("tile_dependency_skipped_chunk", dce=False)
+        tasks = device_function.new_var("tile_dependency_skipped_tasks", dce=True)
+        key, _membership = relation_flat_target(
+            keys,
+            execution_coordinates(root, f"({tasks}) - {segment_begin}"),
+            trusted_total_point_map=True,
+        )
+        mask = f"{tasks} < {segment_end}"
+        if first_cluster(root) != "True":
+            mask = f"({mask}) & ({first_cluster(root)})"
+        return [
+            create(
+                ast.For,
+                target=create(ast.Name, id=chunk, ctx=ast.Store()),
+                iter=expr_from_string(
+                    f"range({first}, {segment_end}, {launch_worker_count * width})"
+                ),
+                body=[
+                    statement_from_string(
+                        f"{tasks} = {chunk} + {launch_worker_count} * "
+                        f"tl.arange(0, {width})"
+                    ),
+                    statement_from_string(
+                        f"tl.atomic_add({readiness_counter(plan, key)}, "
+                        f"tl.full([{width}], 1, tl.int32), "
+                        f"mask={mask}, sem='release', scope='gpu')"
+                    ),
+                ],
+                orelse=[],
+                type_comment=None,
+            )
+        ]
 
     claim_group_parts: dict[int, _ClaimGroupPart] = {}
 
