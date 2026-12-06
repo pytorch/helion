@@ -25,6 +25,7 @@ import operator
 import re
 import types
 from typing import TYPE_CHECKING
+from typing import Annotated
 from typing import Any
 from typing import TypeVar
 from typing import cast
@@ -393,46 +394,39 @@ def test_partial_last_column_tile_stores_its_own_columns(orientation: str) -> No
     assert "< cutlass.Int32(512)" not in whole
 
 
-# 6 block-size triples of the lowering a kernel has without a worklist: the
-# registered sizes, the smallest tiles, whole dimensions, and three mixed
-# ones (the refusal is the lowering's of the split, whatever the tiles are).
+# The generic exchange's capacity and lane-iteration coverage constrain
+# independent tile layouts. The default 16x16 tile fits both requirements.
 _GENERIC_BLOCK_SIZES = (
-    [256, 128, 64],
-    [16, 16, 16],
-    [1024, 512, 128],
-    [64, 64, 64],
-    [32, 256, 128],
-    [128, 32, 16],
+    ([256, 128, 64], "bytes of shared memory"),
+    ([16, 16, 16], None),
+    ([1024, 512, 128], "bytes of shared memory"),
+    ([64, 64, 64], "different iteration"),
+    ([32, 256, 128], "bytes of shared memory"),
+    ([128, 32, 16], "different iteration"),
 )
 
 
-def test_program_is_planned_only_for_a_kernel_no_other_lowering_compiles() -> None:
-    """A worklist's program is planned for a kernel that splits, with
-    ``hl.split``, a view which turns a dimension of the accumulator's tile
-    into three or more (the panels of a gate: two packets of eight columns).
-    The lowering a kernel has without a worklist refuses that split under
-    every config (``cute_reshape.thread_moving_split``, the one test that
-    refusal and the planner ask), so such a kernel has nothing to keep.
-
-    A kernel without the split compiled before the planner, and keeps that
-    lowering in full: it is no program, its default config and its seeds
-    name no worklist, and its code is the generic lowering's."""
+def test_worklist_admission_and_generic_split_exchange_have_separate_layouts() -> None:
+    """The worklist gate keeps its native plan; ordinary configs use a proved exchange."""
     require_cute_codegen()
     gated = _bound("gated", "swiglu", 512, 256)
     assert gated.config_spec.tcgen05.grouped_worklist_program
-    for block_sizes in _GENERIC_BLOCK_SIZES:
-        with (
-            cute_epilogue.gb300_render_target(),
-            pytest.raises(exc.BackendUnsupported, match="consumed by split"),
-        ):
-            gated.to_code(helion.Config(block_sizes=block_sizes))
+    with cute_epilogue.gb300_render_target():
+        for block_sizes, refusal in _GENERIC_BLOCK_SIZES:
+            config = helion.Config(block_sizes=block_sizes)
+            if refusal is None:
+                source = gated.to_code(config)
+                assert "split_smem" in source and "compressed tile split" in source
+            else:
+                with pytest.raises(exc.BackendUnsupported, match=refusal):
+                    gated.to_code(config)
 
     kept = _bound("pointwise")
     spec = kept.config_spec
     assert not spec.tcgen05.grouped_worklist_program
     decline = spec.tcgen05.epilogue_decline
     assert decline is not None and decline.code == "E-LIMIT"
-    assert "a kernel that no other lowering compiles" in decline.message
+    assert "requires hl.split of a view" in decline.message
     default = spec.default_config()
     assert not any(key.startswith("tcgen05") for key in default.config)
     assert not any(
@@ -676,11 +670,7 @@ def test_program_needs_row_indices_the_schedule_reads_the_layout_in(
 
 
 def test_program_without_the_heuristics_takes_a_worklist_config() -> None:
-    """The worklist default is the worklist heuristic's seed.  Under
-    ``disable_autotuner_heuristics`` no heuristic seeds anything: a kernel
-    with a program then has the plain default of the search surface, like
-    every tcgen05 candidate, which the split refuses as it refuses every
-    config of the kernel without the planner; a worklist config compiles."""
+    """Disabling heuristic seeds keeps the generic default and the explicit worklist."""
     require_cute_codegen()
     kernel = helion.kernel(
         wp.gated.fn, **{**_SETTINGS, "disable_autotuner_heuristics": True}
@@ -692,8 +682,9 @@ def test_program_without_the_heuristics_takes_a_worklist_config() -> None:
         assert spec.tcgen05.grouped_worklist_program
         assert "tcgen05_grouped_mode" not in default.config
         assert not list(spec.compiler_seed_configs)
-        with pytest.raises(exc.BackendUnsupported, match="consumed by split"):
-            bound.to_code(default, output_origin_lines=False)
+        ordinary = bound.to_code(default, output_origin_lines=False)
+        assert "split_smem" in ordinary and "compressed tile split" in ordinary
+        assert wp.WORKLIST_PROGRAM not in ordinary
         code = bound.to_code(wp.worklist_config("nm"), output_origin_lines=False)
     assert wp.WORKLIST_PROGRAM in code
 
@@ -937,7 +928,7 @@ def _seeded(name: str) -> BoundKernel[object]:
 def test_every_seed_of_a_program_is_a_worklist_of_its_kernel(name: str) -> None:
     """A seed is a config the compiler offers a search to start from.  The
     lists are read as lists here, not rendered seed by seed.  Every seed of a
-    program is a worklist (no other lowering compiles the kernel) and a
+    program takes a worklist for its registered tiles and a
     config of its kernel as it is written: normalizing it changes no value.
     The gate into one output is seeded the worklists that ask for an
     exclusive root, with one CTA and with two, and a program of several
@@ -1344,7 +1335,7 @@ def test_one_cta_worklist_runs_a_program_into_an_output_of_its_own() -> None:
 def test_operands_no_lane_holds_together_are_no_program() -> None:
     """Operands 64 columns apart are in no lane's registers in either
     orientation: the kernel is no worklist, and a worklist config says why.
-    (No other lowering compiles its split either: it is refused as before.)"""
+    The guarded scalar exchange can still lower its split."""
     bound = _bound("far_pairs", width=256)
     spec = bound.config_spec
     assert not spec.tcgen05.grouped_worklist_program
@@ -1938,6 +1929,292 @@ def test_sample_of_a_program_keeps_its_orientation_where_a_seed_has_a_tile_of_it
         assert wp.WORKLIST_PROGRAM in bound.to_code(crossed, output_origin_lines=False)
 
 
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "experts,columns",
+    [(4, 32), pytest.param(9492, 16, marks=pytest.mark.slow)],
+)
+def test_generic_grouped_split_uses_the_compressed_output_coordinates(
+    experts: int, columns: int
+) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires a Blackwell datacenter GPU")
+    rows, width, reduction = 32, 512, 64
+    wide = experts == 9492
+    a = torch.randint(-2, 3, (rows + 1, reduction), device=DEVICE).bfloat16()[1:]
+    weight = torch.zeros(
+        (experts, width, reduction), device=DEVICE, dtype=torch.bfloat16
+    )
+    if wide:
+        # A small logical tensor spans more than 2**31 elements. Only its
+        # 32x256 addressed values are initialized and inspected.
+        out = torch.empty_strided(
+            (rows, width // 2), (1 << 27, 2), device=DEVICE, dtype=torch.bfloat16
+        )
+    else:
+        backing = a.new_full((rows + 1, width // 2), -113)
+        out = backing[1:]
+    out.fill_(-111)
+    first = 12 if wide else 0
+    offsets = torch.full((experts + 1,), first + 7, device=DEVICE, dtype=torch.int64)
+    offsets[0] = first
+    offsets[experts // 2 + 1 :] = first + 13
+    offsets[-1] = first + 18
+    expected = out.clone()
+    for group, start, end in (
+        (0, first, first + 7),
+        (experts // 2, first + 7, first + 13),
+        (experts - 1, first + 13, first + 18),
+    ):
+        weight[group] = torch.randint(
+            -2, 3, (width, reduction), device=DEVICE
+        ).bfloat16()
+        acc = (a[start:end].float() @ weight[group].float().T).bfloat16()
+        x, y = acc.reshape(end - start, width // 16, 2, 8).unbind(2)
+        expected[start:end] = cute_epilogue.gate(x.float(), y.float(), "situ").reshape(
+            end - start, width // 2
+        )
+    args = (a, weight, offsets, out, "situ")
+    if columns == 32:
+        config = helion.Config(block_sizes=[16, columns, 16], num_threads=[8, 32, 0])
+    else:
+        config = helion.Config(block_sizes=[16, columns, 16])
+    bound = wp.gated._bind_isolated(args)
+    source = bound.to_code(config, output_origin_lines=False)
+    assert "split_smem" in source and "cutlass.Int64(out.layout.stride[0])" in source
+    assert wp.WORKLIST_PROGRAM not in source
+    run = bound.compile_config(config)
+    run(*args)
+    torch.testing.assert_close(out, expected, atol=0.016, rtol=0.008)
+    if not wide:
+        aliased = weight[0].view(-1)[: out.numel()].view_as(out)
+        before = aliased.clone()
+        with pytest.raises(
+            exc.BackendUnsupported, match="compressed tile split.*storage overlaps"
+        ):
+            run(a, weight, offsets, aliased, "situ")
+        torch.testing.assert_close(aliased, before, atol=0, rtol=0)
+        # Group 0 addresses row -1. Both tensor views have backed padding in
+        # front; a lowering that misses the lower bound changes the sentinel.
+        # Group 3 still contracts a valid row in the same launch.
+        backing.fill_(-113)
+        offsets.copy_(torch.tensor([-1, 0, 0, 0, 1], device=DEVICE))
+        run(*args)
+        row = (a[:1].float() @ weight[3].float().T).bfloat16()
+        low, high = row.reshape(1, width // 16, 2, 8).unbind(2)
+        expected_row = cute_epilogue.gate(low.float(), high.float(), "situ")
+        torch.testing.assert_close(
+            out[0], expected_row.flatten().bfloat16(), atol=0.016, rtol=0.008
+        )
+        assert torch.all(backing[0] == -113) and torch.all(out[1:] == -113)
+        before = out.clone()
+        with pytest.raises(exc.BackendUnsupported, match="offsets.*element type"):
+            run(a, weight, offsets.int(), out, "situ")
+        torch.testing.assert_close(out, before, rtol=0, atol=0)
+
+        # A singleton output dimension still bounds its logical row
+        # before folding an in-range coordinate to zero.
+        offsets[-1] = 0
+        backing.fill_(-113)
+        singleton_args = (a, weight, offsets, out[:1], "situ")
+        single = wp.gated._bind_isolated(singleton_args).compile_config(config)
+        single(*singleton_args)
+        assert torch.all(backing == -113)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _compressed_indexed_gate(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    position: torch.Tensor,
+    row_ids: torch.Tensor,
+    out: torch.Tensor,
+    form: Annotated[str, hl.constexpr],
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    if form == "read_output":
+        previous = out.unsqueeze(0)
+    elif form == "scaled_dot":
+        plane = a[0, :, :]
+    for m, n in hl.tile([out.size(0), w.size(1)]):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        if form == "scalar_coordinates":
+            rows = row_ids[m.id] + row_ids[m.begin] + hl.zeros([m], dtype=torch.int32)
+        elif form == "shifted_tile":
+            shifted = m.index - 1
+            rows = row_ids[shifted] + hl.load(
+                row_ids, [shifted], extra_mask=m.index < 3
+            )
+        else:
+            rows = row_ids[m]
+        for k in hl.tile(w.size(0)):
+            x = a[position, rows, k]
+            weights = w[k, n]
+            acc = torch.addmm(acc, x, weights)
+            if form == "second_dot":
+                extra = torch.bmm(
+                    x[None, :, :], weights[None, :, :], out_dtype=torch.float32
+                )
+                acc = acc + extra.reshape(m.block_size, n.block_size)
+        if form == "scaled_dot":
+            acc = acc + hl.dot_scaled(
+                plane[m, :],
+                scale[m, :],
+                "bf16",
+                w[:, n],
+                scale[n, :],
+                "bf16",
+            )
+        panels = acc.reshape(m.block_size, n.block_size // 16, 2, 8)
+        low, high = hl.split(panels.permute(0, 1, 3, 2))
+        columns = n.begin // 2 + hl.arange(n.block_size // 2)
+        result = (low + high).reshape(m.block_size, n.block_size // 2)
+        if form == "read_output":
+            result = result + previous[0, m, columns]
+        elif form == "broadcast_sum":
+            result = result + row_ids[m].sum()
+        out[m, columns] = result.to(out.dtype)
+    return out
+
+
+def test_compressed_split_guards_implicit_scalar_indices() -> None:
+    require_cute_codegen()
+    a = torch.empty((2, 32, 16), dtype=torch.bfloat16)
+    w = torch.empty((16, 32), dtype=torch.bfloat16)
+    out = torch.empty((32, 16), dtype=torch.bfloat16)
+    position = torch.tensor(0, dtype=torch.int32)
+    row_ids = torch.arange(32, dtype=torch.int32)
+    args = (a, w, position, row_ids, out)
+    scales = torch.full((32, 1), 127, dtype=torch.uint8)
+    config = helion.Config(block_sizes=[16, 16, 16])
+    with cute_epilogue.gb300_render_target():
+        bound = _compressed_indexed_gate._bind_isolated((*args, "direct", scales))
+        code = bound.to_code(config, output_origin_lines=False)
+        for form in ("read_output", "second_dot", "scaled_dot"):
+            unsafe = _compressed_indexed_gate._bind_isolated((*args, form, scales))
+            if form in ("second_dot", "scaled_dot"):
+                targets = {
+                    node.target
+                    for graph in unsafe.host_function.device_ir.graphs
+                    for node in graph.graph.nodes
+                }
+                second = (
+                    torch.ops.aten.bmm.dtype if form == "second_dot" else hl.dot_scaled
+                )
+                assert second in targets
+                assert torch.ops.aten.addmm.default in targets
+            with pytest.raises(exc.BackendUnsupported, match="consumed by split"):
+                unsafe.to_code(config, output_origin_lines=False)
+    (plan,) = (
+        plan
+        for plan in _alias_guards(code)
+        if plan.get("family") == "compressed tile split"
+    )
+    assert "position" in plan["tensor_names"] and plan["exact_dtypes"]
+    call_args = {
+        "a": a,
+        "w": w,
+        "out": out,
+        "row_ids": row_ids,
+        "position": out.view(torch.int32).flatten()[0],
+    }
+    ordered: list[object] = [None] * (1 + max(plan["tensor_idx"]))
+    for index, name in zip(plan["tensor_idx"], plan["tensor_names"], strict=True):
+        ordered[index] = call_args[name]
+    with pytest.raises(
+        exc.BackendUnsupported, match="compressed tile split.*storage overlaps"
+    ):
+        MmaDagAliasGuard(plan, tuple(ordered)).check(tuple(ordered))
+
+
+@pytest.mark.cuda
+def test_negative_source_row_of_a_compressed_gate_zero_fills_a_live_output() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires a Blackwell datacenter GPU")
+    # The row before a is backed and deliberately nonzero. Row zero of
+    # the output must receive the product of zero input elements.
+    a = torch.full((2, 33, 16), 4, dtype=torch.bfloat16, device=DEVICE)[:, 1:]
+    a[1, 1:].fill_(2)
+    w = torch.ones((16, 32), device=DEVICE, dtype=a.dtype)
+    out = a.new_full((32, 16), -17)
+    position = torch.tensor(1, device=DEVICE, dtype=torch.int32)
+    rows = torch.arange(32, device=DEVICE, dtype=torch.int32)
+    rows[0] = -1
+    scales = torch.full((32, 1), 127, device=DEVICE, dtype=torch.uint8)
+    args = (a, w, position, rows, out, "direct", scales)
+    compiled = _compressed_indexed_gate._bind_isolated(args).compile_config(
+        helion.Config(block_sizes=[16, 16, 16])
+    )
+    compiled(*args)
+    expected = torch.full_like(out, 64)
+    expected[0] = 0
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    # Tile-indexed loads broadcast a one-element row table to every lane.
+    # Select row 1 (value 2); row 0 of a is deliberately 4.
+    # Nonzero backed positions on both sides make a missing bound
+    # visible without an access outside the test allocation.
+    singleton = rows.new_ones(34)[1:2]
+    broadcast_args = (a, w, position, singleton[:1], out, "direct", scales)
+    broadcast = _compressed_indexed_gate._bind_isolated(broadcast_args).compile_config(
+        helion.Config(block_sizes=[16, 16, 16])
+    )
+    out.fill_(-17)
+    broadcast(*broadcast_args)
+    expected.fill_(64)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    # A tile attribute is an explicit scalar coordinate. The first M
+    # tile reads two ones, and tile 1 reads two out-of-range zeros.
+    # A shifted tile broadcasts the singleton unless the explicit mask
+    # suppresses that lane, matching the reference implementation.
+    a[1, 2].fill_(3)
+    for form in ("scalar_coordinates", "shifted_tile"):
+        coords = (a, w, position, singleton[:1], out, form, scales)
+        run = _compressed_indexed_gate._bind_isolated(coords).compile_config(
+            helion.Config(block_sizes=[16, 16, 16])
+        )
+        out.fill_(-17)
+        run(*coords)
+        if form == "scalar_coordinates":
+            expected[:16].fill_(96)
+            expected[16:].fill_(128)
+        else:
+            expected.fill_(64)
+            expected[1].fill_(96)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    aliased_index = out.view(torch.int32).flatten()[0]
+    with pytest.raises(
+        exc.BackendUnsupported, match="compressed tile split.*storage overlaps"
+    ):
+        compiled(a, w, aliased_index, rows, out, "direct", scales)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    # A broadcast contributes one per *active* row to a reduction.
+    # The final M tile has a single live lane.
+    out.fill_(-17)
+    partial = (
+        torch.zeros_like(a),
+        w,
+        position,
+        singleton,
+        out[:17],
+        "broadcast_sum",
+        scales,
+    )
+    reduced = _compressed_indexed_gate._bind_isolated(partial).compile_config(
+        helion.Config(block_sizes=[16, 16, 16])
+    )
+    reduced(*partial)
+    expected.fill_(-17)
+    expected[:16].fill_(16)
+    expected[16].fill_(1)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 # 4 cases, one per kind of value the lanes of a worklist do not compute: the
 # two coordinates they have no name for (a tile's origin, also behind an
 # instruction, and an output's own
@@ -1970,9 +2247,8 @@ def test_values_the_lanes_do_not_compute_are_no_program_of_a_worklist(
     arithmetic: no node of the value reads it), that joins two values side
     by side, which of them an output is depending on its column, or that
     reads an element of a tensor is therefore no program of a worklist.  The
-    kernel is what it was without the planner: no worklist in its default or
-    among its seeds, and the refusal of its split by the lowering that
-    default names."""
+    kernel keeps the generic default and has no worklist seeds. A valid
+    compressed split can use the checked shared-memory exchange."""
     bound = _bound("departing", form, 512, width)
     spec = bound.config_spec
     assert not spec.tcgen05.grouped_worklist_program
@@ -1984,11 +2260,11 @@ def test_values_the_lanes_do_not_compute_are_no_program_of_a_worklist(
     )
     if form == "tile_begin":
         require_cute_codegen()
-        with (
-            cute_epilogue.gb300_render_target(),
-            pytest.raises(exc.BackendUnsupported, match="consumed by split"),
-        ):
-            bound.to_code(default, output_origin_lines=False)
+        with cute_epilogue.gb300_render_target():
+            ordinary = bound.to_code(default, output_origin_lines=False)
+        assert (
+            "compressed tile split" in ordinary and wp.WORKLIST_PROGRAM not in ordinary
+        )
 
 
 # 2 cases, one per rule of a program's destination.
@@ -5901,6 +6177,7 @@ def _shared_weight_operands(*, transposed: bool) -> tuple[torch.Tensor, ...]:
 
 
 _SPLIT = "consumed by split"
+_COMPRESSED_SPLIT = "compressed tile split"
 _ASSERT = "requires a supported complete fragment root"
 _NOT_A_CANDIDATE = "is only supported for tcgen05-enabled CuTe matmul kernels"
 _BESIDE = "E-REGION: the kernel has an effect of its own beside the contraction's store"
@@ -5935,7 +6212,11 @@ _DISQUALIFIED: dict[
     tuple[Callable[[], tuple[helion.Kernel, tuple[object, ...]]], str, str | None],
 ] = {
     # A kernel another lowering compiles keeps that lowering.
-    "no split": (lambda: (wp.pointwise, wp.operands()), "no other lowering", None),
+    "no split": (
+        lambda: (wp.pointwise, wp.operands()),
+        "requires hl.split of a view",
+        None,
+    ),
     # A statement with an effect beside the gate, one of each kind.
     "a store beside": (lambda: _beside_bind("store"), _BESIDE, _SPLIT),
     "a print beside": (lambda: _beside_bind("print"), _BESIDE, _SPLIT),
@@ -5947,43 +6228,43 @@ _DISQUALIFIED: dict[
     "rows that are not whole tiles": (
         lambda: _gate_bind(*_bind_operands("rows")),
         _TILES,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "no 128-column tile": (
         lambda: _gate_bind(*_bind_operands("columns")),
         _TILES,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "K that is not whole tiles": (
         lambda: _gate_bind(*_bind_operands("reduction")),
         _TILES,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "rows of A apart": (
         lambda: _gate_bind(*_bind_operands("row_stride")),
         _COMPACT,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "A off a 16-byte base": (
         lambda: _gate_bind(*_bind_operands("base")),
         _COMPACT,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "rows of the weights apart": (
         lambda: _gate_bind(*_bind_operands("weight_stride")),
         _COMPACT,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "weights off a 16-byte base": (
         lambda: _gate_bind(*_bind_operands("weight_base")),
         _COMPACT,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # The kernel's row indices and its shapes.
     "64-bit row indices over a 32-bit layout": (
         _narrow_layout_bind,
         "E-LIMIT: a worklist's program is planned for a kernel whose row indices",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "dynamic shapes": (
         lambda: _gate_bind(backend="cute", static_shapes=False, fast_math=False),
@@ -6019,7 +6300,7 @@ _DISQUALIFIED: dict[
     "operands 64 columns apart": (
         lambda: (wp.far_pairs, wp.operands(n=512, width=256)),
         "reads accumulator elements that two lanes hold",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # Operands four columns apart are an M,N lane's alone, and this
     # destination's padding leaves that lane the one column tile of 224
@@ -6029,7 +6310,7 @@ _DISQUALIFIED: dict[
     "operands only an M,N lane of 224 columns holds, weights stored along N": (
         lambda: _padded_pairs_bind("along_n"),
         "which has no seed on a column tile that is no whole 128-byte swizzle unit",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # The heuristic prices its M,N seeds against a CTA's shared memory, and
     # the layout of 12,288 groups leaves no M,N tile two operand stages: no
@@ -6038,7 +6319,7 @@ _DISQUALIFIED: dict[
     "operands only an M,N lane holds, the layout of 12,288 groups": (
         lambda: (wp.near_pairs, wp.operands(experts=12288, width=256)),
         "which has no seed where two operand stages of a tile and the layout of",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # The N,M seeds are priced as well, the device tiles of one operand stage
     # last: at 12,288 groups the gate, which lanes of both orientations hold,
@@ -6050,7 +6331,7 @@ _DISQUALIFIED: dict[
             "in tiles without a seed: the N,M orientation has no seed where one "
             "operand stage of a tile and the layout of"
         ),
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # The heuristic adds its M,N seeds for a bind whose tensors are all proven
     # to lie within the reach of its row indices, and 1,024 rows that are
@@ -6064,7 +6345,7 @@ _DISQUALIFIED: dict[
             ),
         ),
         "which has no seed where a tensor of the kernel is not proven to lie",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # ... and its device tiles are priced there as at any bind: where none
     # has a stage left, a program that an N,M lane holds has no seed either
@@ -6082,7 +6363,7 @@ _DISQUALIFIED: dict[
             "in tiles without a seed: the N,M orientation has no seed where one "
             "operand stage of a tile and the layout of"
         ),
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # A program that stores into rows of a flat buffer keeps a table of the
     # groups' first rows beside the stages, and is priced with it: no seed
@@ -6091,7 +6372,7 @@ _DISQUALIFIED: dict[
     "operands only an M,N lane holds, in rows of a flat buffer, 8,192 groups": (
         lambda: (wp.near_pairs_window, _window_pairs_operands(8192)),
         "which has no seed where two operand stages of a tile and the layout of",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # ... and so is a program that lanes of both orientations hold: its N,M
     # seeds are priced beside the table too, and the last goes at 7,370.
@@ -6119,27 +6400,27 @@ _DISQUALIFIED: dict[
     "operands only an M,N lane holds, one weight for every group": (
         lambda: (wp.shared_pairs, _shared_weight_operands(transposed=False)),
         _COMPACT,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "operands only an M,N lane holds, one weight for every group, along N": (
         lambda: (wp.shared_pairs, _shared_weight_operands(transposed=True)),
         _COMPACT,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a tile's begin in the value": (
         lambda: _departing_bind("tile_begin"),
         "E-LIMIT: a tile coordinate in the value of a grouped worklist's program",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a tile's end in the value": (
         lambda: _departing_bind("tile_end"),
         _BEGINS,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a tile's number in the value": (
         lambda: _departing_bind("tile_id"),
         _BEGINS,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a join by the output's column": (
         lambda: _departing_bind("joined", 512),
@@ -6155,28 +6436,28 @@ _DISQUALIFIED: dict[
     "columns from a tile's end": (
         lambda: _departing_bind("columns_end"),
         _BEGINS,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "columns from a tile's number": (
         lambda: _departing_bind("columns_id"),
         _BEGINS,
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "columns in 8-bit integers": (
         lambda: _departing_bind("columns_narrow"),
         "a value in [0, 255], outside its dtype int8",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # A destination the lanes do not store into.
     "a destination of another type": (
         lambda: _destination_bind(torch.float16, 1024),
         "E-STORE: a store of the program writes torch.float16",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a destination of other rows": (
         lambda: _destination_bind(torch.bfloat16, 2048),
         "E-STORE: a destination of the program does not have the rows of the worklist",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a destination of more columns than Int32 counts": (
         _wide_destination_bind,
@@ -6244,7 +6525,7 @@ _DISQUALIFIED: dict[
     "a layout inside the gate's output": (
         _written_layout_bind,
         "E-ALIAS: the worklist's layout is not proved disjoint",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a layout whose first entry ends a window's buffer": (
         lambda: (wp.gated_saved_window, _window_args("written_layout")),
@@ -6269,12 +6550,12 @@ _DISQUALIFIED: dict[
     "a destination inside the weights": (
         lambda: _operand_destination_bind("weight"),
         _IN_OPERAND + "weights",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a destination behind the packed rows in their allocation": (
         lambda: _operand_destination_bind("a"),
         _IN_OPERAND + "packed rows",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     "a window's buffer in one allocation with the packed rows": (
         lambda: (wp.gated_saved_window, _window_args("rows_behind")),
@@ -6288,7 +6569,7 @@ _DISQUALIFIED: dict[
     "a destination inside weights stored along N, an M,N lane's operands": (
         _pairs_in_weights_bind,
         _IN_OPERAND + "weights",
-        _SPLIT,
+        _COMPRESSED_SPLIT,
     ),
     # A tensor of the lanes whose strides a launch chooses: the one a host
     # ``if`` selects among tensors of other layouts.  (The planner reads the
@@ -6329,8 +6610,8 @@ def test_disqualified_bind_gets_neither_the_program_nor_its_keys(
 ) -> None:
     """A bind with a fact that disqualifies a worklist's program is what it
     is without the planner: no tcgen05 candidate, none of the admissions in
-    its default or its seeds, and its default refused, or compiled, as that
-    kernel's lowering always did.  The explicit config of every admission is
+    its default or its seeds. An eligible ordinary default exchanges the
+    split at its own tile.  The explicit config of every admission is
     refused where it is normalized, and the refusal names the fact."""
     require_cute_codegen()
     make, fact, kept = _DISQUALIFIED[name]
@@ -6352,6 +6633,11 @@ def test_disqualified_bind_gets_neither_the_program_nor_its_keys(
         for admission in _ADMISSIONS:
             with pytest.raises(exc.InvalidConfig, match=re.escape(fact)):
                 spec.normalized_config(_admission(admission))
+        if kept == _COMPRESSED_SPLIT:
+            source = bound.to_code(default, output_origin_lines=False)
+            assert "split_smem" in source and _COMPRESSED_SPLIT in source
+            assert wp.WORKLIST_PROGRAM not in source
+            return
         if kept is None:
             assert "tcgen05" not in bound.to_code(default, output_origin_lines=False)
             return

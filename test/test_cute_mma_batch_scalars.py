@@ -22,8 +22,8 @@ A stored value that reads one entry of a table at a scalar of a tile,
 ``(acc * scale[batch.end]).to(out.dtype)``, ends the bind with an error of
 its own, and a load at an integer that is no scalar of a tile,
 ``scale[batch.begin + 1]``, leaves its kernel a candidate that is refused
-under each config: the fragment epilogue takes either load from a kernel
-that no other lowering compiles alone, and the kernels here are none.
+under each config: the fragment epilogue requires a qualifying split-panel
+program for these loads, and the kernels here have none.
 
 The rows named ``_pin`` hold what KNOWN_GAPS.md records for these kernels:
 a contraction under a device branch
@@ -986,8 +986,8 @@ def test_a_load_of_one_entry_at_a_tiles_scalar_ends_the_bind_pin(case: str) -> N
     that reads one entry of a table at a scalar of the batch tile,
     ``(acc * scale[batch.end]).to(out.dtype)``, at the tile's begin as at
     its end.  The fragment epilogue takes such a load at the tile's begin
-    from a kernel that no other lowering compiles alone, and at the tile's
-    end from none; this kernel is no such kernel: the bind ends in
+    from a qualifying split-panel program and declines it at the tile's
+    end. This kernel has no such program: the bind ends in
     ``BackendUnsupported`` with the load's own text, where ``main`` ends it
     in an IndexError, on a target with tcgen05 as on one without tensor
     cores."""
@@ -1009,7 +1009,7 @@ def test_a_load_at_no_scalar_of_a_tile_is_refused_by_the_plan_pin() -> None:
     that is no tile and no scalar of one.  The kernel is a candidate of the
     tcgen05 search, as on ``main``, where rendering its default config ends
     in ``list index out of range``.  Here the fragment epilogue takes such a
-    load from a kernel that no other lowering compiles alone: this kernel
+    load from a qualifying split-panel program: this kernel
     stays the candidate it is, and its default config and a flat config of
     a pipeline's tile are refused with the plan's text."""
     require_cute_codegen()

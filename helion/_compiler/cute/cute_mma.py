@@ -1564,6 +1564,7 @@ def grouped_sink_alias_plan(
     output: torch.Tensor,
     *,
     worklist_layout: torch.Tensor | None = None,
+    additional_reads: Sequence[torch.Tensor] = (),
 ) -> dict[str, object]:
     """The wrapper plan of the launcher's alias guard (``MmaDagAliasGuard``)
     for a grouped schedule into an output that is not proved fresh
@@ -1608,6 +1609,8 @@ def grouped_sink_alias_plan(
         for read in _grouped_worklist_load_bases(cg)
         if read is not None
     }
+    for read in additional_reads:
+        reads[df.tensor_arg(read).name] = read
     df.placeholder_args.update((*reads, output_name))
     guarded = (*reads.items(), (output_name, output))
     unnamed = None if worklist_layout is None else df.tensor_arg(worklist_layout).name
@@ -6108,7 +6111,7 @@ def _row_view_worklist_store(
         )
         or not _grouped_worklist_owns_every_write(graph_view, proof)
         or not _row_view_destination_proven(env, store)
-        # (a program has no generic lowering to keep, and is not asked)
+        # (program admission follows the stored order's worklist tiles)
         or (store.program is None and not _row_view_tensors_on_one_device(env))
     ):
         return None
@@ -6209,10 +6212,9 @@ def _row_view_bind_is_seeded(
 
     A worklist of placed rows starts from M,N tiles, which its own proof
     prices (``_placed_rows_bind_is_seeded``).  A program is not priced
-    here: the planner takes one only from a kernel that no other lowering
-    compiles (``_ordinary_epilogue_decline``), so its bind has no generic
-    lowering to keep, and its worklist is what the program of the stored
-    order has on the same bind, at any number of groups: the same seeds,
+    here: for a qualifying paired-panel epilogue (``_ordinary_epilogue_decline``), the worklist
+    follows the stored order on the same bind at any number of groups:
+    the same seeds,
     and the default that is promoted from the first of them.
 
     The heuristic seeds the two Blackwell datacenter capabilities alone
@@ -6228,10 +6230,9 @@ def _row_view_bind_is_seeded(
     bind is created, not a launch that would be refused: past the bound
     some worklist tile of the bind's search is refused at its launch, and
     a larger tile, the default's among them, can still be within the
-    count.  The bind that is excluded keeps its generic lowering.  So the
-    bound is not asked of a program, which has no generic lowering to
-    keep: its kernel stays the candidate that the program of the stored
-    order is, and a launch of more clusters than the count is refused by
+    count. An excluded bind keeps its generic lowering. Program binds use
+    the same worklist candidates as the stored order. A launch of more
+    clusters than the count is refused by
     the launcher, as that kernel's is.  (The tensors' devices are asked
     of a plain store too: ``_row_view_tensors_on_one_device``.)
     """
@@ -6302,9 +6303,8 @@ def _row_view_tensors_on_one_device(env: CompileEnvironment) -> bool:
       served by it: that call runs the generic lowering, with the result
       it had without the view, and not the worklist.
 
-    A program is not asked: its bind has no generic lowering, so an
-    excluded bind would leave the later one-device calls without any.  It
-    stays the candidate that the stored order's program is, in both
+    Program admission uses the stored order's native worklist rule
+    on both devices. Its kernel stays the same native candidate in both
     orders (a call with a tensor on another device is refused at its
     launch, and the next one-device call runs)."""
     devices = {tensor.device for tensor in env.input_sources}
@@ -7078,8 +7078,9 @@ def _index_reach_limit(env: CompileEnvironment) -> int | None:
     tensor that the generic lowering addresses under the kernel's row
     indices, or None under 64-bit ones, which reach every element.
 
-    The generic lowering addresses an element by products of an index and a
-    stride in the row indices' type (``_cute_scalar_pointer_expr``), and the
+    Except for a guarded compressed-split exchange, which widens the
+    physical strides to Int64, the ordinary scalar lowering addresses an
+    element by products in the row indices' type (``_cute_scalar_pointer_expr``), and the
     index type is chosen from the elements each argument has
     (``_resolve_index_widths``): not from how far apart they lie (a view of
     few elements in a large storage is addressed outside it), and not from a
@@ -12310,10 +12311,8 @@ def _ordinary_epilogue_decline(
     The forms of ``fragment_epilogue._ordinary_forms`` were admitted into
     kernels that existed before the planner took them.  A config of such a
     kernel, saved or written then, must mean what it meant, so the planner
-    takes a program in these forms only from a kernel that no other
-    lowering compiles: one whose program (``owned``) splits, with
-    ``hl.split``, a view that the generic lowering refuses under every
-    config (``cute_reshape.thread_moving_split``: the gate of interleaved
+    keeps its historical admission: a program in these forms must split
+    a view of three or more factors with ``hl.split`` (``cute_reshape.thread_moving_split``: the gate of interleaved
     panels, ``value.reshape(m, n // 16, 2, 8)``), and stands under no ``if``
     that a config decides (``_config_picks_the_side``): a branch on block
     sizes leaves the program out under some configs, and the generic
@@ -12321,8 +12320,8 @@ def _ordinary_epilogue_decline(
     it had in full, with its default config, its seeds and the meaning of
     each of its configs.
 
-    A kernel with such a split is not planned either, and stays the kernel
-    the generic lowering refuses:
+    An ordinary scalar config can exchange two compressed halves when
+    its layout and single store have a proof. Native planning still declines:
 
     * with several contractions, where the plan, which needs the kernel's
       only one, could not own the region under any config, and candidacy
@@ -12344,19 +12343,15 @@ def _ordinary_epilogue_decline(
     if not any(thread_moving_split(node) is not None for node in owned):
         return Tcgen05EpilogueDecline(
             "E-LIMIT",
-            "a program in these source forms is planned only for a kernel that "
-            "no other lowering compiles (one that splits, with hl.split, a view "
-            "which turns a dimension of the accumulator's tile into three or "
-            f"more); {stays}",
+            "a program in these source forms requires hl.split of a view that "
+            f"factors a dimension of the accumulator's tile into three or more; {stays}",
         )
     for branch in _ifs_over(graphs, [*stores, *owned]):
         if _config_picks_the_side(branch):
             return _UnsupportedFragment(
                 "E-LIMIT",
-                "a program in these source forms is planned only for a kernel "
-                "that no other lowering compiles, and a config decides this "
-                "`if` over the program (the generic lowering compiles the "
-                f"kernel where the config leaves the program out); {stays}",
+                "a config decides this `if` over the program (the generic lowering "
+                f"can compile the kernel where the config leaves the program out); {stays}",
                 branch,
             ).decline()
     contractions = sum(
@@ -13515,9 +13510,8 @@ def _rank3_rhs_program_store_info(
     """The store of a worklist whose value is a program of the accumulator.
 
     A worklist runs a program under the rule of the planner's later source
-    forms (``_ordinary_epilogue_decline``): only for a kernel that no other
-    lowering compiles, one whose program splits a view of the accumulator's
-    tiles which the generic lowering refuses under every config
+    forms (``_ordinary_epilogue_decline``): the program splits a factored
+    view of the accumulator's tiles
     (``cute_reshape.thread_moving_split``: the gate of interleaved panels,
     ``h.reshape(m, n // 16, 2, 8)`` read through ``hl.split``), with one
     contraction, no effect of its own beside the program's stores
@@ -13540,9 +13534,8 @@ def _rank3_rhs_program_store_info(
     which a lane holds a program has to be a tile the heuristic seeds
     (``_worklist_program_unseeded``), and on such weights it seeds the M,N
     tiles of whole swizzle units alone: a program that only an M,N lane of
-    another width holds is no program of such a bind.  It is then what it
-    was before the planner, a kernel the generic lowering refuses.  The
-    refusal here is the kernel's recorded decline.
+    another width holds is no native worklist program of such a bind.
+    The worklist admission records the planner's decline.
 
     Static shapes, because the lanes address their tensors at the sizes and
     strides the binding traced, and a binding of a kernel without them

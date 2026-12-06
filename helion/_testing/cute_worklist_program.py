@@ -5,8 +5,8 @@ rank-three weight, rows ``offsets[g] + m`` of the group, the rounded
 accumulator stored at them (``plain_fresh`` into an output the kernel
 allocates).  ``gated`` stores the gate of paired columns of
 that accumulator instead (``cute_epilogue.gate``): it splits the tile's
-columns into panels of two packets of eight, which no other lowering
-compiles, so the worklist's lanes run it.  ``plain`` followed by
+columns into panels of two packets of eight. The worklist's lanes run the
+gate; eligible scalar tiles exchange the pair through shared memory.  ``plain`` followed by
 ``cute_epilogue.gate_rows`` is ``gated`` as two kernels, ``gated_fresh``
 is ``gated`` into an output of its own and ``gated_selected`` into the one
 of two tensors that a host ``if`` selects.  Their ``"quartered"`` gate divides
@@ -775,8 +775,7 @@ def far_pairs(
 ) -> torch.Tensor:
     """The gate of ``gated`` over the two halves of each 128-column tile:
     operands 64 columns apart, which no lane of the epilogue holds together.
-    (Its panels are split as ``gated``'s are, so no other lowering compiles
-    it either.)"""
+    Its panels are split as in ``gated``."""
     experts, width, reduction = weight.shape
     bm = hl.register_block_size(256)
     bn = hl.register_block_size(128)

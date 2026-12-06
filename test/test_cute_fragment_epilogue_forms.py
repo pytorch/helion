@@ -1145,8 +1145,8 @@ def _rebound(branch: str, program: str) -> BoundKernel:
 def test_later_form_under_an_if_of_the_device_is_declined(branch: str) -> None:
     # The region check passes (the branch hands on the new accumulator, no
     # program value), and so do the planner's other questions.  The kernel
-    # stays the one the generic lowering refuses: a persistent tcgen05
-    # schedule under such a branch ends in the role partitioner's error.
+    # declines the scalar exchange under a device branch. A persistent
+    # tcgen05 schedule here also lacks a role-partitioning proof.
     bound = _rebound(branch, "gate")
     state = bound.config_spec.tcgen05
     assert not state.search_enabled
@@ -1182,7 +1182,7 @@ def test_later_form_under_an_if_on_a_block_size_keeps_its_lowering() -> None:
     code = bound.to_code(default)
     assert "tcgen05" not in code
     assert ".store(" not in code
-    with pytest.raises(exc.InvalidConfig, match="E-LIMIT: a program in these"):
+    with pytest.raises(exc.InvalidConfig, match="E-LIMIT: a config decides this"):
         bound.to_code(cute_epilogue.dense_config())
 
 

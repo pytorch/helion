@@ -3059,7 +3059,9 @@ class CuteBackend(Backend):
         plan_fixed_token_rank1_recurrence(graphs, tile_strategy)
         if device_function.cute_state.root_plans.fixed_token_rank1_plan is not None:
             return
-        annotate_view_subtiles(graphs, config)
+        device_function.cute_state.split_store_owners = annotate_view_subtiles(
+            graphs, config, generic=config.get("tcgen05_grouped_mode") is None
+        )
         annotate_literal_dims(graphs, config)
         plan_execution(graphs, tile_strategy)
 

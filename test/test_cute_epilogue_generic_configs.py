@@ -1,13 +1,12 @@
-"""The planner's later source forms are for kernels no other lowering compiles.
-
+"""Generic configs retain their existing kernels under the epilogue planner.
 The thread-local epilogue planner admitted its ordinary source forms (a row
 mask, ``hl.arange`` columns, scalar operands and side-load indices, a carrier
 of the accumulator) after kernels in those forms existed.  Some of them
 compiled through the generic CuTe lowering, with configs written and saved
-for it, so the planner takes a program in these forms only from a kernel
-which that lowering refuses under every config: one whose program splits a
-view that turns a dimension of the accumulator's tile into three
-(``cute_reshape.thread_moving_split``, the gate of interleaved panels).
+for it. The planner restricts these forms to a program that splits a view
+of a factored accumulator axis, such as the gate of interleaved panels.
+The generic emitter can also run a checked exchange for a static compressed
+output where the configuration satisfies its layout and memory requirements.
 Every other kernel is what it was: no tcgen05 candidate, with the default
 config, the seeds and the code it had.  A kernel with such a split is not
 planned either beside a second contraction, or with a statement of its own
@@ -159,7 +158,7 @@ def _same_search_start(bound: BoundKernel, before: BoundKernel) -> helion.Config
 
 
 def _thread_moving_splits(bound: BoundKernel) -> set[Node]:
-    """The splits of the kernel that no config's generic lowering survives."""
+    """The thread-moving splits considered by the fragment epilogue planner."""
     with bound.env, bound.host_function:
         found = {
             cute_reshape.thread_moving_split(node)
@@ -212,15 +211,30 @@ def test_kernel_with_the_split_is_planned(name: str) -> None:
     )
     (split,) = _thread_moving_splits(bound)
     assert split.target is view_ops.split
-    # No other lowering compiles the kernel: without the planner, the generic
-    # lowering refuses the split under its default config and under every
-    # tile, which is why no config of it could have been saved.
     before = _before_the_forms(kernel, args)
     spec = before.config_spec
-    tiles = [helion.Config(block_sizes=list(sizes)) for sizes in GENERIC_TILES]
-    for config in (spec.default_config(), *spec.compiler_seed_configs[:8], *tiles):
-        with pytest.raises(exc.BackendUnsupported, match=MOVES):
+    ordinary = before.to_code(spec.default_config(), output_origin_lines=False)
+    assert "compressed tile split" in ordinary and "split_smem" in ordinary
+    # The old generic configurations remain tested: a collective seed cannot
+    # own this epilogue and a tile narrower than the panel cannot split it.
+    for config in spec.compiler_seed_configs[:8]:
+        with pytest.raises(exc.BackendUnsupported, match="unclassified effects"):
             before.to_code(config)
+    for sizes in GENERIC_TILES:
+        config = helion.Config(block_sizes=list(sizes))
+        if sizes[1] < 16:
+            with pytest.raises(exc.BackendUnsupported, match=MOVES):
+                before.to_code(config)
+        elif sizes[:2] == [128, 128]:
+            reason = (
+                "bytes of shared memory"
+                if name == "dist_fresh"
+                else "different iteration"
+            )
+            with pytest.raises(exc.BackendUnsupported, match=reason):
+                before.to_code(config)
+        else:
+            assert "split_smem" in before.to_code(config)
 
 
 def _later_forms(kernel: Kernel[torch.Tensor], args: tuple[object, ...]) -> object:

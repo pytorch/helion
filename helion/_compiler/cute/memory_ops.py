@@ -3949,6 +3949,26 @@ class _TopkStoreLanes:
         return mask
 
 
+def _compressed_split_bounds(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    indices: list[str],
+    mask: str | None,
+) -> str | None:
+    if not state.device_function.cute_state.split_store_owners:
+        return mask
+    if len(indices) != tensor.ndim or "None" in indices:
+        raise exc.BackendUnsupported(
+            "cute",
+            "compressed split requires scalar coordinates for every indexed tensor",
+        )
+    terms = [mask] if mask is not None else []
+    for dim, index in enumerate(indices):
+        size = _cute_tensor_dim_size_expr(state, tensor, dim)
+        terms.append(f"(0 <= ({index}) and ({index}) < {size})")
+    return " and ".join(f"({term})" for term in terms) or None
+
+
 def _load_access_site(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -3992,6 +4012,7 @@ def _load_access_site(
     mask_expr = _cute_resolved_load_mask(
         state, tensor, subscript, index_exprs, extra_mask, proven_index_bounds
     )
+    mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
     return AccessSite(tensor_name, index_exprs, regions, mask_expr)
 
 
@@ -4055,6 +4076,7 @@ def _store_access_site(
     mask_expr = _cute_combined_mask(
         state, mask_subscript, extra_mask, tensor=tensor, for_store=True
     )
+    mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
     site = AccessSite(tensor_name, index_exprs, regions, mask_expr)
     return site, value_readdressed, topk
 
@@ -4087,6 +4109,51 @@ def _(state: CodegenState) -> ast.AST:
     assert isinstance(ast_subscript, (list, tuple))
     raw_value = state.ast_args[2]
     extra_mask = state.ast_args[3]
+    if (
+        state.fx_node is not None
+        and (
+            owner := state.device_function.cute_state.split_store_owners.get(
+                state.fx_node
+            )
+        )
+        is not None
+    ):
+        from .cute_mma import _add_alias_plan
+        from .cute_mma import _host_tensor_loads_and_stores
+        from .cute_mma import grouped_sink_alias_plan
+        from .cute_reshape import _get_block_local_coord
+        from .state import cute_codegen_state
+
+        assert isinstance(tensor, torch.Tensor)
+        reads, _stores = _host_tensor_loads_and_stores(state.codegen)
+        alias = grouped_sink_alias_plan(
+            state.codegen,
+            state.device_function,
+            tensor,
+            additional_reads=[read for _, read in reads],
+        )
+        alias["family"] = "compressed tile split"
+        alias["exact_dtypes"] = True
+        alias["compiled_strides"] = {
+            state.device_function.tensor_arg(arg).name: [
+                int(stride) for stride in arg.stride()
+            ]
+            for arg in (tensor, *(read for _, read in reads))
+        }
+        _add_alias_plan(cute_codegen_state(state.codegen).wrapper_plans, alias)
+        coord = _get_block_local_coord(state.codegen, owner)
+        if coord is None:
+            raise exc.BackendUnsupported(
+                "cute", "compressed split store without a lane owner"
+            )
+        unique = expr_from_string(f"({coord}) % cutlass.Int32(2) == cutlass.Int32(0)")
+        extra_mask = (
+            expr_from_string(
+                "({original}) and ({unique})", original=extra_mask, unique=unique
+            )
+            if isinstance(extra_mask, ast.AST)
+            else unique
+        )
     if (
         state.device_function.cute_state.tcgen05_fragment_epilogue_plan_for_store(
             state.fx_node
@@ -7750,6 +7817,10 @@ def _cute_flat_gather_sink_pointer(
     from .flat_gather_lane import row_is_multiple_of
 
     env = CompileEnvironment.current()
+    if state.device_function.cute_state.split_store_owners:
+        # Keep the complete logical sum and the 64-bit physical stride
+        # product as emitted by the scalar pointer builder.
+        return None
     if state.device_function.config.config.get("cute_vloop_sink") is not True:
         # Only the sink consumes this pointer form; the lane-loop passes that
         # run without it (barrier placement, lane confinement) know the
@@ -8721,12 +8792,20 @@ def _(state: CodegenState) -> object:
         state, tensor, subscript, extra_mask
     )
     if packed_affine_lhs is not None:
+        if state.device_function.cute_state.split_store_owners:
+            raise exc.BackendUnsupported(
+                "cute", "compressed split requires a scalar affine LHS load"
+            )
         return packed_affine_lhs
 
     packed_rhs_load = _maybe_codegen_cute_packed_rhs_load(
         state, tensor, subscript, extra_mask
     )
     if packed_rhs_load is not None:
+        if state.device_function.cute_state.split_store_owners:
+            raise exc.BackendUnsupported(
+                "cute", "compressed split requires a scalar RHS load"
+            )
         return packed_rhs_load
 
     if _is_cute_affine_range_load_for_store(state, subscript, ast_subscript):
