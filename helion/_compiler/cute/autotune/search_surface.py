@@ -3602,8 +3602,8 @@ def open_pointer_packets(config_spec: ConfigSpec, config: dict[str, object]) -> 
     transaction whatever it chose.  The knob picks no layout of its own: the
     lanes, their threads and their tiles are the config's, and a packet is
     taken only where its address checks pass at run time.  Only decoded
-    configs are touched: a config given to ``normalize`` (a saved or pinned
-    one) keeps what it names, so it renders the code it was tuned with."""
+    configs acquire the knob. Normalizing an existing config preserves its
+    generated code; a true knob with no remaining lanes is redundant."""
     if config_spec.cute_pointer_packet_sites and has_vector_lanes(config):
         config[CUTE_POINTER_PACKETS_KEY] = True
 
@@ -3650,30 +3650,26 @@ def open_asm_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None
     widths it chose.  The
     lanes are read as ``open_pointer_packets`` reads them
     (``has_vector_lanes``: the widths in any spelling ``normalize`` takes),
-    and as there only decoded configs are touched: a config given to
-    ``normalize`` (a saved or pinned one) keeps what it names."""
+    and only decoded configs acquire the knob. Normalizing a saved or
+    pinned config preserves the generated code. An enabled knob left with
+    scalar lanes is redundant (``settle_packet_knobs``)."""
     if config_spec.cute_asm_packet_sites and has_vector_lanes(config):
         config[CUTE_ASM_PACKETS_KEY] = True
 
 
-def settle_asm_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
-    """Drop a ``cute_asm_packets`` that is on from a config that ends up
-    without vector lanes, in a kernel whose decoded configs take the knob
-    (``cute_asm_packet_sites``).
+def settle_packet_knobs(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Drop enabled packet knobs on eligible kernels left without vector lanes.
 
-    ``open_asm_packets`` reads the widths a config was decoded with, and
-    ``normalize`` can take the last of them away afterwards (a register-run
-    axis on one thread: ``_normalize_cute_register_runs``).  The knob moves
-    nothing without a lane loop of several elements, so the config that
-    turns it on there is the config that does not, and decoding a config's
-    own flat form gives the config back.  Runs behind every step of
-    ``normalize`` that settles the widths."""
-    if (
-        config_spec.cute_asm_packet_sites
-        and config.get(CUTE_ASM_PACKETS_KEY) is True
-        and not has_vector_lanes(config)
+    A one-thread register run can remove a width that was present at decode.
+    On a kernel whose decoded configs take the knob, the resulting scalar
+    config must equal the one obtained by decoding its own flat layout.
+    """
+    for sites, key in (
+        (config_spec.cute_asm_packet_sites, CUTE_ASM_PACKETS_KEY),
+        (config_spec.cute_pointer_packet_sites, CUTE_POINTER_PACKETS_KEY),
     ):
-        del config[CUTE_ASM_PACKETS_KEY]
+        if sites and config.get(key) is True and not has_vector_lanes(config):
+            del config[key]
 
 
 def reopen_asm_packets(
@@ -8972,7 +8968,7 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         normalize_after_defaults(config_spec, config, fix_invalid=fix_invalid)
-        settle_asm_packets(config_spec, config)
+        settle_packet_knobs(config_spec, config)
 
     def normalize_recurrence_families(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
