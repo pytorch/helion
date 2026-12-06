@@ -6117,3 +6117,25 @@ these labelled lines.
   `g - s1 / n` as `(g - p) - sum(g - p) / n`, which is 0 here in any
   rounding.
 - Pinned by: none.
+
+## unrolled-sequence-index-types-a-library-call-with-an-unselected-mapping
+
+- Area: shared type inference on all backends for a device library call
+  with a keyword mapping selected by an index from `hl.static_range`.
+- What is wrong: `options = ({"unused_keyword": 1}, {}, {})` followed by
+  `torch.sum(x[t], **options[i])` in `for i in hl.static_range(1, 3)`
+  receives an empty mapping on both iterations. The type pass instead
+  models `options[i]` using the first mapping and raises
+  `TorchOpTracingError` for an unexpected keyword before the device walk.
+  On a CPU, binding the reproducer under Triton and CuTe reports that error.
+- Since: reproduced on main at `64b6f8405` before checked keyword expansion.
+- Why deferred: registered language APIs have a signature that can
+  exclude impossible names from a representative call. Arbitrary library
+  calls can dispatch on their argument types and keyword values. Dropping
+  representative keywords from those calls can infer a different output
+  shape (for example a reduction's `dim` or `keepdim`). Correcting this
+  requires typing the selected iterations or modelling their alternative
+  configurations instead of executing a single representative call. This
+  would change compile-time specialization and shapes of working kernels.
+- Pinned by: `test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop`
+  in `test/test_cartesian_grid_codegen.py` (expected failure).

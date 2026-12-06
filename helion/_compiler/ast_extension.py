@@ -20,6 +20,7 @@ from .source_location import UnknownLocation
 from .source_location import current_location
 
 if TYPE_CHECKING:
+    from collections.abc import Container
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
@@ -35,6 +36,14 @@ if TYPE_CHECKING:
 
 
 tls: _TLS = typing.cast("_TLS", threading.local())
+
+
+def checked_call_keyword(name: object, earlier: Container[str]) -> str:
+    if not isinstance(name, str):
+        raise exc.TypeInferenceError("keywords must be strings")
+    if name in earlier:
+        raise exc.TypeInferenceError(f"multiple values for keyword argument {name!r}")
+    return name
 
 
 class LoopType(enum.Enum):
