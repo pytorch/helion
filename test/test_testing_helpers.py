@@ -286,6 +286,29 @@ def test_cpu_render_target_constructs_cache_without_host_cuda_runtime(monkeypatc
     assert torch.version.cuda is None and torch.version.hip is None
 
 
+@pytest.mark.parametrize("mock_cuda", [True, False])
+@pytest.mark.parametrize("host_cached", [False, True])
+def test_cpu_render_target_leaves_the_launch_option_cache_alone(
+    mock_cuda: bool, host_cached: bool
+) -> None:
+    # Under the B200 model the probe answers for CUDA, whether or not the
+    # host's options are cached already; a later kernel on the host (a ROCm
+    # one, say) must still get the host's options.
+    probe = _compat._supported_launch_options
+    host = probe.__wrapped__()
+    probe.cache_clear()
+    try:
+        if host_cached:
+            _compat.supported_launch_options()
+        with cpu_render_target(mock_cuda=mock_cuda):
+            assert torch.version.hip is None
+            assert _compat.supported_launch_options() == probe.__wrapped__()
+        assert probe.cache_info().currsize == int(host_cached)
+        assert _compat.supported_launch_options() == host
+    finally:
+        probe.cache_clear()
+
+
 def test_patch_target_runtime_versions_restore_nested_models(monkeypatch):
     monkeypatch.setattr(torch.version, "cuda", "host-cuda")
     monkeypatch.setattr(torch.version, "hip", "host-hip")
