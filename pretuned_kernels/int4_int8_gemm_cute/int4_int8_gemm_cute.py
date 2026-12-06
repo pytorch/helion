@@ -22,7 +22,10 @@ time in registers, the ring's slots released through per-slot mbarriers.  At
 ``gs = 128`` the sub-group loop is one trip, and Helion's default config is that
 program too (untuned); the ``gs = 32`` and ``64`` branches (sub-group loops over
 offset ranges) are not matched by it and run Helion's default lowering, slowly.
-The tuned configs and the benchmark sweep cover ``gs = 256``.
+The tuned configs and the benchmark sweep cover ``gs = 256``.  The kernel takes
+a weight of at least one row: the register-MMA program matches no axis of
+extent 0.  ``int4_int8_gemm_cute_dynamic`` (M a runtime size) returns an empty
+output for an empty weight or an empty activation (M = 0).
 
 Benchmarked against the same kernel source on Helion's Triton backend (the
 fixed config ``block_sizes=[64, 128]``, 4 warps, 3 stages) and against a BF16
@@ -33,18 +36,26 @@ once per shape, outside the timed region).
 from __future__ import annotations
 
 import functools
+import json
+import math
 import os
+from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
+from typing import TypeVar
 
 import torch
 import torch.nn.functional as F
 
 import helion
+from helion._testing import import_path
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
+
+_T = TypeVar("_T")
 
 # (M, N, K, gs): projections of a decoder layer at a 4096- and a 1024-token
 # prefill (the fused gate/up projection is ``int4_int8_gate_up_cute``).
@@ -57,6 +68,13 @@ SHAPES = [
     (1024, 6656, 4096, 256),
     (1024, 6656, 19968, 256),
     (1024, 202048, 6656, 256),
+]
+# The dynamic-M benchmark (``main(dynamic=True)``, ``--dynamic``): each
+# projection's weight at M from 5 to 4096.
+DYNAMIC_SHAPES = [
+    (m, n, k, 256)
+    for n, k in ((8704, 6656), (6656, 4096), (6656, 19968), (202048, 6656))
+    for m in (5, 64, 128, 300, 1024, 4096)
 ]
 BLOCK_K = 256
 GROUP_SIZES = (32, 64, 128, 256)
@@ -82,8 +100,27 @@ def int4_int8_gemm_cute(
     """Return BF16 ``[M, N]``."""
     m = codes.size(0)
     k = hl.specialize(codes.size(1))
-    n = qdata.size(0)
+    n = hl.specialize(qdata.size(0))
     groups = hl.specialize(scale.size(1))
+    # Under ``static_shapes=False`` (M dynamic) the weight's dims and every
+    # stride are fixed too (the cache keys them), so the tiles below have
+    # static layouts; the activation's three tensors each hold M rows.
+    hl.specialize(qdata.size(1))
+    hl.specialize(scale.size(0))
+    hl.specialize(offset.size(0))
+    hl.specialize(offset.size(1))
+    hl.specialize(group_sum.size(1))
+    hl.specialize(codes.stride(0))
+    hl.specialize(codes.stride(1))
+    hl.specialize(a_scale.stride(0))
+    hl.specialize(group_sum.stride(0))
+    hl.specialize(group_sum.stride(1))
+    hl.specialize(qdata.stride(0))
+    hl.specialize(qdata.stride(1))
+    hl.specialize(scale.stride(0))
+    hl.specialize(scale.stride(1))
+    hl.specialize(offset.stride(0))
+    hl.specialize(offset.stride(1))
     group_size = k // groups
     blocks = k // 256
     block_k = min(group_size, 128)
@@ -162,8 +199,8 @@ def quantize_weight(
     the offset (``min / scale``) stays a finite fp16 where the span is tiny or
     zero (``full((1, 256), 2**20)``, for example, gets scale 512, offset 2048
     and zero codes).  Its domain is therefore ``max |w| <= 2048 * 65504`` and a
-    span of at most ``15 * 65504`` per group; weights outside it, whose fp16
-    scale or offset would overflow, raise ``ValueError``.
+    span of at most ``15 * 65504`` per group, where the fp16 scale and offset
+    stay finite; other weights, non-finite ones included, raise ``ValueError``.
     """
     n, k = w.shape
     rows = w.float().reshape(n, k // group_size, group_size)
@@ -171,14 +208,15 @@ def quantize_weight(
     high = rows.amax(-1, keepdim=True)
     span = high - low
     largest = torch.maximum(low.abs(), high.abs())
-    scale = torch.maximum(span * (1 / 15), largest * (1 / 2048))
-    scale = scale.clamp_min(2**-24).half()
-    offset = (low / scale.float()).half()
-    if not (torch.isfinite(scale).all() and torch.isfinite(offset).all()):
+    # A NaN fails both comparisons.
+    if not ((largest <= 2048 * 65504) & (span <= 15 * 65504)).all():
         raise ValueError(
             "weights outside the fp16 domain of the scale and offset: "
             "max |w| <= 2048 * 65504 and a group span <= 15 * 65504"
         )
+    scale = torch.maximum(span * (1 / 15), largest * (1 / 2048))
+    scale = scale.clamp_min(2**-24).half()
+    offset = (low / scale.float()).half()
     codes = (
         torch.round(rows / scale.float() - offset.float())
         .clamp(0, 15)
@@ -189,9 +227,19 @@ def quantize_weight(
 
 
 def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-token symmetric INT8 of ``x`` ``[M, K]``: (codes int8, scale fp16 ``[M]``)."""
+    """Per-token symmetric INT8 of ``x`` ``[M, K]``: (codes int8, scale fp16 ``[M]``).
+
+    Its domain is ``max |x| <= 127 * 65504`` per row, where the fp16 scale stays
+    finite; other activations, non-finite ones included, raise ``ValueError``.
+    """
     xf = x.float()
-    scale = (xf.abs().amax(-1, keepdim=True) * (1 / 127)).clamp_min(2**-24).half()
+    largest = xf.abs().amax(-1, keepdim=True)
+    # A NaN fails the comparison.
+    if not (largest <= 127 * 65504).all():
+        raise ValueError(
+            "activations outside the fp16 domain of the scale: max |x| <= 127 * 65504"
+        )
+    scale = (largest * (1 / 127)).clamp_min(2**-24).half()
     codes = torch.round(xf / scale.float()).clamp(-127, 127).to(torch.int8)
     return codes, scale.squeeze(-1)
 
@@ -271,6 +319,172 @@ def triton_kernel() -> helion.Kernel:
     )
 
 
+# Dynamic M: the kernel source with M a runtime size (``static_shapes=False``;
+# the body specializes every other size and every stride), one config per range
+# of M.  ``_m_ranges_<kernel>_cuda_<arch>.py`` maps a weight shape (N or F, K,
+# gs) to ``((last M, config), ..., (None, config))``, ranges in ascending M.
+
+
+@functools.cache
+def m_range_table(name: str, arch: str) -> dict:
+    """The M-range table of entry ``name`` for ``arch`` (``"sm120"``), or an
+    empty one where none is shipped."""
+    path = (
+        Path(__file__).resolve().parents[1] / name / f"_m_ranges_{name}_cuda_{arch}.py"
+    )
+    return import_path(path).M_RANGES if path.exists() else {}
+
+
+def nearest_m_ranges(
+    table: dict, n: int, k: int, group_size: int
+) -> tuple[tuple[int | None, dict[str, object]], ...] | None:
+    """The M ranges of a weight of N (gate/up: F) rows over K at
+    ``group_size``: the table's entry for (N, K, gs), else that of the
+    nearest listed (N, K) of the group size (smallest sum of absolute
+    log-ratios, a size below 1 counted as 1); None (Helion's default config)
+    where the group size has no entry."""
+    keys = [key for key in table if key[2] == group_size]
+    if not keys:
+        return None
+    return table[
+        min(
+            keys,
+            key=lambda key: (
+                abs(math.log(key[0] / max(n, 1))) + abs(math.log(key[1] / max(k, 1)))
+            ),
+        )
+    ]
+
+
+def pick_range(ranges: Sequence[tuple[int | None, _T]], m: int) -> _T:
+    """The value of the range holding M among ``(last M or None, value)``
+    ranges in ascending M, the last one open."""
+    for last, value in ranges:
+        if last is None or m <= last:
+            return value
+    raise AssertionError("M ranges must end with an open range")
+
+
+def select_m_range(
+    table: dict, m: int, n: int, k: int, group_size: int
+) -> dict[str, object] | None:
+    """The config of the range holding M among ``nearest_m_ranges``; None
+    (Helion's default config) where the group size has no entry."""
+    ranges = nearest_m_ranges(table, n, k, group_size)
+    return None if ranges is None else pick_range(ranges, m)
+
+
+@functools.cache
+def device_arch(device_index: int) -> str:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return f"sm{major}{minor}"
+
+
+@functools.cache
+def dynamic_kernel(fn: Callable[..., torch.Tensor], config: str) -> helion.Kernel:
+    """The CuTe kernel of ``fn`` with M a runtime size at one config (JSON;
+    ``null``: Helion's default config): one object per config, whose bindings
+    serve every M of their alignment class."""
+    settings = json.loads(config)
+    return helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=False,
+        dot_precision="tf32x3",
+        ignore_warnings=[helion.exc.FastMathUnused],
+        config=None if settings is None else helion.Config(**settings),
+        autotune_effort="none",
+    )
+
+
+@functools.cache
+def range_kernels(
+    name: str,
+    fn: Callable[..., torch.Tensor],
+    arch: str,
+    n: int,
+    k: int,
+    group_size: int,
+) -> tuple[tuple[int | None, helion.Kernel], ...]:
+    """The dynamic-M kernel of each M range of a weight (``nearest_m_ranges``
+    of entry ``name``'s table for ``arch``): ``(last M or None, kernel)``."""
+    ranges = nearest_m_ranges(m_range_table(name, arch), n, k, group_size)
+    if ranges is None:
+        return ((None, dynamic_kernel(fn, "null")),)
+    return tuple(
+        (last, dynamic_kernel(fn, json.dumps(config, sort_keys=True)))
+        for last, config in ranges
+    )
+
+
+def run_dynamic(
+    name: str, fn: Callable[..., torch.Tensor], args: tuple[torch.Tensor, ...], n: int
+) -> torch.Tensor:
+    """Run entry ``name``'s kernel ``fn`` with M a runtime size at the config of
+    M's range for its weight of N (gate/up: F) rows (``range_kernels``); an
+    empty weight or activation gives an empty output, without a binding (the
+    register-MMA program does not match an axis of extent 0)."""
+    codes, scale = args[0], args[4]
+    m, k = codes.shape
+    if m == 0 or n == 0:
+        return codes.new_empty((m, n), dtype=torch.bfloat16)
+    arch = device_arch(codes.device.index or 0)
+    kernels = range_kernels(name, fn, arch, n, k, k // scale.size(1))
+    return pick_range(kernels, m)(*args)
+
+
+def int4_int8_gemm_cute_dynamic(*args: torch.Tensor) -> torch.Tensor:
+    """``int4_int8_gemm_cute`` with M a runtime size, at the config of M's
+    range for the weight (``range_kernels``)."""
+    return run_dynamic(
+        "int4_int8_gemm_cute", int4_int8_gemm_cute.fn, args, args[3].size(0)
+    )
+
+
+def check_dynamic_kernel(
+    name: str,
+    fn: Callable[..., torch.Tensor],
+    entry: Callable[..., torch.Tensor],
+    inputs: Callable[..., tuple[torch.Tensor, ...]],
+    check: Callable[[torch.Tensor, tuple[torch.Tensor, ...]], None],
+    n: int,
+    k: int,
+) -> None:
+    """Check entry ``name``'s dynamic-M kernel (of kernel source ``fn``, run
+    by ``entry``) against the exact result at sampled rows (``check``) for a
+    weight of N (gate/up: F) rows over K: at gs 256 each M at the config of
+    its range, on both sides of each edge of the weight's ranges; at gs 128
+    and 32, Helion's default config; an empty activation (first, before any
+    M of its alignment class binds) or weight gives an empty BF16 output.
+    M = 5 and then 37 (one alignment class) must reuse one compiled kernel."""
+    arch = device_arch(torch.cuda.current_device())
+    ranges = nearest_m_ranges(m_range_table(name, arch), n, k, 256) or ()
+    edges = [last for last, _ in ranges if last is not None]
+    first = range_kernels(name, fn, arch, n, k, 256)[0][1]
+    args = inputs(5, n, k, 256)
+    out = entry(*(t[:0] for t in args[:3]), *args[3:])
+    assert out.shape == (0, n) and out.dtype == torch.bfloat16, out
+    bound: dict = {}
+    compiled: list[int] = []
+    for m in (5, 37, *sorted({*edges, *(e + 1 for e in edges)})):
+        args = inputs(m, n, k, 256)
+        check(entry(*args), args)
+        if m == 5:
+            bound = dict(first._bound_kernels)
+            compiled = [len(b._compile_cache) for b in bound.values()]
+            assert len(bound) == 1 and compiled == [1], (len(bound), compiled)
+        elif m == 37:
+            assert first._bound_kernels == bound, "M = 37 bound a new kernel"
+            assert [len(b._compile_cache) for b in bound.values()] == compiled
+    for group_size in (128, 32):
+        for m in (5, 37):
+            args = inputs(m, n, k, group_size)
+            check(entry(*args), args)
+    args = inputs(5, n, k, 256)
+    out = entry(*args[:3], *(t[:0] for t in args[3:]))
+    assert out.shape == (5, 0) and out.dtype == torch.bfloat16, out
+
+
 def dequantize(args: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor]:
     """BF16 activations ``codes * a_scale`` and weights ``(q + offset) * scale``."""
     codes, a_scale, _group_sum, qdata, scale, offset = args
@@ -314,7 +528,24 @@ def correctness_check(shapes: list[tuple[int, int, int, int]] | None = None) -> 
         check_rows(int4_int8_gemm_cute(*args), args)
 
 
-def main(verbose: bool = True) -> dict:
+def dynamic_correctness_check(n: int = 384, k: int = 1024) -> None:
+    """Check the dynamic-M kernel against the exact result at sampled rows
+    (``check_dynamic_kernel``)."""
+    check_dynamic_kernel(
+        "int4_int8_gemm_cute",
+        int4_int8_gemm_cute.fn,
+        int4_int8_gemm_cute_dynamic,
+        make_inputs,
+        check_rows,
+        n,
+        k,
+    )
+
+
+def main(verbose: bool = True, dynamic: bool = False) -> dict:
+    """Benchmark the CuTe kernel over ``SHAPES``; with ``dynamic``, the
+    dynamic-M kernel at the config of each M's range over ``DYNAMIC_SHAPES``,
+    beside the static-M kernel (``helion_static``) and the baselines."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from _bench import run_sweep
 
@@ -322,15 +553,23 @@ def main(verbose: bool = True) -> dict:
         m, n, k, group_size = shape
         args = make_inputs(m, n, k, group_size)
         check_rows(int4_int8_gemm_cute(*args), args)
+        others = baselines(args)
 
         def helion_call() -> None:
             int4_int8_gemm_cute(*args)
 
+        if dynamic:
+            check_rows(int4_int8_gemm_cute_dynamic(*args), args)
+            others.insert(0, ("helion_static", helion_call))
+
+            def helion_call() -> None:
+                int4_int8_gemm_cute_dynamic(*args)
+
         cells = f"{m:>6d}  {n:>7d}  {k:>6d}  {group_size:>4d}"
-        return helion_call, baselines(args), cells
+        return helion_call, others, cells
 
     return run_sweep(
-        SHAPES,
+        DYNAMIC_SHAPES if dynamic else SHAPES,
         make_calls,
         use_cudagraph=use_cudagraph(),
         verbose=verbose,
@@ -339,4 +578,4 @@ def main(verbose: bool = True) -> dict:
 
 
 if __name__ == "__main__":
-    main()
+    main(dynamic="--dynamic" in sys.argv)
