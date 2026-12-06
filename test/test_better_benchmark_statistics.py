@@ -512,6 +512,11 @@ def test_the_block_moments_are_taken_about_a_pivot(repro: str) -> None:
 @onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", list(PORTS))
 def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:
+    if repro == "var_mean_mean_e790938418f4" and DEVICE.type == "xpu":
+        pytest.skip(
+            "Loses its xdist worker on XPU - "
+            "https://github.com/pytorch/helion/issues/5184"
+        )
     # forward() end to end, on images that give its blocks few rows: every
     # statistic it returns or stores is the graph's math on the activation in
     # float64, with the graph's scalars as fp32 constants, rounded once. The
