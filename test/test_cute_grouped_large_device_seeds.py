@@ -19,6 +19,7 @@ import helion
 from helion import exc
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
+from helion._compiler.cute.host_values import validate_static_worklist_call
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES,
@@ -1075,15 +1076,8 @@ def test_static_aot_keeps_the_helpers_of_a_grouped_worklist(tmp_path: Path) -> N
 
 
 def test_a_bind_that_an_aot_cache_holds_compiles_what_its_export_does():
-    """An AOT cache exports a binding's code into a module that is launched
-    without the binding's dispatch, generated without the facts of a call,
-    and it times the code that it exports. A held bind's N,M ring past
-    seven stages rests on those facts: the export refuses it. So from the
-    cache's hold on (``AOTAutotuneCache._hold_to_exported_code``) the
-    binding refuses it wherever it compiles, as its export does, and no
-    measurement can pick a config that the export then fails on. The seed
-    stays listed; the default, a seven-stage ring, compiles as it did, and
-    what the binding compiled before the hold is dropped."""
+    """The exact static export and the measured callable use the same guard
+    for a deep ring. A rendering without the host entry cannot use it."""
     args = (
         torch.empty((256, 3584), dtype=torch.bfloat16),
         torch.empty((4, 1024, 3584), dtype=torch.bfloat16),
@@ -1120,10 +1114,62 @@ def test_a_bind_that_an_aot_cache_holds_compiles_what_its_export_does():
         assert forgotten.call_count == 1
         assert bound.env.per_call_facts_released
         assert not bound.env.per_call_facts_enforced
-        with pytest.raises(exc.BackendUnsupported, match=refusal):
-            bound.to_code(eight)
+        measured = bound.to_code(eight)
+        entry = measured[measured.index(f"def {bound.kernel.name}(") :]
+        assert entry.index("_helion_check_static_worklist_call(") < entry.index(
+            "torch.empty("
+        )
+        assert "'ab_stage_count': 8" in measured
+        with bound.env.without_per_call_facts(static_aot=True):
+            assert bound.to_code(eight) == measured
+        with bound.env.without_per_call_facts():
+            with pytest.raises(exc.BackendUnsupported, match=refusal):
+                bound.to_code(eight)
+            with (
+                bound.env.without_per_call_facts(static_aot=True),
+                pytest.raises(exc.BackendUnsupported, match=refusal),
+            ):
+                bound.to_code(eight)
         assert eight in spec.compiler_seed_configs
-        assert "'ab_stage_count': 7" in bound.to_code(default)
+        ordinary = bound.to_code(default)
+        assert "'ab_stage_count': 7" in ordinary
+        assert "_helion_check_static_worklist_call" not in ordinary
+
+
+def test_guarded_static_aot_calls_require_plain_tensors_and_their_layouts() -> None:
+    class Subclass(torch.Tensor):
+        pass
+
+    class Forward(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            raise AssertionError("the guard consulted overridden tensor metadata")
+
+    x = torch.empty((2, 3))
+    spec = (("torch.float32", (2, 3), (3, 1), "cpu"),)
+    validate_static_worklist_call("project", (x,), spec, (10, 3))
+    validate_static_worklist_call("project", (torch.nn.Parameter(x),), spec, (10, 3))
+    with pytest.raises(exc.BackendUnsupported, match="layout"):
+        validate_static_worklist_call("project", (x.T,), spec, (10, 3))
+    with pytest.raises(exc.BackendUnsupported, match="subclass"):
+        validate_static_worklist_call(
+            "project", (x.as_subclass(Subclass),), spec, (10, 3)
+        )
+    liar = torch.empty((3, 2)).T
+    liar.stride = lambda: (3, 1)
+    with pytest.raises(exc.BackendUnsupported, match="overrides a method"):
+        validate_static_worklist_call("project", (liar,), spec, (10, 3))
+
+    # Another innocent tensor attribute changes neither its layout nor its methods.
+    x.note = "caller metadata"
+    validate_static_worklist_call("project", (x,), spec, (10, 3))
+    # A real Buffer's instance attributes do not replace any Tensor methods.
+    validate_static_worklist_call("project", (torch.nn.Buffer(x),), spec, (10, 3))
+    other = torch.empty((2, 3), device=torch.device("meta"))
+    mixed = (*spec, ("torch.float32", (2, 3), (3, 1), "meta"))
+    with pytest.raises(exc.BackendUnsupported, match="devices differ"):
+        validate_static_worklist_call("project", (x, other), mixed, (10, 3))
+    with Forward(), pytest.raises(exc.BackendUnsupported, match="torch mode"):
+        validate_static_worklist_call("project", (x,), spec, (10, 3))
 
 
 def test_nm_ring_depth_is_bounded_by_its_footprint_not_by_seven_stages():
