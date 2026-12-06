@@ -799,6 +799,19 @@ def test_a_bind_whose_devices_the_key_would_not_hold_is_not_placed(form: str) ->
     assert "_helion_tc_place" not in code
 
 
+def test_device_guard_export_keeps_the_declined_bind_cached() -> None:
+    """Only the aligned bind registers the device guard. Both binds can be cached."""
+    require_cute_codegen()
+    with _target():
+        aligned, _ = _fact_bind("none")
+        unaligned, _ = _fact_bind("A off a boundary")
+        kernel = _kernel()
+        assert kernel.bind(aligned).config_spec.tcgen05.grouped_row_placement
+        declined = kernel.bind(unaligned)
+        assert not declined.config_spec.tcgen05.grouped_row_placement
+        assert kernel.bind(unaligned) is declined
+
+
 def test_an_export_without_helion_writes_the_one_device_fact_as_a_check() -> None:
     """A module exported without Helion keeps no key, and the export
     refuses a bind with a runtime fact it cannot write into the module. It
