@@ -20,6 +20,7 @@ from torch._inductor.ir import BaseView
 from torch._inductor.ir import Buffer
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import DtypeView
+from torch._inductor.ir import ExternKernel
 from torch._inductor.ir import FinalizeCodegenResult
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import FlexibleLayout
@@ -53,6 +54,7 @@ from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
+from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
 from .._dynamo.variables import _REQUIRES_ISOLATED_LOWERING
@@ -2020,14 +2022,25 @@ def lower_helion_kernel(
     # Replace concrete leaves with FakeTensors carrying the real symbolic sizes.
     leaf_specs_list = cast("list[dict[str, object]]", output_spec.get("leaf_specs", []))
     if leaf_specs_list:
+        repeated = cast("dict[int,int]", output_spec.get("repeated_outputs", {}))
+        original_ids: set[int] = set()
         for i, (leaf, spec) in enumerate(
             zip(flat_leaves, leaf_specs_list, strict=True)
         ):
             if not isinstance(leaf, torch.Tensor) or spec.get("type") != "tensor":
                 continue
+            sampled_repeat = id(leaf) in original_ids
+            original_ids.add(id(leaf))
+            if i in repeated:
+                flat_leaves[i] = flat_leaves[repeated[i]]
+                continue
             spec_shape = cast("list[int | sympy.Expr]", spec.get("shape", []))
-            if not any(not isinstance(s, int) for s in spec_shape):
-                continue  # all static, no fixup needed
+            if not sampled_repeat and not any(
+                not isinstance(s, int) for s in spec_shape
+            ):
+                continue
+            # build_multi_outputs aliases repeated example objects. The same
+            # sample in an unproved runtime choice needs its own output path.
             spec_stride = cast("list[int | sympy.Expr]", spec.get("stride", []))
             sym_shape = convert_shape_to_symint(spec_shape)
             sym_stride = convert_shape_to_symint(spec_stride)
@@ -2157,6 +2170,22 @@ def lower_helion_kernel_functional(
         n: clone(tb) if n in tensors_to_clone and isinstance(tb, TensorBox) else tb
         for n, tb in tensor_args.items()
     }
+    for name in cast(
+        "tuple[str,...]", output_spec.get(_DEVICE_HOST_ALIAS_FULL_STORAGE, ())
+    ):
+        # These destinations cover their complete canonical allocation. Use
+        # Inductor's symbols rather than recording Helion's private ShapeEnv.
+        stride = sympy.S.One
+        reversed_strides = []
+        for extent in reversed(cloned[name].get_size()):
+            reversed_strides.append(stride)
+            stride *= sympy.Max(1, extent)
+        required = ExternKernel.require_exact_strides(
+            cloned[name], list(reversed(reversed_strides))
+        )
+        cloned[name] = (
+            required if isinstance(required, TensorBox) else TensorBox(required)
+        )
     outputs = lower_helion_kernel(
         kernel_idx=kernel_idx,
         constant_args=constant_args,

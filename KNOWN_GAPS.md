@@ -4304,6 +4304,10 @@ these labelled lines.
   kernel; where an AOT backend makes the graph functional the call's node is
   dead, the backend removes it, and the compiled function never stores.
 
+  A kernel with a newly resolved local storage name checks its actual
+  normalized writes before functionalization. The plain keyword spelling
+  below is outside that scoped check.
+
   ```python
   import torch
   import helion
@@ -5000,6 +5004,35 @@ these labelled lines.
   either. This affects general Python call and collection inference
   across the backends, beyond basic host tensor indexing.
 - Pinned by: none.
+
+## device-selected-host-tensor-metadata
+
+- Area: Triton and CuTe device control flow selecting a host tensor reference from different
+  sources, followed by a metadata query on the selected reference.
+- What is wrong: for a static-shape kernel, two views of shape `[16, 4]`
+  with column strides 2 and 4, and an output of 16 elements:
+
+      for rows in hl.tile(x.size(0), block_size=8):
+          src = x
+          if rows.begin > 0:
+              src = y
+          out[rows] = x[rows, 0] + src.stride(1)
+
+  The expected stride contribution is 2 for the first tile and 4 for the
+  second. The branch produces an SSA tensor with no unique host origin.
+  The stride query sees the layout of that temporary. On the CPU Triton
+  interpreter the emitted branch also referenced an undefined
+  `_host_tensor` and the kernel failed to launch. Accessing the selected
+  tensor as a memory operand is refused with `TypeInferenceError`.
+- Since: reproduced on main at `765934824`. A single dominating binding used for storage and metadata now keeps
+  the layout of its source.
+- Why deferred: a device-selected reference needs the selected pointer
+  and its layout to flow through device branches or loop state. Each load,
+  store and metadata query must agree on that selection, including under
+  dynamic shapes. Existing device tensor arguments each name one host
+  expression. A local alias rewrite cannot implement this representation.
+- Pinned by: `test/test_device_host_tensor_alias.py::test_an_unproven_branch_does_not_acquire_a_storage_reference`
+  checks the explicit refusal of a dynamic memory operand. The metadata query above was run separately.
 
 ## torch-compile-names-no-argument-for-a-host-branchs-pick
 
@@ -5965,3 +5998,43 @@ these labelled lines.
   would change compile-time specialization and shapes of working kernels.
 - Pinned by: `test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop`
   in `test/test_cartesian_grid_codegen.py` (expected failure).
+
+## torch-compile-unmarked-output-layout
+
+- Area: the Triton and CuTe mutation HOP fake for ordinary tensor
+  results outside the newly resolved local reference accesses.
+- What is wrong: a result allocated as
+  `empty_strided((1, n), (2*n, 1))` has an observable singleton-axis
+  stride of `2*n`. The ordinary HOP fake allocates an empty contiguous
+  tensor and reports `n`. At `n=4`, the eager and fake strides are
+  (8, 1) and (4, 1). The same fake reports contiguous strides for
+  a noncontiguous output, such as the transposed result of a two-kernel
+  add/scale chain. A subsequent consumer can select or materialize a
+  different layout because its producer's actual strides are missing. A
+  kernel that directly returns a tensor held in a module global also
+  loses Python identity. On main the eager identity check returns True
+  and the AOT version returns False.
+- A host choice can also change the dtype or shape of an output.
+  On a sliced float32 input at offset 1, a kernel returns a float32
+  tensor and, second, either that tensor at offset 0 or a fresh int32
+  tensor otherwise. Eager reports int32 for the second output. The
+  isolated HOP bind uses offset 0 and a compiled dtype query returns
+  false. The ordinary control reproduces on main 329695bdb. A newly
+  resolved storage kernel refuses host reads of storage offset that
+  would feed its result capture.
+- Since: main at `64b6f8405` uses `torch.empty(shape)` for each of these
+  output leaves, without storing their object or storage relationships.
+- Why deferred: changing fake layouts for all existing captured kernels
+  changes native fusion outside stable host references. A transposed
+  two-kernel add/scale chain previously included a final transpose copy.
+  A prototype preserving its actual layout removed that GPU launch.
+  The general change needs its own Dynamo, Inductor and performance checks.
+  A newly resolved alias that makes this layout observable is rejected at
+  capture, before any inaccurate fake can reach a consumer. The new
+  capture also refuses externally allocated or distinct view outputs sharing storage.
+  Preserving these generally requires carrying their identity through
+  the HOP fake and native multi-output lowering.
+- Pinned by: `test_unmarked_output_fake_keeps_its_singleton_stride` in
+  and `test_unmarked_global_result_keeps_python_identity` (identity),
+  and `test_unmarked_offset_selected_dtype_matches_eager` (offset-
+  dependent dtype), all in `test/test_device_host_tensor_alias.py`.

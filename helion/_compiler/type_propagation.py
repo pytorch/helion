@@ -521,6 +521,15 @@ class TypePropagation(ast.NodeVisitor):
 
     def _assign(self, lhs: ast.AST, rhs: TypeInfo) -> None:
         if isinstance(lhs, ast.Name):
+            if self.device_loop_depth:
+                binds_host_tensor = isinstance(rhs, TensorType) and (
+                    rhs.origin.is_host()
+                    or CompileEnvironment.current().host_holds_tensor(rhs.fake_value)
+                )
+                # The same AST node can be visited repeatedly during unrolling.
+                self.func.device_host_bindings[lhs] = (
+                    self.func.device_host_bindings.get(lhs, False) or binds_host_tensor
+                )
             # Check if we're trying to modify a host variable inside a device loop
             if (
                 (existing_type := self.scope.maybe_get(lhs.id)) is not None
@@ -1540,15 +1549,17 @@ class TypePropagation(ast.NodeVisitor):
             and self._contains_matmul(node.value)
         ):
             warning(exc.TiledKMatmulAccumulationWarning)
+        receiver = node.target.copy(ctx=ast.Load())
         try:
             type_info = self.visit(
-                create(
-                    ast.BinOp,
-                    left=node.target.copy(ctx=ast.Load()),
-                    op=node.op,
-                    right=node.value,
-                )
+                create(ast.BinOp, left=receiver, op=node.op, right=node.value)
             )
+            if self.device_loop_depth == 0 and isinstance(
+                receiver._type_info, TensorType
+            ):
+                CompileEnvironment.current().host_augmented_tensors.add(
+                    receiver._type_info.fake_value
+                )
         except exc.TorchOpTracingError as e:
             # Check if this is a shape mismatch when modifying a host variable in device loop
             if (

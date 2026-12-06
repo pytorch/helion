@@ -17,6 +17,7 @@ from torch.fx.experimental.proxy_tensor import get_proxy_slot
 from torch.fx.experimental.proxy_tensor import track_tensor_tree
 import torch.utils._pytree as pytree
 
+from helion._compiler._dynamo.variables import _DEVICE_HOST_ALIAS_MUTATION
 from helion._compiler._dynamo.variables import _STACK_TENSOR_STORES_ALONE
 
 if TYPE_CHECKING:
@@ -166,8 +167,13 @@ def helion_kernel_wrapper_mutation_fake(
     """Create fake output tensors from spec."""
     specs = cast("list[dict[str, object]]", output_spec["leaf_specs"])
     result = []
-    for spec in specs:
+    repeated = cast("dict[int,int]", output_spec.get("repeated_outputs", {}))
+    tensor_at: dict[int, torch.Tensor] = {}
+    for i, spec in enumerate(specs):
         if spec["type"] == "tensor":
+            if i in repeated:
+                result.append(tensor_at[repeated[i]])
+                continue
             assert all(key in spec for key in ("shape", "dtype", "device")), (
                 f"output_spec missing required keys: {spec}"
             )
@@ -178,6 +184,8 @@ def helion_kernel_wrapper_mutation_fake(
                     device=spec["device"],  # type: ignore[arg-type]
                 )
             )
+            if repeated:
+                tensor_at[i] = result[-1]
     return tuple(result)
 
 
@@ -245,6 +253,15 @@ def helion_kernel_wrapper_mutation_functionalize(
     tensor_args: dict[str, torch.Tensor],
     output_spec: dict[str, object],
 ) -> tuple[torch.Tensor | object, ...]:
+    reason = output_spec.get(_DEVICE_HOST_ALIAS_MUTATION)
+    if isinstance(reason, str):
+        raise RuntimeError(
+            f"Functionalizing a newly resolved Helion tensor alias cannot preserve its effects: {reason}"
+        )
+    if reason:
+        raise RuntimeError(
+            "Functionalizing a newly resolved Helion tensor alias cannot preserve the kernel's input mutation or output layout. Call the kernel outside torch.compile."
+        )
     if output_spec.get(_STACK_TENSOR_STORES_ALONE):
         # The functional call below declares what the capture recorded: no
         # value and no written param.  A backend that removes calls without
