@@ -32,6 +32,9 @@ from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
+from .lane_fold import BF16_CAST
+from .lane_fold import BF16_TRUNC
+from .lane_fold import MASKED_LOAD
 from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
 from .mask_elision import MppLinesUnavailable
@@ -40,6 +43,7 @@ from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
 from .msl_expr import parse_msl_expression
 from .msl_phases import PHASE_NAMESPACE
+from .msl_reduction import REDUCTION_NAMESPACE
 from .thread_counts import requested_threads
 from .thread_counts import serialize_auto_threads
 from .thread_counts import shrink_tile_threads
@@ -80,6 +84,129 @@ if TYPE_CHECKING:
     from .tile_completion import TileCompletion
 
     InductorOpOverrides = OpsHandler[Any]
+
+
+#: Metal's scalar and vector type names, which generated code declares with.
+_MSL_TYPE_NAMES = frozenset(
+    scalar + width
+    for scalar in (
+        "bool",
+        "char",
+        "uchar",
+        "short",
+        "ushort",
+        "int",
+        "uint",
+        "long",
+        "ulong",
+        "half",
+        "float",
+        "bfloat",
+    )
+    for width in ("", "2", "3", "4")
+)
+
+#: Words the generated MSL spells unqualified, which a parameter or local of
+#: that name would hide or break.
+_MSL_RESERVED_WORDS = frozenset(
+    (
+        # C++ keywords (a Python keyword is never a parameter or local name).
+        "alignas",
+        "alignof",
+        "and_eq",
+        "asm",
+        "auto",
+        "bitand",
+        "bitor",
+        "case",
+        "catch",
+        "char16_t",
+        "char32_t",
+        "compl",
+        "const",
+        "const_cast",
+        "constexpr",
+        "decltype",
+        "default",
+        "delete",
+        "do",
+        "double",
+        "dynamic_cast",
+        "enum",
+        "explicit",
+        "export",
+        "extern",
+        "false",
+        "friend",
+        "goto",
+        "inline",
+        "mutable",
+        "namespace",
+        "new",
+        "noexcept",
+        "not_eq",
+        "nullptr",
+        "operator",
+        "or_eq",
+        "private",
+        "protected",
+        "public",
+        "register",
+        "reinterpret_cast",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "static_cast",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "thread_local",
+        "throw",
+        "true",
+        "typedef",
+        "typeid",
+        "typename",
+        "union",
+        "unsigned",
+        "using",
+        "virtual",
+        "void",
+        "volatile",
+        "wchar_t",
+        "xor",
+        "xor_eq",
+        # Metal's address spaces and function qualifiers.
+        "device",
+        "constant",
+        "threadgroup",
+        "thread",
+        "kernel",
+        "vertex",
+        "fragment",
+        # Fixed-width integer types.
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "size_t",
+        # Templates the body names: lane vectors and MPP's tensors.
+        "vec",
+        "tensor",
+        "extents",
+        "dextents",
+        "tensor_inline",
+        # Namespaces the body qualifies with.
+        "metal",
+        "c10",
+        "mpp",
+    )
+)
 
 
 def _contracted_reduction_blocks(device_ir: DeviceIR) -> set[int]:
@@ -679,9 +806,30 @@ class MetalBackend(Backend):
         self._grid_roots: tuple[RootWork, ...] = ()
 
     def reserved_device_names(self) -> frozenset[str]:
-        # The phase helpers' namespace: an argument of that name reaches the
-        # kernel renamed, so it can't pass for a phased launch's helpers.
-        return frozenset({PHASE_NAMESPACE})
+        # The phase helpers' namespace, the helpers a kernel body calls by
+        # name, Metal's scalar and vector type names and the other words the
+        # MSL spells unqualified: an argument or local of such a name reaches
+        # the kernel renamed, so it can't hide them.
+        from .lane_vectors import VECTOR_ALIGNED
+        from .lane_vectors import VECTOR_LOADS
+        from .lane_vectors import VECTOR_STORE
+        from .mpp_matmul import ROUND
+
+        return frozenset(
+            {
+                PHASE_NAMESPACE,
+                BF16_CAST,
+                BF16_TRUNC,
+                MASKED_LOAD,
+                ROUND,
+                VECTOR_ALIGNED,
+                *VECTOR_LOADS,
+                VECTOR_STORE,
+                REDUCTION_NAMESPACE,
+                *_MSL_TYPE_NAMES,
+                *_MSL_RESERVED_WORDS,
+            }
+        )
 
     @property
     def name(self) -> str:
