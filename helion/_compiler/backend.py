@@ -274,10 +274,11 @@ class DeviceIRStage(enum.Enum):
 
 
 # Operations whose lowering has a faster approximate form under the fast_math
-# setting on the Triton and CuTe backends (``inductor_lowering`` and the cute
+# setting on the CuTe backend, and of which Triton approximates the exp and
+# exp2 (``triton/overrides.py``'s ``exp`` / ``exp2``, and the cute
 # ``exp2_fastmath`` / ``exact_division`` / gelu templates), by the name
 # ``exc.FastMathUnused`` reports them under; a backend can count more, or
-# fewer (``Backend.fast_math_name``).
+# fewer (``Backend.fast_math_name``, which also names an fp32 division).
 FAST_MATH_SENSITIVE_TARGETS: dict[object, str] = {
     torch.ops.aten.reciprocal.default: "reciprocal",
     torch.ops.aten.exp.default: "exp",

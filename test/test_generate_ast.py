@@ -5,6 +5,7 @@ import re
 import unittest
 
 import torch
+from torch._inductor import config as inductor_config
 
 import helion
 from helion._testing import DEVICE
@@ -470,6 +471,129 @@ class TestGenerateAst(RefEagerTestBase, TestCase):
             torch.testing.assert_close(
                 result, torch.div(x, y, rounding_mode="trunc"), atol=0, rtol=0
             )
+
+    @skipIfRefEager("codegen pins")
+    @skipIfTileIR("fast_expf is Triton-only; TileIR keeps Inductor's exp")
+    def test_fast_math_exp(self):
+        """``fast_math`` lowers fp32 (and upcast half-precision) ``torch.exp``
+        to ``fast_expf``, the hardware exponential, on the Triton backend;
+        without the setting it is ``libdevice.exp``, under Inductor's own
+        ``use_fast_math`` too, and fp64 keeps ``tl_math.exp``.  Results in
+        the normal range stay within a relative error of 5e-6 over [-87, 88]
+        (the error of ``x * log2(e)``, which ``tl_math.exp`` has too).  The
+        ones whose exact value is below 2**-127 (a margin under the normal
+        range's 2**-126 for that error) are 0 on NVIDIA and AMD GPUs, whose
+        hardware exponentials flush them, and a subnormal or 0 on other
+        devices: Intel XPU's ``fast_expf`` can keep the subnormal."""
+
+        def exp_kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.exp(x[tile])
+            return out
+
+        def kernel(*, fast_math: bool) -> helion.Kernel:
+            return helion.kernel(
+                config=helion.Config(block_sizes=[256]),
+                static_shapes=True,
+                fast_math=fast_math,
+            )(exp_kernel)
+
+        triton = _get_backend() == "triton"
+        x = torch.linspace(-110.0, 88.0, 65536, device=DEVICE)
+        expected = torch.exp(x.double())
+        code, result = code_and_output(kernel(fast_math=True), (x,))
+        if triton:
+            self.assertIn("fast_expf(", code)
+            self.assertNotIn("tl_math.exp(", code)
+        tiny = torch.finfo(torch.float32).tiny
+        normal = expected >= tiny
+        torch.testing.assert_close(
+            result[normal].double(), expected[normal], rtol=5e-6, atol=0
+        )
+        if triton:
+            below = result[expected < 2.0**-127]
+            if DEVICE.type == "cuda":
+                # ex2.approx.ftz.f32 on NVIDIA GPUs, v_exp_f32 on AMD GPUs.
+                self.assertEqual(below.abs().max().item(), 0.0)
+            else:
+                self.assertTrue(bool(((below >= 0) & (below < tiny)).all()))
+        code, result = code_and_output(kernel(fast_math=False), (x,))
+        self.assertNotIn("fast_expf", code)
+        torch.testing.assert_close(result, torch.exp(x))
+        # Inductor's own use_fast_math (TORCHINDUCTOR_USE_FAST_MATH) is not
+        # the kernel's setting.
+        with inductor_config.patch(use_fast_math=True):
+            code = (
+                kernel(fast_math=False)
+                .bind((x,))
+                .to_code(helion.Config(block_sizes=[256]))
+            )
+        self.assertNotIn("fast_expf", code)
+        if triton:
+            self.assertIn("libdevice.exp(", code)
+            self.assertNotIn("tl_math.exp(", code)
+        for dtype, tol in ((torch.bfloat16, 1e-2), (torch.float64, 1e-12)):
+            xs = torch.linspace(-20.0, 20.0, 4096, device=DEVICE, dtype=dtype)
+            code, result = code_and_output(kernel(fast_math=True), (xs,))
+            if triton:
+                self.assertEqual("fast_expf(" in code, dtype is not torch.float64)
+            torch.testing.assert_close(result, torch.exp(xs), atol=0, rtol=tol)
+
+    @skipIfRefEager("codegen pins")
+    def test_fast_math_exp2(self):
+        """``fast_math`` lowers ``torch.exp2`` to the hardware ``tl.exp2``
+        on the Triton backend (16-bit operands computed in fp32); without the
+        setting it stays ``libdevice.exp2``, under Inductor's own
+        ``use_fast_math`` too.  Results in the normal range match eager's."""
+
+        def exp2_kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.exp2(x[tile] - 1.0)
+            return out
+
+        def kernel(*, fast_math):
+            return helion.kernel(
+                config=helion.Config(block_sizes=[128]),
+                static_shapes=True,
+                fast_math=fast_math,
+            )(exp2_kernel)
+
+        triton = _get_backend() == "triton"
+        for dtype, fast_math, tol in (
+            (torch.float32, True, 1e-6),
+            (torch.float32, False, 1e-6),
+            (torch.bfloat16, True, 1e-2),
+            (torch.float64, True, 1e-12),
+        ):
+            # exp2 of [-101, 99] stays in the normal fp32 range: below it
+            # (2**-126) the hardware form flushes results to zero on NVIDIA
+            # and AMD GPUs, where eager keeps the subnormal.
+            x = (torch.rand(1024, device=DEVICE) * 200 - 100).to(dtype)
+            code, result = code_and_output(kernel(fast_math=fast_math), (x,))
+            if triton:
+                if fast_math:
+                    self.assertIn("tl.exp2(", code)
+                    self.assertNotIn("libdevice.exp2", code)
+                else:
+                    self.assertIn("libdevice.exp2(", code)
+                    self.assertNotIn("tl.exp2(", code)
+            torch.testing.assert_close(
+                result, torch.exp2(x - 1.0), atol=0, rtol=tol, msg=str(dtype)
+            )
+        # Inductor's own use_fast_math (TORCHINDUCTOR_USE_FAST_MATH) is not
+        # the kernel's setting.
+        x = torch.rand(1024, device=DEVICE) * 200 - 100
+        with inductor_config.patch(use_fast_math=True):
+            code = (
+                kernel(fast_math=False)
+                .bind((x,))
+                .to_code(helion.Config(block_sizes=[128]))
+            )
+        self.assertNotIn("tl.exp2(", code)
+        if triton:
+            self.assertIn("libdevice.exp2(", code)
 
 
 if __name__ == "__main__":

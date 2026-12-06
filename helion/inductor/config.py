@@ -52,8 +52,9 @@ autotune_effort: Literal["none", "quick", "full"] = _env_get_literal(
     "quick",
     mapping={key: key for key in ("none", "quick", "full")},
 )
-# Helion's fast_math: approximate fp32 division, exp, erf and rsqrt. Off, as in
-# Triton kernels, leaves Helion's default, which HELION_FAST_MATH=1 turns on.
+# Helion's fast_math: approximate fp32 division and exp (on CuTe also erf and
+# rsqrt; exc.FastMathUnused lists the rest). Off, as in Triton kernels, leaves
+# Helion's default, which HELION_FAST_MATH=1 turns on.
 fast_math: bool = False
 # Tune each kernel of a graph behind the kernel that runs before it, in the
 # state of L2 it runs in (helion.inductor.kernel_sequence).

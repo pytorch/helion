@@ -108,6 +108,14 @@ _TRITON_FAST_MATH: dict[object, str] = {
     torch.ops.aten.minimum.default: "maximum/minimum",
 }
 
+# Of the shared table's operations (``FAST_MATH_SENSITIVE_TARGETS``), those
+# whose Triton lowering fast_math leaves as it is: rsqrt is ``tl.rsqrt`` on
+# ROCm and ``libdevice.rsqrt`` elsewhere, erf ``libdevice.erf``, a reciprocal
+# Triton's ``1 / x`` (only a plain true division takes ``fast_dividef``), and
+# gelu reaches the backend as ``_gelu_erf`` / ``_gelu_tanh_approx``
+# (``install_gelu_decomp``), which call libdevice's erf and tanh.
+_TRITON_EXACT_UNDER_FAST_MATH = frozenset({"reciprocal", "rsqrt", "erf", "gelu"})
+
 
 class TritonBackend(Backend):
     """Triton code generation backend."""
@@ -226,11 +234,39 @@ class TritonBackend(Backend):
         return True
 
     def fast_math_name(self, node: torch.fx.Node) -> str | None:
+        from ..compile_environment import CompileEnvironment
+        from ..inductor_lowering import _FP32_DIVIDED_DTYPES
+        from ..inductor_lowering import division_dtype
         from ..inductor_lowering import functional_target
 
-        return _TRITON_FAST_MATH.get(functional_target(node)) or super().fast_math_name(
+        name = _TRITON_FAST_MATH.get(functional_target(node)) or super().fast_math_name(
             node
         )
+        if name in _TRITON_EXACT_UNDER_FAST_MATH:
+            return None
+        val = node.meta.get("val")
+        if (
+            name in ("exp", "exp2")
+            and isinstance(val, torch.Tensor)
+            and val.dtype == torch.float64
+        ):
+            # Triton has no float64 approximate exponential: ``tl.exp`` and
+            # ``tl.exp2`` call libdevice for float64 as the exact lowerings do.
+            return None
+        if name == "fp32 division" and division_dtype(node) not in _FP32_DIVIDED_DTYPES:
+            # ``fast_dividef`` divides in fp32: a float64 division keeps
+            # its ``/`` (``GenerateASTFromInductor.truediv``).
+            return None
+        if (
+            name == "fp32 division"
+            and isinstance(node.args[1], (int, float))
+            and CompileEnvironment.current().device.type != "cpu"
+        ):
+            # Inductor lowers a division by a Python number to a multiply by
+            # its reciprocal on every device but the CPU (``div_prim``), with
+            # or without fast_math.
+            return None
+        return name
 
     @property
     def supports_autotune_multi(self) -> bool:
@@ -1374,7 +1410,6 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
     def _bf16_helper_extremum(
         handler: GenerateASTFromInductor, a: object, b: object, *, maximum: bool
     ) -> str | None:
-        from torch._inductor import config as inductor_config
         from torch._inductor.virtualized import V
 
         from ..compile_environment import CompileEnvironment
@@ -1383,10 +1418,13 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
         from .reduce_ops import interpreter_hasattr
 
         node = V.current_node
+        env = CompileEnvironment.current()
         if (
             not isinstance(handler.cg, HelperCodegen)
-            or CompileEnvironment.current().backend_name != "triton"
-            or inductor_config.use_fast_math
+            or env.backend_name != "triton"
+            # The kernel's setting, as for the slot casts that go with this
+            # helper (``match_bfloat16_combine_slots``).
+            or env.settings.fast_math
             or node is None
             or EXTREMUM_IS_MAXIMUM.get(node.target) is not maximum
             or len(node.args) != 2

@@ -16,7 +16,7 @@ loop reads the row again::
         rindex_1 = roffset_1 + tl.arange(0, _REDUCTION_BLOCK_1).to(tl.int32)
         m_copy = m
         x_1 = tl.load(logits + (indices_0[:, None] * 131072 + rindex_1[None, :]), None)
-        v_1 = tl_math.exp(x_1 - m_copy)
+        v_1 = fast_expf(x_1 - m_copy)
         v_2 = s_acc + v_1
         s_acc = v_2
     s = tl.cast(
@@ -34,7 +34,7 @@ row is read once::
         rindex_1 = roffset_1 + tl.arange(0, _REDUCTION_BLOCK_1).to(tl.int32)
         x = tl.load(logits + (indices_0[:, None] * 131072 + rindex_1[None, :]), None)
         v_0 = tl.maximum(m_acc, x)
-        m_acc_scale = tl_math.exp(-tl.abs(m_acc - x))
+        m_acc_scale = fast_expf(-tl.abs(m_acc - x))
         s_acc = tl.fma(
             s_acc,
             tl.where(m_acc == v_0, 1.0, m_acc_scale),
@@ -46,7 +46,7 @@ row is read once::
     s_acc = tl.where(
         m_acc == tl.expand_dims(m_acc_row, 1),
         s_acc,
-        s_acc * tl_math.exp(m_acc - tl.expand_dims(m_acc_row, 1)),
+        s_acc * fast_expf(m_acc - tl.expand_dims(m_acc_row, 1)),
     )
     s_acc_row = tl.sum(s_acc.to(tl.float32), 1)
     s_acc_row = tl.where(
@@ -131,7 +131,8 @@ if TYPE_CHECKING:
 MAX_INLINED_NODES = 1024
 #: The reductions a rolled ``torch.amax`` ends in (``reduction_expr``).
 _MAX_REDUCTIONS = frozenset({"tl.max", "helion_triton_helpers.max_propagate_nan"})
-#: The exps a term may take; the rescales use the term's own.
+#: Inductor's exps, which a term may take besides the compiler's
+#: ``fast_expf`` (``_is_exp``); the rescales use the term's own.
 _EXPS = frozenset({"tl_math.exp", "libdevice.exp", "tl.exp"})
 _FLOAT_DTYPES = frozenset({"tl.float32", "tl.float64"})
 #: The calls a loop body or a statement between the loops may make: reads,
@@ -336,7 +337,7 @@ def _fold_pair(
     cond2, exp_call = _select(term, _is_zero)
     if not (
         isinstance(exp_call, ast.Call)
-        and ast.unparse(exp_call.func) in _EXPS
+        and _is_exp(exp_call.func)
         and len(exp_call.args) == 1
         and not exp_call.keywords
         and isinstance(diff := exp_call.args[0], ast.BinOp)
@@ -440,7 +441,6 @@ def _rewrite(
     sum_stmt = loop2.body[sum_update.at]
     max_red, sum_red, sum_init = block[k_red], block[j + 1], block[k_sum]
     between = block[k_red + 1 : j]
-    exp_src = ast.unparse(exp_fn)
     row_max = _fresh(f"{acc_max}_row", taken)
     row_sum = _fresh(f"{acc_sum}_row", taken)
 
@@ -451,7 +451,8 @@ def _rewrite(
         after_sum = [
             statement_from_string(
                 f"{acc_sum} = tl.where({acc_max} == {lane_max}, {acc_sum}, "
-                f"{acc_sum} * {exp_src}({acc_max} - {lane_max}))"
+                f"{acc_sum} * {{exp}}({acc_max} - {lane_max}))",
+                exp=cast("ast.expr", clone_ast(exp_fn)),
             ),
             statement_from_string(f"{row_sum} = {{call}}", call=sum_call),
             statement_from_string(
@@ -504,7 +505,8 @@ def _rewrite(
             term = f"tl.where({mask}, {term}, 0.0)"
         online = [
             statement_from_string(
-                f"{scale} = {exp_src}(-tl.abs({acc_max} - {operand_name}))"
+                f"{scale} = {{exp}}(-tl.abs({acc_max} - {operand_name}))",
+                exp=cast("ast.expr", clone_ast(exp_fn)),
             ),
             statement_from_string(
                 f"{acc_sum} = tl.fma({acc_sum}, "
@@ -850,6 +852,21 @@ def _key(node: ast.expr) -> str:
     return ast.dump(Strip().visit(cast("ast.expr", clone_ast(node))))
 
 
+def _is_exp(func: ast.expr) -> bool:
+    """Whether a call of ``func`` is an exp: Inductor's (``_EXPS``), or the
+    compiler's own ``fast_expf`` (its fast_math exp), under whichever name
+    the kernel calls it (``compiler_libdevice_function``: ``fast_expf`` or a
+    reserved name, which is a marker in a kernel with raw ``hl.inline_triton``
+    code, where a bare ``fast_expf`` can be the raw code's own local)."""
+    # Imported here: the device function's module imports the Triton backend,
+    # which imports this module.
+    from ..device_function import compiler_libdevice_function
+
+    if isinstance(func, ast.Name):
+        return compiler_libdevice_function(func.id) == "fast_expf"
+    return ast.unparse(func) in _EXPS
+
+
 def _pure_assign(stmt: ast.stmt) -> bool:
     """Whether ``stmt`` is ``name = value`` whose calls only read memory,
     cast, reshape or do pointwise math."""
@@ -862,7 +879,11 @@ def _pure(tree: ast.AST) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = ast.unparse(node.func)
-            if func in _PURE_CALLS or func.startswith(_PURE_PREFIXES):
+            if (
+                func in _PURE_CALLS
+                or func.startswith(_PURE_PREFIXES)
+                or _is_exp(node.func)
+            ):
                 if func == "tl.load" and any(
                     k.arg == "volatile" for k in node.keywords
                 ):

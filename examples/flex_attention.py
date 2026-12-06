@@ -40,8 +40,9 @@ import helion.language as hl
     # packets, an approximation of ex2.approx, only under this setting; the
     # Triton backend takes the approximate divide (fast_dividef,
     # div.approx.ftz.f32) for the output normalization (the LSE rescale
-    # divides by a constant, which Inductor folds into a multiply) and
-    # Inductor's use_fast_math (flush-to-zero exp; exp2 keeps libdevice).
+    # divides by a constant, which Inductor folds into a multiply), and exp /
+    # exp2 lower to fast_expf / tl.exp2, which flush to zero on NVIDIA and
+    # AMD GPUs.
     fast_math=True,
 )
 def helion_flex_attention_kernel(

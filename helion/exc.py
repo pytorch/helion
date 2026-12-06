@@ -579,8 +579,8 @@ class BlockSizeIgnoredInInterpretMode(BaseWarning):
 class FastMathUnused(BaseWarning):
     message = (
         "This kernel computes {0}, which the fast_math setting lowers to faster "
-        "approximate forms (div.approx fp32 division and reciprocal, ex2.approx "
-        "exponentials, approximate erf/rsqrt, on CuTe also approximate sqrt, log, "
+        "approximate forms (div.approx fp32 division, ex2.approx exponentials, on "
+        "CuTe also div.approx reciprocal and approximate erf, rsqrt, sqrt, log, "
         "log2, sin, cos and tanh, and on Triton approximate sigmoid, max/min "
         "without NaN propagation and, under reduction_fusion, a looped max and its "
         "exp-sum in one online-softmax loop) that typically change results by a few "

@@ -3331,6 +3331,90 @@ these labelled lines.
   review each found further cases.
 - Pinned by: none.
 
+## kernel-named-like-a-triton-import-breaks-its-device-code
+
+- Area: the Triton backend's generated module of a kernel whose own name is
+  one of the modules that its device code reads under the names of
+  `TritonBackend.library_imports` (`tl_math`, `libdevice`, `tl`, `triton`,
+  `triton_helpers`, `helion_triton_helpers`, ...).
+- What is wrong: the module imports the module and then defines the host
+  function under the kernel's name (`def tl_math(x, *, _launcher=...)`),
+  which replaces the import. When Triton compiles the device function
+  (`_helion_tl_math`), its `tl_math.sin(...)` resolves to the host
+  function, and the call raises `RuntimeError: Unsupported function
+  referenced: <function tl_math at ...>`. `assert_no_conflicts`
+  (`helion/_compiler/output_header.py`) checks the kernel's parameters and
+  the globals it reads, not its own name. Kernels of one statement,
+  `out[tile] = torch.sin(x[tile])` (or `torch.exp(x[tile])`) in
+  `for tile in hl.tile(x.size())` with `out = torch.empty_like(x)`,
+  `autotune_effort="none"`, on a 64-element float32 tensor, measured on
+  MI350 (ROCm 7.0.2, triton-rocm 3.9.0) at the commit that added this
+  entry: the one named `tl_math` raises it for sin, with and without
+  `fast_math` (`tl_math.sin`), and the one named `libdevice` for exp
+  without `fast_math` (`libdevice.exp` on ROCm); the same kernels run exp,
+  sigmoid and a division otherwise, with and without `fast_math`, and
+  kernels of other names run all of them. On origin/main 5be9e494f these
+  two fail the same way, and so do the kernel named `tl_math` for a
+  `fast_math` exp (`tl_math.exp`) and the kernels named `fast_expf` and
+  `fast_dividef` for a `fast_math` sigmoid, and `fast_dividef` for a
+  `fast_math` division, which run at that commit: the libdevice functions
+  that the backend imports by name are called under another name where
+  the kernel's host or device function takes theirs (`libdevice_import`
+  in `helion/_compiler/inductor_lowering.py`, `_fast_expf_function` in
+  `helion/_compiler/triton/overrides.py`). These runs were in processes
+  without Inductor's own `use_fast_math`: with
+  `TORCHINDUCTOR_USE_FAST_MATH=1`, origin/main lowers the exp of a kernel
+  without `fast_math` to `tl_math.exp`, which the kernel named `libdevice`
+  runs, and that commit gives such a kernel the code of a default process,
+  `libdevice.exp`, which it fails (measured on MI350 on both).
+- Since: on `main` when the entry was added.
+- Why deferred: the device code reads these modules in the text that the
+  lowerings write, Inductor's `TritonOverrides` included (`tl_math.sin`,
+  `libdevice.exp`, `triton_helpers.maximum`), so a fix either rewrites
+  every such reference to an alias in every generated module, the exports
+  and the AOT writers, or gives the host function a name that no kernel
+  can take in everything that looks it up by the kernel's name:
+  `BoundKernel` (`getattr(module, self.kernel.name)`), the precompile
+  workers (`fn_spec.function_name`), the exports and the AOT writers. That
+  is the rework that generated-kernel-name-can-shadow-a-backend-helper and
+  kernel-named-like-a-builtin-breaks-its-generated-code describe for the
+  device function's name and for builtins. Refusing such a name would
+  refuse kernels that never read the module: the kernel named `tl_math`
+  runs its exp, sigmoid and division.
+- Pinned by: none.
+
+## triton-interpreter-runs-no-exact-libdevice-lowering
+
+- Area: the Triton backend under Triton's interpreter (`TRITON_INTERPRET=1`,
+  CPU tensors): every lowering that calls a function of
+  `triton.language.extra.libdevice`, Inductor's exact forms among them.
+- What is wrong: the interpreter has no libdevice functions; their stubs
+  return None, and the kernel raises `InterpreterError` ("cannot convert
+  None of type <class 'NoneType'> to tensor"). Kernels of one statement,
+  `out[tile] = torch.exp(x[tile])` (or `torch.exp2`, `torch.erf`) in
+  `for tile in hl.tile(x.size())` with `out = torch.empty_like(x)`,
+  `autotune_effort="none"`, on 64 float32 or float64 values: on
+  origin/main 5be9e494f the exp without `fast_math` (`libdevice.exp`), the
+  exp2 with and without it (`libdevice.exp2`) and the erf (`libdevice.erf`)
+  raise it, and the `fast_math` exp (`tl_math.exp`) runs. In a process with
+  `TORCHINDUCTOR_USE_FAST_MATH=1` origin/main lowers the exp of a kernel
+  without `fast_math` to `tl_math.exp` too, which runs. At the commit that
+  added this entry the `fast_math` exp (its `fast_expf` wrapper takes
+  `tl.exp` under the interpreter) and the `fast_math` exp2 (`tl.exp2`) run,
+  and a kernel without `fast_math` gets the exact forms in every process:
+  its exp, exp2 and erf raise it, with `TORCHINDUCTOR_USE_FAST_MATH=1` as
+  without it (measured on the CPU of an MI350 host, triton-rocm 3.9.0).
+- Since: on `main` when the entry was added.
+- Why deferred: the device code calls libdevice in the text that the
+  lowerings write, Inductor's `TritonOverrides` included (`libdevice.exp`,
+  `libdevice.exp2`, `libdevice.erf`, ...), so a fix either gives the
+  interpreter an implementation of each libdevice function that Helion
+  lowers to (in Triton's interpreter, or patched in by Helion's launcher
+  under `TRITON_INTERPRET=1`), or routes each such call through a module
+  wrapper with an interpreter branch, as the `fast_math` exp's
+  `fast_expf` wrapper does, for every libdevice function and dtype.
+- Pinned by: none.
+
 ## cute-lane-fold-carries-across-lanes
 
 - Area: CuTe backend, the cross-lane reduction fold

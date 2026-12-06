@@ -32,6 +32,7 @@ from helion._compiler.cross_loop_codegen import _outline_cross_loop_region
 from helion._compiler.cross_loop_codegen import _triton_root_requires_kernel_scope
 from helion._compiler.device_function import DeviceFunction
 from helion._compiler.device_function import SyncRole
+from helion._compiler.device_function import _ModuleHelperName
 from helion._compiler.program_id import PIDInfo
 from helion._compiler.tile_dependency import TILE_DEPENDENCY_SITE_ID_ATTR
 from helion._compiler.tile_dependency import CoordinateRelation
@@ -2237,6 +2238,106 @@ class TestCrossLoopCodegenHelpers(TestCase):
         guards = []
         rewritten = _dry_pass_rewrite(body, "live", frozenset(), guards)
         self.assertFalse(_dry_pass_binds(rewritten, guards, set()))
+
+    @pytest.mark.cpu_only
+    def test_fast_math_libdevice_imports_only_compute(self) -> None:
+        # Under fast_math the Triton backend calls libdevice's fast_expf and
+        # fast_dividef by their imported names; like tl_math.exp they only
+        # compute, so neither guards a statement nor counts as a write.
+        device_function = object.__new__(DeviceFunction)
+        device_function._has_raw_inline = False
+        device_function._raw_inline_names = set()
+        device_function._module_helper_markers = {}
+        device_function._libdevice_helpers = {}
+        cast("Any", device_function).codegen = SimpleNamespace(
+            device_function=device_function
+        )
+
+        def dry_pass(source: str, generated: int) -> str:
+            # The compiler emitted the first ``generated`` statements, whose
+            # helper calls GenerateASTFromInductor._lift marks.
+            body = ast.parse(source).body
+            for statement in body[:generated]:
+                device_function.mark_generated_module_statement(statement)
+            guards: list[ast.If] = []
+            rewritten = _dry_pass_rewrite(body, "live", frozenset(), guards)
+            self.assertTrue(_dry_pass_binds(rewritten, guards, set()))
+            return ast.unparse(rewritten)
+
+        def kind(source: str) -> str:
+            call = cast("ast.Call", ast.parse(source, mode="eval").body)
+            return cross_loop_codegen._effect_kind(call)
+
+        source = (
+            "alpha = fast_expf(m_i - m_ij)\n"
+            "p = fast_dividef(1.0, 1.0 + alpha)\n"
+            "tl.store(out, p)\n"
+        )
+        with device_function:
+            for statement in ast.parse(source).body[:2]:
+                call = cast("ast.Call", cast("ast.Assign", statement).value)
+                self.assertEqual(cross_loop_codegen._effect_kind(call), "pure")
+                self.assertFalse(cross_loop_codegen._may_write(call))
+            self.assertEqual(
+                dry_pass(source, 2),
+                "alpha = fast_expf(m_i - m_ij)\n"
+                "p = fast_dividef(1.0, 1.0 + alpha)\n"
+                "tl.store(out, p, mask=live)",
+            )
+            # A helper of the kernel's own under such a name is still a helper.
+            call = cast("ast.Call", ast.parse("fast_expf(x)", mode="eval").body)
+            self.assertEqual(
+                cross_loop_codegen._dry_pass_call_kind(call, frozenset({"fast_expf"})),
+                "helper",
+            )
+            # A kernel without raw code whose host function takes the names
+            # calls them under reserved plain names, which record the
+            # function; a name nothing reserved stays unknown.
+            for name, function in (
+                ("_helion_fast_expf", "fast_expf"),
+                ("_helion_libdevice_fast_dividef", "fast_dividef"),
+            ):
+                device_function._libdevice_helpers[name] = function
+            self.assertEqual(
+                dry_pass(
+                    "alpha = _helion_fast_expf(m_i - m_ij)\n"
+                    "p = _helion_libdevice_fast_dividef(1.0, 1.0 + alpha)\n"
+                    "tl.store(out, p)\n",
+                    2,
+                ),
+                "alpha = _helion_fast_expf(m_i - m_ij)\n"
+                "p = _helion_libdevice_fast_dividef(1.0, 1.0 + alpha)\n"
+                "tl.store(out, p, mask=live)",
+            )
+            self.assertEqual(kind("_helion_fast_expf(x)"), "pure")
+            self.assertEqual(kind("_helion_fast_expf_(x)"), "skipped")
+            # In a kernel with raw inline Triton code the compiler calls them
+            # under reserved names, whose markers record the function. A bare
+            # call there, or a raw call spelled like a reserved name, is the
+            # raw code's own and may write: the snippet's atomic runs only on
+            # the live pass.
+            device_function._has_raw_inline = True
+            device_function._raw_inline_names = {"fast_expf", "counter"}
+            for name in ("_helion_fast_expf", "_helion_libdevice_fast_dividef"):
+                device_function._module_helper_markers[name] = _ModuleHelperName(name)
+            self.assertEqual(
+                dry_pass(
+                    "alpha = _helion_fast_expf(m_i - m_ij)\n"
+                    "p = _helion_libdevice_fast_dividef(1.0, 1.0 + alpha)\n"
+                    "fast_expf: tl.constexpr = tl.atomic_add\n"
+                    "fast_expf(counter, 1)\n"
+                    "tl.store(out, p)\n",
+                    2,
+                ),
+                "alpha = _helion_fast_expf(m_i - m_ij)\n"
+                "p = _helion_libdevice_fast_dividef(1.0, 1.0 + alpha)\n"
+                "fast_expf: tl.constexpr = tl.atomic_add\n"
+                "if live:\n"
+                "    fast_expf(counter, 1)\n"
+                "tl.store(out, p, mask=live)",
+            )
+            self.assertEqual(kind("fast_expf(counter, 1)"), "skipped")
+            self.assertEqual(kind("_helion_fast_expf(x)"), "skipped")
 
     def test_opaque_tile_body_clone_is_structurally_identical(self) -> None:
         body = ast.parse("value = value * 2\nout[index] = value\n").body
