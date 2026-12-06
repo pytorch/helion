@@ -28,6 +28,9 @@ import cutlass.utils.blackwell_helpers as sm100_utils_flash
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
 from ._mlir_compat import ir
+from .device.sync import fence_release_shared_cluster as fence_release_shared_cluster
+from .device.sync import mbar_arrive_relaxed_cluster as mbar_arrive_relaxed_cluster
+from .device.sync import mbar_wait_shared_cluster as mbar_wait_shared_cluster
 from .epilogue_helpers import rcp_approx_ftz as rcp_approx_ftz
 
 
