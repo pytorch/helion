@@ -786,6 +786,73 @@ def test_counters_of_one_key_space_merge() -> None:
     assert merged[1].consumers[0].covered_obligations == {(2, None, None)}
 
 
+def test_last_ordinal_by_source_is_the_enumerated_maximum() -> None:
+    """A key's last position in a task order, derived symbolically, is the
+    largest ordinal of its tasks (enumeration is the oracle): block keys in
+    either PID order, strided ranges, overlapping pieces (the larger corner)
+    and a range clipped at the domain's end.  An L2-grouped order and a key
+    entering a range through a quotient have no closed form."""
+    from helion._testing import tile_dependency_oracle as oracle
+
+    tasks = _domain((10, 56), (11, 8), identity=0)
+    keys = _domain((0, 14), kind="event", identity=0)
+    k = coordinate_axis_symbol(0)
+
+    def items(*pieces: tuple[tuple[int, int], tuple[Any, ...], tuple[Any, ...]]):
+        return CoordinateRelation(
+            keys,
+            tasks,
+            tuple(
+                _CoordinateRelationPiece(((0, *box, 1),), (n, m))
+                for box, n, m in pieces
+            ),
+        )
+
+    block = items(((0, 14), (10, 4 * k, 4 * k + 4, 1), (11, 0, 8, 1)))
+    cases = [
+        block,
+        items(((0, 14), (10, k, k + 43, 14), (11, 0, 8, 1))),
+        items(
+            ((0, 14), (10, 4 * k, 4 * k + 4, 1), (11, 0, 1, 1)),
+            ((0, 7), (10, 4 * k, 4 * k + 1, 1), (11, 7, 8, 1)),
+        ),
+        items(((0, 14), (10, 4 * k, sympy.Min(4 * k + 6, 56), 1), (11, 2, 5, 1))),
+    ]
+    key_points, task_points = oracle.Points.of(keys, {}), oracle.Points.of(tasks, {})
+    for pid_order in ((10, 11), (11, 10)):
+        order = DenseTaskOrder.from_pid(tasks, pid_order)
+        assert order is not None
+        ordinals = order.ordinal_by_task.target_domain
+        ordinal_points = oracle.Points.of(ordinals, {})
+        values = ordinal_points.coordinates[ordinals.axis_order[0]]
+        ordinal = values[
+            oracle.relation_matrix(
+                order.ordinal_by_task, task_points, ordinal_points, {}
+            ).argmax(axis=1)
+        ]
+        for relation in cases:
+            last = relation.last_ordinal_by_source(order.ordinal_by_task)
+            assert last is not None, relation
+            held = oracle.relation_matrix(relation, key_points, task_points, {})
+            derived = oracle.relation_matrix(last, key_points, ordinal_points, {})
+            for key in range(14):
+                assert derived[key].sum() == 1, (relation, key)
+                assert values[derived[key].argmax()] == ordinal[held[key]].max(), (
+                    relation,
+                    pid_order,
+                    key,
+                )
+    grouped = DenseTaskOrder.from_pid(tasks, (10, 11), l2_group_size=4)
+    assert grouped is not None
+    assert block.last_ordinal_by_source(grouped.ordinal_by_task) is None
+    order = DenseTaskOrder.from_pid(tasks, (10, 11))
+    assert order is not None
+    quotient = items(
+        ((0, 14), (10, 8 * FloorDiv(k, 2), 8 * FloorDiv(k, 2) + 8, 1), (11, 0, 8, 1))
+    )
+    assert quotient.last_ordinal_by_source(order.ordinal_by_task) is None
+
+
 def test_a_one_key_counter_keeps_its_producer_inline() -> None:
     """The K loop reads every head the merge writes: its wait is one counter of
     all 16 merge tasks. Publishing it is one address, like a root arrival, so
