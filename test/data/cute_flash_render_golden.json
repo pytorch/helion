@@ -8,7 +8,7 @@
   "bwd_dense_hd64": {"sha256": "26e9824782b85534d41acc9d1a06ef85358382b1a11037410d4c3e8a0985bb1d", "lines": 636},
   "bwd_dense_hd64_persistent": {"sha256": "4701ac2f72b99276f943cacdbb68dc0d75119e91bf554ffa35e2baaeab302307", "lines": 754},
   "bwd_flex_hd128_two_cta": {"sha256": "3d0104456c294d4c3f00a3ea3431dcbc0f9044457a7be8a7e126e80283f34b4b", "lines": 1134},
-  "bwd_flex_hd256_pair": {"sha256": "4fe984ea8b926ce66ce5ccae53317de2b21d6711d52414efab532d85f44affdf", "lines": 1219},
+  "bwd_flex_hd256_pair": {"sha256": "b1b5b10644fc53ed7edfcc6758e924fce0f9b9d4037839f9db88dc2ea44ad8f0", "lines": 1207},
   "bwd_flex_hd64": {"sha256": "3c46e8688c64752cb7e2557c3b423911e78eb8562013c858ec9eabbe3fdc1c0f", "lines": 785},
   "bwd_flex_hd64_persistent": {"sha256": "2c859de8be1d2290ce6340dc188d3b8aa190674f4316e7842e4a3c566f3ecfea", "lines": 963},
   "fa4_2cta_causal_hd64": {"sha256": "6e78ac38184c8adda2632c7186d2c6ce9a7a85d02b9da9d94191d501283f8c24", "lines": 543},

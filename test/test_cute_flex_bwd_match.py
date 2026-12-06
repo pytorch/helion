@@ -697,6 +697,22 @@ def test_head_dim_256_pair_render() -> None:
             f"tSb_t = cute.make_tensor(fbwd_tmem_ptr + {off} + 128 * fbwd_b, " in code
         )
     assert "mbarrier_init(fbwd_stq_empty_ptr + fbwd_bi, 16)" in code
+    # The pair MMAs read the P and dS stages of both CTAs: every compute
+    # thread releases its stores at cluster scope and arrives on the leader's
+    # barrier (which counts every thread of both CTAs), and the MMA warp waits
+    # at cluster scope and acquires them; CTA-scoped arrivals and waits do not
+    # order the peer CTA's stores for the leader.
+    for name in ("p_full", "ds_full", "dsq_full"):
+        assert f"mbarrier_init(fbwd_{name}_ptr, 16 * 32)" in code
+        assert f"mbarrier_arrive(fbwd_{name}_ptr" not in code
+        assert f"mbar_spin_wait(fbwd_{name}_ptr" not in code
+        assert f"mbar_wait_shared_cluster(fbwd_{name}_ptr" in code
+        assert re.search(
+            r"\n( +)_helion_flash_rt\.fence_release_shared_cluster\(\)\n\1"
+            rf"_helion_flash_rt\.mbar_arrive_relaxed_cluster\(fbwd_{name}_ptr, "
+            r"cutlass\.Int32\(0\)\)\n",
+            code,
+        ), name
     # dK/dV role: S(0) before the loop, then dP(i) / S(i+1) / dV(i) / dK(i);
     # dQ role: S^T(i) / dP^T(i) / dQ(i-1) and the tail dQ, accumulating.
     gemms = [line for line in code.splitlines() if "gemm_ptx_dyn_qk(" in line]
