@@ -22,14 +22,18 @@ from __future__ import annotations
 
 import argparse
 import collections
+from contextlib import contextmanager
+from contextlib import nullcontext
 from contextlib import suppress
 import csv
 import dataclasses
 import datetime
 import gc
 import importlib.util
+import itertools
 import json
 import logging
+import math
 import os
 from pathlib import Path
 from pprint import pformat
@@ -37,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -62,6 +67,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 StrPath = str | os.PathLike[str]
 
@@ -109,6 +115,27 @@ MAMBA2_LARGE_SHAPE_MIN_FREE_MEMORY_BYTES = 100 * 1024**3
 _PATCHED_MAMBA_OPERATOR_CLASSES: set[type[Any]] = set()
 _PATCHED_ROPE_OPERATOR_CLASSES: set[type[Any]] = set()
 _PATCHED_GDN_OPERATOR_CLASSES: set[type[Any]] = set()
+_STABILIZED_OPERATOR_CLASSES: set[type[Any]] = set()
+_INPUT_SKIPPING_OPERATOR_CLASSES: set[type[Any]] = set()
+# How many first inputs each operator class drops (skip_first_tritonbench_inputs).
+_SKIPPED_FIRST_INPUTS: dict[type[Any], int] = {}
+
+# KERNEL_MAPPINGS arguments that this script handles instead of passing them
+# to TritonBench as flags.
+HARNESS_OPERATOR_ARGS = frozenset(
+    {"min_cuda_capability", "remove_flags", "skip_first_inputs"}
+)
+
+# TritonBench modes whose timed call runs a backward.
+BACKWARD_MODES = frozenset({"bwd", "fwd_bwd"})
+
+# TritonBench devices whose non-graph latency measurements of a backward are
+# steadied (stabilize_non_graph_timing), the default --settle-seconds, and the
+# length of a call (waited for) from which an implementation is not settled
+# (settle).
+STABILIZED_DEVICES = frozenset({"cuda", "xpu"})
+DEFAULT_SETTLE_SECONDS = 1.0
+SLOW_CALL_SECONDS = 1e-3
 
 _RopeInput = tuple[
     torch.Tensor,
@@ -287,8 +314,121 @@ def patch_rope_tritonbench_inputs(operator_name: str, Operator: type[Any]) -> No
 
         Operator.prepare_input = prepare_input
         Operator.get_bwd_fn = get_bwd_fn
+    else:
+        # The TritonBench that yields the tensors from get_input_iter times
+        # torch.autograd.grad of q and k, which leaves q.grad and k.grad unset,
+        # while its backward accuracy check reads them ("No gradients were
+        # computed"); and its _save_for_backward draws new upstream gradients
+        # dq, dk in every implementation's benchmark method. Keep the first
+        # pair for all the implementations of an input (they get the same q
+        # and k), and store what the timed closure computes as the .grad of
+        # leaf views of q and k, which it returns: TritonBench's accuracy
+        # check fills the tensors that the closure returns with NaN, unless
+        # they are leaves that require grad, and q and k are not leaves.
+        original_save_for_backward = Operator._save_for_backward
+
+        def save_for_backward(
+            self: Any,  # noqa: ANN401
+            q: torch.Tensor,
+            k: torch.Tensor,
+        ) -> None:
+            saved = self.__dict__.get("_helion_rope_upstream")
+            if saved is None or saved[0] is not q or saved[1] is not k:
+                original_save_for_backward(self, q, k)
+                saved = (q, k, self.dq, self.dk)
+                self._helion_rope_upstream = saved
+            self.q, self.k, self.dq, self.dk = saved
+
+        def grad_storing_bwd_fn(
+            self: Any,  # noqa: ANN401
+            fwd_fn: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+        ) -> Callable[[], list[torch.Tensor]]:
+            q_out, k_out = fwd_fn()
+            q, k, dq, dk = self.q, self.k, self.dq, self.dk
+            q_view, k_view = q.detach().requires_grad_(), k.detach().requires_grad_()
+
+            def bwd_fn() -> list[torch.Tensor]:
+                # Drop the last call's gradients first, as the timer drops
+                # what TritonBench's closure returns.
+                q_view.grad = k_view.grad = None
+                q_view.grad, k_view.grad = torch.autograd.grad(
+                    (q_out, k_out),
+                    (q, k),
+                    (dq, dk),
+                    allow_unused=True,
+                    retain_graph=True,
+                )
+                return [q_view, k_view]
+
+            return bwd_fn
+
+        Operator._save_for_backward = save_for_backward
+        Operator.get_bwd_fn = grad_storing_bwd_fn
 
     _PATCHED_ROPE_OPERATOR_CLASSES.add(Operator)
+
+
+# Tolerances of each gdn_fwd_h state, relative to the reference state: of
+# the error's Frobenius norm and of its largest element (gdn_states_close).
+GDN_STATE_RTOL = 0.1
+GDN_STATE_MAX_RTOL = 0.2
+# Elements of the states compared at once (gdn_states_close): their float64
+# copies stay near 400 MB, where the whole output at batch 16 and seqlen 4096
+# would take about 18 GB.
+GDN_STATE_GROUP_ELEMENTS = 1 << 24
+
+
+def gdn_states_close(output: torch.Tensor, reference: torch.Tensor) -> bool:
+    """Whether every state ``h[b, chunk, head]`` (a dhead x dstate matrix) of a
+    gdn_fwd_h output is close to the reference's: the error's Frobenius norm
+    within ``GDN_STATE_RTOL`` of the state's, and its largest element within
+    ``GDN_STATE_MAX_RTOL`` of the state's largest.
+
+    The recurrence rounds ``h`` and ``v_new`` to bf16 every chunk, and a state
+    element is a sum of terms far larger than itself, so a correct kernel's
+    error follows the size of the state, not of the element: an elementwise
+    ``allclose`` rejects exact float64 results and the eager reference itself
+    under a 1e-4 change of the gates, and at seqlen 4096 the eager fp32 result
+    and Helion's.  On TritonBench's six inputs, correct results (eager without
+    tf32 or with the gates rounded through log2 units, Helion, FLA with
+    log2-unit gates, float64 with and without the bf16 rounding points) stay
+    below 0.04 and 0.1 of these measures.  A wrong gate convention (FLA as
+    TritonBench calls it), an off-by-one chunk, a missing decay or term, or a
+    zeroed state reach 1 or more of both, and a zeroed 16x16 tile (0.2% of a
+    state) 0.26 or more of the second.  An all-zero reference state (the
+    first chunk) must stay exactly zero, and both tensors must be finite and
+    of the same dtype (as ``torch.allclose`` requires).  The measures are
+    taken in float64, so large states cannot overflow them, over groups of
+    whole states of about ``GDN_STATE_GROUP_ELEMENTS`` elements, so the
+    float64 copies stay small.
+    """
+    if output.shape != reference.shape or output.dtype != reference.dtype:
+        return False
+    states = output.reshape(-1, *output.shape[-2:])
+    reference_states = reference.reshape(-1, *reference.shape[-2:])
+    group = max(
+        1, GDN_STATE_GROUP_ELEMENTS // max(1, states.shape[-2] * states.shape[-1])
+    )
+    dims = (-2, -1)
+    for output_group, reference_group in zip(
+        states.split(group), reference_states.split(group), strict=True
+    ):
+        if (
+            not torch.isfinite(output_group).all()
+            or not torch.isfinite(reference_group).all()
+        ):
+            return False
+        expected = reference_group.double()
+        error = output_group.double() - expected
+        for measure, rtol in (
+            (torch.linalg.vector_norm, GDN_STATE_RTOL),
+            (lambda x, dim: x.abs().amax(dim=dim), GDN_STATE_MAX_RTOL),
+        ):
+            if not (
+                measure(error, dim=dims) <= rtol * measure(expected, dim=dims)
+            ).all():
+                return False
+    return True
 
 
 def patch_gdn_tritonbench(operator_name: str, Operator: type[Any]) -> None:
@@ -316,23 +456,311 @@ def patch_gdn_tritonbench(operator_name: str, Operator: type[Any]) -> None:
         fn: Callable[[], torch.Tensor],
         baseline_fn: Callable[[], torch.Tensor],
     ) -> bool:
-        output = fn()
-        baseline_output = baseline_fn()
-
-        if torch.isnan(output).any():
-            return False
-
-        # bf16 reduction order vs the eager fp32 baseline drifts in this
-        # dot-heavy kernel. TritonBench's own GDN accuracy path used the
-        # smaller bf16 tolerance; batch>=16 needs the wider dashboard tolerance
-        # because the 16x longer accumulations drift further.
-        if output.shape[0] >= 16:
-            return torch.allclose(output, baseline_output, rtol=0.5, atol=2.0)
-        return torch.allclose(output, baseline_output, rtol=0.1, atol=0.3)
+        return gdn_states_close(fn(), baseline_fn())
 
     Operator.get_shape_iter = get_shape_iter
     Operator.accuracy = accuracy
     _PATCHED_GDN_OPERATOR_CLASSES.add(Operator)
+
+
+def skip_first_tritonbench_inputs(Operator: type[Any], count: int) -> None:
+    """Make the operator's runs from now on drop its first ``count`` inputs.
+
+    Unlike ``--input-id``, which TritonBench rejects with
+    ``--input-sample-mode equally-spaced-k`` (Benchmark CI's mode), this
+    works in every sample mode: the operator simply has fewer inputs. Every
+    kernel mapping sets the count of its operator class before its run, 0
+    when it skips none, as mappings share operator classes (a forward and its
+    ``-bwd`` kernel). The wrapper skips for instances of that class only, so
+    a subclass that inherits it keeps its own count.
+    """
+    _SKIPPED_FIRST_INPUTS[Operator] = count
+    if count <= 0 or Operator in _INPUT_SKIPPING_OPERATOR_CLASSES:
+        return
+    get_input_iter = Operator.get_input_iter
+
+    def skipping_get_input_iter(self: object) -> Iterator[object]:
+        inputs = get_input_iter(self)
+        if type(self) is not Operator:
+            return inputs
+        return itertools.islice(inputs, _SKIPPED_FIRST_INPUTS[Operator], None)
+
+    Operator.get_input_iter = skipping_get_input_iter
+    _INPUT_SKIPPING_OPERATOR_CLASSES.add(Operator)
+
+
+def kernel_operator_args(mapping: tuple[Any, ...]) -> dict[str, Any]:
+    """The arguments dict of a KERNEL_MAPPINGS entry (its last element, if any)."""
+    return mapping[-1] if isinstance(mapping[-1], dict) else {}
+
+
+def unsupported_hardware_reason(operator_args: dict[str, Any]) -> str | None:
+    """Why this device cannot run a kernel whose KERNEL_MAPPINGS entry sets
+    ``min_cuda_capability``, or None if it can (or the entry sets none)."""
+    required = operator_args.get("min_cuda_capability")
+    if required is None:
+        return None
+    major, minor = required
+    needed = f"an NVIDIA GPU of compute capability {major}.{minor} or newer"
+    if not (is_cuda() and torch.cuda.is_available()):
+        return f"it needs {needed}, and this is {get_device_name() or 'no NVIDIA GPU'}"
+    if torch.cuda.get_device_capability() < (major, minor):
+        found = ".".join(map(str, torch.cuda.get_device_capability()))
+        return f"it needs {needed}, and {get_device_name()} is {found}"
+    return None
+
+
+def tritonbench_mode_args(tritonbench_args: list[str]) -> argparse.Namespace:
+    """TritonBench's ``--mode`` and mode flags among these arguments."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--mode", default="fwd")
+    for flag in ("--bwd", "--fwd-bwd", "--fwd-no-grad"):
+        parser.add_argument(flag, action="store_true")
+    return parser.parse_known_args(tritonbench_args)[0]
+
+
+def times_backward(tb_args: argparse.Namespace) -> bool:
+    """Whether a TritonBench run with these parsed arguments times a backward.
+
+    TritonBench runs each mode of ``--mode`` (a comma-separated list) in turn,
+    and in each its operator takes the last of the ``--fwd``, ``--bwd``,
+    ``--fwd-bwd`` and ``--fwd-no-grad`` flags given instead
+    (``_translate_mode``; the pinned TritonBench has no ``--fwd``).
+    """
+    modes = set(tb_args.mode.split(","))
+    for flag in ("fwd", "bwd", "fwd_bwd", "fwd_no_grad"):
+        if getattr(tb_args, flag, False):
+            modes = {flag}
+    return not modes.isdisjoint(BACKWARD_MODES)
+
+
+@contextmanager
+def override_stale_capture_stream() -> Iterator[None]:
+    """Let autograd capture a backward whose graph was recorded on another stream.
+
+    TritonBench's backward closures run the forward on their first call, and
+    that call is the runtime estimate on the default stream. The graph timer
+    then captures the backward on a side stream. Since PyTorch 2.13
+    (pytorch/pytorch#180090) autograd refuses that capture ("autograd node ...
+    has a stale reference to the default stream (stream 0) from warmup")
+    unless ``set_override_stale_capture_stream(True)`` redirects the recorded
+    streams to the capturing one. The setting is process-global, so restore it
+    afterwards. Older PyTorch has no such setting; the context does nothing.
+    """
+    set_override = getattr(
+        torch.autograd.graph, "set_override_stale_capture_stream", None
+    )
+    if set_override is None:
+        yield
+        return
+    # The getter came with the setting (pytorch/pytorch#180090).
+    previous = bool(torch._C._override_stale_capture_stream())
+    set_override(True)
+    try:
+        yield
+    finally:
+        set_override(previous)
+
+
+def backward_graph_capture_error(device: str) -> str | None:
+    """Why a backward cannot be timed in a CUDA graph here, or None if it can.
+
+    Replays TritonBench's order on a small autograd graph: the forward on the
+    current stream, a warm-up backward on a side stream, then capture through
+    ``torch.cuda.graph`` (its private capture stream). The replayed graph must
+    recompute the gradients: a backward that ran outside the capture would
+    leave a graph that times nothing. Devices other than CUDA/HIP keep their
+    own graph path and are not probed.
+    """
+    if device != "cuda" or not torch.cuda.is_available():
+        return None
+    try:
+        with override_stale_capture_stream():
+            x = torch.randn(64, 64, device=device, requires_grad=True)
+            w = torch.randn(64, 64, device=device, requires_grad=True)
+            dy = torch.randn(64, 64, device=device)
+            y = torch.relu(x @ w)
+            expected = torch.autograd.grad(y, (x, w), dy, retain_graph=True)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                y.backward(dy, retain_graph=True)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    x.grad = None
+                    w.grad = None
+                    y.backward(dy, retain_graph=True)
+            torch.cuda.synchronize()
+            grads = (x.grad, w.grad)
+            for grad in grads:
+                assert grad is not None
+                grad.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            if not all(
+                itertools.starmap(torch.allclose, zip(grads, expected, strict=True))
+            ):
+                return "the replayed graph does not recompute the gradients"
+            graph.reset()
+    except Exception as e:
+        # Any failure means the benchmark has to be timed without graphs.
+        first_line = str(e).partition("\n")[0]
+        return f"{type(e).__name__}: {first_line}"
+    return None
+
+
+def call_untimed(
+    fn: Callable[[], object], grad_to_none: list[torch.Tensor] | None
+) -> None:
+    """Call a benchmark function once, as TritonBench's timers do, and wait
+    for the device, which bounds the queued work to one call."""
+    for tensor in grad_to_none or ():
+        tensor.grad = None
+    fn()
+    if torch.accelerator.is_available():
+        torch.accelerator.synchronize()
+
+
+def settle(
+    fn: Callable[[], object],
+    grad_to_none: list[torch.Tensor] | None,
+    seconds: float,
+) -> None:
+    """Call a benchmark function untimed for ``seconds``, unless its calls are
+    slow: once neither of its first two calls took less than
+    ``SLOW_CALL_SECONDS``, it gets no more.
+
+    The untimed calls wait out a transient of host time (up to about 20 us per
+    call of rms_norm's backward on an MI350 host, with the threads pinned),
+    which is small against a call of a millisecond or more. When such a call
+    is bound by device time, a second of untimed calls keeps the device busy,
+    and that changes its timing: grouped_gemm's aten_grouped_mm baseline at
+    about 4 ms read 5% slower after it on that host.
+    """
+    deadline = time.perf_counter() + seconds
+    fastest = float("inf")
+    for calls in itertools.count(1):
+        if time.perf_counter() >= deadline:
+            return
+        start = time.perf_counter()
+        call_untimed(fn, grad_to_none)
+        fastest = min(fastest, time.perf_counter() - start)
+        if calls >= 2 and fastest >= SLOW_CALL_SECONDS:
+            return
+
+
+def l3_domain_cpus(cpu: int) -> set[int] | None:
+    """The CPUs that share ``cpu``'s last-level cache, or None where Linux's
+    sysfs does not say."""
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list")
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return None
+    cpus: set[int] = set()
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+@contextmanager
+def threads_in_one_l3_domain() -> Iterator[None]:
+    """Keep every thread of this process in the L3 domain of the CPU the
+    calling thread runs on, and restore their CPU affinities afterwards.
+
+    A backward hands its work to autograd's device thread and waits for it;
+    on a CPU with several L3 domains (AMD EPYC CCDs), a call whose two threads
+    sit in different domains took 1.6x the host time on an MI350 host. Threads
+    started inside are confined too, until the context ends. Does nothing
+    outside Linux or when the calling thread may only run in one domain
+    anyway.
+    """
+    try:
+        stat = Path("/proc/thread-self/stat").read_text()
+        allowed = os.sched_getaffinity(0)
+    except OSError:
+        yield
+        return
+    cpu = int(stat.rsplit(")", 1)[1].split()[36])
+    cpus = (l3_domain_cpus(cpu) or set()) & allowed
+    if not cpus or cpus == allowed:
+        yield
+        return
+    previous: dict[int, set[int]] = {}
+    for tid in map(int, os.listdir("/proc/self/task")):
+        with suppress(OSError):  # the thread exited meanwhile
+            previous[tid] = os.sched_getaffinity(tid)
+            os.sched_setaffinity(tid, cpus)
+    try:
+        yield
+    finally:
+        # Threads started meanwhile get the caller's former CPUs.
+        for tid in map(int, os.listdir("/proc/self/task")):
+            with suppress(OSError):
+                os.sched_setaffinity(tid, previous.get(tid, allowed))
+
+
+def stabilize_non_graph_timing(
+    Operator: type[Any], settle_seconds: float, pin_threads: bool
+) -> None:
+    """Steady the host before each latency measurement of a backward taken
+    without CUDA graphs: after an implementation's first call, keep the
+    process's threads in one L3 domain (``pin_threads``) and, if its calls
+    are fast, call it untimed for ``settle_seconds`` (``settle``) before
+    TritonBench times it.
+
+    Such a measurement charges host time, which dominates for small kernels,
+    and TritonBench starts it right after the call in which Helion autotuned
+    or another implementation compiled. Measured with rms_norm's backward on
+    an MI350 host: whenever the main thread and autograd's device thread run
+    in different L3 domains, a call takes ~95 instead of ~59 us of host time.
+    After the process did something else for a while (an autotune that
+    benchmarks in a subprocess, a compile, even a busy Python loop) the
+    scheduler often places them apart and needs 0.1-0.5 s of calls to bring
+    them together, and it moves them apart again now and then. Pinned to one
+    domain, no 50 ms slice exceeded 75 us (18 of 360 did unpinned). A forward
+    runs without autograd's device thread, and a graph replay times only
+    device work, so those measurements are left alone. The settings are
+    fixed for the process.
+    """
+    if (settle_seconds <= 0 and not pin_threads) or (
+        Operator in _STABILIZED_OPERATOR_CLASSES
+    ):
+        return
+    measure_latency = Operator._measure_latency
+
+    def _measure_latency(
+        self: Any,  # noqa: ANN401
+        fn: Callable[[], object],
+        warmup: int | None,
+        rep: int | None,
+        repcnt: int | None,
+    ) -> object:
+        if (
+            self.use_cuda_graphs
+            or self.device not in STABILIZED_DEVICES
+            or self.mode.value not in BACKWARD_MODES
+        ):
+            return measure_latency(self, fn, warmup, rep, repcnt)
+        grad_to_none = self.get_grad_to_none(self.example_inputs)
+        # The first call autotunes or compiles, and the worker processes it
+        # starts inherit the caller's CPU affinity: make it before pinning.
+        call_untimed(fn, grad_to_none)
+        with threads_in_one_l3_domain() if pin_threads else nullcontext():
+            settle(fn, grad_to_none, settle_seconds)
+            return measure_latency(self, fn, warmup, rep, repcnt)
+
+    Operator._measure_latency = _measure_latency
+    _STABILIZED_OPERATOR_CLASSES.add(Operator)
+
+
+def settle_seconds_arg(text: str) -> float:
+    """``--settle-seconds``: a finite, non-negative number of seconds."""
+    seconds = float(text)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError(f"not a duration in seconds: {text!r}")
+    return seconds
 
 
 def helion_benchmark_method_name(func_name: str) -> str:
@@ -418,6 +846,9 @@ KERNEL_MAPPINGS: dict[str, tuple[str, ...]] = {
         "rms_norm_tritonbench",
         {
             "num_inputs": 5,  # rms_norm-bwd has 6 inputs total but last input raises Triton OOM at default config: https://github.com/pytorch/helion/issues/711
+            # Benchmark CI publishes this kernel's timings without graphs, which
+            # include host time. Graph capture works (backward_graph_capture_error)
+            # but would time something else.
             "remove_flags": ["--cudagraph"],
         },
     ),
@@ -434,8 +865,11 @@ KERNEL_MAPPINGS: dict[str, tuple[str, ...]] = {
         "examples.rope",
         "rope_tritonbench",
         {
-            # tritonbench's torch_compile rope-bwd recompiles during CUDA graph
-            # capture, causing "Offset increment outside graph capture" errors.
+            # In a CUDA graph the backward is not timed: on an MI350 the eager
+            # baseline read 2e-06 ms and failed the gradient check ("baseline
+            # has grad=False"). Likely cause: TritonBench's graph timer detaches
+            # each grad_to_none tensor in place, and rope's are the non-leaf
+            # q and k of the input.
             "remove_flags": ["--cudagraph"],
         },
     ),
@@ -498,6 +932,7 @@ KERNEL_MAPPINGS: dict[str, tuple[str, ...]] = {
         "layer_norm_tritonbench",
         {
             "num_inputs": 10,  # layer_norm-bwd takes long time on Benchmark CI, so use fewer inputs instead.
+            # As for rms_norm-bwd: Benchmark CI's timings of it are without graphs.
             "remove_flags": ["--cudagraph"],
         },
     ),
@@ -594,7 +1029,11 @@ KERNEL_MAPPINGS: dict[str, tuple[str, ...]] = {
         {
             "d_head": 128,  # Set default head dimension to 128 for TLX attention compatibility
             "num_inputs": 6,  # flash_attention takes long time on Benchmark CI, so use fewer inputs instead.
-            "input_id": 1,
+            # The first input (SeqLen 128) is shorter than the pinned Blackwell
+            # forward config's 256-row tile.
+            "skip_first_inputs": 1,
+            # The kernel uses Blackwell-only PTX (mul.f32x2).
+            "min_cuda_capability": (10, 0),
         },
     ),
     "mamba2_chunk_scan": (
@@ -637,6 +1076,16 @@ KERNEL_METRIC_MAPPINGS: dict[str, dict[str, str]] = {
         "helion_add-latency": "helion_latency_ms",
     },
     "vector_exp": {
+        "torch_exp": "baseline",
+        "triton_exp-speedup": "triton_speedup",
+        "triton_exp-accuracy": "triton_accuracy",
+        "torch_compile_exp-speedup": "torch_compile_speedup",
+        "torch_compile_exp-accuracy": "torch_compile_accuracy",
+        "helion_exp_tritonbench-speedup": "helion_speedup",
+        "helion_exp_tritonbench-accuracy": "helion_accuracy",
+        "helion_exp_tritonbench-latency": "helion_latency_ms",
+    },
+    "vector_exp-bwd": {
         "torch_exp": "baseline",
         "triton_exp-speedup": "triton_speedup",
         "triton_exp-accuracy": "triton_accuracy",
@@ -1355,6 +1804,8 @@ def run_kernel(
     kernel_mappings: dict[str, tuple[str, ...]] | None = None,
     kernel_metric_mappings: dict[str, dict[str, str]] | None = None,
     measure_compile_time: bool = False,
+    settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    pin_threads: bool = True,
 ) -> None:
     """Run a kernel benchmark, handling both single and multiple variants."""
     # Use provided mappings or default to global mappings
@@ -1403,6 +1854,11 @@ def run_kernel(
             tritonbench_module, module_path, func_name = mapping
             variants = [(module_path, func_name)]
 
+    unsupported = unsupported_hardware_reason(operator_args)
+    if unsupported is not None:
+        print(f"Skipping {kernel_name}: {unsupported}", file=sys.stderr)
+        return
+
     # Run all variants in the same benchmark
     run_kernel_variants(
         kernel_name,
@@ -1414,6 +1870,8 @@ def run_kernel(
         results,
         active_metrics,
         measure_compile_time=measure_compile_time,
+        settle_seconds=settle_seconds,
+        pin_threads=pin_threads,
     )
 
 
@@ -1427,6 +1885,8 @@ def run_kernel_variants(
     results: list[RunResult],
     kernel_metric_mappings: dict[str, dict[str, str]] | None = None,
     measure_compile_time: bool = False,
+    settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    pin_threads: bool = True,
 ) -> None:
     """Run kernel variants in the same benchmark run."""
 
@@ -1464,7 +1924,7 @@ def run_kernel_variants(
 
         operator_custom_args_applied = {}
         for arg_name, arg_value in operator_args.items():
-            if arg_name == "remove_flags":
+            if arg_name in HARNESS_OPERATOR_ARGS:
                 continue
             arg_flag = f"--{arg_name.replace('_', '-')}"
             # Only apply if not already specified on command line
@@ -1500,6 +1960,21 @@ def run_kernel_variants(
     # Parse known args and collect unknown ones for operator
     tb_args, unknown_args = tb_parser.parse_known_args(tritonbench_args)
 
+    # Decide before any autotuning whether the backward can be graph-timed.
+    graph_capture: AbstractContextManager[None] = nullcontext()
+    if tb_args.cudagraph and times_backward(tb_args):
+        capture_error = backward_graph_capture_error(tb_args.device)
+        if capture_error is None:
+            graph_capture = override_stale_capture_stream()
+        else:
+            print(
+                f"CUDA graph capture of a backward pass fails here "
+                f"({capture_error}); timing {kernel_name} without CUDA graphs.",
+                file=sys.stderr,
+            )
+            tritonbench_args = [arg for arg in tritonbench_args if arg != "--cudagraph"]
+            tb_args.cudagraph = False
+
     # Import and get the operator class
     try:
         operator_module = importlib.import_module(tritonbench_module)
@@ -1507,6 +1982,14 @@ def run_kernel_variants(
         patch_rope_tritonbench_inputs(operator_name, Operator)
         patch_mamba2_tritonbench_inputs(operator_name, Operator)
         patch_gdn_tritonbench(operator_name, Operator)
+        skipped_inputs = (operator_args or {}).get("skip_first_inputs", 0)
+        if skipped_inputs:
+            print(
+                f"Skipping the first {skipped_inputs} input(s) of {operator_name}",
+                file=sys.stderr,
+            )
+        skip_first_tritonbench_inputs(Operator, skipped_inputs)
+        stabilize_non_graph_timing(Operator, settle_seconds, pin_threads)
     except ImportError as e:
         print(
             f"Error: Could not import operator '{operator_name}' from tritonbench",
@@ -1737,7 +2220,8 @@ def run_kernel_variants(
 
     with tempfile.NamedTemporaryFile(mode="w+t", suffix=".csv") as tmp:
         tritonbench_args.extend(["--output", tmp.name])
-        tritonbench_run(tritonbench_args)
+        with graph_capture:
+            tritonbench_run(tritonbench_args)
         tmp.seek(0)
         try:
             process_result(
@@ -2056,6 +2540,22 @@ def main() -> None:
         help="Measure and report Helion kernel compile time (seconds) for each input shape. "
         "Results are included in JSON output as helion_compile_time_s metric.",
     )
+    parser.add_argument(
+        "--settle-seconds",
+        type=settle_seconds_arg,
+        default=DEFAULT_SETTLE_SECONDS,
+        help="When a backward is timed without CUDA graphs, call each "
+        "implementation untimed for this many seconds after its first call (in "
+        "which Helion autotunes) before measuring its latency, unless the first "
+        "two of these calls each take a millisecond or more. 0 disables.",
+    )
+    parser.add_argument(
+        "--no-pin-threads",
+        action="store_true",
+        help="When a backward is timed without CUDA graphs, do not keep the "
+        "process's threads in one L3 domain while an implementation is settled "
+        "and timed.",
+    )
 
     # Parse known args to get the kernel name, pass rest to tritonbench
     args, tritonbench_args = parser.parse_known_args()
@@ -2069,10 +2569,12 @@ def main() -> None:
     if "--rtol" not in tritonbench_args:
         tritonbench_args.extend(["--rtol", "1e-2"])
 
-    # Check if --bwd flag is used directly and ban it
-    if "--bwd" in tritonbench_args:
+    # A backward runs through its -bwd kernel, whose KERNEL_MAPPINGS entry
+    # holds the flags it needs (remove_flags, num_inputs) and whose metric
+    # names are its own: ban TritonBench's other routes to one.
+    if times_backward(tritonbench_mode_args(tritonbench_args)):
         print(
-            "Error: Direct usage of --bwd flag is not allowed. Please use the -bwd suffix in the operator name instead.\n"
+            "Error: Direct usage of --bwd, --fwd-bwd or a --mode with bwd or fwd_bwd is not allowed. Please use the -bwd suffix in the operator name instead.\n"
             "Example: Instead of 'python benchmarks/run.py --op layer_norm --bwd', use 'python benchmarks/run.py --op layer_norm-bwd'",
             file=sys.stderr,
         )
@@ -2167,6 +2669,16 @@ def main() -> None:
             assert kernel in active_metric_mappings, (
                 f"Unable to find kernel in metric mappings: {kernel}"
             )
+            # Benchmark CI skips a kernel whose line lists no implementations.
+            # It needs the line: its `grep "^$kernel:"` fails without one, and
+            # under `set -e` that ends the whole step.
+            unsupported = unsupported_hardware_reason(
+                kernel_operator_args(active_kernel_mappings.get(kernel, ({},)))
+            )
+            if unsupported is not None:
+                print(f"Warning: skipping {kernel}: {unsupported}", file=sys.stderr)
+                print(f"{kernel}: impls= baseline=")
+                continue
 
             # Extract implementation names that have speedup metrics
             implementations = []
@@ -2280,6 +2792,8 @@ def main() -> None:
                 active_kernel_mappings,
                 active_metric_mappings,
                 measure_compile_time=args.measure_compile_time,
+                settle_seconds=args.settle_seconds,
+                pin_threads=not args.no_pin_threads,
             )
         else:
             print(
@@ -2298,6 +2812,8 @@ def main() -> None:
                     active_kernel_mappings,
                     active_metric_mappings,
                     measure_compile_time=args.measure_compile_time,
+                    settle_seconds=args.settle_seconds,
+                    pin_threads=not args.no_pin_threads,
                 )
     else:
         # Run all kernels
@@ -2316,6 +2832,8 @@ def main() -> None:
                 active_kernel_mappings,
                 active_metric_mappings,
                 measure_compile_time=args.measure_compile_time,
+                settle_seconds=args.settle_seconds,
+                pin_threads=not args.no_pin_threads,
             )
 
     if args.output:

@@ -28,6 +28,35 @@ python benchmarks/run.py --metrics speedup --kernel <kernel_name>
 
 CUDA graph benchmarking reduces kernel launch overhead and provides timing that better represents deployment scenarios where cuda graph is used.
 
+### Backward benchmarks
+
+`-bwd` kernels (`python benchmarks/run.py --op softmax-bwd --cudagraph`) time
+only the backward. TritonBench records each implementation's autograd graph
+on the default stream and captures the backward on a side stream, which
+PyTorch 2.13 and later refuse unless
+`torch.autograd.graph.set_override_stale_capture_stream(True)` is set; the
+script sets it for these runs. Before any autotuning it captures a small
+backward the same way, and if that fails it times the kernel without CUDA
+graphs and prints why. A backward runs only through its `-bwd` kernel, whose
+entry holds the flags it needs: the script refuses TritonBench's `--bwd`,
+`--fwd-bwd` and a `--mode` with `bwd` or `fwd_bwd`.
+
+### Timing without CUDA graphs
+
+Without CUDA graphs the timer charges host time, which dominates for small
+kernels, and that host time depends on where the scheduler places the
+process's threads: a backward hands its work to autograd's device thread, and
+on CPUs with several L3 domains (AMD EPYC) a call whose two threads sit in
+different domains takes about 1.6x as long. Right after an autotune or a
+compile they are often apart. So when a backward (`-bwd` kernels) is timed
+without graphs, after each implementation's first call (the one in which
+Helion autotunes) the script keeps all threads in one L3 domain
+(`--no-pin-threads` turns this off) and calls the implementation untimed for
+`--settle-seconds` (default 1) before TritonBench times it. An implementation
+whose first two of these calls each take a millisecond or more gets no more
+of them: its host time matters little, and a second of device work can change
+its timing. Forward timings are left as they are.
+
 ### Dist-MoE routing on CuTe
 
 [The Helion kernel](cute/dist_moe/layout_kernel.py) builds the expert layout
