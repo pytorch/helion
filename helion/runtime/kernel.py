@@ -6006,8 +6006,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             else:
                 clean_args.append(arg)
 
-        # Pass the config to RefModeContext
-        with RefModeContext(self.env, self._config):
+        # Pass the config to RefModeContext. Ref mode does not autotune, so
+        # without a config of its own a kernel whose calls select among the
+        # configs given to it takes the first of them.
+        config = self._config
+        if config is None and self.kernel._selects_given_config():
+            config = self.kernel.configs[0]
+        with RefModeContext(self.env, config):
             result = self.kernel.fn(*clean_args)
             return cast("_R", result)
 
