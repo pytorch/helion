@@ -23,6 +23,7 @@ from helion._compiler.cute.cute_mma_dag import (
 )
 from helion._compiler.cute.cute_mma_dag import paged_attention_boundary_prefetch_choices
 from helion._compiler.cute.cute_mma_dag_seeds import VALUE_RING_TILES_SEED
+from helion._compiler.cute.cutedsl_compat import hinted_cp_async_available
 from helion._compiler.cute.paged_attention_config import (
     paged_attention_boundary_prefetch_ahead_reason,
 )
@@ -655,7 +656,23 @@ def test_a_fixed_distance_moves_every_paired_candidate_onto_the_balanced_partiti
         # The seeds of the other schedules have no such prefetch: the search
         # rejects them, and only them.
         forced, failures = transferred_seeds(spec, {KEY: 96})
-        assert len(failures) == len(moves) - len(paired) == 12
+        others = [
+            (seed, moved)
+            for seed, moved in moves
+            if seed.config["cute_mma_dag_pass_warps"] != PAIRED
+        ]
+        assert all(moved is None for _seed, moved in others)
+        # The ordinary warp schedule also offers its staged cp.async loads
+        # with an L2 eviction hint when nvdisasm can verify the instruction.
+        hinted = [
+            seed
+            for seed, _moved in others
+            if seed.config.get("cute_mma_dag") == "warp"
+            and seed.config["cute_mma_dag_pass_warps"] == "off"
+            and "l2_last" in seed.config.get("load_eviction_policies", ())
+        ]
+        assert len(hinted) == int(hinted_cp_async_available())
+        assert len(failures) == len(others) == 11 + len(hinted)
         assert all(KEY in failure for failure in failures)
         assert forced[0] == paired[0][1]
         # A fixed page count moves every paired seed to one unit per CTA,
