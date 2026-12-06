@@ -17,6 +17,8 @@ the core steps is part of the search-surface identity and must not move.
 
 from __future__ import annotations
 
+from collections import defaultdict
+import operator
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -31,6 +33,7 @@ from ...autotuner.config_spec import CuteVectorWidthSpec
 from ...autotuner.config_spec import NumThreadsSpec
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
+from ..fx_side_effects import is_impure_node
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
@@ -70,6 +73,162 @@ def _cute_tcgen05_output_store_facts(
     if not widths:
         return None, 1
     return max(widths), len(stores)
+
+
+def _side_effect_reads_a_tile(device_ir: DeviceIR, matmul: torch.fx.Node) -> bool:
+    """Whether a retained effect needs tile coordinates across branch choices.
+
+    A runtime branch can take either arm. For a configured branch, all its
+    joined operands need to agree on which side executes. Check the two
+    sides together when their independent per-value proof is insufficient.
+    """
+    # The language and DeviceIR finish registering their lowerings after
+    # this search module is imported.
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..device_ir import IfGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from ..node_masking import METADATA_TARGETS
+    from ..node_masking import LaneReads
+    from .cute_mma import _config_picks_the_side
+    from .memory_ops import _CUTE_MATMUL_TARGETS
+    from .row_reduction_carry import phase_region
+
+    def reaches_root(
+        root: int,
+        edges: dict[
+            object, tuple[set[object], torch.fx.Node | None, tuple[object, ...]]
+        ],
+        loads: list[object],
+        chosen: torch.fx.Node | None = None,
+        side: int = 0,
+    ) -> bool:
+        users: dict[object, list[object]] = defaultdict(list)
+        remaining: dict[object, int] = {}
+        for result, (sources, owner, arms) in edges.items():
+            if owner is not None and owner is chosen and arms:
+                sources = {arms[side]}
+            remaining[result] = len(sources) if owner is not None else 1
+            for source in sources:
+                users[source].append(result)
+        pending = loads.copy()
+        while pending:
+            source = pending.pop()
+            if source == root:
+                return True
+            for user in users[source]:
+                remaining[user] -= 1
+                if remaining[user] == 0:
+                    pending.append(user)
+        return False
+
+    for root in device_ir.root_ids:
+        region = phase_region(device_ir.graphs, root)
+        if not any(info.graph is matmul.graph for info in region):
+            continue
+        effects = [
+            n
+            for info in region
+            for n in info.graph.nodes
+            if n.op == "call_function"
+            and n.target
+            not in (
+                memory_ops.store,
+                memory_ops.prefetch,
+                _tracing_ops._phi,
+                *ATOMIC_OPS,
+            )
+            and not control_flow_child_graph_ids(n)
+            and is_impure_node(n, impure_random=False)
+        ]
+        if not effects:
+            continue
+        edges: dict[
+            object, tuple[set[object], torch.fx.Node | None, tuple[object, ...]]
+        ] = {}
+        choices: set[torch.fx.Node] = set()
+        reached: list[object] = []
+        for info in region:
+            actions: set[object] = set()
+            for node in info.graph.nodes:
+                if children := control_flow_child_graph_ids(node):
+                    selectable = (
+                        node.target is _tracing_ops._if and _config_picks_the_side(node)
+                    )
+                    if selectable:
+                        choices.add(node)
+                    edges[node] = set(children), node if selectable else None, children
+                    actions.add(node)
+                elif node in effects:
+                    edges[node] = set(node.all_input_nodes), None, ()
+                    actions.add(node)
+            edges[info.graph_id] = actions, None, ()
+
+        values = LaneReads(device_ir.graphs)
+        pending = [arg for effect in effects for arg in effect.all_input_nodes]
+        visited: set[torch.fx.Node] = set()
+        while pending:
+            arg = pending.pop()
+            if (
+                arg in visited
+                or arg.target in _CUTE_MATMUL_TARGETS
+                or arg.target in METADATA_TARGETS
+            ):
+                continue
+            visited.add(arg)
+            value = arg.meta.get("val")
+            if (
+                arg.target is memory_ops.load
+                and isinstance(value, torch.Tensor)
+                and value.ndim
+            ):
+                reached.append(arg)
+                continue
+            inputs = values.read_inputs(arg, while_condition_updates=True)
+            if arg not in edges:
+                owners = [
+                    (part, source, cast("int", part.args[1]))
+                    for part in inputs
+                    if arg.target is _tracing_ops._phi
+                    and part.target is operator.getitem
+                    and isinstance(source := part.args[0], torch.fx.Node)
+                    and source in choices
+                ]
+                owner = owners[0][1] if owners else None
+                arms: tuple[object, ...] = ()
+                if owner is not None:
+                    branch = device_ir.graphs[cast("int", owner.args[1])]
+                    assert isinstance(branch, IfGraphInfo) and branch.branches_outputs
+                    count = len(branch.branches_outputs)
+                    result = {
+                        index // count: part
+                        for part, source, index in owners
+                        if source is owner
+                    }
+                    if set(result) == {0, 1}:
+                        arms = result[0], result[1]
+                    elif len(inputs) == 2 and len(owners) == 1:
+                        part, _, index = owners[0]
+                        opposite = (index + count) % (2 * count)
+                        outer = branch.result_source(owner, opposite)
+                        other = next(p for p in inputs if p is not part)
+                        if outer is other:
+                            arms = (part, other) if index < count else (other, part)
+                edges[arg] = set(inputs), owner, arms
+            pending.extend(inputs)
+
+        if reaches_root(root, edges, reached):
+            return True
+        # Some effects always need a row even though the configured branch
+        # swaps which operand holds it. Evaluate all uses under the same arm
+        # of one branch at a time. Other branches keep their two-arm proof.
+        if any(
+            all(reaches_root(root, edges, reached, choice, side) for side in (0, 1))
+            for choice in choices
+        ):
+            return True
+    return False
 
 
 def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
@@ -572,6 +731,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             row_seed_programs=gated_surface.row_programs,
         )
     else:
+        from .aux_tensor import analyze_tcgen05_matmul_store_chains
         from .cute_mma import _rank3_grouped_root_axes
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
@@ -599,6 +759,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     node, device_ir=device_ir, allow_integer_casts=True
                 )
                 if candidate is None or candidate.requires_accumulator_seed:
+                    continue
+                if (
+                    not candidate.operands.rhs.rhs_is_grouped
+                    and _side_effect_reads_a_tile(device_ir, node)
+                    # A fragment program outside the ordinary store chains
+                    # has its own ownership checks and diagnostics.
+                    and analyze_tcgen05_matmul_store_chains(
+                        device_ir.graphs, node, prove_aux_only_reorder=False
+                    )
+                    is not None
+                ):
                     continue
                 if candidate.operands.output_block_ids not in root_grid_block_ids:
                     if not candidate.operands.rhs.rhs_is_grouped:

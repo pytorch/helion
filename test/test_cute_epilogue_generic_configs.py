@@ -579,8 +579,8 @@ def test_effect_beside_the_contraction_is_not_planned(statement: str) -> None:
     # A statement of the kernel's own beside the contraction is no part of the
     # epilogue's program, and the collective path runs the rest of the tile
     # body once a thread: it refuses a per-element store or atomic when it
-    # generates the code, and gives a print or an instruction a zero for the
-    # element.  The kernel stays what it was: no candidate, with the default
+    # generates the code, and refuses a print or an instruction fed by a
+    # per-element load.  The kernel stays what it was: no candidate, with the default
     # config and the seeds of the generic lowering, which refuses its split.
     kept = torch.empty([512], dtype=torch.int32)
     args = (OPS.a, OPS.w, kept, torch.empty_like(kept), statement)

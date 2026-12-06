@@ -2787,10 +2787,11 @@ class TestWorklistScaffolding(TestCase):
                 asked = []
                 question = cute_memory_ops._cute_value_reaches_beyond_matmul_epilogue
 
-                def recording(load, *, depends_on_matmul, is_output_store):
+                def recording(load, *, graphs, depends_on_matmul, is_output_store):
                     asked.append((load, depends_on_matmul, is_output_store))
                     return question(
                         load,
+                        graphs=graphs,
                         depends_on_matmul=depends_on_matmul,
                         is_output_store=is_output_store,
                     )

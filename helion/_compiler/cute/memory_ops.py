@@ -42,6 +42,7 @@ from ...language.creation_ops import full
 from ...language.matmul_ops import dot as hl_dot
 from ...language.matmul_ops import dot_scaled as hl_dot_scaled
 from ...language.memory_ops import load
+from ...language.memory_ops import prefetch
 from ...language.memory_ops import store
 from ...runtime.cute.arg_signature import tensor_map_describes
 from ..ast_extension import expr_from_string
@@ -53,6 +54,7 @@ from ..compile_environment import RuntimeInputSpecialization
 from ..compile_environment import _is_supported_tensor_input_source
 from ..compile_environment import _symint_expr
 from ..compile_environment import _to_sympy
+from ..fx_side_effects import is_impure_node
 from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..lane_loop_context import lane_context
@@ -8463,6 +8465,7 @@ def _cute_load_has_placeholder_value(state: CodegenState) -> bool:
         return False
     if _cute_value_reaches_beyond_matmul_epilogue(
         node,
+        graphs=state.codegen.codegen_graphs,
         depends_on_matmul=lambda value: bool(
             reach_tcgen05_matmul_anchors(state, value)
         ),
@@ -8512,6 +8515,7 @@ def _tcgen05_output_store_anchor(
 def _cute_value_reaches_beyond_matmul_epilogue(
     node: torch.fx.Node,
     *,
+    graphs: Sequence[GraphInfo],
     depends_on_matmul: Callable[[torch.fx.Node], bool],
     is_output_store: Callable[[torch.fx.Node], bool],
 ) -> bool:
@@ -8520,7 +8524,7 @@ def _cute_value_reaches_beyond_matmul_epilogue(
     (``depends_on_matmul``), or of a store of epilogue inputs alone that the
     matmul's epilogue stores (``is_output_store``;
     ``tcgen05_aux_only_store_anchor``): another store or atomic, an address,
-    control flow or a graph output.
+    a call kept for its effect, control flow or a graph output.
 
     Code generation asks it of a load beside a collective matmul, by the
     matmuls it has registered and their stores
@@ -8532,6 +8536,33 @@ def _cute_value_reaches_beyond_matmul_epilogue(
     while stack:
         current = stack.pop()
         for user in current.users:
+            if user.target in (
+                torch.ops.aten.sym_size.int,
+                torch.ops.aten.sym_stride.int,
+            ):
+                # Querying a tile's static metadata never reads its elements.
+                continue
+            if user.target is _tracing_ops._while_loop:
+                # device_ir imports Config while the backend registers its lowerings.
+                from ..device_ir import control_flow_child_graph_ids
+
+                # A while captures invariant values as well as loop-carried
+                # state. Follow this value into its condition and body; a
+                # capture consumed only by a prefetch does not escape.
+                args = user.args[2]
+                assert isinstance(args, (list, tuple))
+                for graph_id in control_flow_child_graph_ids(user):
+                    assert isinstance(graph_id, int)
+                    child = next(
+                        info.graph for info in graphs if info.graph_id == graph_id
+                    )
+                    placeholders = child.find_nodes(op="placeholder")
+                    stack.extend(
+                        p
+                        for arg, p in zip(args, placeholders, strict=False)
+                        if arg is current
+                    )
+                continue
             if user.target is store or user.target in ATOMIC_OPS:
                 addressing: list[torch.fx.Node] = []
                 map_arg((user.args[:2], user.args[3:]), addressing.append)
@@ -8548,6 +8579,10 @@ def _cute_value_reaches_beyond_matmul_epilogue(
                 or (
                     isinstance(user.target, torch._ops.OpOverload)
                     and user.target._schema.is_mutable
+                )
+                or (
+                    user.target not in (_tracing_ops._phi, prefetch)
+                    and is_impure_node(user, impure_random=False)
                 )
             ):
                 return True

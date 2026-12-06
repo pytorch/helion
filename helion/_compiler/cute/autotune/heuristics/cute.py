@@ -10925,7 +10925,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         )
         # The collective path runs a statement beside the contraction once a
         # thread (it refuses a per-element store under every worklist config
-        # and prints a zero for an element), and no proof of the worklist
+        # and refuses a print of a per-element load), and no proof of the worklist
         # looks at one. A bind with one keeps the worklist configs it had:
         # normalization reads this for the N,M ring, and the guarded-output
         # proof behind ``guarded_d_shift_supported`` and

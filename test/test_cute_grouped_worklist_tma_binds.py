@@ -1751,8 +1751,8 @@ def _seeded_pair() -> helion.Config:
 def test_statement_beside_the_worklist_keeps_the_128_row_tile(statement: str) -> None:
     """The collective path runs a statement beside the contraction once a
     thread, not once an element: it refuses a store that reads per-element
-    tile coordinates, under every worklist config, and it prints a zero in
-    place of an element. The worklist's proofs do not look at such a
+    tile coordinates under every worklist config, and refuses a print of
+    a per-element load. The worklist's proofs do not look at such a
     statement, so the pair, a worklist the bind did not have, is offered
     only where every effect of the worklist's root loop is the worklist's
     own store (a prefetch counts, although this backend emits none): this
