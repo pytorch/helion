@@ -1123,16 +1123,26 @@ def _split_radix(
     return outer, inner
 
 
+def _digits(
+    places: tuple[int, ...], digits: tuple[sympy.Symbol, ...], low: int, high: int
+) -> sympy.Expr:
+    """The digits from place ``places[low]`` below ``places[high]``, in units of
+    ``places[low]``."""
+    # pyrefly: ignore [bad-return, unsupported-operation]
+    return sympy.Add(*(places[i] // places[low] * digits[i] for i in range(low, high)))
+
+
 @dataclasses.dataclass(frozen=True)
 class _Unknowns:
     """A domain's coordinates as the unknowns of a solve: one indexed through
-    ``// d`` and ``% d`` of a single divisor ``d`` is a quotient and a
-    remainder digit (``x = d q + r``).  ``ranges``: the footprint's ranges in
-    the unknowns."""
+    ``// d`` and ``% d`` of divisors ``d_1 | d_2 | ... | d_k`` is a mixed radix
+    of digits (``x = d_k q + ... + d_1 r_1 + r_0``, ``r_i = x % d_(i+1) // d_i``).
+    ``ranges``: the footprint's ranges in the unknowns."""
 
     domain: CoordinateDomain
     counts: dict[sympy.Symbol, sympy.Expr]
-    splits: dict[sympy.Symbol, tuple[int, sympy.Symbol, sympy.Symbol]]
+    # x -> (place values, digits), least significant first: x = sum(v * u).
+    splits: dict[sympy.Symbol, tuple[tuple[int, ...], tuple[sympy.Symbol, ...]]]
     ranges: tuple[Range, ...]
 
     @staticmethod
@@ -1149,32 +1159,54 @@ class _Unknowns:
                         node.func in (FloorDiv, PythonMod)
                         and node.args[0] in coordinates
                         and node.args[1].is_Integer
+                        and node.args[1] > 1
                     ):
                         divisors.setdefault(node.args[0], set()).add(int(node.args[1]))
         counts: dict[sympy.Symbol, sympy.Expr] = {}
-        splits: dict[sympy.Symbol, tuple[int, sympy.Symbol, sympy.Symbol]] = {}
+        splits: dict[
+            sympy.Symbol, tuple[tuple[int, ...], tuple[sympy.Symbol, ...]]
+        ] = {}
         replacements: dict[sympy.Expr, sympy.Expr] = {}
         for x, count in coordinates.items():
-            found = divisors.get(x, set())
-            if len(found) != 1:
+            chain = sorted(divisors.get(x, ()))
+            if not chain or any(b % a for a, b in itertools.pairwise(chain)):
                 counts[x] = count
                 continue
-            (d,) = found
-            q, r = (
-                sympy.Symbol(f"{x.name}_{part}", integer=True, nonnegative=True)
-                for part in ("q", "r")
+            places = (1, *chain)
+            digits = tuple(
+                sympy.Symbol(f"{x.name}_{i}", integer=True, nonnegative=True)
+                for i in range(len(places))
             )
-            counts[q], counts[r] = _floordiv(count + d - 1, d), sympy.Integer(d)
-            splits[x] = (d, q, r)
-            # pyrefly: ignore [unsupported-operation]
-            replacements[FloorDiv(x, d)] = q
-            # pyrefly: ignore [unsupported-operation]
-            replacements[PythonMod(x, d)] = r
+            for i, digit in enumerate(digits):
+                counts[digit] = (
+                    _floordiv(count + chain[-1] - 1, chain[-1])
+                    if i == len(chain)
+                    else sympy.Integer(places[i + 1] // places[i])
+                )
+            splits[x] = (places, digits)
+
+            for j, d in enumerate(chain, start=1):
+                # pyrefly: ignore [unsupported-operation]
+                replacements[FloorDiv(x, d)] = _digits(places, digits, j, len(places))
+                # pyrefly: ignore [unsupported-operation]
+                replacements[PythonMod(x, d)] = _digits(places, digits, 0, j)
+                for i, e in enumerate(chain[: j - 1], start=1):
+                    # pyrefly: ignore [unsupported-operation]
+                    replacements[FloorDiv(PythonMod(x, d), e)] = _digits(
+                        places, digits, i, j
+                    )
+                    # pyrefly: ignore [unsupported-operation]
+                    replacements[PythonMod(PythonMod(x, d), e)] = _digits(
+                        places, digits, 0, i
+                    )
 
         def rewrite(bound: sympy.Expr) -> sympy.Expr:
             bound = bound.xreplace(replacements).xreplace(
-                # pyrefly: ignore [unsupported-operation]
-                {x: d * q + r for x, (d, q, r) in splits.items()}
+                {
+                    # pyrefly: ignore [unsupported-operation]
+                    x: sympy.Add(*(v * u for v, u in zip(places, digits, strict=True)))
+                    for x, (places, digits) in splits.items()
+                }
             )
             return _renormalized(bound) if splits else bound
 
@@ -1196,7 +1228,8 @@ class _Unknowns:
         self, bounds: dict[sympy.Symbol, list[tuple[sympy.Expr, sympy.Expr]]]
     ) -> tuple[tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...], bool]:
         """Per domain axis, the box of the coordinates whose unknowns meet
-        every bound, and whether the box is exactly that set."""
+        every bound, and whether the box is exactly that set: exact when the
+        digits above the lowest bounded one are fixed and those below it whole."""
         exact = True
         result = []
         for axis, count in self.domain.axis_counts_items:
@@ -1213,27 +1246,34 @@ class _Unknowns:
                     )
                 )
                 continue
-            d, q, r = self.splits[x]
-            quotient, remainder = bounds.get(q, []), bounds.get(r, [])
-            q_lo = sympy.Max(0, *(lo for lo, _hi in quotient))
-            r_lo = sympy.Max(0, *(lo for lo, _hi in remainder))
-            r_hi = sympy.Min(d, *(hi for _lo, hi in remainder))
-            # pyrefly: ignore [unsupported-operation]
-            if len(quotient) == 1 and _same(quotient[0][1] - quotient[0][0], 1):
-                # pyrefly: ignore [unsupported-operation]
-                lo, hi = d * q_lo + r_lo, d * q_lo + r_hi
-            elif not remainder:
-                lo, hi = (
-                    # pyrefly: ignore [unsupported-operation]
-                    d * q_lo,
-                    # pyrefly: ignore [unsupported-operation]
-                    d * sympy.Min(self.counts[q], *(h for _l, h in quotient)),
+            places, digits = self.splits[x]
+            spans = [
+                (
+                    sympy.Max(0, *(lo for lo, _hi in bounds.get(u, []))),
+                    sympy.Min(self.counts[u], *(hi for _lo, hi in bounds.get(u, []))),
                 )
-            else:
-                exact = False
-                q_hi = sympy.Min(self.counts[q], *(hi for _lo, hi in quotient))
+                for u in digits
+            ]
+            bounded = [i for i, u in enumerate(digits) if bounds.get(u)]
+            lowest = bounded[0] if bounded else len(digits) - 1
+            if not all(
                 # pyrefly: ignore [unsupported-operation]
-                lo, hi = d * q_lo + r_lo, d * (q_hi - 1) + r_hi
+                _same(spans[i][1] - spans[i][0], 1)
+                for i in range(lowest + 1, len(digits))
+            ):
+                exact = False
+            lo = sympy.Add(
+                # pyrefly: ignore [unsupported-operation]
+                *(v * span[0] for v, span in zip(places, spans, strict=True))
+            )
+            hi = (
+                # pyrefly: ignore [unsupported-operation]
+                sympy.Add(
+                    # pyrefly: ignore [unsupported-operation]
+                    *(v * (span[1] - 1) for v, span in zip(places, spans, strict=True))
+                )
+                + 1
+            )
             result.append((axis, sympy.Max(0, lo), sympy.Min(count, hi), 1))
         return tuple(result), exact
 

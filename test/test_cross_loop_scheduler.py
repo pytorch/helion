@@ -727,6 +727,26 @@ def _merge_then_gemv(
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR does not support barrier operations")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_mixed_radix_needs_a_chain_of_divisors() -> None:
+    """A coordinate divided by d_1 | d_2 | ... becomes one digit per place;
+    divisors that do not nest (4 and 6) leave it whole."""
+    domain = _domain((0, 96))
+    x = coordinate_axis_symbol(0)
+
+    def unknowns(*indices: sympy.Expr) -> Any:
+        return footprint._Unknowns.of(
+            domain, tuple(footprint.Range(i, i + 1) for i in indices)
+        )
+
+    chain = unknowns(FloorDiv(x, 24), PythonMod(x, 8), PythonMod(x, 4))
+    places, digits = chain.splits[x]
+    assert places == (1, 4, 8, 24)
+    assert [chain.counts[u] for u in digits] == [4, 2, 3, 4]
+    loose = unknowns(FloorDiv(x, 4), FloorDiv(x, 6))
+    assert x not in loose.splits
+    assert loose.counts[x] == 96
+
+
 def test_a_one_key_counter_keeps_its_producer_inline() -> None:
     """The K loop reads every head the merge writes: its wait is one counter of
     all 16 merge tasks. Publishing it is one address, like a root arrival, so

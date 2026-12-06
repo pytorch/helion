@@ -244,6 +244,73 @@ def head_split_view(x: torch.Tensor) -> torch.Tensor:
 
 
 @_kernel
+def grouped_head_view(x: torch.Tensor) -> torch.Tensor:
+    """[T, 12*256] written by tiles of 8 columns, read as [T, 12, 4, 64] a group
+    of heads at a time: the column a producer task writes is divided by a chain
+    of divisors (``n // 32``, ``n % 32 // 8``, ``n % 8``)."""
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    groups = tmp.view(rows, 12, 4, width // 48)
+    out = torch.empty((rows, 8, 4, width // 48), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, width], block_size=[1, 8]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, tg in hl.tile([rows, 8], block_size=[1, 1]):
+        out[tr, tg, :, :] = groups[tr, tg, :, :] * 2
+    return out
+
+
+@_kernel
+def three_level_head_view(x: torch.Tensor) -> torch.Tensor:
+    """[T, 768] written by tiles of 8 columns, read as [T, 4, 3, 2, 32] one
+    (group, head, half) at a time: a chain of three divisors of the producer's
+    tile (``n // 24``, ``n % 24 // 8``, ``n % 8 // 4``, ``n % 4``)."""
+    rows, width = x.size()
+    tmp = torch.empty_like(x)
+    parts = tmp.view(rows, 4, 3, 2, width // 24)
+    out = torch.empty_like(parts)
+    for tr, tc in hl.tile([rows, width], block_size=[1, 8]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, ti, tj, tk in hl.tile([rows, 4, 3, 2], block_size=[1, 1, 1, 1]):
+        out[tr, ti, tj, tk, :] = parts[tr, ti, tj, tk, :] * 2
+    return out
+
+
+@_kernel
+def partial_head_groups(x: torch.Tensor) -> torch.Tensor:
+    """grouped_head_view's producer over 11.5 of the 12 groups: its task count
+    (368) is no multiple of the top divisor (32)."""
+    rows, width = x.size()
+    tmp = torch.zeros_like(x)
+    groups = tmp.view(rows, 12, 4, width // 48)
+    out = torch.empty((rows, 8, 4, width // 48), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, width * 23 // 24], block_size=[1, 8]):
+        tmp[tr, tc] = x[tr, tc] + 1
+    for tr, tg in hl.tile([rows, 8], block_size=[1, 1]):
+        out[tr, tg, :, :] = groups[tr, tg, :, :] * 2
+    return out
+
+
+@_kernel
+def digit_of_a_quotient(x: torch.Tensor) -> torch.Tensor:
+    """A producer task's middle digit spelled ``n // 8 % 4`` (no remainder of
+    the bare coordinate): outside the mixed radix's spellings, so a sound
+    superset."""
+    rows, width = x.size()
+    tmp = torch.zeros_like(x)
+    cells = tmp.view(rows, 3, 4, 8, width // 96)
+    inputs = x.view(rows, 3, 4, 8, width // 96)
+    out = torch.empty((rows, 3, 4, width // 96), dtype=x.dtype, device=x.device)
+    for tr, tc in hl.tile([rows, 96], block_size=[1, 1]):
+        n = tc.begin
+        cells[tr, n // 32, n // 8 % 4, n % 8, :] = (
+            inputs[tr, n // 32, n // 8 % 4, n % 8, :] + 1
+        )
+    for tr, tg, th in hl.tile([rows, 3, 4], block_size=[1, 1, 1]):
+        out[tr, tg, th, :] = torch.sum(cells[tr, tg, th, :, :], dim=1)
+    return out
+
+
+@_kernel
 def diagonal_blocks(x: torch.Tensor) -> torch.Tensor:
     """One tile axis indexes two dimensions."""
     n, _ = x.size()
@@ -734,6 +801,17 @@ CASES = {
     "compound_remainder": (compound_remainder, _f32(32, 192), (1, 0, 0), ()),
     "clipped_mixed_radix": (clipped_mixed_radix, _f32(192), (1, 0, 0), ()),
     "head_split_view": (head_split_view, _f32(64, 128), (1, 0, 0), ()),
+    "grouped_head_view": (grouped_head_view, _f32(2, 3072), (1, 0, 0), ()),
+    # Symbolic view strides are not provably injective: all to all.
+    "grouped_head_view_dynamic": (
+        _dynamic(grouped_head_view.fn),
+        _f32(2, 3072),
+        (0, 0, 1),
+        (),
+    ),
+    "three_level_head_view": (three_level_head_view, _f32(2, 768), (1, 0, 0), ()),
+    "partial_head_groups": (partial_head_groups, _f32(2, 3072), (1, 0, 0), ()),
+    "digit_of_a_quotient": (digit_of_a_quotient, _f32(2, 768), (0, 1, 0), ()),
     "diagonal_blocks": (diagonal_blocks, _f32(64, 64), (1, 0, 0), ()),
     "unequal_blocks": (unequal_blocks, _f32(64, 128), (1, 0, 0), ()),
     "wider_element_view": (wider_element_view, _half(32, 64), (1, 0, 0), ()),
