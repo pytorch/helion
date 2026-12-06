@@ -236,8 +236,14 @@ class TestRootEmitterRegistry(unittest.TestCase):
             )
         )
 
-    def test_other_backends_register_nothing(self) -> None:
+    def test_triton_registers_only_its_own_generator(self) -> None:
         backend = TritonBackend()
         self.assertEqual(backend.root_emitters(), ())
-        self.assertEqual(backend.kernel_generators(), ())
+        # Triton's one generator declines a ``reduction_splits`` split under
+        # Inductor's transforms (``triton/reduction_split.py``); none of
+        # CuTe's generators reaches its registry.
+        self.assertEqual(
+            [generator.name for generator in backend.kernel_generators()],
+            ["unsplit_reduction_under_transforms"],
+        )
         self.assertEqual(backend.retry_policy().signals, ())

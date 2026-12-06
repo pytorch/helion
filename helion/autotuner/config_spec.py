@@ -997,8 +997,8 @@ BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
 # Generic keys whose support is gated per backend (``supports_config_key``)
 # rather than declared by one backend's surface: the Triton host descriptor and
 # cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, transposed
-# dot operand loads and dot-store flattening, the cross-loop pipeline and Gluon
-# ring knobs, and the prefetch forms.
+# dot operand loads, dot-store flattening and reduction splits, the cross-loop
+# pipeline and Gluon ring knobs, and the prefetch forms.
 _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
     {
         "cross_loop_pipeline",
@@ -1022,6 +1022,7 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "transposed_dot_loads",
         "xcd_remap",
         "flatten_dot_stores",
+        "reduction_splits",
     }
 )
 # The generic keys every backend's ``ConfigSpec`` understands.
@@ -1268,6 +1269,10 @@ class ConfigSpec:
         self.l2_groupings: BlockIdSequence[L2GroupingSpec] = BlockIdSequence()
         self.flatten_loops: BlockIdSequence[FlattenLoopSpec] = BlockIdSequence()
         self.reduction_loops: BlockIdSequence[ReductionLoopSpec] = BlockIdSequence()
+        # Set by ``TritonBackend.register_search_surface``: the reduction dim
+        # of the row reduction ``reduction_splits`` can split across programs
+        # (``helion/_compiler/triton/reduction_split.py``).
+        self.reduction_splits: BlockIdSequence[ReductionSplitSpec] = BlockIdSequence()
         self.reduction_fusion_available: bool = False
         # Set by ``TritonBackend.register_search_surface`` when a load in a
         # device loop can take the ``transposed_dot_loads`` order.
@@ -3607,6 +3612,25 @@ class ConfigSpec:
             # target without the knob, under _fix_invalid) ignores it.
             config.pop("flatten_dot_stores", None)
 
+        if (
+            self.supports_config_key("reduction_splits")
+            and self.reduction_splits
+            and all(spec.splittable for spec in self.reduction_splits)
+        ):
+            splits = self.reduction_splits._normalize(
+                "reduction_splits", config.get("reduction_splits", ()), flatten=True
+            )
+            # No split is the code of a config without the option.
+            if all(split == 1 for split in splits):
+                config.pop("reduction_splits", None)
+            else:
+                config["reduction_splits"] = splits
+        else:
+            # A kernel without the row reduction it splits, a binding whose
+            # extents or dtypes it cannot take (or a target without the
+            # knob, under _fix_invalid) ignores it.
+            config.pop("reduction_splits", None)
+
         surface.normalize_strategy(self, config, fix_invalid=_fix_invalid)
 
         if self.supports_config_key("num_sm_multiplier"):
@@ -4423,6 +4447,16 @@ class ConfigSpec:
         a search (``unversioned_aot_owner``)."""
         return self.unversioned_aot_bundle or self.unversioned_aot_owner
 
+    def searches_reduction_splits(self) -> bool:
+        """Whether the search offers splits of ``reduction_splits``: the
+        kernel has the row reduction it splits and the rows are worth
+        splitting (``ReductionSplitSpec.searched``)."""
+        return (
+            self.supports_config_key("reduction_splits")
+            and len(self.reduction_splits) > 0
+            and all(spec.searched(self) for spec in self.reduction_splits)
+        )
+
     def _flat_fields(
         self,
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -4607,6 +4641,8 @@ class ConfigSpec:
             )
         if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
             fields["flatten_dot_stores"] = BooleanFragment()
+        if self.supports_config_key("reduction_splits") and self.reduction_splits:
+            fields["reduction_splits"] = self.reduction_splits
         fields.update(self.search_surface.extra_fields(self))
         # Add tunable parameters
         fields.update(self.user_defined_tunables)
@@ -5427,6 +5463,92 @@ _CUTE_REDUCTION_RELOAD_CHOICES: tuple[str, ...] = (
 )
 # Manual unroll of the row lane loop of a sunk vector nest (``cute_vloop_sink``).
 _CUTE_LANE_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+
+
+# The largest ``reduction_splits`` entry: the launch grid's second axis.
+MAX_REDUCTION_SPLITS = 32768
+# The search offers splits up to this many, of at least
+# ``MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS`` elements of the row per requested
+# split and at most ``MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS`` requested
+# splits per compute unit (rounded up to a power of two over the rows); the
+# programs a split launches cut the row into equal power-of-two or
+# whole-loop chunks, so the last one may hold fewer elements.
+MAX_SEARCHED_REDUCTION_SPLITS = 4096
+MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS = 256
+MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS = 8
+# The search offers splits only of rows that the kernel's loads read at least
+# this many bytes of.  A split adds host work to every call (the workspace's
+# allocation and the PyTorch reduction of the partials, about 5.5 us on an
+# MI350 host) that the ROCm autotuner does not see, since it ranks short
+# kernels by graph replay.  Called eagerly, a kernel whose unsplit program
+# reads a shorter row runs faster than that host work allows: on MI350 an
+# unsplit fp32 sum of [1, 131072] took 10.2 us a call, split 15.9 us, while
+# a row of 2 MiB ([1, 524288] fp32) broke even (16.6 us unsplit, 15.6 us
+# split) and longer rows gained.
+MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES = 1 << 21
+
+
+class ReductionSplitSpec(_PowerOfTwoBlockIdItem):
+    """The number of programs ``reduction_splits`` splits a row reduction
+    across, for the reduction dim it can split (``Config.reduction_splits``);
+    ``rows`` is the size hint of the rows the root loop tiles, ``length``
+    the row's length and ``row_bytes`` what the kernel's loads read of one
+    row. 1, the default, does not split it.  Every kernel with the row
+    reduction's structure has the field, whatever its extents and dtypes, so
+    that its search space has the same structure at every shape
+    (``structural_fingerprint``, which ``autotune_multi`` compares); a
+    binding whose extents or dtypes the split cannot take (not
+    ``splittable``) ignores the option, a config may set any split for the
+    others, and the search offers splits only where :meth:`searched` holds,
+    else 1 alone."""
+
+    def __init__(
+        self,
+        block_ids: list[int],
+        rows: int,
+        length: int,
+        row_bytes: int,
+        splittable: bool,
+    ) -> None:
+        super().__init__(block_ids)
+        self.rows = rows
+        self.length = length
+        self.row_bytes = row_bytes
+        self.splittable = splittable
+
+    def _search_high(self, base: ConfigSpec) -> int:
+        by_length = (
+            prev_power_of_2(self.length) // MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS
+        )
+        programs = MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS * base.num_sm
+        by_programs = next_power_of_2(-(-programs // max(self.rows, 1)))
+        return min(by_length, by_programs, MAX_SEARCHED_REDUCTION_SPLITS)
+
+    def searched(self, base: ConfigSpec) -> bool:
+        """Whether the search covers this split: rows of at least
+        ``MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES``, and room for two
+        programs per row within the bounds of :meth:`_search_high`."""
+        return (
+            self.splittable
+            and self.row_bytes >= MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES
+            and self._search_high(base) >= 2
+        )
+
+    def _fragment(self, base: ConfigSpec) -> PowerOfTwoFragment:
+        high = self._search_high(base) if self.searched(base) else 1
+        return PowerOfTwoFragment(1, high, 1)
+
+    def _normalize(self, name: str, value: object) -> int | None:
+        split = super()._normalize(name, value)
+        if split is None or split > MAX_REDUCTION_SPLITS:
+            raise InvalidConfig(
+                f"{name} must be a power of two from 1 to {MAX_REDUCTION_SPLITS}, "
+                f"got {value!r}"
+            )
+        return split
+
+    def _fill_missing(self) -> int:
+        return 1
 
 
 def _as_sequence(value: object) -> list[object]:

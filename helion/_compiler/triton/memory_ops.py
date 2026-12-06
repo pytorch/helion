@@ -52,6 +52,7 @@ from .packed_mxfp8 import flat_output_descriptor_store
 from .prefetch import TENSOR_MAP_ACQUIRE_ASM
 from .prefetch import prefetch_asm
 from .prefetch import tensor_prefetch_asm
+from .reduction_split import split_reduction_strategy
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -226,6 +227,14 @@ def _flattens_dot_store(state: CodegenState) -> bool:
 
 @_decorators.codegen(store, "triton")
 def _(state: CodegenState) -> ast.AST:
+    if (
+        split := split_reduction_strategy(state.device_function)
+    ) is not None and state.codegen.on_device:
+        # The kernel's one store, of the reduction its config splits across
+        # programs (``reduction_split``): each program stores its partial.
+        state.device_function.allocate_store_index()
+        state.device_function.device_store_cache_modifier_index += 1
+        return split.store_partial(state)
     # A load or a store of this tensor earlier in the same loop body or in an
     # earlier iteration, or through device pointers, followed by this store
     # is a cross-thread write-after-read or write-after-write on global

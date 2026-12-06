@@ -4557,6 +4557,7 @@ class TestHeuristicRegistry(TestCase):
                 "triton_matmul_reduction_epilogue",
                 "triton_reduction",
                 "triton_reduction_narrow",
+                "triton_reduction_split",
                 "triton_pointwise",
             ),
             "tileir": (

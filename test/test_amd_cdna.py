@@ -527,3 +527,158 @@ class TestFlattenDotStores(TestCase):
         )
         self.assertIn("tl.store(tl.reshape(out + ", code)
         self.assertTrue(torch.equal(result, expected))
+
+
+@helion.kernel(static_shapes=True)
+def _row_sum(x: torch.Tensor) -> torch.Tensor:
+    m, _ = x.shape
+    narrow = (torch.bool, torch.int8)
+    out = torch.empty(
+        [m], dtype=torch.int32 if x.dtype in narrow else x.dtype, device=x.device
+    )
+    for tile_m in hl.tile(m):
+        out[tile_m] = x[tile_m, :].sum(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _row_sum_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m] = x[tile_m, :].sum(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _row_amax(x: torch.Tensor) -> torch.Tensor:
+    m, _ = x.shape
+    out = torch.empty([m], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        out[tile_m] = torch.amax(x[tile_m, :], -1)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _row_amin(x: torch.Tensor) -> torch.Tensor:
+    m, _ = x.shape
+    out = torch.empty([m], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        out[tile_m] = torch.amin(x[tile_m, :], -1)
+    return out
+
+
+@onlyBackends(["triton"])
+class TestReductionSplits(TestCase):
+    """``reduction_splits`` computes the row reductions it splits across
+    programs (the codegen is checked on CPU in ``test_reduction_splits.py``).
+    Odd row lengths leave a partial last chunk; more splits than the row's
+    elements, or than its chunks of whole loop blocks, launch a program per
+    chunk."""
+
+    def _split(
+        self,
+        kernel: helion.Kernel,
+        x: torch.Tensor,
+        **config: object,
+    ) -> torch.Tensor:
+        code, result = code_and_output(kernel, (x,), **config)
+        self.assertIn("tl.program_id(1)", code)
+        self.assertIn("_rsplit_workspace, -1", code)
+        return result
+
+    @skipIfRefEager("checks generated Triton code")
+    @skipUnlessAMDCDNA("Requires AMD CDNA GPU")
+    def test_float_sums(self) -> None:
+        x = torch.randn(3, 100003, device=DEVICE)
+        for config in (
+            {"block_sizes": [1], "reduction_loops": [None], "reduction_splits": [64]},
+            {
+                "block_sizes": [2],
+                "reduction_loops": [1024],
+                "reduction_splits": [8],
+                "pid_type": "persistent_blocked",
+            },
+        ):
+            torch.testing.assert_close(
+                self._split(_row_sum, x, **config),
+                x.double().sum(-1).float(),
+                rtol=1e-5,
+                atol=1e-3,
+            )
+        # fp16 rows sum through fp32 partials: as close to the exact sum as
+        # eager's fp32 accumulation, both rounded to fp16 once.
+        half = torch.randn(2, 4097, device=DEVICE, dtype=torch.float16)
+        result = self._split(
+            _row_sum,
+            half,
+            block_sizes=[1],
+            reduction_loops=[256],
+            reduction_splits=[16],
+            pid_type="persistent_interleaved",
+        )
+        self.assertEqual(result.dtype, torch.float16)
+        torch.testing.assert_close(result, half.double().sum(-1).half())
+
+    @skipIfRefEager("checks generated Triton code")
+    @skipUnlessAMDCDNA("Requires AMD CDNA GPU")
+    def test_integer_and_bool_sums_are_exact(self) -> None:
+        ints = torch.randint(-128, 128, (5, 1000), device=DEVICE, dtype=torch.int8)
+        # 4096 splits of a 1000-element row: 1000 programs of one element.
+        result = self._split(_row_sum, ints, block_sizes=[4], reduction_splits=[4096])
+        self.assertTrue(torch.equal(result, ints.sum(-1).int()))
+        flags = torch.rand(1, 777, device=DEVICE) > 0.5
+        # 16 splits of loops of 64: 13 programs of one block, the last partial.
+        result = self._split(
+            _row_sum,
+            flags,
+            block_sizes=[1],
+            reduction_loops=[64],
+            reduction_splits=[16],
+        )
+        self.assertTrue(torch.equal(result, flags.sum(-1).int()))
+
+    @skipIfRefEager("checks generated Triton code")
+    @skipUnlessAMDCDNA("Requires AMD CDNA GPU")
+    def test_output_that_requires_grad(self) -> None:
+        # The combine writes a caller's output as the kernel's store does,
+        # under grad mode and whether or not it requires grad.
+        x = torch.randn(2, 5000, device=DEVICE)
+        out = torch.empty(2, device=DEVICE, requires_grad=True)
+        code, result = code_and_output(
+            _row_sum_into, (x, out), block_sizes=[1], reduction_splits=[8]
+        )
+        self.assertIn("out=out.detach()", code)
+        self.assertIs(result, out)
+        torch.testing.assert_close(
+            out.detach(), x.double().sum(-1).float(), rtol=1e-5, atol=1e-3
+        )
+
+    @skipIfRefEager("checks generated Triton code")
+    @skipUnlessAMDCDNA("Requires AMD CDNA GPU")
+    def test_max_and_min_are_exact(self) -> None:
+        x = torch.randn(4, 3001, device=DEVICE, dtype=torch.bfloat16)
+        x[1, 2000] = float("nan")
+        for config in (
+            {"block_sizes": [1], "reduction_loops": [None], "reduction_splits": [16]},
+            {"block_sizes": [2], "reduction_loops": [128], "reduction_splits": [32]},
+        ):
+            result = self._split(_row_amax, x, **config)
+            expected = torch.amax(x, -1)
+            self.assertTrue(torch.isnan(result[1]))
+            self.assertTrue(torch.equal(result[[0, 2, 3]], expected[[0, 2, 3]]))
+        # 64 splits of a 17-element row: 17 programs of one element.
+        y = torch.randn(3, 17, device=DEVICE, dtype=torch.bfloat16)
+        result = self._split(
+            _row_amax, y, block_sizes=[1], reduction_loops=[None], reduction_splits=[64]
+        )
+        self.assertTrue(torch.equal(result, torch.amax(y, -1)))
+        ints = torch.randint(
+            -(2**30), 2**30, (3, 50000), device=DEVICE, dtype=torch.int32
+        )
+        result = self._split(
+            _row_amin,
+            ints,
+            block_sizes=[1],
+            reduction_loops=[None],
+            reduction_splits=[32],
+        )
+        self.assertTrue(torch.equal(result, torch.amin(ints, -1)))

@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import dataclasses
 import dis
 import functools
 import inspect
@@ -50,11 +51,26 @@ if TYPE_CHECKING:
     from ..device_function import DeviceBodyContext
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
+    from ..emitter_protocols import KernelGenerator
     from ..emitter_protocols import RetryPolicy
+    from ..generate_ast import GenerateAST
+    from ..host_function import HostFunction
     from ..inductor_lowering import GenerateASTFromInductor
     from ..inductor_lowering import GraphInterpreter
+    from ..tile_strategy import TileStrategy
+    from .reduction_split import ReductionSplitPlan
 
     InductorOpOverrides = OpsHandler[Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class TritonSearchFacts:
+    """What ``TritonBackend.register_search_surface`` found in a kernel
+    (``ConfigSpec.backend_facts``)."""
+
+    reduction_split_plan: ReductionSplitPlan
+    """The row reduction ``reduction_splits`` can split
+    (``reduction_split.analyze_reduction_split``)."""
 
 
 @functools.cache
@@ -500,6 +516,10 @@ class TritonBackend(Backend):
             # compile device; a kernel without a store of a dot result drops
             # it (ConfigSpec.normalize).
             return self.name == "triton" and _compat.is_hip()
+        if key == "reduction_splits":
+            # ``reduction_split``; a kernel without the row reduction it
+            # splits drops it (ConfigSpec.normalize).
+            return self.name == "triton" and _compat.is_hip()
 
         if key in _compat.get_mtia_tunable_fragments():
             return _compat.supports_mtia_tunables()
@@ -514,16 +534,34 @@ class TritonBackend(Backend):
         again (``memory_ops._in_device_loop``), with what only the config
         decides: a reduction loop exists only when the config rolls it.
         Search ``flatten_dot_stores`` when a store writes a dot result
-        (``dot_stores.has_dot_store``)."""
+        (``dot_stores.has_dot_store``), and ``reduction_splits`` for a row
+        reduction it can split (``reduction_split.analyze_reduction_split``)."""
+        from ...autotuner.config_spec import ReductionSplitSpec
+        from ..compile_environment import CompileEnvironment
         from ..device_ir import ForLoopGraphInfo
         from ..device_ir import control_flow_parent_ids
         from .memory_ops import transposed_dot_load_permute
+        from .reduction_split import analyze_reduction_split
 
         super().register_search_surface(device_ir, config_spec)
         if config_spec.supports_config_key("flatten_dot_stores"):
             from .dot_stores import has_dot_store
 
             config_spec.has_dot_stores = has_dot_store(device_ir.graphs)
+        if config_spec.supports_config_key("reduction_splits"):
+            env = CompileEnvironment.current()
+            plan = analyze_reduction_split(device_ir)
+            if plan is not None:
+                config_spec.backend_facts = TritonSearchFacts(plan)
+                config_spec.reduction_splits.append(
+                    ReductionSplitSpec(
+                        [plan.rdim],
+                        env.block_sizes[plan.root_block].size_hint(),
+                        plan.length,
+                        plan.row_bytes,
+                        plan.splittable,
+                    )
+                )
         if not config_spec.supports_config_key("transposed_dot_loads"):
             return
         parents = control_flow_parent_ids(device_ir.graphs)
@@ -542,6 +580,45 @@ class TritonBackend(Backend):
             if in_device_loop(graph_info.graph_id)
             for node in graph_info.graph.nodes
         )
+
+    def create_reduction_strategy(
+        self,
+        fn: DeviceFunction,
+        block_id: int,
+        reduction_loop: int | None,
+    ) -> TileStrategy:
+        from .reduction_split import SplitLoopedReductionStrategy
+        from .reduction_split import SplitPersistentReductionStrategy
+        from .reduction_split import configured_reduction_split
+        from .reduction_split import reduction_split_plan
+
+        plan = reduction_split_plan()
+        if plan is not None and plan.rdim == block_id:
+            split = configured_reduction_split(fn, plan)
+            if split > 1:
+                if reduction_loop is None:
+                    return SplitPersistentReductionStrategy(fn, block_id, split, plan)
+                return SplitLoopedReductionStrategy(
+                    fn, block_id, reduction_loop, split, plan
+                )
+        return super().create_reduction_strategy(fn, block_id, reduction_loop)
+
+    def kernel_generators(self) -> tuple[KernelGenerator, ...]:
+        from .reduction_split import unsplit_under_transforms
+
+        return (unsplit_under_transforms(),)
+
+    def transform_launch_grid(self, fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
+        from .reduction_split import split_launch_grid
+
+        return split_launch_grid(fn, grid_expr)
+
+    def finalize_host_statements(
+        self, codegen: GenerateAST, host: HostFunction, statements: list[ast.AST]
+    ) -> tuple[list[ast.AST], list[ast.AST]]:
+        from .reduction_split import finish_split_reduction
+
+        return finish_split_reduction(codegen, statements), []
 
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from ..autotuner_heuristics.triton import TRITON_HEURISTICS

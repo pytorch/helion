@@ -13,6 +13,7 @@ from typing import cast
 import torch
 
 from ..._compat import get_triton_version
+from ..._utils import next_power_of_2
 from ..._utils import prev_power_of_2
 from ...autotuner.config_fragment import EnumFragment
 from ...autotuner.config_fragment import PowerOfTwoFragment
@@ -5757,6 +5758,88 @@ class TritonNarrowReductionHeuristic(AutotunerHeuristic):
         return Config(**seed)
 
 
+class TritonReductionSplitHeuristic(AutotunerHeuristic):
+    """Seeds for ``reduction_splits`` (``helion/_compiler/triton/reduction_split.py``):
+    a row reduction the search splits (``ConfigSpec.searches_reduction_splits``)
+    whose rows launch fewer programs than the GPU has compute units, with
+    static extents, split so that about twice as many programs as compute
+    units run, each reducing at least ``MIN_CHUNK`` elements of its row, plus
+    a split a quarter of that.  Not promoted: the default config keeps the
+    unsplit code."""
+
+    name = "triton_reduction_split"
+    backend = "triton"
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+    PROGRAMS_PER_COMPUTE_UNIT = 2
+    MIN_CHUNK = 1024
+    # A chunk up to this many elements is reduced in one pass (persistent).
+    PERSISTENT_CHUNK = 16384
+    LOOP_CHUNK = 4096
+
+    @classmethod
+    def _extents(cls, env: CompileEnvironment) -> tuple[int, int, int] | None:
+        """The rows, the row length and the reduced dim's block id, when the
+        kernel has a row reduction to split with static extents."""
+        from ..triton.reduction_split import reduction_split_plan
+
+        spec = env.config_spec
+        if not spec.searches_reduction_splits():
+            return None
+        plan = reduction_split_plan()
+        if plan is None:
+            return None
+        rows = env.block_sizes[plan.root_block].size
+        length = env.block_sizes[plan.rdim].size
+        if type(rows) is not int or type(length) is not int:
+            return None
+        return rows, length, plan.rdim
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        extents = cls._extents(env)
+        if extents is None:
+            return False
+        rows, length, _ = extents
+        return rows < env.config_spec.num_sm and length >= 2 * cls.MIN_CHUNK
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        from ...autotuner.config_spec import MAX_SEARCHED_REDUCTION_SPLITS
+
+        extents = cls._extents(env)
+        assert extents is not None
+        rows, length, rdim = extents
+        spec = env.config_spec
+        target = cls.PROGRAMS_PER_COMPUTE_UNIT * spec.num_sm // max(rows, 1)
+        split = min(
+            next_power_of_2(max(target, 2)),
+            prev_power_of_2(length // cls.MIN_CHUNK),
+            MAX_SEARCHED_REDUCTION_SPLITS,
+        )
+        seeds: list[Config] = []
+        for candidate in dict.fromkeys((split, max(split // 4, 2))):
+            seed: dict[str, Any] = {
+                "block_sizes": [1] * len(spec.block_sizes),
+                "reduction_splits": [candidate],
+            }
+            if rdim in spec.reduction_loops.valid_block_ids():
+                chunk = -(-length // candidate)
+                seed["reduction_loops"] = [
+                    None if chunk <= cls.PERSISTENT_CHUNK else cls.LOOP_CHUNK
+                ]
+            seeds.append(Config(**seed))
+        return seeds
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls.get_seed_configs(env, device_ir)
+        return seeds[0] if seeds else None
+
+
 class TritonMatmulReductionEpilogueHeuristic(AutotunerHeuristic):
     """Seed for a fused matmul + reduction-over-output-axis epilogue (matmul_rms_norm /
     matmul_layernorm / matmul_softmax / matmul_l2_normalize / matmul_sum / ...): a single
@@ -5900,5 +5983,6 @@ TRITON_HEURISTICS: tuple[type[AutotunerHeuristic], ...] = (
     TritonMatmulReductionEpilogueHeuristic,
     TritonReductionHeuristic,
     TritonNarrowReductionHeuristic,
+    TritonReductionSplitHeuristic,
     TritonPointwiseSeedHeuristic,
 )
