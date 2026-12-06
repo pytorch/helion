@@ -6028,3 +6028,38 @@ these labelled lines.
   device agreement by other means.
 - Pinned by: `test/test_cute_operand_row_view.py`,
   `test_a_placed_view_is_refused_by_the_structural_exporter`.
+
+## pallas-nested-dma-scratch-binds-outer
+
+- Area: Pallas backend (`helion/_compiler/pallas/codegen.py`,
+  `_find_dma_scratch_loop`): nested `fori_loop` and `emit_pipeline` loops that
+  both DMA-route the same tensor through VMEM scratches.  (Under
+  `emit_pipeline`, tensors that are read before written are kept on the outer
+  BlockSpec kernel-wide and no longer reach this gap; load-only or store-only
+  nested `emit_pipeline` loops still share `_find_dma_scratch_loop`.)
+- What is wrong: `_find_dma_scratch_loop` returns the first active loop that
+  DMA-routes a tensor (`next(_iter_dma_scratch_loops(...))`).  When an outer
+  `fori_loop` writes `out[tile_m, :] = x[tile_m, :] + 1.0` and an inner
+  `fori_loop` updates `out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0`, the
+  inner body's load and store bind to the outer loop's scratch while the inner
+  loop's DMA transfers its own scratch, silently returning `x + 5` instead of
+  `x + 3`.
+- Since: on `main` at `300037a6d` (already documented in
+  `_find_dma_scratch_loop`'s TODO and `@unittest.expectedFailure`).
+- Why deferred: fixing nested same-tensor DMA scratches requires redesigning
+  three coupled Pallas subsystems rather than a local change: (1) switching
+  `_find_dma_scratch_loop` to pick the innermost loop alone is broken because
+  the outer loop's VMEM writes have not been flushed to HBM before the inner
+  loop's DMA reads from HBM (giving `x + 1` instead of `x + 3`); (2) keeping
+  the tensor on the outer scratch instead requires making `_tile_pattern_code`
+  (`helion/_compiler/pallas/codegen.py`, which currently returns `":"` for
+  every tiled dim when `in_pipeline` is True) loop-scope-aware so dims owned
+  by the scratch owner or loops enclosing it emit `":"` while dims of loops
+  nested inside it emit `pl.ds(...)`, changing indexing across pipelined Pallas
+  kernels; and (3) `_classify_loop_tensors`
+  (`helion/_compiler/pallas/tracing_ops.py`) only scans the current loop's own
+  graph, so outer loops do not classify stores occurring inside nested loops
+  for writeback DMA.
+- Pinned by: `test/test_pallas.py`,
+  `TestPallas.test_fori_loop_nested_same_tensor_scratch_miscompiles`
+  (`@unittest.expectedFailure`).

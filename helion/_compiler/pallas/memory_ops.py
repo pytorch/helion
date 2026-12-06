@@ -16,7 +16,9 @@ from ...language import _decorators
 from ...language.memory_ops import _maybe_materialize_tile_index_load
 from ...language.memory_ops import load
 from ...language.memory_ops import store
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..compile_environment import CompileEnvironment
 from . import codegen as pallas_codegen
 
 if TYPE_CHECKING:
@@ -58,6 +60,8 @@ def _(state: CodegenState) -> None:
     ):
         if emit_carry_store(state, tensor, name, parts, value):
             return
+    if state.fx_node is not None and state.fx_node.args[3] is not None:
+        raise exc.BackendUnsupported("pallas", "extra_mask on stores is not supported")
     value = pallas_codegen.sliced_value_for_store(
         state,
         tensor,
@@ -90,6 +94,20 @@ def _(state: CodegenState) -> None:
     )
 
 
+def _apply_extra_mask(
+    state: CodegenState, tensor: torch.Tensor, expr: ast.AST
+) -> ast.AST:
+    assert state.fx_node is not None
+    if state.fx_node.args[2] is not None:
+        dtype_str = CompileEnvironment.current().backend.dtype_str(tensor.dtype)
+        return expr_from_string(
+            f"jnp.where({{mask}}, {{val}}, jnp.asarray(0, dtype={dtype_str}))",
+            mask=state.ast_arg(2),
+            val=expr,
+        )
+    return expr
+
+
 @_decorators.codegen(load, "pallas")
 def _(state: CodegenState) -> ast.AST:
     from .view_ops import _resident_plan
@@ -105,9 +123,11 @@ def _(state: CodegenState) -> ast.AST:
 
     tile_index_result = _maybe_materialize_tile_index_load(state, tensor, subscript)
     if tile_index_result is not None:
-        return tile_index_result
+        return _apply_extra_mask(state, tensor, tile_index_result)
 
-    return pallas_codegen.load_expr(state, list(subscript), tensor)
+    return _apply_extra_mask(
+        state, tensor, pallas_codegen.load_expr(state, list(subscript), tensor)
+    )
 
 
 def _codegen_resident_load(state: CodegenState) -> ast.AST:
