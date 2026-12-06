@@ -1043,6 +1043,11 @@ class Backend(abc.ABC):
         """Render a tile extent in its scheduling type before ceiling division."""
         return self.cast_expr(expr, dtype)
 
+    def flat_pid_count_expr(self, count: str) -> str:
+        """A flat launch's run-time tile count along one axis, which divides
+        and takes the remainder of the launch's program id."""
+        return count
+
     def wide_cumulative_program_ids(self, counts: list[str], *, blocked: bool) -> bool:
         """Whether these device scheduling offsets need independent Int64 arithmetic."""
         return False

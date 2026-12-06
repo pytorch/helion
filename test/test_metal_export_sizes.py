@@ -337,6 +337,16 @@ class TestRuntimeSizes(unittest.TestCase):
         self.assertIn("long(x_shape[0])", ka.source)
         self.assertIn("int(long(y_shape[1] * sizeof(y[0]) / 4))", ka.source)
         self.assertEqual(ka.output_shapes, ((100, 70),))
+        # The program id splits by a uint tile count, not by the long size;
+        # a 64-bit kernel keeps the long split.
+        self.assertIn("const long m", ka.header)
+        self.assertIn("num_blocks_0 = static_cast<uint>(", ka.header)
+        wide = helion.kernel(
+            add_rows.fn, backend="metal", static_shapes=False, index_dtype=torch.int64
+        )
+        kw = _capture(wide, _pair(100, 70), _CASES[0][3]).to_mlx(init_value=None)
+        self.assertIn("num_blocks_0 = (", kw.header)
+        self.assertNotIn("static_cast<uint>", kw.header)
 
     def test_sizes_match_captures_at_other_sizes(self) -> None:
         """At other sizes, the grid and the inputs' and outputs' shapes the

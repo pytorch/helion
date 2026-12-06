@@ -524,13 +524,13 @@ class ProgramIDs(abc.ABC):
         ]
         dtype = self.grouped_count_dtype(1) if num_blocks else None
         statements = []
+        env = CompileEnvironment.current()
         for var, pid in zip(num_blocks, self.pid_info[:-1], strict=True):
             count = pid.num_pids_expr(is_device=True, count_dtype=dtype)
-            if dtype and not self._is_persistent():
-                # Legal flat launch dimensions fit the original index type;
-                # only computing the ceiling division needed a wider type.
-                env = CompileEnvironment.current()
-                if dtype != env.index_type():
+            if not self._is_persistent():
+                if dtype and dtype != env.index_type():
+                    # Legal flat launch dimensions fit the original index type;
+                    # only computing the ceiling division needed a wider type.
                     if pid.pack == 1 and pid.block_size_var == "1":
                         # A named scalar or representable literal has no
                         # intermediate arithmetic. Keep the final index cast.
@@ -542,6 +542,8 @@ class ProgramIDs(abc.ABC):
                         ):
                             count = scalar_count
                     count = env.backend.cast_expr(count, env.index_type())
+                if pid.static_num_pids(include_specializations=True) is None:
+                    count = env.backend.flat_pid_count_expr(count)
             statements.append(statement_from_string(f"{var} = {count}"))
         # Pids are never negative: a PID strategy may divide them by a static
         # power-of-two pid count with a shift / mask instead of the DSL's
