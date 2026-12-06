@@ -11054,14 +11054,24 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             seed_facts.device_split_sizes
             and analysis.device_layout_kind == "offsets"
             # (a bind that gets no worklist seed keeps its tile)
-            and seeded
+            and (
+                seeded
+                and added
+                or (
+                    analysis.scalar_offset_pair
+                    and spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+                    and analysis.operands_compact
+                    and worklist_schedule_reads_layout(
+                        env, analysis.metadata_tensor.dtype, host_worklist=False
+                    )
+                )
+            )
             # The pair is a worklist that the bind's seeds did not reach. It
             # is offered to a search, and the bind's default stays the tile
             # it has (``should_promote``): only where every effect in the
             # worklist's root loop is the worklist's own store, where the
-            # kernel has static shapes, and where the bind is held. Any
-            # other bind keeps its tile and its seeds.
-            and added
+            # kernel has static shapes, and either an ordinary hold or the
+            # separately keyed integer and checked config protects the launch.
         ):
             from ...tcgen05_config.surface import expose_grouped_offset_m_pair
 
@@ -11076,6 +11086,11 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 spec._cute_tcgen05_config,
                 seeded=partial(cls._ranks_a_seed, env, device_ir),
             )
+            if (
+                analysis.scalar_offset_pair
+                and spec.tcgen05.grouped_offset_m_pair_reopened
+            ):
+                spec.tcgen05.grouped_scalar_offset_pair_reopened = True
         from ...grouped_prefix_adaptive_n import (
             grouped_prefix_adaptive_n_analysis_eligible,
         )
@@ -11178,7 +11193,13 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 env, analysis
             )
             return bool(source_m_tiles) and bool(
-                cls._ranked_seeds(env, analysis, source_m_tiles, reviewed_rows)[0]
+                cls._ranked_seeds(
+                    env,
+                    analysis,
+                    source_m_tiles,
+                    reviewed_rows,
+                    offering_offset_pair=True,
+                )[0]
             )
         except Exception as error:
             log.debug(
@@ -11277,6 +11298,8 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         analysis: Tcgen05GroupedWorklistAnalysis,
         source_m_tiles: Sequence[int],
         reviewed_rows: tuple[tuple[int, int, int, int], ...] | None,
+        *,
+        offering_offset_pair: bool = False,
     ) -> tuple[list[Config], list[list[Config]]]:
         """The seeds that the families of ``source_m_tiles`` rank for the
         bind, and the families as they are ranked for its operands.
@@ -11292,7 +11315,10 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         spec = env.config_spec
         seed_facts = analysis.seed_facts
         at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
-        keeps_plan = not analysis.index_reach_proven
+        reopened_scalar_pair = analysis.scalar_offset_pair and (
+            offering_offset_pair or spec.tcgen05.grouped_offset_m_pair_reopened
+        )
+        keeps_plan = not (analysis.index_reach_proven or reopened_scalar_pair)
         reads_layout = worklist_schedule_reads_layout(
             env,
             analysis.metadata_tensor.dtype,
@@ -11437,7 +11463,12 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         # M,N seeds stay in the order they had.
         from ...cute_mma import worklist_schedule_reads_layout
 
-        keeps_plan = not analysis.index_reach_proven
+        # A newly opened scalar-keyed pair is subject to the same operand
+        # and footprint filters; the general proof still owns other additions.
+        scalar_pair = (
+            analysis.scalar_offset_pair and spec.tcgen05.grouped_offset_m_pair_reopened
+        )
+        keeps_plan = not (analysis.index_reach_proven or scalar_pair)
         reads_layout = worklist_schedule_reads_layout(
             env,
             analysis.metadata_tensor.dtype,
@@ -11446,7 +11477,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         added = (
             analysis.owns_every_write
             and env.settings.static_shapes
-            and not keeps_plan
+            and analysis.index_reach_proven
             and reads_layout
         )
         seeds, families = cls._ranked_seeds(
