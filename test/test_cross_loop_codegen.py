@@ -1231,6 +1231,28 @@ def guarded_readiness_fanout(
     static_shapes=True,
     autotune_effort="none",
 )
+def guarded_column_fanin(
+    x: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """guarded_readiness_fanout's guarded producer read by column tiles over
+    every row (two tasks a column): a key (a column tile) takes one arrival per
+    row, live or not."""
+    rows, columns = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty((2, rows, columns), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[64, 1]):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_c in hl.tile([2, columns], block_size=[1, 64]):
+        out[tile_s.begin, :, tile_c] = tmp[:, tile_c] * 2 + tile_s.begin
+    return tmp, out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
 def barrier_after_weight_load(
     x: torch.Tensor, w: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4263,7 +4285,41 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         # Each row's four split tasks wait on its four column tiles, live or not.
         self.assertIn("tile_dependency_readiness_wait", code)
         self.assertNotIn("tile_dependency_root_barrier", code)
-        self.assertIn("sem='relaxed'", code)
+        # A row's key moves with the guarded axis: the skipped tasks arrive as
+        # one vector per worker, released, not one loop iteration each.
+        self.assertIn("tile_dependency_skipped_tasks", code)
+        self.assertNotIn("tile_dependency_skipped_task ", code)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_guard_skipped_arrivals_of_every_tile_alike_are_one_add(self) -> None:
+        x = torch.randn((16, 256), device=DEVICE, dtype=torch.float32)
+        for live in (0, 1, 5, 16):
+            flags = (torch.arange(16, device=DEVICE) < live).to(torch.int32)
+            code, (tmp, out) = code_and_output(
+                guarded_column_fanin,
+                (x, flags),
+                pid_type="persistent_blocked",
+                cross_loop_pipeline="static",
+                num_sm_multiplier=1,
+                num_warps=4,
+            )
+            expected = torch.zeros_like(x)
+            expected[:live] = x[:live] + 1
+            torch.testing.assert_close(tmp, expected)
+            halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
+            torch.testing.assert_close(out, expected[None] * 2 + halves)
+        # Every row tile arrives on the column keys alike: one worker adds each
+        # key's skipped rows once, released.
+        launch = ast.unparse(_generated_function(code, "_helion_guarded_column_fanin"))
+        self.assertIn("tile_dependency_skipped_keys", launch)
+        self.assertNotIn(
+            "tile_dependency_skipped_task", launch.replace("skipped_keys", "")
+        )
+        self.assertIn(
+            "((64 - tl.minimum(tile_dependency_live_tasks, 64)) // 4)", launch
+        )
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -5670,6 +5726,7 @@ _ORACLE_ARGS = {
         32,
         False,
     ),
+    "guarded_column_fanin": lambda: (torch.randn(16, 128), _live(16, 5)),
     "guarded_barrier_consumer": lambda: (
         torch.randn(256),
         torch.randn(32, 256),
