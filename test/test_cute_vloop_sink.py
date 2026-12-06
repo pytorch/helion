@@ -33,6 +33,7 @@ import torch
 
 import helion
 from helion._compiler.ast_read_writes import ReadWrites
+from helion._compiler.autotuner_heuristics import compiler_seed_specialization_facts
 from helion._compiler.cute import device_state
 from helion._compiler.cute import kernel_generators
 from helion._compiler.cute import sink_vector_loops
@@ -3453,6 +3454,171 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
     assert "cute_column_reduction" not in rows_bound.config_spec.autotuner_heuristics
 
 
+def test_column_reduction_heuristic_matches_transformed_nd_and_narrow_grids(
+    cpu_only: None,
+) -> None:
+
+    assert "device_num_sm" in compiler_seed_specialization_facts(
+        "cute", ["cute_column_reduction"]
+    )
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def sum_tree_3d(x: torch.Tensor) -> torch.Tensor:
+        s, r = x.size()
+        out = torch.empty([r], dtype=torch.float32, device=x.device)
+        q = s // 4
+        head = x[: q * 4].view(q, 4, r)
+        for tile_x in hl.tile(r):
+            acc = hl.zeros([tile_x], dtype=torch.float64)
+            for tile_r in hl.tile(q):
+                p0 = head[tile_r, 0, tile_x] + head[tile_r, 1, tile_x]
+                p1 = head[tile_r, 2, tile_x] + head[tile_r, 3, tile_x]
+                acc = acc + torch.sum((p0 + p1).to(torch.float64), 0)
+            out[tile_x] = acc.to(torch.float32)
+        return out
+
+    # Transformed 3-D view with stride-1 last dim matches and sinks. On a
+    # 114-SM GPU (512 // 8 = 64 < 114, 512 // 4 = 128 >= 114), only the
+    # 4-column seed joins (5 total); on 152 SMs, both 4- and 2-column seeds
+    # join (6 total), keying the binding on device_num_sm.
+    x_512 = torch.empty(4096, 512, dtype=torch.float32)
+    bound_114 = cpu_bind(sum_tree_3d, (x_512,), num_sm=114)
+    sunk_114 = [
+        seed
+        for seed in bound_114.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert len(sunk_114) == 5
+
+    bound_152 = cpu_bind(sum_tree_3d, (x_512,), num_sm=152)
+    assert "cute_column_reduction" in bound_152.config_spec.autotuner_heuristics
+    sunk_152 = [
+        seed
+        for seed in bound_152.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert len(sunk_152) == 6
+    narrow4 = [
+        seed
+        for seed in sunk_152
+        if seed.config["block_sizes"][0] == 4
+        and seed.config["num_threads"] == [2, 128]
+        and seed.config["cute_vector_widths"] == [2, 1]
+    ]
+    narrow2 = [
+        seed
+        for seed in sunk_152
+        if seed.config["block_sizes"][0] == 2
+        and seed.config["num_threads"] == [1, 256]
+        and seed.config["cute_vector_widths"] == [2, 1]
+    ]
+    assert len(narrow4) == 1
+    assert len(narrow2) == 1
+    for seed in (narrow4[0], narrow2[0]):
+        assert FRAGMENT_REDUCE in bound_152.to_code(
+            bound_152.config_spec.normalized_config(seed)
+        )
+
+    # Without a reported SM count, only the four base shapes are emitted.
+    with patch(
+        "helion._compiler.cute.autotune.heuristics.cute._device_num_sm",
+        return_value=None,
+    ):
+        no_sm = cpu_bind(sum_tree_3d, (x_512,))
+        no_sm_seeds = [
+            seed
+            for seed in no_sm.config_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        assert len(no_sm_seeds) == 4
+
+    # Wide column grids (4096 bf16 cols: 256 CTAs >= 152 SMs) keep only the
+    # four base shapes.
+    wide = cpu_bind(
+        col_reduce_sum_static,
+        (torch.empty(4096, 4096, dtype=torch.bfloat16),),
+        num_sm=152,
+    )
+    wide_seeds = [
+        seed
+        for seed in wide.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert len(wide_seeds) == 4
+
+    # Short reduced extents (rows < 32) clamp row_threads down so
+    # rows % row_threads == 0 and every emitted seed has >= 1 warp.
+    short = cpu_bind(
+        col_reduce_sum_static,
+        (torch.empty(12, 256, dtype=torch.float32),),
+        num_sm=152,
+    )
+    short_seeds = [
+        seed
+        for seed in short.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert short_seeds
+    for seed in short_seeds:
+        assert seed.config["block_sizes"][0] % seed.config["num_threads"][0] == 0
+        assert seed.config["block_sizes"][1] % seed.config["num_threads"][1] == 0
+        assert seed.config["num_threads"][0] * seed.config["num_threads"][1] >= 32
+    assert short.to_code(short.config_spec.normalized_config(short_seeds[0]))
+
+    # An unaligned earlier load does not mask the reduction's own aligned
+    # direct 2-D source.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def copy_aux_and_sum(
+        aux: torch.Tensor, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, n = x.size()
+        out_aux = torch.empty([m, n], dtype=aux.dtype, device=aux.device)
+        out_sum = torch.empty([n], dtype=torch.float32, device=x.device)
+        for tile_x in hl.tile(n):
+            acc = hl.zeros([tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(m):
+                out_aux[tile_r, tile_x] = aux[tile_r, tile_x]
+                acc = acc + torch.sum(x[tile_r, tile_x].to(torch.float32), 0)
+            out_sum[tile_x] = acc
+        return out_aux, out_sum
+
+    aux_unaligned = torch.empty(4096, 513, dtype=torch.float32)[:, :512]
+    aux_bound = cpu_bind(copy_aux_and_sum, (aux_unaligned, x_512), num_sm=152)
+    assert "cute_column_reduction" in aux_bound.config_spec.autotuner_heuristics
+    assert any(
+        seed.config.get("cute_vloop_sink")
+        for seed in aux_bound.config_spec.compiler_seed_configs
+    )
+
+    # A 2-D column reduction over an elementwise product also matches.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def sum_prod_2d(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        m, n = a.size()
+        out = torch.empty([n], dtype=torch.float32, device=a.device)
+        for tile_x in hl.tile(n):
+            acc = hl.zeros([tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(m):
+                acc = acc + torch.sum(
+                    (a[tile_r, tile_x] * b[tile_r, tile_x]).to(torch.float32), 0
+                )
+            out[tile_x] = acc
+        return out
+
+    prod_bound = cpu_bind(
+        sum_prod_2d,
+        (
+            torch.empty(1024, 512, dtype=torch.bfloat16),
+            torch.empty(1024, 512, dtype=torch.bfloat16),
+        ),
+        num_sm=152,
+    )
+    assert "cute_column_reduction" in prod_bound.config_spec.autotuner_heuristics
+    assert any(
+        seed.config.get("cute_vloop_sink")
+        for seed in prod_bound.config_spec.compiler_seed_configs
+    )
+
+
 def _split_column_sum_fn(x: torch.Tensor, rows_per_split: hl.constexpr) -> torch.Tensor:
     """Column sums of ``x``'s blocks of ``rows_per_split`` rows, the last one
     partial: the serial loop walks a split's rows with an explicit tile and
@@ -3636,6 +3802,42 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
             "cute_split_column_reduction"
             not in declined.config_spec.autotuner_heuristics
         )
+
+
+def test_split_column_reduction_folds_threads_into_a_one_packet_column_tile(
+    cpu_only: None,
+) -> None:
+    """A column tile one packet wide, narrower than every main seed shape's
+    columns (8 bf16 or 4 fp32 columns, as GhostNet's channels-last BatchNorm
+    backward over 8 channels), takes those shapes with their column threads
+    folded into the row threads: one column thread over 32 row threads in
+    chunks of 128 rows, and over 128 row threads in whole splits; the
+    folded seeds render the sunk vector loop. A tile of two packets keeps
+    the shape that fits it, unfolded."""
+    for dtype, columns in ((torch.bfloat16, 8), (torch.float32, 4)):
+        x = torch.empty(4700, columns, dtype=dtype)
+        bound = cpu_bind(split_column_sum_static, (x, 600))
+        spec = bound.config_spec
+        seeds = [
+            s.config
+            for s in spec.compiler_seed_configs
+            if s.config.get("cute_vloop_sink")
+        ]
+        assert [(s["block_sizes"], s["num_threads"]) for s in seeds] == [
+            ([1, columns, 128], [1, 1, 32]),
+            ([1, columns, 1024], [1, 1, 128]),
+        ], (dtype, seeds)
+        for seed in seeds:
+            assert seed["cute_vector_widths"] == [1, columns, 1]
+        assert "_vsink_vec" in bound.to_code(spec.normalized_config(seeds[0]))
+    x = torch.empty(4700, 16, dtype=torch.bfloat16)
+    spec = cpu_bind(split_column_sum_static, (x, 600)).config_spec
+    seeds = [
+        s.config for s in spec.compiler_seed_configs if s.config.get("cute_vloop_sink")
+    ]
+    assert [(s["block_sizes"], s["num_threads"]) for s in seeds] == [
+        ([1, 16, 128], [1, 2, 16])
+    ]
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
