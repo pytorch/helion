@@ -10,10 +10,13 @@ seeds."""
 from __future__ import annotations
 
 import ast
+import operator
 import textwrap
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+import sympy
 import torch
 
 import helion
@@ -21,8 +24,18 @@ from helion import exc
 from helion._compiler.cute.element_policy_loads import _assembly
 from helion._compiler.cute.gathered_bounds import _coordinate_lanes
 from helion._compiler.cute.gathered_bounds import mask_bounded_gather_positions
+from helion._compiler.cute.passes.pipeline import _hint_element_loads
+from helion._compiler.cute.passes.pipeline import _predicate_element_loads
 from helion._compiler.cute.predicated_element_loads import _IndexForms
 from helion._compiler.cute.predicated_element_loads import predicate_element_loads
+from helion._compiler.cute.scalar_policy_loads import _MaskedAddressFacts
+from helion._compiler.cute.scalar_policy_loads import hint_element_loads
+from helion._compiler.device_function import NumericArgument
+from helion._compiler.device_function import SymbolArgument
+from helion._compiler.device_function import TensorArg
+from helion._compiler.device_function import TensorSizeArg
+from helion._compiler.device_function import TensorStrideArg
+from helion._compiler.host_function import HostFunction
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -58,7 +71,13 @@ def _predicate(
         + textwrap.indent(textwrap.dedent(source).strip("\n"), "    ")
     ).body[0]
     assert isinstance(definition, ast.FunctionDef)
-    body = predicate_element_loads(definition, {"x": x, "y": y}, hints or {})
+    body = predicate_element_loads(
+        definition,
+        {"x": x, "y": y},
+        hints or {},
+        integer_parameters=frozenset({"i", "s"}),
+        tensor_ranks={"x": 2, "y": 2},
+    )
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
 
 
@@ -95,6 +114,693 @@ def test_masked_load_becomes_one_predicated_load() -> None:
                 """
             )
         )
+    )
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.int32])
+def test_predication_preserves_the_mask_on_a_float_address_conversion(
+    kind: torch.dtype,
+) -> None:
+    definition = ast.parse(
+        "def kernel(src, offsets, live):\n"
+        "    extra = offsets.iterator.load()\n"
+        "    value = (src.iterator + cutlass.Int32(extra)).load() if live and extra == extra else cutlass.Float32(0)\n"
+        "    return value"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    body = predicate_element_loads(
+        definition, {"src": torch.float32, "offsets": kind}, {}
+    )
+    text = ast.unparse(ast.Module(body=body, type_ignores=[]))
+    if kind == torch.int32:
+        assert f"{_LOAD}(src.iterator + cutlass.Int32(extra)" in text
+    else:
+        # The false arm produces zero without converting a NaN to an index.
+        cutlass = SimpleNamespace(Int32=int, Float32=float)
+        namespace = {"cutlass": cutlass, _LOAD: lambda *args: 0.0}
+        exec(
+            compile(
+                ast.fix_missing_locations(
+                    ast.Module(body=[definition], type_ignores=[])
+                ),
+                "<masked>",
+                "exec",
+            ),
+            namespace,
+        )
+        offsets = SimpleNamespace(iterator=SimpleNamespace(load=lambda: float("nan")))
+        assert namespace["kernel"](SimpleNamespace(iterator=0), offsets, False) == 0.0
+        assert "(src.iterator + cutlass.Int32(extra)).load() if live" in text
+
+
+def test_predication_keeps_a_dynamic_divisor_under_its_mask() -> None:
+    source = "a = (x.iterator + cutlass.Int32(i // s)).load() if s != 0 else cutlass.Float32(0)"
+    _same(source)
+    literal = source.replace("i // s", "i // 4")
+    assert _LOAD in _predicate(literal, x=torch.float32)
+
+
+@pytest.mark.parametrize("hinted", (False, True))
+@pytest.mark.parametrize("declared", (False, True))
+def test_static_false_mask_skips_a_wide_python_integer(
+    hinted: bool, declared: bool
+) -> None:
+    dsl = pytest.importorskip("cutlass")
+    annotation = ": cutlass.Constexpr" if declared else ""
+    definition = ast.parse(
+        f"def kernel(src, n{annotation}):\n"
+        "    keep = n == 1\n"
+        "    value = (src.iterator + cutlass.Int32(n * n)).load() if keep else cutlass.Float32(0)\n"
+        "    return value"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    integers = frozenset({"n"})
+    if hinted:
+        definition.body = hint_element_loads(
+            definition,
+            {"src": ("cutlass.Float32", "l2_last")},
+            integer_parameters=integers,
+            constexpr_names=frozenset() if declared else integers,
+        )
+    else:
+        definition.body = predicate_element_loads(
+            definition,
+            {"src": torch.float32},
+            {},
+            integer_parameters=integers,
+            constexpr_names=frozenset() if declared else integers,
+        )
+    namespace = {"cutlass": dsl}
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=[definition], type_ignores=[])),
+            "<masked>",
+            "exec",
+        ),
+        namespace,
+    )
+    with pytest.raises(OverflowError):
+        dsl.Int32(2**64)
+    assert namespace["kernel"](SimpleNamespace(iterator=0), 2**32).value == 0
+
+
+@pytest.mark.parametrize("hinted", (False, True))
+def test_constexpr_loop_keeps_the_load_and_its_hint_inside_the_python_arm(
+    hinted: bool,
+) -> None:
+    dsl = pytest.importorskip("cutlass")
+    definition = ast.parse(
+        "def kernel(src):\n"
+        "    output = []\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        value = (src.iterator + cutlass.Int32(j << 64)).load() if j == 0 else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        value = (src.iterator + cutlass.Int32(j << 64)).load() if _cute_python_mod(j, 2) == 0 else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        value = (src.iterator + cutlass.Int32(j << 64)).load() if opaque(j) else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        value = (src.iterator + (cutlass.Int32(0) + (j << 64))).load() if opaque(j) else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    if opaque(0):\n"
+        "        huge = 2**64\n"
+        "    else:\n"
+        "        huge = cutlass.Int32(0)\n"
+        "    value = (src.iterator + (cutlass.Int32(0) + huge)).load() if opaque(1) else cutlass.Float32(0)\n"
+        "    output.append(value)\n"
+        "    off = _cute_join_cast(1 << 64, 0)\n"
+        "    value = (src.iterator + cutlass.Int32(off)).load() if opaque(1) else cutlass.Float32(0)\n"
+        "    output.append(value)\n"
+        "    for i in cutlass.range_constexpr(1):\n"
+        "        pass\n"
+        "    for i in cutlass.range_constexpr(1, 2):\n"
+        "        for j in cutlass.range_constexpr(i, i + 1):\n"
+        "            value = (src.iterator + cutlass.Int32(j << 64)).load() if opaque(1) else cutlass.Float32(0)\n"
+        "            output.append(value)\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        wide = cutlass.Int64(j << 32)\n"
+        "        value = (src.iterator + wide * wide).load() if opaque(j) else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    s = cutlass.Uint32(0xffffffff) + 1\n"
+        "    for j in cutlass.range_constexpr(s, s + 1):\n"
+        "        value = (src.iterator + cutlass.Int64(j - 9223372036854775809)).load() if opaque(1) else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    def read(n):\n"
+        "        value = (src.iterator + (cutlass.Int32(0) + n)).load() if opaque(1) else cutlass.Float32(0)\n"
+        "        n = cutlass.Int32(0)\n"
+        "        return value\n"
+        "    output.append(read(1 << 64))\n"
+        "    for j in cutlass.range_constexpr(3):\n"
+        "        value = (src.iterator + cutlass.Uint64(j) * -1).load() if opaque(j) else cutlass.Float32(0)\n"
+        "        output.append(value)\n"
+        "    off = (1 << 64) if src is not None else 0\n"
+        "    value = (src.iterator + cutlass.Int32(off)).load() if opaque(1) else cutlass.Float32(0)\n"
+        "    output.append(value)\n"
+        "    return output"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    if hinted:
+        definition.body = hint_element_loads(
+            definition, {"src": ("cutlass.Float32", "l2_last")}
+        )
+        assert "_cute_element_policy_load(" in ast.unparse(definition)
+    else:
+        definition.body = predicate_element_loads(
+            definition, {"src": torch.float32}, {}
+        )
+
+    class Pointer:
+        def __add__(self, offset):
+            assert offset.value == 0
+            return self
+
+        def load(self):
+            return dsl.Float32(7)
+
+    def hinted_read(ptr, dtype, policy):
+        assert policy == "l2_last"
+        return ptr.load()
+
+    namespace = {
+        "cutlass": SimpleNamespace(
+            range_constexpr=lambda *args: range(
+                *(getattr(v, "value", v) for v in args)
+            ),
+            Int32=dsl.Int32,
+            Int64=dsl.Int64,
+            Uint32=dsl.Uint32,
+            Uint64=dsl.Uint64,
+            Float32=dsl.Float32,
+        ),
+        "_cute_element_policy_load": hinted_read,
+        "_cute_python_mod": operator.mod,
+        "_cute_join_cast": lambda value, like: (
+            value if not isinstance(like, dsl.Numeric) else type(like)(value)
+        ),
+        "opaque": lambda j: j == 0,
+    }
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=[definition], type_ignores=[])),
+            "<constexpr-loop>",
+            "exec",
+        ),
+        namespace,
+    )
+    assert [
+        v.value for v in namespace["kernel"](SimpleNamespace(iterator=Pointer()))
+    ] == [7, 0, 7, 0, 7, 0, 7, 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0]
+
+
+def test_long_runtime_mask_chain_stays_in_the_predicated_form() -> None:
+    statements = ["m0 = m"] + [f"m{i + 1} = m{i}" for i in range(2000)]
+    statements.append("a = x.iterator.load() if m2000 else cutlass.Float32(0)")
+    assert _LOAD in _predicate("\n".join(statements), x=torch.float32)
+
+
+@pytest.mark.parametrize("hinted", (False, True))
+def test_integer_tensor_shadowed_in_a_nested_function_gives_no_integer_fact(
+    hinted: bool,
+) -> None:
+    definition = ast.parse(
+        "def kernel(src, offsets, m):\n"
+        "    def sample(offsets):\n"
+        "        off = offsets.iterator.load()\n"
+        "        a = (src.iterator + cutlass.Int32(off)).load() if m else cutlass.Float32(0)\n"
+        "        return a\n"
+        "    return sample(offsets)"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    if hinted:
+        body = hint_element_loads(
+            definition,
+            {"src": ("cutlass.Float32", "l2_last")},
+            integer_tensors=frozenset({"offsets"}),
+        )
+        assert "_cute_element_policy_load_if(" not in ast.unparse(
+            ast.Module(body=body, type_ignores=[])
+        )
+    else:
+        body = predicate_element_loads(
+            definition, {"src": torch.float32, "offsets": torch.int32}, {}
+        )
+        assert _LOAD not in ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+@pytest.mark.parametrize("hinted", (False, True))
+def test_reduction_lambda_parameters_do_not_shadow_the_outer_tensor(
+    hinted: bool,
+) -> None:
+    definition = ast.parse(
+        "def kernel(a, b, i, mask):\n"
+        "    r = cute.arch.warp_reduction(i, lambda a, b: a * b)\n"
+        "    x = (a.iterator + i).load() if mask else cutlass.Float32(0)\n"
+        "    return x, r"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    if hinted:
+        body = hint_element_loads(definition, {"a": ("cutlass.Float32", "l2_last")})
+        helper = "_cute_element_policy_load_if"
+    else:
+        body = predicate_element_loads(definition, {"a": torch.float32}, {})
+        helper = _LOAD
+    assert helper in ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+def test_a_nested_nonlocal_write_prevents_folding_the_old_fill() -> None:
+    code = _predicate(
+        """
+        fill = 1
+        def change():
+            nonlocal fill
+            fill = 2
+        change()
+        value = (x.iterator + i).load() if m else cutlass.Int32(0)
+        out = value if m else fill
+        """,
+        x=torch.int32,
+    )
+    assert "out = value if m else fill" in code
+
+
+def test_a_nested_nonlocal_write_prevents_folding_under_the_old_mask() -> None:
+    code = _predicate(
+        """
+        def change():
+            nonlocal m
+            m = True
+        value = x.iterator.load() if m else cutlass.Int32(0)
+        change()
+        out = value if m else 7
+        """,
+        x=torch.int32,
+    )
+    assert "out = value if m else 7" in code
+
+
+def test_unshadowed_closure_load_and_negative_literal_keep_the_hint() -> None:
+    definition = ast.parse(
+        "def kernel(a, i, m):\n"
+        "    read = lambda j: (a.iterator + j).load()\n"
+        "    def masked(local):\n"
+        "        j = cutlass.Int32(local)\n"
+        "        return (a.iterator + cutlass.Int32(j)).load() if m else cutlass.Float32(0)\n"
+        "    x = (a.iterator + i + cutlass.Int32(-1)).load() if m else cutlass.Float32(0)\n"
+        "    return read, x"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    body = hint_element_loads(definition, {"a": ("cutlass.Float32", "l2_last")})
+    source = ast.unparse(ast.Module(body=body, type_ignores=[]))
+    assert "lambda j: _cute_element_policy_load(a.iterator + j" in source
+    assert "_cute_element_policy_load_if(a.iterator + cutlass.Int32(j)" in source
+    assert "_cute_element_policy_load_if(a.iterator + i + cutlass.Int32(-1)" in source
+
+
+def test_bounded_python_offsets_keep_predication_under_a_runtime_mask() -> None:
+    definition = ast.parse(
+        "def kernel(a, m):\n"
+        "    width = 2\n"
+        "    tile = width * 4\n"
+        "    for j in cutlass.range_constexpr(tile):\n"
+        "        x = (a.iterator + cutlass.Int32(j * BLOCK)).load() if m else cutlass.Float32(0)"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    body = hint_element_loads(
+        definition,
+        {"a": ("cutlass.Float32", "l2_last")},
+        constexpr_names=frozenset({"BLOCK"}),
+        constexpr_values={"BLOCK": 128},
+    )
+    assert "_cute_element_policy_load_if(" in ast.unparse(
+        ast.Module(body=body, type_ignores=[])
+    )
+
+
+@pytest.mark.parametrize(
+    "index",
+    (
+        "cute.arch.lane_idx()",
+        "make_warp_uniform(cute.arch.warp_idx())",
+        "x.layout.stride[0]",
+    ),
+)
+def test_named_rank_or_stride_preserves_integer_load_predication(index: str) -> None:
+    code = _predicate(
+        f"off = {index}\na = (x.iterator + cutlass.Int32(off)).load() if m else cutlass.Int32(0)",
+        x=torch.int32,
+    )
+    assert _LOAD in code
+
+
+@pytest.mark.parametrize(
+    "program", ("captured unsigned", "operator identity", "unsigned negation")
+)
+def test_python_backed_uint_operators_preserve_a_false_mask(program: str) -> None:
+    dsl = pytest.importorskip("cutlass")
+    scripts = {
+        "captured unsigned": """
+        u = cutlass.Uint64(2)
+        def read():
+            return (src.iterator + u * -1).load() if opaque() else cutlass.Float32(0)
+        return read()
+        """,
+        "operator identity": """
+        off = (1 << 64) if operator.is_not(src, None) else 0
+        return (src.iterator + cutlass.Int32(off)).load() if opaque() else cutlass.Float32(0)
+        """,
+        "unsigned negation": """
+        count = 0
+        for j in cutlass.range_constexpr(0, -cutlass.Uint32(1), 1 << 31):
+            out = (src.iterator + cutlass.Int64(j << 33)).load() if opaque() else cutlass.Float32(0)
+            count += 1
+        assert count == 2
+        return out
+        """,
+    }
+    code = "def kernel(src):\n" + textwrap.indent(
+        textwrap.dedent(scripts[program]), "    "
+    )
+    fn = ast.parse(code).body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    fn.body = hint_element_loads(fn, {"src": ("cutlass.Float32", "l2_last")})
+    numbers = SimpleNamespace(
+        range_constexpr=lambda *args: range(*(getattr(v, "value", v) for v in args)),
+        Int32=dsl.Int32,
+        Int64=dsl.Int64,
+        Uint32=dsl.Uint32,
+        Uint64=dsl.Uint64,
+        Float32=dsl.Float32,
+    )
+    ns = {"cutlass": numbers, "opaque": lambda: False, "operator": operator}
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
+            "<uint>",
+            "exec",
+        ),
+        ns,
+    )
+    assert ns["kernel"](SimpleNamespace(iterator=0)).value == 0
+
+
+def test_builtin_range_with_a_device_endpoint_has_a_device_induction_variable() -> None:
+    body = ast.parse("for tile_offset_0 in range(0, length, 32):\n    pass").body
+    facts = _MaskedAddressFacts.from_body(
+        body,
+        {"length", "start"},
+        integer_parameters={"length", "start"},
+        runtime_parameters={"length", "start"},
+    )
+    value = ast.parse("cutlass.Int32(tile_offset_0)", mode="eval").body
+    assert facts.python_operands_fit(value)
+    shadowed = _MaskedAddressFacts.from_body(
+        body,
+        {"range", "length"},
+        integer_parameters={"length"},
+        runtime_parameters={"length"},
+    )
+    assert not shadowed.python_operands_fit(value)
+
+
+def test_held_incoming_device_value_and_possible_python_assignments() -> None:
+    body = ast.parse(
+        "for j in range(0, length, 32):\n"
+        "    start = cutlass.Int32(0)\n"
+        "    start = cutlass.Int32(1)\n"
+        "    extra = cutlass.Int32(32)\n"
+        "base = extra * 2\n"
+        "index = (offsets.iterator + 0).load() if predicate() else cutlass.Int64(0)"
+    ).body
+    facts = _MaskedAddressFacts.from_body(
+        body,
+        {"start", "extra", "length", "offsets"},
+        integer_parameters={"start", "extra", "length"},
+        integer_tensors={"offsets"},
+        runtime_parameters={"start", "extra", "length", "offsets"},
+    )
+    assert facts.held_value_fits("start") and facts.held_value_fits("base")
+    assert facts.held_value_fits("index")
+    assert not facts.python_operands_fit(
+        ast.parse(
+            "(offsets.iterator + 0).load() if predicate() else cutlass.Int64(0)",
+            mode="eval",
+        ).body
+    )
+
+
+def test_unwrapped_body_checks_python_operands_of_packet_expressions() -> None:
+    body = ast.parse("for j in cutlass.range_constexpr(2):\n    pass").body
+    facts = _MaskedAddressFacts.from_body(
+        body,
+        {"k", "runtime", "flag"},
+        constexpr_names={"k", "flag"},
+        constexpr_values={"k": float("nan")},
+        runtime_parameters={"runtime"},
+    )
+
+    def fits(source):
+        return facts.python_operands_fit(ast.parse(source, mode="eval").body)
+
+    assert fits("cutlass.Float32(runtime)")
+    assert fits("(table.iterator + cutlass.Int32(runtime)).load()")
+    assert fits("cute.arch.load(table.iterator + runtime, cutlass.Int32)")
+    assert not fits("cute.arch.load(table.iterator + (j << 64), cutlass.Int32)")
+    assert not fits("(table.iterator + cutlass.Float32(k)).load()")
+    assert not fits("cutlass.Float32(k)")
+    assert not fits("cutlass.Int32(runtime) + (j << 64)")
+    assert not fits("runtime if flag else float('nan')")
+    assert not fits("0 if cutlass.Int32(k) == 0 else 1")
+    assert not fits("(j if flag else 0) << 64")
+    assert fits("_cute_python_mod(j, 4) << 2")
+    assert fits("_cute_python_mod(j, -4)")
+    assert fits("runtime if flag else runtime")
+    assert not fits("_cute_python_mod(j, 0)")
+    assert not fits("_cute_python_mod(cutlass.Uint64(18446744073709551615), 1)")
+
+    reassigned = ast.parse(
+        "if cutlass.const_expr(flag):\n    v = cutlass.Float32(k)\nelse:\n    v = cutlass.Float32(0)"
+    ).body
+    branch = _MaskedAddressFacts.from_body(
+        reassigned,
+        {"flag", "k"},
+        constexpr_names={"flag", "k"},
+        constexpr_values={"k": float("nan")},
+        runtime_parameters=set(),
+    )
+    assert not branch.python_operands_fit(ast.Name(id="v", ctx=ast.Load()))
+
+
+def test_a_captured_device_float_does_not_inherit_the_integer_kind_of_its_python_arm() -> (
+    None
+):
+    fn = ast.parse(
+        "def kernel(src, offsets, m):\n"
+        "    off = offsets.iterator.load() if choose() else 0\n"
+        "    def read():\n"
+        "        return (src.iterator + cutlass.Int32(off)).load() if m else cutlass.Float32(0)\n"
+        "    return read()"
+    ).body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    body = hint_element_loads(fn, {"src": ("cutlass.Float32", "l2_last")})
+    assert "_cute_element_policy_load_if(" not in ast.unparse(
+        ast.Module(body=body, type_ignores=[])
+    )
+
+
+def test_comparison_with_none_is_python_and_device_boolean_cannot_be_negated() -> None:
+    body = ast.parse(
+        "for j in cutlass.range_constexpr(2):\n"
+        "    off = (1 << 64) if operator.ne(i, None) else 0\n"
+        "    v = 0 if j == 0 else live"
+    ).body
+    facts = _MaskedAddressFacts.from_body(
+        body,
+        {"i", "live"},
+        integer_parameters={"i", "live"},
+        runtime_parameters={"i", "live"},
+        nonboolean_parameters={"i"},
+    )
+    assert not facts.held_value_fits("off")
+    assert not facts.definitely_nonboolean_numeric("v")
+    assert not facts.python_operands_fit(ast.parse("-v", mode="eval").body)
+
+
+def test_both_kernel_passes_distinguish_unannotated_size_stride_and_boolean() -> None:
+    tensor = TensorArg("x", torch.zeros(4), "x")
+    symbolic = SymbolArgument("sym", "derived_expr")
+    parameters = [
+        tensor,
+        TensorSizeArg("length", tensor, 0),
+        TensorStrideArg("stride", tensor, 0),
+        symbolic,
+        NumericArgument("steps", "steps"),
+        NumericArgument("flag", "flag"),
+    ]
+    host = SimpleNamespace(params=SimpleNamespace(arguments={"steps": 4, "flag": True}))
+    with (
+        patch.object(HostFunction, "has_current", return_value=True),
+        patch.object(HostFunction, "current", return_value=host),
+    ):
+        for run, policy, helper in (
+            (_predicate_element_loads, {}, "_cute_element_fill_load_if"),
+            (
+                _hint_element_loads,
+                {"x": ("cutlass.Float32", "l2_last")},
+                "_cute_element_policy_load_if",
+            ),
+        ):
+            definition = ast.parse(
+                "def kernel(x, length, stride, sym, steps, flag, mask):\n"
+                "    k = steps - 1\n"
+                "    a = (x.iterator + -length).load() if mask else cutlass.Float32(0)\n"
+                "    b = (x.iterator - stride).load() if mask else cutlass.Float32(0)\n"
+                "    c = (x.iterator + 1 - sym).load() if mask else cutlass.Float32(0)\n"
+                "    d = (x.iterator + -k).load() if mask else cutlass.Float32(0)\n"
+                "    flag_value = (x.iterator - flag).load() if mask else cutlass.Float32(0)"
+            ).body[0]
+            assert isinstance(definition, ast.FunctionDef)
+            state = SimpleNamespace(
+                definition=definition,
+                param_args=parameters,
+                fn=SimpleNamespace(
+                    _expr_args={sympy.Symbol("s", integer=True): symbolic},
+                    cute_state=SimpleNamespace(element_load_hints=policy),
+                ),
+                ctx=SimpleNamespace(
+                    config=SimpleNamespace(cute_scalar_load_hints=True),
+                    constexpr_values={},
+                    rename_groups={},
+                ),
+            )
+            run(state)
+            effects = {
+                stmt.targets[0].id: ast.unparse(stmt.value)
+                for stmt in definition.body
+                if isinstance(stmt, ast.Assign)
+                and isinstance(stmt.targets[0], ast.Name)
+            }
+            for name in ("a", "b", "c", "d"):
+                assert helper in effects[name]
+            assert helper not in effects["flag_value"]
+
+
+def test_rebound_tensor_dtype_does_not_reach_a_device_negation_or_its_closure() -> None:
+    definition = ast.parse(
+        "def kernel(src, t, flags, mask):\n"
+        "    t = flags\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        v = 0 if j == 0 else t.iterator.load()\n"
+        "        direct = (src.iterator - v).load() if mask else cutlass.Float32(0)\n"
+        "        def read():\n"
+        "            return (src.iterator + -v).load() if mask else cutlass.Float32(0)"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    body = hint_element_loads(
+        definition,
+        {"src": ("cutlass.Float32", "l2_last")},
+        integer_tensors=frozenset({"flags"}),
+        nonboolean_tensors=frozenset({"t"}),
+    )
+    assert "_cute_element_policy_load_if" not in ast.unparse(
+        ast.Module(body=body, type_ignores=[])
+    )
+
+    # Once a Boolean pointer is renamed onto a floating tensor parameter,
+    # the scalar callers have no one element type for the canonical name.
+    definition = ast.parse(
+        "def kernel(src, t, mask):\n"
+        "    for j in cutlass.range_constexpr(2):\n"
+        "        v = 0 if j == 0 else t.iterator.load()\n"
+        "        a = (src.iterator - v).load() if mask else cutlass.Float32(0)"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    state = SimpleNamespace(
+        definition=definition,
+        param_args=[
+            TensorArg("flags", torch.zeros(4, dtype=torch.bool), "flags"),
+            TensorArg("t", torch.zeros(4), "t"),
+            TensorArg("src", torch.zeros(4), "src"),
+        ],
+        fn=SimpleNamespace(
+            _expr_args={},
+            cute_state=SimpleNamespace(
+                element_load_hints={"src": ("cutlass.Float32", "l2_last")}
+            ),
+        ),
+        ctx=SimpleNamespace(
+            config=SimpleNamespace(cute_scalar_load_hints=True),
+            constexpr_values={},
+            rename_groups={"flags": "t"},
+        ),
+    )
+    _hint_element_loads(state)
+    assert "_cute_element_policy_load_if" not in ast.unparse(definition)
+
+
+def test_operator_sub_uses_the_same_pointer_offset_proof_as_subtraction() -> None:
+    facts = _MaskedAddressFacts.from_body(
+        ast.parse("p = x.iterator").body,
+        {"x", "b", "i"},
+        integer_parameters={"b", "i"},
+        runtime_parameters={"b", "i", "x"},
+        nonboolean_parameters={"i"},
+    )
+    for offset, expected in (
+        ("b", False),
+        ("cutlass.Uint64(18446744073709551615)", False),
+        ("i", True),
+    ):
+        for expression in (f"p - {offset}", f"operator.sub(p, {offset})"):
+            assert (
+                facts.python_operands_fit(ast.parse(expression, mode="eval").body)
+                is expected
+            )
+
+
+def test_bounds_never_assume_a_tuple_layout_component_is_an_integer() -> None:
+    body = ast.parse(
+        "layout = cute.make_layout(((2, 8), 4))\ncomponent=layout.shape[0]"
+    ).body
+    facts = _MaskedAddressFacts.from_body(body, {"src"})
+    assert "component" not in facts.wrapped_integer_bounds
+    assert "component" not in facts.python_bounds
+    assert not facts.held_value_fits("component")
+    assert not facts.python_operands_fit(
+        ast.parse("src.iterator + (component + 1)", mode="eval").body
+    )
+
+
+def test_rank_disagreement_preserves_the_common_tensor_element_type() -> None:
+    holder = ast.parse(
+        "def kernel(x, peers, m):\n    i = peers.iterator.load()\n    a = (x.iterator + cutlass.Int32(i)).load() if m else cutlass.Float32(0)"
+    ).body[0]
+    assert isinstance(holder, ast.FunctionDef)
+    state = SimpleNamespace(
+        definition=holder,
+        param_args=[
+            TensorArg("a", torch.zeros(2, 2, dtype=torch.int32), "a"),
+            TensorArg("peers", torch.zeros(4, dtype=torch.int32), "peers"),
+            TensorArg("x", torch.zeros(4), "x"),
+        ],
+        fn=SimpleNamespace(
+            _expr_args={},
+            cute_state=SimpleNamespace(
+                element_load_hints={"x": ("cutlass.Float32", "l2_last")}
+            ),
+        ),
+        ctx=SimpleNamespace(
+            config=SimpleNamespace(cute_scalar_load_hints=True),
+            constexpr_values={},
+            rename_groups={"a": "peers"},
+        ),
+    )
+    _hint_element_loads(state)
+    assert "_cute_element_policy_load_if" in ast.unparse(holder)
+    missing = _MaskedAddressFacts.from_body([], {"peers"}, integer_tensors={"peers"})
+    assert not missing.python_operands_fit(
+        ast.parse("peers.shape[1]", mode="eval").body
     )
 
 
