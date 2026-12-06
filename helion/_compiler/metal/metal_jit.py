@@ -92,10 +92,12 @@ from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
 from .mpp_matmul import MARKER_PREFIX
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
+from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
 from .mpp_matmul import SLOT_TYPE_GLOBAL_PREFIX
 from .mpp_matmul import call_name
 from .mpp_matmul import run_operand
 from .mpp_matmul import run_spaces
+from .mpp_matmul import stride_hint
 from .mpp_registers import GRID_TILE
 from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
@@ -654,6 +656,7 @@ def _generate_msl_kernel(
         layout,
         FRAGMENT_LOWERING,
         REGISTER_LOWERING,
+        _runtime_strides(fn_globals),
     )
     topk_inits = frozenset(
         f"{fn_globals[name][0]}_init"  # type: ignore[index]
@@ -970,7 +973,8 @@ def _generate_msl_kernel(
         raise exc.BackendUnsupported(
             "metal",
             f"{users} need {used} bytes of threadgroup memory "
-            f"(max {MAX_THREADGROUP_MEMORY_BYTES})",
+            f"(max {MAX_THREADGROUP_MEMORY_BYTES})"
+            + stride_hint(_runtime_strides(fn_globals)),
         )
     if state.line_exchange:
         scratch.append(("float", LINE_EXCHANGE, state.line_exchange))
@@ -1542,9 +1546,20 @@ def _threadgroup_buffers(
                 f", the scratch of {len(topk_sites)} torch.topk selection(s) included"
                 if topk_sites
                 else ""
-            ),
+            )
+            + stride_hint(_runtime_strides(fn_globals)),
         )
     return body_stmts, buffers()
+
+
+def _runtime_strides(
+    fn_globals: Mapping[str, object],
+) -> dict[str, tuple[int, ...]] | None:
+    """The tensors the MPP plan staged because their matrix dims' strides
+    are run-time values (``mpp_matmul.RUNTIME_STRIDES_GLOBAL``), or None."""
+    return cast(
+        "dict[str, tuple[int, ...]] | None", fn_globals.get(RUNTIME_STRIDES_GLOBAL)
+    )
 
 
 def least_threadgroup_buffers(

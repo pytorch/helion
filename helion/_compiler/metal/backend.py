@@ -1412,15 +1412,24 @@ class MetalBackend(Backend):
         (``MppLinesUnavailable``), as before they were kept so.  A pass that
         reads loads at the op names their tensors
         (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
-        shares its storage with a tensor the kernel writes."""
+        shares its storage with a tensor the kernel writes.  The operands the
+        plan staged for their run-time strides go to ``metal_jit`` too
+        (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
         from .metal_jit import assembled_buffers_fit
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
+        from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
 
         plan = self.mpp_plan
         if plan is None:
             return []
         statements = ctx.device_function.codegen.module_statements
+        if plan.runtime_strides:
+            statements.append(
+                statement_from_string(
+                    f"{RUNTIME_STRIDES_GLOBAL} = {plan.runtime_strides!r}"
+                )
+            )
         if self.invariant_views:
             names = sorted(
                 {
