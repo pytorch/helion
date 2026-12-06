@@ -177,7 +177,7 @@ def test_verify_layer_generates_code(name: str) -> None:
 # too large to enumerate and the attention loops' runtime bounds (no domain).
 _VERIFY_LAYER_PRECISION = {
     "llama32_1b_decode_layer_bf16.llama32_1b_verify_layer_bf16": (19, 0, 6),
-    "qwen3_8b.qwen3_verify_layer_bf16": (17, 4, 6),
+    "qwen3_8b.qwen3_verify_layer_bf16": (19, 2, 6),
 }
 
 
