@@ -7157,8 +7157,10 @@ def _index_reach_proven(env: CompileEnvironment) -> bool:
     called on its own), there is no host code to hold, and nothing is
     proven. Nor is anything proven for code that is launched without the
     bind's dispatch, an export or what Inductor renders of the bind into a
-    graph (``CompileEnvironment.per_call_facts_enforced``): no key holds a
-    call of such code, and the bind asks nothing of it.
+    graph (``CompileEnvironment.per_call_facts_enforced``). A guarded
+    static AOT worklist can instead check the single-device tensor layouts,
+    tensor classes, and caller modes at its actual generated host entry;
+    its measured candidate and exact static export both enforce that guard.
 
     Under static shapes the bind's key holds the sizes and strides of its
     inputs, and Inductor's lowering refuses a graph that keeps one of them
@@ -7175,12 +7177,14 @@ def _index_reach_proven(env: CompileEnvironment) -> bool:
     from an integer argument, which a bind traces as a symbol and serves at
     every value; and the strides of a tensor that the host code selects
     among tensors of several layouts are symbols too."""
+    from .host_values import has_static_worklist_call_guard
+
     limit = _index_reach_limit(env)
     return limit is None or (
         env.settings.static_shapes
         and HostFunction.has_current()
         and cute_env_state(env).unheld_host_value is None
-        and env.per_call_facts_enforced
+        and (env.per_call_facts_enforced or has_static_worklist_call_guard(env))
         and all(
             (span := _proven_span(env, tensor)) is not None and span <= limit
             for tensor in _reach_tensors(env)

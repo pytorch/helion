@@ -134,6 +134,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 import helion
 from helion import _hardware
@@ -142,6 +143,7 @@ from helion._compiler.cute import cute_mma
 from helion._compiler.cute import target_facts
 from helion._compiler.cute import thread_budget
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
+from helion._compiler.cute.host_values import render_checked_static_worklist
 from helion._compiler.cute.target_facts import B200
 from helion._compiler.cute.target_facts import GB300
 from helion._compiler.cute.tcgen05 import search_plan
@@ -161,6 +163,7 @@ from helion._testing.cute_launcher import MARSHALLED_STEPS
 from helion._testing.cute_launcher import marshalled_launch
 from helion._testing.cute_population_contracts import _target
 from helion._testing.far_tensors import apart
+from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -1899,6 +1902,69 @@ def _bind(
 def _bound(name: str, model: str) -> BoundKernel:
     """The bind ``name`` of ``BINDS`` for ``model``."""
     return _bind(*BINDS[name], model)
+
+
+@pytest.mark.parametrize("option", ["ring", "retire_idle", "M,N immutable A"])
+def test_static_aot_checks_the_caller_of_a_borrowed_worklist(option: str) -> None:
+    with _model("GB300"):
+        bound = _bound("caller's output", "GB300")
+        config = helion.Config.from_dict(dict(ADMISSIONS[option]))
+        cache = object.__new__(AOTAutotuneCache)
+        cache.kernel = bound
+        cache._hold_to_exported_code(bound)
+        measured = bound.to_code(config, output_origin_lines=False)
+        with (
+            bound.env.without_storage_facts(),
+            bound.env.without_per_call_facts(static_aot=True),
+        ):
+            assert bound.to_code(config, output_origin_lines=False) == measured
+        assert "_helion_check_static_worklist_call(" in measured
+        assert "helion_mma_dag_alias" in measured
+        with bound.env.without_per_call_facts(), pytest.raises(BackendUnsupported):
+            bound.to_code(config)
+
+
+def test_checked_deep_ring_requires_nm_and_one_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Keep a real, held look-up key. Only the unused formal's fake metadata
+    # moves, so caller/stride eligibility alone would incorrectly retry it.
+    with _model("GB300"):
+        bound = _bind(
+            _into_spare,
+            lambda: (*_operands(), _tensor(ROWS, COLUMNS), _side()),
+            {},
+            "GB300",
+        )
+        config = helion.Config.from_dict(dict(ADMISSIONS["ring"]))
+        cache = object.__new__(AOTAutotuneCache)
+        cache.kernel = bound
+        cache._hold_to_exported_code(bound)
+        assert "_helion_check_static_worklist_call" in bound.to_code(config)
+        other_orientation = helion.Config.from_dict(
+            dict(config) | {"tcgen05_grouped_worklist_orientation": "mn"}
+        )
+        assert (
+            render_checked_static_worklist(
+                bound,
+                other_orientation,
+                lambda _: pytest.fail("retried an M,N ring by its depth"),
+            )
+            is None
+        )
+        spare = bound.fake_args[-1]
+        assert isinstance(spare, FakeTensor)
+        storage = torch.empty_strided(
+            spare.shape, spare.stride(), dtype=spare.dtype, device=torch.device("meta")
+        )
+        other = FakeTensor(spare.fake_mode, storage, torch.device("cuda", 1))
+        monkeypatch.setattr(bound, "fake_args", [*bound.fake_args[:-1], other])
+        assert (
+            render_checked_static_worklist(
+                bound, config, lambda _: pytest.fail("retried a mixed-device bind")
+            )
+            is None
+        )
 
 
 def _program_bound(name: str, model: str) -> BoundKernel:
