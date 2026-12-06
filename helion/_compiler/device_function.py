@@ -1402,6 +1402,27 @@ class DeviceFunction:
             self._tensor_args[fake_value] = arg
         return self._tensor_args[fake_value]
 
+    def module_helper_name(self, name: str, alternate: str) -> str:
+        """An imported helper must survive both the generated host and device
+        definitions. Every device function of this host shares one module."""
+        host = self.codegen.host_function
+        code = host.definition.fn.__code__
+        taken = {
+            host.name,
+            f"_helion_{host.name}",
+            self.name,
+            *code.co_varnames,
+            *code.co_names,
+            *code.co_cellvars,
+            *code.co_freevars,
+            *(item.alias for item in host.global_imports.values()),
+        }
+        if name not in taken:
+            return name
+        while alternate in taken:
+            alternate += "_"
+        return alternate
+
     def tensor_descriptor_arg(
         self,
         fake_value: torch.Tensor,
@@ -1474,11 +1495,17 @@ class DeviceFunction:
                 host_block_size = ", ".join(
                     host_function.literal_expr(size, self.config) for size in block_size
                 )
-                descriptor = (
-                    "_helion_tensor_descriptor("
-                    if ring_swizzle is None
-                    else "_helion_ring.ring_descriptor("
-                )
+                if ring_swizzle is None:
+                    name = "_helion_tensor_descriptor"
+                    alias = self.module_helper_name(name, "_triton_tensor_descriptor")
+                    if alias != name:
+                        imported = env.backend.library_imports[name].rsplit(" as ", 1)[
+                            0
+                        ]
+                        self.codegen.ensure_module_statements(f"{imported} as {alias}")
+                    descriptor = f"{alias}("
+                else:
+                    descriptor = "_helion_ring.ring_descriptor("
                 ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
                 arg = TensorDescriptorArg(
                     desc_name,

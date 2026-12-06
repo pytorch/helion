@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import replace
+import inspect
 from itertools import pairwise
+import re
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.codecache import PyCodeCache
 
 from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 from test.cute_population_contracts import _target
@@ -31,7 +35,12 @@ from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
 from helion._testing.cute_launcher import MARSHALLED_STEPS
 from helion._testing.cute_launcher import marshalled_launch
 from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.aot_compile import _standalone_call_key
+from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = pytest.mark.cpu_only
 
@@ -981,6 +990,88 @@ def test_deepest_ring_witnesses_follow_each_nm_device_profile():
             and seed.get("tcgen05_grouped_worklist_orientation") is None
             and seed["tcgen05_ab_stages"] > 7
         } == {8}
+
+
+def test_static_aot_keeps_the_helpers_of_a_grouped_worklist(tmp_path: Path) -> None:
+    args = (
+        torch.empty((256, 3584), dtype=torch.bfloat16),
+        torch.empty((4, 1024, 3584), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int64) * 64,
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(with_index_type(_kernel()), args)
+        with bound.env.without_per_call_facts():
+            code = bound.to_code(bound.config_spec.default_config())
+
+    def export(
+        source: str, name: str = bound.kernel.name, *, exact: bool = True
+    ) -> Path:
+        return generate_standalone_file(
+            name,
+            [source],
+            "",
+            tmp_path,
+            dispatch_keys=[_standalone_call_key(args)] if exact else None,
+        )
+
+    published = export(code).read_text()
+    for helper in ("tensormap_alloc_class", "_tcgen05_prologue_runtime"):
+        (statement,) = (
+            line
+            for line in code.splitlines()
+            if line.startswith(("import ", "from ")) and helper in line
+        )
+        assert statement in published
+
+    # The user kernel's device name is a prefix of the prologue helper. Its
+    # variant suffix belongs only to the generated device function.
+    short = export(code.replace(bound.kernel.name, "tc"), "tc").read_text()
+    assert "_helion_tc_c0(" in short and "_helion_tc_c0_pro" not in short
+    assert "_helion_tc_pro." in short
+    # A real bind at the exact helper name also has to work before packaging.
+    # Its ordinary device function would shadow the imported module.
+    renamed = inspect.getsource(_grouped_offsets_k64.fn).replace(
+        "def _grouped_offsets_k64(", "def tc_pro("
+    )
+    # A source parameter already owns the first alternative.
+    renamed = re.sub(r"\ba\b", "_cute_tcgen05_prologue", renamed)
+    module = PyCodeCache.load(
+        "import torch\nimport helion\nimport helion.language as hl\n" + renamed
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        collision = cpu_bind(with_index_type(module.tc_pro), args)
+        collision_code = collision.to_code(collision.config_spec.default_config())
+    assert "def _helion_tc_pro(" in collision_code
+    assert "_cute_tcgen05_prologue_." in collision_code
+    corrected = export(collision_code, "tc_pro").read_text()
+    assert "def _helion_tc_pro_c0(" in corrected
+    assert "_cute_tcgen05_prologue_." in corrected
+
+    # A user parameter may also have the preferred name on an ordinary kernel.
+    parameter = re.sub(
+        r"\boffsets\b", "_helion_tc_pro", inspect.getsource(_grouped_offsets_k64.fn)
+    )
+    module = PyCodeCache.load(
+        "import torch\nimport helion\nimport helion.language as hl\n" + parameter
+    )
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        original = cpu_bind(with_index_type(module._grouped_offsets_k64), args)
+        parameter_code = original.to_code(original.config_spec.default_config())
+    assert "_cute_tcgen05_prologue." in parameter_code
+    assert "_helion_tc_pro.make_umma_async_pipeline(" not in parameter_code
+
+    with pytest.raises(ValueError, match="unsupported Helion import"):
+        export(code, exact=False)
+
+    # The capped persistent grid asks the installed runtime for this helper,
+    # which Triton's dependency-free launcher does not embed.
+    installed = export(
+        code + "\n_grid_capacity = helion.runtime.get_max_active_clusters\n"
+    )
+    assert "helion.runtime.get_max_active_clusters" in installed.read_text()
+    unknown = code.replace("_tcgen05_prologue_runtime as", "_undeclared_helper as")
+    with pytest.raises(ValueError, match="unsupported Helion import"):
+        export(unknown)
 
 
 def test_a_bind_that_an_aot_cache_holds_compiles_what_its_export_does():

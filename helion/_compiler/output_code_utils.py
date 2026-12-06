@@ -96,7 +96,8 @@ def build_dependency_free_code(
     _reject_body_helion_imports(body_root, kernel_name)
     embedded = backend.embedded_helper_source(ast.unparse(body_root))
     import_lines[:] = dedupe_preserve_order(
-        [imp for imp in import_lines if "helion" not in imp] + ["import types"]
+        [imp for imp in import_lines if not imports_helion(ast.parse(imp))]
+        + ["import types"]
     )
     preamble: list[ast.stmt] = _runtime_shim_statements(info, body_root)
     if embedded:
@@ -257,6 +258,19 @@ def dependency_free_runtime_source(info: LauncherInfo, body: ast.AST) -> str:
     module = ast.Module(body=_runtime_shim_statements(info, body), type_ignores=[])
     ast.fix_missing_locations(module)
     return ast.unparse(module)
+
+
+def imports_helion(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".")[0] == "helion" for alias in node.names):
+                return True
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "").split(".")[0] == "helion"
+        ):
+            return True
+    return False
 
 
 def _is_future_import(node: ast.stmt) -> bool:
