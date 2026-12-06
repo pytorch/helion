@@ -171,9 +171,12 @@ class GraphKernels:
         ):
             sequence = KernelSequence()
             sequence.record(*last[1:])
-            # helion.inductor's kernels return None, so no call before has an
-            # output a later argument could stand for; should one, a call it
-            # cannot replay leaves this kernel tuned alone.
+            # Kernels recorded by note_call() (which can be a prelude) return
+            # None: the kernel partials_sum_source() renders
+            # (helion_partials_sum_N) returns its output, but its wrapper call
+            # is never recorded by note_call() or held as self.last. So no
+            # prelude call has an output a later argument could stand for;
+            # should one, a call it cannot replay leaves this kernel tuned alone.
             with contextlib.suppress(PreludeUnsupported):
                 prelude = sequence.prelude(call_args)
         # The prelude holds what it needs of the call before.

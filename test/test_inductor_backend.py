@@ -99,6 +99,7 @@ from helion.inductor.choices import _UNFUSED_REINDEX
 from helion.inductor.choices import HelionChoices
 from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
+from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.kernel import stock_persistent_variant
 from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
@@ -508,6 +509,107 @@ class InductorBackendTestCase(TestCase):
             result = torch.compile(fn, fullgraph=True)(*args)
         torch._dynamo.reset()
         return result
+
+    def check_partials_sum(self, backend):
+        """The Helion kernel that sums a mix-order reduction's partials over
+        its splits (partials_sum_source(), HelionKernel.
+        mix_order_partial_finishes()) matches torch.sum on a float32 [97, 512]
+        workspace (splits % 8 == 1, testing the unrolled float64 tail) and a
+        [12, 256] workspace (splits < 16 plain float64 fallback). Because each
+        group of 8 splits is pre-summed in a balanced float32 tree and every
+        tile_r reduction runs in float64, 1.0 followed by 4095 values of
+        2**-30 (so each group sums to 2**-27 and each 2-group tile sums to
+        2**-26, below half of 1.0's ulp 2**-23, which a float32 accumulator
+        leaves at 1.0, ~32 ulp off) and 4096 values of 0.1 in one tile of 512
+        groups (4096 splits) both sum to the float64 sum within an ulp."""
+        with helion_config.patch(backend=backend, autotune_effort="none"):
+            source = partials_sum_source(97, 512)
+            small_source = partials_sum_source(12, 256)
+            long_source = partials_sum_source(4096, 512)
+        for src, shape in ((source, (97, 512)), (small_source, (12, 256))):
+            kernel = PyCodeCache.load(src).kernel
+            ws = torch.randn(shape, device=DEVICE)
+            torch.testing.assert_close(kernel(ws), ws.sum(0), rtol=1e-5, atol=1e-4)
+        tiny = torch.full((4096, 512), 2.0**-30, device=DEVICE)
+        tiny[0] = 1.0
+        tenths = torch.full((4096, 512), 0.1, device=DEVICE)
+        for values, block_sizes in ((tiny, [32, 2]), (tenths, [8, 512])):
+            run = (
+                PyCodeCache.load(long_source)
+                .kernel.bind((values,))
+                .compile_config(helion.Config(block_sizes=block_sizes))
+            )
+            expected = values.double().sum(0)
+            torch.testing.assert_close(
+                run(values).double(),
+                expected,
+                rtol=0,
+                atol=float(torch.finfo(torch.float32).eps * expected.abs().max()),
+            )
+
+    def check_fused_comparison_rounding(self, backend):
+        """HelionKernel.round_fused_reads(): y = 2x + 1, stored as bf16 by the
+        kernel that sums the gradient where 0 < y < 6 (a hardtanh's backward),
+        is compared as bf16 holds it. An x of 2.495 gives a float32 y of 5.99,
+        which bf16 rounds to 6.0 and eager masks; compared unrounded, those
+        gradients stayed in the sums (each channel off by about one gradient
+        per such element), as in MobileNetV2's BatchNorm backward."""
+        x = torch.rand(97, 61, device=DEVICE) * 8 - 1
+        x[::3, ::2] = 2.495
+        g = torch.randn(97, 61, device=DEVICE, dtype=torch.bfloat16)
+
+        def fn(x, g):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.where((y <= 0) | (y >= 6), 0.0, g.float()).sum(0)
+
+        # tol: sums of up to 97 terms of magnitude 1 in another order than
+        # eager's, where one masked gradient kept would be off by about 1.
+        self.compile(fn, x, g, expected=fn(x, g), tol=1e-3, backend=backend)
+        # Other readers whose result jumps where the rounding moves y: the
+        # finiteness of an fp16 y, which overflows to inf only as stored
+        # (x = 40000: y = 80001), and the argmax of a bf16 y whose largest
+        # values round to one (2 and 2 + 2**-7 give a y of 5 and 5.015625,
+        # the midpoint of bf16's 5.0 and 5.03125, which ties to even, 5.0),
+        # where eager takes the first.
+        x = torch.rand(64, 33, device=DEVICE)
+        x[::5, 7] = 40000.0
+
+        def finite(x):
+            y = (x * 2.0 + 1.0).to(torch.float16)
+            return y, torch.isinf(y)
+
+        self.compile(finite, x, expected=finite(x), backend=backend)
+        x = torch.rand(64, 33, device=DEVICE)
+        x[:, 3] = 2.0
+        x[:, 20] = 2.0 + 2**-7
+
+        def first_max(x):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.argmax(y, -1)
+
+        self.compile(first_max, x, expected=first_max(x), backend=backend)
+        # A reduction's result, stored after its loop over tile_r and compared
+        # in the same kernel, rounded after the loop: 35 values of 170/1024
+        # and one of 186/1024 (all bf16 values) sum exactly, in any order, to
+        # 6136/1024 = 5.9921875, which bf16 rounds to 6.0.
+        x = torch.full((3, 16, 12), 170 / 1024, device=DEVICE, dtype=torch.bfloat16)
+        x[0, 1::2, 0] = 186 / 1024
+        x[:, ::2] = torch.rand(3, 8, 12, device=DEVICE, dtype=torch.bfloat16)
+
+        def sum_at_threshold(x):
+            y = x.sum((0, 2))
+            return y, y >= 6
+
+        self.compile(sum_at_threshold, x, expected=sum_at_threshold(x), backend=backend)
+        # A bf16 matmul's result read by leaky_relu's comparison, rounded after
+        # the loop over k.
+        a = torch.randn(40, 72, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(72, 136, device=DEVICE, dtype=torch.bfloat16)
+
+        def mm_leaky(a, b):
+            return F.leaky_relu(a @ b)
+
+        self.compile(mm_leaky, a, b, expected=mm_leaky(a, b), tol=1e-2, backend=backend)
 
     def check_padded_softmax(self, backend):
         """Swin's windowed attention pads the softmax of its scores, a bias
@@ -2577,6 +2679,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_emulated_unary_ops(self):
         self.check_emulated_unary_ops("cute")
 
+    def test_fused_comparison_rounding(self):
+        self.check_fused_comparison_rounding("cute")
+
+    def test_partials_sum(self):
+        self.check_partials_sum("cute")
+
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the CuTe backend.
@@ -4466,6 +4574,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
     def test_emulated_unary_ops(self):
         self.check_emulated_unary_ops("triton")
+
+    def test_fused_comparison_rounding(self):
+        self.check_fused_comparison_rounding("triton")
+
+    def test_partials_sum(self):
+        self.check_partials_sum("triton")
 
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by

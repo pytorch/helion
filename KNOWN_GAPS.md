@@ -6076,3 +6076,44 @@ these labelled lines.
 - Pinned by: `test/test_pallas.py`,
   `TestPallas.test_fori_loop_nested_same_tensor_scratch_miscompiles`
   (`@unittest.expectedFailure`).
+
+## inductor-div-by-constant-reciprocal
+
+- Area: helion.inductor on every backend, and stock Inductor alike: a
+  division by a constant, which Inductor's lowering (`div_prim`) turns into
+  a multiplication by the reciprocal rounded to the compute dtype on a GPU
+  (pytorch/pytorch#157959 turned it off on the CPU for its precision), and
+  helion.inductor keeps.
+- What is wrong: where `1 / c` is not exact (`c` not a power of two),
+  `x * fl(1 / c)` can be one ulp from eager's correctly rounded `x / c`, and
+  a later cancellation turns that ulp into a large error. A BatchNorm
+  backward over fp16 inputs that are all 1000.0 (sweep_variants.py's
+  "offset" distribution, `1000 + 0.01 * x`, rounds to 1000.0 in fp16), with
+  `n = 7168` values per channel:
+
+  ```python
+  s1 = g.float().sum([0, 2, 3])                   # 7168000.0, exact in any order
+  dx = (g.float() - s1.view(c) / n) * invstd * w  # eager: 1000.0 - 1000.0 = 0
+  # compiled: s1 * 0.000139508928... = 1000.0000610, so dx = -6.1e-5 * invstd * w
+  ```
+
+  Every compiled form is off where eager is exact: in sweep_variants.py's
+  fp16 "offset" variants of a BatchNorm backward over 300-1000 channels of
+  16-32 images of 14-17 x 14-17 (8 of 80 variants), dx is 45.8 fp16
+  spacings off for stock Inductor and for helion.inductor's one-kernel
+  BatchNorm backward, 62.5 for its layout split (H100, autotune effort
+  none), against a float64 reference.
+- Since: on `main` when this entry was added; the lowering is Inductor's.
+- Why deferred: the fix changes the code of every division by a constant:
+  a user lowering of `aten.div` under `cuda_backend == "helion"` that keeps
+  the division where `fl(1 / c)` is inexact, correctly rounded (`div.rn`;
+  Helion's fp32 `/` is within 2 ulp, AGENTS.md, and
+  `helion/inductor/lowering/softmax_division.py` already chooses between
+  a reciprocal and the division by `ieee_division()` for softmax), costs a
+  division per element where `x` is elementwise and moves the results of
+  all such graphs, which takes a reach and timing of its own. For this
+  instance a pivot shift of the BatchNorm backward's sums would do without
+  it: sum `g - p` for a value `p` of the channel, and compute dx's
+  `g - s1 / n` as `(g - p) - sum(g - p) / n`, which is 0 here in any
+  rounding.
+- Pinned by: none.

@@ -159,6 +159,55 @@ def scope_shape(axes: Iterable[str], scope: Sequence[str]) -> TileShape:
     return tuple(TILE_NAMES[axis] if axis in present else 1 for axis in scope[start:])
 
 
+# The ops of an Inductor loop body whose result jumps where an operand
+# crosses a threshold (HelionKernel.round_fused_reads()): comparisons,
+# roundings to an integral value, the sign and finiteness tests, and the
+# integral parts of a division.
+DISCONTINUOUS_OPS = frozenset(
+    [
+        *("lt", "le", "gt", "ge", "eq", "ne"),
+        *("floor", "ceil", "round", "trunc", "sign", "signbit"),
+        *("floor_to_int", "ceil_to_int", "round_to_int", "trunc_to_int"),
+        *("isinf", "isnan", "logical_not"),
+        *("floordiv", "truncdiv", "remainder", "fmod", "frexp"),
+    ]
+)
+
+
+def reads_discontinuously(node: SchedulerNode, names: Sequence[str]) -> bool:
+    """Whether the loop body of `node` computes, from a value it loads from
+    one of the buffers `names`, an op discontinuous in it (DISCONTINUOUS_OPS),
+    a conversion to an integer or bool, or the key of an argmax or argmin,
+    directly or through other ops: le(load(name), 0.0) of a hardtanh's
+    backward, ge(sub(load(name), 6.0), 0.0), isinf(load(name)) of an fp16
+    value that overflows only when stored, as HelionKernel.round_fused_reads()
+    asks. Arithmetic between the load and such an op moves the threshold, not
+    the jump."""
+    users = [
+        user
+        for loaded in node._body.get_nodes()
+        if loaded.target == "load" and loaded.args[1] in names
+        for user in loaded.users
+    ]
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    while users:
+        user = users.pop()
+        if user in seen:
+            continue
+        seen.add(user)
+        if user.target in DISCONTINUOUS_OPS or (
+            user.target == "reduction" and user.args[3] in ARG_REDUCTIONS
+        ):
+            return True
+        if (
+            user.target == "to_dtype"
+            and not cast("torch.dtype", user.args[2]).is_floating_point
+        ):
+            return True
+        users.extend(user.users)
+    return False
+
+
 def feeds_only_dots(node: torch.fx.Node | None) -> bool:
     """Whether the value of loop-body `node` only reaches dots, through casts.
     Such a value keeps its dtype, since a dot reads bf16 operands as bf16; any
@@ -659,6 +708,121 @@ def shared_rdim_block(shared: dict[str, str], index: int) -> str:
     return shared["r0_"] + (f"_{index}" if index else "")
 
 
+def _kernel_header(
+    extra_imports: Sequence[str] = (),
+    before_fast_math: Sequence[str] = (),
+    after_fast_math: Sequence[str] = (),
+) -> tuple[list[str], str]:
+    """The common import lines and ``@helion.kernel(...)`` settings string for
+    every Helion kernel helion.inductor emits (``codegen_kernel()`` and
+    ``partials_sum_source()``).
+
+    A kernel that searches its config on its first call runs the search in
+    helion.inductor's tuner process (``helion.inductor.tuner``). Without it,
+    the search runs in the process that runs the graph, whose benchmark worker
+    reruns the user's script before timing anything: a script whose top level
+    calls the compiled function without ``if __name__ == "__main__":`` calls it
+    again in the worker and fails with ``NoConfigFound``. A kernel with
+    ``autotune_effort="none"`` searches nothing and names no ``autotuner_fn``.
+    """
+    tuner = helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
+    # Under emulate_precision_casts a Triton kernel links the CUDA toolkit's
+    # libdevice, as stock Inductor's do; its module links it when it loads, in
+    # this process and in the tuner process (support.link_toolkit_libdevice()).
+    # CuTe links the DSL's own.
+    toolkit_libdevice = (
+        inductor_config.emulate_precision_casts and helion_config.backend == "triton"
+    )
+    imports = [
+        "import torch",
+        "import helion",
+        *(["import helion.inductor.tuner"] if tuner else []),
+        "import helion.language as hl",
+        *extra_imports,
+        *(
+            [
+                "from helion.inductor.support import link_toolkit_libdevice",
+                "",
+                "link_toolkit_libdevice()",
+            ]
+            if toolkit_libdevice
+            else []
+        ),
+        "",
+    ]
+    # Under emulate_precision_casts no multiply and add contract into an FMA,
+    # as in stock Inductor's Triton kernels (enable_fp_fusion=False).
+    parts = [
+        f'backend="{helion_config.backend}"',
+        "static_shapes=True",
+        f'autotune_effort="{helion_config.autotune_effort}"',
+        *(["autotuner_fn=helion.inductor.tuner.autotuner_fn"] if tuner else []),
+        *before_fast_math,
+        *(["fast_math=True"] if helion_config.fast_math else []),
+        *(["fp_contraction=False"] if inductor_config.emulate_precision_casts else []),
+        *after_fast_math,
+    ]
+    return imports, ", ".join(parts)
+
+
+def partials_sum_source(splits: int, rnumel: int) -> str:
+    """The Helion source of a kernel that sums a mix-order reduction's
+    partials, a float32 [splits, rnumel] slice of its workspace, over the
+    splits (HelionKernel.mix_order_partial_finishes()), with the settings of
+    the kernels helion.inductor generates (HelionKernel.codegen_kernel()).
+    For >= 16 splits, each group of 8 splits is pre-summed in a balanced
+    float32 binary tree before promoting to float64 and reducing over tiles
+    (with any remaining splits % 8 added in float64): this cuts float64 work
+    8x while keeping every tile_r reduction in float64 so accuracy avoids
+    tile-order and lane-chain drift (KNOWN_GAPS.md's
+    cute-persistent-lane-sums-chain); as with any float32 reduction order,
+    extreme values near float32's overflow limit can overflow in an order
+    where torch.sum does not (and vice versa). Below 16 splits, the plain
+    float64 loop runs directly."""
+    imports, settings = _kernel_header()
+    lines = [
+        *imports,
+        f"@helion.kernel({settings})",
+        "def kernel(in0: torch.Tensor) -> torch.Tensor:",
+        f"    out0 = torch.empty([{rnumel}], dtype=torch.float32, device=in0.device)",
+    ]
+    q, rem = divmod(splits, 8)
+    if splits >= 16:
+        lines.extend(
+            [
+                f"    head = in0[:{q * 8}].view({q}, 8, {rnumel})",
+                f"    for tile_x in hl.tile({rnumel}):",
+                "        acc = hl.zeros([tile_x], dtype=torch.float64)",
+                f"        for tile_r in hl.tile({q}):",
+                "            p0 = head[tile_r, 0, tile_x] + head[tile_r, 1, tile_x]",
+                "            p1 = head[tile_r, 2, tile_x] + head[tile_r, 3, tile_x]",
+                "            p2 = head[tile_r, 4, tile_x] + head[tile_r, 5, tile_x]",
+                "            p3 = head[tile_r, 6, tile_x] + head[tile_r, 7, tile_x]",
+                "            acc = acc + torch.sum(((p0 + p1) + (p2 + p3)).to(torch.float64), 0)",
+                *(
+                    f"        acc = acc + in0[{q * 8 + j}, tile_x].to(torch.float64)"
+                    for j in range(rem)
+                ),
+                "        out0[tile_x] = acc.to(torch.float32)",
+                "    return out0",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"    for tile_x in hl.tile({rnumel}):",
+                "        acc = hl.zeros([tile_x], dtype=torch.float64)",
+                f"        for tile_r in hl.tile({splits}):",
+                "            acc = acc + torch.sum(in0[tile_r, tile_x].to(torch.float64), 0)",
+                "        out0[tile_x] = acc.to(torch.float32)",
+                "    return out0",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
 class HelionKernel(SIMDKernel[CSEVariable]):
     """A Helion kernel: pointwise range trees become one hl.tile loop and the
     reduction range tree an inner hl.tile loop, or, in a persistent reduction
@@ -1076,6 +1240,57 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.saved_partial_accumulate.append(
             PartialAccumulate(name, reduction_type, value)
         )
+
+    def mix_order_partial_finishes(
+        self, ws_name: str, nsplit: str, rnumel: str, rename: dict[str, str]
+    ) -> list[tuple[str, str]]:
+        """Inductor's reduction of each mix-order partial over the splits, the
+        wrapper's torch.sum of the partial's [splits, r] slice of the
+        workspace, with a sum's taken by a Helion kernel of its own instead
+        (``define_partials_sum()``, ``partials_sum_source()``), where the
+        splits and r are static: torch.sum's reduction of a float32 workspace
+        over its first dim is slow beside the mix-order kernel (the
+        measurements are in the message of the commit that added this). Its
+        search is the reason for the kernel: at autotune effort "none" the
+        finishes stay torch.sum's.
+            buf3 = workspace_0[0 : 2304000].view(4500, 512).sum(dim=0).view([512])
+        becomes
+            buf3 = helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512)).view([512])
+        A product keeps torch.prod."""
+        # A PyTorch whose mix-order codegen asks no kernel for its finishes
+        # never calls this.
+        # pyrefly: ignore [missing-attribute]
+        finishes = super().mix_order_partial_finishes(ws_name, nsplit, rnumel, rename)
+        # Unsearched, the kernel's default config is slower than torch.sum.
+        if helion_config.autotune_effort == "none" or not (
+            nsplit.isdigit() and rnumel.isdigit()
+        ):
+            return finishes
+        sums = {
+            rename.get(partial.buffer_name, partial.buffer_name): index
+            for index, partial in enumerate(self.saved_partial_accumulate)
+            if partial.reduction_type == "sum"
+        }
+        if not any(buffer in sums for buffer, _ in finishes):
+            return finishes
+        from .scheduling import define_partials_sum
+
+        name = define_partials_sum(int(nsplit), int(rnumel))
+        stride = f"({nsplit}) * ({rnumel})"
+
+        def partials(index: int) -> str:
+            # The partial's slice of the workspace, as torch.sum's finish reads it.
+            return (
+                f"{ws_name}[{index} * {stride} : ({index} + 1) * {stride}]"
+                f".view({nsplit}, {rnumel})"
+            )
+
+        return [
+            (buffer, f"{name}({partials(sums[buffer])})")
+            if buffer in sums
+            else (buffer, expression)
+            for buffer, expression in finishes
+        ]
 
     @property
     def in_reduction(self) -> bool:
@@ -2094,85 +2309,32 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # No buffer or kernel names, so identical schedules share one module.
         self.codegen_body()
         code = IndentedBuffer()
-        # A kernel that searches its config on its first call runs the search
-        # in helion.inductor's tuner process (helion.inductor.tuner):
-        #     import helion.inductor.tuner
-        #     @helion.kernel(backend="cute", static_shapes=True,
-        #                    autotune_effort="quick",
-        #                    autotuner_fn=helion.inductor.tuner.autotuner_fn)
-        # Without it the search runs in the process that runs the graph, whose
-        # benchmark worker reruns the user's script before it times anything:
-        # a script whose top level calls the compiled function, with no
-        # `if __name__ == "__main__":` guard, calls it again in the worker,
-        # and the kernel fails with NoConfigFound. A kernel with
-        # autotune_effort="none" searches nothing and names no autotuner_fn.
-        tuner = (
-            helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
-        )
-        # Under emulate_precision_casts a Triton kernel links the CUDA
-        # toolkit's libdevice, as stock Inductor's do; its module links it
-        # when it loads, in this process and in the tuner process:
-        #     from helion.inductor.support import link_toolkit_libdevice
-        #     link_toolkit_libdevice()
-        # (support.link_toolkit_libdevice()). CuTe links the DSL's own.
-        toolkit_libdevice = (
-            inductor_config.emulate_precision_casts
-            and helion_config.backend == "triton"
-        )
-        code.writelines(
-            [
-                "import torch",
-                "import helion",
-                *(["import helion.inductor.tuner"] if tuner else []),
-                "import helion.language as hl",
-                *(
-                    ["from helion.inductor.codegen.rng import randint64"]
-                    if self.uses_randint
-                    else []
-                ),
-                *(
-                    [
-                        "from helion.inductor.support import link_toolkit_libdevice",
-                        "",
-                        "link_toolkit_libdevice()",
-                    ]
-                    if toolkit_libdevice
-                    else []
-                ),
-                "",
-            ]
-        )
-        settings = (
-            f'backend="{helion_config.backend}", static_shapes=True, '
-            f'autotune_effort="{helion_config.autotune_effort}"'
-        )
-        if tuner:
-            settings += ", autotuner_fn=helion.inductor.tuner.autotuner_fn"
+        before_fast_math: list[str] = []
         if self.has_fp32_dot:
             tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
-            settings += f', dot_precision="{"tf32" if tf32 else "ieee"}"'
+            before_fast_math.append(f'dot_precision="{"tf32" if tf32 else "ieee"}"')
         if self.half_dot_dtypes:
             # from torch's reduced-precision flags for the operands' dtypes, as
             # cuBLASLt reads them (support.split_k_reduction())
             reduction = split_k_reduction(self.half_dot_dtypes)
-            settings += f', split_k_reduction="{reduction}"'
-        if helion_config.fast_math:
-            settings += ", fast_math=True"
-        # Under emulate_precision_casts no multiply and add contract into an
-        # FMA, as in stock Inductor's Triton kernels (enable_fp_fusion=False):
-        # x * y + z of float32 x, y and z, two ops in eager, keeps
-        #     tmp2 = tmp0 * tmp1
-        #     tmp4 = tmp2 + tmp3
-        # as two roundings (mul.rn.f32, add.rn.f32), where the FMA
-        # (fma.rn.f32) would round once.
-        if inductor_config.emulate_precision_casts:
-            settings += ", fp_contraction=False"
+            before_fast_math.append(f'split_k_reduction="{reduction}"')
+        after_fast_math: list[str] = []
         # CuTe's hl.rand draws offset i from Philox(seed, i // 4)[i % 4] by
         # default (cute_rng_stream "auto", four numbers per Philox evaluation),
         # where Inductor and Helion's Triton backend draw Philox(seed, i)[0]:
         # word0 keeps a model's dropout masks the same on every backend.
         if self.uses_rand and helion_config.backend == "cute":
-            settings += ', cute_rng_stream="word0"'
+            after_fast_math.append('cute_rng_stream="word0"')
+        imports, settings = _kernel_header(
+            extra_imports=(
+                ["from helion.inductor.codegen.rng import randint64"]
+                if self.uses_randint
+                else ()
+            ),
+            before_fast_math=before_fast_math,
+            after_fast_math=after_fast_math,
+        )
+        code.writelines(imports)
         # ptxas -O3 (CUDA 13.0) miscompiles some configs of a kernel that
         # stores a complex output's parts, a GoogleFnet layer's LayerNorm with
         #     out1[tile_x, :, 0] = tmp20
@@ -2744,6 +2906,83 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             line = f"{arg.ref}[{', '.join(coordinates)}] = {value_code}"
         # DeferredLine, so that remove_kernel_local_buffers() can drop it.
         buffer_code.writeline(DeferredLine(name, line))
+        if mode is None and cast_suffix and not complex_parts:
+            # A reduction's result is stored after its loop over tile_r
+            # (store_reduction() clears in_reduction): its rounding goes after
+            # the loop with the store. Any other value's goes with the code
+            # that computes it, ahead of the nodes that read it.
+            current = self.current_node
+            after_loop = (
+                not self.in_reduction
+                and self.rolled_reduction()
+                and isinstance(current, SchedulerNode)
+                and current.is_reduction()
+            )
+            self.round_fused_reads(
+                name, value, dtype, self.stores if after_loop else self.compute
+            )
+
+    def round_fused_reads(
+        self,
+        name: str,
+        value: CSEVariable,
+        dtype: torch.dtype,
+        buffer: IndentedBuffer,
+    ) -> None:
+        """Have the later nodes of this kernel that read `name`, a 16-bit float
+        buffer stored from the float32 `value`, read it as the buffer holds it,
+        `value` rounded to `dtype`, where one of them reads it in an op whose
+        result jumps at a threshold (reads_discontinuously(): a comparison, a
+        rounding or conversion to an integer, a sign or finiteness test, the
+        key of an argmax). A fused node's load is served from the CSE store
+        cache (CSEProxy.load()), which holds `value` as computed.
+        MobileNetV2's BatchNorm backward recomputes y = bn(x) in bf16 and
+        masks the gradient where y <= 0 or y >= 6 (hardtanh's backward);
+        fused, its first kernel stored y and compared the float32 value:
+            out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
+            tmp10 = tmp8 <= tmp9
+            tmp12 = tmp8 >= tmp11
+        so a y of 5.99998, which bf16 rounds to 6.0, kept a gradient that eager
+        masks: the channel sums were 6.08 and 19.7 off where stock Inductor,
+        which reads y back from memory, is 0.0001 and 0.0005 off. With the
+        rounding:
+            out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
+            tmp9 = tmp8.to(torch.bfloat16).to(torch.float32)
+            tmp11 = tmp9 <= tmp10
+        Such an op turns the rounding into a gross error where the buffer
+        rounds the value across its threshold: an fp32 70000 is finite, its
+        fp16 store inf. A kernel whose readers only compute with the value
+        keeps the float32 value, the downcast-upcast pair Inductor elides when
+        it fuses (config.emulate_precision_casts off), no less accurate against
+        float64 than the rounded one; so does a kernel that only stores the
+        buffer."""
+        if value.dtype != upcast_compute_type(dtype):
+            return
+        nodes = [
+            node
+            for node in self.features.node_schedule
+            if isinstance(node, SchedulerNode)
+        ]
+        current = self.current_node
+        if not isinstance(current, SchedulerNode) or current not in nodes:
+            return
+        # The names CSEProxy._update_store_cache() gave `value`, whose loads it
+        # serves: the buffer and the buffers it mutates.
+        names = [name, *current.get_output(name).get_mutations()]
+        if not any(
+            reads_discontinuously(node, names)
+            for node in nodes[nodes.index(current) + 1 :]
+        ):
+            return
+        rounded = self.cse.generate(
+            buffer,
+            f"{value}.to({dtype}).to({value.dtype})",
+            dtype=value.dtype,
+            shape=value.shape,
+        )
+        for key in names:
+            if self.cse.store_cache.get(key) is value:
+                self.cse.store_cache[key] = rounded
 
     @staticmethod
     def index_list(coordinates: Sequence[str]) -> str:
