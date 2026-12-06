@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
@@ -65,10 +66,11 @@ from helion._testing.cute_codegen import cuda_fake
 from helion._testing.cute_codegen import require_cute_codegen
 from helion._testing.cute_device_layout import device_layout_table
 from helion._testing.far_tensors import apart
+from helion.autotuner.aot_structural_export import _export_classifiers
+from helion.autotuner.aot_structural_export import _export_guard_key
 from helion.autotuner.aot_structural_export import export_runtime_guards
 import helion.language as hl
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
-from helion.runtime.structural_policy import StructuralPolicyError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1250,12 +1252,8 @@ def test_placed_rows_start_from_a_worklist_over_the_view() -> None:
     assert "_helion_tc_place.store_staged_rows(" in code
 
 
-def test_a_placed_view_is_refused_by_the_structural_exporter() -> None:
-    """A placed bind's key holds whether its packed rows, tables and
-    destinations are on one device, a fact that the structural AOT exporter
-    does not relocate: it refuses the bind, under every config (KNOWN_GAPS.md,
-    ``cute-placed-rows-fact-refused-by-structural-export``). The view's
-    kernel is such a bind where its rows are placed."""
+def test_a_placed_view_exports_its_device_agreement_guard() -> None:
+    """The structural dispatcher checks agreement on each new set of tensors."""
     require_cute_codegen()
     operands = (
         torch.empty((256, 256), dtype=torch.bfloat16),
@@ -1273,8 +1271,30 @@ def test_a_placed_view_is_refused_by_the_structural_exporter() -> None:
             grouped_row_placement.PLACED_ROWS_ONE_DEVICE_KEY
             in bound.env.runtime_input_specializations
         )
-        with pytest.raises(StructuralPolicyError, match="retain runtime AOT"):
-            export_runtime_guards(bound, operands)
+        guards, expected = export_runtime_guards(bound, operands)
+        key = grouped_row_placement.PLACED_ROWS_ONE_DEVICE_KEY
+        (guard,) = (g for g in guards if g[0] == key)
+        assert guard[5] == ("device",)
+        checks = _export_classifiers((guard,))
+        (one_device,) = (value for value in expected if value[0] == key)
+        assert _export_guard_key(operands, (guard,), checks) == (one_device,)
+        mode = FakeTensorMode()
+
+        def on_device(index: int) -> tuple[torch.Tensor, ...]:
+            return tuple(
+                FakeTensor(
+                    mode,
+                    torch.empty_like(tensor, device=torch.device("meta")),
+                    torch.device("cuda", index),
+                )
+                for tensor in operands
+            )
+
+        first, second = on_device(0), on_device(1)
+        assert _export_guard_key(first, (guard,), checks) == (one_device,)
+        assert _export_guard_key(second, (guard,), checks) == (one_device,)
+        mixed = (*first[:-1], second[-1])
+        assert _export_guard_key(mixed, (guard,), checks) != (one_device,)
 
 
 def test_only_an_admitted_weight_row_view_holds_the_caller() -> None:

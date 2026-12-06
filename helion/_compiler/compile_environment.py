@@ -194,6 +194,9 @@ class RuntimeInputSpecialization:
     already covered by eager dispatch guards), never on tensor contents; or,
     for ``int`` argument sources, only on the argument's value (``int_value``).
     It lets code generation consume the result recorded in the bound kernel key.
+    ``export_metadata_properties`` names metadata that an importable classifier
+    can reread in structural dispatch. Its bind-time result goes into the
+    export snapshot independently of eager cache compatibility.
     ``prepared_guard_factory`` optionally builds, from the source projections
     and an expected classifier result, a cheaper predicate over the raw call
     arguments that holds exactly when the classifier would produce that result
@@ -224,6 +227,10 @@ class RuntimeInputSpecialization:
     # Classifier results may retain explicit input owners. This cache-lifetime
     # requirement also applies to later traces inheriting the published guard.
     retains_input_identity: bool = dataclasses.field(default=False, compare=False)
+
+    # Properties a standalone dispatcher can recompute, independently of
+    # whether eagerly compiled code can reuse a snapshot of the result.
+    export_metadata_properties: frozenset[typing.Literal["device"]] = frozenset()
 
     def same_binding_semantics(self, other: RuntimeInputSpecialization) -> bool:
         return (
@@ -2792,6 +2799,23 @@ class CompileEnvironment:
             self.runtime_input_specializations[key] = dataclasses.replace(
                 previous, retains_input_identity=True
             )
+
+        if (
+            specialization.export_metadata_properties
+            and key not in self.bound_metadata_specialization_results
+            and self.runtime_arg_values_by_name
+            and all(
+                _is_supported_tensor_input_source(source)
+                for source in specialization.sources
+            )
+        ):
+            values = tuple(
+                _replay_tensor_input_source(source, self.runtime_arg_values_by_name)
+                for source in specialization.sources
+            )
+            if all(isinstance(value, torch.Tensor) for value in values):
+                observed = specialization.classifier(values)
+                self.bound_metadata_specialization_results[key] = observed
 
     def snapshot_runtime_input_specialization_results(
         self,
