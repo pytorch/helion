@@ -39,6 +39,7 @@ from helion._compiler.metal.staged_matmul_heuristic import MetalStagedMatmulHeur
 from helion._testing import import_example
 from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_q_before_loop
+from helion._testing.metal import attention_v_converted
 from helion._testing.metal import mpp_only
 from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
@@ -9337,6 +9338,51 @@ class TestMppInvariantViews(unittest.TestCase):
                     self.assertRegex(msl, Q_VIEW)
                 else:
                     self.assertNotRegex(msl, Q_VIEW)
+
+
+#: The K tiles the bfloat16 attention tests take: q staged once ahead of the
+#: key loop (32 x 32, 16 x 32), and read at the op (32 x 64).
+_BF16_ATTENTION_TILES = ([32, 32], [16, 32], [32, 64])
+
+
+@functools.cache
+def _bf16_attention_case() -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """bfloat16 q, k and v on the device, with tails in M and N, and their
+    attention in float64."""
+    torch.manual_seed(0)
+    bf = torch.bfloat16
+    q = torch.randn(2, 40, 128, dtype=bf) * 0.2
+    k = torch.randn(2, 200, 128, dtype=bf)
+    v = torch.randn(2, 200, 128, dtype=bf)
+    scores = q.double() @ k.double().transpose(1, 2)
+    ref = torch.softmax(scores, -1) @ v.double()
+    return tuple(t.to(DEVICE) for t in (q, k, v)), ref
+
+
+@functools.cache
+def _bf16_attention(
+    kernel: helion.Kernel, block_sizes: tuple[int, int]
+) -> torch.Tensor:
+    """``kernel``'s output on :func:`_bf16_attention_case`, compiled and
+    launched once per tile for the module."""
+    config = helion.Config(
+        block_sizes=list(block_sizes), num_warps=4, metal_matmul="mpp"
+    )
+    out, _, _ = _run(kernel, _bf16_attention_case()[0], config)
+    return out.cpu().double()
+
+
+@_requires_mps
+class TestMppSinkStaging(unittest.TestCase):
+    """``attention_v_converted`` against float64 at K tiles where q's tile
+    is staged once ahead of the key loop (``mpp_matmul._sink_lane_loop``)
+    and where it is read at the op, with tails in M and N."""
+
+    def test_attention(self) -> None:
+        ref = _bf16_attention_case()[1]
+        for block_sizes in _BF16_ATTENTION_TILES:
+            with self.subTest(block_sizes=block_sizes):
+                _close(_bf16_attention(attention_v_converted, tuple(block_sizes)), ref)
 
 
 @_requires_mps
