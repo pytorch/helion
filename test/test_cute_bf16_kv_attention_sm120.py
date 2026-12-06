@@ -13,13 +13,17 @@ instruction, compiles for the device) compare the plan with an fp32 reference of
 and with eager Helion, at the model's shapes too (Lq 4096, a 6143-slot ring for window 2048, a flat history of
 16384), and run one compiled kernel at several positions, columns and segment lengths; the pool rows that hold no
 key of the sequence (the other columns among them), and the memory past each storage tensor, are NaN, so a read
-outside the visible keys shows in the output.
+outside the visible keys shows in the output.  With ``static_shapes=False`` the plan takes the query's length at
+launch: the CPU tests check that the source's specializations are what admits it and the launch it renders, the GPU
+tests run one kernel per layer kind at lengths that are not multiples of a position group, against the reference and
+the static plan.
 """
 
 from __future__ import annotations
 
 import contextlib
 import inspect
+import logging
 from pathlib import Path
 import random
 import re
@@ -53,6 +57,9 @@ from helion._testing.cute_sm120 import not_sm100_or_sm120
 from helion._testing.cute_sm120 import sm100_as_sm120
 from helion._testing.cute_sm120 import sm120_render_target
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.runtime.cute.host_wrappers.bf16_kv_attention_sm120 import (
+    bf16_kv_attention_host_call,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,7 +74,15 @@ def _kernel(
     fn: Callable[..., torch.Tensor] = bf16_kv_prefill_attention,
     **settings: object,
 ) -> Kernel[torch.Tensor]:
-    return helion.kernel(fn, backend="cute", static_shapes=True, **settings)  # pyrefly: ignore[bad-argument-type]
+    return helion.kernel(fn, backend="cute", **{"static_shapes": True, **settings})  # pyrefly: ignore[bad-argument-type]
+
+
+def _dynamic_kernel(
+    fn: Callable[..., torch.Tensor] = bf16_kv_prefill_attention,
+    **settings: object,
+) -> Kernel[torch.Tensor]:
+    """``fn`` as a cute kernel with ``static_shapes=False``: the plan takes the query's length at launch."""
+    return _kernel(fn, static_shapes=False, **settings)
 
 
 def _plans(source: str) -> list[dict[str, object]]:
@@ -180,7 +195,9 @@ def test_tensor_only_form_takes_the_plan(
     assert "_helion_cute_disable_bake_tensor_shapes" not in source
 
 
-def _variant(tmp_path: Path, *replacements: tuple[str, str]) -> Kernel[torch.Tensor]:
+def _variant(
+    tmp_path: Path, *replacements: tuple[str, str], **settings: object
+) -> Kernel[torch.Tensor]:
     """``bf16_kv_prefill_attention`` with its source edited, as a cute kernel."""
     source = inspect.getsource(bf16_kv_prefill_attention)
     for old, new in replacements:
@@ -188,7 +205,7 @@ def _variant(tmp_path: Path, *replacements: tuple[str, str]) -> Kernel[torch.Ten
         source = source.replace(old, new)
     path = tmp_path / "bf16_kv_attention_variant.py"
     path.write_text("import torch\n\nimport helion.language as hl\n\n\n" + source)
-    return _kernel(load_generated_module(path).bf16_kv_prefill_attention)
+    return _kernel(load_generated_module(path).bf16_kv_prefill_attention, **settings)
 
 
 _SIGNATURE = (
@@ -293,6 +310,206 @@ def test_output_sharing_an_input_storage_is_not_proved(tmp_path: Path) -> None:
         with sm120_render_target():
             bound = kernel._bind_isolated(args)
             assert bound.config_spec.cute_bf16_kv_attention_available is proved
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(256, 1000, 0, 1024), (384, 900, 128, 511), (4096, 8192, 2048, 6143)],
+    ids=["global", "sliding_ring_wraps", "model_sliding"],
+)
+def test_runtime_length_takes_the_plan(shape: tuple[int, int, int, int]) -> None:
+    # With static_shapes=False the source's hl.specialize calls key every size but the query's length and every
+    # stride the launch bakes in: the plan takes the length at launch (no lq constant), and the host call passes it
+    # with the query's and the output's head and row strides.
+    lq, kv_end, window, rows = shape
+    with sm120_render_target():
+        bound = _dynamic_kernel(autotune_effort="none")._bind_isolated(
+            bf16_kv_attention_args(lq, kv_end, window, rows)
+        )
+        assert bound.config_spec.cute_bf16_kv_attention_available
+        source = bound.to_code(bound.config_spec.default_config())
+    (plan,) = _plans(source)
+    assert plan["lq"] is None
+    assert (plan["window"], plan["lk"], plan["columns"], plan["hkv"]) == (
+        window,
+        rows,
+        2,
+        2,
+    )
+    q, out = plan["attn_q_idx"], plan["attn_out_idx"]
+    body: list[str] = []
+    bf16_kv_attention_host_call(body, plan)
+    expected = [
+        f"cutlass.Int32(arg{q}_shape2)",
+        f"cutlass.Int64(arg{q}_stride1)",
+        f"cutlass.Int64(arg{q}_stride2)",
+        f"cutlass.Int64(arg{out}_stride1)",
+        f"cutlass.Int64(arg{out}_stride2)",
+        "stream",
+    ]
+    assert body[-1].endswith(", ".join(expected) + ")")
+
+
+def test_runtime_length_renders_without_dispatch_guards() -> None:
+    # A program export binds the kernel and renders its runtime-length launch without the binding's dispatch guards
+    # (checking each call's sizes and strides itself): the plan's layouts are the source's specializations, which
+    # hold without them.  An input whose strides the rendering declares symbolic is refused: the launch bakes them.
+    args = bf16_kv_attention_args(300, 5000, 2048, 6143)
+    with sm120_render_target():
+        bound = _dynamic_kernel(config=_config())._bind_isolated(args)
+        with bound.env.without_dispatch_guards():
+            (plan,) = _plans(bound.to_code(_config()))
+        assert plan["lq"] is None
+        for index in (0, 1):  # the query, the K pool
+            bound = _dynamic_kernel(config=_config())._bind_isolated(args)
+            source = bound.env.input_sources[bound.fake_args[index]]
+            with (
+                bound.env.without_dispatch_guards(symbolic_strides=[source]),
+                pytest.raises(helion.exc.BackendUnsupported),
+            ):
+                bound.to_code(_config())
+
+
+# A specialization the source makes, removed (each case keys one more thing the runtime-length launch bakes in): the
+# plan is not taken with static_shapes=False and still is with static_shapes=True, where every size is a constant.
+_NOT_KEYED = {
+    # the pool's strides: the launch addresses rows by a constant row pitch
+    "pool_strides": ("    hl.specialize(k_cache.stride())\n", ""),
+    # the query's head dim stride: the launch reads rows of 128 contiguous elements
+    "query_head_dim_stride": ("    hl.specialize(q.stride(2))\n", ""),
+    # the q heads: the proof's root grid follows them
+    "q_heads": ("    hq = hl.specialize(hq)\n", ""),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("replacement", _NOT_KEYED.values(), ids=_NOT_KEYED.keys())
+def test_runtime_length_needs_the_source_specializations(
+    tmp_path: Path, replacement: tuple[str, str]
+) -> None:
+    args = bf16_kv_attention_args(256, 1000, 256, 1024)
+    for static_shapes in (False, True):
+        with sm120_render_target():
+            bound = _variant(
+                tmp_path, replacement, static_shapes=static_shapes
+            )._bind_isolated(args)
+            assert bound.config_spec.cute_bf16_kv_attention_available is static_shapes
+
+
+def test_runtime_length_serves_a_fixed_length() -> None:
+    # A length the binding fixes (size 1 binds as a constant) also takes the runtime-length launch: it need not be a
+    # multiple of 8.
+    with sm120_render_target():
+        bound = _dynamic_kernel(autotune_effort="none")._bind_isolated(
+            bf16_kv_attention_args(1, 4097, 2048, 6143)
+        )
+        assert bound.config_spec.cute_bf16_kv_attention_available
+        (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
+    assert plan["lq"] is None
+
+
+def test_runtime_length_needs_the_heads_where_it_addresses_them(tmp_path: Path) -> None:
+    # The launch addresses q head 16 * kvh + g at the view's q-head stride: a source whose [H_kv, 16, Lq, D] view
+    # of the query interleaves the kv heads (kv-head stride = the q-head stride / H_kv) is not proved.
+    args = bf16_kv_attention_args(256, 1000, 256, 1024)
+    with sm120_render_target():
+        bound = _variant(
+            tmp_path,
+            (
+                "q4 = q.view(hkv, groups, lq, d)",
+                "q4 = q.view(groups, hkv, lq, d).transpose(0, 1)",
+            ),
+            static_shapes=False,
+        )._bind_isolated(args)
+        assert not bound.config_spec.cute_bf16_kv_attention_available
+
+
+def test_runtime_length_needs_a_fresh_output(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A caller's [H_kv, 16, Lq, D] output tensor could come with other strides at another length, which no key
+    # fixes: the runtime-length launch takes only the source's fresh output.  The dynamic variant keys the output's
+    # other dims and gives it the query's length, so the freshness check is what refuses it.  With
+    # static_shapes=True the binding keys the output's exact layout, and the plan takes such an output.
+    caplog.set_level(
+        logging.DEBUG, logger="helion._compiler.cute.bf16_kv_attention_sm120"
+    )
+    args = bf16_kv_attention_args(256, 1000, 256, 1024)
+    out = torch.empty(2, 16, 256, 128, dtype=torch.bfloat16)
+    argument_output = (
+        (
+            "    scale: float,\n) -> torch.Tensor:",
+            "    scale: float,\n    o: torch.Tensor,\n) -> torch.Tensor:",
+        ),
+        ("out = torch.empty_like(q)", "out = o"),
+        ("o4 = out.view(hkv, groups, lq, d)", "o4 = o"),
+    )
+    keyed = (
+        "    hq, lq, d = q.size()\n",
+        (
+            "    hq, lq, d = q.size()\n"
+            "    hl.specialize(o.size(0))\n"
+            "    hl.specialize(o.size(1))\n"
+            "    hl.specialize(o.size(3))\n"
+            "    torch._check(o.size(2) == lq)\n"
+        ),
+    )
+    with sm120_render_target():
+        bound = _variant(
+            tmp_path, *argument_output, keyed, static_shapes=False
+        )._bind_isolated((*args, out))
+        assert not bound.config_spec.cute_bf16_kv_attention_available
+        assert "a runtime-length launch needs a fresh output" in caplog.text
+        bound = _variant(tmp_path, *argument_output)._bind_isolated((*args, out))
+        assert bound.config_spec.cute_bf16_kv_attention_available
+
+
+def test_runtime_length_falls_back_for_a_fixed_length(tmp_path: Path) -> None:
+    # A length the source fixes takes the runtime-length launch while its conditions hold; with int64 indexing they
+    # do not, and it takes the static plan for its length.
+    args = bf16_kv_attention_args(256, 1000, 256, 1024)
+    for index_dtype, lq in ((torch.int32, None), (torch.int64, 256)):
+        with sm120_render_target():
+            bound = _variant(
+                tmp_path,
+                (
+                    "    hq, lq, d = q.size()\n",
+                    "    hq, lq, d = q.size()\n    lq = hl.specialize(lq)\n",
+                ),
+                static_shapes=False,
+                index_dtype=index_dtype,
+            )._bind_isolated(args)
+            assert bound.config_spec.cute_bf16_kv_attention_available
+            (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
+        assert plan["lq"] == lq
+
+
+def test_runtime_length_needs_int32_indexing() -> None:
+    # The launch computes its grid from the length at run time; an int32-indexed binding bounds the length (every
+    # input holds at most 2^31 - 1 elements), an int64-indexed one does not.
+    args = bf16_kv_attention_args(256, 1000, 256, 1024)
+    for index_dtype, proved in ((torch.int32, True), (torch.int64, False)):
+        with sm120_render_target():
+            bound = _dynamic_kernel(index_dtype=index_dtype)._bind_isolated(args)
+            assert bound.config_spec.cute_bf16_kv_attention_available is proved
+
+
+def test_runtime_length_compiles_for_sm120a() -> None:
+    # The runtime-length launch reads the query and writes the output in 16-bit units, rows at or past the length
+    # masked, and stages K and V through shared memory as the static launch does.
+    module = compile_sm120_offline(
+        _dynamic_kernel(config=_config()), bf16_kv_attention_args(300, 5000, 2048, 6143)
+    )
+    (plan,) = _plans(module.source)
+    assert plan["lq"] is None
+    assert ".target sm_120a" in module.ptx
+    assert {
+        "ld.global.nc.u16",
+        "st.global.b16",
+        "cp.async.cg.shared.global",
+    } <= module.instructions("")
+    assert module.instructions("mma.sync") == {
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
+    }
 
 
 # Compiled kernels of the GPU tests, (lq, kv_end, window, rows, BN, newest keys first, warps, fast_math): every key
@@ -823,6 +1040,62 @@ class TestBf16KvAttentionSm120(TestCase):
                 self.assertLess(
                     _relative_error(out, bf16_kv_attention_reference(*args)), 5e-3
                 )
+
+    def test_runtime_length_matches_reference(self) -> None:
+        # One kernel per layer kind with static_shapes=False serves every query length: lengths that are not
+        # multiples of the 4-row position groups (the last group's rows at or past the length are neither read nor
+        # written), segments shorter than the chunk (their padding rows give zeros), the model's sliding ring and
+        # global history, a small ring that wraps, and both columns.
+        for window, rows, cases in (
+            (2048, 6143, ((1, 4100, None, 0), (5, 4100, None, 0), (37, 6000, None, 1), (1023, 9000, None, 0),
+                          (4096, 12288, 4000, 1))),
+            (0, 16384, ((1, 1, None, 0), (5, 5, None, 1), (100, 900, 77, 0), (256, 256, None, 1),
+                        (1023, 9000, None, 0), (4096, 12288, 4000, 1))),
+            (128, 511, ((37, 900, None, 1), (300, 1500, 299, 0))),
+        ):  # fmt: skip
+            kernel = _dynamic_kernel(config=_config())
+            for lq, kv_end, q_len, col in cases:
+                args = self._args((lq, kv_end, window, rows), col=col, q_len=q_len)
+                out = kernel(*args)
+                ref = bf16_kv_attention_reference(*args)
+                what = (window, lq, kv_end, q_len)
+                self.assertEqual(tuple(out.shape), (32, lq, 128), what)
+                self.assertTrue(out.isfinite().all(), what)
+                self.assertLess(_relative_error(out, ref), 5e-3, what)
+                self.assertTrue(
+                    (out[:, lq if q_len is None else q_len :] == 0).all(), what
+                )
+
+    def test_runtime_length_matches_the_static_plan(self) -> None:
+        # At the length the static plan compiles in, the runtime-length launch computes the same thing bit for bit.
+        for window, rows in ((2048, 6143), (0, 16384)):
+            args = self._args((4096, 12288, window, rows), col=1)
+            static = _kernel(config=_config())(*args)
+            dynamic = _dynamic_kernel(config=_config())(*args)
+            self.assertTrue(torch.equal(static, dynamic), window)
+
+    def test_one_launch_serves_lengths_of_an_alignment_class(self) -> None:
+        # Lengths of one alignment class (here multiples of 256) share the binding and its one compiled launch (the
+        # launch's schema bakes no layout), so a chunked prefill compiles once per layer kind.
+        config = _config()
+        kernel = _dynamic_kernel(config=config)
+        compiled = None
+        for lq in (256, 512, 4096):
+            args = bf16_kv_attention_args(lq, lq + 1000, 2048, 6143, device=DEVICE)
+            bound = kernel.bind(args)
+            if compiled is None:
+                compiled = bound.compile_config(config)
+            self.assertIs(bound.compile_config(config), compiled, lq)
+            out = compiled(*args)
+            self.assertLess(
+                _relative_error(out, bf16_kv_attention_reference(*args)), 5e-3, lq
+            )
+        launchers = [
+            value._helion_cute_compiled_launchers
+            for value in compiled.__globals__.values()
+            if hasattr(value, "_helion_cute_compiled_launchers")
+        ]
+        self.assertEqual(sum(len(cache) for cache in launchers), 1)
 
     def test_matches_eager_helion(self) -> None:
         # Eager Helion runs the source as written; its tiles must be full (the source reshapes by block size).

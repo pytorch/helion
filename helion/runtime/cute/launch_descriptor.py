@@ -151,6 +151,10 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
     their allowlists are not interchangeable (for example, partial TMA tiles).
     """
     kind = str(plan.get("kind", ""))
+    if kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+        # A runtime-length launch takes the query's length and the query's and
+        # output's strides from the runtime layout parameters.
+        return False
     if kind in {
         # Paged attention uses the guarded shape/stride schema. The alias
         # guard is shared by all MMA-DAG kernels and contributes no runtime-
@@ -169,7 +173,8 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         "gathered_mma_tma",
         "block_scaled_mma",
         "block_scaled_warp_mma_sm120",
-        # whole-root plan over exact input metadata; its standalone launch reads no device-kernel layout
+        # whole-root plan over exact input metadata (a static-length one, above); its standalone launch reads no
+        # device-kernel layout
         "bf16_kv_attention_sm120",
     }:
         return True
@@ -303,6 +308,9 @@ def _staged_operands(
             roles = (block_scaled_aligned_inputs(plan), ())
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
+        elif kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+            # a runtime-length launch reads the query and writes the output in 16-bit units
+            roles = (("attn_k_idx", "attn_v_idx"), ())
         elif kind == "block_scaled_warp_mma_sm120":
             # A format's own aligned reads (``aligned_inputs``: the nvfp4 plan's 32-bit scale words, the nvfp4 and
             # w4a8 plans' pre-blocked weight scales).

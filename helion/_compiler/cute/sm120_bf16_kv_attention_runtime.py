@@ -67,6 +67,7 @@ from helion._compiler.cute.device.ptx import lds_v4_f32
 from helion._compiler.cute.device.ptx import mask_key_after
 from helion._compiler.cute.device.ptx import ptx_op
 from helion._compiler.cute.device.ptx import stg_b32
+from helion._compiler.cute.device.ptx import stg_lo_b16
 from helion._compiler.cute.device.ptx import sts_v4_f32
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import and_b32
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2
@@ -74,6 +75,7 @@ from helion._compiler.cute.sm120_nvfp4_attention_runtime import ex2_ftz
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import imax
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import imin
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import ldg_s32
+from helion._compiler.cute.sm120_nvfp4_attention_runtime import ldg_u16
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import safe_max
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import visible_pair_mask
 from helion._compiler.cute.sm120_nvfp4_attention_runtime import wrap
@@ -98,7 +100,7 @@ def make_kernel(
     lk: int,
     columns: int,
     hkv: int,
-    lq: int,
+    lq: int | None,
     P: int,
     BN: int,
     REV: bool,
@@ -114,11 +116,20 @@ def make_kernel(
     last ``TAIL`` position groups of each kv head as tail-split CTAs (``P`` = 4).  The segment is read at run time
     from the first row of the int32 ``seq_info`` table, so one compiled kernel serves every chunk of a prefill.  Byte
     offsets are 64-bit; positions and ring slots are 32-bit (positions below 2**30).  A CTA's shared memory is
-    ``bf16_kv_attention_shared_kib(BN, TAIL)`` KiB."""
-    assert BN in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_bn"] and lq % P == 0
+    ``bf16_kv_attention_shared_kib(BN, TAIL)`` KiB.
+
+    ``lq`` None compiles one launch for every query length: the launch then takes ``lq`` (at least 1, any value; the
+    grid is computed from it at launch) and the element strides of the query's and the output's q heads and rows (the
+    head dim contiguous), and the query and output rows are read and written in 16-bit units, rows ``>= lq`` of the
+    last position group skipped, so the two need no layout or alignment beyond their element type's.  The grid's
+    ``(ceil(lq / P) + min(TAIL, ceil(lq / P)) * (P - 1)) * hkv`` CTAs stay below 2**31 for the caller's ``lq``."""
+    DYN = lq is None
+    assert BN in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_bn"] and (
+        DYN or lq % P == 0
+    )
     NT = BN // 8
     KK = BN // 16
-    nblk = lq // P
+    nblk = 0 if DYN else lq // P
     RING = window > 0
     exp2 = ex2_ftz if FAST_MATH else ex2
     ROW_BYTES = hkv * 256
@@ -310,11 +321,12 @@ def make_kernel(
     # warp's own shared-memory slot) and merge their softmax states in shared memory, so the grid's last wave is made
     # of short CTAs
     assert TAIL == 0 or P == 4
-    TAIL = min(TAIL, nblk)
+    if not DYN:
+        TAIL = min(TAIL, nblk)
     # keys per block of a tail-split warp, staged in its own shared-memory slot
     TBN = 16
     compute_tail = make_compute(TBN // 8, TBN // 16, TBN * 256)
-    NMAIN = nblk - TAIL
+    NMAIN = nblk - TAIL  # a static launch's main and tail-split CTAs per kv head
     GRID_X = NMAIN + TAIL * P
     SMEM_BYTES = bf16_kv_attention_shared_kib(BN, TAIL) * 1024
     assert SMEM_BYTES >= STAGES * STAGE_BYTES and (
@@ -331,19 +343,35 @@ def make_kernel(
         return lo, hi
 
     @cute.jit
-    def load_q(q, qi, h0, c, qa):
+    def load_q(q, qi, h0, c, qa, lr, hs, rs):
         # the query fragments in the mma's own k order: word (r, s, half) holds dims 16s + 8half + 2c, +1 of head
         # h0 + 8r
-        for r in cutlass.range_constexpr(2):
-            qrow = q + (Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(4 * c)
-            for s in cutlass.range_constexpr(8):
-                for half in cutlass.range_constexpr(2):
-                    qa[r * 16 + 2 * s + half] = Uint32(
-                        ldg_s32(qrow + 32 * s + 16 * half)
+        if cutlass.const_expr(not DYN):
+            for r in cutlass.range_constexpr(2):
+                qrow = q + (Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(4 * c)
+                for s in cutlass.range_constexpr(8):
+                    for half in cutlass.range_constexpr(2):
+                        qa[r * 16 + 2 * s + half] = Uint32(
+                            ldg_s32(qrow + 32 * s + 16 * half)
+                        )
+        else:
+            # a runtime layout: head and row strides hs, rs (elements), 16-bit reads; a row past lq reads nothing
+            for w in cutlass.range_constexpr(32):
+                qa[w] = Uint32(0)
+            if qi < lr:
+                for r in cutlass.range_constexpr(2):
+                    qrow = (
+                        q + (Int64(h0 + 8 * r) * hs + Int64(qi) * rs) * 2 + Int64(4 * c)
                     )
+                    for s in cutlass.range_constexpr(8):
+                        for half in cutlass.range_constexpr(2):
+                            at = qrow + 32 * s + 16 * half
+                            qa[r * 16 + 2 * s + half] = ldg_u16(at) | (
+                                ldg_u16(at + 2) << 16
+                            )
 
     @cute.jit
-    def store_out(out, qi, h0, c, st, acc):
+    def store_out(out, qi, h0, c, st, acc, lr, hs, rs):
         # ---- epilogue: n-tile j holds dims 8j + 2c, +1 ----
         l0 = st[2]
         l1 = st[3]
@@ -354,19 +382,37 @@ def make_kernel(
             zero_unless_positive(Float32(1.0) / l0, l0),
             zero_unless_positive(Float32(1.0) / l1, l1),
         ]
-        for r in cutlass.range_constexpr(2):
-            orow = out + (Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(4 * c)
-            for j in cutlass.range_constexpr(16):
-                stg_b32(
-                    orow + 16 * j,
-                    pack_bf16x2(
-                        acc[4 * j + 2 * r] * inv[r], acc[4 * j + 2 * r + 1] * inv[r]
-                    ),
-                )
+        if cutlass.const_expr(not DYN):
+            for r in cutlass.range_constexpr(2):
+                orow = out + (Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(4 * c)
+                for j in cutlass.range_constexpr(16):
+                    stg_b32(
+                        orow + 16 * j,
+                        pack_bf16x2(
+                            acc[4 * j + 2 * r] * inv[r], acc[4 * j + 2 * r + 1] * inv[r]
+                        ),
+                    )
+        else:
+            # a runtime layout (load_q): 16-bit writes; a row past lq writes nothing
+            if qi < lr:
+                for r in cutlass.range_constexpr(2):
+                    orow = (
+                        out
+                        + (Int64(h0 + 8 * r) * hs + Int64(qi) * rs) * 2
+                        + Int64(4 * c)
+                    )
+                    for j in cutlass.range_constexpr(16):
+                        pair = pack_bf16x2(
+                            acc[4 * j + 2 * r] * inv[r], acc[4 * j + 2 * r + 1] * inv[r]
+                        )
+                        stg_lo_b16(orow + 16 * j, pair)
+                        stg_lo_b16(orow + 16 * j + 2, pair >> 16)
 
     @cute.jit
     def main_cta(
         u,
+        nb,
+        lay,
         q,
         out,
         q_len,
@@ -388,7 +434,7 @@ def make_kernel(
         acc,
         st,
     ):
-        qi0 = (nblk - 1 - u) * P  # heaviest (latest) positions first
+        qi0 = (nb - 1 - u) * P  # heaviest (latest) positions first
         qi = qi0 + warp
         # this warp's visible keys [lo_w, hi_w] (empty for a row past the segment), and the CTA's union [lo_c, hi_c]
         lo_w, hi_w = row_bounds(qi, q_len, q_offset, kv_len)
@@ -403,7 +449,7 @@ def make_kernel(
             (imax(hi_c - lo_c + 1, Int32(0)) + (BN - 1)) // BN, qi0, q_len
         )
         partial = qi0 + P > q_len  # some of the CTA's rows are past the segment
-        load_q(q, qi, h0, c, qa)
+        load_q(q, qi, h0, c, qa, lay[0], lay[1], lay[2])
         args = (lo_c, hi_c, base, kh, vh, tidx, THREADS, BN)
         # blocks 0 .. STAGES - 2 in flight before the sweep
         for pre in cutlass.range_constexpr(STAGES - 1):
@@ -433,11 +479,13 @@ def make_kernel(
                 compute(n0, True, *state)
             else:
                 compute(n0, False, *state)
-        store_out(out, qi, h0, c, st, acc)
+        store_out(out, qi, h0, c, st, acc, lay[0], lay[3], lay[4])
 
     @cute.jit
     def tail_cta(
         t,
+        tl,
+        lay,
         q,
         out,
         q_len,
@@ -459,7 +507,7 @@ def make_kernel(
         acc,
         st,
     ):
-        qi = TAIL * P - 1 - t  # one position; heaviest first
+        qi = tl * P - 1 - t  # one position; heaviest first
         lo, hi = row_bounds(qi, q_len, q_offset, kv_len)
         base = Int32(0)
         if cutlass.const_expr(RING):
@@ -469,7 +517,7 @@ def make_kernel(
         lo_w = lo + warp * part
         hi_w = imin(lo_w + part - 1, hi)
         nb = (imax(hi_w - lo_w + 1, Int32(0)) + (TBN - 1)) // TBN
-        load_q(q, qi, h0, c, qa)
+        load_q(q, qi, h0, c, qa, lay[0], lay[1], lay[2])
         wbase = sbase + warp * (2 * TBN * 256)
         for j in cutlass.range(nb, unroll=1):
             n0 = lo_w + j * TBN
@@ -521,12 +569,31 @@ def make_kernel(
                     acc[4 * k4 + 1] = acc[4 * k4 + 1] * a0 + x[1] * b0
                     acc[4 * k4 + 2] = acc[4 * k4 + 2] * a1 + x[2] * b1
                     acc[4 * k4 + 3] = acc[4 * k4 + 3] * a1 + x[3] * b1
-            store_out(out, qi, h0, c, st, acc)
+            store_out(out, qi, h0, c, st, acc, lay[0], lay[3], lay[4])
 
     @cute.kernel
     def attn_kernel(
-        q: Int64, k: Int64, v: Int64, out: Int64, info: Int64, scale_log2: Float32
+        q: Int64,
+        k: Int64,
+        v: Int64,
+        out: Int64,
+        info: Int64,
+        scale_log2: Float32,
+        lq_rt: Int32,
+        q_hs: Int64,
+        q_rs: Int64,
+        o_hs: Int64,
+        o_rs: Int64,
     ):
+        # a runtime-length launch (lq None) reads its query length and layouts here; a static one folds its constants
+        nb = nblk
+        tl = TAIL
+        nmain = NMAIN
+        if cutlass.const_expr(DYN):
+            nb = (lq_rt + (P - 1)) // P
+            tl = cutlass.min(nb, Int32(TAIL))
+            nmain = nb - tl
+        lay = (lq_rt, q_hs, q_rs, o_hs, o_rs)
         tidx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         # one-dimensional grid, kv heads innermost: unit u's CTAs for every kv head are adjacent, so the tail-split
@@ -584,12 +651,28 @@ def make_kernel(
             st,
         )
         if cutlass.const_expr(TAIL == 0):
-            main_cta(unit, *args)
+            main_cta(unit, nb, lay, *args)
         else:
-            if unit < NMAIN:
-                main_cta(unit, *args)
+            if unit < nmain:
+                main_cta(unit, nb, lay, *args)
             else:
-                tail_cta(unit - NMAIN, *args)
+                tail_cta(unit - nmain, tl, lay, *args)
+
+    def _launch(q, k, v, out, info, scale_log2, lay, grid_x, stream):
+        kernel = attn_kernel(q, k, v, out, info, scale_log2, *lay)
+        if cutlass.const_expr(CTAS > 1):
+            kernel.launch(
+                grid=[grid_x * hkv, 1, 1],
+                block=[THREADS, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=CTAS,
+                # the driver's "no preference": it sizes the carveout for the occupancy the other limits allow
+                preferred_smem_carveout=DRIVER_DEFAULT_SMEM_CARVEOUT,
+            )
+        else:
+            kernel.launch(
+                grid=[grid_x * hkv, 1, 1], block=[THREADS, 1, 1], stream=stream
+            )
 
     @cute.jit
     def launch(
@@ -601,18 +684,38 @@ def make_kernel(
         scale_log2: Float32,
         stream,
     ):
-        if cutlass.const_expr(CTAS > 1):
-            attn_kernel(q, k, v, out, info, scale_log2).launch(
-                grid=[GRID_X * hkv, 1, 1],
-                block=[THREADS, 1, 1],
-                stream=stream,
-                min_blocks_per_mp=CTAS,
-                # the driver's "no preference": it sizes the carveout for the occupancy the other limits allow
-                preferred_smem_carveout=DRIVER_DEFAULT_SMEM_CARVEOUT,
-            )
-        else:
-            attn_kernel(q, k, v, out, info, scale_log2).launch(
-                grid=[GRID_X * hkv, 1, 1], block=[THREADS, 1, 1], stream=stream
-            )
+        lay = (Int32(lq), Int64(lq * 128), Int64(128), Int64(lq * 128), Int64(128))
+        _launch(q, k, v, out, info, scale_log2, lay, GRID_X, stream)
 
-    return launch
+    @cute.jit
+    def launch_dynamic(
+        q: Int64,
+        k: Int64,
+        v: Int64,
+        out: Int64,
+        info: Int64,
+        scale_log2: Float32,
+        lq_rt: Int32,
+        q_hs: Int64,
+        q_rs: Int64,
+        o_hs: Int64,
+        o_rs: Int64,
+        stream,
+    ):
+        # the grid: ceil(lq / P) position groups, the last min(TAIL, groups) of them tail-split into P one-position
+        # CTAs
+        groups = (lq_rt + (P - 1)) // P
+        grid_x = groups + cutlass.min(groups, Int32(TAIL)) * (P - 1)
+        _launch(
+            q,
+            k,
+            v,
+            out,
+            info,
+            scale_log2,
+            (lq_rt, q_hs, q_rs, o_hs, o_rs),
+            grid_x,
+            stream,
+        )
+
+    return launch_dynamic if DYN else launch
