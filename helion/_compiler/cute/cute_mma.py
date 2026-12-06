@@ -7138,7 +7138,7 @@ def _index_reach_proven(env: CompileEnvironment) -> bool:
 
     Whoever plans by this answer gives the last two one plan: a proven bind
     alone may be handed code that addresses its elements in the row indices'
-    type where it had none. No plan reads the answer yet. A bind of the
+    type where it had none. A bind of the
     kernels that ``ir_passes.index_reach_is_asked`` names is asked about the
     caller of the call that it is made for, ahead of the first plan that
     reads the answer, and where it is held it asks every call again before
