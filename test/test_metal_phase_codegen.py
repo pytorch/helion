@@ -9,6 +9,7 @@ import ast
 import dataclasses
 import re
 from types import SimpleNamespace
+from typing import cast
 import unittest
 
 import pytest
@@ -57,6 +58,12 @@ from helion.runtime import capture_metal_launches
 
 # Metal codegen only: other backends' CPU lanes skip the module.
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
+
+#: ``split_rows_then_sum`` compiled with dynamic shapes, shared by the tests
+#: that read its code and export it.
+_DYNAMIC_SUMS = helion.kernel(
+    split_rows_then_sum.fn, backend="metal", static_shapes=False
+)
 
 Access = dict[str, tuple[tuple[int, ...], tuple[int, ...]]]
 
@@ -482,15 +489,108 @@ class TestMetalPhaseCodegen(unittest.TestCase):
 
     def test_capture_marks_the_counters(self) -> None:
         """A captured phased launch records its ticket counters as written,
-        not read, and to_mlx refuses it: MLX would hand them in without the
-        zeros each call starts from."""
+        not read.  to_mlx makes them an output that MLX's init_value fills
+        with the zeros each call starts from: 0, from None too; another fill
+        is refused."""
         x, y, z = torch.randn(16, 32), torch.randn(32, 16), torch.randn(32, 16)
         config = helion.Config(block_sizes=[16, 16, 16] * 2, pid_type="flat")
         (launch,) = capture_metal_launches(two_phase_matmuls, (x, y, z), config)
         (state,) = [a for a in launch.arguments if a.counters]
         self.assertEqual((state.written, state.read), (True, False))
-        with self.assertRaisesRegex(exc.BackendUnsupported, "ticket counters"):
+        self.assertFalse(state.handed_on)
+        for init_value in (None, 0.0, -0.0):
+            with self.subTest(init_value=init_value):
+                k = launch.to_mlx(init_value=init_value)
+                self.assertEqual(k.init_value, 0.0)
+                i = k.output_names.index(state.name)
+                self.assertEqual(k.output_dtypes[i], torch.int32)
+                self.assertEqual(
+                    k.output_shapes[i], tuple(cast("torch.Tensor", state.value).shape)
+                )
+        for init_value in (7.0, float("nan")):
+            with (
+                self.subTest(init_value=init_value),
+                self.assertRaisesRegex(exc.BackendUnsupported, "start each call at 0"),
+            ):
+                launch.to_mlx(init_value=init_value)
+
+    def test_handed_on_buffers(self) -> None:
+        """A buffer that a phase writes before any phase reads it is handed
+        on, and to_mlx makes it an output: split-key attention's partials
+        (an argument) and log-sum-exps, split-K row sums' partials, per tile
+        and ticketed, and ping-pong's ``b``, which its phases write and read
+        in turn.  One that a phase reads before any phase writes it is read
+        and written, which to_mlx still refuses: ping-pong's ``a``, whose
+        first phase reads what the host put in it."""
+        q, kv = torch.randn(32, 64), torch.randn(512, 64)
+        attention = (q, kv, kv.clone(), torch.empty(4, 32, 64))
+        rows = (torch.randn(64, 256), torch.empty(64), 4)
+        for kernel, args, config, handed_on in (
+            (
+                split_attention,
+                attention,
+                helion.Config(
+                    block_sizes=[16, 64, 32],
+                    num_threads=[16, 8, 8],
+                    metal_matmul="scalar",
+                    pid_type="flat",
+                ),
+                {"o", "lse"},
+            ),
+            (
+                split_rows_then_sum,
+                rows,
+                helion.Config(block_sizes=[16, 64], pid_type="flat"),
+                {"part"},
+            ),
+            (
+                split_rows_then_sum,
+                rows,
+                helion.Config(
+                    block_sizes=[16, 64], pid_type="flat", metal_barrier="ticketed"
+                ),
+                {"part"},
+            ),
+        ):
+            with self.subTest(kernel=kernel.name, config=config):
+                (launch,) = capture_metal_launches(kernel, args, config)
+                marked = {a.name for a in launch.arguments if a.handed_on}
+                self.assertEqual(marked, handed_on)
+                for a in launch.arguments:
+                    if a.name in handed_on:
+                        self.assertEqual((a.read, a.written), (True, True))
+                k = launch.to_mlx(init_value=None)
+                self.assertLessEqual(handed_on, set(k.output_names))
+                self.assertEqual(k.init_value, 0.0)
+        a = torch.randn(256)
+        config = helion.Config(block_sizes=[64] * 4, pid_type="flat")
+        (launch,) = capture_metal_launches(pingpong, (a, torch.empty_like(a)), config)
+        self.assertEqual({arg.name for arg in launch.arguments if arg.handed_on}, {"b"})
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "buffer a is read and written"
+        ):
             launch.to_mlx(init_value=None)
+
+    def test_dynamic_phased_export(self) -> None:
+        """A phased launch of a kernel compiled with dynamic shapes reads its
+        sizes at run time: its counters' shape is one more than the per-tile
+        launch's row tiles (an expression of the input's size), or the
+        ticketed launch's fixed words, and its partials' rows the input's."""
+        args = (torch.randn(256, 1000), torch.empty(256), 5)
+        # per tile: 19 row tiles of 300 rows, and one; ticketed: (2 * 2 - 1) * 32
+        for barrier, words in (("per_tile", -(-300 // 16) + 1), ("ticketed", 96)):
+            config = helion.Config(
+                block_sizes=[16, 64], pid_type="flat", metal_barrier=barrier
+            )
+            with self.subTest(barrier=barrier):
+                (launch,) = capture_metal_launches(_DYNAMIC_SUMS, args, config)
+                k = launch.to_mlx(init_value=None)
+                self.assertEqual(k.init_value, 0.0)
+                assert k.runtime_sizes is not None
+                _, _, shapes = k.runtime_sizes.at({"x": (300, 700), "out": (300,)})
+                outputs = dict(zip(k.output_names, shapes, strict=True))
+                self.assertEqual(outputs["_helion_phase_state"], (words,))
+                self.assertEqual(outputs["part"], (5, 300))
 
     def test_no_simdgroup_split(self) -> None:
         """SIMD groups don't split a phased kernel's fragment K loops: each
@@ -613,12 +713,9 @@ class TestMetalPhaseCodegen(unittest.TestCase):
         render_msl(*cases[2])
         # The dynamic split-K kernel, whose partials span the rows, stays
         # per-tile.
-        sums = helion.kernel(
-            split_rows_then_sum.fn, backend="metal", static_shapes=False
-        )
-        code = sums.bind((torch.randn(256, 1000), torch.empty(256), 5)).to_code(
-            helion.Config(block_sizes=[16, 64], pid_type="flat")
-        )
+        code = _DYNAMIC_SUMS.bind(
+            (torch.randn(256, 1000), torch.empty(256), 5)
+        ).to_code(helion.Config(block_sizes=[16, 64], pid_type="flat"))
         self.assertIn("arrive_tile", code)
 
     def test_capture_gets_its_own_counters(self) -> None:
