@@ -14092,6 +14092,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("tl.reshape", emitted)
         self.assertIn("[4, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_supports_dim_none_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14115,6 +14116,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("axis=0", emitted)
         self.assertIn("jnp.full([1, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_preserves_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
