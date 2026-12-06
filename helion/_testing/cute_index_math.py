@@ -22,7 +22,11 @@ if TYPE_CHECKING:
     from ..runtime.kernel import Kernel
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+# The source tests for the fixed-layout fixtures below inspect int32 index
+# rewrites. The explicit int64 and dynamic-shape fixtures keep their own settings.
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", index_dtype=torch.int32
+)
 def group_affine_rows(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
 ) -> torch.Tensor:
@@ -72,7 +76,9 @@ def group_affine_reference(
     return (d * rstd * weight.float()[channel] + bias.float()[channel]).to(x.dtype)
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", index_dtype=torch.int32
+)
 def flat_channel_scale(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     _, channels, height, width = x.shape
     flat = x.view(-1)
@@ -131,7 +137,9 @@ row_scale = {
 }
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", index_dtype=torch.int32
+)
 def split_row_moments(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
