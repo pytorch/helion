@@ -81,6 +81,8 @@ def _check_compiled_layout(
     dtype: object,
     sizes: object,
     strides: object,
+    *,
+    exact_dtype: bool = False,
 ) -> None:
     """Refuses a launch that lays a guarded tensor out otherwise than its
     kernel addresses it. The guard measures the launch's tensor, and the
@@ -92,6 +94,9 @@ def _check_compiled_layout(
     where no schedule compiled them. What is compared is what the kernel's
     addresses and arithmetic depend on:
 
+    - The compressed scalar split requires the traced type at every
+      access. The grouped schedules explicitly convert their integer
+      loads, so the following compatibility applies to those schedules.
     - The element type, a type of the same width too. A loaded tensor of
       integers may have a signed integer type that is narrower than its
       signed compiled type (``_reads_every_value``): it is one that the
@@ -128,7 +133,7 @@ def _check_compiled_layout(
     if (
         isinstance(dtype, str)
         and live_dtype != dtype
-        and (stored or not _reads_every_value(dtype, live_dtype))
+        and (exact_dtype or stored or not _reads_every_value(dtype, live_dtype))
     ):
         raise exc.BackendUnsupported(
             "cute",
@@ -271,6 +276,7 @@ class MmaDagAliasGuard:
                     dtypes.get(name),
                     sizes.get(name),
                     strides.get(name),
+                    exact_dtype=plan.get("exact_dtypes") is True,
                 )
             span = tensor_byte_span(tensor)
             if span == 0:

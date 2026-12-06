@@ -1824,7 +1824,7 @@ def test_view_with_a_tensor_on_another_device_keeps_what_it_had() -> None:
     its bind is excluded too. An output that the host code allocates on
     the device of an argument is on the one device.
 
-    A program has no generic lowering to keep and is not asked: with its
+    A program uses the stored order's worklist rule: with its
     output on another device it is the candidate that the stored order's
     program is, with that kernel's default config.
 
@@ -1928,8 +1928,8 @@ def test_view_of_more_clusters_than_a_launch_counts() -> None:
     quarter of the groups is ``2**30`` clusters, and that bind is the
     view's.
 
-    A view whose worklist runs a program has no generic lowering to keep,
-    and the bound is not asked of it: at those sizes its kernel is the
+    A view whose worklist runs a program uses the stored order's native
+    cluster rule: at those sizes its kernel is the
     candidate that the program of the stored order is, with that kernel's
     default config and seeds."""
     require_cute_codegen()
@@ -2006,15 +2006,13 @@ def test_view_takes_no_bounded_output_shift() -> None:
 def test_program_over_a_view_is_the_stored_orders_program_at_any_groups(
     model: str,
 ) -> None:
-    """The planner takes a program only from a kernel that no other lowering
-    compiles, so a bind of one has no generic lowering to keep, and the gate
-    prices no default for it: over a view it is what the program of the
-    stored order is on the same operands.  At 8,192 groups (256 rows and
+    """The native worklist admission and its promoted default agree for
+    the row view and the stored order on the same operands.  At 8,192 groups (256 rows and
     columns, 64 of K) ``gated_view`` and ``gated`` are candidates with one
     default config and one seed list.  That default, the N,M pair on the one
     stage its tile holds beside the layout of the groups, renders the
     program of either kernel, the view's through its row modes, and the
-    generic lowering refuses the split of either.  At 12,288 groups, whose
+    scalar lowering at 16×16 exchanges the panels of each.  At 12,288 groups, whose
     layout leaves no tile a stage, the planner declines the program of the
     stored order, and the view's with it: the two binds are one again."""
     require_cute_codegen()
@@ -2037,8 +2035,8 @@ def test_program_over_a_view_is_the_stored_orders_program_at_any_groups(
             code = bound.to_code(default)
             assert wp.WORKLIST_PROGRAM in code
             assert ("tma_row_modes" in code) == (bound is view)
-            with pytest.raises(exc.BackendUnsupported, match="consumed by split"):
-                bound.to_code(helion.Config(block_sizes=[16, 16, 16]))
+            ordinary = bound.to_code(helion.Config(block_sizes=[16, 16, 16]))
+            assert "split_smem" in ordinary and wp.WORKLIST_PROGRAM not in ordinary
         many = wp.operands(experts=12288, rows=256, n=256, k=64, width=128)
         far, far_reference = (
             kernel._bind_isolated((*many, "swiglu")).config_spec

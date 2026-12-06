@@ -373,6 +373,10 @@ def emit_cute_serial_scalar_mm_from_loads(
         return None
     if len(lhs_node.args) < 2 or len(rhs_node.args) < 2:
         return None
+    if ctx.cg.device_function.cute_state.split_store_owners:
+        raise exc.BackendUnsupported(
+            "cute", "compressed split requires a contraction with checked operand loads"
+        )
     # Each thread re-reads whole operand rows and columns at the matmul.
     if _cute_matmul_reread_unsafe(ctx.cg, lhs_node) or _cute_matmul_reread_unsafe(
         ctx.cg, rhs_node
@@ -689,6 +693,11 @@ def emit_cute_serial_mm_from_load_views(
     from .emitters.memory_access import _cute_scalar_load_expr
     from .memory_ops import _cute_tile_axis_block_id
 
+    if cg.device_function.cute_state.split_store_owners:
+        # Serial rereads bypass the checked bounds on this path's loads.
+        raise exc.BackendUnsupported(
+            "cute", "compressed split requires a contraction with checked operand loads"
+        )
     lhs_val = lhs_node.meta["val"]
     rhs_val = rhs_node.meta["val"]
     ndim = lhs_val.ndim
@@ -1909,6 +1918,12 @@ def emit_cute_synthetic_lane_fold_mm(
     from .emitters.memory_access import _cute_index_exprs
     from .emitters.memory_access import _cute_scalar_pointer_expr
 
+    if cg.device_function.cute_state.split_store_owners:
+        # This emitter re-reads the operands outside the checked scalar
+        # access sites, with its own index-width steps and free coordinates.
+        raise exc.BackendUnsupported(
+            "cute", "compressed split exchange does not support a synthetic K lane fold"
+        )
     lhs_fold = _cute_trace_matmul_operand_load(cg, lhs_node, contraction_dim=-1)
     rhs_fold = _cute_trace_matmul_operand_load(cg, rhs_node, contraction_dim=-2)
     if lhs_fold is None or rhs_fold is None:

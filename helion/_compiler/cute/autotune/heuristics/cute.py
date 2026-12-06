@@ -10362,7 +10362,7 @@ def _tcgen05_grouped_program_seeds(
     programs: list[Config] = []
     for seed in seeds:
         # A seed of another mode (the flat collective seeds of a small bind)
-        # is no seed of a program: no other lowering takes its split.
+        # does not execute the grouped program.
         if (
             seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
             != TCGEN05_GROUPED_MODE_WORKLIST_NM
@@ -11680,11 +11680,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 exclusive=analysis.program_exclusive,
             )
             # A program's seeds are the ones of the tiles its lanes hold,
-            # whichever builder listed them, and no other lowering takes a
-            # program's statements: without the worklist its bind has no
-            # default that compiles. So the first of them is the bind's
-            # default (``should_promote``), also where the families rank no
-            # candidate within its footprint.
+            # whichever builder listed them. Its first fitting worklist stays
+            # the promoted default even when a scalar config can exchange
+            # the program's paired panels.
             state = spec._cute_tcgen05_config
             if keeps_plan:
                 # A bind that keeps its plan lists the candidates of its
