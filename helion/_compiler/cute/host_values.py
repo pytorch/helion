@@ -322,12 +322,12 @@ def remember_the_bind(bound: BoundKernel[Any]) -> None:
 def refuse_unheld_launches(
     bound: BoundKernel[Any], run: Callable[..., object]
 ) -> Callable[..., object]:
-    """``run``, the callable that launches ``bound`` at the config it is set
-    to (``CuteBackend.guard_launches``, from ``BoundKernel.set_config``),
-    behind what ``key_the_caller`` asked of the call that the bind was made
-    for, asked again of every call that the bind serves; for a bind that
-    the index reach proof may not rest on (which is every bind that is not
-    asked about its caller), ``run`` itself.
+    """Guard the compiled launcher of a bind with a held caller proof.
+
+    ``CuteBackend.guard_launches`` wraps ``run`` if ``unheld_host_value`` is
+    None. Otherwise it returns the original callable. A grouped bind can
+    keep the proof even when its search is disabled. When a weight row
+    view was its only potential consumer, a declined view releases it.
 
     No key holds the class of a tensor argument beyond its metadata, nor
     the torch modes of a call, so a later call with an instance of a tensor

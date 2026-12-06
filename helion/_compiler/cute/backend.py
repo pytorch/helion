@@ -2924,9 +2924,15 @@ class CuteBackend(Backend):
     def register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
     ) -> None:
+        from ..compile_environment import CompileEnvironment
+        from .host_values import CALLER_NOT_KEYED
         from .search_surface import register_search_surface
 
         register_search_surface(device_ir, config_spec)
+        state = cute_env_state(CompileEnvironment.current())
+        if state.pending_row_view_hold:
+            state.unheld_host_value = CALLER_NOT_KEYED
+            state.pending_row_view_hold = False
 
     def register_reduction_loop_config_slots(
         self,

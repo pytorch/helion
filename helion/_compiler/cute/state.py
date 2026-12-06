@@ -162,6 +162,9 @@ class CuteEnvState:
     # ``ir_passes.key_host_values_pass`` once the graphs are lowered. Until then
     # no bind is proven.
     unheld_host_value: str | None = "unjudged"
+    # Clear a provisional hold at the end of search-surface construction
+    # when no grouped weight view uses the proof and it has no other consumer.
+    pending_row_view_hold: bool = False
     # The bound kernel that this environment is made for, kept weakly, and
     # whether the torch modes of its caller run no Python of their own
     # inside a torch call and none is a fake tensor mode

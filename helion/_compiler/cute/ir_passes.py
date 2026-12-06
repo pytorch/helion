@@ -29,6 +29,7 @@ from .state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal
 
     import torch
 
@@ -73,8 +74,9 @@ def key_host_values_pass(
     its tensors lie within reach is not asked here, nor whether the kernel
     is a tcgen05 candidate: the search gate makes a kernel one by proofs
     that ask this answer. Any other bind has no proof
-    (``host_values.CALLER_NOT_KEYED``). No key of a bind changes here, and
-    no planner asks the proof yet.
+    (``host_values.CALLER_NOT_KEYED``). When a view of the grouped weights is
+    the only potential consumer, ``CuteBackend.register_search_surface``
+    releases the provisional hold unless the search selects such a view.
 
     It runs where the device IR is complete, ahead of everything that plans
     by it; asked before it, the proof holds nothing."""
@@ -83,13 +85,20 @@ def key_host_values_pass(
     env = CompileEnvironment.current()
     state = cute_env_state(env)
     state.unheld_host_value = state.unlisted_host_code
+    state.pending_row_view_hold = False
     if state.unheld_host_value is None:
+        kind = (
+            _grouped_reach_kind(device_ir)
+            if env.settings.static_shapes and _index_reach_limit(env) is not None
+            else None
+        )
         state.unheld_host_value = (
-            key_the_caller()
-            if env.settings.static_shapes
-            and _index_reach_limit(env) is not None
-            and index_reach_is_asked(device_ir)
-            else CALLER_NOT_KEYED
+            key_the_caller() if kind is not None else CALLER_NOT_KEYED
+        )
+        # The row-view gate itself needs the provisional reach proof. The
+        # completed search surface decides whether any view actually used it.
+        state.pending_row_view_hold = (
+            kind == "row view" and state.unheld_host_value is None
         )
 
 
@@ -100,8 +109,7 @@ def index_reach_is_asked(device_ir: DeviceIR) -> bool:
     ``key_host_values_pass`` asks about their caller. No kernel's key
     changes by it.
 
-    No planner asks the proof yet: the kind is named here ahead of the
-    first plan that reads the proof. The kind is a
+    The kind is read ahead of the first plan that asks for the proof. It is a
     kernel with a grouped layout: a contraction whose right operand is
     grouped, the weights of a segment group of a host worklist or of a
     packed group of a device layout, or a matrix that the groups share. It
@@ -111,21 +119,34 @@ def index_reach_is_asked(device_ir: DeviceIR) -> bool:
     plain reading does not take), ahead of every proof and of no answer of
     one. Whoever asks the proof for another kind of kernel names that kind
     here."""
+    return _grouped_reach_kind(device_ir) is not None
+
+
+def _grouped_reach_kind(device_ir: DeviceIR) -> Literal["grouped", "row view"] | None:
+    """Distinguish holds needed solely by potential grouped weight row views."""
     from .cute_mma import _analyze_mma_operands
     from .cute_mma import _analyze_rank3_rhs_grouped_search_operands
     from .cute_mma import _decode_cute_mma_target
 
     env = CompileEnvironment.current()
-    return any(
-        (target := _decode_cute_mma_target(node, device_ir=device_ir)) is not None
-        and _analyze_mma_operands(target.lhs, target.rhs, env) is None
-        and _analyze_rank3_rhs_grouped_search_operands(
-            target.lhs, target.rhs, env, device_ir
-        )
-        is not None
-        for graph_info in device_ir.graphs
-        for node in graph_info.graph.nodes
-    )
+    saw_view = False
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            target = _decode_cute_mma_target(node, device_ir=device_ir)
+            if (
+                target is None
+                or _analyze_mma_operands(target.lhs, target.rhs, env) is not None
+            ):
+                continue
+            operands = _analyze_rank3_rhs_grouped_search_operands(
+                target.lhs, target.rhs, env, device_ir
+            )
+            if operands is None:
+                continue
+            if operands.rhs.rhs_row_view is None:
+                return "grouped"
+            saw_view = True
+    return "row view" if saw_view else None
 
 
 def select_random_stream_pass(
