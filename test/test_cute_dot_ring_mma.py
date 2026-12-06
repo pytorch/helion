@@ -2307,15 +2307,21 @@ def test_ring_matches_torch_under_64_bit_indices(rows_dtype: torch.dtype) -> Non
     torch.testing.assert_close(out.float(), expected.float(), **tolerance)
 
 
-def test_the_pretuned_gather_gemv_configs_stream_their_rows_through_the_ring() -> None:
+@pytest.mark.parametrize(
+    ("compute", "capability", "num_sm"),
+    [("sm100", (10, 0), 148), ("sm103", (10, 3), 152)],
+)
+def test_the_pretuned_gather_gemv_configs_stream_their_rows_through_the_ring(
+    compute: str, capability: tuple[int, int], num_sm: int
+) -> None:
     """Each config of pretuned_kernels/gather_gemv_cute renders, for its input
-    on the B200, the kernel that its search timed: the gathered int8 rows on
-    the cp.async ring.  A config that lost the ring would still compute the
-    result, on scalar loads, and that is what the same config renders for a
-    vector whose data starts off a 16-byte boundary: the entry's table has
-    no config for such an input."""
+    on the GPU its table is for (B200 or GB300), the kernel that its search
+    timed: the gathered int8 rows on the cp.async ring.  A config that lost
+    the ring would still compute the result, on scalar loads, and that is
+    what the same config renders for a vector whose data starts off a
+    16-byte boundary: the entry's table has no config for such an input."""
     entry = PRETUNED_KERNELS_DIR / "gather_gemv_cute"
-    heuristic = import_path(entry / "_helion_aot_gather_gemv_cute_cuda_sm100.py")
+    heuristic = import_path(entry / f"_helion_aot_gather_gemv_cute_cuda_{compute}.py")
     # A kernel of the test's own: the entry module's kernel is the one that
     # the device tests bind.
     kernel = import_path(
@@ -2330,7 +2336,9 @@ def test_the_pretuned_gather_gemv_configs_stream_their_rows_through_the_ring() -
 
     def render(w: Tensor, x: Tensor, tuned: dict[str, object]) -> str:
         with mock_cuda_unavailable():
-            return cpu_bind(kernel, (w, idx, x)).to_code(helion.Config.from_dict(tuned))
+            return cpu_bind(
+                kernel, (w, idx, x), capability=capability, num_sm=num_sm
+            ).to_code(helion.Config.from_dict(tuned))
 
     sizes = heuristic._KEYS_gather_gemv_cute
     configs = heuristic._CONFIGS_gather_gemv_cute

@@ -70,22 +70,16 @@ def _current_compute_capability() -> str | None:
         return None
 
 
-def _skip_unless_sm100(test: unittest.TestCase) -> None:
-    """Skip a device test of an entry for an example's kernel (norm backward,
-    gather_gemv) elsewhere than on the GPU its table is for: an entry takes
-    the file of its GPU's own compute capability, so another one of the
-    family (SM103) has no table. The GPU is the current one, which holds the
-    tensors that the tests make."""
-    if (
-        not is_cuda()
-        or get_hardware_info(
-            torch.device("cuda", torch.cuda.current_device())
-        ).compute_capability
-        != "sm100"
-    ):
-        test.skipTest(
-            "The entries for examples' kernels are pretuned for NVIDIA SM100 alone."
-        )
+def _require_table_gpu(test: unittest.TestCase, *supported: str) -> str:
+    """Select device tests independently of the table lookup under test."""
+    if not is_cuda():
+        test.skipTest("The entries for examples' kernels need a CUDA GPU.")
+    compute = get_hardware_info(
+        torch.device("cuda", torch.cuda.current_device())
+    ).compute_capability
+    if compute not in supported:
+        test.skipTest(f"This table is tested on {' or '.join(supported)}.")
+    return compute
 
 
 def _skip_unless_tcgen05(test: unittest.TestCase) -> None:
@@ -403,10 +397,13 @@ def _gather_gemv_arguments(
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
-def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> None:
+@pytest.mark.parametrize("compute", ["sm100", "sm103"])
+def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input(
+    compute: str,
+) -> None:
     name = "gather_gemv_cute"
     module = _import_pretuned_kernel_module(name)
-    heuristic = _import_pretuned_heuristic(name)
+    heuristic = _import_pretuned_heuristic(name, compute)
     runner = _import_pretuned_runner()
     kernel = module.gather_gemv_cute
     # One definition: the example's function, for the CuTe backend, under the
@@ -416,7 +413,7 @@ def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> No
     assert kernel.cute_structural_policy == module._example_kernel.SEARCH_POLICY
     assert kernel.settings.static_shapes is True
     assert name in runner.KERNELS
-    assert runner._supported_hardware(name) == {"b200"}
+    assert runner._supported_hardware(name) == {"b200", "gb300"}
     # A config for each of the benchmark's inputs, which main() sweeps.
     keys = heuristic._KEYS_gather_gemv_cute
     configs = heuristic._CONFIGS_gather_gemv_cute
@@ -465,8 +462,23 @@ def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> No
     assert shifted.shape == x.shape and shifted.is_contiguous()
     assert x.data_ptr() % 16 == 0 and shifted.data_ptr() % 16 == 2
     assert select(w, idx, shifted) is None
-    # The baseline on the Triton backend has a config for each input too.
+    # The baseline on the Triton backend has a config for each input too,
+    # on each of the two GPUs.
     assert list(module._TRITON_CONFIGS) == keys
+    assert list(module._TRITON_CONFIGS_GB300) == keys
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_gather_gemv_cute_triton_configs_follow_the_gpu() -> None:
+    """The Triton baseline takes the GB300 table on an sm103 GPU and the
+    B200 table elsewhere: with the wrong table it would still compute the
+    right result, timed at another GPU's configs."""
+    module = _import_pretuned_kernel_module("gather_gemv_cute")
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        assert module._triton_configs() is module._TRITON_CONFIGS_GB300
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert module._triton_configs() is module._TRITON_CONFIGS
 
 
 _INT4_INT8_ENTRIES = {"int4_int8_gemm_cute": False, "int4_int8_gate_up_cute": True}
@@ -826,6 +838,7 @@ def test_backward_call_clears_the_leaves_gradients_in_the_call() -> None:
     assert len(forwards) == 1
 
 
+@pytest.mark.cpu_only
 def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -835,6 +848,7 @@ def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
     for suffix in (
         "cuda_sm90",
         "cuda_sm100",
+        "cuda_sm103",
         "cuda_sm121",
         "rocm_gfx950",
         "rocm_gfx942",
@@ -845,14 +859,15 @@ def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
     # those features, so it does not count as pretuned for the arch.
     (tmp_path / "_helion_aot_softmax_rocm_gfx90a:sramecc+:xnack-.py").touch()
     # A sibling kernel sharing the name as a prefix keeps its own heuristics.
-    (tmp_path / "_helion_aot_softmax_bf16_cuda_sm103.py").touch()
+    (tmp_path / "_helion_aot_softmax_bf16_cuda_sm89.py").touch()
     (tmp_path / "_helion_aot_softmax_bf16_rocm_gfx90a.py").touch()
     # Structural-policy files are not plain heuristics.
-    for policy in ("cuda_sm103", "rocm_gfx1100", "rocm_gfx1100:xnack-"):
+    for policy in ("cuda_sm89", "rocm_gfx1100", "rocm_gfx1100:xnack-"):
         (tmp_path / f"_helion_aot_softmax_{policy}__policy_abc.py").touch()
     assert runner._supported_hardware("softmax") == {
         "h100",
         "b200",
+        "gb300",
         "sm121",
         "mi350x",
         "gfx942",
@@ -2301,7 +2316,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_norm_bwd_cute(self) -> None:
         """The norm backward entries run their examples' kernels with the
         configs of their tables: an input of the table does not search."""
-        _skip_unless_sm100(self)
+        _require_table_gpu(self, "sm100")
         for name in ("layer_norm_bwd_cute", "rms_norm_bwd_cute"):
             with self.subTest(name=name):
                 module = _import_pretuned_kernel_module(name)
@@ -2324,11 +2339,11 @@ class TestPretunedCuteCodegen(TestCase):
         """Every config of the norm backward tables compiles and computes the
         gradients of its input (``main()`` times the configs without checking
         them): the inputs after the smallest, which test_norm_bwd_cute runs."""
-        _skip_unless_sm100(self)
+        compute = _require_table_gpu(self, "sm100")
         for name in ("layer_norm_bwd_cute", "rms_norm_bwd_cute"):
             module = _import_pretuned_kernel_module(name)
             kernel = getattr(module, name)
-            heuristic = _import_pretuned_heuristic(name)
+            heuristic = _import_pretuned_heuristic(name, compute)
             table = dict(
                 zip(
                     getattr(heuristic, f"_KEYS_{name}"),
@@ -2361,7 +2376,7 @@ class TestPretunedCuteCodegen(TestCase):
         transposed ``x``, which the heuristic's key leaves out, and data that
         starts off a 16-byte boundary, which the key takes and the backend
         declines the table's config for (when this test was written)."""
-        _skip_unless_sm100(self)
+        _require_table_gpu(self, "sm100")
         name = "rms_norm_bwd_cute"
         module = _import_pretuned_kernel_module(name)
         # An entry of the test's own, so that its bindings are not the
@@ -2410,10 +2425,10 @@ class TestPretunedCuteCodegen(TestCase):
     def test_gather_gemv_cute(self) -> None:
         """The gather_gemv entry runs its example's kernel with the config of
         its table: an input of the table does not search."""
-        _skip_unless_sm100(self)
+        compute = _require_table_gpu(self, "sm100", "sm103")
         name = "gather_gemv_cute"
         module = _import_pretuned_kernel_module(name)
-        heuristic = _import_pretuned_heuristic(name)
+        heuristic = _import_pretuned_heuristic(name, compute)
         kernel = module.gather_gemv_cute
         kernel.reset()
         searched = AssertionError("an input of the table searched")
@@ -2435,10 +2450,10 @@ class TestPretunedCuteCodegen(TestCase):
         zeros): the inputs after the smallest, which test_gather_gemv_cute
         runs.  The largest takes 2 GiB of weights and as much again for the
         reference of one gathered matrix."""
-        _skip_unless_sm100(self)
+        compute = _require_table_gpu(self, "sm100", "sm103")
         name = "gather_gemv_cute"
         module = _import_pretuned_kernel_module(name)
-        heuristic = _import_pretuned_heuristic(name)
+        heuristic = _import_pretuned_heuristic(name, compute)
         kernel = module.gather_gemv_cute
         table = dict(
             zip(
@@ -2471,7 +2486,7 @@ class TestPretunedCuteCodegen(TestCase):
         """The baseline of the gather_gemv entry on the Triton backend, which
         only ``main()`` runs, compiles with each of its checked-in configs and
         computes the result of its input."""
-        _skip_unless_sm100(self)
+        _require_table_gpu(self, "sm100", "sm103")
         module = _import_pretuned_kernel_module("gather_gemv_cute")
         for size in module.SHAPES:
             with self.subTest(size=size):
@@ -2480,7 +2495,7 @@ class TestPretunedCuteCodegen(TestCase):
                 module._assert_close(baseline(*args), expected)
                 (bound,) = baseline._bound_kernels.values()
                 self.assertEqual(
-                    bound._config, helion.Config(**module._TRITON_CONFIGS[size])
+                    bound._config, helion.Config(**module._triton_configs()[size])
                 )
 
     def test_b200_kernels_are_registered(self) -> None:
