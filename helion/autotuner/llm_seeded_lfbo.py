@@ -597,6 +597,15 @@ class LLMSeededSearch(BaseSearch):
         ]
         self.best_perf_so_far = min(candidate_best) if candidate_best else math.inf
 
+    @property
+    def ranks_by_graph_replays(self) -> bool:
+        # (its second stage's timer, which read the seed stage's config again
+        # when stage 2 timed it, ``_finalize_stage_metrics``; where stage 2
+        # left it untimed, the hybrid compares the two stages' configs on
+        # its own provider's events, ``_select_between_stages``)
+        breakdown = self.hybrid_stage_breakdown
+        return breakdown is not None and breakdown["second_stage_replayed"] is True
+
     def _autotune(self) -> Config:
         """Run the optional LLM seed stage, then the configured second stage."""
         self.log(

@@ -20,6 +20,7 @@ from .benchmark_prelude import time_sequence_cycles
 from .benchmark_worker import PHASE_COMPILED
 from .benchmark_worker import PhasedJob
 from .benchmarking import KernelTraceUnreadable
+from .benchmarking import ReplayTimerArgs
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import central_mean
 from .benchmarking import check_prelude_regime
@@ -119,6 +120,16 @@ class BenchmarkJob(PhasedJob):
     # and the prelude's work, or ``cycle``, back-to-back cycles of the work
     # and the candidate (``benchmark_prelude.time_sequence_cycles``).
     prelude_regime: str = "flush"
+    # Read the window from batched graph replays that hold this much kernel
+    # time each (``do_bench``'s ``default_cudagraph`` and ``replay_batch_us``):
+    # the windows of a search that settled on them in the worker
+    # (``PopulationBasedSearch._settle_on_graph_replays``). None keeps the
+    # timer of the other fields. With ``replay_batch_only`` a window that no
+    # such batch reads returns ``inf`` (``do_bench``'s ``replay_batch_only``),
+    # which the parent takes as no reading; without it (a candidate's first
+    # reading) such a window is read with CUDA events.
+    replay_batch_us: float | None = None
+    replay_batch_only: bool = False
 
     def _check_prelude_mode(self) -> None:
         """A prelude needs a timer that flushes before every call and can
@@ -129,6 +140,32 @@ class BenchmarkJob(PhasedJob):
                 "trace timer"
             )
         check_prelude_regime(_resolve_l2_flush_mode(self.l2_flush_mode))
+
+    def _check_replay_mode(self) -> None:
+        """Graph-replay windows (``replay_batch_us``) are ``do_bench``'s, on
+        one input bank, without a prelude (a replay would run the candidate
+        on the arguments of its capture) and without the trace."""
+        if (
+            self.use_wall_clock
+            or self.input_banks > 1
+            or self.prelude_path is not None
+            or self.trace_kernel_durations
+        ):
+            raise ValueError(
+                "graph-replay windows (replay_batch_us) need one input bank, "
+                "no prelude, the CUDA event timer and no trace"
+            )
+
+    def _replay_kwargs(self) -> ReplayTimerArgs:
+        """What ``do_bench`` takes to read this job's window from batched
+        graph replays (``replay_batch_us``); nothing otherwise."""
+        if self.replay_batch_us is None:
+            return {}
+        return {
+            "default_cudagraph": True,
+            "replay_batch_us": self.replay_batch_us,
+            "replay_batch_only": self.replay_batch_only,
+        }
 
     def _warm_prelude(self, device: torch.device | None) -> LoadedPrelude:
         """The job's prelude, loaded (once per process) and run once on the
@@ -153,6 +190,8 @@ class BenchmarkJob(PhasedJob):
         return prelude
 
     def __call__(self, report_phase: Callable[[str], None] | None = None) -> float:
+        if self.replay_batch_us is not None:
+            self._check_replay_mode()
         # Subprocess inherits parent stderr; capture so Triton runtime
         # diagnostics don't leak to the user's terminal.
         check_input_bank_mode(
@@ -307,6 +346,8 @@ class BenchmarkJob(PhasedJob):
                             # (named only behind a prelude: a job without
                             # one calls the timer as it always did)
                             **({} if prelude is None else {"prelude": prelude}),
+                            # (likewise named only for graph replays)
+                            **self._replay_kwargs(),
                         )
                 return cast("float", result) / self.input_banks
             finally:

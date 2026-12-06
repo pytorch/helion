@@ -387,6 +387,7 @@ def test_best_of_k_rebench_and_aot_measure_time_inside_the_block() -> None:
         return SimpleNamespace(
             settings=Settings(autotune_l2_flush_sweep=sweep),
             _prepare=lambda: None,
+            _restore_caller_random_state=lambda: None,
             benchmark_provider=SimpleNamespace(
                 setup=lambda: None, cleanup=lambda: None
             ),
@@ -396,7 +397,10 @@ def test_best_of_k_rebench_and_aot_measure_time_inside_the_block() -> None:
         )
 
     for sweep in (True, False):
-        cache = SimpleNamespace(_autotuner_factory=functools.partial(autotuner, sweep))
+        cache = SimpleNamespace(
+            _autotuner_factory=functools.partial(autotuner, sweep),
+            _best_of_k_trials_read_replays=False,
+        )
         assert AutotuneCacheBase._run_rebench_round(cache, []) == []  # pyrefly: ignore[bad-argument-type]
         aot = SimpleNamespace(
             autotuner=autotuner(sweep),
