@@ -2881,6 +2881,57 @@ class TestNativeKernel(TestCase):
         self.assertEqual(options, {"maxnreg": 128, "num_warps": 4})
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gathered_rows(
+    x: torch.Tensor, g: torch.Tensor, ids: torch.Tensor, written: hl.constexpr
+) -> torch.Tensor:
+    """The second root's loop pipelines ``ids`` and ``g`` (read-only), and
+    with ``written`` also ``mid`` (the first root's); ``mid[tile_t, cols]``
+    takes a loaded index, so it stays a plain load, which waits for the
+    first root."""
+    rows, hidden = x.size()
+    mid = torch.empty([rows, hidden], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_t, tile_n in hl.tile([rows, hidden], block_size=[1, None]):
+        mid[tile_t, tile_n] = x[tile_t, tile_n].to(torch.float32) * 2.0
+    for tile_t in hl.tile(rows, block_size=1):
+        acc = hl.zeros([tile_t, 64], dtype=torch.float32)
+        for tile_k in hl.tile(hidden, block_size=64):
+            cols = ids[tile_k]
+            term = mid[tile_t, cols] * g[None, tile_k].to(torch.float32)
+            if written:
+                term = term + mid[tile_t, tile_k]
+            acc = acc + term
+        out[tile_t, :64] = acc.to(x.dtype)
+    return out
+
+
+class TestReadOnlyPrologues(TestCase):
+    @skipIfRefEager("checks generated code")
+    def test_read_only_rings_fill_before_the_wait(self) -> None:
+        """A pipeline whose rings all hold read-only memory issues its prologue
+        before the compiler wait the loop needs (``_hoist_read_only``); one
+        with a ring of memory the kernel writes keeps it after the wait."""
+        x = torch.empty([8, 512], dtype=torch.bfloat16)
+        g = torch.empty([512], dtype=torch.bfloat16)
+        ids = torch.zeros([512], dtype=torch.int32)
+        config = helion.Config(
+            block_sizes=[128],
+            num_warps=4,
+            num_stages=2,
+            cross_loop_pipeline="static",
+            pid_type="persistent_blocked",
+            range_num_stages=[0, 0, 2],
+        )
+        for written in (False, True):
+            with gluon_cpu_codegen():
+                code = _gathered_rows.bind((x, g, ids, written)).to_triton_code(config)
+            root = code[code.index("def tile_dependency_root_1(") :]
+            wait = root.index("while tile_dependency_")
+            fill = root.index("_helion_gluon.pipe_alloc(ids")
+            self.assertEqual(fill > wait, written, code)
+
+
 class TestBodyPipeline(TestCase):
     @skipIfRefEager("checks generated code")
     def test_range_num_stages_beside_tensor_descriptors(self) -> None:

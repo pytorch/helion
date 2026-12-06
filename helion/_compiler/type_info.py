@@ -1847,6 +1847,7 @@ class _PeerViewCapture(TorchDispatchMode):
                 and _offset_expr(local) in (0, _offset_expr(owners[0]))
                 and local.is_contiguous()
             )
+            HostFunction.current().compiler_state.symmetric_locals.add(storage)
             if mapped:
                 HostFunction.current().compiler_state.symmetric_bases[storage] = (
                     _offset_expr(owners[0])
