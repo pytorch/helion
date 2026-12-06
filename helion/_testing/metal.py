@@ -230,6 +230,34 @@ attention_q_before_loop_fast = helion.kernel(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def attention_dot_acc(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """An unnormalized online softmax over tiles of batches and rows: the
+    running max of the float32 product of bf16 Q and K rescales ``acc``, and
+    an ``hl.dot`` adds P, rounded to V's dtype, times V into it."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(
+                q[tile_b, tile_m, :], kt.transpose(1, 2), out_dtype=torch.float32
+            )
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            acc = acc * torch.exp(m_i - m_ij)[:, :, None]
+            p = torch.exp(qk - m_ij[:, :, None])
+            acc = hl.dot(p.to(v.dtype), v[tile_b, tile_n, :], acc=acc)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def int_row_sums(x: torch.Tensor, y: torch.Tensor, offset: int) -> torch.Tensor:
     """The row sums of ``(acc - offset)`` in float32, ``acc`` an int8
     matmul's int32 accumulator: a line reduction whose terms are integer
