@@ -45,6 +45,9 @@ from .block_scaled_window_program import valid_window_program
 from .block_scaled_window_runtime import store_gate_window
 from .device.ptx import l2_policy_evict_first
 from .device.ptx import l2_policy_evict_last
+from .device.sync import fence_release_shared_cluster
+from .device.sync import mbar_arrive_relaxed_cluster
+from .device.sync import mbar_wait_shared_cluster
 
 if TYPE_CHECKING:
     from ._mlir_compat import ir
@@ -695,13 +698,19 @@ def _transform_stage(
 
 @cute.jit
 def _fold_changed_pairs(
-    changed: cutlass.Uint64, stage: cutlass.Int32, pairs: tuple
+    changed: cutlass.Uint64,
+    stage: cutlass.Int32,
+    pairs: tuple,
+    cluster: bool = False,
 ) -> None:
     """Fold a warp's scale pairs of a stage (``_direct_scale_fold``) when any
     of its lanes holds one that ``changed``: the lanes vote, so a warp whose
     pairs need nothing takes one branch, and one that folds is whole again
     (``sync_warp``) before ``_commit_direct_stage`` signals for all of it.
-    ``pairs`` is this thread's ``(side, pair index, stored, masked)``."""
+    ``pairs`` is this thread's ``(side, pair index, stored, masked)``.
+    On a CTA pair (``cluster=True``), ``_commit_direct_stage`` follows the
+    warp sync with a cluster-scope release fence covering both proxies, so
+    this branch omits the redundant CTA-only async-proxy fence."""
     if cute.arch.vote_any_sync(changed != cutlass.Uint64(0)):
         for i in cutlass.range_constexpr(len(pairs)):
             side, index, stored, masked = pairs[i]
@@ -719,8 +728,9 @@ def _fold_changed_pairs(
                 side.half,
                 side.rows,
             )
-        # The MMA reads these stores through the async proxy.
-        cute.arch.fence_view_async_shared()
+        if cutlass.const_expr(not cluster):
+            # The MMA reads these stores through the async proxy.
+            cute.arch.fence_view_async_shared()
         cute.arch.sync_warp()
 
 
@@ -732,12 +742,26 @@ def _commit_direct_stage(
 ) -> None:
     """``ab_pipe.producer_commit`` of a whole warp from its first lane: one
     arrival that counts for the 32, where each lane's own arrival is an
-    atomic update of the leader's barrier (512 a stage for a pair)."""
+    atomic update of the leader's barrier (512 a stage for a pair).
+
+    On a CTA pair (``ab_pipe.producer_mask is not None``), the leader's 2-CTA
+    MMA reads both CTAs' shared memory: the arriving lane releases this CTA's
+    shared memory at cluster scope (covering both the local TMA stage acquired
+    through ``raw_pipe`` and any folded stores synchronized by
+    ``_fold_changed_pairs``'s ``sync_warp``) and makes a relaxed cluster
+    arrival of count 32 (``device.sync``, "cluster-scope handoff of shared
+    memory")."""
     if ttid % 32 == 0:
         full = cast("Any", ab_pipe.sync_object_full)
-        cute.arch.mbarrier_arrive(
-            full.get_barrier(ab_state.index), ab_pipe.producer_mask, 32
-        )
+        if cutlass.const_expr(ab_pipe.producer_mask is not None):
+            fence_release_shared_cluster()
+            mbar_arrive_relaxed_cluster(
+                full.get_barrier(ab_state.index), ab_pipe.producer_mask, 32
+            )
+        else:
+            cute.arch.mbarrier_arrive(
+                full.get_barrier(ab_state.index), ab_pipe.producer_mask, 32
+            )
 
 
 def _fold_direct_stage(
@@ -763,9 +787,10 @@ def _fold_direct_stage(
     - no wait for the K-major stage: TMA loaded this stage in place only
       after the MMA released it (the producer's ``ab_pipe.producer_acquire``
       of the same stage and phase), so it is free once the raw stage is full;
-    - one comparison for all pairs of a warp, and no fence unless the warp
-      stored (``_fold_changed_pairs``): the MMA reads what TMA wrote;
-    - one arrival per warp (``_commit_direct_stage``).
+    - one comparison for all pairs of a warp, and on one CTA no fence unless
+      the warp stored (``_fold_changed_pairs``): the MMA reads what TMA wrote;
+    - one arrival per warp (``_commit_direct_stage``), with a cluster-scope
+      release and relaxed cluster arrival on a CTA pair.
     """
     assert not (sides[0].transpose or sides[1].transpose) and threads % 32 == 0
     raw_full = cast("Any", raw_pipe.sync_object_full).get_barrier(raw_state.index)
@@ -791,7 +816,7 @@ def _fold_direct_stage(
             # differs from zero, and folds only signs it then finds.
             changed = changed | (stored ^ (masked & cutlass.Uint64(0x7F7F7F7F7F7F7F7F)))
             pairs.append((side, index, stored, masked))
-    _fold_changed_pairs(changed, stage, tuple(pairs))
+    _fold_changed_pairs(changed, stage, tuple(pairs), ab_pipe.producer_mask is not None)
     _commit_direct_stage(ttid, ab_pipe, ab_state)
     raw_pipe.consumer_release(raw_state)
     raw_state.advance()
@@ -2773,13 +2798,26 @@ class Sm100BlockScaledGemm:
             raw_sa_shared, raw_sb_shared = None, None
             raw_sa_words, raw_sb_words = None, None
             raw_sf_full, raw_sf_pipe = None, None
+        # On a CTA pair the scale warp of each CTA publishes its stage's
+        # scales to the leader, whose 2-CTA tcgen05.cp reads both CTAs'
+        # shared memory: a cluster-scope release and arrival per lane, which
+        # the leader's MMA warp acquires at cluster scope (``device.sync``,
+        # "cluster-scope handoff of shared memory").  The pipelines' own
+        # arrival and waits are CTA-scoped and do not order the peer's
+        # stores for the leader:
+        #     fence_release_shared_cluster()  # replaces fence_view_async_shared
+        #     mbar_arrive_relaxed_cluster(full[stage], sf_leader)
+        #     ...
+        #     mbar_wait_shared_cluster(full[stage], phase)  # leader MMA warp
+        # (``full[stage]``: the pipeline's ``producer_get_barrier(state)``).
+        sf_leader = None
+        if cutlass.const_expr(self.fused_scales and self.cluster_m == 2):
+            sf_leader = pipeline.PipelineAsyncUmma._compute_leading_cta_rank(
+                self.cluster_m
+            )
         if cutlass.const_expr(self.fused_scales):
             if cutlass.const_expr(self.sf_inplace):
-                sf_target = None
-                if cutlass.const_expr(self.cluster_m == 2):
-                    sf_target = pipeline.PipelineAsyncUmma._compute_leading_cta_rank(
-                        self.cluster_m
-                    )
+                sf_target = sf_leader
                 sf_pipe = pipeline.PipelineAsyncUmma(
                     ab_pipe.sync_object_full.recast_to_new_op_type(
                         pipeline.PipelineOp.AsyncThread
@@ -3342,12 +3380,31 @@ class Sm100BlockScaledGemm:
                     )
                     mma.set(tcgen05.Field.ACCUMULATE, False)
                     for _ki in cutlass.range(k_count, unroll=1):
-                        ab_pipe.consumer_wait(state)
+                        if cutlass.const_expr(
+                            self.paired_direct
+                            or (
+                                self.fused_scales
+                                and self.sf_inplace
+                                and sf_leader is not None
+                            )
+                        ):
+                            # The peer CTA's transform or scale warps arrive on
+                            # ``ab_pipe``'s full barrier at cluster scope.
+                            mbar_wait_shared_cluster(
+                                ab_pipe.producer_get_barrier(state), state.phase
+                            )
+                        else:
+                            ab_pipe.consumer_wait(state)
                         if cutlass.const_expr(
                             self.fused_scales and not self.sf_inplace
                         ):
                             assert sf_pipe is not None
-                            sf_pipe.consumer_wait(state)
+                            if cutlass.const_expr(sf_leader is not None):
+                                mbar_wait_shared_cluster(
+                                    sf_pipe.producer_get_barrier(state), state.phase
+                                )
+                            else:
+                                sf_pipe.consumer_wait(state)
                         _scale_copy(sa, tsa, state.index, self.group)
                         _scale_copy(sb, tsb, state.index, self.group)
                         for kk in cutlass.range_constexpr(self.bk // self.mma_k):
@@ -3524,11 +3581,19 @@ class Sm100BlockScaledGemm:
                                             + lane * 4
                                             + segment
                                         ] = value
-                        cute.arch.fence_view_async_shared()
+                        if cutlass.const_expr(sf_leader is not None):
+                            fence_release_shared_cluster()
+                        else:
+                            cute.arch.fence_view_async_shared()
                         if cutlass.const_expr(self.sf_tma and not self.sf_inplace):
                             assert raw_sf_pipe is not None and raw_state is not None
                             raw_sf_pipe.consumer_release(raw_state)
-                        sf_pipe.producer_commit(state)
+                        if cutlass.const_expr(sf_leader is not None):
+                            mbar_arrive_relaxed_cluster(
+                                sf_pipe.producer_get_barrier(state), sf_leader
+                            )
+                        else:
+                            sf_pipe.producer_commit(state)
                         state.advance()
                         if cutlass.const_expr(self.sf_tma):
                             assert raw_state is not None
