@@ -32,7 +32,7 @@ The pass moves such a load in front of its loop.  A statement moves when
   conversion or math call, and it is provably an integer or a boolean
   (``_integral``), as is every arithmetic operation in it (``_rounds``), an
   integer conversion's operand included, with the names it reads typed by
-  their assignments (``_integral_names``),
+  their assignments (``integral_bound_names``),
 * no name ``value`` reads is written in the loop (a store into an element
   of a register, or a staging append, writes the register's name), except
   by a statement that moved before it (a load addressed by another moved
@@ -136,6 +136,7 @@ from typing import TYPE_CHECKING
 from typing import TypeGuard
 
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ..ast_read_writes import binding_targets
 from ._ast_pass_utils import _FOLD_DOT_HELPER
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
@@ -163,6 +164,7 @@ from .scalar_integer import _INTEGER_OPERATORS
 from .scalar_integer import _integer_expression
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterator
     from collections.abc import Mapping
@@ -241,9 +243,16 @@ class _Context:
         return {resolve_alias(name, self.rename_groups) for name in names}
 
     def integral_names(self) -> set[str]:
-        """``_integral_names`` of the kernel body, computed on first use."""
+        """``integral_bound_names`` of the kernel body, computed on first use."""
         if self._integral_names is None:
-            self._integral_names = _integral_names(self)
+            self._integral_names = integral_bound_names(
+                [*self.body, *self.moved],
+                integer_names=self.integer_names,
+                noninteger_names=self.float_names,
+                integer_tensors=self.integer_tensors,
+                rename_groups=self.rename_groups,
+                integer_tables=self.integer_tables,
+            )
         return self._integral_names
 
     def trace_lists(self) -> set[str]:
@@ -260,17 +269,30 @@ class _Context:
         self._trace_lists = None
 
 
-def _integral_names(ctx: _Context) -> set[str]:
+def integral_bound_names(
+    body: list[ast.stmt],
+    *,
+    integer_names: Collection[str],
+    noninteger_names: Collection[str],
+    integer_tensors: set[str],
+    rename_groups: Mapping[str, str],
+    integer_tables: Collection[str] = (),
+    integer_value: Callable[[ast.expr, set[str], set[str]], bool] | None = None,
+    nodes: Collection[ast.AST] | None = None,
+) -> set[str]:
     """The names that hold an integer or a boolean wherever the kernel reads
     them: the constexprs and integer parameters (``integer_names``) it does
     not assign, and each name whose every assignment in the body, its rename
     group's included, is integral or a loop over a ``range``.  A name bound
     any other way (a tuple target, a loop over anything else) or sharing a
-    rename group with a float parameter is not."""
-    module = ast.Module(body=[*ctx.body, *ctx.moved], type_ignores=[])
+    rename group with a float parameter is not. With ``nodes``, inspect only
+    those bindings, which lets callers analyze one Python scope."""
+    is_integer = _integral if integer_value is None else integer_value
+    module = ast.Module(body=body, type_ignores=[])
     values: dict[str, list[ast.expr]] = {}
     bound: set[int] = set()
-    for node in ast.walk(module):
+    untyped = {resolve_alias(name, rename_groups) for name in noninteger_names}
+    for node in ast.walk(module) if nodes is None else nodes:
         target: ast.expr | None = None
         value: ast.expr | None = None
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
@@ -278,7 +300,7 @@ def _integral_names(ctx: _Context) -> set[str]:
             if (
                 isinstance(value, ast.Subscript)
                 and isinstance(value.value, ast.Name)
-                and value.value.id in ctx.integer_tables
+                and value.value.id in integer_tables
             ):
                 # A read of a table of integers (``doc = doc_lanes[lane]``).
                 value = ast.Constant(0)
@@ -297,20 +319,22 @@ def _integral_names(ctx: _Context) -> set[str]:
             target, value = node.target, ast.Constant(0)
         if isinstance(target, ast.Name) and value is not None:
             bound.add(id(target))
-            group = resolve_alias(target.id, ctx.rename_groups)
+            group = resolve_alias(target.id, rename_groups)
             values.setdefault(group, []).append(value)
+        for leaf in binding_targets(node):
+            if isinstance(leaf, ast.Name) and (leaf is not target or value is None):
+                untyped.add(resolve_alias(leaf.id, rename_groups))
     members: dict[str, set[str]] = {}
-    untyped = ctx.canonical(set(ctx.float_names))
-    for node in ast.walk(module):
+    for node in ast.walk(module) if nodes is None else nodes:
         if isinstance(node, ast.Name):
-            group = resolve_alias(node.id, ctx.rename_groups)
+            group = resolve_alias(node.id, rename_groups)
             members.setdefault(group, set()).add(node.id)
             if isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in bound:
                 untyped.add(group)
     base = {
         name
-        for name in ctx.integer_names
-        if resolve_alias(name, ctx.rename_groups) not in values.keys() | untyped
+        for name in integer_names
+        if resolve_alias(name, rename_groups) not in values.keys() | untyped
     }
     # Assume every candidate integral, then drop the ones an assignment
     # disproves until none does: a loop-carried integer stays integral.
@@ -321,7 +345,7 @@ def _integral_names(ctx: _Context) -> set[str]:
             group
             for group in candidates
             if not all(
-                _integral(value, known, ctx.integer_tensors) for value in values[group]
+                is_integer(value, known, integer_tensors) for value in values[group]
             )
         }
         if not disproved:
