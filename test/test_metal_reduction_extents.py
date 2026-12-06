@@ -21,6 +21,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.metal import render_msl
+from helion._testing.metal import row_sums_and_positives
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -390,19 +391,6 @@ def test_rolled_reduction_under_an_if_rejected() -> None:
         with pytest.raises(exc.BackendUnsupported, match=match):
             bound.to_code(config)
     scalar.to_code(helion.Config(block_sizes=[16], reduction_loops=[None]))
-
-
-@helion.kernel(backend="metal", static_shapes=True)
-def row_sums_and_positives(x: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
-    """Each row's sum over a ':' dim, and the row's positive elements stored
-    under an if on each element of that dim."""
-    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(x.size(0)):
-        row = x[tile_m, :]
-        out[tile_m] = row.float().sum(-1)
-        if row > 0:
-            kept[tile_m, :] = row
-    return out
 
 
 def test_lane_fold_beside_a_lane_dependent_if_rejected() -> None:

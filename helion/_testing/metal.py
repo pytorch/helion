@@ -587,6 +587,57 @@ def lane_rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def norm_add_norm(
+    x: torch.Tensor, res: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A decoder layer's norm, residual add and second norm over ``:`` rows:
+    the add written in x's dtype, then its own RMSNorm.  Two reductions over
+    each row, every element of it read by both, so a row wider than its
+    threads rolls into chunks read again per pass, or, under
+    ``metal_lane_walk``, walks in lanes held across both."""
+    r, h = x.size()
+    h_out = torch.empty_like(x)
+    n_out = torch.empty_like(x)
+    for tile_r in hl.tile(r):
+        xf = x[tile_r, :].to(torch.float32)
+        inv1 = torch.rsqrt(torch.sum(xf * xf, -1) / h + 1e-6)
+        n1 = (xf * inv1[:, None] * w1[None, :]).to(x.dtype)
+        hb = (res[tile_r, :].to(torch.float32) + n1.to(torch.float32)).to(x.dtype)
+        h_out[tile_r, :] = hb
+        hf = hb.to(torch.float32)
+        inv2 = torch.rsqrt(torch.sum(hf * hf, -1) / h + 1e-6)
+        n_out[tile_r, :] = (hf * inv2[:, None] * w2[None, :]).to(x.dtype)
+    return h_out, n_out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_and_positives(x: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+    """Each row's sum over a ':' dim, and the row's positive elements stored
+    under an if on each element of that dim: a fold of the row's lanes
+    can't copy the if per lane."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        row = x[tile_m, :]
+        out[tile_m] = row.float().sum(-1)
+        if row > 0:
+            kept[tile_m, :] = row
+    return out
+
+
+def norm_add_norm_reference(
+    x: torch.Tensor, res: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`norm_add_norm` in torch, rounding where it does."""
+    h = x.size(-1)
+    xf = x.float()
+    inv1 = torch.rsqrt((xf * xf).sum(-1, keepdim=True) / h + 1e-6)
+    hb = (res.float() + (xf * inv1 * w1).to(x.dtype).float()).to(x.dtype)
+    hf = hb.float()
+    inv2 = torch.rsqrt((hf * hf).sum(-1, keepdim=True) / h + 1e-6)
+    return hb, (hf * inv2 * w2).to(x.dtype)
+
+
 def no_mpp_lines() -> mock._patch[mock.MagicMock]:
     """A patch under which MPP plans keep row values in the Scalar layout,
     as for ops whose layout keeps none in registers (``metal/mpp_lines.py``):
