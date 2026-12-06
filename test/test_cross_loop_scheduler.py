@@ -747,6 +747,45 @@ def test_a_mixed_radix_needs_a_chain_of_divisors() -> None:
     assert loose.counts[x] == 96
 
 
+def test_counters_of_one_key_space_merge() -> None:
+    """Two counters whose producers arrive on the same keys (one spelled with a
+    size-1 key axis, another event's numbering) are one counter: its consumer
+    waits once, for both obligations.  A counter of other arrivals stays."""
+    producer_root = _domain((10, 4), identity=0)
+    consumer_root = _domain((20, 4), identity=1)
+    pairs = tuple((key, key) for key in range(4))
+    spelled = _domain((0, 4), (1, 1), kind="event", identity=0)
+    plain = _domain((0, 4), kind="event", identity=1)
+    other = _domain((0, 4), kind="event", identity=2)
+
+    def counter(
+        keys: CoordinateDomain,
+        obligation: int,
+        arrivals: tuple[tuple[int, int], ...] = pairs,
+    ) -> ReadinessCounterPlan:
+        return ReadinessCounterPlan(
+            (_producer(0, _point_relation(keys, producer_root, arrivals)),),
+            (
+                _consumer(
+                    1,
+                    _point_relation(consumer_root, keys, pairs),
+                    obligations=frozenset({(obligation, None, None)}),
+                ),
+            ),
+        )
+
+    shifted = tuple((key, (key + 1) % 4) for key in range(4))
+    merged = cross_loop_scheduler._merged_identical_counters(
+        (counter(spelled, 0), counter(plain, 1), counter(other, 2, shifted)),
+        lambda _work: True,
+    )
+    assert len(merged) == 2
+    (consumer,) = merged[0].consumers
+    assert consumer.covered_obligations == {(0, None, None), (1, None, None)}
+    assert merged[0].readiness_key_domain.axis_counts_items == ((0, 4),)
+    assert merged[1].consumers[0].covered_obligations == {(2, None, None)}
+
+
 def test_a_one_key_counter_keeps_its_producer_inline() -> None:
     """The K loop reads every head the merge writes: its wait is one counter of
     all 16 merge tasks. Publishing it is one address, like a root arrival, so
