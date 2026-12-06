@@ -1,7 +1,8 @@
 """Tests of the agent tooling in ``scripts/``: ``gpu_board.py`` (the shared-GPU
 board), ``run_tests.py`` (the lane runner), and ``helion_pytest_nodeids.py``
-(the isolation identity plugin), which mirror CI's test lanes; and of the
-worker count ``test/conftest.py`` gives the pytest runs of those lanes."""
+(the isolation identity plugin), which mirror CI's test lanes; of the worker
+count ``test/conftest.py`` gives the pytest runs of those lanes; and of the
+pull-request change filter in ``.github/workflows/test.yml``."""
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import signal
 import stat
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -1094,6 +1096,306 @@ def test_lane_markers_match_the_ci_workflow():
         == "(not cpu_only or cuda) and not slow and (not foo)"
     )
     assert run_tests.lane_marker("serial", slow=True, user="a or b") == "a or b"
+
+
+def _workflow_step_run(step_id: str) -> str:
+    """Return the dedented ``run: |`` script of step ``step_id`` in test.yml."""
+    lines = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text().splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == f"id: {step_id}":
+            step_indent = len(line) - len(line.lstrip(" "))
+            for j in range(i + 1, len(lines)):
+                if lines[j].strip() and (
+                    len(lines[j]) - len(lines[j].lstrip(" ")) < step_indent
+                ):
+                    break
+                if lines[j].strip() == "run: |":
+                    body: list[str] = []
+                    for body_line in lines[j + 1 :]:
+                        if body_line.strip() and (
+                            len(body_line) - len(body_line.lstrip(" ")) <= step_indent
+                        ):
+                            break
+                        body.append(body_line)
+                    return textwrap.dedent("\n".join(body))
+            break
+    raise AssertionError(f"step id {step_id!r} with a block run script not found")
+
+
+def _run_ci_changes_step(
+    tmp_path: Path,
+    entries: list[dict[str, str]],
+    *,
+    event_name: str = "pull_request",
+    changed_files: int | None = None,
+    api_fails: bool = False,
+) -> tuple[dict[str, str], bool]:
+    """Execute test.yml's ``id: changes`` bash step with a stubbed ``gh``."""
+    script = (
+        _workflow_step_run("changes")
+        .replace("${{ github.event_name }}", event_name)
+        .replace("${{ github.repository }}", "pytorch/helion")
+        .replace("${{ github.event.number }}", "123")
+    )
+    assert "${{" not in script, f"unexpanded GitHub expression in script:\n{script}"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh_bin = bin_dir / "gh"
+    gh_bin.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        ': > "$FAKE_GH_CALLED"\n'
+        'if [ "$#" -ne 5 ] \\\n'
+        '  || [ "$1" != "api" ] \\\n'
+        '  || [ "$2" != "--paginate" ] \\\n'
+        '  || [ "$3" != "repos/pytorch/helion/pulls/123/files" ] \\\n'
+        '  || [ "$4" != "--jq" ] \\\n'
+        "  || [ \"$5\" != '.[] | .filename, (.previous_filename // empty)' ]; then\n"
+        '  echo "unexpected gh args: $*" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+        'if [ "${FAKE_GH_FAIL:-0}" = "1" ]; then\n'
+        "  exit 1\n"
+        "fi\n"
+        'cat "$FAKE_GH_FILES"\n'
+    )
+    gh_bin.chmod(stat.S_IRWXU)
+
+    lines: list[str] = []
+    for item in entries:
+        lines.append(item["filename"])
+        if prev := item.get("previous_filename"):
+            lines.append(prev)
+    files_list = tmp_path / "files.txt"
+    files_list.write_text("".join(f"{line}\n" for line in lines))
+    called_marker = tmp_path / "gh_called"
+    called_marker.unlink(missing_ok=True)
+    output_file = tmp_path / "github_output"
+    output_file.write_text("")
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "GITHUB_OUTPUT": str(output_file),
+        "CHANGED_FILES": str(len(entries) if changed_files is None else changed_files),
+        "FAKE_GH_FILES": str(files_list),
+        "FAKE_GH_CALLED": str(called_marker),
+        "FAKE_GH_FAIL": "1" if api_fails else "0",
+    }
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "unexpected gh args" not in proc.stderr, proc.stderr
+    outputs = dict(
+        line.split("=", 1) for line in output_file.read_text().splitlines() if line
+    )
+    return outputs, called_marker.exists()
+
+
+def _repo_relpaths(*patterns: tuple[Path, str]) -> list[str]:
+    paths: list[str] = []
+    for root, pattern in patterns:
+        for path in sorted(root.glob(pattern)):
+            if (
+                path.is_file()
+                and "__pycache__" not in path.parts
+                and (path.suffix == ".py" or path.suffix.startswith(".expected"))
+            ):
+                paths.append(path.relative_to(REPO_ROOT).as_posix())
+    return paths
+
+
+def test_ci_workflow_b200_skip_matches_real_backend_paths(tmp_path):
+    matrix = json.loads((REPO_ROOT / ".github" / "matrix.json").read_text())["include"]
+    b200_backends = {
+        entry["backend"] for entry in matrix if entry["runner"] == "linux.dgx.b200"
+    }
+    assert b200_backends
+    assert b200_backends.isdisjoint({"metal", "pallas", "flydsl"})
+
+    metal_paths = _repo_relpaths(
+        (REPO_ROOT / "helion" / "_compiler" / "metal", "**/*.py"),
+        (REPO_ROOT / "helion" / "_testing", "metal*.py"),
+        (REPO_ROOT / "test", "test_metal*"),
+    )
+    pallas_paths = [
+        *_repo_relpaths(
+            (REPO_ROOT / "helion" / "_compiler" / "pallas", "**/*.py"),
+            (REPO_ROOT / "helion" / "runtime" / "pallas", "**/*.py"),
+            (REPO_ROOT / "test", "test_pallas*"),
+        ),
+        "helion/_compiler/autotuner_heuristics/pallas.py",
+        "test/test_pretuned_kernels_pallas.py",
+        "test/test_pretuned_pallas_kernels.py",
+    ]
+    flydsl_paths = _repo_relpaths(
+        (REPO_ROOT / "helion" / "_compiler" / "flydsl", "**/*.py"),
+        (REPO_ROOT / "test", "test_flydsl*"),
+    )
+    assert metal_paths and pallas_paths and flydsl_paths
+    for path in pallas_paths:
+        assert (REPO_ROOT / path).is_file(), path
+
+    for group in (metal_paths, pallas_paths, flydsl_paths):
+        outputs, called = _run_ci_changes_step(
+            tmp_path, [{"filename": p} for p in group]
+        )
+        assert called
+        assert outputs == {"run-tests": "true", "skip-b200": "true"}, group
+
+
+def test_ci_workflow_change_filter_edge_cases(tmp_path):
+    skip_all = {"run-tests": "false", "skip-b200": "false"}
+    skip_b200 = {"run-tests": "true", "skip-b200": "true"}
+    run_all = {"run-tests": "true", "skip-b200": "false"}
+
+    cases: list[tuple[str, list[dict[str, str]], dict[str, str]]] = [
+        (
+            "docs-only",
+            [
+                {"filename": "README.md"},
+                {"filename": "docs/index.md"},
+                {"filename": "LICENSE"},
+            ],
+            skip_all,
+        ),
+        ("AGENTS.md-only", [{"filename": "AGENTS.md"}], skip_b200),
+        ("KNOWN_GAPS.md-only", [{"filename": "KNOWN_GAPS.md"}], skip_b200),
+        (
+            "backend_api.md-only",
+            [{"filename": "docs/api/backend_api.md"}],
+            skip_b200,
+        ),
+        (
+            "pallas+tested_docs",
+            [
+                {"filename": "helion/_compiler/pallas/backend.py"},
+                {"filename": "helion/_testing/pallas.py"},
+                {"filename": "helion/_testing/pallas_helpers.py"},
+                {"filename": "KNOWN_GAPS.md"},
+                {"filename": "docs/index.md"},
+            ],
+            skip_b200,
+        ),
+        (
+            "flydsl+testing",
+            [
+                {"filename": "helion/_compiler/flydsl/backend.py"},
+                {"filename": "helion/_testing/flydsl.py"},
+                {"filename": "helion/_testing/flydsl_helpers.py"},
+            ],
+            skip_b200,
+        ),
+        (
+            "combined-non-b200-backends",
+            [
+                {"filename": "helion/_compiler/metal/backend.py"},
+                {"filename": "helion/_compiler/pallas/backend.py"},
+                {"filename": "helion/_compiler/flydsl/backend.py"},
+                {"filename": "KNOWN_GAPS.md"},
+            ],
+            skip_b200,
+        ),
+        (
+            "pallas+core",
+            [
+                {"filename": "helion/_compiler/pallas/backend.py"},
+                {"filename": "helion/_compiler/backend.py"},
+            ],
+            run_all,
+        ),
+        (
+            "flydsl+core",
+            [
+                {"filename": "helion/_compiler/flydsl/backend.py"},
+                {"filename": "helion/runtime/__init__.py"},
+            ],
+            run_all,
+        ),
+        (
+            "rename-core-into-pallas",
+            [
+                {
+                    "filename": "helion/_compiler/pallas/moved.py",
+                    "previous_filename": "helion/_compiler/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        (
+            "rename-core-into-flydsl",
+            [
+                {
+                    "filename": "helion/_compiler/flydsl/moved.py",
+                    "previous_filename": "helion/_compiler/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        (
+            "rename-core-into-docs",
+            [
+                {
+                    "filename": "docs/moved.md",
+                    "previous_filename": "helion/_compiler/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        ("empty-list", [], run_all),
+    ]
+    # Negative paths that must never skip B200 (core, Triton/CuTe, look-alikes).
+    for path in (
+        "helion/_compiler/backend.py",
+        "helion/_compiler/autotuner_heuristics/__init__.py",
+        "helion/_compiler/autotuner_heuristics/triton.py",
+        "helion/_compiler/triton/backend.py",
+        "helion/_compiler/cute/backend.py",
+        "helion/runtime/cute/launcher.py",
+        "helion/_compiler/pallas_shared.py",
+        "helion/runtime/pallas_shared.py",
+        "helion/_testing/pallasfoo.py",
+        "helion/_testing/pallas/helper.py",
+        "test/test_pallasian.py",
+        "test/test_metallic.py",
+        "test/test_flydslx.py",
+        "test/test_pretuned_kernels.py",
+        "test/test_pretuned_kernels_pallas_extra.py",
+        "test/test_compile_capture.py",
+        "test/test_cute_lowerings.py",
+    ):
+        cases.append((f"negative:{path}", [{"filename": path}], run_all))
+
+    for label, entries, expected in cases:
+        outputs, called = _run_ci_changes_step(tmp_path, entries)
+        assert called, label
+        assert outputs == expected, label
+
+    # API error, >= 3000 files, and push events all run every job.
+    outputs, called = _run_ci_changes_step(
+        tmp_path, [{"filename": "helion/_compiler/pallas/backend.py"}], api_fails=True
+    )
+    assert called and outputs == run_all
+
+    outputs, called = _run_ci_changes_step(
+        tmp_path,
+        [{"filename": "helion/_compiler/pallas/backend.py"}],
+        changed_files=3000,
+    )
+    assert not called and outputs == run_all
+
+    outputs, called = _run_ci_changes_step(
+        tmp_path,
+        [{"filename": "README.md"}],
+        event_name="push",
+    )
+    assert not called and outputs == run_all
 
 
 def _marker(argv: list[str]) -> str:
