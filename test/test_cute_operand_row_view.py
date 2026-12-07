@@ -7,8 +7,8 @@ weight where ``f`` is a mixed-radix form of the row index: the operand's
 TensorMap takes a dimension per digit, a tile is one box of it, and no copy
 of the weight in the operand's order exists
 (``tcgen05/operand_row_view.py``).  The tests read the fit and the generated
-source; the device test is in ``test_cute_worklist_program.py``, beside the
-kernels it shares.
+source. A device test also relaunches the generic fallback under different
+callers. The worklist kernel device tests live in ``test_cute_worklist_program.py``.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
 from helion import exc
@@ -40,6 +41,7 @@ from helion._compiler.cute.grouped_prefix_adaptive_n import (
     grouped_prefix_adaptive_n_analysis_eligible,
 )
 from helion._compiler.cute.host_values import CALLER_NOT_KEYED
+from helion._compiler.cute.host_values import refuse_unheld_launches
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.tcgen05 import operand_row_view
 from helion._compiler.cute.tcgen05 import search_plan
@@ -54,6 +56,7 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES,
 )
+from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import cute_epilogue
 from helion._testing import cute_worklist_program as wp
@@ -1274,24 +1277,78 @@ def test_a_placed_view_is_refused_by_the_structural_exporter() -> None:
             export_runtime_guards(bound, operands)
 
 
-def test_a_declined_view_is_held_all_the_same() -> None:
-    """The kind of kernel whose binds the index reach proof holds is read
-    from the operands, which recognize a view before its gate decides. A
-    view that the gate declines (160 columns are no whole tiles of 128)
-    keeps its generic lowering, and its bind is held all the same, so the
-    launch check of a held bind stands in front of it (KNOWN_GAPS.md,
-    ``cute-declined-row-view-bind-is-held``); the same kernel on rows that
-    are no view is not asked about its caller."""
+def test_only_an_admitted_weight_row_view_holds_the_caller() -> None:
+    """A declined view uses an ordinary launch even when a later caller has a tensor subclass."""
     require_cute_codegen()
+
+    def launch(*args: object) -> object:
+        return args[0]
+
+    class Subclass(torch.Tensor):
+        pass
+
     with cute_epilogue.gb300_render_target():
-        declined = wp.plain_view._bind_isolated(wp.operands(n=160))
-        spec = declined.config_spec
-        assert not spec.tcgen05.search_enabled
-        assert spec.default_config().block_sizes == [16, 16, 16]
-        assert cute_env_state(declined.env).unheld_host_value is None
-        no_view = _rows_of._bind_isolated((*wp.operands(n=160), "backwards"))
-        assert not no_view.config_spec.tcgen05.search_enabled
-        assert cute_env_state(no_view.env).unheld_host_value == CALLER_NOT_KEYED
+        small = wp.operands(n=160)
+        a, weights, offsets, out = wp.operands()
+        unaligned = torch.empty(out.numel() + 1, dtype=out.dtype)[1:].view_as(out)
+        for args in (small, (a, weights, offsets, unaligned)):
+            declined = wp.plain_view._bind_isolated(args)
+            assert not declined.config_spec.tcgen05.search_enabled
+            if args is small:
+                assert declined.config_spec.default_config().block_sizes == [16, 16, 16]
+            assert cute_env_state(declined.env).unheld_host_value == CALLER_NOT_KEYED
+            assert refuse_unheld_launches(declined, launch) is launch
+
+        plain = _rows_of._bind_isolated((*small, "backwards"))
+        assert not plain.config_spec.tcgen05.search_enabled
+        assert cute_env_state(plain.env).unheld_host_value == CALLER_NOT_KEYED
+
+        admitted = wp.plain_view._bind_isolated((a, weights, offsets, out))
+        assert admitted.config_spec.tcgen05.search_enabled
+        assert admitted.config_spec.tcgen05.grouped_operand_row_view
+        assert cute_env_state(admitted.env).unheld_host_value is None
+        with pytest.raises(exc.BackendUnsupported):
+            refuse_unheld_launches(admitted, launch)(
+                a.as_subclass(Subclass), weights, offsets, out
+            )
+
+
+@pytest.mark.cuda
+def test_a_declined_weight_row_view_relaunches_under_a_torch_mode() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires a Blackwell datacenter GPU")
+
+    class Forward(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    class Subclass(torch.Tensor):
+        pass
+
+    a, weights, _, out = (tensor.to(DEVICE) for tensor in wp.operands(rows=256, n=160))
+    a.fill_(1)
+    weights.fill_(1)
+    offsets = torch.tensor((0, 3, 8, 13, 16), device=DEVICE)
+    args = (a, weights, offsets, out)
+    bound = wp.plain_view.bind(args)
+    assert not bound.config_spec.tcgen05.search_enabled
+    bound.set_config(bound.config_spec.default_config())
+    compiled = bound._run
+    assert compiled is not None
+    expected = torch.full_like(out, -11)
+    expected[:16] = a.shape[1]
+    for first, mode in (
+        (a, Forward()),
+        (a.as_subclass(Subclass), contextlib.nullcontext()),
+    ):
+        with mode:
+            for launch in (compiled, bound):
+                out.fill_(-11)
+                launch(first, weights, offsets, out)
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 # 2 operands: the worklist's plan asks each for its own layout.
