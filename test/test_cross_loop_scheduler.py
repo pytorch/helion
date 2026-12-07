@@ -855,6 +855,67 @@ def test_last_ordinal_by_source_is_the_enumerated_maximum() -> None:
     assert quotient.last_ordinal_by_source(order.ordinal_by_task) is None
 
 
+def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
+    """Root 1 waits on root 0's barrier before its arrivals on a counter root 2
+    waits on in every task: root 2's own wait on root 0's counter is redundant
+    (dropped, its obligation joining the carrying wait), as are root 0's
+    arrivals on a counter root 1 also arrives on.  Not without the barrier
+    order, nor when the carrying wait skips tasks."""
+    roots = [_domain((10 + root, 4), identity=root) for root in range(3)]
+    keys = _domain((0, 4), kind="event", identity=0)
+    pairs = tuple((key, key) for key in range(4))
+    first, carried = (0, None, None), (1, None, None)
+
+    def counter(
+        producer: int, obligation: DependencyObligation, waits=pairs
+    ) -> ReadinessCounterPlan:
+        return ReadinessCounterPlan(
+            (_producer(producer, _point_relation(keys, roots[producer], pairs)),),
+            (
+                _consumer(
+                    2,
+                    _point_relation(roots[2], keys, waits),
+                    obligations=frozenset({obligation}),
+                ),
+            ),
+        )
+
+    pair_obligations = {(0, 2): frozenset({first}), (1, 2): frozenset({carried})}
+    counters = (counter(0, first), counter(1, carried))
+    (kept,) = cross_loop_scheduler._without_counter_ordered_waits(
+        counters, {(0, 1)}, pair_obligations
+    )
+    assert kept.producers[0].producer_root == 1
+    assert kept.consumers[0].covered_obligations == {first, carried}
+    unordered = cross_loop_scheduler._without_counter_ordered_waits(
+        counters, set(), pair_obligations
+    )
+    assert unordered == counters
+    partial = (counter(0, first), counter(1, carried, pairs[:3]))
+    assert (
+        cross_loop_scheduler._without_counter_ordered_waits(
+            partial, {(0, 1)}, pair_obligations
+        )
+        == partial
+    )
+    # One counter both roots arrive on: root 0's arrivals go.
+    join = dataclasses.replace(
+        counters[1],
+        producers=(counters[0].producers[0], counters[1].producers[0]),
+        consumers=(
+            dataclasses.replace(
+                counters[1].consumers[0],
+                covered_obligations=frozenset({first, carried}),
+            ),
+        ),
+    )
+    (single,) = cross_loop_scheduler._without_counter_ordered_waits(
+        (join,), {(0, 1)}, pair_obligations
+    )
+    assert [producer.producer_root for producer in single.producers] == [1]
+    assert single.consumers == join.consumers
+
+
 def test_a_one_key_counter_keeps_its_producer_inline() -> None:
     """The K loop reads every head the merge writes: its wait is one counter of
     all 16 merge tasks. Publishing it is one address, like a root arrival, so
@@ -1925,22 +1986,11 @@ class TestCrossLoopScheduler(TestCase):
         assert counter is not None
         self.assertEqual(counter.readiness_key_domain.size, 4)
         self.assertEqual(counter.uniform_arrival_count(), 5)
-        plan = _plan(
-            (producer_root, consumer_root),
-            20,
-            counters=(counter,),
-        )
         self.assertEqual(
             cross_loop_scheduler.nested_wait_placement(
                 consumer_root, counter.consumers[0]
             ),
             (22, (0,)),
-        )
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                plan, "static"
-            ),
-            (counter,),
         )
 
         # With the work budget spent, the nested wait's reason says so.
@@ -1967,153 +2017,26 @@ class TestCrossLoopScheduler(TestCase):
         )
         self.assertEqual(skipped, {obligation: "the scheduler's work budget ran out"})
 
-    def test_nested_counter_admission_uses_emitted_wait_count(self) -> None:
-        producer_root = _domain((10, 2, 1), identity=0)
+    def test_nested_wait_counts_clipped_uniform_fanout(self) -> None:
+        # Four nested iterations wait on one key: the count is uniform, and
+        # every iteration waits (no static segment starts).
         consumer_root = _domain((20, 3, 1), identity=1)
         consumer_site = _domain((20, 3, 1), (21, 2, 1), identity=7)
-
-        def counter(*, per_iteration: bool) -> ReadinessCounterPlan:
-            keys = CoordinateDomain.scalar(
-                2 if per_iteration else 1, kind="event", identity=0
-            )
-            key = coordinate_axis_symbol(0)
-            nested = coordinate_axis_symbol(21)
-            producer = _producer(
-                0,
-                CoordinateRelation(
-                    keys,
-                    producer_root,
-                    (
-                        _CoordinateRelationPiece(
-                            ((0, 0, keys.size, 1),),
-                            ((10, 0, 2, 1),)
-                            if not per_iteration
-                            else ((10, key, key + 1, 1),),
-                        ),
-                    ),
-                ),
-            )
-            keys_by_consumer = _full_point_map(
-                consumer_site,
-                keys,
-                nested if per_iteration else sympy.Integer(0),
-            )
-            consumers_by_key = CoordinateRelation(
-                keys,
-                consumer_site,
-                (
-                    _CoordinateRelationPiece(
-                        ((0, 0, keys.size, 1),),
-                        (
-                            (20, 0, 3, 1),
-                            (21, key, key + 1, 1) if per_iteration else (21, 0, 2, 1),
-                        ),
-                    ),
-                ),
-            )
-            consumer = _consumer(
-                1,
-                keys_by_consumer,
-                consumers_by_key=consumers_by_key,
-                site_id=7,
-            )
-            return ReadinessCounterPlan((producer,), (consumer,))
-
-        repeated = counter(per_iteration=True)
-        hoisted = counter(per_iteration=False)
-        repeated_plan = _plan((producer_root, consumer_root), 4, counters=(repeated,))
-        hoisted_plan = _plan((producer_root, consumer_root), 4, counters=(hoisted,))
-
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                repeated_plan, "static"
-            ),
-            (),
+        keys = CoordinateDomain.scalar(1, kind="event", identity=0)
+        consumer = _consumer(
+            1,
+            _point_relation(consumer_site, keys, ((0, 0), (1, 0), (3, 0), (4, 0))),
+            site_id=7,
         )
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                hoisted_plan, "static"
-            ),
-            (hoisted,),
-        )
-
-    def test_nested_counter_admission_counts_clipped_uniform_fanout(self) -> None:
-        producer_root = _domain((10, 2, 1), identity=0)
-        consumer_root = _domain((20, 3, 1), identity=1)
-        consumer_site = _domain((20, 3, 1), (21, 2, 1), identity=7)
-
-        def counter(
-            consumer_pairs: tuple[tuple[int, int], ...],
-            key_count: int,
-            site: CoordinateDomain = consumer_site,
-        ) -> ReadinessCounterPlan:
-            keys = CoordinateDomain.scalar(key_count, kind="event", identity=0)
-            producer_pairs = (
-                ((0, 0), (0, 1))
-                if key_count == 1
-                else tuple((key, key) for key in range(key_count))
-            )
-            keys_by_consumer = _point_relation(site, keys, consumer_pairs)
-            consumer = _consumer(1, keys_by_consumer, site_id=7)
-            return ReadinessCounterPlan(
-                (_producer(0, _point_relation(keys, producer_root, producer_pairs)),),
-                (consumer,),
-            )
-
-        expensive = counter(((0, 0), (1, 0), (3, 0), (4, 0)), 1)
-        useful = counter(((0, 0), (3, 0)), 1)
-        nonuniform = counter(((0, 0), (3, 0), (1, 1)), 2)
-        count = expensive.consumers[0].incidence.count_by_key
+        count = consumer.incidence.count_by_key
         assert count is not None
         self.assertEqual(count.value_bounds(), (4, 4))
         self.assertEqual(
-            cross_loop_scheduler.nested_wait_placement(
-                consumer_root, expensive.consumers[0]
-            ),
+            cross_loop_scheduler.nested_wait_placement(consumer_root, consumer),
             (21, None),
         )
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                _plan((producer_root, consumer_root), 4, counters=(expensive,)),
-                "static",
-            ),
-            (),
-        )
-        for retained in (useful, nonuniform):
-            self.assertEqual(
-                cross_loop_scheduler._without_wave_dominated_nested_counters(
-                    _plan((producer_root, consumer_root), 4, counters=(retained,)),
-                    "static",
-                ),
-                (retained,),
-            )
 
-        large_consumer_root = _domain((20, 6, 1), identity=1)
-        large_consumer_site = _domain((20, 6, 1), (21, 2, 1), identity=7)
-        dynamic_sensitive = counter(
-            tuple((consumer, 0) for consumer in range(6)), 1, large_consumer_site
-        )
-        large_plan = _plan(
-            (producer_root, large_consumer_root),
-            4,
-            counters=(dynamic_sensitive,),
-        )
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                large_plan, "static"
-            ),
-            (),
-        )
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                large_plan, "dynamic"
-            ),
-            (dynamic_sensitive,),
-        )
-
-    def test_nested_counter_admission_derives_missing_consumer_count(self) -> None:
-        producer_root = _domain((10, 2, 1), identity=0)
-        consumer_root = _domain(identity=1)
+    def test_key_major_order_derives_a_missing_consumer_count(self) -> None:
         keys = CoordinateDomain.scalar(1, kind="event", identity=0)
         consumer_site = CoordinateDomain.scalar(6, axis=21, kind="site", identity=7)
         consumers_by_key = CoordinateRelation(
@@ -2133,17 +2056,6 @@ class TestCrossLoopScheduler(TestCase):
         derived = incidence.with_key_major_order().count_by_key
         assert derived is not None
         self.assertEqual(derived.value_bounds(), (4, 4))
-        counter = ReadinessCounterPlan(
-            (_producer(0, _point_relation(keys, producer_root, ((0, 0), (0, 1)))),),
-            (ReadinessConsumer(1, incidence, 0, consumer_site_id=7),),
-        )
-        plan = _plan((producer_root, consumer_root), 4, counters=(counter,))
-        self.assertEqual(
-            cross_loop_scheduler._without_wave_dominated_nested_counters(
-                plan, "static"
-            ),
-            (),
-        )
 
     def test_coarsened_whole_root_event_uses_barrier(self) -> None:
         producer_root = _domain((10, 1, 1), identity=0)

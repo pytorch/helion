@@ -3954,6 +3954,26 @@ def emit_cross_loop_schedule(
             counter_ordered_obligations.setdefault(
                 consumer.consumer_root, set()
             ).update(consumer.covered_obligations)
+    # The producer roots of counters that carry other roots' obligations
+    # (their waits order those roots transitively,
+    # ``_without_counter_ordered_waits``): every arrival they make releases,
+    # after their barrier waits.
+    producer_root_of = {
+        dependency.dependency_id: edge.producer_root
+        for edge in dependency_graph.edges
+        for dependency in edge.access_dependencies
+    }
+    carrying_producers = frozenset(
+        producer.producer_root
+        for plan in all_readiness_counter_plans
+        if any(
+            producer_root_of[obligation[0]]
+            not in {producer.producer_root for producer in plan.producers}
+            for consumer in plan.consumers
+            for obligation in consumer.covered_obligations
+        )
+        for producer in plan.producers
+    )
 
     def barrier_covers(root: int, producer: int) -> tuple[frozenset[int] | None, bool]:
         """The allocations whose reads ``root``'s wait on ``producer``'s barrier
@@ -3995,7 +4015,11 @@ def emit_cross_loop_schedule(
             or (publication and device_function.ring is None)
         ):
             return None, False
-        return covered, publication
+        # A root whose counters carry what this wait orders keeps it in its
+        # publishing partition too.
+        return covered, publication or (
+            root in carrying_producers and device_function.ring is not None
+        )
 
     def root_barrier_wait(
         root: int, producer: int, every_worker: bool
@@ -5547,6 +5571,8 @@ def emit_cross_loop_schedule(
             and not peer_counter_adds
             and root_arrival is None
             and arrives_unreleased(root)
+            # Its counters carry what its barrier waits ordered.
+            and root not in carrying_producers
             else None
         )
         arrivals = _arrival_parts_under(
@@ -5918,7 +5944,9 @@ def emit_cross_loop_schedule(
                 root, plan, readiness_producer, live, first, segment_end
             )
         ]
-        # A skipped task writes nothing, so its arrivals need no release.
+        # A skipped task writes nothing, so its arrivals need no release,
+        # unless a counter of the root carries what the worker's barrier waits
+        # ordered (``carrying_producers``).
         body.extend(
             _emit_arrivals(
                 device_function,
@@ -5929,7 +5957,7 @@ def emit_cross_loop_schedule(
                         plan, readiness_producer, coordinates
                     )
                 ],
-                "relaxed",
+                "release" if root in carrying_producers else "relaxed",
             )
         )
         if scatter_root is not None:
