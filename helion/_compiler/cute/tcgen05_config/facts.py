@@ -953,7 +953,10 @@ def _dense_aligned_n_bounds(
 
 
 def _dense_aligned_n_plan(
-    state: CuteTcgen05Config, config: dict[str, object]
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    partial_output_row_slots: int = 0,
 ) -> DenseAlignedNPlan | None:
     if config.get(TILE_N_KEY, 0) == 0:
         return None
@@ -987,6 +990,7 @@ def _dense_aligned_n_plan(
             if rowvec_facts is None
             else tuple(row.itemsize for row in rowvec_facts.rows)
         ),
+        partial_output_row_slots=partial_output_row_slots,
     )
 
 

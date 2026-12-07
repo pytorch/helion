@@ -1179,9 +1179,11 @@ def partial_output_row_stage_fits(
     here. This judges that arena with those stages (an upper bound:
     ``tcgen05_partial_output_row_stage_smem_bytes``).  Callers keep
     ``pre_acc_wait`` and C-input configs away (their rows stage
-    elsewhere). That arena model prices power-of-two tiles: an aligned-N
-    pair's physical width (priced by ``dense_aligned_n_plan``, up to 2 KB
-    more at 160 columns) with row stages keeps the split store.
+    elsewhere). That arena model prices power-of-two tiles; an aligned-N
+    pair's arena is its own plan's (``dense_aligned_n_plan``, up to 2 KB
+    more at 160 columns), judged with the rows' ``slots`` priced, so the
+    configured AB ring keeps the split store only where the rows do not
+    fit beside it.
     """
     rowvec_facts = state.rowvec_aux_facts
     if (
@@ -1189,7 +1191,17 @@ def partial_output_row_stage_fits(
         and rowvec_facts.rows
         and facts._dense_aligned_n_plan(state, config) is not None
     ):
-        return False
+        # Register (SIMT) loads only: the epilogue-issued ring (``epi_tma``)
+        # prices its rows' one slot in its own plan and copies them at the
+        # top of each tile.
+        if aux_load_mode_knob(config) != TCGEN05_AUX_LOAD_MODE_SIMT:
+            return False
+        # The pair is aligned (the plan above); a ``None`` here means the
+        # rows leave the configured ring no room.
+        plan = facts._dense_aligned_n_plan(
+            state, config, partial_output_row_slots=slots
+        )
+        return plan is not None and ab_stages <= plan.max_ab_stages
     return rowvec_facts is not None and output_edge_tma_store_smem_fits(
         state,
         config,

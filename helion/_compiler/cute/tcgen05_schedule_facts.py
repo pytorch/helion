@@ -377,8 +377,21 @@ def prove_full_tile_schedule_facts(
         or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
         or operands.lhs.matrix_major not in ("row", "col")
         or operands.rhs.matrix_major not in ("row", "col")
-        or operands.lhs.source_to_logical_order is not None
-        or operands.rhs.source_to_logical_order is not None
+        # A 16-bit operand may be read transposed in the kernel (nn.Linear's
+        # ``w[tile_n, tile_k].T``: source order (1, 0), the only permutation
+        # ``_analyze_mma_operand`` admits, and only of a rank-2 operand). Its
+        # logical majors (``matrix_major``) are the facts', as for the
+        # host-transposed view ``w.T``. An FP8 one stays out: its pipeline
+        # SMEM facts (``analyze_pipeline_smem_facts``) refuse a source order,
+        # so it would take the schedules without the one-CTA pipeline's
+        # accounting its twin has.
+        or (
+            (
+                operands.lhs.source_to_logical_order is not None
+                or operands.rhs.source_to_logical_order is not None
+            )
+            and operands.lhs.source_fake.dtype not in (torch.float16, torch.bfloat16)
+        )
         or operands.rhs.rhs_is_grouped
         or any(
             leaf.broadcast_axis

@@ -2938,6 +2938,35 @@ class TestCuteTcgen05AlignedExtendedEpilogue(RefEagerTestDisabled, TestCase):
         )
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
+    def test_a_bias_row_on_an_aligned_pair_over_an_m_edge(self) -> None:
+        # A bias row on the 256x160 pair over an M edge (1000 rows) stores
+        # every tile through TMA, which clips at M, with the row staged one
+        # tile ahead; the edge tiles used to store through predicated SIMT
+        # copies.
+        torch.manual_seed(0)
+        m, k, n = 1000, 512, 5120
+        a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+        bias = torch.randn((n,), device=DEVICE, dtype=torch.bfloat16)
+        out = torch.empty((m, n), device=DEVICE, dtype=torch.bfloat16)
+        bound = bias_mm_into.bind((a, b, bias, out))
+        config = helion.Config(
+            **dense_aligned_n_defaults(),
+            tcgen05_tile_n=160,
+            block_sizes=[256, 256, 64],
+            pid_type="persistent_blocked",
+            tcgen05_ab_stages=5,
+            tcgen05_c_stages=2,
+        )
+        code = bound.to_code(config)
+        self.assertIn("CtaGroup.TWO, (256, 160)", code)
+        self.assertIn("row_lookahead", code)
+        self.assertNotIn("cute.nvgpu.CopyR2GOp()", code)
+        bound.set_config(config)
+        bound(a, b, bias, out)
+        expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
 
 if __name__ == "__main__":
     unittest.main()

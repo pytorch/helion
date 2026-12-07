@@ -1074,6 +1074,72 @@ def _auxiliary_cast_operand(
     return operand, source.dtype, target_dtype
 
 
+def _column_broadcast_operand(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str] | None:
+    """The operand a column broadcast (``v[:, None]``, ``v.unsqueeze(-1)``)
+    makes a column, with its local-value template
+    (``_canonical_aux_load_operand``): an fp32 conversion of a load under
+    the broadcast is the template, as for a 2-D auxiliary load
+    (``b[tile_n].to(torch.float32)[:, None]``). Any other operand comes
+    back unchanged with ``"{aux}"``, so callers check that it is a load."""
+    column = _mask_base_from_broadcast(node, data_axis=0)
+    return None if column is None else _canonical_aux_load_operand(column)
+
+
+def _rank1_column_vector_load(
+    node: torch.fx.Node,
+    *,
+    carrier_tile_shape: tuple[object, ...] | None,
+    carrier_tile_index_nodes: tuple[torch.fx.Node, ...] | None,
+    carrier_global_shape: tuple[object, ...] | None,
+) -> tuple[torch.fx.Node, str] | None:
+    """The load of a per-row column vector written on the device, with its
+    local-value template (``_canonical_aux_load_operand``):
+    ``bias[tile_m][:, None]`` (or ``.unsqueeze(-1)`` / ``.unsqueeze(1)``),
+    or the vector converted to fp32 first,
+    ``bias[tile_m].to(torch.float32)[:, None]``,
+    a rank-1 load over the carrier's leading tile, made a ``[tile_m, 1]``
+    column that broadcasts over N. It is the colvec form
+    (``aux_tensor_load_kind``'s ``("broadcast", 2)``) over a rank-1 tensor:
+    the splice reads one scalar per row through a stride-(1, 0) view of it
+    (``tcgen05/store_epilogue``), as for the host-expanded
+    ``bias.unsqueeze(1).expand(m, n)``. The swap-AB form of a biased GEMM,
+    ``w[tile_n, tile_k] @ x[tile_m, tile_k].T`` with the output's rows on
+    ``tile_n``, adds its bias this way.
+    """
+    operand = _column_broadcast_operand(node)
+    if operand is None:
+        return None
+    load, template = operand
+    if (
+        _unmasked_helion_load_args(load) is None
+        or carrier_tile_shape is None
+        or len(carrier_tile_shape) != 2
+        or carrier_tile_index_nodes is None
+        or len(carrier_tile_index_nodes) != 2
+    ):
+        return None
+    source, subscripts = load.args[0], load.args[1]
+    tensor = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.ndim != 1
+        or tensor.stride() != (1,)
+        or not isinstance(subscripts, (list, tuple))
+        or len(subscripts) != 1
+        or subscripts[0] is not carrier_tile_index_nodes[0]
+    ):
+        return None
+    # The vector covers every output row: a shorter one whose length the
+    # tile divides would pass the tile check and read past its end.
+    if carrier_global_shape is not None and (
+        len(carrier_global_shape) != 2 or tensor.shape[0] != carrier_global_shape[0]
+    ):
+        return None
+    return load, template
+
+
 def _canonical_aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
     """Return the underlying aux load plus its local-value template.
 
@@ -1165,6 +1231,11 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
         return True
     load_node, _ = _aux_load_operand(node)
     if _is_helion_load_node(load_node):
+        return True
+    # a rank-1 column vector (``_rank1_column_vector_load``), so the carrier
+    # walk skips it whichever side of the add it is on
+    column = _column_broadcast_operand(node)
+    if column is not None and _is_helion_load_node(column[0]):
         return True
     if node.op != "call_function" or node.kwargs:
         return False
@@ -2183,6 +2254,17 @@ def _classify_auxiliary_tensor_expr_node(
     if (scalar := _runtime_scalar(node)) is not None:
         return scalar
 
+    colvec = _rank1_column_vector_load(
+        node,
+        carrier_tile_shape=carrier_tile_shape,
+        carrier_tile_index_nodes=carrier_tile_index_nodes,
+        carrier_global_shape=carrier_global_shape,
+    )
+    if colvec is not None:
+        colvec_load, colvec_template = colvec
+        return _AuxiliaryTensorLoadExpr(
+            load_node=colvec_load, broadcast_axis=2, template=colvec_template
+        )
     load_node, aux_template = _aux_load_operand(node)
     kind = aux_tensor_load_kind(
         load_node,
