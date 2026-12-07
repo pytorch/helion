@@ -72,8 +72,9 @@ RING_LOADS = frozenset(["w_uv", "attn", "w_o", "attn_v_chunks"])
 
 
 def splits_for(tokens: int, width: int = mla_out_tp4.TOPK_WIDTH) -> tuple[int, int]:
-    """(picks a split, splits a token): 32 picks for one row, 64 up to 4 rows, 128 past 4."""
-    n = 64 * (1 + tokens // 5) // (1 + 2 // (tokens + 1))
+    """(picks a split, splits a token): 32 picks up to 2 rows, 64 up to 4, 128 past 4 (a
+    row's split tasks within one wave of workers)."""
+    n = 64 * (1 + tokens // 5) // (1 + 4 // (tokens + 2))
     return n, (width + n - 1) // n
 
 
@@ -146,12 +147,15 @@ def glmf_mtp_attn_out_tp4(
     # (Arithmetic on the specialized row count: a branch merges into a symbol.)
     eps = 1e-5
     longer = rows // 5
-    split_n = 64 * (1 + longer) // (1 + 2 // (rows + 1))
+    split_n = 64 * (1 + longer) // (1 + 4 // (rows + 2))  # splits_for
     splits = (top_k + split_n - 1) // split_n
     # P's E4M3 scale: the format's maximum for the longer splits (their smaller
     # probabilities keep more mantissa bits).
     p_scale = 256.0 + 192.0 * longer
     assert att_ws.size(0) == splits
+    # (several rows: the merge's latent columns a task 16 up to 4 rows, 32 past, and
+    # the all-reduce's rows a task 2 past 4: fewer, fuller tasks)
+    several, pairs = min(1, rows - 1), rows // 5
     attn_v_chunks = attn_v.view(rows, o_chunks, o_k)
     remote_partials = torch.ops.symm_mem.get_remote_tensors(
         symmetric_partial, group_name
@@ -181,7 +185,9 @@ def glmf_mtp_attn_out_tp4(
     # 2. merge per (token, 8 latent columns): the splits in split order (64
     # tasks: 32 columns made each task hold all splits x 32 x 16 heads, ~0.9 us
     # slower).
-    for mg_t, mg_c in hl.tile([rows, kv_lora], block_size=[1, 8]):
+    for mg_t, mg_c in hl.tile(
+        [rows, kv_lora], block_size=[1, 8 * (1 + several + 2 * pairs)]
+    ):
         mla_out_tp4.merge_splits(lse_ws, att_ws, attn, mg_t.begin, mg_c)
 
     # 3. value up-projection per (head, 128 value rows).
@@ -209,20 +215,34 @@ def glmf_mtp_attn_out_tp4(
     hl.pdl_launch_dependents()
     # 5. all-reduce + residual per (token, 128 columns): rank then chunk order
     # (FP32), BF16, + residual, BF16.
-    for ar_t, ar_n in hl.tile([rows, hidden], block_size=[1, 128]):
-        ar_token = ar_t.begin
-        ar_sum = hl.zeros([ar_n], dtype=torch.float32)
-        for ar_r in hl.static_range(len(remote_partials)):
-            for ar_c in hl.static_range(o_chunks):
-                ar_sum = ar_sum + remote_partials[ar_r][ar_c, ar_token, ar_n]
-        ar_x = ar_sum.to(torch.bfloat16).to(torch.float32) + residual[
-            ar_token, ar_n
-        ].to(torch.float32)
-        ar_new = ar_x.to(torch.bfloat16)
-        residual_out[ar_token, ar_n] = ar_new
-        ar_f = ar_new.to(torch.float32)
-        norm_input[ar_token, ar_n] = ar_f
-        norm_partial[ar_token, ar_n.id] = torch.sum(ar_f * ar_f)
+    for ar_t, ar_n in hl.tile([rows, hidden], block_size=[1 + pairs, 128]):
+        if pairs == 0:
+            ar_token = ar_t.begin
+            ar_sum = hl.zeros([ar_n], dtype=torch.float32)
+            for ar_r in hl.static_range(len(remote_partials)):
+                for ar_c in hl.static_range(o_chunks):
+                    ar_sum = ar_sum + remote_partials[ar_r][ar_c, ar_token, ar_n]
+            ar_x = ar_sum.to(torch.bfloat16).to(torch.float32) + residual[
+                ar_token, ar_n
+            ].to(torch.float32)
+            ar_new = ar_x.to(torch.bfloat16)
+            residual_out[ar_token, ar_n] = ar_new
+            ar_f = ar_new.to(torch.float32)
+            norm_input[ar_token, ar_n] = ar_f
+            norm_partial[ar_token, ar_n.id] = torch.sum(ar_f * ar_f)
+        else:
+            ar_rows = hl.zeros([ar_t, ar_n], dtype=torch.float32)
+            for ar_r in hl.static_range(len(remote_partials)):
+                for ar_c in hl.static_range(o_chunks):
+                    ar_rows = ar_rows + remote_partials[ar_r][ar_c, ar_t, ar_n]
+            ar_y = ar_rows.to(torch.bfloat16).to(torch.float32) + residual[
+                ar_t, ar_n
+            ].to(torch.float32)
+            ar_out = ar_y.to(torch.bfloat16)
+            residual_out[ar_t, ar_n] = ar_out
+            ar_g = ar_out.to(torch.float32)
+            norm_input[ar_t, ar_n] = ar_g
+            norm_partial[ar_t, ar_n.id] = torch.sum(ar_g * ar_g, dim=1)
     # 6. post_attention_layernorm per (token, 512 columns): bf16((x * w) * r).
     for nm_t, nm_n in hl.tile([rows, hidden], block_size=[1, 512]):
         nm_token = nm_t.begin
@@ -328,8 +348,32 @@ def compile_kernel(args: tuple):
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
-# The MTP draft's decode step (one row; its extend runs SGLang's attention).
-TOKENS = (1,)
+# The MTP draft's decode step: one row a request (GLMF_B requests, SGLang's dense rows;
+# its extend runs SGLang's attention).
+TOKENS = (_setup.B,)
+
+
+def _cache(tokens: int, context: int, seed: int, device) -> dict:
+    """``make_cache`` of the decode step's rows, one a request (request b: ``context`` +
+    7 b committed slots, its own seed) in one MLA cache, each request's slots offset
+    into it."""
+    if tokens == 1:
+        return make_cache(tokens, context, _setup.ATTN_SHAPE, seed=seed, device=device)
+    parts = [
+        make_cache(
+            1, context + 7 * b, _setup.ATTN_SHAPE, seed=seed + 101 * b, device=device
+        )
+        for b in range(tokens)
+    ]
+    topk, offset = [], 0
+    for c in parts:
+        topk.append(torch.where(c["topk"] >= 0, c["topk"] + offset, -1))
+        offset += c["kv_cache"].size(0)
+    return {
+        "kv_cache": torch.cat([c["kv_cache"] for c in parts]),
+        "q": torch.cat([c["q"] for c in parts]),
+        "topk": torch.cat(topk),
+    }
 
 
 def _case(
@@ -340,7 +384,7 @@ def _case(
     residual, norm weight, outputs, kernel arguments)."""
     device = torch.device("cuda", torch.cuda.current_device())
     w = out_weights(_setup.ATTN_SHAPE, seed=seed + rank, device=device)
-    c = make_cache(tokens, context, _setup.ATTN_SHAPE, seed=seed + rank, device=device)
+    c = _cache(tokens, context, seed + rank, device)
     g = torch.Generator(device=device).manual_seed(seed + 1000)
     residual = (
         2 * torch.randn(tokens, _setup.HIDDEN, generator=g, device=device)
