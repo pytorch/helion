@@ -714,6 +714,7 @@ class MetalBackend(Backend):
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
+        from .nibble_stage_heuristic import MetalNibbleStageHeuristic
         from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
@@ -726,6 +727,7 @@ class MetalBackend(Backend):
             MetalStrictRowScanHeuristic,
             MetalRowReductionHeuristic,
             MetalStreamingReductionHeuristic,
+            MetalNibbleStageHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
@@ -1239,6 +1241,7 @@ class MetalBackend(Backend):
         from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
         from .mpp_matmul import has_matmuls
+        from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
         from .operand_elements import split_refusal
         from .search_surface import FragmentNumStagesSpec
@@ -1315,6 +1318,13 @@ class MetalBackend(Backend):
             and len(mpp.by_matmul) == len(config_spec.matmul_facts)
             and not any(
                 op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
+            ),
+            nibble_matmuls=()
+            if mpp is None
+            else tuple(
+                (g.m_block, g.n_block, g.k_block)
+                for g in mpp.by_matmul.values()
+                if nibble_stageable(g)
             ),
         )
         reductions = any(
@@ -1695,6 +1705,7 @@ class MetalBackend(Backend):
         from .literal_dims import reject_literal_dims
         from .mpp_matmul import MppPlan
         from .mpp_matmul import metal_unsupported
+        from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
         from .mpp_registers import REGISTER_LOWERING
         from .mpp_registers import register_split
@@ -1713,6 +1724,8 @@ class MetalBackend(Backend):
         from .search_surface import metal_fragment_share
         from .search_surface import metal_fragment_stage
         from .search_surface import metal_matmul
+        from .search_surface import metal_mpp_stage_buffers
+        from .search_surface import metal_mpp_stage_nibbles
         from .search_surface import mpp_one_simdgroup
         from .ticketed_phases import add_phase_state
         from .ticketed_phases import is_phased_launch
@@ -1759,6 +1772,18 @@ class MetalBackend(Backend):
                 else None,
             )
             self.mpp_plan_refused = False
+            if (
+                metal_mpp_stage_nibbles(config)
+                and metal_matmul(config) == "mpp"
+                and self.mpp_plan.by_matmul
+            ):
+                if not any(nibble_stageable(g) for g in self.mpp_plan.groups()):
+                    raise metal_unsupported(
+                        "metal_mpp_stage_nibbles: no MPP matmul reads the 4-bit "
+                        "view of signed codes beside an int8 operand"
+                    )
+                self.mpp_plan.stage_nibbles = metal_mpp_stage_nibbles(config)
+                self.mpp_plan.stage_buffers = metal_mpp_stage_buffers(config)
             # The device matters: render_msl generates MSL from CPU tensors
             # without compiling it, where MPP's headers are never needed and
             # the MPS version query is unavailable.

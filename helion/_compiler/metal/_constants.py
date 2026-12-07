@@ -42,6 +42,12 @@ MAX_THREADGROUP_MEMORY_BYTES = 32768
 #: passed with setBytes use a slot as well as directly bound tensors.
 MAX_DIRECT_BUFFER_SLOTS = 31
 
+#: Bytes each row of a threadgroup tile of 4-bit codes staged as int8
+#: (``mpp_matmul.stages_nibbles``) pads past its K codes, which spreads the
+#: rows over threadgroup memory's banks (as MLX's ``quantized_nax.h`` pads its
+#: staged tiles).
+NIBBLE_PAD = 16
+
 #: A Metal threadgroup is three-dimensional:
 #: ``thread_position_in_threadgroup`` is a ``uint3``.  A kernel needing a
 #: fourth thread axis has no way to express it, and indexing ``tid[3]``

@@ -116,6 +116,8 @@ from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileIdOrigin
 from . import positional_rebind
 from ._constants import DTYPE_TO_METAL
+from ._constants import NIBBLE_PAD
+from ._constants import SIMD_WIDTH
 from .factored_dims import FactoredValue
 from .factored_dims import factored_size
 from .factored_dims import widened_iota
@@ -142,6 +144,10 @@ from .msl_expr import float_selects
 from .msl_reduction import REDUCTION_NAMESPACE
 from .random_ops import _philox_uniform
 from .reduction import alloc_threadgroup_buffer
+from .search_surface import STEP_COLUMNS
+from .search_surface import STEP_HALF
+from .search_surface import STEP_K
+from .search_surface import STEP_ROWS
 from .search_surface import op_dim
 
 _T = TypeVar("_T")
@@ -249,6 +255,10 @@ _ELEMENT_LOOPS = (
 )
 BIND = f"{MARKER_PREFIX}bind"
 STAGE = f"{MARKER_PREFIX}stage"
+#: Name prefix of the threadgroup tile a 4-bit view's codes are staged in
+#: (:func:`stages_nibbles`), as int8 codes or as the bytes; a pipelined copy's
+#: second tile and its registers take the same prefix.
+NIBBLE_TILE = "_mpp_nib"
 MAT = f"{MARKER_PREFIX}materialize"
 #: A barrier that makes this threadgroup's earlier device writes visible.
 FENCE = f"{MARKER_PREFIX}fence"
@@ -772,6 +782,15 @@ class MppPlan:
     #: threadgroup tiles (``metal_fragment_stage``,
     #: ``fragment_mma.tile_side``).
     stage: bool = False
+    #: How an MPP op stages a 4-bit view (``metal_mpp_stage_nibbles``,
+    #: :func:`stages_nibbles`): 0 reads the view in place, 1 stages its codes
+    #: as int8, 2 its bytes as they are, 3 its codes as int8 in an even-odd K
+    #: order, which each SIMD group's op steps over (:func:`steps_nibbles`).
+    stage_nibbles: int = 0
+    #: The threadgroup tiles a staged 4-bit view's K loop alternates
+    #: (``metal_mpp_stage_buffers``): 2 copies the next K tile's codes (or the
+    #: stepped form's next half) into one while the op reads the other.
+    stage_buffers: int = 1
     #: Whether the plan's fragment runs take the M5's 16x16 atom, decided
     #: at codegen's first fragment group (``fragment_mma.plan_atom``).
     nax: bool | None = None
@@ -1657,6 +1676,56 @@ def _nibble_view(
         outer,
         nibbles=fmt,
     )
+
+
+def nibble_stageable(group: MppGroup) -> bool:
+    """Whether ``metal_mpp_stage_nibbles`` can stage the group's rhs: the
+    4-bit view of signed codes (:func:`_nibble_view`) beside an int8 lhs,
+    which the staged tile holds as int8 codes, in an op of its own (no
+    chained ops share its accumulator)."""
+    rhs = group.rhs
+    return (
+        rhs.view is not None
+        and rhs.view.nibbles == NIBBLE_FORMATS[0]
+        and group.lhs.dtype == torch.int8
+        and not group.links
+    )
+
+
+def stages_nibbles(group: MppGroup, operand: _Operand) -> bool:
+    """Whether the op stages ``operand``, its rhs, in a threadgroup tile of
+    int8 codes rather than reading its 4-bit view in place
+    (``metal_mpp_stage_nibbles``): every thread of the threadgroup copies its
+    share of each K tile's bytes into the tile (:func:`_stage_nibbles`),
+    which all the op's SIMD groups read, so the codes leave device memory
+    once per threadgroup rather than once per SIMD group's rows.  Only on
+    MPP's own ops (not a fragment or register run)."""
+    plan = current_plan()
+    return (
+        plan.stage_nibbles > 0
+        and operand is group.rhs
+        and plan.fragment is None
+        and plan.register_specs.get(group.gid) is None
+        and nibble_stageable(group)
+    )
+
+
+def steps_nibbles(group: MppGroup) -> bool:
+    """Whether the group's op steps K over its staged int8 codes, a SIMD
+    group at a time (``metal_mpp_stage_nibbles=3``).  The tile holds each
+    32 codes' even K positions, then the odd ones, which the threads expand
+    from the packed bytes with three operations per four codes (the low
+    nibbles of a 16-byte word, then the high ones), rather than the
+    interleave that puts them in K order.  Each SIMD group runs its own op
+    over :data:`STEP_ROWS` rows of the tile, :data:`STEP_K` codes a step,
+    its left input built in registers from the activation's K positions in
+    the tile's order, each lane's elements of a row a few aligned words of
+    the row (``msl_ast_walker._StepGather``): the integer dot over a step,
+    and so the run, is that of the two operands in K order.  The steps run
+    four at a time in a loop the compiler keeps rolled, whose unrolled body
+    of eight steps ran 1.4 to 2.6 times as long (M5 Max, the int8 x 4-bit
+    GEMMs of MG1.5 at 128 rows)."""
+    return current_plan().stage_nibbles == 3 and stages_nibbles(group, group.rhs)
 
 
 def _local_tile_index(node: object, block: int, graphs: Graphs) -> bool:
@@ -4930,6 +4999,38 @@ def _acc_expr(
         keywords = registers.acc_keywords(spec)
         m, n, k = spec.atom.m, spec.atom.n, spec.atom.k
         current_plan().register_groups[group.gid] = launch_thread_count(cg)
+    elif steps_nibbles(group):
+        # Each SIMD group's op over its rows of the tile, stepping K
+        # (:func:`steps_nibbles`): a register run's grid of ops, whose left
+        # input is cooperative and whose right is the staged tile.
+        if group.lhs.view is None or group.lhs.staged:
+            raise metal_unsupported(
+                "metal_mpp_stage_nibbles=3 gathers the activation's codes from "
+                "memory: it needs the activation as a device view, which this "
+                "matmul computes"
+            )
+        groups = launch_thread_count(cg) // SIMD_WIDTH
+        if m != STEP_ROWS * groups or n not in STEP_COLUMNS or k % STEP_HALF:
+            raise metal_unsupported(
+                f"metal_mpp_stage_nibbles=3 over a {m}x{n}x{k} tile on {groups} "
+                f"SIMD groups: it takes {STEP_ROWS} rows per SIMD group, "
+                f"{STEP_COLUMNS} columns and whole {STEP_HALF}-code halves of K"
+            )
+        atom = (
+            STEP_ROWS,
+            n,
+            STEP_K,
+            "int8_t",
+            "int8_t",
+            "int",
+            False,
+            True,
+            False,
+            True,
+        )
+        keywords = f", registers={atom!r}, grid=({groups}, 1)"
+        m, k = STEP_ROWS, STEP_K
+        current_plan().register_groups[group.gid] = launch_thread_count(cg)
     else:
         if m > MAX_OP_TILE[0] or n > MAX_OP_TILE[1]:
             current_plan().wide[group.gid] = (m, n)
@@ -4948,28 +5049,38 @@ def _acc_expr(
     dtype_str = CompileEnvironment.current().backend.dtype_str
     # MSL's char is not int8_t (signed char), the only 8-bit integer type
     # matmul2d takes; the walker casts each char pointer to it.
+    # A 4-bit view staged as int8 codes (:func:`stages_nibbles`) is an int8
+    # threadgroup tile to the op; staged as its bytes, a 4-bit one.
+    expand = [stages_nibbles(group, o) for o in (group.lhs, group.rhs)]
+    int8_tile = current_plan().stage_nibbles in (1, 3)
+    if any(expand) and int8_tile and not fresh and group.product is None:
+        _check_int8_chain(group)
     lhs_dtype, rhs_dtype = (
-        o.view.nibbles
+        "int8_t"
+        if e and int8_tile
+        else o.view.nibbles
         if o.view is not None and o.view.nibbles is not None
         else "int8_t"
         if o.dtype == torch.int8
         else dtype_str(torch.float32 if o.float_tile else o.dtype)
-        for o in (group.lhs, group.rhs)
+        for o, e in zip((group.lhs, group.rhs), expand, strict=True)
     )
     dtypes = (lhs_dtype, rhs_dtype, dtype_str(group.acc_dtype))
-    staged = [int(o.staged) for o in (group.lhs, group.rhs)]
+    staged = [
+        int(o.staged or e) for o, e in zip((group.lhs, group.rhs), expand, strict=True)
+    ]
     # Imported here: coop_layout builds on affine_fold, which imports this
     # module.
     from .coop_layout import DestinationOp
 
     current_plan().dest_ops[group.gid] = (
         None
-        if lowering is not None or spec is not None
+        if lowering is not None or spec is not None or steps_nibbles(group)
         else DestinationOp.of_acc(
             (m, n, k),
             dtypes,
             (_transposed(group.lhs), _transposed(group.rhs)),
-            (group.lhs.staged, group.rhs.staged),
+            (bool(staged[0]), bool(staged[1])),
             _op_mode(group),
         )
     )
@@ -4987,6 +5098,21 @@ def _acc_expr(
         f"{fill}, [{', '.join(binds)}], {staged[0]}, {staged[1]}, "
         f"{block_m}, {block_n}, {seed!r}{keywords})"
     )
+
+
+def _check_int8_chain(group: MppGroup) -> None:
+    """Refuse staging a 4-bit view's codes as int8 (``metal_mpp_stage_nibbles``
+    1 or 3) for an accumulator the op carries across the K loop whose sum
+    :func:`_int8_sum_exact` can't keep below 2**24: the int8 x int8 op that
+    results rounds there before the M5, which the view's int8 x int4b op
+    isn't known to.  A fold's products (``group.product``) are the op's per
+    K tile, which its element loops add."""
+    if not _int8_sum_exact(group):
+        raise metal_unsupported(
+            "metal_mpp_stage_nibbles 1 or 3 over an int8 accumulator the op "
+            "carries across the K loop, whose sum could pass 2**24, which an "
+            "int8 op rounds before the M5"
+        )
 
 
 def _op_mode(group: MppGroup) -> str:
@@ -6026,21 +6152,47 @@ def _codegen_matmul(
     # ast.Name nodes after codegen) reach them.
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
     spaces = f"[{int(lhs.staged)}, {int(rhs.staged)}]"
+    # A 4-bit view staged as int8 codes (:func:`stages_nibbles`): the run
+    # names its operand, the threadgroup tile and the tile's row pitch, and
+    # the walker copies the view into the tile before the run.
+    expanded = [stages_nibbles(group, o) for o in (lhs, rhs)]
+    nibbles = ""
+    if any(expanded):
+        side = expanded.index(True)
+        k_pos = sides[side][2]
+        codes, rows = tiles[2 * side + k_pos], tiles[2 * side + 1 - k_pos]
+        # A row of int8 codes, or (2) of the packed bytes, then the pad; a
+        # half K tile's codes where the steps alternate two tiles by half
+        # (:func:`steps_nibbles`).
+        form = current_plan().stage_nibbles
+        buffers = current_plan().stage_buffers
+        if form == 3 and buffers == 2:
+            codes = STEP_HALF
+        pitch = (codes // 2 if form == 2 else codes) + NIBBLE_PAD
+        # 4-byte slots, stored 16 bytes at a time (the walker aligns the
+        # tile); two tiles where the K loop alternates them
+        # (``metal_mpp_stage_buffers``).
+        buf = alloc_threadgroup_buffer(
+            "uint", buffers * rows * pitch // 4, prefix=NIBBLE_TILE
+        )
+        nibbles = f", nibbles=[{side}, {buf}, {pitch}, {form}, {buffers}]"
     outer_list = ", ".join(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
     )
-    staged = [o for o in (lhs, rhs) if o.staged]
+    staged = [o for o, e in zip((lhs, rhs), expanded, strict=True) if o.staged or e]
     # Every staged tile is staged once, before the op's loop
     # (:func:`_hoist_invariant`): the walker orders its writes with
-    # barriers around that loop instead of around each run.
+    # barriers around that loop instead of around each run.  A 4-bit view's
+    # tile is staged at each run.
     invariant = ", invariant=True" if staged and all(o.tile for o in staged) else ""
     # Dims whose tiles are all whole take static extents (:func:`whole_dims`).
     whole = f", whole={wholes}" if any(wholes) else ""
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts[0])}, {', '.join(parts[1])}, "
         f"{', '.join(tile_dims)}, {', '.join(map(str, tiles))}, "
-        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant}{whole})"
+        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant}{whole}"
+        f"{nibbles})"
     )
 
 
