@@ -29,6 +29,7 @@ from helion._compiler.device_function import DeviceFunction
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import cpu_bind
@@ -124,6 +125,7 @@ def test_contraction_is_on_unless_the_setting_or_environment_turns_it_off(
 
 
 @pytest.mark.usefixtures("cpu_codegen")
+@skipIfRefEager("to_code not supported in ref eager mode")
 def test_triton_compiles_the_kernel_without_fp_fusion() -> None:
     # The launch passes the option to triton.compile with num_warps:
     #     _launcher(_helion__mul_add, ..., num_warps=4, num_stages=1,
@@ -137,6 +139,8 @@ def test_triton_compiles_the_kernel_without_fp_fusion() -> None:
     assert launches[False] == f"{launches[True][:-1]}, enable_fp_fusion=False)"
 
 
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("to_code not supported in ref eager mode")
 def test_cute_compiles_the_kernel_with_fma_0() -> None:
     # The default launch names no compile option; without contraction it
     # names libNVVM's -fma=0 and ptxas's --fmad=false.
@@ -148,6 +152,8 @@ def test_cute_compiles_the_kernel_with_fma_0() -> None:
     assert rounded.replace(NO_CONTRACTION_LAUNCH, "") == contracting
 
 
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("to_code not supported in ref eager mode")
 def test_cute_keeps_a_product_and_its_sum_apart() -> None:
     # fuse_fma contracts a product of proven-fp32 values read once into the
     # sum that reads it, an explicit FMA that -fma=0 keeps:
@@ -165,6 +171,7 @@ def test_cute_keeps_a_product_and_its_sum_apart() -> None:
 
 
 @pytest.mark.usefixtures("cpu_codegen")
+@skipIfRefEager("to_code not supported in ref eager mode")
 def test_an_explicit_round_trip_is_kept_on_triton() -> None:
     # (x * y).to(torch.bfloat16).to(torch.float32) rounds the product to
     # bf16 before the add, which no rewrite folds away:
@@ -184,6 +191,8 @@ def test_an_explicit_round_trip_is_kept_on_triton() -> None:
     assert re.search(rf"v_\d+ = {rounded[2]} \+ ", code), code
 
 
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("to_code not supported in ref eager mode")
 def test_an_explicit_round_trip_is_kept_on_cute() -> None:
     # The same on CuTe:
     #     v_1 = cutlass.BFloat16(v_0)
@@ -199,7 +208,9 @@ def test_an_explicit_round_trip_is_kept_on_cute() -> None:
     assert re.search(rf"v_\d+ = {rounded[2]} \+ ", code), code
 
 
+@skipUnlessBackends(["cute"])
 @skipUnlessCuteAvailable("compiles CuTe offline")
+@skipIfRefEager("to_code not supported in ref eager mode")
 def test_cute_assembles_rounded_multiplies_and_adds(tmp_path: Path) -> None:
     # PTX of out = x * y + z / x: the default contracts the product into the
     # add (fma.rn.f32, one FFMA); without contraction libNVVM writes
@@ -249,6 +260,7 @@ def test_triton_names_enable_fp_fusion_once() -> None:
     assert fusion == ["enable_fp_fusion=False"]
 
 
+@skipUnlessBackends(["cute"])
 def test_cute_passes_that_contract_skip_a_kernel_without_contraction() -> None:
     # fuse_fma (t = a * b; w = t + c -> cute.math.fma) and the fast-math
     # packings that contract as they pack (acc + a * b lane pairs ->
@@ -268,6 +280,8 @@ def test_cute_passes_that_contract_skip_a_kernel_without_contraction() -> None:
             assert gates[name](state) is contraction, name
 
 
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_cute_offers_no_paired_square_sum_without_contraction() -> None:
     # cute_packed_row_publication sums an RMS norm's squares in pairs,
     #     sq0, sq1 = cute.arch.fma_packed_f32x2((lo, hi), (lo, hi), (sq0, sq1))
@@ -302,6 +316,7 @@ def test_cute_offers_no_paired_square_sum_without_contraction() -> None:
     assert offered == {True: True, False: False}
 
 
+@skipUnlessBackends(["cute"])
 @skipUnlessCuteAvailable("single_token_rank1_recurrence imports cutlass")
 def test_cute_rank1_recurrence_templates_decline_without_contraction() -> None:
     # Both fast-math single-token rank-1 recurrence templates emit BF16x2 and
@@ -404,6 +419,7 @@ def _check_products_round_on_their_own(backend: str) -> None:
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @skipUnlessBackends(["triton"])
+@skipIfRefEager("compile_config not supported in ref eager mode")
 def test_triton_products_round_on_their_own_on_every_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -423,5 +439,6 @@ def test_triton_products_round_on_their_own_on_every_config(
 @skipIfNotCUDA()
 @skipUnlessBackends(["cute"])
 @skipUnlessCuteAvailable("runs CuTe")
+@skipIfRefEager("compile_config not supported in ref eager mode")
 def test_cute_products_round_on_their_own_on_every_config() -> None:
     _check_products_round_on_their_own("cute")

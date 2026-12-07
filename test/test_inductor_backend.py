@@ -2682,6 +2682,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_fused_comparison_rounding(self):
         self.check_fused_comparison_rounding("cute")
 
+    @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
         self.check_partials_sum("cute")
 
@@ -4578,6 +4579,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     def test_fused_comparison_rounding(self):
         self.check_fused_comparison_rounding("triton")
 
+    @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
         self.check_partials_sum("triton")
 
