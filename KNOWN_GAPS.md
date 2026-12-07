@@ -611,7 +611,10 @@ these labelled lines.
   another integer type than the one their bind had. Two launches reach it:
   the function that a bind compiled, called with other tensors than the
   bind's (`BoundKernel.compile_config` returns it), and host code that
-  retypes the layout at the launch alone. A call of the kernel or of a
+  retypes the layout at the launch alone. A masked 256-row offset pair
+  offered with `tcgen05_grouped_specialized_int=True` also checks the type of every
+  tensor before the raw compiled function runs any host code.
+  A call of the kernel or of a
   bound kernel binds for the tensors of the call and does not reach it: a
   bind for a layout of another type than int32 gets neither row union, and
   the generic lowering reads each entry in its type. Three kinds of
@@ -638,7 +641,9 @@ these labelled lines.
   bound layouts instead, as the kind above), an N,M ring past seven
   stages, a row tile
   above 128 rows on a buffer whose row tile the worklist heuristic
-  reopened, and an M,N worklist of a held bind with static shapes whose
+  reopened (on a scalar-keyed bind only a checked search config names
+  the type; explicit unmarked configs preserve the original route), and an
+  M,N worklist of a held bind with static shapes whose
   worklist owns its root loop and has no fresh-output proof, an M,N
   worklist over weights stored along N and a worklist whose panels hold
   mixed rows (`tcgen05_grouped_mixed_rows`), each with that proof too
@@ -5169,7 +5174,12 @@ these labelled lines.
 - Area: the CuTe launcher, for a launch through the host function of a
   bind (what `BoundKernel.compile_config` returns) on a tensor of another
   element type than the bind's. A call of the kernel binds the other type
-  anew and does not reach it. The launcher compares a tensor with the
+  anew and does not reach it. A masked 256-row offset pair opened by a
+  separately keyed plain integer checks every tensor argument at entry to
+  the raw compiled host function when its config carries
+  `tcgen05_grouped_specialized_int=True`. Explicit unmarked configs keep
+  their earlier launch treatment.
+  The launcher compares a tensor with the
   type its kernel was compiled for where the kernel names the tensor and
   the type (`launcher._validate_compiled_dtypes`): in the operand, output
   and auxiliary plans of the tcgen05 matmul family, in seven attention

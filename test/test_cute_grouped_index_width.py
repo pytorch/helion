@@ -120,6 +120,7 @@ from helion._testing.cute_grouped_gemm import grouped_d_shift_args
 from helion._testing.cute_grouped_gemm import grouped_d_shift_config
 from helion._testing.cute_source import function_from_ast
 from helion.autotuner import PowerOfTwoFragment
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import OutputCodeOptions
@@ -3342,6 +3343,219 @@ def test_a_default_of_the_kernel_is_held_where_it_is_a_constant() -> None:
             assert not _reach_is_proven(bound)
 
 
+def test_a_specialized_plain_int_opens_only_guarded_offset_pairs() -> None:
+    require_cute_codegen()
+    function = _hosted(
+        "_specialized_int_default",
+        statements="width = hl.specialize(repeat)\n"
+        + _ALLOCATED.replace("a.dtype", "out_dtype"),
+        parameters=', repeat: int = 2, out_dtype: torch.dtype = torch.bfloat16, tag: str = "{rows}"',
+    )
+    kernel = helion.kernel(
+        function, backend="cute", static_shapes=True, index_dtype=torch.int32
+    )
+    plain = _hosted("_plain_int_default", parameters=", repeat: int = 2")
+    args = _tensors(
+        a=_meta((128, 512), torch.bfloat16),
+        weights=_meta((4, 512, 512), torch.bfloat16),
+        ends=_meta((5,), torch.int64),
+    )
+    with _target(GB300):
+        two = kernel.bind(args)
+        three = kernel.bind((*args, 3))
+        assert kernel.bind((*args, 2)) is two and kernel.bind(args) is two
+        assert two is not three
+        assert _unheld(two) is not None and not _reach_is_proven(two)
+        assert _unheld(three) is not None and not _reach_is_proven(three)
+        # A static AOT guard checks tensor metadata. The specialized
+        # integer pair also needs the ordinary per-call scalar check.
+        assert two.host_function is not None
+        with (
+            two.env as env,
+            two.host_function,
+            env.without_per_call_facts(static_aot=True),
+            patch.object(
+                host_values, "has_static_worklist_call_guard", return_value=True
+            ),
+        ):
+            assert not _index_reach_proven(env, scalar_worklist=True)
+        assert two.config_spec.tcgen05.grouped_offset_m_pair_reopened
+        plain_bound = _bind(plain, tensors=args, index=torch.int32)
+        assert _unheld(plain_bound) is not None
+        assert not plain_bound.config_spec.tcgen05.grouped_offset_m_pair_reopened
+
+        default = two.config_spec.default_config()
+        pair = next(
+            config
+            for config in two.config_spec.compiler_seed_configs
+            if config.block_sizes[0] == 256
+            and config.get("tcgen05_cluster_m") == 2
+            and config.get("tcgen05_grouped_mode") == "worklist_nm"
+        )
+        key = "tcgen05_grouped_specialized_int"
+        assert pair.get(key) is True
+        unmarked = helion.Config.from_dict(
+            {k: v for k, v in pair.config.items() if k != key}
+        )
+        assert key not in two.config_spec.normalized_config(unmarked)
+        generation = ConfigGeneration(two.config_spec)
+        flat = generation.flatten(unmarked)
+        flat[generation.block_size_indices[0]] = 128
+        repaired = generation.unflatten(flat)
+        assert repaired.block_sizes[0] == 256 and repaired.get(key) is True
+        overridden = ConfigGeneration(
+            two.config_spec, overrides=unmarked.config
+        ).layer_overrides(default)
+        assert overridden.get(key) is True
+        with pytest.raises(
+            helion.exc.InvalidConfig,
+            match="requires tcgen05_grouped_specialized_int=True",
+        ):
+            ConfigGeneration(
+                two.config_spec, overrides={**unmarked.config, key: False}
+            ).layer_overrides(default)
+        too_small = helion.Config.from_dict(
+            {**unmarked.config, "block_sizes": [128, *unmarked.block_sizes[1:]]}
+        )
+        proposed, _ = two.config_spec.search_proposal(too_small)
+        assert proposed.block_sizes[0] == 256 and proposed.get(key) is True
+        already_marked = helion.Config.from_dict({**too_small.config, key: True})
+        repaired_marked, _ = two.config_spec.search_proposal(already_marked)
+        assert (
+            repaired_marked.block_sizes[0] == 256 and repaired_marked.get(key) is True
+        )
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="specialized integer differs"
+        ):
+            two.compile_config(repaired)(
+                *args, repeat=3, _launcher=lambda *items, **kw: pytest.fail("launched")
+            )
+        legacy = two.compile_config(unmarked)
+        default_raw = two.compile_config(default)
+        pair_raw = two.compile_config(pair)
+        other_raw = three.compile_config(pair)
+        assert "_cute_check_held_grouped_call" not in default_raw.__code__.co_names
+        assert "_cute_check_held_grouped_call" in pair_raw.__code__.co_names
+        assert two.env.backend.guard_launches(two, default_raw) is default_raw
+        # The generic config and the pre-search dispatch keep accepting a
+        # pass-through mode. Each candidate checks the facts it actually uses.
+        with _Dispatching():
+            host_values.refuse_an_unheld_search(two, args)
+            default_raw(*args, _launcher=lambda *items, **kw: None)
+            legacy(*args, _launcher=lambda *items, **kw: None)
+            with pytest.raises(helion.exc.BackendUnsupported, match="torch mode"):
+                pair_raw(*args)
+
+        class IntWithComparison(int):
+            def __eq__(self, other):
+                raise AssertionError("do not call the subclass's comparison")
+
+        with patch.object(
+            torch, "empty", side_effect=AssertionError("allocation before the guard")
+        ):
+            for incorrect in (3, True, IntWithComparison(2)):
+                for by_keyword in (False, True):
+                    with pytest.raises(
+                        helion.exc.BackendUnsupported,
+                        match="specialized integer differs",
+                    ):
+                        if by_keyword:
+                            pair_raw(*args, repeat=incorrect)
+                        else:
+                            pair_raw(*args, incorrect)
+            with pytest.raises(
+                helion.exc.BackendUnsupported, match="specialized integer differs"
+            ):
+                other_raw(*args)
+            with pytest.raises(helion.exc.BackendUnsupported, match="constant differs"):
+                pair_raw(*args, out_dtype=torch.float32)
+            with pytest.raises(helion.exc.BackendUnsupported, match="constant differs"):
+                pair_raw(*args, out_dtype=hl.constexpr(torch.bfloat16))
+            with pytest.raises(helion.exc.BackendUnsupported, match="constant differs"):
+                pair_raw(*args, tag="{other}")
+            with (
+                patch.object(
+                    args[0],
+                    "size",
+                    side_effect=AssertionError("called the tensor's own size"),
+                ),
+                pytest.raises(
+                    helion.exc.BackendUnsupported, match="callable instance attribute"
+                ),
+            ):
+                pair_raw(*args)
+        calls = []
+        pair_raw(*args, repeat=2, _launcher=lambda *items, **kw: calls.append(1))
+        other_raw(*args, repeat=3, _launcher=lambda *items, **kw: calls.append(3))
+        assert calls == [1, 3]
+
+        # A checked saved winner cannot outlive the launch proof. The explicit
+        # unmarked config keeps its legacy export and ordinary mode behavior.
+        for context in (
+            two.env.without_per_call_facts(),
+            two.env.without_per_call_facts(static_aot=True),
+            inductor_call_facts(two, symbolic_input_layouts=False),
+        ):
+            with context:
+                with pytest.raises(helion.exc.InvalidConfig, match="per-call checks"):
+                    two.to_code(pair)
+                source = two.to_code(unmarked)
+                assert "_cute_check_held_grouped_call(" not in source
+                assert "device_layout_dtype" not in source
+        # M,N describes the same logical 256 rows with a physical M128 MMA.
+        mn = next(
+            seed
+            for seed in two.config_spec.compiler_seed_configs
+            if seed.get(key)
+            and seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and seed.get("tcgen05_cluster_m") == 2
+            and seed.get("tcgen05_grouped_worklist_source_m_tile") == 128
+        )
+        mn_raw = two.compile_config(mn)
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="specialized integer differs"
+        ):
+            mn_raw(
+                *args, repeat=3, _launcher=lambda *items, **kw: pytest.fail("launched")
+            )
+
+
+@pytest.mark.cuda
+def test_specialized_offset_pair_runs_and_checks_the_scalar_on_device() -> None:
+    _require_tcgen05_device()
+    fn = _hosted(
+        "_specialized_int_device",
+        statements="width = hl.specialize(repeat)\n" + _ALLOCATED,
+        parameters=", repeat: int = 2",
+    )
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=True, index_dtype=torch.int32
+    )
+    a = torch.ones((128, 512), dtype=torch.bfloat16, device=DEVICE)
+    groups = torch.arange(1, 5, device=DEVICE, dtype=torch.bfloat16)
+    weights = groups[:, None, None].expand(4, 512, 512).contiguous()
+    offsets = torch.arange(0, 129, 32, dtype=torch.int64, device=DEVICE)
+    args = (a, weights, offsets)
+    bound = kernel.bind(args)
+    pairs = [
+        seed
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.block_sizes[0] == 256
+        and seed.get("tcgen05_cluster_m") == 2
+        and seed.get("tcgen05_grouped_mode") == "worklist_nm"
+    ]
+    if not pairs:
+        pytest.skip("no grouped 256-row CTA pair on this device")
+    raw = bound.compile_config(pairs[0])
+    result = raw(*args)
+    expected = (groups.repeat_interleave(32)[:, None] * 512).expand_as(result)
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="specialized integer differs"
+    ):
+        raw(*args, repeat=3)
+
+
 def test_a_kernel_with_a_key_function_has_no_held_bind() -> None:
     """A key function of the kernel's (``key=``) is code of the caller's
     that runs with the arguments in its hands where the key of a call is
@@ -3903,8 +4117,10 @@ def test_a_plain_contraction_is_read_as_the_search_gate_reads_it(
         assert _unheld(bound) == host_values.CALLER_NOT_KEYED
 
 
+@pytest.mark.parametrize("specialized_int", [False, True])
 def test_a_module_without_the_binds_dispatch_is_generated_without_the_proof(
     monkeypatch: pytest.MonkeyPatch,
+    specialized_int: bool,
 ) -> None:
     """The proof is of the calls that come through the kernel's dispatch,
     which holds each to the bind's key. A dependency-free export is
@@ -3933,20 +4149,33 @@ def test_a_module_without_the_binds_dispatch_is_generated_without_the_proof(
         lambda bound, options, imports, body: body,
     )
     with _target(GB300):
-        bound = _bind(_hosted("_hosted_and_exported"))
+        function = (
+            _hosted(
+                "_default_int_and_exported",
+                statements="width = hl.specialize(repeat)\n" + _ALLOCATED,
+                parameters=", repeat: int = 2",
+            )
+            if specialized_int
+            else _hosted("_hosted_and_exported")
+        )
+        bound = _bind(function)
         plain = bound.config_spec.normalized_config(
             helion.Config(block_sizes=[128, 64, 64])
         )
-        assert _reach_is_proven(bound)
+        assert _reach_is_proven(bound) == (not specialized_int)
         with bound.env.without_per_call_facts():
             assert not _reach_is_proven(bound)
-        assert _reach_is_proven(bound)
-        bound.to_code(plain)
-        bound.to_code(plain, options=OutputCodeOptions(allow_helion_deps=False))
+        assert _reach_is_proven(bound) == (not specialized_int)
+        ordinary = bound.to_code(plain)
+        detached = bound.to_code(
+            plain, options=OutputCodeOptions(allow_helion_deps=False)
+        )
+        assert "_cute_check_held_grouped_call(" not in ordinary
+        assert "_cute_check_held_grouped_call(" not in detached
         bound.to_code(plain)
         assert enforced == [True, False, True]
         assert bound.env.per_call_facts_enforced
         with inductor_call_facts(bound, symbolic_input_layouts=False):
             assert not bound.env.per_call_facts_enforced
             assert not _reach_is_proven(bound)
-        assert _reach_is_proven(bound)
+        assert _reach_is_proven(bound) == (not specialized_int)

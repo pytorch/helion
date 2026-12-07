@@ -418,6 +418,7 @@ class CuteTcgen05Config:
         # worklists name the type of their layout
         # (``cute_mma._worklist_names_layout_type``).
         self.grouped_offset_m_pair_reopened: bool = False
+        self.grouped_scalar_offset_pair_reopened: bool = False
         # The K block widened from that cap; seeds keep its former K128 geometry.
         self._native_k_widened_block: BlockSizeSpec | None = None
         self.full_tile_schedule_facts: Tcgen05FullTileScheduleFacts | None = None
