@@ -135,9 +135,10 @@ def gluon_cpu_codegen() -> Generator[None, None, None]:
     (``cute_codegen.cuda_metadata_trace``, so kernels with cross-loop
     dependencies bind), the Gluon, warp-specialization and tensor-descriptor
     probes report support, the device properties are
-    ``SM100_DEVICE_PROPERTIES``, the dsmem transports' residency probe sees
-    every SM in clusters of any size (``_cluster_capacity``), and initializing
-    CUDA fails the test."""
+    ``SM100_DEVICE_PROPERTIES``, the driver's cluster occupancy query sees
+    every SM in clusters of any size (``_cluster_capacity``; the launcher's
+    ``get_cluster_capacity`` applies its rule on top), and initializing CUDA
+    fails the test."""
     device = SimpleNamespace(**SM100_DEVICE_PROPERTIES)
     with ExitStack() as stack:
         stack.enter_context(cuda_metadata_trace())
@@ -151,17 +152,17 @@ def gluon_cpu_codegen() -> Generator[None, None, None]:
             stack.enter_context(patch(name, return_value=value))
         stack.enter_context(
             patch(
-                "helion._compiler.cross_loop_dsmem.get_cluster_capacity",
+                "helion.runtime.triton.launcher._cluster_capacity",
                 side_effect=_cluster_capacity,
             )
         )
         yield
 
 
-def _cluster_capacity(device: object, cluster_size: int) -> int:
-    """A model of ``launcher.get_cluster_capacity`` on a 148-SM GPU whose GPCs
-    all divide into clusters of any size (the driver's answer is smaller on
-    real parts: a GPC's leftover SMs stay idle)."""
+def _cluster_capacity(index: int, cluster_size: int) -> int:
+    """A model of the driver's query (``launcher._cluster_capacity``) on a
+    148-SM GPU whose GPCs all divide into clusters of any size (the driver's
+    answer is smaller on real parts: a GPC's leftover SMs stay idle)."""
     return 148 // cluster_size * cluster_size
 
 

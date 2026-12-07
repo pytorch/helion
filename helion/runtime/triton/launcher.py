@@ -676,8 +676,28 @@ def check_cluster_device(device: torch.device, cluster_size: int) -> None:
 
 
 def get_cluster_capacity(device: torch.device, cluster_size: int) -> int:
-    """How many CTAs of one an SM fit at once in clusters of ``cluster_size``
-    (a GPC's SMs left over by its clusters stay idle).
+    """How many CTAs of one an SM stay resident at once in clusters of
+    ``cluster_size`` (a GPC's SMs left over by its clusters stay idle), also
+    while the GPU's occupancy drains: a dependent placed as a previous kernel's
+    CTAs leave (a PDL handoff, another stream's kernel finishing) gets its
+    clusters one at a time, and a megakernel whose resident workers wait on
+    unplaced ones never lets them in.
+
+    Clusters of odd size take the count of the next even size,
+    ``maxActiveClusters(c + c % 2)``, a lower bound on the clusters a
+    work-conserving placer keeps co-resident in every release order, given
+    that (1) a cluster lives in one GPC, (2) its CTA pairs take whole TPCs and
+    an odd cluster's last CTA one SM of another, (3) a TPC is 2 SMs, (4) the
+    placer places whenever a cluster fits and (5) each CTA takes an SM (with
+    ``num_sm_multiplier`` > 1 several share one: unproven). Per GPC of T TPCs,
+    clusters of 2m + 1 that leave no room touch at most m + 1 TPCs each and
+    leave at most m whole ones free, so at least floor(T / (m + 1)) stay, the
+    even size's count. The exact worst case is at most one cluster a GPC
+    larger (2 on GB300 at size 3), which no driver query can tell. Even sizes
+    compose from whole TPCs in any order: their empty-GPU count is reached.
+    Measured on GB300 (152 SMs, ``clsweep``): clusters of 3 and 5 failed to
+    co-reside at the driver's count in 267 and 258 of 300 handoffs; 7 and every
+    even size never did.
 
     CuTe asks the same of the driver through cutlass-dsl, which Triton and
     Gluon launches do not need, for clusters of up to 16 CTAs
@@ -690,12 +710,14 @@ def get_cluster_capacity(device: torch.device, cluster_size: int) -> int:
     if not 1 <= cluster_size <= MAX_CLUSTER_SIZE:
         raise ValueError(f"clusters of {cluster_size} (1 to {MAX_CLUSTER_SIZE})")
     index = torch.cuda.current_device() if device.index is None else device.index
-    return _cluster_capacity(index, cluster_size)
+    paired = cluster_size + cluster_size % 2 if cluster_size > 1 else 1
+    return _cluster_capacity(index, paired) // paired * cluster_size
 
 
 @functools.cache
 def _cluster_capacity(index: int, cluster_size: int) -> int:
-    """``get_cluster_capacity`` of device ``index``."""
+    """The CTAs clusters of ``cluster_size`` keep resident on an idle device
+    ``index`` (``cuOccupancyMaxActiveClusters``)."""
     device = torch.device("cuda", index)
     cuda_driver = _cuda_driver()
     with _empty_function(device) as function:
