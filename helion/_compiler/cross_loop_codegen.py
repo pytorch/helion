@@ -3439,6 +3439,33 @@ def emit_cross_loop_schedule(
     log_root_barriers(
         static_pipeline_plan, dependency_graph, device_ir, device_function.name
     )
+    # Each rank derives its peer synchronization from its own build (its view
+    # offsets and index constants): the launch state's rank digest covers it.
+    device_function.peer_counter_facts = (
+        tuple(sorted(static_pipeline_plan.peer_edges)),
+        tuple(sorted(static_pipeline_plan.done_roots)),
+        tuple(
+            (
+                tuple(
+                    (
+                        producer.producer_root,
+                        producer.producer_site_id,
+                        producer.incidence,
+                    )
+                    for producer in plan.producers
+                ),
+                tuple(
+                    (
+                        consumer.consumer_root,
+                        consumer.consumer_site_id,
+                        consumer.incidence,
+                    )
+                    for consumer in plan.consumers
+                ),
+            )
+            for plan in static_pipeline_plan.peer_counters
+        ),
+    )
     # StaticPipelinePlan accepts only a fixed physical task universe.  Convert
     # task-family offsets only after that invariant has been established.
     case_offsets: list[int] = []

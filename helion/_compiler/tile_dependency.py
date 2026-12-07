@@ -5580,10 +5580,14 @@ class TileDependencyGraph:
             edges=edges,
         )
 
-    def rank_digest(self, lamport: tuple[object, ...]) -> str:
+    def rank_digest(
+        self, lamport: tuple[object, ...], peer_counters: tuple[object, ...]
+    ) -> str:
         """Hash the facts every rank must agree on; owners and regions may differ,
-        so codegen adds the Lamport mailboxes those regions chose."""
-        peer = self.peer_counter_graph()
+        so codegen adds the Lamport mailboxes those regions chose, and the peer
+        synchronization of its schedule (``peer_counters``: peer edges, done
+        roots and the keyed peer counters' relations), which each rank derives
+        from its own build."""
         facts = (
             tuple(
                 (a.root, a.allocation_id, a.kind, a.is_atomic, a.owner_rank is None)
@@ -5607,19 +5611,10 @@ class TileDependencyGraph:
             # Each rank's own peer-load subscripts decide which roots end, and
             # the done barrier counts their arrivals on every rank.
             tuple(sorted(self.inband_read_roots)),
-            # Keyed peer counters read only these rank-invariant subscripts.
-            tuple(
-                (
-                    peer.accesses[access_id].subscript_is_full_slice,
-                    peer.accesses[access_id].subscript_dense_spans,
-                )
-                for edge in peer.edges
-                for dependency in edge.access_dependencies
-                for access_id in (
-                    dependency.producer_access_id,
-                    dependency.consumer_access_id,
-                )
-            ),
+            # A rank's keyed peer waits count every rank's arrivals on their
+            # keys: the relations, from the endpoints' footprints and views
+            # (a view's offset may be a rank's), must agree.
+            peer_counters,
             tuple(
                 sorted(
                     {
