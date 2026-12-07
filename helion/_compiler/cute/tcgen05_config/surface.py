@@ -677,9 +677,11 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
 
 def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the plain GEMM can take: splits no
-    deeper than the K loop of the smallest K tile the search admits,
-    for an unbatched static-shape GEMM (the pipeline reads the operands
-    through TMA on the flat one-CTA path only)."""
+    deeper than the K loop of the smallest K tile the search admits, for an
+    unbatched static-shape GEMM whose 128x128 output tiles make less than
+    one and a half waves.  The flat one-CTA pipeline takes the powers of
+    two, the persistent role-local pipeline every value
+    (``repair._normalize_split_k``)."""
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
     if (
@@ -699,11 +701,14 @@ def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     m, n, k = cast("tuple[int, int, int]", extents)
     if (
         state.device_sm_count > 0
-        and -(-m // 128) * -(-n // 128) >= state.device_sm_count
+        and 2 * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
     ):
-        # Enough output tiles to fill the machine: splitting only adds
-        # the partial exchange. Without an SM count (hosts without a
-        # device) the knob stays searchable and so do its seeds.
+        # At least one and a half waves of 128x128 output tiles: their
+        # quantization costs at most a third of a wave, which splitting
+        # would trade for the partial exchange. Fewer tiles leave a
+        # fractional wave that the (tile, split) units of a persistent
+        # pid type can fill. Without an SM count (hosts without a device)
+        # the knob stays searchable and so do its seeds.
         return ()
     k_tiles = -(-k // fragments[2].low)
     return tuple(
@@ -1629,10 +1634,10 @@ def optional_fragments(
     }
     split_k_choices = split_k_search_choices(state)
     if not for_search or split_k_choices:
-        # Flat one-CTA kernels run each output tile's K loop on this
-        # many CTAs and reduce the partials in the last arriver's TMEM
-        # (``_normalize_split_k`` keeps the knob at 1 off the
-        # flat one-CTA family). Searched only where the output tiles
+        # Run each output tile's K loop on this many CTAs (the flat
+        # one-CTA grid) or scheduler units (a persistent pid type) and
+        # reduce the partials (``_normalize_split_k`` keeps the knob at 1
+        # off those families). Searched only where the output tiles
         # cannot fill the machine; otherwise the knob stays off the
         # surface (explicit configs may still set it).
         fragments[TCGEN05_SPLIT_K_CONFIG_KEY] = EnumFragment(

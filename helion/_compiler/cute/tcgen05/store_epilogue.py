@@ -44,6 +44,10 @@ from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..epilogue_fanout import (
     store_protocol_supported as fanout_store_protocol_supported,
 )
+from ..split_k_exchange import SPLIT_K_ADDEND_FRAGMENT
+from ..split_k_exchange import SPLIT_K_ADDEND_SUBTILE
+from ..split_k_exchange import SPLIT_K_SLAB_PARTITION
+from ..split_k_exchange import SPLIT_K_STORE_T2R_PARTITION
 from ..split_k_exchange import Tcgen05SplitKClusterNames
 from ..split_k_exchange import render_split_k_cluster_exchange
 from ..split_k_exchange import split_k_cluster_runtime
@@ -3815,9 +3819,13 @@ def _codegen_cute_store_tcgen05_tile(
             ]
         )
         if tcgen05_value.use_role_local_epi and tcgen05_value.role_local_tile_counter:
+            # A persistent split's store counts its tiles itself (the
+            # counter picks the C ring's stages, and a split that is not
+            # last stores nothing; see the split-K exchange body below).
             df.cute_state.register_tcgen05_epi_role_tile_counter(
                 tcgen05_value.role_local_tile_counter,
-                increment_per_tile=not tcgen05_value.tma_store_full_tiles_only,
+                increment_per_tile=not tcgen05_value.tma_store_full_tiles_only
+                and not tcgen05_value.split_k_exchange,
             )
         # The bm=128 CtaGroup.TWO family's epilogue tile is N-mode permuted
         # (see ``tcgen05_two_cta_m128_epilogue_tile_expr``); the host TMA-store
@@ -5924,6 +5932,16 @@ def _codegen_cute_store_tcgen05_tile(
             if chain_reads_accumulator
             else ""
         )
+        if tcgen05_value.split_k_addend:
+            # The persistent split's reducer: the other splits' parts of
+            # this subtile, from their slabs, into the fragment just read
+            # (``split_k_exchange.render_split_k_store_addend``).
+            tmem_read += textwrap.indent(
+                tcgen05_value.split_k_addend.replace(
+                    SPLIT_K_ADDEND_SUBTILE, "_tcgen05_subtile"
+                ).replace(SPLIT_K_ADDEND_FRAGMENT, ttr_racc),
+                "        ",
+            )
         return (
             f"{early_aux_prelude if pre_wait_aux else ''}"
             f"{acc_wait}"
@@ -6523,6 +6541,21 @@ def _codegen_cute_store_tcgen05_tile(
             f"{textwrap.indent(tma_store_default_subtile_body, tma_store_subtile_body_extra_indent)}"
         )
 
+    if tcgen05_value.split_k_addend and (
+        tcgen05_value.split_k_cluster_recv
+        or fragment_epilogue is not None
+        or tcgen05_epi_round_subtiles > 1
+        or diagnose_split_first_t2r
+        or diagnose_split_acc_t2r_store_tail
+        or diagnose_module_helper_acc_t2r
+        or diagnose_module_helper_store_tail
+        or not chain_reads_accumulator
+    ):
+        # Only the default subtile body renders ``split_k_addend``.
+        raise exc.InvalidConfig(
+            "tcgen05_split_k on a persistent pid type needs the plain "
+            "TMA-store subtile loop over the accumulator"
+        )
     if tcgen05_value.split_k_cluster_recv:
         # First: a K-split cluster's tile is stored by its exchange alone,
         # which refuses every other store body (the SIMT and direct stores,
@@ -7071,6 +7104,15 @@ def _codegen_cute_store_tcgen05_tile(
             ]
         else:
             tma_store_hoisted_stmts = grouped_d_tensormap_hoisted_stmts
+        if tcgen05_value.split_k_exchange and (
+            split_hybrid_tma_store_role or tcgen05_m_subtile_count > 1
+        ):
+            # The persistent split's exchange renders in the plain per-tile
+            # store body below only.
+            raise exc.InvalidConfig(
+                "tcgen05_split_k on a persistent pid type needs the plain "
+                "role-local TMA-store body (whole tiles, one M subtile)"
+            )
         if split_hybrid_tma_store_role:
             sync_before_stmt = statement_from_string("cute.arch.sync_threads()")
             sync_after_stmt = statement_from_string("cute.arch.sync_threads()")
@@ -7120,6 +7162,62 @@ def _codegen_cute_store_tcgen05_tile(
                     f"for _tcgen05_msub in cutlass.range("
                     f"{tcgen05_m_subtile_count}, unroll_full=True):\n"
                     + textwrap.indent("\n".join(store_body_core), "    ")
+                )
+            elif tcgen05_value.split_k_exchange:
+                # A persistent split: the epilogue role exchanges this unit's
+                # partials, then only the tile's last split, its reducer,
+                # stores the tile (the exchange released the accumulator
+                # stage of every other split and advanced its consumer
+                # state):
+                #
+                #     if True:
+                #         tcgen05_split_k_tile = tile_offset_0 // 128 + ...
+                #         ...
+                #         tcgen05_split_k_last = tcgen05_split_k_idx == ...
+                #         if not tcgen05_split_k_last:
+                #             ...  # publish the slab, release the stage
+                #         else:
+                #             ...  # wait for the other splits' slabs
+                #         if tcgen05_split_k_last:
+                #             ...  # the tile store, adding the slabs
+                #             tcgen05_tma_store_role_tile = tcgen05_tma_store_role_tile + 1
+                #
+                # The C-ring stage of subtile s is (tile counter * subtiles + s)
+                # % c_stages, and ``PipelineTmaStore.producer_acquire`` drains
+                # only the store issued c_stages commits earlier. Counted per
+                # unit, a skipped store would advance the counter without
+                # committing: 128x64 tiles of two (128, 32) subtiles on four
+                # stages store into stages 0, 1, skip a unit, then store into
+                # (4, 5) % 4 = 0, 1 again after two commits, while
+                # ``wait_group(3)`` still lets both earlier stores read those
+                # stages. So only the units that store count.
+                counted_store = list(store_body_core)
+                if tcgen05_value.role_local_tile_counter:
+                    counted_store.append(
+                        f"{tcgen05_value.role_local_tile_counter} = "
+                        f"{tcgen05_value.role_local_tile_counter} + cutlass.Int32(1)"
+                    )
+                # The producers copy TMEM out through this store's own T2R
+                # partition (``SPLIT_K_STORE_T2R_PARTITION``), so their slabs
+                # hold the fragments the reducer's store adds them to: the
+                # partition's atom follows the output dtype and layout (a
+                # 16-datapath one-CTA bm=64 tile, an M-major output) and its
+                # subtiles the store's epilogue tile.
+                exchange = tcgen05_value.split_k_exchange.replace(
+                    SPLIT_K_STORE_T2R_PARTITION,
+                    "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
+                    f"{kernel_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
+                    f"{SPLIT_K_SLAB_PARTITION}, {epi_tile}, "
+                    f"{tcgen05_lifecycle.is_two_cta!s})",
+                )
+                main_stmt = statement_from_string(
+                    "if True:\n"
+                    + textwrap.indent(
+                        exchange
+                        + f"if {tcgen05_value.split_k_last}:\n"
+                        + textwrap.indent("\n".join(counted_store), "    "),
+                        "    ",
+                    )
                 )
             else:
                 main_stmt = statement_from_string(
@@ -7240,7 +7338,7 @@ def _codegen_cute_store_tcgen05_tile(
             # The first pipeline now owns both copies in each commit group.
             # Its existing wait.read0 precedes the original TMEM teardown.
             post_loop_stmts = []
-    if tcgen05_value.split_k_last:
+    if tcgen05_value.split_k_last and not tcgen05_value.split_k_exchange:
         # ``tcgen05_split_k``: the pipeline's exchange reduced the other
         # splits' partials into this CTA's TMEM accumulator when it arrived
         # last; every other split released the accumulator and skips the

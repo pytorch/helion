@@ -3,8 +3,9 @@
 A knob the search can sample but codegen rejects wastes autotune compiles,
 and a seed the search normalization rewrites never reaches the population.
 Both are checked here on a fake SM100 target with 148 SMs: every sampled
-``tcgen05_split_k > 1`` sits on the flat one-CTA tcgen05 envelope the
-pipeline splits, the split-K seeds survive the strict seed transfer, and a
+``tcgen05_split_k > 1`` sits on an envelope a pipeline splits (the flat
+one-CTA grid's powers of two, the 4-CTA cluster's halves, or a persistent
+pid type's units), the split-K seeds survive the strict seed transfer, and a
 grid that fills the machine has no split surface. The splits the seeds take
 per tile are checked on the GB300 stand-in (152 SMs).
 """
@@ -139,14 +140,37 @@ def _samples(gen: ConfigGeneration, count: int) -> list[dict[str, object]]:
 
 def _is_flat_one_cta(config: dict[str, object]) -> bool:
     """The flat one-CTA tcgen05 envelope the pipeline splits: a 64- or
-    128-row tile on one CTA with a flat pid."""
+    128-row tile on one CTA with a flat pid and a power-of-two split."""
     block_sizes = config["block_sizes"]
     assert isinstance(block_sizes, list)
+    split = config.get("tcgen05_split_k", 1)
+    assert isinstance(split, int)
     return (
         config.get("pid_type", "flat") == "flat"
         and config.get("tcgen05_cluster_m", 1) == 1
         and config.get("tcgen05_cluster_n", 1) == 1
         and block_sizes[0] in (64, 128)
+        and not split & (split - 1)
+    )
+
+
+def _is_persistent_split(config: dict[str, object]) -> bool:
+    """The persistent split's envelope (``tcgen05_split_k`` on a persistent
+    pid type): the static scheduler, ``tcgen05_cluster_n=1`` and no
+    scheduler, C-input or store warp."""
+    return (
+        config.get("pid_type") in ("persistent_blocked", "persistent_interleaved")
+        and config.get("tcgen05_persistence_model", "static_persistent")
+        == "static_persistent"
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and all(
+            config.get(key, 0) == 0
+            for key in (
+                "tcgen05_warp_spec_scheduler_warps",
+                "tcgen05_warp_spec_c_input_warps",
+                "tcgen05_warp_spec_store_warps",
+            )
+        )
     )
 
 
@@ -160,12 +184,12 @@ def _is_flat_one_cta(config: dict[str, object]) -> bool:
     ),
     ids=("bf16-512x512x65536", "fp8-512x512x16384"),
 )
-def test_sampled_splits_stay_on_the_flat_one_cta_envelope(shape, dtype) -> None:
+def test_sampled_splits_stay_on_the_split_envelopes(shape, dtype) -> None:
     with _sm100_target():
         bound = _bind(*shape, dtype=dtype)
         spec = bound.config_spec
         tcgen05 = spec._cute_tcgen05_config
-        assert surface.split_k_search_choices(tcgen05) == (2, 4, 8, 16)
+        assert surface.split_k_search_choices(tcgen05) == (2, 3, 4, 6, 8, 16)
         gen = ConfigGeneration(spec)
         split = [
             config
@@ -173,11 +197,13 @@ def test_sampled_splits_stay_on_the_flat_one_cta_envelope(shape, dtype) -> None:
             if config.get("tcgen05_split_k", 1) > 1
         ]
         # (or the CtaGroup.TWO pair's 4-CTA cluster splitting K,
-        # ``tcgen05_cluster_split_k``)
+        # ``tcgen05_cluster_split_k``, or a persistent pid type's units)
         off_envelope = [
             config
             for config in split
-            if not _is_flat_one_cta(config) and tcgen05_cluster_split_k(config) == 1
+            if not _is_flat_one_cta(config)
+            and tcgen05_cluster_split_k(config) == 1
+            and not _is_persistent_split(config)
         ]
         assert off_envelope == []
         seeds = [
@@ -191,8 +217,10 @@ def test_sampled_splits_stay_on_the_flat_one_cta_envelope(shape, dtype) -> None:
             assert (
                 normalized.config["tcgen05_split_k"] == seed.config["tcgen05_split_k"]
             )
-            assert _is_flat_one_cta(dict(normalized.config)) or (
-                tcgen05_cluster_split_k(dict(normalized.config)) == 2
+            assert (
+                _is_flat_one_cta(dict(normalized.config))
+                or tcgen05_cluster_split_k(dict(normalized.config)) > 1
+                or _is_persistent_split(dict(normalized.config))
             )
 
 
@@ -371,7 +399,7 @@ def test_split_k_reduction_none_offers_no_split() -> None:
         tcgen05 = spec._cute_tcgen05_config
         assert tcgen05.split_k_reduction == "none"
         assert surface.split_k_search_choices(tcgen05) == ()
-        assert surface.split_k_admissible_choices(tcgen05) == (2, 4, 8, 16)
+        assert surface.split_k_admissible_choices(tcgen05) == (2, 3, 4, 6, 8, 16)
         gen = ConfigGeneration(spec)
         assert all("tcgen05_split_k" not in config for config in _samples(gen, 50))
         for splits in (

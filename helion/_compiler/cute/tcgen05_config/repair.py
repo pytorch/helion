@@ -1502,12 +1502,13 @@ def _normalize_split_k(
 ) -> None:
     """Keep ``tcgen05_split_k`` at 1 unless the sampled config is a flat
     one-CTA GEMM whose K loop has at least ``split`` tiles, on whole tiles
-    or the flat-edge TMA path (``split_k_flat_edge_tma``), or a 4-CTA
-    cluster split ``_cluster_split_k_refusal`` admits.
+    or the flat-edge TMA path (``split_k_flat_edge_tma``), a 4-CTA cluster
+    split ``_cluster_split_k_refusal`` admits, or a persistent pid type's
+    split into scheduler units ``_persistent_split_k_refusal`` admits.
 
     The strict pass (``fix_invalid=False``) refuses an explicit split on the
     facts it shares with the split-K pipeline's envelope in ``cute_mma``:
-    the flat pid type, a body whose only side effect is the tile store
+    the pid type, a body whose only side effect is the tile store
     (``split_k_plain_body``) and a K loop at least ``split`` tiles deep.
     The pipeline keeps the plan facts the config layer cannot see (the
     one-CTA TMA pipeline, the tile family, one epilogue warp group).
@@ -1557,13 +1558,26 @@ def _normalize_split_k(
         if reason is not None:
             raise InvalidConfig(reason)
         return
+    if config.get("pid_type", "flat") != "flat":
+        # A persistent pid type: each split is a unit of the persistent
+        # scheduler (``_persistent_split_k_refusal``).
+        if not (
+            split in surface.split_k_search_choices(state)
+            and _persistent_split_k_refusal(state, config, split) is None
+        ):
+            if searched:
+                config[TCGEN05_SPLIT_K_CONFIG_KEY] = 1
+            else:
+                config.pop(TCGEN05_SPLIT_K_CONFIG_KEY, None)
+        return
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
     valid = (
         split in surface.split_k_search_choices(state)
+        # the flat exchange's counters take power-of-two splits
+        and not split & (split - 1)
         and view is not None
         and extents is not None
-        and config.get("pid_type", "flat") == "flat"
         and config.get("tcgen05_cluster_m", 1) == 1
         and config.get("tcgen05_cluster_n", 1) == 1
     )
@@ -1771,11 +1785,112 @@ def _cluster_split_k_refusal(
     return None
 
 
+def _persistent_split_k_refusal(
+    state: CuteTcgen05Config, config: dict[str, object], split: int
+) -> str | None:
+    """Why ``tcgen05_split_k=split`` cannot split a persistent pid type's
+    tiles, judged from the config keys and the bind-time facts ``cute_mma``'s
+    envelope reads, or ``None``: the role-local persistent pipeline (one-CTA
+    or the CtaGroup.TWO pair, ``tcgen05_cluster_n=1``) on the static
+    scheduler of co-resident CTAs with one epilogue warp group storing
+    through the TMA-store epilogue, over a plain unbatched GEMM of whole
+    tiles with at least ``split`` K tiles.  Each split is a unit of the
+    persistent scheduler (``CuteTcgen05MatmulPlan.persistent_split_k``)."""
+    reason = f"{TCGEN05_SPLIT_K_CONFIG_KEY}={split} on a persistent pid type needs "
+    if (
+        config.get("pid_type") not in ("persistent_blocked", "persistent_interleaved")
+        or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent")
+        != "static_persistent"
+        or any(
+            config.get(key, 0) != 0
+            for key in (
+                TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY,
+                TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY,
+                TCGEN05_WARP_SPEC_STORE_WARPS_KEY,
+            )
+        )
+        or config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1) != 1
+        or config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
+        or config.get("tcgen05_cluster_n", 1) != 1
+    ):
+        return reason + (
+            "the static persistent scheduler (a persistent pid_type, no "
+            "scheduler, C-input or store warp, one A/B-load warp, "
+            "tcgen05_cluster_n=1, no merged roots) with one epilogue warp group"
+        )
+    if config.get("num_sm_multiplier", 1) != 1:
+        # A reducer waits on the producers of its tile, dealt to other CTAs:
+        # a grid past the co-resident CTAs leaves them to a second hardware
+        # wave that the waiting reducers keep from starting.
+        return reason + "a grid of co-resident CTAs (num_sm_multiplier=1)"
+    if not state.split_k_plain_body or state.matmul_has_leading_passthrough:
+        # A tile body with another side effect would run it once per split.
+        return reason + "a plain unbatched GEMM whose only effect is the tile store"
+    if (
+        state.aux_kernel_detected
+        or config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) != 1
+    ):
+        return reason + (
+            "an epilogue over the accumulator alone (no auxiliary tensor) "
+            "storing one subtile per round"
+        )
+    if (
+        config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        != TCGEN05_C_STORE_MODE_NORMAL
+    ):
+        # (the producers copy TMEM out through the store's own partition,
+        # which the direct store and the diagnostic store modes do not set up)
+        return reason + (
+            "the TMA-store epilogue whose store the last split runs "
+            f"({TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_NORMAL!r})"
+        )
+    if not state.matmul_operands_tma_provable:
+        return reason + (
+            "TMA-loaded operands and an output a TensorMap addresses (16-byte "
+            "aligned bases and outer strides) for its TMA-store epilogue"
+        )
+    view = facts._matmul_config_view(state, config)
+    extents = state.matmul_compile_time_static_extents
+    if view is None or extents is None:
+        return reason + "compile-time static extents"
+    blocks, m_index, n_index, k_index = view
+    bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
+    k = cast("tuple[int, int, int]", extents)[2]
+    if not (
+        type(bm) is int
+        and type(bn) is int
+        and type(bk) is int
+        and isinstance(k, int)
+        and facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
+        and -(-k // bk) >= split
+    ):
+        return reason + f"whole tiles and at least {split} K tiles"
+    cluster_m = config.get("tcgen05_cluster_m", 1)
+    if cluster_m == 2 and not facts._config_is_two_cta_mma(
+        state, config, bm=bm, cluster_m=cluster_m
+    ):
+        # The clustered one-CTA family runs no role-local pipeline.
+        return reason + "one CTA per tile or the CtaGroup.TWO pair"
+    if bm > 128 * (2 if cluster_m == 2 else 1):
+        # An M-paired tile (``tcgen05_m_subtile_count`` 2: block_m 512 on the
+        # pair) drains two accumulators per unit; the exchange covers one.
+        return reason + "one accumulator per tile (block_m at most 128 per CTA)"
+    return None
+
+
 def _split_k_refusal(
     state: CuteTcgen05Config, config: dict[str, object], split: int
 ) -> str | None:
     """Why ``tcgen05_split_k=split`` cannot render, judged from the config
     keys and bind-time facts the split-K pipeline reads, or ``None``."""
+    if config.get("pid_type", "flat") != "flat":
+        return _persistent_split_k_refusal(state, config, split)
+    if split & (split - 1):
+        # The flat exchange's ever-growing counters take power-of-two splits.
+        return (
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY}={split} on pid_type='flat' needs a "
+            "power-of-two split"
+        )
     k_tiles = split
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
@@ -7628,7 +7743,8 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     # the one-CTA pipeline, the dense-N tile, the materialized chains
     # and the explicit pair): an edge or K-tail sample's swizzle is inert
     # on a flat walk and refused under two N clusters, the split-K knobs
-    # apply only on the flat one-CTA family, and the persistent grid cap
+    # apply on flat one-CTA, CtaGroup.TWO 4-CTA K-split clusters, and
+    # persistent split-K, and the persistent grid cap
     # is inert once a projection drops the cluster to one N tile, splits
     # its K or launches it with a fallback (judged after both knobs).
     _fix_edge_swizzle_search_config(state, config)

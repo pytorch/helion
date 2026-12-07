@@ -1237,7 +1237,11 @@ TCGEN05_SPLIT_K_BARRIER_ID = 7
 # ``tcgen05_split_k``: CTAs per output tile along K (1 = no split). On the
 # flat one-CTA kernel every split stores an fp32 partial tile to a
 # launcher-owned workspace and the last arriver reduces them into its TMEM
-# accumulator before the epilogue. On a CtaGroup.TWO kernel with a 4-CTA
+# accumulator before the epilogue. On a persistent pid type each (output
+# tile, split) is a unit of the static persistent scheduler, and the tile's
+# last split adds the others' partials in its store
+# (``split_k_exchange.render_split_k_exchange_persistent``). On a
+# CtaGroup.TWO kernel with a 4-CTA
 # cluster (``tcgen05_cluster_m=2, tcgen05_cluster_n=2``), ``tcgen05_split_k=2``
 # gives the cluster's two CTA pairs the two K halves of one output tile
 # instead of two N tiles, reduced through DSMEM
@@ -1347,7 +1351,12 @@ def tcgen05_fallback_cluster_shape(
     return None
 
 
-TCGEN05_SPLIT_K_SEARCH_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+# The flat grid's split takes the powers of two (its exchange counters only
+# grow, so a launch's arrivals are the ticket's low bits); a persistent pid
+# type's split resets each tile's counter and takes 3 and 6 as well, which
+# fill the waves the powers of two cannot: GB300's 76 CTA pairs over 24
+# output tiles (72 units in three splits) or 12 (72 in six).
+TCGEN05_SPLIT_K_SEARCH_CHOICES: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 16)
 # K tiles each split-K slice keeps at least (the seeds and the default): a
 # shorter slice loses its AB pipeline.
 TCGEN05_SPLIT_K_MIN_SLICE_K_TILES = 4

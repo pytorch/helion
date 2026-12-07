@@ -129,6 +129,8 @@ from . import surface
 from .knobs import long_n_sweep_l2_grouping
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ....autotuner.config_fragment import BlockSizeFragment
 
 
@@ -1245,7 +1247,12 @@ def _split_k_seed_configs(
     sm_count = state.device_sm_count
     if sm_count > 0 and -(-m // 128) * -(-n // 128) >= sm_count:
         return []
-    choices = surface.split_k_search_choices(state)
+    # The flat exchange takes power-of-two splits.
+    choices = [
+        split
+        for split in surface.split_k_search_choices(state)
+        if not split & (split - 1)
+    ]
     seeds: list[Config] = []
     for bm, bn in ((128, 128), (128, 256), (64, 128), (64, 64), (64, 32)):
         if not (
@@ -1312,6 +1319,121 @@ def _split_k_seed_configs(
                         TCGEN05_C_STORE_MODE_DIRECT
                     )
                 seeds.append(Config(**seed_config))
+    return seeds
+
+
+def persistent_split_k_choice(
+    *, tiles: int, capacity: int, k_tiles: int, choices: Sequence[int]
+) -> list[int]:
+    """The persistent split-K factors worth seeding for ``tiles`` output
+    tiles on ``capacity`` CTA slots (SMs, or SM pairs for pair tiles), each
+    split keeping ``TCGEN05_SPLIT_K_MIN_SLICE_K_TILES`` K tiles: the factors
+    whose (tile, split) units fill their waves to at least 80%, best filled
+    first (ties: the smaller split, fewer partials), at most two; where no
+    factor fills that much, the one that fills the most.
+
+    GB300's 76 SM pairs over 54 pair tiles (bf16 2304 x 768 on 256x128):
+    two splits make 108 units (two waves at 71%), four make 216 (three at
+    95%); 24 tiles in three splits make 72 units (one wave at 95%); 8 tiles
+    of a K loop 32 tiles deep on 152 SMs reach 42% in eight splits."""
+    ranked: list[tuple[float, int]] = []
+    for split in choices:
+        if split <= 1 or k_tiles // split < TCGEN05_SPLIT_K_MIN_SLICE_K_TILES:
+            continue
+        units = tiles * split
+        waves = -(-units // capacity)
+        ranked.append((-units / (waves * capacity), split))
+    ranked.sort()
+    full = [split for fill, split in ranked if -fill >= 0.8]
+    return full[:2] if full else [split for _fill, split in ranked[:1]]
+
+
+def _persistent_split_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Persistent split-K seeds for GEMMs whose output tiles leave a
+    fractional wave (``tcgen05_split_k`` on a persistent pid type: each
+    (tile, split) is a unit of the persistent scheduler,
+    ``CuteTcgen05MatmulPlan.persistent_split_k``).
+
+    Per pair tile (256 x 128 / 256 on the CtaGroup.TWO pair) and one-CTA
+    tile (128 x 64 / 128 / 256), the splits ``persistent_split_k_choice``
+    ranks, at the deepest AB ring the SMEM budget admits.  The search
+    rarely samples a split together with a tile whose units fill the
+    waves, so the seeds name them."""
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    pid_type = "persistent_blocked"
+    if (
+        not state.search_enabled
+        or extents is None
+        or fragments is None
+        or any(value is None or value <= 0 for value in extents)
+        or pid_type not in state.allowed_pid_types
+        or state.matmul_leading_work_multiplier != 1
+        or state.matmul_has_leading_passthrough
+        or state.grouped_worklist_smem_facts is not None
+        or not state.split_k_plain_body
+        or not state.matmul_operands_tma_provable
+        or state.aux_kernel_detected
+        or state.device_sm_count <= 0
+    ):
+        return []
+    choices = surface.split_k_search_choices(state)
+    if not choices:
+        return []
+    m, n, k = cast("tuple[int, int, int]", extents)
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    sm_count = state.device_sm_count
+    seeds: list[Config] = []
+    for bm, bn, cluster_m in (
+        (256, 128, 2),
+        (256, 256, 2),
+        (128, 128, 1),
+        (128, 256, 1),
+        (128, 64, 1),
+    ):
+        bk = 64
+        if not (
+            bm_fragment.low <= bm <= bm_fragment.high
+            and bn_fragment.low <= bn <= bn_fragment.high
+            and bk_fragment.low <= bk <= bk_fragment.high
+            and facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
+        ):
+            continue
+        tiles = -(-m // bm) * -(-n // bn)
+        capacity = sm_count // cluster_m
+        splits = persistent_split_k_choice(
+            tiles=tiles, capacity=capacity, k_tiles=-(-k // bk), choices=choices
+        )
+        if not splits:
+            continue
+        fit = smem.max_ab_stages_that_fit(
+            state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+        )
+        if fit <= 0:
+            continue
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        if block_sizes is None:
+            continue
+        for split in splits:
+            seed_config: dict[str, Any] = {
+                "block_sizes": block_sizes,
+                "pid_type": pid_type,
+                "l2_groupings": [1],
+                TCGEN05_CTA_GROUP_CONFIG_KEY: "two" if cluster_m == 2 else "auto",
+                "tcgen05_cluster_m": cluster_m,
+                "tcgen05_cluster_n": 1,
+                "tcgen05_ab_stages": min(6, fit),
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+                TCGEN05_SPLIT_K_CONFIG_KEY: split,
+                "tcgen05_persistence_model": "static_persistent",
+                "tcgen05_strategy": "role_local_monolithic",
+                "tcgen05_layout_strategy": "default",
+                **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+            }
+            if state.config_spec.indexing.length == 3:
+                seed_config["indexing"] = ["tensor_descriptor"] * 3
+            seeds.append(Config(**seed_config))
     return seeds
 
 
@@ -3564,6 +3686,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     seeds = _paired_pipeline_seed_configs(state)
     seeds.extend(_small_grid_seed_configs(state))
     seeds.extend(_split_k_seed_configs(state))
+    seeds.extend(_persistent_split_k_seed_configs(state))
     seeds.extend(_warp_mma_seed_configs(state))
     seeds.extend(_one_wave_seed_configs(state))
     seeds.extend(_multi_tile_two_cta_seed_configs(state))

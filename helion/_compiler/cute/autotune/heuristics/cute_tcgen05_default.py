@@ -925,7 +925,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             (
                 choice
                 for choice in choices
-                if splittable
+                # the flat exchange takes power-of-two splits
+                if not choice & (choice - 1)
+                and splittable
                 and tiles * choice <= _SPLIT_K_MAX_CTAS_PER_SM * state.device_sm_count
                 and k_tiles >= TCGEN05_SPLIT_K_MIN_SLICE_K_TILES * choice
             ),
