@@ -589,8 +589,7 @@ def test_a_guard_of_remainders_by_lane_is_no_flat_conjunction() -> None:
 _OR_MASKS = (
     "(_cute_python_mod(indices_1, 3) != 0) | (indices_1 == 0)",
     "~(_cute_python_mod(indices_1, 3) == 0)",
-    # The ``|`` is in a term that reads no lane: the guard pass does not
-    # take that term either, and one such term keeps the guard flat.
+    # The disjunction is a uniform term beside a varying lane predicate.
     "((target == 0) | (target == 1)) and (_cute_python_mod(indices_1, 3) != 0)",
 )
 
@@ -599,12 +598,7 @@ _OR_MASKS = (
 def test_a_lane_mask_spelled_with_or_keeps_the_element_loop_of_a_device_loop(
     mask: str,
 ) -> None:
-    # A mask that varies with the lane and is spelled with ``|`` or ``~``
-    # is one term a lane too, but the guard pass takes neither for a pure
-    # scalar: the sixteen terms and the checks of the address would stay
-    # one flat ``and``, which the DSL's rewrite does not finish.  A loop
-    # with a device pointer had no packets before the knob and keeps its
-    # element accesses: its kernel compiles as it did.
+    # The device-pointer lowering keeps its scalar fallback for these masks.
     kernel = (
         _HEAD.format(lanes=16)
         + _REMAINDER_MASK.replace("_cute_python_mod(indices_1, 3) != 0", mask)
@@ -616,16 +610,15 @@ def test_a_lane_mask_spelled_with_or_keeps_the_element_loop_of_a_device_loop(
     assert ast.dump(tree) == ast.dump(ast.parse(kernel))
 
 
-def test_a_guard_of_or_masks_by_lane_is_one_flat_conjunction_pin() -> None:
-    # KNOWN_GAPS.md, cute-lane-guard-of-or-masks-is-one-flat-conjunction:
-    # in a loop of tensors alone the same mask is still one flat ``and``
-    # of a term a lane, as it is without this module's knob.
+@pytest.mark.parametrize("mask", _OR_MASKS[:2], ids=["or", "invert"])
+def test_boolean_lane_masks_have_a_bounded_conjunction(mask: str) -> None:
+    # The DSL frontend duplicates the left side at every Boolean rewrite.
     kernel = (
         _HEAD.format(lanes=16)
-        + _LOAD.format(_SRC).replace("if mask_1", f"if {_OR_MASKS[0]}")
+        + _LOAD.format(_SRC).replace("if mask_1", f"if {mask}")
         + _STORE.format(_OUT, "value")
     )
-    assert _OR_MASKS[0] in kernel
+    assert mask in kernel
     for device_pointers in (False, True):
         tree, changed = rewrite(kernel, device_pointers=device_pointers)
         assert changed == 1
@@ -634,14 +627,25 @@ def test_a_guard_of_or_masks_by_lane_is_one_flat_conjunction_pin() -> None:
             for node in ast.walk(tree)
             if isinstance(node, ast.If) and "_cute_python_mod" in ast.unparse(node.test)
         ]
-        flat = [
+        assert ast.unparse(guard).count("_cute_python_mod(") == 16
+        conjunctions = [
             node
             for node in ast.walk(guard)
-            if isinstance(node, ast.BoolOp)
-            and isinstance(node.op, ast.And)
-            and len(node.values) >= 16
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And)
         ]
-        assert len(flat) == 1
+        assert conjunctions and all(len(node.values) == 2 for node in conjunctions)
+
+
+def test_a_numeric_bitwise_lane_mask_keeps_the_scalar_loop() -> None:
+    mask = "(indices_1 | target)"
+    kernel = (
+        _HEAD.format(lanes=16)
+        + _LOAD.format(_SRC).replace("if mask_1", f"if {mask}")
+        + _STORE.format(_OUT, "value")
+    )
+    tree, changed = rewrite(kernel)
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(kernel))
 
 
 def test_a_divisor_of_a_rename_group_is_no_constant() -> None:
@@ -725,6 +729,31 @@ def test_a_store_to_an_address_takes_the_narrower_tier_its_address_allows(
     assert after["scalar_stores"] == (tail if packets_a_fragment else length)
 
 
+def test_a_load_overlapping_only_the_second_narrow_store_packet_stays_scalar() -> None:
+    # The model passes source and target in bytes. Use its spare source
+    # argument as a runtime displacement of two FP32 elements.
+    store = _device("target").replace(
+        "cutlass.Int32(indices_1)",
+        "(cutlass.Int32(source // 4) + cutlass.Int32(indices_1))",
+    )
+    source = _copy(_OUT, store, lanes=4)
+    tree, changed = rewrite(
+        source,
+        store_tiers=True,
+        device_pointers=True,
+        integer_parameters=frozenset(("source", "target", "length")),
+    )
+    assert changed == 1
+    for target, packets in ((_OUT_AT - 8, 2), (_OUT_AT - 4, 0)):
+        # The second destination is [126,130). Its first 8-byte packet is
+        # disjoint from the load at [128,132), but its second one overlaps.
+        expected, _ = _run(ast.parse(source), 2, target, 4)
+        actual, stats = _run(tree, 2, target, 4)
+        assert actual == expected
+        assert stats["vector_stores"] == packets
+        assert stats["scalar_stores"] == (0 if packets else 4)
+
+
 @pytest.mark.parametrize(
     "address",
     [
@@ -773,6 +802,10 @@ def test_the_address_of_a_typed_pointer_is_a_value() -> None:
     source = _copy(_device(_NEARBY.format(dtype="cutlass.Float32")), _OUT)
     _tree, changed = rewrite(source, device_pointers=True)
     assert changed == 1
+    overwide = source.replace("cutlass.Int64(source)", "cutlass.Int64(1 << 64)")
+    tree, changed = rewrite(overwide, device_pointers=True)
+    assert changed == 0
+    assert ast.dump(tree) == ast.dump(ast.parse(overwide))
 
 
 def test_the_guard_pass_nests_the_guards_of_device_pointers_only() -> None:

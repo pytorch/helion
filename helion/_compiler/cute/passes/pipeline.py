@@ -818,6 +818,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             s.fn,
             s.ctx.constexpr_values,
             private_fragments=s.private_fragments,
+            float_names=s.ctx.float_scalar_names,
             store_tiers=store_tiers,
             launch=_launch_extents(s),
             device_pointers=device_pointers,
@@ -829,6 +830,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             s.kernel_body,
             s.fn,
             s.ctx.constexpr_values,
+            float_names=s.ctx.float_scalar_names,
             store_tiers=store_tiers,
             launch=_launch_extents(s),
             device_pointers=device_pointers,
@@ -1590,6 +1592,7 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
         s.kernel_body,
         seed_exprs=fn.cute_state.explicit_rng_seed_exprs,
         integer_names=set(constexpr_values),
+        rename_groups=s.ctx.rename_groups,
         new_name=fn.unique_name,
         vectorize_packet=lambda loop, read, known: vectorize_affine_tile_lanes(
             [loop],
@@ -1597,6 +1600,8 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
             constexpr_values,
             register_accesses=frozenset({ast.dump(read, include_attributes=False)}),
             integer_names=known,
+            float_names=s.ctx.float_scalar_names,
+            numeric_scope=s.kernel_body,
             store_tiers=store_tiers,
         ),
     )

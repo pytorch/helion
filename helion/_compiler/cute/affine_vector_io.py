@@ -65,19 +65,13 @@ tensors has.  A load of one address for every lane, which has no packet and
 would keep its place in the loop, keeps such a loop scalar; and no load of
 it takes a packet under a mask of its own: every mask is a guard of the
 fast arm, and the arm reads through no pointer of such a loop where its
-mask is false.  The guard is a dynamic ``and``, which evaluates every
-term, so a mask keeps no check beside it from being computed, and no
-later term of its own conjunction: a masked access whose pointer divides
-or takes a remainder (``_divides``: its device address, its prefix or its
-offset; by anything but a positive integer literal), or whose mask
-holds such a division beside another term (``_mask_guards_a_division``),
-keeps the loop scalar, where the division runs under its mask.  A loop of
-tensors alone does the same: its guard checks the offsets and the prefixes
-of its pointers beside their masks, and a packet under a predicate computes
-its pointer whatever the predicate.  (What the guard still computes beside
-a mask is an integer conversion in such a pointer, which the mask may keep
-from a float that is no number: KNOWN_GAPS.md,
-cute-lane-arm-guard-computes-masked-addresses.)
+mask is false. CuTe evaluates a dynamic conjunction eagerly. For a
+masked pointer whose integer conversion can consume a runtime float, a
+device branch establishes the masks before evaluating address checks.
+A division that may be undefined, a conditional conversion inside a mask,
+or a conversion of a non-integer constexpr keeps the element loop. These
+rules cover tensor and device pointers. A predicated packet itself
+requires an address that can also be formed when its predicate is false.
 The knob reaches this pass in a kernel with static shapes and
 ``index_dtype=torch.int32`` only
 (``passes.pipeline._vectorize_affine_tile_lanes``): a device pointer's offset
@@ -169,9 +163,11 @@ import torch
 from ..ast_extension import iter_statements
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import _carries_a_value
+from ..ast_read_writes import ast_rename
 from ..compile_environment import CompileEnvironment
 from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _bound_names
+from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import statement_lists
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
@@ -200,6 +196,7 @@ from .persistent_branch_vec import _range_extent
 from .persistent_branch_vec import _single_tensor_iterator_root
 from .persistent_branch_vec import _tensor_stride_reference
 from .scalar_integer import _integer_expression
+from .scalar_policy_loads import _MaskedAddressFacts
 from .scalar_recipe import PURE_HELPERS
 
 if TYPE_CHECKING:
@@ -447,6 +444,7 @@ class _Access:
     mask: ast.expr | None
     statement: int
     store: bool
+    inner_masks: tuple[ast.expr, ...]
 
 
 class _Decline(Exception):
@@ -551,8 +549,24 @@ def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
     )
 
 
+def _has_dsl_scalar(node: ast.expr) -> bool:
+    """Whether this guard arithmetic necessarily produces a CuTe scalar."""
+    if isinstance(node, ast.Call):
+        fn = ast.unparse(node.func)
+        return (
+            fn in _CASTS
+            or fn == _PYTHON_MOD
+            and any(_has_dsl_scalar(arg) for arg in node.args)
+        )
+    if isinstance(node, ast.BinOp):
+        return _has_dsl_scalar(node.left) or _has_dsl_scalar(node.right)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _has_dsl_scalar(node.operand)
+    return _launch_coordinate(node)
+
+
 def _pure_boolean_guard(
-    node: ast.expr, *, boolean_names: frozenset[str] = frozenset()
+    node: ast.expr, *, boolean_names: frozenset[str] = frozenset(), packet: bool = False
 ) -> bool:
     """Recognize effect-free Boolean scalar guards without evaluating them.
 
@@ -635,7 +649,7 @@ def _pure_boolean_guard(
             return all(scalar(part) for part in (value.left, *value.comparators))
         if isinstance(value, ast.BoolOp):
             return all(
-                _pure_boolean_guard(part, boolean_names=boolean_names)
+                _pure_boolean_guard(part, boolean_names=boolean_names, packet=packet)
                 for part in value.values
             )
         if isinstance(value, ast.Call):
@@ -697,18 +711,43 @@ def _pure_boolean_guard(
         return node.id in boolean_names
     if isinstance(node, ast.Compare):
         return scalar(node)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
-        # A shifted tile's two bounds are Boolean even though their
-        # intersection is spelled with a bitwise operator.
+    if isinstance(node, ast.BinOp) and (
+        isinstance(node.op, ast.BitAnd) or packet and isinstance(node.op, ast.BitOr)
+    ):
+        # Elementwise mask combinations preserve Boolean type when both
+        # operands are Boolean. An integer bitwise expression can be numeric.
         return all(
-            _pure_boolean_guard(part, boolean_names=boolean_names)
+            _pure_boolean_guard(part, boolean_names=boolean_names, packet=packet)
             for part in (node.left, node.right)
+        )
+    if packet and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+        operand = node.operand
+        # Python's bitwise complement of a bool is an int. Only a
+        # comparison involving an actual DSL scalar yields a Boolean here.
+        if (
+            isinstance(operand, ast.Call)
+            and ast.unparse(operand.func) == "cutlass.Boolean"
+        ):
+            return _pure_boolean_guard(
+                operand, boolean_names=boolean_names, packet=True
+            )
+        if isinstance(operand, ast.Compare) and len(operand.ops) == 1:
+            values = [operand.left, *operand.comparators]
+        elif (
+            isinstance(operand, ast.Call)
+            and ast.unparse(operand.func) in _COMPARISON_CALLS
+        ):
+            values = operand.args
+        else:
+            return False
+        return any(_has_dsl_scalar(value) for value in values) and _pure_boolean_guard(
+            operand, boolean_names=boolean_names, packet=True
         )
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return scalar(node)
     if isinstance(node, ast.BoolOp):
         return all(
-            _pure_boolean_guard(value, boolean_names=boolean_names)
+            _pure_boolean_guard(value, boolean_names=boolean_names, packet=packet)
             for value in node.values
         )
     return (
@@ -801,9 +840,7 @@ def _divides(
 
 def _lane_mask_spells_or(mask: ast.expr, lane: str) -> bool:
     """Whether the conjunction ``mask`` varies with the lane and one of its
-    terms holds ``|`` or ``~``.  A term that reads no lane counts as well: it
-    is one more term of the same guard, and one impure term keeps the whole
-    guard flat."""
+    terms holds ``|`` or ``~``. A uniform term of a varying mask also counts."""
     return lane in ReadWrites.from_ast(mask).reads and any(
         isinstance(part, ast.BinOp)
         and isinstance(part.op, ast.BitOr)
@@ -824,14 +861,18 @@ def _mask_guards_a_division(
     return len(terms) > 1 and any(_divides(term, constants) for term in terms)
 
 
-def _conjunction(values: list[ast.expr]) -> ast.expr | None:
+def _conjunction(
+    values: list[ast.expr], *, require_nested: bool = False
+) -> ast.expr | None:
     unique = {ast.dump(value, include_attributes=False): value for value in values}
     if not unique:
         return None
     if len(unique) == 1:
         return next(iter(unique.values()))
     terms = list(unique.values())
-    if len(terms) > 2 and all(_pure_boolean_guard(value) for value in terms):
+    if len(terms) > 2 and all(
+        _pure_boolean_guard(value, packet=True) for value in terms
+    ):
         # CuTe's BoolOp preprocessor duplicates its accumulated LHS four times
         # per term. A flat conjunction therefore expands exponentially during
         # ordinary Python AST traversal. A right-associated tree keeps each
@@ -842,6 +883,10 @@ def _conjunction(values: list[ast.expr]) -> ast.expr | None:
         for value in reversed(terms[:-1]):
             result = ast.BoolOp(op=ast.And(), values=[value, result])
         return result
+    if require_nested and len(terms) > 2:
+        # A varying bitwise mask may have a numeric operand. Keep its
+        # element loop if a bounded Boolean tree cannot represent this guard.
+        raise _Decline
     return ast.BoolOp(op=ast.And(), values=terms)
 
 
@@ -1353,6 +1398,7 @@ def _accesses(
                         _conjunction(guards),
                         statement,
                         store is not None,
+                        tuple(guards[1:]),
                     )
                 )
                 for arg in node.args:
@@ -1393,7 +1439,15 @@ class _Vectorizer:
         dtypes: dict[str, str],
         disjoint: set[frozenset[str]],
         constexpr: dict[str, int],
+        non_integer_constexprs: frozenset[str] = frozenset(),
+        parameter_names: frozenset[str] = frozenset(),
+        comparison_literals: frozenset[str] = frozenset(),
+        float_names: frozenset[str] = frozenset(),
+        nonboolean_parameters: frozenset[str] = frozenset(),
         integer_parameters: frozenset[str] = frozenset(),
+        integer_locals: frozenset[str] = frozenset(),
+        numeric_scope: list[ast.stmt] | None = None,
+        tensor_ranks: Mapping[str, int] | None = None,
         integer_tensors: frozenset[str] = frozenset(),
         private_accesses: frozenset[str] = frozenset(),
         storage: frozenset[str] = frozenset(),
@@ -1426,15 +1480,9 @@ class _Vectorizer:
         # group becomes: a carried value has several names (the two sides of
         # ``v_3 = acc + x``) until the final rename makes them one.
         self.renames = dict(renames or {})
-        # How often the kernel reads each variable: a lane loop whose
-        # variables are read nowhere else leaves nothing behind when it is
-        # skipped.
-        self.loads = Counter(
-            self.canonical(node.id)
-            for statement in body
-            for node in ast.walk(statement)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-        )
+        self.proof_renames = {
+            name: target for name, target in self.renames.items() if name != target
+        }
         # ``cute_asm_packets``: inline assembly proven to be scalar arithmetic
         # is a pure call of the lane loop (see the module docstring).
         self.inline_asm = inline_asm
@@ -1446,13 +1494,122 @@ class _Vectorizer:
         self.alignments = alignments
         self.dtypes = dtypes
         self.disjoint = disjoint
-        self.constexpr = constexpr
+        formals = (
+            parameter_names
+            | dtypes.keys()
+            | integer_parameters
+            | non_integer_constexprs
+            | constexpr.keys()
+        )
+        runtime = formals - non_integer_constexprs - constexpr.keys()
+        constexpr_names = non_integer_constexprs | constexpr.keys()
+        # A Philox callback hands the vectorizer a single replacement loop.
+        # Determine the ranges and runtime provenance of its captured
+        # values in the containing kernel, as for an ordinary lane loop.
+        numeric_body = body if numeric_scope is None else numeric_scope
+        constants = dict(constexpr)
+        if self.proof_renames:
+            # The emitted function merges the names of a carried value.
+            # Bound every assignment to that final name in a private AST.
+            numeric_body = ast_rename(
+                deep_clone(ast.Module(body=numeric_body, type_ignores=[])),
+                self.proof_renames,
+            ).body
+            formals = {self.canonical(name) for name in formals}
+            runtime = {self.canonical(name) for name in runtime}
+            constexpr_names = {self.canonical(name) for name in constexpr_names}
+            constants = {
+                name: value
+                for name, value in constexpr.items()
+                if self.aliases({name}) == {name}
+            }
+        self.address_facts = _MaskedAddressFacts.from_body(
+            numeric_body,
+            formals,
+            integer_parameters={
+                self.canonical(name) for name in integer_parameters | integer_locals
+            },
+            integer_tensors={self.canonical(name) for name in integer_tensors},
+            constexpr_names=constexpr_names,
+            constexpr_values=constants,
+            runtime_parameters=runtime - constexpr_names,
+            tensor_ranks={
+                self.canonical(name): rank
+                for name, rank in (tensor_ranks or {}).items()
+                if self.aliases({name}) == {name}
+            },
+            numeric_parameters={
+                self.canonical(name)
+                for name in float_names | integer_parameters | comparison_literals
+                if self.aliases({name}) == {name}
+            },
+            nonboolean_parameters={
+                self.canonical(name)
+                for name in nonboolean_parameters | float_names
+                if self.aliases({name}) == {name}
+            },
+            nonboolean_tensors={
+                self.canonical(name)
+                for name, dtype in dtypes.items()
+                if dtype != "cutlass.Boolean" and self.aliases({name}) == {name}
+            }
+            | {
+                self.canonical(name)
+                for name in integer_tensors
+                if self.aliases({name}) == {name}
+            },
+        )
+        self.loads = Counter(
+            self.canonical(node.id)
+            for statement in body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        )
+        self.used = {
+            node.id
+            for statement in body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Name)
+        }
         # These prove integer kind, not a narrowing width. Any write removes
         # the parameter fact, even when it occurs in a conditional scope.
-        writes = {
-            name for statement in body for name in _binding_write_roots(statement)
+        local_writes = self.aliases(
+            {name for statement in body for name in _binding_write_roots(statement)}
+        )
+        writes = (
+            local_writes
+            if numeric_scope is None
+            else self.aliases(
+                {
+                    name
+                    for statement in numeric_scope
+                    for name in _binding_write_roots(statement)
+                }
+            )
+        )
+        # An incoming constant can prove alignment or an integer offset only
+        # while it retains its value across all the emitted name's writes.
+        self.constexpr = {
+            name: value
+            for name, value in constexpr.items()
+            if name not in writes and self.aliases({name}) == {name}
         }
-        self.integer_parameters = integer_parameters - writes
+        # A literal name is safe to compare only while it still denotes
+        # that constexpr in the final device function.
+        self.comparison_literals = frozenset(
+            name
+            for name in (comparison_literals | float_names) - writes
+            if self.aliases({name}) == {name}
+        )
+        self.float_names = self.comparison_literals & float_names
+        # A Philox loop can read a local carried from a later write in a
+        # prior iteration. Its incoming type must hold across its full
+        # enclosing scope before it can justify consecutive addresses.
+        self.integer_parameters = (integer_parameters - writes) | {
+            name
+            for name in integer_locals - local_writes
+            if self.address_facts.is_integer(self.canonical(name))
+        }
         self.integer_tensors = integer_tensors - writes
         # The caller proves the generated function/module bindings; reject
         # local rebindings visible in the supplied body as well.
@@ -1489,12 +1646,6 @@ class _Vectorizer:
         # Definitions are frozen clones that no pass mutates, so their read
         # sets can be memoized by node identity for the scope invalidation.
         self._definition_reads: dict[ast.expr, frozenset[str]] = {}
-        self.used = {
-            node.id
-            for statement in body
-            for node in ast.walk(statement)
-            if isinstance(node, ast.Name)
-        }
         self.changed = 0
 
     def canonical(self, name: str) -> str:
@@ -1564,7 +1715,9 @@ class _Vectorizer:
 
     def snapshots(self, body: list[ast.stmt]) -> list[dict[str, ast.expr]] | None:
         return _memory_definition_snapshots(
-            body, admit=lambda name, _value: name not in self.storage
+            body,
+            admit=lambda name, _value: name not in self.storage,
+            written_aliases=self.aliases if self.proof_renames else None,
         )
 
     def memory_width(self, width: int, itemsize: int) -> int:
@@ -1744,12 +1897,8 @@ class _Vectorizer:
             exact = _lane_scale_value(node.right, self.strides)
             if exact is not None:
                 raise _Decline
-            # Unlike the varying offset's existing alignment guard, this
-            # expression may contain a conversion.  The caller appends
-            # these checks after every original memory mask, which orders
-            # them and protects nothing: the guard is a dynamic ``and``
-            # and computes every term.  A prefix that divides under a mask
-            # of its access is declined before (``_divides``).
+            # A prefix is part of the pointer checked by the caller.
+            # Its conversion runs under the masks whenever required.
             guards.append(
                 ast.Compare(
                     left=ast.BinOp(
@@ -2049,6 +2198,8 @@ class _Vectorizer:
             before: list[ast.stmt] = []
             after: list[ast.stmt] = []
             guards: list[ast.expr] = []
+            protect_addresses = False
+            lane_bitwise_mask = False
             alignment_guards: list[ast.expr] = []
             prefix_guards: list[ast.expr] = []
             replacements: dict[int, ast.expr] = {}
@@ -2165,19 +2316,9 @@ class _Vectorizer:
                     pointer.op, ast.Add
                 ):
                     raise _Decline
-                # A mask of an access is a term of the arm's guard, beside
-                # the other terms of its mask and the checks of the
-                # pointers (the alignment of a device address, of a prefix
-                # and of an offset), or the predicate of a packet whose
-                # pointer the arm computes whatever the predicate.  The
-                # guard is a dynamic ``and``, which evaluates every term: a
-                # check computes its pointer where the mask of the access
-                # is false, and a term of a mask is computed where the
-                # term before it is false.  A masked access whose pointer
-                # divides or takes a remainder, or whose mask holds one
-                # beside another term, keeps the loop scalar, where the
-                # division runs under its mask: in a loop of tensors alone
-                # as in one with a device pointer.
+                # Both packet predicates and eager Boolean checks can
+                # evaluate their operands on an inactive lane. Preserve
+                # the scalar conditional around a possibly undefined division.
                 if site.mask is not None and (
                     _divides(pointer, constant)
                     or _mask_guards_a_division(
@@ -2185,48 +2326,71 @@ class _Vectorizer:
                     )
                 ):
                     raise _Decline
-                # A mask that varies with the lane is one term of the guard
-                # for each lane, and one spelled with ``|`` or ``~`` is no
-                # pure scalar to the pass that nests a long guard
-                # (``_pure_boolean_guard``): the terms would stay one flat
-                # ``and``, which the DSL's rewrite does not finish for the
-                # lanes of a wide fragment.  A loop with a device pointer,
-                # which had no packets before the knob, keeps its element
-                # accesses.
-                if (
-                    devices
-                    and site.mask is not None
-                    and _lane_mask_spells_or(_expand(site.mask, local, lane), lane)
+                # Preserve the scalar path for lane-varying bitwise masks
+                # in loops that also dereference a device pointer. Tensor-only
+                # loops require a bounded Boolean tree for such a guard.
+                if site.mask is not None and _lane_mask_spells_or(
+                    _expand(site.mask, local, lane), lane
                 ):
-                    raise _Decline
+                    if devices:
+                        raise _Decline
+                    lane_bitwise_mask = True
                 # The mask terms that read no lane are the site's own
                 # condition where its packets can carry one
                 # (``_takes_own_condition``): a store's flush goes under it,
                 # a load takes the predicated packet.
                 own: list[ast.expr] | None = None
-                if self.masked_packets and site.mask is not None:
+                needs_mask = False
+                if site.mask is not None:
                     if unwritten is None:
                         unwritten = dict(outer)
                         _forget_definitions(unwritten, writes, self.definition_reads)
+                    for term in _and_terms(_expand(site.mask, local, lane))[1:]:
+                        if not self._mask_term_fits(term, {**unwritten, **local}, lane):
+                            # A comparison itself can implicitly convert a
+                            # Python operand. Preserve its short circuit.
+                            raise _Decline
+                    if any(
+                        self._address_cast_needs_mask(
+                            _expand(term, local, lane), lane, known, unwritten, local
+                        )
+                        for term in site.inner_masks
+                    ):
+                        # The scalar access may use a nested conditional
+                        # expression. Its later tests are not unconditional.
+                        raise _Decline
+                    if not self._pointer_offsets_fit(
+                        pointer, {**unwritten, **local}, lane
+                    ):
+                        raise _Decline
+                    needs_mask = self._address_cast_needs_mask(
+                        pointer, lane, known, unwritten, local
+                    )
+                    protect_addresses |= needs_mask
                     # A store whose value holds a load that stays scalar
                     # keeps its mask on the fragment: the arm of a store
                     # with its own condition evaluates the value on every
                     # lane, and that load has no packet to take a predicate.
-                    if not (
-                        site.store
-                        and any(
-                            id(node) in scalar_loads
-                            for node in ast.walk(site.call.args[0])
+                    if (
+                        self.masked_packets
+                        and not needs_mask
+                        and not (
+                            site.store
+                            and any(
+                                id(node) in scalar_loads
+                                for node in ast.walk(site.call.args[0])
+                            )
                         )
-                    ) and self._takes_own_condition(
-                        site,
-                        pointer,
-                        dtype,
-                        memory_width * itemsize,
-                        lane,
-                        local,
-                        unwritten,
-                        known,
+                        and self._takes_own_condition(
+                            site,
+                            pointer,
+                            dtype,
+                            memory_width * itemsize,
+                            lane,
+                            local,
+                            unwritten,
+                            known,
+                        )
                     ):
                         own = []
                 site_guards, uniform = self.guard(
@@ -2342,6 +2506,7 @@ class _Vectorizer:
                     # whose masks differ is for the sites that have none.
                     condition is None
                     and predicate_loads
+                    and not needs_mask
                     and not site.store
                     # In a loop with a device pointer every mask stays
                     # among the guards: the arm reads through no pointer
@@ -2664,27 +2829,42 @@ class _Vectorizer:
                             if index in conditions and not holds(conditions[index]):
                                 apart = _unless_inactive(conditions[index], apart)
                         overlap_guards.append(apart)
-            # The masks stand before the checks of the offsets, the
-            # prefixes and the addresses.  The order protects no check: the
-            # guard is a dynamic ``and``, and the device computes every
-            # term of it.  A masked access whose pointer or mask divides
-            # has been declined (``_divides``); a conversion in a pointer
-            # is still computed beside its mask (KNOWN_GAPS.md,
-            # cute-lane-arm-guard-computes-masked-addresses).
-            guard = _conjunction(
-                [
-                    *guards,
-                    *alignment_guards,
-                    *prefix_guards,
-                    *(
-                        requirement
-                        if holds(condition)
-                        else _unless_inactive(condition, requirement)
-                        for condition, requirement in conditional_guards
+            checks = [
+                *alignment_guards,
+                *prefix_guards,
+                *(
+                    requirement
+                    if holds(condition)
+                    else _unless_inactive(condition, requirement)
+                    for condition, requirement in conditional_guards
+                ),
+                *overlap_guards,
+            ]
+            guard_setup: list[ast.stmt] = []
+            if protect_addresses and checks and guards:
+                # A dynamic ``and`` evaluates every operand. Only evaluate
+                # the checks after each masked address can be formed.
+                name = self.fresh("_helion_packet_checks")
+                mask = _conjunction(guards, require_nested=lane_bitwise_mask)
+                check = _conjunction(checks, require_nested=lane_bitwise_mask)
+                assert mask is not None and check is not None
+                guard_setup = [
+                    ast.parse(f"{name} = cutlass.Boolean(False)").body[0],
+                    ast.If(
+                        test=mask,
+                        body=[
+                            ast.Assign(
+                                targets=[ast.Name(name, ast.Store())], value=check
+                            )
+                        ],
+                        orelse=[],
                     ),
-                    *overlap_guards,
                 ]
-            )
+                guard = ast.Name(name, ast.Load())
+            else:
+                guard = _conjunction(
+                    [*guards, *checks], require_nested=lane_bitwise_mask
+                )
             if guard is not None and any(
                 _store_list_append(node) for node in ast.walk(original)
             ):
@@ -2701,12 +2881,177 @@ class _Vectorizer:
                     )
                     if narrower is not None:
                         orelse = narrower
-                fast = [ast.If(test=guard, body=fast, orelse=orelse)]
+                fast = [*guard_setup, ast.If(test=guard, body=fast, orelse=orelse)]
             if active is not None and not tier:
                 fast = [ast.If(test=active, body=fast, orelse=[])]
             return fast
         except _Decline:
             return None
+
+    def _trace_operands_fit(
+        self,
+        expr: ast.expr,
+        definitions: dict[str, ast.expr],
+        lane: str,
+        *,
+        integral: bool = False,
+    ) -> bool:
+        # An existing register can be safe even when replaying its definition
+        # would speculate the load or predicate that produced it.
+        def fits(value: ast.expr) -> bool:
+            if self.proof_renames:
+                value = ast_rename(_clone_expr(value), self.proof_renames)
+            return (
+                not integral or self.address_facts.integer_result(value)
+            ) and self.address_facts.python_operands_fit(value)
+
+        return fits(expr) or fits(_expand(expr, definitions, lane))
+
+    def _mask_term_fits(
+        self, term: ast.expr, definitions: dict[str, ast.expr], lane: str
+    ) -> bool:
+        """Can a later mask term be evaluated without its original short circuit?"""
+
+        def floating(value: ast.expr) -> bool:
+            if isinstance(value, ast.Constant):
+                return type(value.value) is float
+            if isinstance(value, ast.Name):
+                return value.id in self.float_names
+            if isinstance(value, ast.Call):
+                return ast.unparse(value.func) in _FLOAT_CASTS
+            if isinstance(value, ast.UnaryOp) and isinstance(
+                value.op, (ast.UAdd, ast.USub)
+            ):
+                return floating(value.operand)
+            return (
+                isinstance(value, ast.BinOp)
+                and isinstance(
+                    value.op,
+                    (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod),
+                )
+                and (floating(value.left) or floating(value.right))
+            )
+
+        def safe(value: ast.expr) -> bool:
+            if isinstance(value, ast.BinOp) and floating(value):
+                # The scalar mask's totality check already rejects an
+                # unproved divisor. A floating operand promotes its own
+                # arithmetic. Check each integer subtree at the point it
+                # would convert to a device value.
+                return safe(value.left) and safe(value.right)
+            if isinstance(value, ast.UnaryOp):
+                if isinstance(value.op, ast.USub) and floating(value):
+                    return safe(value.operand)
+                if isinstance(value.op, ast.UAdd):
+                    if isinstance(value.operand, ast.Constant) and type(
+                        value.operand.value
+                    ) in (bool, float):
+                        return True
+                    # The DSL has no unary plus. The shared proof still
+                    # accepts it on a bounded plain Python integer.
+                    return self.address_facts.python_operands_fit(value)
+            if isinstance(value, ast.BoolOp):
+                return all(safe(item) for item in value.values)
+            if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not):
+                return safe(value.operand)
+            if isinstance(value, ast.Compare):
+                return all(safe(item) for item in (value.left, *value.comparators))
+            if (
+                isinstance(value, ast.Call)
+                and ast.unparse(value.func) in _COMPARISON_CALLS
+            ):
+                return all(safe(item) for item in value.args)
+            # CuTe comparisons promote Python floats as floats, including
+            # infinities and NaNs. The pointer proof still checks every
+            # conversion of such a value to an integer.
+            if (
+                isinstance(value, ast.Call)
+                and ast.unparse(value.func) in _FLOAT_CASTS | {"cutlass.Boolean"}
+                and len(value.args) == 1
+                and not value.keywords
+            ):
+                # Follow the exact operand of the cast, including its
+                # sign. A float constructor cannot make +device_x valid.
+                return safe(value.args[0])
+            if isinstance(value, ast.Constant) and type(value.value) in (float, bool):
+                return True
+            if isinstance(value, ast.Name) and value.id in self.comparison_literals:
+                return True
+            return self.address_facts.python_operands_fit(value)
+
+        # The original guard reads its local values. Only consult their
+        # definitions when those held operands alone do not establish safety.
+        raw = (
+            ast_rename(_clone_expr(term), self.proof_renames)
+            if self.proof_renames
+            else term
+        )
+        if safe(raw):
+            return True
+        expanded = _expand(term, definitions, lane)
+        if self.proof_renames:
+            expanded = ast_rename(expanded, self.proof_renames)
+        return safe(expanded)
+
+    def _pointer_offsets_fit(
+        self, pointer: ast.expr, definitions: dict[str, ast.expr], lane: str
+    ) -> bool:
+        """The pointer addition implicitly converts its Python numeric offsets."""
+        while isinstance(pointer, ast.BinOp) and isinstance(
+            pointer.op, (ast.Add, ast.Sub)
+        ):
+            offset = pointer.right
+            if isinstance(pointer.op, ast.Sub):
+                offset = ast.UnaryOp(op=ast.USub(), operand=offset)
+            if not self._trace_operands_fit(offset, definitions, lane, integral=True):
+                return False
+            pointer = pointer.left
+        return not (
+            isinstance(pointer, ast.Call)
+            and ast.unparse(pointer.func) == "cute.make_ptr"
+            and len(pointer.args) > 1
+        ) or self._trace_operands_fit(pointer.args[1], definitions, lane, integral=True)
+
+    def _address_cast_needs_mask(
+        self,
+        pointer: ast.expr,
+        lane: str,
+        known: AbstractSet[str],
+        outer: dict[str, ast.expr],
+        local: dict[str, ast.expr],
+    ) -> bool:
+        """Whether forming the pointer can convert a nonfinite float to an integer."""
+        definitions = {**outer, **local}
+        proven: dict[str, bool] = {}
+        needs_mask = False
+        for part in ast.walk(pointer):
+            if not (
+                isinstance(part, ast.Call)
+                and len(part.args) == 1
+                and ast.unparse(part.func) in _INTEGER_ELEMENTS
+            ):
+                continue
+            argument = part.args[0]
+            if not self._trace_operands_fit(argument, definitions, lane):
+                # The DSL traces each region of an scf.if. Keep a Python
+                # conversion under its original lazy conditional.
+                raise _Decline
+            if _integer_expression(
+                argument, lane, known, integer_tensors=self.integer_tensors
+            ):
+                continue
+            integers = {
+                name
+                for name in ReadWrites.from_ast(argument).reads
+                if self.integer_valued(
+                    name, lane, definitions, known, proven=proven, loaded=True
+                )
+            }
+            if not _integer_expression(
+                argument, lane, integers, integer_tensors=self.integer_tensors
+            ):
+                needs_mask = True
+        return needs_mask
 
     def _takes_own_condition(
         self,
@@ -2990,7 +3335,7 @@ class _Vectorizer:
         scope_multiples = dict(multiples)
         for index, statement in enumerate(statements):
             if index:
-                writes = _binding_write_roots(statements[index - 1])
+                writes = self.aliases(_binding_write_roots(statements[index - 1]))
                 _forget_definitions(scope_definitions, writes, self.definition_reads)
                 for name in writes:
                     scope_int32_names.discard(name)
@@ -3023,7 +3368,7 @@ class _Vectorizer:
                 # A later write in the loop may reach its next iteration.
                 # Forget enclosing facts for all loop-carried bindings and
                 # shadowed targets before learning fresh induction facts.
-                loop_writes = _binding_write_roots(statement)
+                loop_writes = self.aliases(_binding_write_roots(statement))
                 _forget_definitions(
                     child_definitions, loop_writes, self.definition_reads
                 )
@@ -3198,6 +3543,8 @@ def vectorize_affine_tile_lanes(
     private_fragments: tuple[OwnedFragment, ...] = (),
     register_accesses: frozenset[str] = frozenset(),
     integer_names: frozenset[str] = frozenset(),
+    float_names: frozenset[str] = frozenset(),
+    numeric_scope: list[ast.stmt] | None = None,
     store_tiers: bool = False,
     launch: LaunchExtents | None = None,
     device_pointers: bool = False,
@@ -3213,8 +3560,9 @@ def vectorize_affine_tile_lanes(
     (see the module docstring).  ``inline_asm`` (``cute_asm_packets``):
     inline assembly proven to be scalar arithmetic does not keep a loop
     from its packets (see the module docstring)."""
+    from ..device_function import ConstExprArg
     from ..device_function import TensorArg
-    from ..device_function import TensorPropertyArg
+    from .scalar_integer import integer_address_parameter_kinds
 
     env = CompileEnvironment.current()
     strides = device_function.proven_tensor_stride_values()
@@ -3237,6 +3585,36 @@ def vectorize_affine_tile_lanes(
     renames = {
         name: aliases[0] for name, aliases in device_function._variable_renames.items()
     }
+    parameter_names = frozenset(arg.name for arg in device_function.arguments)
+    tensor_ranks = {
+        arg.name: arg.fake_value.ndim
+        for arg in device_function.arguments
+        if isinstance(arg, TensorArg)
+    }
+    non_integer_constexprs = frozenset(
+        arg.name
+        for arg in device_function.arguments
+        if isinstance(arg, ConstExprArg) and arg.name not in constexpr_values
+    )
+    # The host expression can be arbitrary. Recognize the literal spellings
+    # emitted for floats and Booleans, including exponent notation.
+    comparison_literals = frozenset(
+        arg.name
+        for arg in device_function.arguments
+        if isinstance(arg, ConstExprArg) and arg.host_str() in ("True", "False")
+    )
+    float_names |= frozenset(
+        arg.name
+        for arg in device_function.arguments
+        if isinstance(arg, ConstExprArg)
+        and re.fullmatch(
+            r"[+-]?(?:[0-9]+\.[0-9]*(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)",
+            arg.host_str(),
+        )
+    )
+    integer_parameters, nonboolean_parameters = integer_address_parameter_kinds(
+        device_function, device_function.arguments, constexpr_values
+    )
     if env.config_spec.pointwise_facts:
         from .pure_lane_packets import _PacketVectorizer
 
@@ -3247,6 +3625,14 @@ def vectorize_affine_tile_lanes(
             dtypes=dtypes,
             disjoint=device_function.proven_disjoint_tensor_pairs(),
             constexpr=constexpr_values,
+            non_integer_constexprs=non_integer_constexprs,
+            parameter_names=parameter_names,
+            comparison_literals=comparison_literals,
+            float_names=float_names,
+            nonboolean_parameters=nonboolean_parameters,
+            integer_locals=integer_names,
+            numeric_scope=numeric_scope,
+            tensor_ranks=tensor_ranks,
             packet_policies=packet_policies,
             renames=renames,
         )
@@ -3281,19 +3667,6 @@ def vectorize_affine_tile_lanes(
         for statement in body
         for name in _binding_write_roots(statement)
     }
-    integer_parameters = (
-        {
-            argument.name
-            for expression, argument in device_function._expr_args.items()
-            if expression.assumptions0.get("integer") is True
-        }
-        | {
-            argument.name
-            for argument in device_function.arguments
-            if isinstance(argument, TensorPropertyArg)
-        }
-        | integer_names
-    )
     integer_tensors = {
         argument.name
         for argument in device_function.arguments
@@ -3327,6 +3700,14 @@ def vectorize_affine_tile_lanes(
         dtypes=dtypes,
         disjoint=device_function.proven_disjoint_tensor_pairs(),
         constexpr=constexpr_values,
+        non_integer_constexprs=non_integer_constexprs,
+        parameter_names=parameter_names,
+        comparison_literals=comparison_literals,
+        float_names=float_names,
+        nonboolean_parameters=nonboolean_parameters,
+        numeric_scope=numeric_scope,
+        tensor_ranks=tensor_ranks,
+        integer_locals=integer_names,
         integer_parameters=frozenset(
             name
             for name in integer_parameters

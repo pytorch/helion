@@ -1374,6 +1374,43 @@ class _MaskedAddressFacts:
                 target = call_path_str(node.func)
                 if (
                     isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "toint"
+                    and not node.args
+                    and not node.keywords
+                ):
+                    # Converting a device pointer to its numeric address does
+                    # not read memory. The pointer's numeric operands still
+                    # have to fit, including the base of a typed make_ptr.
+                    pointer = node.func.value
+                    root = pointer
+                    while isinstance(root, ast.BinOp) and isinstance(
+                        root.op, (ast.Add, ast.Sub)
+                    ):
+                        off = root.right
+                        if not self.integer_result(off):
+                            return False
+                        if isinstance(root.op, ast.Sub):
+                            off = ast.UnaryOp(op=ast.USub(), operand=off)
+                        pending.append(off)
+                        root = root.left
+                    if _pointer_tensor(pointer) is None and not (
+                        isinstance(root, ast.Call)
+                        and call_path_str(root.func) == "cute.make_ptr"
+                    ):
+                        return False
+                    pending.append(root)
+                    continue
+                if (
+                    target == "cute.make_ptr"
+                    and len(node.args) == 3
+                    and not node.keywords
+                    and call_path_str(node.args[0]) in _NUMERIC_TYPES
+                    and call_path_str(node.args[2]) == "cute.AddressSpace.gmem"
+                ):
+                    pending.append(node.args[1])
+                    continue
+                if (
+                    isinstance(node.func, ast.Attribute)
                     and node.func.attr == "load"
                     and _pointer_tensor(node.func.value) is not None
                     and not node.args

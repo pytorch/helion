@@ -263,3 +263,15 @@ def test_flat_chains_of_pure_guards_are_reassociated_right(op: str) -> None:
         assert eval(_compile(before[0].value), {}, dict(namespace)) == eval(
             _compile(assign.value), {}, dict(namespace)
         )
+
+
+def test_a_python_bool_complement_does_not_change_an_assigned_guard_type() -> None:
+    body = ast.parse("r = (x > 0) and ~(k < 0) and False").body
+    original = ast.dump(body[0])
+    assert ast.dump(reassociate_boolean_guards(body)[0]) == original
+
+
+def test_packet_inversion_requires_a_dsl_boolean_operand() -> None:
+    assert not _pure_boolean_guard(_expression("~(k < 0)"), packet=True)
+    assert _pure_boolean_guard(_expression("~(cutlass.Int32(k) < 0)"), packet=True)
+    assert _pure_boolean_guard(_expression("~cutlass.Boolean(k < 0)"), packet=True)

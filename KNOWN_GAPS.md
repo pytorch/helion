@@ -67,6 +67,41 @@ these labelled lines.
 - Pinned by: none for the remaining program case. The generated source
   reproducer above shows the collision.
 
+## pytest-faulthandler-dump-crashes-concurrent-linear-examples
+
+- Area: the CuTe GPU test lane on aarch64, CPython 3.12.16+meta,
+  pytest 9.2.0, PyTorch 2.17.0.dev20261204+cu132 and a GB300.
+- What is wrong: two pytest workers can exit with SIGSEGV while emitting
+  a Python thread dump. On the original four-worker run both traces
+  stopped partway through printing a frame. The two affected tests can
+  also pass on their own. On pristine main, run the four neighboring
+  examples together:
+
+  ```sh
+  python scripts/run_tests.py --backend cute --lane gpu \
+    test/test_examples.py::TestExamples::test_linear_retention \
+    test/test_examples.py::TestExamples::test_linear_mamba2_ssd \
+    test/test_examples.py::TestExamples::test_linear_delta_rule \
+    test/test_examples.py::TestExamples::test_linear_gated_delta_rule \
+    -- -n 4 -vv
+  ```
+
+  At the standard 120-second diagnostic dump, both delta-rule workers
+  crashed and the retention and Mamba examples passed. Both isolated
+  reruns passed. Running the same four tests with only the diagnostic
+  timer changed (`-o faulthandler_timeout=600` in the pytest arguments)
+  passed all four in 2m39s. Their existing assertion checks and
+  per-example 600-second failure timeouts remained in effect.
+- Since: reproduced on pristine `b1244f4e1`. The runner and the four
+  examples are identical in `64b6f8405`.
+- Why deferred: isolating the native fault during Python frame dumping
+  requires debugging the interpreter and its interaction with the
+  runtime. Moving the shared runner's diagnostic timer changes hang
+  reporting for all backends. The packet lowering leaves that mechanism
+  unchanged.
+- Pinned by: the four existing tests above, when run concurrently on the
+  affected build. Their isolated numerical checks pass.
+
 ## aot-heuristic-result-ignores-stride
 
 - Area: result caching for an unversioned model in static AOT compile mode.
@@ -4948,98 +4983,6 @@ these labelled lines.
   through a 4 x 4 table over 4 elements, a table of the destination's first
   two lengths, with no store in between and no mask, and compares the result
   with PyTorch's.
-
-## cute-lane-arm-guard-computes-masked-addresses
-
-- Area: CuTe, a lane loop that moves in packets
-  (`helion/_compiler/cute/affine_vector_io.py`, `_Vectorizer._emit`): the
-  guard of its fast arm, for an access under a mask that is one value for
-  the fragment. In a loop of tensors alone and, with `cute_pointer_packets`,
-  in a loop with a device pointer; with `cute_masked_packets` on or off.
-- What is wrong: the guard of the fast arm is one `and` of the masks that
-  read no lane and of the checks of the accesses' addresses (the alignment
-  of a device address, of an offset and of a pointer's prefix, and the
-  distance of two fragments). The CuTe DSL evaluates a dynamic `and` in
-  full, so a check computes its address where the mask of its access is
-  false, and with the address an operation that the mask is there to
-  guard. The element loop computes the address under the mask. An address
-  that divides keeps the element loop (`_divides`); what is left is an
-  integer conversion of a float in the address, which the mask may keep
-  from a NaN or an infinity: a load at `src.iterator +
-  (cutlass.Int32(extra) + cutlass.Int32(i))` under `extra == extra`
-  renders the guard, with the lane bounds left out,
-  `extra == extra and ... and (cutlass.Int32(extra) +
-  cutlass.Int32(lane_base + cutlass.Int32(0))) % 4 == 0`.
-
-  The entry is the rendered guard: no kernel with a NaN in such a term was
-  launched, so what a device does with it is not recorded here. A name in
-  an address is no part of the gap: the kernel computes a name where it
-  binds it. Reference mode (`HELION_INTERPRET=1`) runs the source without
-  this pass and does not show the gap.
-- Since: on `main` when the entry was added, for a loop of tensors alone
-  (the pass renders the same guard there); for a loop with a device
-  pointer since such a loop has packets, "[cutedsl] Move stack-tensor
-  rows in packets through their device addresses".
-  `cute_masked_packets` adds no such term: a site takes a
-  condition of its own only at an address of sums and products of
-  integers (`_takes_own_condition`).
-- Why deferred: keeping the element loop here, as for a division, needs
-  the kind of every value an address converts, and the pass has that only
-  as evidence (`_Vectorizer.integer_valued`), which is partial: a
-  conversion of an integer that the evidence does not reach would lose
-  its packets with the conversion of a float. Tried on the pass's own
-  tests (a masked access whose pointer converts a value that is no
-  integer on evidence keeps the element loop): loops that pack on `main`
-  stop packing, among them an offset that an outer loop binds again,
-  every binding an `Int32`
-  (`test_loop_carried_offset_does_not_reuse_outer_definition` in
-  `test/test_cute_affine_vector_io.py`), and a parameter of a device
-  function whose integer arguments are not recorded
-  (`test_generated_caller_checks_abs_argument_and_module_bindings`). A
-  fix therefore begins with the facts: the kind of a name from all of its
-  bindings and from the arguments of the launch, for every lane loop of
-  the backend, which changes what other decisions of the pass read. The
-  repair that keeps the packets (a flag that starts false, the checks of
-  the access computed inside its mask, then the one branch between
-  packets and elements) has the same trigger, an unproven conversion: it
-  changes the generated code of those same loops of `main`, and it is a
-  new shape of the fast arm's test, which the store tiers, the
-  predicated packets and the sites' own conditions each build on. Of
-  the 362 stored bindings of the Dist-MoE benchmark kernels none converts
-  an unproven value in a masked address (202 masked accesses).
-- Pinned by: `test_the_arm_guard_computes_a_masked_address_pin` in
-  `test/test_cute_masked_packets.py` (the guard, knob off and on).
-
-## cute-lane-guard-of-or-masks-is-one-flat-conjunction
-
-- Area: CuTe, a lane loop that moves in packets
-  (`helion/_compiler/cute/affine_vector_io.py`): the guard of its fast
-  arm, for a mask that varies with the lane and is spelled with `|` or
-  `~`, in a loop of tensors alone. A loop with a device pointer keeps
-  its element accesses under such a mask (`_lane_mask_spells_or`).
-- What is wrong: a mask that varies with the lane is one term of the
-  guard for each lane (16 for a fragment of 16 lanes). The pass that
-  nests a long conjunction of pure Boolean scalars
-  (`_pure_boolean_guard`, read by `_conjunction` and
-  `reassociate_boolean_guards`) takes `&` of two Booleans and `not` for
-  such a scalar, but neither `|` of two Booleans nor `~` of one, so the
-  terms stay one flat `and`, of which the DSL's rewrite copies the left
-  side four times a term: the work of compiling the guard grows
-  exponentially with the lanes. A load masked by
-  `(_cute_python_mod(i, 3) != 0) | (i == 0)` in a loop of 16 lanes
-  renders one `and` of more than 16 values. The entry is the rendered
-  guard; no such kernel was compiled, so the time is not recorded here.
-  A mask that is one value for the fragment (`extra_mask=~first`) is one
-  term and not affected.
-- Since: on `main` when the entry was added.
-- Why deferred: a fix takes `|` as the pass takes `&`, and `~` of a
-  Boolean as it takes `not`; that nests the guards of every kernel with
-  such a mask, a change of the generated code of loops that pack on
-  `main`, beyond the change that found it. The other repair, the element
-  loop for such a mask as a loop with a device pointer has it, takes the
-  packets from the loops of few lanes, whose flat guard compiles.
-- Pinned by: `test_a_guard_of_or_masks_by_lane_is_one_flat_conjunction_pin`
-  in `test/test_cute_pointer_packets.py`.
 
 ## host-subscript-short-of-the-tensors-rank-is-an-internal-error
 

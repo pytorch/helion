@@ -39,6 +39,7 @@ from helion._testing.cute_affine_vector_model import Float32
 from helion._testing.cute_affine_vector_model import Pointer
 from helion._testing.cute_affine_vector_model import Tensor
 from helion._testing.cute_affine_vector_model import Uint32
+from helion._testing.cute_affine_vector_model import execute
 from helion._testing.cute_affine_vector_model import predicated_vector_load
 from helion._testing.cute_affine_vector_model import rewrite
 from helion._testing.cute_affine_vector_model import vector_load
@@ -246,7 +247,7 @@ def _wrapper(tree: ast.AST) -> ast.If | None:
 @pytest.mark.parametrize("kernel", list(_KERNELS))
 def test_the_knob_decides_what_a_lane_independent_mask_conditions(kernel: str) -> None:
     source_text, masks = _KERNELS[kernel]
-    plain, _ = rewrite(source_text, device_pointers=True)
+    plain, _ = rewrite(source_text, device_pointers=True, integer_parameters=_INTEGERS)
     # Off: every mask of the loop is a term of the one guard of its packets,
     # and nothing stands around that choice.
     (arm,) = _arms(plain)
@@ -712,7 +713,19 @@ def test_a_definition_of_the_scope_holds_until_the_loop_binds_what_it_reads() ->
     )
     tree = _packets(source_text)
     (arm,) = _arms(tree)
-    assert "live" in ast.unparse(arm.test)
+    assert isinstance(arm.test, ast.Name)
+    flag = arm.test.id
+    assert any(
+        isinstance(node, ast.If)
+        and "live" in ast.unparse(node.test)
+        and any(
+            isinstance(statement, ast.Assign)
+            and ast.unparse(statement.targets[0]) == flag
+            and "base" in ast.unparse(statement.value)
+            for statement in node.body
+        )
+        for node in ast.walk(tree)
+    )
     assert "_cute_load_v16b_if" not in ast.unparse(tree)
     for live, start in ((False, float("nan")), (True, 32.0)):
         expected, _ = _run(ast.parse(source_text), 16, live=live, extra=start)
@@ -798,11 +811,7 @@ def test_a_float_converted_in_an_address_keeps_its_mask_on_the_fragment() -> Non
     # ``extra`` is a float here, and the load's mask is what keeps its
     # conversion from a NaN or an infinity.  A predicated packet would
     # compute the address whatever the mask: the load takes none, and its
-    # mask stays a term of the arm's guard, as without the knob.  (That
-    # guard computes the conversion beside the mask on the device, with
-    # the knob or without: KNOWN_GAPS.md,
-    # cute-lane-arm-guard-computes-masked-addresses.  This module's model
-    # runs the guard as Python, whose ``and`` skips it.)
+    # mask guards the statement that computes the packet requirements.
     source_text = (
         _HEAD.format(lanes=4)
         + "                value = (out.iterator + (cutlass.Int32(extra)"
@@ -916,6 +925,7 @@ def test_fp16_lanes_keep_their_mask_on_the_fragment() -> None:
     assert isinstance(function, ast.FunctionDef)
     rewriter = _Vectorizer(
         function.body,
+        tensor_ranks={"out": 1},
         strides={("out", 0): 1},
         alignments={"out": 16},
         dtypes={"out": "cutlass.Float16"},
@@ -1030,34 +1040,199 @@ _CONVERTED_OFFSET = (
 
 # The guard is the same pass's with the knob off and on.
 @pytest.mark.parametrize("knob", [False, True], ids=["off", "on"])
-def test_the_arm_guard_computes_a_masked_address_pin(knob: bool) -> None:
-    # KNOWN_GAPS.md, cute-lane-arm-guard-computes-masked-addresses: the
-    # fast arm's guard holds the mask of an access and a check that
-    # computes the access's address (its alignment) as terms of one
-    # ``and``, which the device evaluates in full, so the conversion that
-    # the mask guards runs where the mask is false.  (A division in such an
-    # address keeps the element loop; a conversion of a name that the scope
-    # does not prove an integer does not yet.)  The rendered guard is read:
-    # this module's model runs it as Python, whose ``and`` stops at the
-    # mask.
-    assert "def kernel(src, out, " in _CONVERTED_OFFSET
+def test_the_packet_alignment_check_runs_under_the_address_mask(knob: bool) -> None:
     tree, changed = rewrite(
         _CONVERTED_OFFSET,
         masked_packets=knob,
         integer_parameters=_INTEGERS,
     )
     assert changed == 1
-    (arm,) = _arms(tree)
+    # CuTe evaluates a dynamic Boolean conjunction eagerly. The statement
+    # guarding the alignment check must establish the mask before the cast.
+    (protected,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and "extra == extra" in ast.unparse(node.test)
+        and any(
+            "cutlass.Int32(extra)" in ast.unparse(stmt) and "% 4" in ast.unparse(stmt)
+            for stmt in node.body
+        )
+    ]
+    assert "cutlass.Int32(extra)" not in ast.unparse(protected.test)
+    assert _arms(tree)
 
-    def terms(test: ast.expr) -> list[str]:
-        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
-            return [text for value in test.values for text in terms(value)]
-        return [ast.unparse(test)]
 
-    guard = terms(arm.test)
-    assert "extra == extra" in guard
-    checks = [term for term in guard if "cutlass.Int32(extra)" in term]
-    assert checks and all(term.endswith("== 0") for term in checks)
+def test_a_trace_time_float_and_a_nested_conversion_keep_the_scalar_guard() -> None:
+    constexpr = _CONVERTED_OFFSET.replace(
+        "valid, extra):", "valid, extra: cutlass.Constexpr):"
+    )
+    nested = _CONVERTED_OFFSET.replace(
+        " if extra == extra and mask_1 else cutlass.Float32(0)",
+        " if cutlass.Int32(extra) >= 0 else cutlass.Float32(0)) if extra == extra and mask_1 else cutlass.Float32(0)",
+    ).replace("value = (src.iterator", "value = ((src.iterator")
+    for source in (constexpr, nested):
+        tree, changed = rewrite(source, integer_parameters=_INTEGERS)
+        assert changed == 0
+        assert ast.dump(tree) == ast.dump(ast.parse(source))
+
+
+def test_python_address_values_and_short_circuits_keep_the_element_loop() -> None:
+    source = _CONVERTED_OFFSET
+    local_nan = source.replace(
+        "    for tile_offset_1", '    extra = float("nan")\n    for tile_offset_1', 1
+    )
+    ordered_mask = (
+        source.replace("cutlass.Int32(extra) + ", "")
+        .replace(
+            "extra == extra and mask_1",
+            "extra == extra and cutlass.Int32(extra) >= 0 and mask_1",
+        )
+        .replace("valid, extra):", "valid, extra: cutlass.Constexpr):")
+    )
+    wide = source.replace("cutlass.Int32(extra)", "cutlass.Int32(1 << 64)")
+    for text in (local_nan, ordered_mask, wide):
+        tree, changed = rewrite(text, integer_parameters=_INTEGERS)
+        assert not changed, text
+        assert ast.dump(tree) == ast.dump(ast.parse(text))
+
+
+def test_generated_write_drops_a_formals_runtime_cast_proof() -> None:
+    source = _CONVERTED_OFFSET.replace(
+        "extra == extra and mask_1", "extra == 0 and mask_1"
+    )
+    tree = ast.parse(source)
+    function = tree.body[0]
+    assert isinstance(function, ast.FunctionDef)
+    assign = ast.parse("extra = 1 << 64").body[0]
+    assert isinstance(assign, ast.Assign)
+    (target,) = assign.targets
+    assert isinstance(target, ast.Name)
+    target.ctx = ast.Load()
+    function.body.insert(0, assign)
+    original = ast.dump(tree)
+    lowered, changed = rewrite(tree, integer_parameters=_INTEGERS)
+    assert not changed
+    assert ast.dump(lowered) == original
+
+
+def test_implicit_mask_operands_and_renamed_induction_values_stay_lazy() -> None:
+    for carried in (False, True):
+        function = ast.parse(
+            _CONVERTED_OFFSET.replace(
+                "cutlass.Int32(extra)",
+                "cutlass.Int32(carried)" if carried else "cutlass.Int32(0)",
+            ).replace(
+                "extra == extra and mask_1",
+                "carried == 0 and mask_1"
+                if carried
+                else "j == 0 and cutlass.Int32(0) <= (j << 64) and mask_1",
+            )
+        ).body[0]
+        assert isinstance(function, ast.FunctionDef)
+        loop = ast.parse("for j in cutlass.range_constexpr(2): pass").body[0]
+        assert isinstance(loop, ast.For)
+        loop.body = list(function.body)
+        function.body = [loop]
+        if carried:
+            function.body.insert(0, ast.parse("carried = 0").body[0])
+            loop.body.append(ast.parse("next_carried = 1 << 64").body[0])
+        source = ast.unparse(function)
+        tree, changed = rewrite(
+            source,
+            integer_parameters=_INTEGERS,
+            renames={"next_carried": "carried"} if carried else {},
+        )
+        assert changed == 0, source
+        assert ast.dump(tree) == ast.dump(ast.parse(source))
+
+
+def test_implicit_pointer_offsets_must_fit_when_cute_traces_the_guard() -> None:
+    function = ast.parse(
+        _CONVERTED_OFFSET.replace(
+            "src.iterator + (cutlass.Int32(extra) + cutlass.Int32(indices_1))",
+            "src.iterator + (cutlass.Int32(0) + j * 1073741824 * 1073741824 * 16)"
+            " + cutlass.Int32(indices_1)",
+        ).replace("extra == extra and mask_1", "j == 0 and mask_1")
+    ).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    loop = ast.parse("for j in cutlass.range_constexpr(2): pass").body[0]
+    assert isinstance(loop, ast.For)
+    loop.body, function.body = function.body, [loop]
+    source = ast.unparse(function)
+    assert "j * 1073741824" in source
+    tree, changed = rewrite(source, integer_parameters=_INTEGERS)
+    assert changed == 0 and ast.dump(tree) == ast.dump(ast.parse(source))
+    safe = source.replace("1073741824", "16")
+    assert rewrite(safe, integer_parameters=_INTEGERS)[1] == 1
+
+
+def test_later_comparison_reads_its_held_value_and_accepts_float_literals() -> None:
+    source = _CONVERTED_OFFSET.replace("cutlass.Int32(extra) + ", "").replace(
+        "extra == extra and mask_1", "live and extra < 1e20 and mask_1"
+    )
+    for expr in ("extra", "extra * 0.5", "-(extra * 0.5)", "(extra + 0.5) * 4"):
+        predicate = source.replace("extra < 1e20", f"{expr} < 1e20")
+        assert rewrite(predicate, integer_parameters=_INTEGERS)[1] == 1
+    unsafe = source.replace(
+        "extra < 1e20", "extra * (0.5 + cutlass.Int32(1 << 64)) < 1e20"
+    )
+    assert rewrite(unsafe, integer_parameters=_INTEGERS)[1] == 0
+    held = source.replace(
+        "    for tile_offset_1",
+        "    index = (src.iterator + 0).load() if predicate() else cutlass.Int32(0)\n"
+        "    for tile_offset_1",
+        1,
+    ).replace("extra < 1e20", "index >= 0")
+    assert rewrite(held, integer_parameters=_INTEGERS)[1] == 1
+
+
+def test_later_comparison_cannot_negate_a_possible_device_boolean() -> None:
+    source = _CONVERTED_OFFSET.replace("cutlass.Int32(extra) + ", "").replace(
+        "extra == extra and mask_1", "j == 0 and -v == 0 and mask_1"
+    )
+    function = ast.parse(source).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    loop = ast.parse(
+        "for j in cutlass.range_constexpr(2): v = 0 if j == 0 else live"
+    ).body[0]
+    assert isinstance(loop, ast.For)
+    loop.body.extend(function.body)
+    function.body = [loop]
+    source = ast.unparse(function)
+    tree, changed = rewrite(source, integer_parameters=_INTEGERS)
+    assert not changed and ast.dump(tree) == ast.dump(ast.parse(source))
+
+
+def test_predicated_loads_with_different_masks_guard_a_converted_offset() -> None:
+    source = (
+        _HEAD.format(lanes=4).replace(
+            "def kernel(out, source, target, length, live, valid, extra):",
+            "def kernel(src, out, start, length, extra, valid):",
+        )
+        + "                first = (src.iterator + (4 * cutlass.Int32(extra) + cutlass.Int32(indices_1))).load() if extra == extra else cutlass.Float32(0)\n"
+        + "                second = (src.iterator + cutlass.Int32(indices_1)).load() if valid else cutlass.Float32(0)\n"
+        + _store(_OUT, "True", "first + second")
+    )
+    tree, changed = rewrite(source, integer_parameters=frozenset({"length", "start"}))
+    assert changed == 1
+    predicated = [
+        ast.unparse(call)
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "_cute_load_v16b_if"
+    ]
+    assert predicated and all("cutlass.Int32(extra)" not in call for call in predicated)
+    for extra in (float("nan"), 0.0):
+        args = (extra, True)
+        expected, _ = execute(ast.parse(source), 0, 16, extra_args=args)
+        actual, _ = execute(
+            tree,
+            0,
+            16,
+            extra_args=args,
+            extra_globals={"_cute_load_v16b_if": predicated_vector_load},
+        )
+        assert actual == expected
 
 
 @pytest.mark.parametrize(
@@ -1562,3 +1737,35 @@ def test_masked_packets_skip_the_store_a_launch_does_not_want() -> None:
         torch.cuda.synchronize()
         assert torch.equal(out, expected)
         assert torch.equal(mirror, expected if want else untouched)
+
+
+def test_packet_offset_must_be_integral_for_each_conditional_payload() -> None:
+    rewriter = _Vectorizer(
+        ast.parse(
+            "for j in cutlass.range_constexpr(2):\n    off = 0 if j == 0 else extra"
+        ).body,
+        strides={},
+        alignments={},
+        dtypes={"src": "cutlass.Float32"},
+        disjoint=set(),
+        constexpr={},
+        parameter_names=frozenset({"src", "extra"}),
+    )
+    pointer = ast.parse("src.iterator + off", mode="eval").body
+    assert not rewriter._pointer_offsets_fit(pointer, {}, "lane")
+
+
+@pytest.mark.parametrize("written", ["start", "carried"])
+def test_packet_alignment_invalidates_rebound_constexprs(written: str) -> None:
+    rewriter = _Vectorizer(
+        ast.parse(f"for j in cutlass.range_constexpr(2):\n    {written} = 1").body,
+        strides={},
+        alignments={},
+        dtypes={},
+        disjoint=set(),
+        constexpr={"start": 0, "stable": 4},
+        renames={"carried": "start"} if written == "carried" else {},
+    )
+    for name, expected in (("stable", True), ("start", False)):
+        offset = ast.parse(name, mode="eval").body
+        assert rewriter.prefix_divisible(offset, 4, {}, frozenset()) == expected

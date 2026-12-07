@@ -2713,6 +2713,25 @@ def test_masked_load_in_a_default_uses_enclosing_offset_facts(form: str) -> None
     assert "_cute_element_policy_load_if" not in code
 
 
+def test_numeric_address_of_an_inner_pointer_requires_an_integer_offset() -> None:
+    facts = _MaskedAddressFacts.from_body(
+        ast.parse(
+            "for j in cutlass.range_constexpr(2):\n"
+            "    off = 0 if j == 0 else device_float"
+        ).body,
+        {"source", "device_float"},
+        integer_parameters={"source"},
+        runtime_parameters={"source", "device_float"},
+    )
+    for name, expected in (("off", False), ("source", True)):
+        pointer = ast.parse(
+            f"(cute.make_ptr(cutlass.Float32, cutlass.Int64(source), "
+            f"cute.AddressSpace.gmem) + {name}).toint()",
+            mode="eval",
+        ).body
+        assert facts.python_operands_fit(pointer) == expected
+
+
 @pytest.mark.parametrize("shared_at", ["default", "before", "after"])
 def test_a_shared_expression_keeps_the_hint_of_its_own_scope(shared_at: str) -> None:
     fn = ast.parse(

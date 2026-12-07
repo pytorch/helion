@@ -401,8 +401,11 @@ def test_owned_cache_composes_with_vector_packets_and_scalar_tails(n, stride, al
         },
         alignments={"x": 16 if aligned else 1, "out": 16},
         dtypes={"x": "cutlass.Float32", "out": "cutlass.Float32"},
+        tensor_ranks={"x": 2, "out": 2},
         disjoint={frozenset({"x", "out"})},
         constexpr={"BLOCK": 8},
+        parameter_names=frozenset(arg.arg for arg in original.args.args),
+        integer_parameters=frozenset({"n", "row"}),
         private_accesses=private_fragment_accesses(cached.body, cached.fragments),
     )
     body = vectorizer.body(cached.body)
@@ -429,8 +432,11 @@ def test_private_cache_does_not_make_unknown_memory_accesses_vectorizable():
         strides={("x", 0): 32, ("x", 1): 1, ("out", 0): 32, ("out", 1): 1},
         alignments={"x": 16, "out": 16},
         dtypes={"x": "cutlass.Float32", "out": "cutlass.Float32"},
+        tensor_ranks={"x": 2, "out": 2},
         disjoint={frozenset({"x", "out"})},
         constexpr={"BLOCK": 8},
+        parameter_names=frozenset(arg.arg for arg in original.args.args),
+        integer_parameters=frozenset({"n", "row"}),
         private_accesses=private_fragment_accesses(body, cached.fragments),
     )
     rewritten = ast.unparse(
