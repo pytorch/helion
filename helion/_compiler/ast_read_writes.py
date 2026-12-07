@@ -38,7 +38,9 @@ def binding_field(node: ast.AST) -> str | None:
     """Which child field is an lvalue, even if a generated target has Load context."""
     if isinstance(node, (ast.Assign, ast.Delete)):
         return "targets"
-    if isinstance(node, (ast.For, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
+    if isinstance(
+        node, (ast.For, ast.comprehension, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)
+    ):
         return "target"
     if isinstance(node, ast.withitem):
         return "optional_vars"

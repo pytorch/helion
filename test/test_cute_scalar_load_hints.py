@@ -241,11 +241,23 @@ def test_the_hint_a_slot_gives_its_tensors_element_loads() -> None:
 _HINTS = {"x": ("cutlass.Float32", "l2_last"), "w": ("cutlass.Int64", "l1_l2_last")}
 
 
-def _hint(body: str, parameters: str = "x, w, y") -> str:
+def _hint(
+    body: str,
+    parameters: str = "x, w, y, i, s",
+    *,
+    nonboolean: frozenset[str] = frozenset({"i", "s"}),
+) -> str:
     definition = ast.parse(f"def kernel({parameters}):\n    {body}").body[0]
     assert isinstance(definition, ast.FunctionDef)
     return "\n".join(
-        ast.unparse(statement) for statement in hint_element_loads(definition, _HINTS)
+        ast.unparse(statement)
+        for statement in hint_element_loads(
+            definition,
+            _HINTS,
+            integer_parameters=frozenset({"i", "s"}),
+            nonboolean_parameters=nonboolean,
+            tensor_ranks={"x": 2, "w": 2},
+        )
     )
 
 
@@ -372,6 +384,160 @@ def test_only_a_plain_address_is_evaluated_outside_its_mask() -> None:
             f"a = _cute_element_policy_load_if(x.iterator + {offset}, m, "
             "cutlass.Float32, 'l2_last')"
         )
+
+
+def test_negation_of_a_device_boolean_stays_under_the_load_mask() -> None:
+    for pointer in ("x.iterator + -i", "x.iterator - i", "x.iterator + 1 - i"):
+        body = f"a = ({pointer}).load() if m else cutlass.Float32(0)"
+        assert _hint(body, "x, i: cutlass.Boolean, m", nonboolean=frozenset()) == body
+        assert "_cute_element_policy_load_if" in _hint(body)
+
+
+def test_implicit_pointer_negation_checks_named_pointers_and_python_unsigned_wrappers() -> (
+    None
+):
+    for offset in ("b", "cutlass.Uint64(18446744073709551615)"):
+        for pointer in ("x.iterator", "p", "(p + 1)"):
+            definition = ast.parse(
+                f"def kernel(x, b: cutlass.Boolean, m):\n"
+                f"    p = x.iterator\n"
+                f"    a = _cute_scalar_policy_load({pointer} - {offset}, cutlass.Float32, 'last') if m else cutlass.Float32(0)"
+            ).body[0]
+            assert isinstance(definition, ast.FunctionDef)
+            lowered = hint_element_loads(definition, _HINTS)
+            assert "_cute_element_policy_load_if" not in ast.unparse(
+                ast.Module(body=lowered, type_ignores=[])
+            )
+    # A bounded non-Boolean offset of a named pointer still takes its hint.
+    body = "p = x.iterator\n    a = _cute_scalar_policy_load(p - i, cutlass.Float32, 'last') if m else cutlass.Float32(0)"
+    assert "_cute_element_policy_load_if" in _hint(body)
+
+
+def test_unary_plus_only_exposes_ordinary_python_integer_operands() -> None:
+    for offset, expected in (
+        ("+i", False),
+        ("+cutlass.Int32(1)", False),
+        ("+1", True),
+        ("~cutlass.Float32(i)", False),
+        ("~i", True),
+    ):
+        lowered = _hint(
+            f"a = (x.iterator + ({offset})).load() if m else cutlass.Float32(0)"
+        )
+        assert ("_cute_element_policy_load_if" in lowered) is expected
+
+
+def test_bitwise_invert_of_a_held_device_float_stays_under_the_mask() -> None:
+    body = "v = cutlass.Float32(i)\n    a = (x.iterator + ~v).load() if m else cutlass.Float32(0)"
+    assert "_cute_element_policy_load_if" not in _hint(body)
+
+
+def test_invert_of_a_held_integer_or_float_comparison_retains_the_hint() -> None:
+    for comparison in ("i < s", "operator.ge(cutlass.Float32(i), cutlass.Float32(s))"):
+        body = f"flag = {comparison}\n    a = (x.iterator + cutlass.Int32(1) * ~flag).load() if m else cutlass.Float32(0)"
+        assert "_cute_element_policy_load_if" in _hint(body)
+
+
+def test_a_nested_hint_keeps_a_closed_over_comparison_boolean() -> None:
+    result = _hint(
+        "flag = i < s\n    def read():\n        return (x.iterator + cutlass.Int32(1) * ~flag).load() if m else cutlass.Float32(0)"
+    )
+    assert "_cute_element_policy_load_if" in result
+
+
+def test_comparisons_in_emitted_int32_address_casts_keep_their_hints() -> None:
+    for comparison in (
+        "i < s",
+        "(i >= 0) & (i < s)",
+        "operator.and_(operator.ge(i, 0), operator.lt(i, s))",
+    ):
+        for offset in ("flag", "~flag"):
+            result = _hint(
+                f"flag = {comparison}\n    a = (x.iterator + cutlass.Int32({offset})).load() if m else cutlass.Float32(0)"
+            )
+            assert "_cute_element_policy_load_if" in result
+    direct = _hint(
+        "a = (x.iterator + cutlass.Int32((i >= 0) & (i < s))).load() if m else cutlass.Float32(0)"
+    )
+    assert "_cute_element_policy_load_if" in direct
+
+
+def test_comparison_replay_requires_integers_while_a_held_chain_keeps_boolean_kind() -> (
+    None
+):
+    statement = (
+        "a = (x.iterator + cutlass.Int32(FLAG)).load() if m else cutlass.Float32(0)"
+    )
+    for comparison in ("(f & i) < s", "f < g", "0 <= i < s"):
+        inline = _hint(
+            statement.replace("FLAG", comparison),
+            "x, i: cutlass.Int32, s: cutlass.Int32, f: cutlass.Float8E4M3FN, g: cutlass.Float8E5M2, m",
+        )
+        assert "_cute_element_policy_load_if" not in inline
+    held = _hint("flag = 0 <= i < s\n    " + statement.replace("FLAG", "~flag"))
+    assert "_cute_element_policy_load_if" in held
+
+
+def test_comparison_with_a_hierarchical_local_layout_stays_in_the_mask() -> None:
+    for value in ("layout.shape[0]", "component"):
+        body = f"layout = cute.make_layout(((2, 8), 4))\n    component = layout.shape[0]\n    a = (x.iterator + cutlass.Int32({value} < 4)).load() if m else cutlass.Float32(0)"
+        assert "_cute_element_policy_load_if" not in _hint(body)
+    beyond = _hint(
+        "a = (x.iterator + cutlass.Int32(x.shape[2] < i)).load() if m else cutlass.Float32(0)"
+    )
+    assert "_cute_element_policy_load_if" not in beyond
+    plain = _hint(
+        "a = (x.iterator + cutlass.Int32(x.layout.stride[0] < i)).load() if m else cutlass.Float32(0)"
+    )
+    assert "_cute_element_policy_load_if" in plain
+
+
+def test_a_closure_inherits_only_still_valid_launch_tensor_ranks() -> None:
+    def render(rebind: bool) -> str:
+        declaration = "    x = cute.make_layout(((2, 8), 4))\n" if rebind else ""
+        definition = ast.parse(
+            "def kernel(src,x,m):\n"
+            + declaration
+            + "    def read():\n        component = x.shape[0]\n        return (src.iterator + component).load() if m else cutlass.Float32(0)\n    return read()"
+        ).body[0]
+        assert isinstance(definition, ast.FunctionDef)
+        body = hint_element_loads(
+            definition,
+            {"src": ("cutlass.Float32", "l2_last")},
+            flat_tensors=frozenset({"src", "x"}),
+            tensor_ranks={"src": 1, "x": 2},
+        )
+        return ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+    assert "_cute_element_policy_load_if" in render(False)
+    assert "_cute_element_policy_load_if" not in render(True)
+
+
+def test_hinted_eager_address_requires_an_integer_cast_operand() -> None:
+    pointer = "x.iterator + cutlass.Int32(extra)"
+    load = f"a = ({pointer}).load() if m else cutlass.Float32(0)"
+    assert _hint(load, "x, m, extra") == load
+    integer = _hint("extra = cutlass.Int32(2)\n    " + load)
+    assert "_cute_element_policy_load_if(" in integer
+    rebound = _hint(
+        "extra = cutlass.Int32(2)\n    if m:\n        extra = cutlass.Float32(v)\n    "
+        + load
+    )
+    assert "_cute_element_policy_load_if(" not in rebound
+
+
+def test_integer_clamps_inside_an_expression_keep_the_cache_hint() -> None:
+    body = (
+        "lo = cutlass.Int32(i)\n    hi = cutlass.Int32(s)\n    "
+        "off = cute.math.min(lo, hi, propagate_nan=True) + 1\n    "
+        "a = (x.iterator + cutlass.Int32(off)).load() if m else cutlass.Float32(0)"
+    )
+    assert "_cute_element_policy_load_if(" in _hint(body)
+    nested_mod = body.replace(
+        "cute.math.min(lo, hi, propagate_nan=True) + 1",
+        "_cute_python_mod(cute.math.min(lo, hi, propagate_nan=True), 8)",
+    )
+    assert "_cute_element_policy_load_if(" in _hint(nested_mod)
 
 
 def test_a_gather_through_a_loaded_index_is_predicated_on_its_name() -> None:

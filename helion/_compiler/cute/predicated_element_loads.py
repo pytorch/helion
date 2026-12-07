@@ -39,8 +39,8 @@ zero-filled predicated load:
   parameter's).  The predicated form evaluates the address where the mask
   is false too, so the address is plain arithmetic
   (``scalar_policy_loads._is_plain_address``).  A test the DSL decides
-  while tracing (a literal, a name bound once to one, a
-  ``cutlass.const_expr``) is no mask: such a statement is a plain load, or
+  while tracing (an expression over literals, constexpr parameters or constexpr loop
+  indices, including values derived from them, or a ``cutlass.const_expr``) is no mask: such a statement is a plain load, or
   none, in the traced kernel and stays as it is.
 * For the fill: ``NAME`` and every cast of it on the way are bound once in
   the kernel and read once, by the next link, all of them statements of the
@@ -98,12 +98,10 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from ...language import _tracing_ops
 from ...language import tile_ops
 from ...language.memory_ops import load
+from ..ast_read_writes import binding_names
+from ..ast_read_writes import binding_targets
 from ..indexing_strategy import subscript_index_chain
 from ._ast_pass_utils import call_path_str
-from ._ast_pass_utils import is_trace_time_test
-from ._ast_pass_utils import loop_target_names
-from ._ast_pass_utils import names_read
-from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import same_expr
 from ._ast_pass_utils import statement_lists
 from .analysis.match_common import node_tensor
@@ -111,9 +109,10 @@ from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .flat_gather_lane import match_flat_gather_lane
 from .gathered_bounds import _is_broadcast_view
-from .scalar_policy_loads import _is_plain_address
 from .scalar_policy_loads import _is_zero_of
+from .scalar_policy_loads import _MaskedAddressFacts
 from .scalar_policy_loads import _pointer_tensor
+from .scalar_policy_loads import integer_tensor_names
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -559,34 +558,31 @@ class _Constant(NamedTuple):
     kind: torch.dtype | type
 
 
+def _read_counts(root: ast.AST) -> Counter[str]:
+    """Count reads by occurrence, including shared generated Name nodes."""
+    read: Counter[str] = Counter()
+    for node in ast.walk(root):
+        if isinstance(node, ast.Name):
+            read[node.id] += 1
+        for target in binding_targets(node):
+            if isinstance(target, ast.Name):
+                read[target.id] -= 1
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            read[node.target.id] += 1
+    return +read
+
+
 class _Kernel:
     """What the proofs read of the whole kernel: how often each name is
     bound and read, and the constants bound to names."""
 
-    def __init__(self, definition: ast.FunctionDef) -> None:
+    def __init__(self, definition: ast.FunctionDef, facts: _MaskedAddressFacts) -> None:
         self.parameters = {argument.arg for argument in definition.args.args}
-        self.bound: Counter[str] = Counter()
-        self.read: Counter[str] = Counter()
-        self.values: dict[str, ast.expr] = {}
-        body = ast.Module(body=definition.body, type_ignores=[])
-        for node in ast.walk(body):
-            if isinstance(node, ast.Name):
-                if isinstance(node.ctx, ast.Load):
-                    self.read[node.id] += 1
-                else:
-                    self.bound[node.id] += 1
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                self.values[node.targets[0].id] = node.value
-        for name in loop_target_names(body):
-            if isinstance(name.ctx, ast.Load):
-                # A loop target built without a Store context: a binding,
-                # counted above as a read.
-                self.bound[name.id] += 1
-                self.read[name.id] -= 1
+        counts, self.values, _, self.rebound_by_closure = facts._bindings
+        self.bound = counts.copy()
+        self.bound.update(self.rebound_by_closure)
+        # A nested function may keep a captured outer assignment live.
+        self.read = _read_counts(ast.Module(body=definition.body, type_ignores=[]))
 
     def single_use(self, name: str) -> bool:
         """Bound once in the kernel's body and read once.  (For the target
@@ -594,25 +590,6 @@ class _Kernel:
         which is what ``_folded_fill`` asks about: that reader then sees
         this assignment's value and nothing else does.)"""
         return self.bound[name] == 1 and self.read[name] == 1
-
-    def decided_while_tracing(self, test: ast.expr) -> bool:
-        """Whether the DSL evaluates ``test`` as Python while it traces the
-        kernel: a literal, a name whose only binding is a literal, a
-        ``cutlass.const_expr`` call, or ``and`` / ``or`` / ``not`` of
-        those."""
-        if isinstance(test, ast.Constant) or is_trace_time_test(test):
-            return True
-        if isinstance(test, ast.Name):
-            return (
-                self.bound[test.id] == 1
-                and test.id not in self.parameters
-                and isinstance(self.values.get(test.id), ast.Constant)
-            )
-        if isinstance(test, ast.BoolOp):
-            return all(self.decided_while_tracing(value) for value in test.values)
-        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-            return self.decided_while_tracing(test.operand)
-        return False
 
     def constant(self, node: ast.expr, depth: int = 0) -> _Constant | None:
         """The number ``node`` evaluates to wherever it is evaluated, and
@@ -659,7 +636,10 @@ class _Kernel:
 
 
 def _masked_load(
-    stmt: ast.stmt, kernel: _Kernel, tensors: Mapping[str, torch.dtype]
+    stmt: ast.stmt,
+    kernel: _Kernel,
+    tensors: Mapping[str, torch.dtype],
+    facts: _MaskedAddressFacts,
 ) -> _MaskedLoad | None:
     """``stmt`` as a masked element load the predicated form may replace
     (module docstring, first item)."""
@@ -681,16 +661,15 @@ def _masked_load(
         return None
     pointer = load.func.value
     tensor = _pointer_tensor(pointer)
-    if tensor is None or kernel.bound[tensor] or not _is_plain_address(pointer):
+    if tensor is None or kernel.bound[tensor]:
         return None
     orelse = stmt.value.orelse
-    if not isinstance(orelse, ast.Call) or kernel.decided_while_tracing(
-        stmt.value.test
-    ):
+    if not isinstance(orelse, ast.Call) or facts.trace_time(stmt.value.test):
         return None
     dtype = call_path_str(orelse.func)
     if (
         dtype not in _ELEMENT_DTYPES
+        or not facts.may_expose(pointer)
         or not _is_zero_of(orelse, dtype)
         # The helper reads as many bytes as ``T`` has: the tensor's own.
         # ``tensors`` names the global tensor parameters and nothing else.
@@ -709,7 +688,9 @@ def _folded_fill(
     second item)."""
     if not _is_pure_test(load.mask):
         return None
-    mask_names = names_read(load.mask)
+    mask_names = _read_counts(load.mask).keys()
+    if mask_names & kernel.rebound_by_closure:
+        return None
     element, carrier = _ELEMENT_DTYPES[load.dtype]
     name = load.name
     dtype = element
@@ -720,10 +701,10 @@ def _folded_fill(
         reader = None
         for later in range(position + 1, len(statements)):
             stmt = statements[later]
-            if name in names_read(stmt):
+            if _read_counts(stmt)[name]:
                 reader = later
                 break
-            if _binds(stmt) & mask_names:
+            if binding_names(stmt) & mask_names:
                 return None
         if reader is None:
             return None
@@ -771,16 +752,16 @@ def _folded_fill(
         return _bits(held, element, carrier), stmt
 
 
-def _binds(stmt: ast.stmt) -> set[str]:
-    """The names ``stmt`` binds, anywhere inside it, loop targets built
-    without a Store context among them."""
-    return names_stored_or_deleted(stmt) | {name.id for name in loop_target_names(stmt)}
-
-
 def predicate_element_loads(
     definition: ast.FunctionDef,
     tensors: Mapping[str, torch.dtype],
     hints: Mapping[str, tuple[str, str] | None],
+    *,
+    integer_parameters: frozenset[str] = frozenset(),
+    nonboolean_parameters: frozenset[str] = frozenset(),
+    tensor_ranks: Mapping[str, int] | None = None,
+    constexpr_names: frozenset[str] = frozenset(),
+    constexpr_values: Mapping[str, int] | None = None,
 ) -> list[ast.stmt]:
     """The body of the kernel ``definition`` with its masked element loads
     as predicated loads (module docstring).
@@ -792,10 +773,25 @@ def predicate_element_loads(
     to its predicated loads that take a fill, and keeps its zero-filled
     masked loads for ``hint_element_loads``.
     """
-    kernel = _Kernel(definition)
+    facts = _MaskedAddressFacts.from_definition(
+        definition,
+        integer_parameters,
+        integer_tensor_names(tensors),
+        constexpr_names,
+        constexpr_values,
+        nonboolean_parameters=nonboolean_parameters,
+        flat_tensors=tensors.keys(),
+        tensor_ranks=tensor_ranks,
+        nonboolean_tensors={
+            name for name, dtype in tensors.items() if dtype != torch.bool
+        },
+    )
+    kernel = _Kernel(definition, facts)
     for statements in statement_lists(definition.body):
         for index, stmt in enumerate(statements):
-            load = _masked_load(stmt, kernel, tensors)
+            if stmt not in facts.scope_nodes:
+                continue
+            load = _masked_load(stmt, kernel, tensors, facts)
             if load is None:
                 continue
             assert isinstance(stmt, ast.Assign)
