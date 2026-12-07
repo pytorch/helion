@@ -1192,7 +1192,7 @@ class TestDsmem(TestCase):
         """With an entry on, the launch takes the SMs whole clusters keep
         resident (132 of 148 in clusters of 4), host and device alike, with
         no ``persistent_reserved_sms``; a capacity of 4 SMs leaves a producer
-        root of more than one wave, and of 2 no whole cluster: both are
+        root of more than one wave, and of none no whole cluster: both are
         refused."""
         args = _split_k_inputs(splits=4)
         with (
@@ -1208,13 +1208,56 @@ class TestDsmem(TestCase):
         self.assertNotIn(", 148)", code)
         for capacity, reason in (
             (4, "C2: a producer root of more than one wave"),
-            (2, "C2: clusters of 4 keep 2 SMs resident"),
+            (0, "C2: clusters of 4 keep 0 SMs resident"),
         ):
             with mock.patch(
                 "helion._testing.triton_codegen._cluster_capacity",
                 return_value=capacity,
             ):
                 self.assertIn(reason, self._refusal(split_k_parts, args, _DSMEM_RING))
+
+    def test_odd_clusters_keep_the_next_even_count(self) -> None:
+        """Clusters of odd size keep the next even size's count resident
+        (GB300's driver table: 3 -> 36 x 3, 5 -> 23 x 5, 7 -> 15 x 7), even
+        sizes the driver's own, and reserved SMs come off it."""
+        from helion.runtime.triton import launcher
+
+        clusters = {1: 152, 2: 76, 3: 46, 4: 36, 5: 28, 6: 23, 7: 15, 8: 15}
+        device = torch.device("cuda", 0)
+        properties = SimpleNamespace(multi_processor_count=152, major=10, minor=0)
+        with (
+            patch.object(
+                launcher,
+                "_cluster_capacity",
+                side_effect=lambda index, size: clusters[size] * size,
+            ),
+            patch("torch.cuda.get_device_properties", return_value=properties),
+            patch("torch.version.hip", None),
+        ):
+            capacities = {
+                size: launcher.get_cluster_capacity(device, size) for size in clusters
+            }
+            self.assertEqual(
+                capacities,
+                {1: 152, 2: 152, 3: 108, 4: 144, 5: 115, 6: 138, 7: 105, 8: 120},
+            )
+            self.assertEqual(
+                helion.runtime.get_num_sm(device, reserved_sms=6, cluster_size=3),
+                102,
+            )
+
+    def test_odd_cluster_schedule_takes_the_paired_count(self) -> None:
+        """The static schedule and the host's check take the paired count:
+        111 SMs in clusters of 3 and 120 in clusters of 5 under the 148-SM
+        model, not 147 and 145."""
+        for splits, workers in ((3, 111), (5, 120)):
+            with gluon_cpu_codegen():
+                code = split_k_parts.bind(
+                    _split_k_inputs(splits=splits)
+                ).to_triton_code(helion.Config(**_DSMEM_RING))
+            self.assertIn(
+                f"built for {workers} SMs in clusters of {splits}", code, splits
+            )
 
     def test_search_never_proposes_entries(self) -> None:
         """``cross_loop_dsmem`` is a hand override: the search's random configs
