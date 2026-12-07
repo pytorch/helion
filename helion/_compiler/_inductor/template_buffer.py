@@ -57,6 +57,7 @@ from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
+from .._dynamo.variables import _KEYWORD_SAME_INPUTS
 from .._dynamo.variables import _REQUIRES_ISOLATED_LOWERING
 from .._dynamo.variables import _bind_param_tensors
 from .._dynamo.variables import _get_flat_output
@@ -1904,7 +1905,10 @@ def lower_helion_kernel(
     all_args: dict[str, object] = {**constant_args}
     has_static_dims = False
     symbolic_stride_examples: list[torch.Tensor] = []
+    same = cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {}))
     for n, r in realized.items():
+        if n in same:
+            continue
         # Reused as autotune_args; uninitialized memory may contain NaN
         # bytes that spuriously fail accuracy checks. rand_strided
         # matches inductor's benchmark_example_value.
@@ -1938,6 +1942,9 @@ def lower_helion_kernel(
             if not all(isinstance(s, (int, sympy.Integer)) for s in r.get_stride()):
                 symbolic_stride_examples.append(example)
         all_args[n] = example
+    for alias, owner in same.items():
+        # The backend plans cross-lane barriers from these example identities.
+        all_args[alias] = all_args[owner]
     _rebuild_container_args(all_args)
     symbolic_strides = tensor_input_sources(all_args, symbolic_stride_examples)
 
@@ -2166,10 +2173,15 @@ def lower_helion_kernel_functional(
     output_spec: dict[str, object],
     tensors_to_clone: list[str],
 ) -> tuple[tuple[TensorBox, ...], dict[str, TensorBox]]:
+    same = cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {}))
     cloned = {
-        n: clone(tb) if n in tensors_to_clone and isinstance(tb, TensorBox) else tb
+        n: clone(tb)
+        if n in tensors_to_clone and n not in same and isinstance(tb, TensorBox)
+        else tb
         for n, tb in tensor_args.items()
     }
+    for alias, owner in same.items():
+        cloned[alias] = cloned[owner]
     for name in cast(
         "tuple[str,...]", output_spec.get(_DEVICE_HOST_ALIAS_FULL_STORAGE, ())
     ):

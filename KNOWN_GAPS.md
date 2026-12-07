@@ -4308,80 +4308,59 @@ these labelled lines.
 
 ## torch-compile-drops-keyword-stores
 
-- Area: `torch.compile` with an AOT backend (`aot_eager`, `inductor`), which
-  makes the captured graph functional and removes dead calls, of a function
-  that calls a kernel which writes a param by `hl.store` with the tensor
-  passed by keyword, `hl.store(tensor=out, index=..., value=...)`, and has no
-  other effect; where the kernel's call is captured as a node of the graph;
-  Triton and CuTe.
-- What is wrong: the capture takes the params that a kernel writes in place
-  from the kernel's syntax (`ReadWrites` in
-  `helion/_compiler/ast_read_writes.py`, read by `infer_output_spec` in
-  `helion/_compiler/_dynamo/variables.py`): the target of a subscript store,
-  and the first positional argument of `hl.store` and of an atomic operation.
-  A store that passes its tensor by keyword has no positional argument, and no
-  write of the param is recorded. Of a kernel that returns nothing and whose
-  one effect is that store the capture declares no effect. The captured graph
-  holds the kernel's call, and a backend that runs it as it is runs the
-  kernel; where an AOT backend makes the graph functional the call's node is
-  dead, the backend removes it, and the compiled function never stores.
+- Area: an AOT backend (`aot_eager` or `inductor`) captures a Helion call
+  that mutates caller storage by keyword outside the direct-input case.
+- What is wrong: the ordinary mutation record can still omit a write
+  behind a helper, a computed destination, a layout observation such
+  as `out.stride(0)`, or other host code outside the checked form.
+  A resultless kernel with such a keyword write still declares no
+  effect and can be removed. A kernel can also write a tensor and
+  return a runtime-selected input or a fresh tensor;
+  if that returned value is discarded, AOT can remove the unrecorded write.
+  For instance, take `out = items[0]`, write `src + 1` to it with
+  `hl.store(tensor=out, ...)`, and return a dict whose tensor is either
+  `out` or a separately produced `src + 2`. With `src=[1,2,3,4]` at
+  offset one, a caller consuming the dict gets [3,4,5,6] and the backing
+  holds [2,3,4,5]. A caller discarding the dict can leave four zeros.
+- Since: the loss and the correct live-return case reproduce on
+  `71bc64699` and `29e7a08e8`. A direct keyword store or atomic is
+  recorded for supplied tensor operands when the wrapper contains grids,
+  scalar shape expressions (including fixed `torch.numel` and
+  `hl.register_block_size`), and a constant or direct input return, if any.
+  Calls reached through user-module attributes or bare global aliases use
+  the ordinary path because those references can change between calls. Tensor uses must be logical
+  memory accesses or shape/type metadata. Multiple formals for the same
+  graph value use one functional clone.
+- Why deferred: a computed destination, an omitted tensor default, or a
+  dynamic result alias can require cloning differently from the existing
+  HOP. A cloned returned input is a different Python object, while replacing
+  a sampled input can lose a genuine fresh result. Preserving all these
+  paths needs a return-alias and effect contract that survives AOT dead-code
+  elimination. The direct-input amendment leaves other wrappers on the
+  existing capture path.
+- Pinned by: `test_unrecorded_resultless_keyword_layout_observer`,
+  `test_runtime_selected_output_keeps_the_existing_capture` and
+  `test_discarded_runtime_selected_output_can_lose_a_keyword_write` in
+  `test/test_stack_tensor_store_call.py`. The direct store, atomic, argument
+  identity and overlap controls in the same module cover the corrected case.
 
-  A kernel with a newly resolved local storage name checks its actual
-  normalized writes before functionalization. The plain keyword spelling
-  below is outside that scoped check.
+## torch-compile-positional-clone-can-escape-through-a-view
 
-  ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel
-  def copy(x, out):
-      for tile in hl.tile(x.size(0)):
-          hl.store(tensor=out, index=[tile], value=x[tile])
-
-  @torch.compile
-  def step(x, out):
-      copy(x, out)
-      return x
-  ```
-
-  Captured on a CPU under Triton and under CuTe, with a forward compiler
-  that prints the graph it is handed and compiles nothing: the graph of
-  `step` holds no kernel node. With `hl.store(out, [tile], x[tile])` it
-  holds one. Launched on a GB300 under Triton and under CuTe with 24
-  elements: with `backend="eager"`, which runs the captured graph as it
-  is, `out` holds `x`; with `backend="aot_eager"` and with
-  `backend="inductor"` no element of it is written.
-- Since: on `main` at `6972d8c3b` when this entry was added.
-- Why deferred: the list of written params is more than a record. The
-  capture's operator gives every listed param a clone, runs the kernel on
-  the clones and writes them back, and the capture refuses two listed
-  params of one storage. A change that read the keyword spelling as the
-  positional one, and with it the stores of functions that the kernel
-  calls, was built and run against `main` on a CPU (Triton's interpreter,
-  the compiled function's graph run operator by operator): 140 insertions
-  and 15 deletions in the two files named above, 809 insertions in six
-  files with its tests. It changed what calls that are captured today do.
-  A call that gives one tensor for a param that the kernel writes in a
-  called function and for a param that it reads returned the eager call's
-  values before and others after: the new clone hides the write from the
-  read. A call that stores by keyword into a tensor which it also gives
-  for a param written by subscript was captured before, with a result
-  that was not the eager call's, and was refused after. A written view
-  that is not dense ran on a dense clone, and a kernel that reads the
-  view's stride computed another value. So the list can grow only once the
-  operator gives one clone to one storage, with the layout of the tensor
-  it stands for, and writes it back once: a redesign of the operator and
-  of its Inductor lowering (`helion/_compiler/_dynamo/higher_order_ops.py`,
-  `helion/_compiler/_inductor/template_buffer.py`), which changes the
-  results of compiled functions that run today.
-- Pinned by: `test_a_capture_records_no_write_of_a_store_by_keyword` in
-  `test/test_stack_tensor_store_call.py` holds, under Triton and CuTe, what
-  the capture records of the two spellings, no written param for the
-  keyword and `out` for the position, and the graph that an AOT backend's
-  forward compiler is handed: without the kernel's call for the keyword,
-  with it for the position.
+- Area: a positional/subscript write captured by the ordinary Helion
+  HOP on Triton or CuTe; the following reproduction uses `aot_eager`.
+- What is wrong: a kernel writes ones into `x` and returns
+  `(x.view(-1),)`. A caller fills that returned view with sevens and
+  reads `x`. Eager returns four sevens; `aot_eager` can instead return
+  four ones because it changed a view of the private clone.
+- Since: the live returned-view witness reproduces on main `71bc64699`
+  and `29e7a08e8`, as well as the submitted parent `f9d807e8a`.
+- Why deferred: reproducing a returned view on the caller's original
+  tensor requires its base, offset, sizes and strides to survive the
+  AOT fake, functionalization and native lowering. Changing the ordinary
+  positional clone path would alter existing output aliasing and fusion.
+  Direct keyword mutation capture does not change that path.
+- Pinned by: `test_positional_returned_view_publishes_a_later_write` in
+  `test/test_stack_tensor_store_call.py`.
 
 ## cute-store-exchange-takes-unequal-extents
 
