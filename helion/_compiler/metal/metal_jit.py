@@ -52,6 +52,7 @@ from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
+from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
 from .buffer_overlap import lane_arg_relations
 from .c10_helpers import c10_source
@@ -821,6 +822,11 @@ def _generate_msl_kernel(
     if simdgroups == 1 and not uses_phases(body_stmts):
         body_stmts = distribute_slice_epilogue(body_stmts, layout, apart)
     msl_parts: list[str] = [
+        *(
+            ["#pragma clang fp contract(off)"]
+            if fn_globals.get(NO_FP_CONTRACTION_GLOBAL) is True
+            else []
+        ),
         "#include <metal_stdlib>",
         # The c10 helpers the kernel uses, once the rest is known
         # (``c10_helpers``).
@@ -847,18 +853,24 @@ def _generate_msl_kernel(
     )
     tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
     body_stmts = defer_line_sums(body_stmts)
-    body_stmts = fuse_multiply_adds(
-        body_stmts,
-        {
-            **tensor_types,
-            **{n: dtype for n, dtype, _ in threadgroup_buffers},
-            **by_value,
-            **{
-                n: "float" if type(a) is float else "int"
-                for n, a in zip(param_names, args, strict=True)
-                if n not in by_value and type(a) in (int, float)
+    # ``fp_contraction`` off: no separately written multiply and add fuses.
+    no_contraction = fn_globals.get(NO_FP_CONTRACTION_GLOBAL) is True
+    body_stmts = (
+        body_stmts
+        if no_contraction
+        else fuse_multiply_adds(
+            body_stmts,
+            {
+                **tensor_types,
+                **{n: dtype for n, dtype, _ in threadgroup_buffers},
+                **by_value,
+                **{
+                    n: "float" if type(a) is float else "int"
+                    for n, a in zip(param_names, args, strict=True)
+                    if n not in by_value and type(a) in (int, float)
+                },
             },
-        },
+        )
     )
     shared = {i for group in _shared_storage(args) for i in group}
     unshared = frozenset(
