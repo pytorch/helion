@@ -264,7 +264,9 @@ def _bias_loads(code: str) -> tuple[list[ast.Call], list[ast.Call]]:
 
 def test_jam_loads_the_heads_of_a_key_in_one_vector() -> None:
     # Plain division: no redo branch, so every bias load is in the passes.
-    code = _bias_softmax_code(cute_exact_div_form="plain", cute_grid_lane_jam=True)
+    code = _bias_softmax_code(
+        cute_exact_div_form="plain", cute_grid_lane_jam=True, cute_pair_lane_math=False
+    )
     assert "for lane_1 in range(8)" not in code
     vector, scalar = _bias_loads(code)
     # One packet of the eight heads per key, at lane 0's head.
@@ -1462,9 +1464,11 @@ def _transposed_sum_code(
     *,
     jam: bool = True,
     out_offset: int = 0,
+    **knobs: object,
 ) -> str:
     """``scaled_copy_and_sum`` over ``[2, 128, n_c]``, rendered on CPU at
-    ``TRANSPOSED_SUM_CONFIG``: eight blocked column lanes around the r loop."""
+    ``TRANSPOSED_SUM_CONFIG`` and ``knobs``: eight blocked column lanes
+    around the r loop."""
     kernel = helion.kernel(
         scaled_copy_and_sum, backend="cute", static_shapes=True, autotune_effort="none"
     )
@@ -1472,7 +1476,7 @@ def _transposed_sum_code(
         args = transposed_sum_inputs(2, n_c, dtype, out_offset=out_offset)
         bound = cpu_bind(kernel, args)
         return bound.to_code(
-            helion.Config(**TRANSPOSED_SUM_CONFIG, cute_grid_lane_jam=jam)
+            helion.Config(**TRANSPOSED_SUM_CONFIG, cute_grid_lane_jam=jam, **knobs)
         )
 
 
@@ -1480,7 +1484,9 @@ def test_jam_stores_the_column_lanes_of_one_r_as_a_packet() -> None:
     # Jammed, the eight column lanes' bf16 stores of one r address eight
     # consecutive elements of out's stride-1 dimension: one 16-byte packet
     # (inside the r vector loop), and the fp32 sums two packets of four.
-    code = _transposed_sum_code()
+    # (``cute_pair_lane_math`` off: one r lane, and its packet, per vector
+    # loop body.)
+    code = _transposed_sum_code(cute_pair_lane_math=False)
     assert "for lane_1 in range(" not in code
     assert code.count("_cute_store_u16_vec(") == 1
     assert code.count("_cute_store_u32_vec(") == 2
@@ -1507,7 +1513,9 @@ def test_fp32_column_lanes_store_two_packets_of_four() -> None:
 def test_a_misaligned_view_keeps_scalar_stores() -> None:
     # out one element into its storage: lane 0's address is 2 bytes past a
     # 16-byte boundary, so no packet; the aligned sums still take theirs.
-    code = _transposed_sum_code(out_offset=1)
+    # (``cute_pair_lane_math`` off: one r lane, and its eight stores, per
+    # vector loop body.)
+    code = _transposed_sum_code(out_offset=1, cute_pair_lane_math=False)
     assert "_cute_store_u16_vec(" not in code
     assert code.count(").store(") == 8
     assert code.count("_cute_store_u32_vec(") == 2
@@ -1563,7 +1571,13 @@ def test_a_column_store_beside_a_walked_load_gets_two_jam_seeds() -> None:
         for seed in seeds:
             code = bound.to_code(seed)
             assert "for lane_1 in range(" not in code
-            assert code.count("_cute_store_u16_vec(") == 1
+            # One packet per r.  The seeds leave ``cute_pair_lane_math`` out,
+            # which is the knob on: a vector loop body holds two r lanes.
+            first, second = (
+                line for line in code.splitlines() if "_cute_store_u16_vec(" in line
+            )
+            assert "cutlass.Int32(indices_2) *" in first
+            assert "cutlass.Int32(indices_2_b) *" in second
             assert ").store(" not in code
     # fp32: 4 lanes of 4 bytes, on 8 or 4 threads; r packets of 8.
     with cpu_render_target(reduction_smem_budget_bytes=232448):

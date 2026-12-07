@@ -805,6 +805,37 @@ def test_fp16_packets_keep_the_anchored_form() -> None:
     assert " else " not in body
 
 
+def test_the_lanes_stay_unpaired_under_the_guard() -> None:
+    """``cute_pair_lane_math`` is on where a kernel offers it, but does not
+    run under the guard, whose pass leaves a packed pair's statement where
+    it is: the loads move under the stores' guard whatever the config says
+    of the pairing, also as a search transfers the config."""
+    with mock_cuda_unavailable():
+        bound = cpu_bind(padded_sum, (torch.zeros([9, 7, 32], dtype=torch.float16),))
+        spec = bound.config_spec
+        key = "cute_pair_lane_math"
+        assert key in {name for name, _, _ in spec.flat_key_layout()}
+        guarded = {**_PARTIAL_LANE_TILE, "cute_guarded_lanes": True}
+        transferred = spec.create_config_generation().transfer_seed(
+            helion.Config.from_dict(guarded)
+        )
+        assert transferred is not None
+        assert transferred[1].config[key] is True
+        codes = [
+            bound.to_code(config)
+            for config in (
+                helion.Config.from_dict(guarded),
+                helion.Config.from_dict({**guarded, key: True}),
+                transferred[1],
+            )
+        ]
+        for code in codes:
+            (guard,) = _guards_with_loads(code)
+            assert "_f32x2" not in code
+        # without the guard, the same tile pairs its lanes
+        assert "_f32x2" in bound.to_code(helion.Config.from_dict(_PARTIAL_LANE_TILE))
+
+
 def test_sorted_packets_keep_the_anchored_form() -> None:
     """A sort (or a top-k) lowers the masked value its load records for it,
     which a predicated packet would replace: the load keeps the anchored

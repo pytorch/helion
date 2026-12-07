@@ -850,16 +850,19 @@ def _register_knob_witnesses(
     candidates: Sequence[Config] | None = None,
     dependencies: tuple[CoverageDependency, ...] = (),
     own_without_witnesses: bool = False,
+    witness: bool = True,
 ) -> bool:
     """Cover the boolean knob ``key``, off by default, with a knob-on witness
+    (``witness=False``: a knob that is on by default, with a knob-off one)
     for each of the first ``candidates`` that ``carries`` admits, at most
     ``MAX_COMPILER_COVERAGE_CONFIGS``, and say whether any was registered.
     The candidates are the compiler seeds as the search canonicalizes them
     unless given (carriers that hold the values ``dependencies`` names, of
     groups registered earlier); each is kept only when its witness transfers
     strictly.  ``own_without_witnesses`` registers the group with no witness
-    too: the knob then stays off in the random initial population (a group
-    owns its field), for a knob normalization reads off in most random rows.
+    too: the knob then keeps its default in the random initial population (a
+    group owns its field), for a knob normalization reads off in most random
+    rows.
     """
     spec = env.config_spec
     # A knob the search surface does not offer here (``cute_flat_fields``)
@@ -882,7 +885,7 @@ def _register_knob_witnesses(
             for group in spec.compiler_coverage_groups
             if group.key not in declared
         ]
-        + [(key, False)]
+        + [(key, not witness)]
         if dependencies
         else []
     )
@@ -895,7 +898,7 @@ def _register_knob_witnesses(
             continue
         try:
             generation.strict_config_pair(
-                Config.from_dict(deepcopy(seed.config) | {key: True})
+                Config.from_dict(deepcopy(seed.config) | {key: witness})
             )
         except InvalidConfig:
             continue
@@ -908,37 +911,54 @@ def _register_knob_witnesses(
                 mechanism=mechanism,
                 version=1,
                 key=key,
-                domain=(False, True),
-                legacy=False,
-                witnesses=tuple(CoverageWitness(seed, True) for seed in carriers),
+                # (the field's own order: its default, the legacy mode, first)
+                domain=(not witness, witness),
+                legacy=not witness,
+                witnesses=tuple(CoverageWitness(seed, witness) for seed in carriers),
                 dependencies=dependencies,
             )
         )
     return bool(carriers)
 
 
-def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
-    """Cover ``cute_pair_lane_math`` on the first compiler seeds that have
-    vector lanes to pair.
+def _has_lanes_to_pair(seed: Config) -> bool:
+    """Whether ``seed`` asks for the lanes ``cute_pair_lane_math`` pairs:
+    vector lanes (a ``cute_vector_widths`` entry above 1) or unrolled ones
+    (``cute_lane_unroll``).  A seed that asks for neither carries no witness,
+    though a lowering may unroll scalar lanes of its own (a padded persistent
+    row on whole warps), and one under ``cute_guarded_lanes`` keeps its lanes
+    scalar (the pairing does not run there)."""
+    if seed.config.get("cute_guarded_lanes") is True:
+        return False
+    unroll = seed.config.get("cute_lane_unroll")
+    return _has_vector_lanes(seed) or (isinstance(unroll, int) and unroll >= 2)
 
-    The knob is off by default, so every seed renders as before.  The
-    witnesses are extra candidates, measured like any other: one the packed
-    lanes slow down (a memory-bound kernel losing occupancy to the registers
-    they hold) loses to its control, and one they speed up is tried on the
-    configs the heuristics rank first.  A seed whose lane loops are all one
-    wide (``cute_vector_widths`` and ``cute_lane_unroll`` of 1) has nothing
-    to pair and carries no witness.
+
+def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_pair_lane_math``, on by default, on the first compiler
+    seeds that have vector lanes to pair, with the knob off.
+
+    The packed lanes compute what the scalar lanes compute, bit for bit, in
+    fewer instructions and more registers.  Where the knob is live it pays
+    more often than not, and turning it on where a tuned config has it off
+    costs little (the one-knob sweeps of the better-benchmark kernels,
+    ``benchmarks/cute/autotune_study``), so the seeds, and the config a
+    kernel runs untuned, have it on.  The witnesses are the controls,
+    measured like any other candidate: the one of a seed the packed lanes
+    slow down (a memory-bound kernel losing occupancy to the registers they
+    hold) wins over it.  A seed that asks for neither vector lanes nor
+    unrolled lanes carries no witness (``_has_lanes_to_pair``).
     """
     spec = env.config_spec
     if not spec.cute_pair_lane_math_sites:
         return
 
-    def carries(seed: Config) -> bool:
-        unroll = seed.config.get("cute_lane_unroll")
-        return _has_vector_lanes(seed) or (isinstance(unroll, int) and unroll >= 2)
-
     _register_knob_witnesses(
-        env, key="cute_pair_lane_math", mechanism="cute.pair_lane_math", carries=carries
+        env,
+        key="cute_pair_lane_math",
+        mechanism="cute.pair_lane_math",
+        carries=_has_lanes_to_pair,
+        witness=False,
     )
 
 

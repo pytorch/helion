@@ -225,9 +225,12 @@ def test_only_same_tile_stores_make_a_fill_dead() -> None:
         }
 
 
-def _packet_lanes(kernel: object, args: tuple[object, ...]) -> list[str]:
+def _packet_lanes(
+    kernel: object, args: tuple[object, ...], **knobs: object
+) -> list[str]:
     bound = cpu_bind(kernel, args)  # pyrefly: ignore[bad-argument-type]
-    code = bound.to_code(bound.config_spec.normalized_config(_PACKET_CONFIG))
+    config = helion.Config(**_PACKET_CONFIG.config, **knobs)
+    code = bound.to_code(bound.config_spec.normalized_config(config))
     return [
         line.strip()
         for line in code.splitlines()
@@ -238,7 +241,11 @@ def _packet_lanes(kernel: object, args: tuple[object, ...]) -> list[str]:
 def test_store_only_packet_lanes_render_without_select() -> None:
     with cpu_target():
         x = torch.empty(8, 1000, dtype=_BF16)
-        lanes = _packet_lanes(scale_columns, (x, torch.empty(1000, dtype=_BF16)))
+        lanes = _packet_lanes(
+            scale_columns,
+            (x, torch.empty(1000, dtype=_BF16)),
+            cute_pair_lane_math=False,
+        )
         assert len(lanes) == 2
         assert not any(" if " in lane for lane in lanes), lanes
         # The analysis does not model atomics and fails closed on them: that
@@ -525,11 +532,12 @@ def test_dead_reduction_packet_lanes_render_without_select() -> None:
         # and so do the second and third sweeps' lanes of the row, though
         # they reach only a ``_mask_to`` and the store: every sweep then
         # computes the same values from the row (``rolled_reduction_copies``).
-        # The weight's lanes reach only the store.
+        # The weight's lanes reach only the store.  (One lane per V-loop
+        # body: ``cute_pair_lane_math`` off.)
         row_lanes = _reduction_lanes(
             layer_norm,
             (torch.empty(8, _WIDTH, dtype=_BF16), torch.empty(_WIDTH, dtype=_BF16)),
-            _LOOPED_ROW_CONFIG,
+            helion.Config(**_LOOPED_ROW_CONFIG.config, cute_pair_lane_math=False),
         )
         selected = [lane for lane in row_lanes if " if " in lane]
         assert len(selected) == len(row_lanes) - 1, row_lanes

@@ -128,6 +128,7 @@ def test_a_packet_store_is_forwarded_lane_by_lane(
             dtype,
             exact_division=exact_division,
             cute_vector_widths=[width, 1],
+            cute_pair_lane_math=False,
         )
         assert _workspace_loads(code) == 0
         assert "probs_ws.iterator" not in code

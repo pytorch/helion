@@ -3319,7 +3319,9 @@ def test_sunk_channel_operands_contract_like_the_unsunk_kernel(
         else _hoist_seeds(_channel_affine_bound(rows))[0]
     )
     sunk, unsunk = (
-        _channel_affine_code(rows, values | {"cute_vloop_sink": sink})
+        _channel_affine_code(
+            rows, values | {"cute_vloop_sink": sink, "cute_pair_lane_math": False}
+        )
         for sink in (True, False)
     )
     assert "_vsink_vec" in sunk

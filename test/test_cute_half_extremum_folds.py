@@ -375,10 +375,12 @@ def test_fp32_rows_keep_their_fold() -> None:
     assert PACKED not in code
 
 
-def test_the_knob_default_keeps_the_fold() -> None:
+def test_the_knob_default_packs_the_fold() -> None:
+    """A config that leaves the knob out has it on; off, the fold stays."""
     values = {k: v for k, v in _CONFIG.config.items() if k != "cute_pair_lane_math"}
-    code = _render(torch.bfloat16, helion.Config(**values))
-    assert PACKED not in code
+    assert PACKED in _render(torch.bfloat16, helion.Config(**values))
+    off = helion.Config(**values, cute_pair_lane_math=False)
+    assert PACKED not in _render(torch.bfloat16, off)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

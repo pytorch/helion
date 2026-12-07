@@ -611,7 +611,13 @@ def test_chained_reductions_run_one_accumulate_nest_per_level(
     # the stashed tile instead of loading it again.
     arguments = make_arguments()
     bound = cpu_bind(kernel, arguments)
-    config = column_config(bound, block=32, tile_threads=8, reduction_threads=8)
+    config = column_config(
+        bound,
+        block=32,
+        tile_threads=8,
+        reduction_threads=8,
+        cute_pair_lane_math=False,
+    )
     with caplog.at_level(
         logging.DEBUG, logger="helion._compiler.cute.kernel_generators"
     ):
@@ -1869,7 +1875,10 @@ def test_column_softmax_chains_two_register_tile_levels(
     code = bound.to_code(config)
     assert "for synthetic_lane_1 in range(" not in code
     assert code.count("for synthetic_lane_1 in cutlass.range_constexpr(") == 3
-    assert code.count("cute.math.exp(") == 1
+    # (one exp of a lane, or of a pair of lanes where the kernel offers
+    # ``cute_pair_lane_math``)
+    exps = code.count("cute.math.exp(") + code.count("_cute_exp_f32x2_parts(")
+    assert exps == 1
     assert code.count("cute.arch.load(x.iterator") == 1
     compiled = bound.compile_config(config)
     for _ in range(2):
