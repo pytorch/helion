@@ -1312,6 +1312,23 @@ def wide_column_fanin(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     static_shapes=True,
     autotune_effort="none",
 )
+def contiguous_column_fanin(x: torch.Tensor) -> torch.Tensor:
+    """A producer with more tasks than workers whose consumer tiles each read
+    one run of consecutive producer tasks (rows run fastest)."""
+    rows, columns = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([rows, columns], block_size=[1, 16]):
+        tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_c in hl.tile(columns, block_size=16):
+        out[:, tile_c] = tmp[:, tile_c] * 2
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
 def barrier_after_weight_load(
     x: torch.Tensor, w: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4502,6 +4519,30 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
             ],
             [],
         )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_keys_ending_before_the_next_task_are_not_held(self) -> None:
+        # Column tile c's 64 row tasks are consecutive, so each key ends before
+        # any worker's next task: nothing is held, and every task releases its
+        # own arrival.  (No continuation: the consumer waits on the counter.)
+        x = torch.randn((64, 512), device=DEVICE, dtype=torch.float32)
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        with mock.patch.object(
+            cross_loop_scheduler, "choose_final_arrival_continuations", return_value=()
+        ):
+            code, _ = code_and_output(contiguous_column_fanin, (x,), **config)
+            for _ in range(10):
+                out = output_only(contiguous_column_fanin, (x,), **config)
+                torch.testing.assert_close(out, (x + 1) * 2)
+        self.assertIn("tile_dependency_readiness_wait", code)
+        self.assertNotIn("tile_dependency_held", code)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
