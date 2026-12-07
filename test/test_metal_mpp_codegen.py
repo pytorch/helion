@@ -22,6 +22,7 @@ from helion._compiler.metal import coop_layout
 from helion._compiler.metal.lane_fold import MSL_SCALAR_BYTES
 from helion._compiler.metal.metal_jit import least_threadgroup_buffers
 from helion._compiler.metal.metal_jit import least_threadgroup_bytes
+from helion._compiler.metal.mpp_matmul import stride_hint
 from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import Q_VIEW
@@ -206,6 +207,30 @@ def codes_by_k(
         acc = hl.zeros([tile_m, tile_n], dtype=F32 if x.dtype != torch.int8 else I32)
         for tile_k in hl.tile(k):
             byte = wpt[tile_n, tile_k.index // 2].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
+            if signed:
+                c = (c ^ 8) - 8
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype).T, acc=acc)
+        out[tile_m, tile_n] = acc.to(F32)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_k_steps(
+    x: torch.Tensor, wks: torch.Tensor, signed: hl.constexpr, tile: hl.constexpr
+) -> torch.Tensor:
+    """codes_by_k over K-step-major bytes wks [K / S, N, S / 2], each S-code
+    K step's rows contiguous: a K tile of ``tile`` codes reads its step's
+    bytes from the step's start."""
+    m, k = x.size()
+    _, n, half = wks.size()
+    step = 2 * half
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32 if x.dtype != torch.int8 else I32)
+        for tile_k in hl.tile(k, block_size=tile):
+            local = tile_k.index - tile_k.begin
+            byte = wks[tile_k.begin // step, tile_n, local // 2].to(I32)
             c = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
             if signed:
                 c = (c ^ 8) - 8
@@ -503,6 +528,51 @@ class TestMppCodegen(unittest.TestCase):
         msl = render_msl(codes_by_rows, (x16, one), config)
         self.assertNotIn("4b_format", msl)
         self.assertIn("threadgroup_barrier", msl)
+
+    def test_four_bit_codes_by_k_steps(self) -> None:
+        """K-step-major bytes [K / S, N, S / 2] (``codes_by_k_steps``) are the
+        op's 4-bit view of one step when each K tile is a whole step: the
+        step index, uniform, moves the handle's base by the step's stride in
+        codes (two to a byte), and a step's rows lie S codes apart."""
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        wks = torch.randint(0, 256, (2, 64, 32), dtype=torch.uint8)
+        x8 = torch.randint(-127, 128, (32, 128), dtype=torch.int8)
+        x16 = torch.randn(32, 128).half()
+        for x, signed, fmt in (
+            (x8, True, "int4b_format"),
+            (x16, True, "int4b_format"),
+            (x16, False, "uint4b_format"),
+        ):
+            with self.subTest(dtype=x.dtype, signed=signed):
+                msl = render_msl(codes_by_k_steps, (x, wks, signed, 64), config)
+                handle = re.search(
+                    rf"tensor<device {fmt}, extents<int32_t, 64, 64>, tensor_inline>\("
+                    r"\(device uchar\*\)\(wks\) \+ \(\((.*?)\) / 2\), "
+                    r"extents<int32_t, 64, 64>\(\), metal::array<int32_t, 2>\(\{1, 64\}\)\);",
+                    msl,
+                )
+                assert handle is not None, msl
+                # The step's stride, 64 rows of 32 bytes, counted in codes
+                # (doubled at compile time: no int product in the MSL).
+                self.assertIn(" * 4096", handle.group(1))
+                self.assertIn("matmul2d_descriptor(32, 64, 64, false, true,", msl)
+                self.assertNotIn("_mpp_tile", msl)
+                self.assertNotIn("threadgroup_barrier", msl)
+
+    def test_four_bit_codes_by_k_steps_need_whole_steps(self) -> None:
+        """A K tile that is less than its step, or a K loop whose last tile
+        ends inside one, reads less than the step's codes, which a view of
+        the whole step would sum: the codes stay a computed, staged
+        operand."""
+        config = helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp")
+        x16 = torch.randn(32, 128).half()
+        wks = torch.randint(0, 256, (2, 64, 32), dtype=torch.uint8)
+        tail = torch.randn(32, 96).half()
+        for x, tile in ((x16, 32), (tail, 64)):
+            with self.subTest(k=x.size(1), tile=tile):
+                msl = render_msl(codes_by_k_steps, (x, wks, True, tile), config)
+                self.assertNotIn("4b_format", msl)
+                self.assertIn("threadgroup_barrier", msl)
 
     def test_four_bit_codes_past_an_int32_span_stay_staged(self) -> None:
         """Bytes whose N stride takes an op tile's codes past 2**31 elements,
@@ -1093,6 +1163,126 @@ class TestMppFreshResults(unittest.TestCase):
             r"\} else \{\s*#pragma clang loop unroll\(full\)\s*for \(ushort _e = 0; "
             r"_e < (_mpp_c_\d+)\.get_capacity\(\); _e\+\+\) \1\[_e\] = 0\.0f;",
         )
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def dynamic_online_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """Online-softmax attention of dynamic size over a 256-wide ':' head dim:
+    K and V's strides are run-time values, so MPP stages them inside the key
+    loop, and their tiles overflow the threadgroup memory."""
+    b, m, d = q.size()
+    n = k.size(1)
+    d = hl.specialize(d)
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=F32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=F32)
+        qq = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            qk = torch.bmm(qq, k[tile_b, tile_n, :].transpose(1, 2))
+            m_new = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_new[:, :, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.baddbmm(acc * alpha[:, :, None], p, v[tile_b, tile_n, :])
+            m_i = m_new
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def dynamic_online_attention_fixed_strides(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``dynamic_online_attention`` with K and V's matrix-dim strides
+    specialized, as the refusal of the former suggests: MPP reads them as
+    device views and the kernel compiles for any row and key count."""
+    b, m, d = q.size()
+    n = k.size(1)
+    d = hl.specialize(d)
+    hl.specialize(k.stride(1))
+    hl.specialize(k.stride(2))
+    hl.specialize(v.stride(1))
+    hl.specialize(v.stride(2))
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=F32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=F32)
+        qq = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            qk = torch.bmm(qq, k[tile_b, tile_n, :].transpose(1, 2))
+            m_new = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_new[:, :, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.baddbmm(acc * alpha[:, :, None], p, v[tile_b, tile_n, :])
+            m_i = m_new
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+class TestRuntimeStrideHint(unittest.TestCase):
+    """A refusal that staging may cause names the operands staged for their
+    run-time strides and the ``hl.specialize`` calls that make those strides
+    compile-time facts, which MPP needs to read them as device views."""
+
+    ARGS = (torch.randn(2, 32, 256), torch.randn(2, 96, 256), torch.randn(2, 96, 256))
+    CONFIG = helion.Config(block_sizes=[1, 16, 32], num_warps=8, metal_matmul="mpp")
+
+    def test_refusal_names_the_strides_to_specialize(self) -> None:
+        with self.assertRaises(exc.BackendUnsupported) as ctx:
+            render_msl(dynamic_online_attention, self.ARGS, self.CONFIG)
+        message = str(ctx.exception)
+        self.assertIn(
+            "k, v are staged because their matrix dims' strides are run-time values",
+            message,
+        )
+        for call in (
+            "hl.specialize(k.stride(1))",
+            "hl.specialize(k.stride(2))",
+            "hl.specialize(v.stride(1))",
+            "hl.specialize(v.stride(2))",
+        ):
+            self.assertIn(call, message)
+        self.assertNotIn("stride(0)", message)
+
+    def test_hint_wording(self) -> None:
+        """One operand reads in the singular, several in the plural, each
+        dim a call; no operand, no hint."""
+        one = stride_hint({"kv[0]": (1, 2)})
+        self.assertIn("kv[0] is staged because its", one)
+        self.assertIn(
+            "hl.specialize(kv[0].stride(1)), hl.specialize(kv[0].stride(2))", one
+        )
+        self.assertIn("to read it as a device view", one)
+        two = stride_hint({"v": (2,), "k": (1,)})
+        self.assertIn("k, v are staged because their", two)
+        self.assertIn("hl.specialize(k.stride(1)), hl.specialize(v.stride(2))", two)
+        self.assertEqual(stride_hint(None), "")
+        self.assertEqual(stride_hint({}), "")
+
+    def test_no_hint_without_a_unit_stride(self) -> None:
+        """K and V read every other element of their rows: fixing their
+        strides leaves no unit-stride dim, which a view needs, so the
+        refusal names no ``hl.specialize``.  A kernel of its own: a
+        dynamic-shape kernel's binding serves calls of any layout, so one
+        shared with the other tests would keep the first call's plan."""
+        kernel = helion.kernel(
+            dynamic_online_attention.fn, backend="metal", static_shapes=False
+        )
+        q = torch.randn(2, 32, 256)
+        k, v = (torch.randn(2, 96, 512)[:, :, ::2] for _ in "kv")
+        with self.assertRaises(exc.BackendUnsupported) as ctx:
+            render_msl(kernel, (q, k, v), self.CONFIG)
+        self.assertNotIn("hl.specialize", str(ctx.exception))
+
+    def test_specialized_strides_compile(self) -> None:
+        msl = render_msl(dynamic_online_attention_fixed_strides, self.ARGS, self.CONFIG)
+        self.assertIn("matmul2d", msl)
 
 
 if __name__ == "__main__":

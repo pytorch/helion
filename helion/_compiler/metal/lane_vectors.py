@@ -78,16 +78,21 @@ from __future__ import annotations
 
 import ast
 import copy
+from typing import TYPE_CHECKING
 
 from .lane_fold import LANE_PUT
 from .lane_fold import is_lane_loop
 from .lane_fold import lane_extent
 from .lane_fold import load_mask_other
+from .lane_fold import names_in
 from .lane_fold import pointer_base
 from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .masked_branch import lane_call
 from .msl_expr import PURE_CALLS
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 #: The lanes one vector access moves: ``vec<T, 4>``, the widest vector of
 #: each MSL scalar.
@@ -115,11 +120,21 @@ VECTOR_PREAMBLE = """template <typename P>
 inline bool _helion_valigned4(P base, long o) {
     return ((ulong)(base + o) & (4 * sizeof(base[0]) - 1)) == 0;
 }
+// Read a vector in the pointer's own address space: MLX binds a short input
+// in constant memory.
+template <typename T, typename E>
+inline vec<T, 4> _helion_vread4(device const E* p) {
+    return *(device const vec<T, 4>*)p;
+}
+template <typename T, typename E>
+inline vec<T, 4> _helion_vread4(constant E* p) {
+    return *(constant vec<T, 4>*)p;
+}
 template <typename T, typename P, typename O>
 inline void _helion_vload4(thread T (&v)[4], P base, long o, bool aligned, bool k0,
                            bool k1, bool k2, bool k3, O other) {
     if (aligned && k0 && k1 && k2 && k3) {
-        vec<T, 4> w = *(device const vec<T, 4>*)(base + o);
+        vec<T, 4> w = _helion_vread4<T>(base + o);
         v[0] = w[0];
         v[1] = w[1];
         v[2] = w[2];
@@ -135,7 +150,7 @@ template <typename T, typename P, typename O>
 inline void _helion_vload4_selected(thread T (&v)[4], P base, long o, bool aligned,
                                     bool k0, bool k1, bool k2, bool k3, O other) {
     if (aligned && k0 && k1 && k2 && k3) {
-        vec<T, 4> w = *(device const vec<T, 4>*)(base + o);
+        vec<T, 4> w = _helion_vread4<T>(base + o);
         v[0] = w[0];
         v[1] = w[1];
         v[2] = w[2];
@@ -178,6 +193,8 @@ def vector_lane_accesses(
     tensor_types: dict[str, str],
     unshared: frozenset[str],
     read_only: frozenset[str],
+    *,
+    reserved: Collection[str],
 ) -> list[ast.stmt]:
     """*stmts* with each lane loop that qualifies run four lanes at a time,
     its consecutive loads and stores one vector access per run (the module
@@ -186,23 +203,26 @@ def vector_lane_accesses(
     another argument, and ``read_only`` those with an element 0 that the
     kernel only loads, whose runs that can't move together load each lane
     at a safe index and select its fill after, as
-    ``msl_ast_walker.select_masked_loads`` loads them."""
-    out: list[ast.stmt] = []
-    for stmt in stmts:
-        if isinstance(stmt, ast.For) and is_lane_loop(stmt):
-            loop = _LaneLoop(stmt, tensor_types, unshared, read_only)
-            out.extend(loop.runs() or [stmt])
-            continue
-        if isinstance(stmt, (ast.For, ast.While, ast.If)):
-            stmt = copy.copy(stmt)
-            stmt.body = vector_lane_accesses(
-                stmt.body, tensor_types, unshared, read_only
-            )
-            stmt.orelse = vector_lane_accesses(
-                stmt.orelse, tensor_types, unshared, read_only
-            )
-        out.append(stmt)
-    return out
+    ``msl_ast_walker.select_masked_loads`` loads them.  A run's temporaries
+    take names that neither ``reserved`` (the parameters and the shader's
+    other declarations) nor the body uses."""
+    taken = set(reserved) | names_in(stmts)
+
+    def rewrite(body: list[ast.stmt]) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        for stmt in body:
+            if isinstance(stmt, ast.For) and is_lane_loop(stmt):
+                loop = _LaneLoop(stmt, tensor_types, unshared, read_only, taken)
+                out.extend(loop.runs() or [stmt])
+                continue
+            if isinstance(stmt, (ast.For, ast.While, ast.If)):
+                stmt = copy.copy(stmt)
+                stmt.body = rewrite(stmt.body)
+                stmt.orelse = rewrite(stmt.orelse)
+            out.append(stmt)
+        return out
+
+    return rewrite(stmts)
 
 
 class _LaneLoop:
@@ -214,6 +234,7 @@ class _LaneLoop:
         tensor_types: dict[str, str],
         unshared: frozenset[str],
         read_only: frozenset[str],
+        taken: set[str],
     ) -> None:
         assert isinstance(loop.target, ast.Name)
         self.loop = loop
@@ -221,6 +242,8 @@ class _LaneLoop:
         self.tensor_types = tensor_types
         self.unshared = unshared
         self.read_only = read_only
+        #: The names the shader uses, which a run's temporaries avoid.
+        self.taken = taken
         #: The names the body assigns, with how many times.
         self.assigned: dict[str, int] = {}
         for stmt in loop.body:
@@ -236,6 +259,12 @@ class _LaneLoop:
                     if isinstance(target, ast.Name):
                         self.assigned[target.id] = self.assigned.get(target.id, 0) + 1
 
+    def _fresh(self, name: str) -> str:
+        while name in self.taken:
+            name += "_"
+        self.taken.add(name)
+        return name
+
     def runs(self) -> list[ast.stmt] | None:
         """The loop as runs of :data:`VECTOR_LANES` lanes, or None where it
         doesn't qualify or has no access to move as a vector."""
@@ -249,7 +278,7 @@ class _LaneLoop:
             or not self._stores_apart()
         ):
             return None
-        run = f"{self.lane}_run"
+        run = self._fresh(f"{self.lane}_run")
         # Before the runs: each access's alignment, the same in every run.
         aligned: list[ast.stmt] = []
         before: list[ast.stmt] = []
@@ -264,8 +293,9 @@ class _LaneLoop:
                 and (lanes := self._lanes(load[2], load[3], values, run)) is not None
             ):
                 name, buf, _, _, other = load
-                array = f"{name}_run"
-                aligned.append(_aligned(f"{array}_aligned", buf, lanes[0]))
+                array = self._fresh(f"{name}_run")
+                is_aligned = self._fresh(f"{array}_aligned")
+                aligned.append(_aligned(is_aligned, buf, lanes[0]))
                 before.extend(
                     [
                         _array(array, self.tensor_types[buf]),
@@ -278,7 +308,7 @@ class _LaneLoop:
                                     _name(array),
                                     _name(buf),
                                     lanes[1],
-                                    _name(f"{array}_aligned"),
+                                    _name(is_aligned),
                                     *lanes[2:],
                                     other,
                                 ],
@@ -299,8 +329,9 @@ class _LaneLoop:
                 lanes := self._lanes(store[1], store[3], values, run)
             ) is not None:
                 buf, _, value, _ = store
-                array = f"{run}_v{index}"
-                aligned.append(_aligned(f"{array}_aligned", buf, lanes[0]))
+                array = self._fresh(f"{run}_v{index}")
+                is_aligned = self._fresh(f"{array}_aligned")
+                aligned.append(_aligned(is_aligned, buf, lanes[0]))
                 before.append(_array(array, self.tensor_types[buf]))
                 body.append(
                     ast.Expr(_call(LANE_PUT, [_name(array), self._in_run(run), value]))
@@ -312,7 +343,7 @@ class _LaneLoop:
                             [
                                 _name(buf),
                                 lanes[1],
-                                _name(f"{array}_aligned"),
+                                _name(is_aligned),
                                 _name(array),
                                 *lanes[2:],
                             ],

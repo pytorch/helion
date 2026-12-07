@@ -17,6 +17,12 @@ from torch._inductor.codegen.mps import DTYPE_TO_METAL as _INDUCTOR_DTYPE_TO_MET
 #: row values' folds (``EmitState.fast_folds``).
 FAST_MATH_GLOBAL = "_METAL_FAST_MATH"
 
+#: The module global that marks a kernel compiled with ``fp_contraction``
+#: off (``MetalBackend.launcher_keyword_args``): its MSL starts with
+#: ``#pragma clang fp contract(off)``, since Metal's compiler otherwise fuses
+#: a separately written float multiply and add into an FMA.
+NO_FP_CONTRACTION_GLOBAL = "_METAL_NO_FP_CONTRACTION"
+
 # Metal SIMD-group width on all Apple GPUs.  ``c10/metal/reduction_utils.h``
 # hardcodes the same assumption (see its "simdgroup is 32" comment).
 SIMD_WIDTH = 32
@@ -31,6 +37,10 @@ MAX_THREADS_PER_THREADGROUP = 1024
 #: Threadgroup memory available to one threadgroup
 #: (``maxThreadgroupMemoryLength`` on Apple-silicon GPUs).
 MAX_THREADGROUP_MEMORY_BYTES = 32768
+
+#: Direct kernel argument slots, numbered 0 through 30. By-value scalars
+#: passed with setBytes use a slot as well as directly bound tensors.
+MAX_DIRECT_BUFFER_SLOTS = 31
 
 #: A Metal threadgroup is three-dimensional:
 #: ``thread_position_in_threadgroup`` is a ``uint3``.  A kernel needing a

@@ -793,7 +793,8 @@ these labelled lines.
   A statement that the collective path keeps runs once a thread of every
   CTA, not once a tile. And a worklist config given explicitly to a bind
   with a refused statement raises `BackendUnsupported` where it is
-  compiled.
+  compiled. This includes effectful inline assembly consuming a side load
+  or a manufactured per-element index.
 
   ```python
   for g, tm, tn in hl.tile([groups, rows, n], block_size=[1, bm, bn]):
@@ -870,6 +871,8 @@ these labelled lines.
   `test/test_cute_grouped_admissions.py::test_disqualified_bind_gets_neither_the_offer_nor_the_kernel`
   what such a bind is offered and what an explicit config meets beside a
   copy, a print and the store of a constant.
+  `test/test_cute_role_local_renders.py::TestWorklistScaffolding::test_impure_asm_beside_the_product_reads_the_actual_tile`
+  checks a side load and a manufactured index passed to inline assembly.
   `test/test_cute_grouped_worklist_tma_binds.py::test_a_kept_print_is_printed_once_a_thread_by_either_lowering`
   holds where the print of a text stands under the promoted worklist and
   under the generic config.
@@ -3629,7 +3632,21 @@ these labelled lines.
     loads those rows as zeros and multiplies them by the weights: PyTorch
     computes NaN there for a weight that is not finite. A cast makes more
     kernels reach both, so it has to cure both, in code that the worklists
-    that compile today run. A worklist over offsets or split sizes reaches
+    that compile today run. The same two defects prevent relaxing the
+    whole-storage write check just for a disjoint scratch row. For four
+    records followed by four scratch integers in one allocation,
+    `scratch[w] = 0` cannot change any record. A bounded trial with a
+    seven-stage N,M worklist computed all 256 rows when each group
+    loaded and stored 64. On GB300, after setting the first load count
+    to 48 and one weight to infinity, it stored zeros into 16 elements
+    whose eager products were NaNs. With a row stride of 2**30 elements,
+    the rendered load of field 2 for record 2 computes its 2**31
+    offset as the record index times `cutlass.Int32(worklist.layout.stride[0])`.
+    The generic default and the named worklist refusal for this allocation
+    are covered by `test_a_side_write_disjoint_from_the_records_still_uses_the_generic_lowering`
+    in `test/test_cute_role_local_renders.py`.
+
+    A worklist over offsets or split sizes reaches
     neither: its statements give a group one extent for its loads and its
     stores (the `device_split_sizes` branch of
     `_grouped_worklist_nm_valid_store_m_stmts`), so it stores no row that
@@ -4165,12 +4182,17 @@ these labelled lines.
   signed in one select (`torch.stack` of a `uint8` stack load with an
   ordinary `int8` load, whose operands are not converted to the result
   type; `hl.join` of such a load with a half that `hl.split` read back
-  from shared memory); and masked loads that compile for the first time
-  reach `cute-store-exchange-takes-unequal-extents` (`out[:, tile] =
-  members[:, tile] + 1` through one address with a `[3, 3]` member reads
-  the member's fourth row) and `cute-pointer-table-load-read-at-its-store`
-  (a `2 x 8` `uint8` member loaded under an `extra_mask` and stored:
-  both rows go to one row of the destination).
+  from shared memory). Multidimensional pointer-table replay can still
+  load the member again at the store and discard an explicit load mask
+  (see `cute-pointer-table-load-read-at-its-store`). A load through a
+  scalar-selected source with a type-preserving device-pointer load masks
+  its literal partial slice on the addressing block, including for an
+  arithmetic consumer. Pointers spelled `cutlass.Uint8` or
+  `cutlass.Uint32` retain the mask selection that preserves their
+  typed-join admission. The uint64 pointer uses `cutlass.Int64` and
+  retains the addressing block's row mask. A direct copy uses the
+  destination coordinates. The ordinary literal partial-slice mask is
+  still recorded in `cute-store-exchange-takes-unequal-extents`.
 - Pinned by: none holds the signed value. The refusals beside a masked
   store through a stack tensor and beside a scan of unsigned elements
   across warps are held by cells of `test_the_forms_and_what_decides_them`
@@ -4286,187 +4308,102 @@ these labelled lines.
 
 ## torch-compile-drops-keyword-stores
 
-- Area: `torch.compile` with an AOT backend (`aot_eager`, `inductor`), which
-  makes the captured graph functional and removes dead calls, of a function
-  that calls a kernel which writes a param by `hl.store` with the tensor
-  passed by keyword, `hl.store(tensor=out, index=..., value=...)`, and has no
-  other effect; where the kernel's call is captured as a node of the graph;
-  Triton and CuTe.
-- What is wrong: the capture takes the params that a kernel writes in place
-  from the kernel's syntax (`ReadWrites` in
-  `helion/_compiler/ast_read_writes.py`, read by `infer_output_spec` in
-  `helion/_compiler/_dynamo/variables.py`): the target of a subscript store,
-  and the first positional argument of `hl.store` and of an atomic operation.
-  A store that passes its tensor by keyword has no positional argument, and no
-  write of the param is recorded. Of a kernel that returns nothing and whose
-  one effect is that store the capture declares no effect. The captured graph
-  holds the kernel's call, and a backend that runs it as it is runs the
-  kernel; where an AOT backend makes the graph functional the call's node is
-  dead, the backend removes it, and the compiled function never stores.
+- Area: an AOT backend (`aot_eager` or `inductor`) captures a Helion call
+  that mutates caller storage by keyword outside the direct-input case.
+- What is wrong: the ordinary mutation record can still omit a write
+  behind a helper, a computed destination, a layout observation such
+  as `out.stride(0)`, or other host code outside the checked form.
+  A resultless kernel with such a keyword write still declares no
+  effect and can be removed. A kernel can also write a tensor and
+  return a runtime-selected input or a fresh tensor;
+  if that returned value is discarded, AOT can remove the unrecorded write.
+  For instance, take `out = items[0]`, write `src + 1` to it with
+  `hl.store(tensor=out, ...)`, and return a dict whose tensor is either
+  `out` or a separately produced `src + 2`. With `src=[1,2,3,4]` at
+  offset one, a caller consuming the dict gets [3,4,5,6] and the backing
+  holds [2,3,4,5]. A caller discarding the dict can leave four zeros.
+- Since: the loss and the correct live-return case reproduce on
+  `71bc64699` and `29e7a08e8`. A direct keyword store or atomic is
+  recorded for supplied tensor operands when the wrapper contains grids,
+  scalar shape expressions (including fixed `torch.numel` and
+  `hl.register_block_size`), and a constant or direct input return, if any.
+  Calls reached through user-module attributes or bare global aliases use
+  the ordinary path because those references can change between calls. Tensor uses must be logical
+  memory accesses or shape/type metadata. Multiple formals for the same
+  graph value use one functional clone.
+- Why deferred: a computed destination, an omitted tensor default, or a
+  dynamic result alias can require cloning differently from the existing
+  HOP. A cloned returned input is a different Python object, while replacing
+  a sampled input can lose a genuine fresh result. Preserving all these
+  paths needs a return-alias and effect contract that survives AOT dead-code
+  elimination. The direct-input amendment leaves other wrappers on the
+  existing capture path.
+- Pinned by: `test_unrecorded_resultless_keyword_layout_observer`,
+  `test_runtime_selected_output_keeps_the_existing_capture` and
+  `test_discarded_runtime_selected_output_can_lose_a_keyword_write` in
+  `test/test_stack_tensor_store_call.py`. The direct store, atomic, argument
+  identity and overlap controls in the same module cover the corrected case.
 
-  ```python
-  import torch
-  import helion
-  import helion.language as hl
+## torch-compile-positional-clone-can-escape-through-a-view
 
-  @helion.kernel
-  def copy(x, out):
-      for tile in hl.tile(x.size(0)):
-          hl.store(tensor=out, index=[tile], value=x[tile])
-
-  @torch.compile
-  def step(x, out):
-      copy(x, out)
-      return x
-  ```
-
-  Captured on a CPU under Triton and under CuTe, with a forward compiler
-  that prints the graph it is handed and compiles nothing: the graph of
-  `step` holds no kernel node. With `hl.store(out, [tile], x[tile])` it
-  holds one. Launched on a GB300 under Triton and under CuTe with 24
-  elements: with `backend="eager"`, which runs the captured graph as it
-  is, `out` holds `x`; with `backend="aot_eager"` and with
-  `backend="inductor"` no element of it is written.
-- Since: on `main` at `6972d8c3b` when this entry was added.
-- Why deferred: the list of written params is more than a record. The
-  capture's operator gives every listed param a clone, runs the kernel on
-  the clones and writes them back, and the capture refuses two listed
-  params of one storage. A change that read the keyword spelling as the
-  positional one, and with it the stores of functions that the kernel
-  calls, was built and run against `main` on a CPU (Triton's interpreter,
-  the compiled function's graph run operator by operator): 140 insertions
-  and 15 deletions in the two files named above, 809 insertions in six
-  files with its tests. It changed what calls that are captured today do.
-  A call that gives one tensor for a param that the kernel writes in a
-  called function and for a param that it reads returned the eager call's
-  values before and others after: the new clone hides the write from the
-  read. A call that stores by keyword into a tensor which it also gives
-  for a param written by subscript was captured before, with a result
-  that was not the eager call's, and was refused after. A written view
-  that is not dense ran on a dense clone, and a kernel that reads the
-  view's stride computed another value. So the list can grow only once the
-  operator gives one clone to one storage, with the layout of the tensor
-  it stands for, and writes it back once: a redesign of the operator and
-  of its Inductor lowering (`helion/_compiler/_dynamo/higher_order_ops.py`,
-  `helion/_compiler/_inductor/template_buffer.py`), which changes the
-  results of compiled functions that run today.
-- Pinned by: `test_a_capture_records_no_write_of_a_store_by_keyword` in
-  `test/test_stack_tensor_store_call.py` holds, under Triton and CuTe, what
-  the capture records of the two spellings, no written param for the
-  keyword and `out` for the position, and the graph that an AOT backend's
-  forward compiler is handed: without the kernel's call for the keyword,
-  with it for the position.
+- Area: a positional/subscript write captured by the ordinary Helion
+  HOP on Triton or CuTe; the following reproduction uses `aot_eager`.
+- What is wrong: a kernel writes ones into `x` and returns
+  `(x.view(-1),)`. A caller fills that returned view with sevens and
+  reads `x`. Eager returns four sevens; `aot_eager` can instead return
+  four ones because it changed a view of the private clone.
+- Since: the live returned-view witness reproduces on main `71bc64699`
+  and `29e7a08e8`, as well as the submitted parent `f9d807e8a`.
+- Why deferred: reproducing a returned view on the caller's original
+  tensor requires its base, offset, sizes and strides to survive the
+  AOT fake, functionalization and native lowering. Changing the ordinary
+  positional clone path would alter existing output aliasing and fusion.
+  Direct keyword mutation capture does not change that path.
+- Pinned by: `test_positional_returned_view_publishes_a_later_write` in
+  `test/test_stack_tensor_store_call.py`.
 
 ## cute-store-exchange-takes-unequal-extents
 
-- Area: CuTe stores of a value with a full-slice dim whose extent is not the
-  destination's, where the two extents launch with the same number of threads
-  (3 and 4 elements, or 5 and 8); and, for valid shapes, CuTe stores along a
-  slice and stores and loads along a part of a dim, where a tile of the kernel
-  has the slice's extent too: the stores write behind the slice, and the load
-  of a part, and the load of a full slice through a stack tensor, read behind
-  it. A tensor's own load of a full slice does not.
-- What is wrong: The store compiles where PyTorch refuses the shapes. A
-  full slice over 3 elements and one over 4 are two dims of the launch with
-  four threads each. For a value on another dim of the launch than its
-  slot, the store's check (`store_rebound_dims`) compares the extents that
-  the two dims launch with, not the extents of the tensors. It finds them
-  equal, and the value is exchanged between its threads and stored.
+- Area: CuTe store exchanges whose logical full-slice sizes depend on
+  runtime inputs or whose render omits dispatch guards. A literal partial
+  slice can also share its extent with a different launch axis.
+- What is wrong: a three-row source and a four-row destination can both
+  launch four lanes. The unguarded code exchanges values using that padded
+  width, although PyTorch refuses the assignment. For example:
 
   ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+  @helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
   def rows(x, out):
-      for tile in hl.tile(x.size(1), block_size=4):
-          out[:, tile] = x[:, tile]
-      return out
-
-  x = torch.arange(1.0, 13.0, device="cuda").reshape(3, 4)
-  out = torch.full((4, 4), -1.0, device="cuda")
-  print(rows(x, out))
-  ```
-
-  PyTorch raises `The expanded size of the tensor (4) must match the existing
-  size (3) at non-singleton dimension 0`. Launched on a GB300 at `6972d8c3b`,
-  the kernel stored the three rows of `x` and a fourth row of zeros. With `x`
-  of 4 rows and `out` of 3 rows it stored the first three rows. Extents of 2
-  and 3 launch with two and four threads and raise `ShapeMismatch`. The rest
-  is rendered on a CPU, not launched: a store of a load through a pointer
-  table of three addresses into four rows, of 1 x 3 addresses into a
-  destination of (1, 4, 4), or of 3 x 1 into (4, 1, 4), takes the same
-  exchange, and so do all of these stores under dynamic shapes, where the
-  extents are sizes of the call.
-
-  Shapes that PyTorch accepts are stored behind the destination. A slice of a
-  subscript is addressed by a block of its own, which launches with the next
-  power of two of its extent (three rows on four threads). A store masks its
-  slice, and a store and a load mask a part of a dim, by the first masked
-  block of that extent: where a tile of the kernel has the extent too, that is
-  the tile's block, and the slice's threads behind its extent run under the
-  tile's mask. A tensor's own load of a full slice is masked by the block that
-  supplies its address (`_cute_resolved_load_mask` in
-  `helion/_compiler/cute/memory_ops.py`) and reads nothing behind its slice; a
-  load through a stack tensor takes its mask as a store does
-  (`_cute_stack_tensor_mask_expr` there).
-
-  ```python
-  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-  def column(x, out):
-      for entries in hl.tile(x.size(0)):
-          out[:, 0] = x[entries]
+      for col in hl.tile(x.size(1), block_size=4):
+          out[:, col] = x[:, col]
       return out
   ```
 
-  With `x` of 3 elements and `out` of `[3, 8]` the store takes the exchange
-  and is launched with four threads on each of two dims; the store's condition
-  is the mask of the value's tile, and its row is the thread's number on the
-  other dim. Rendered on a CPU, 3 of its stores go to row 3, one row behind
-  the destination, each a zero that a masked-off thread staged (launch it only
-  with the destination inside a larger allocation); with 5 elements and `[5,
-  8]`, eight threads on each dim, 15
-  stores go to the rows 5 to 7, and with 4 elements and `[4, 8]`, a power of
-  two, none goes behind. Launched on a GB300 at `6972d8c3b` with the
-  destination inside a larger allocation, the first of them left PyTorch's 24
-  elements in the destination and a zero one row behind it, at row 3 of the
-  first column. The plain copy does it without an exchange: `for tile in
-  hl.tile(x.size(1)): out[:, tile] = x[:, tile]`, `x` and `out` of `[3, 3]`,
-  stores a fourth row of zeros, three elements behind the destination; the
-  load of `x`'s full slice is masked by its own block and reads nothing there.
-  Through a stack tensor the load reads there too: `out[:, tile] = members[:,
-  tile] + 1` through one address (`hl.stacktensor_like(example, ptrs[0])`),
-  the member and `out` of `[3, 3]`, loads the member's fourth row under the
-  tile's mask, three elements behind the member, and stores them behind the
-  destination; with `[5, 5]` it loads 15 elements behind the member, and with
-  `[4, 4]`, with `[3, 8]` and under dynamic shapes none. A
-  part is masked by the tile's block on both sides: `out[:, tile] = x[1:4,
-  tile]` loads `x` of `[4, 3]` at its fifth row, one row behind `x`, and
-  stores it behind the destination, and `out[1:4, tile] = x[:, tile]` stores
-  zeros into the fifth row of a destination of five. The copy, the load
-  through a stack tensor and the parts are rendered and run thread by thread
-  on a CPU, not launched. Five rows beside three columns take the masks of two
-  blocks and stay inside.
-- Since: On `main` at `6972d8c3b` when this entry was added.
-- Why deferred: The check (`store_rebound_dims` in
-  `helion/_compiler/cute/cute_reshape.py`) stands in the store of every CuTe
-  tensor, so a comparison of the tensors' extents there changes which programs
-  compile for every CuTe store, and under dynamic shapes it has to run at
-  launch. Judging that takes the CuTe lanes and sweeps of store shapes of its
-  own. The stores of valid shapes, the loads of a part and the loads through a
-  stack tensor have a repair of their own, in the mask that every CuTe store
-  with a slice, every load of a part and every access through a stack tensor
-  builds (`_cute_combined_mask` in
-  `helion/_compiler/cute/emitters/memory_access.py`: a slice takes the mask of
-  the block that addresses it, as a tensor's own load of a full slice does
-  already): it changes the conditions in the generated code of kernels that
-  are right today, so judging it takes the CuTe lanes too, with these forms as
-  its tests.
-- Pinned by: `test_extents_that_launch_alike_are_exchanged_in_front_of_the_loop`
-  in `test/test_cute_second_reads.py` holds the pointer table's store of 1 x 3
-  addresses into (1, 4, 4) as it renders; no test launches one, and none holds
-  a store of valid shapes behind its destination.
+  On main at `64b6f8405`, the static version with a three-row source
+  and a four-row output produced three data rows and a fourth row of
+  zeros on GB300. Guarded static stores now compare the reduction axes'
+  logical sizes and raise `ShapeMismatch` for this assignment. Rendering
+  a 1×3 pointer table into four rows without dispatch guards still emits
+  the exchange.
+
+  On main at `112115f4c`, the literal store `out[1:4, col] = x[:, col]`
+  can use a three-column tile's mask for a separate three-row slice.
+  The fourth row lane writes a sentinel. A reduction over
+  `x[1:4, col]` can similarly include the fourth row. This includes
+  otherwise valid shapes with a backed source and destination. The
+  literal partial slice of a scalar-selected source with a type-preserving
+  pointer load now uses its own row axis, for stores and arithmetic. Ordinary
+  literal partial-slice loads and stores retain the earlier mask selection.
+- Since: reproduced on `6972d8c3b`, before the pointer-table changes.
+- Why deferred: validating independently supplied symbolic sizes requires
+  comparing them in the launch path or establishing a binding guard.
+  Equal sizes at one trace do not cover every call to a dynamic kernel.
+  Applying the address-axis mask to every literal partial slice changes
+  ordinary loads, stores and reductions. The independent fix in #5164
+  is covered by its own CPU and device tests.
+- Pinned by: `test_static_logical_extents_must_match_before_a_store_exchange`
+  in `test/test_cute_second_reads.py` covers the guarded refusal and the
+  remaining unguarded code.
 
 ## cute-pointer-table-load-read-at-its-store
 
@@ -4618,8 +4555,26 @@ these labelled lines.
   64 buffers were written, none with its own values. A 4 x 5 table was written
   right. (Each launched on a GB300.)
 
-  A load through any other selection of a table, which the loop does not take,
-  is stored by a walk that pairs the entries of the table's subscript with the
+  A scalar pointer-table selection contributes no dimension to its member.
+  Compatible source and destination shapes use the ordinary store at the
+  destination coordinates. Leading singleton dimensions can be squeezed
+  or broadcast. A configured one-element tile is safe on repeated axes.
+  An exchange refuses a read that separates coordinates its writer
+  used together, including a load-mask exchange. Independent full-slice
+  slots remain valid. A type-preserving scalar-selected load guards its
+  literal source rows independently of its consumers. A direct copy uses the destination coordinates.
+  The row and broadcast checks cover scalar selections with static
+  member coordinates. Destination parts and tensor-valued indices
+  keep their prior copy route. A nominally complete source cannot prove
+  which lanes of a partial destination may be stored. Device-dependent
+  clipped source dimensions also use the prior lowering. On a five-element member with values 201
+  through 205, copying `member[4*i:4*i+4]` to `out[i, :]` for two
+  rows should repeat 205 in every column of the second row. On main,
+  the unmasked signed copy wrote 205 followed by three zeros. The
+  explicit-mask example read the following three backing elements.
+
+  Remaining selections outside the two-dimensional loop use a walk that
+  pairs the entries of the table's subscript with the
   destination's dims by position: a full dim of the destination takes the
   index that the table has at its place. One comparison stands in the walk, of
   a number that a full dim takes with that dim's extent where it is a number
@@ -4644,38 +4599,13 @@ these labelled lines.
   the first tile alone the store was PyTorch's. What follows is rendered, not
   launched, where nothing else is said. A table of one entry under a longer
   destination dim, which PyTorch broadcasts, stores one row: launched into
-  three rows, it left 16 of 24 elements. Through a selection that leaves no
-  dim of the table (`dev_ptrs[1]`: a number at every dim of it) the walk pairs
-  as through every other: the destination's entry at the number's place meets
-  the number. Where that entry is a number of the destination's own (`out[1,
-  :, tile] = tensors[:, tile]`), it stays, the first full dim keeps the
-  member's row, and the store is PyTorch's. Where it is a full dim, the full
-  dim takes the number, and a number of the destination's own behind it stands
-  where the member's row would: `out[:, 1, tile] = tensors[:, tile]` through
-  `dev_ptrs[1]`, a member of `[2, 8]` into `[2, 3, 8]`, shapes that PyTorch
-  stores, stores both rows at `out[1, 1]`, two threads an element, and never
-  writes `out[0, 1]` (run thread by thread on a CPU, never launched: 8 of the
-  48 elements written, none outside the destination). `out[:, tile] =
-  tensors[:, tile]` through `dev_ptrs[1]`, the plain copy of one member,
-  stores both rows of a member of `[2, 8]` at `out[1]`, by two threads an
-  element, and never writes row 0 (8 of 16 elements, whatever the order).
-  Which row stays at `out[1]` is the order of the two stores: the launches,
-  under static and under dynamic shapes, left the first (16 of 16 elements
-  were not PyTorch's), and run thread by thread on a CPU the second lands last
-  (8 of 16). Into one row, shapes that PyTorch refuses, the two rows are
-  stored at row 1, behind the destination (launched under static and under
-  dynamic shapes: none of the row's 8 elements and 8 outside the destination).
-  The number is the row whatever the destination's extent (at or past the
-  extent the copy is refused under static shapes, unless the destination's
-  stride at that dim is zero: below). Rendered and run
-  thread by thread on a CPU, each tensor inside a larger one, never launched:
-  through `dev_ptrs[0]` of a table of three the copy wrote row 0 alone (8 of
-  16 elements), and through `dev_ptrs[2]`, the destination's own first extent
-  and shapes that PyTorch stores, it wrote none of the destination's 16
-  elements and 8 elements outside it, at row 2.
-  A member of one row under two rows, which PyTorch broadcasts, is stored at
-  `out[1]` alone (launched: it left 8 of 16 elements). A member of no rows is
-  loaded under a mask that never holds and stored without it, a zero at each
+  three rows, it left 16 of 24 elements. For a scalar table selection and an incompatible
+  value shape, the old walk still substitutes the table coordinate for the
+  first full row. A two-row member stored through `dev_ptrs[1]` into one
+  row under dynamic shapes wrote eight elements past it. Under static
+  shapes the extent check below refuses this case.
+  A singleton source row now broadcasts to both destination rows. A member
+  of no rows is loaded under a mask that never holds and stored without it, a zero at each
   element of the number's row: launched under static and under dynamic shapes,
   shapes that PyTorch refuses, into two rows 8 of the 16 elements were
   written, and into one row none of its 8 and 8 outside the destination; a
@@ -4687,37 +4617,17 @@ these labelled lines.
   1]` into `[3, 2, 8]`, which PyTorch broadcasts, left 32 of 48, and
   `dev_ptrs[None, 1, 2]` of a 3 x 5 table gives the destination's first two
   dims the two numbers (launched into `[1, 2, 8]`: none of the 16 elements and
-  8 outside the destination). Members of `[2, 3, 8]` copied by `out[:, :,
-  tile] = tensors[:, :, tile]` are stored the same way, both halves of a
-  member at `out[1]` by two threads an element: 24 of the 48 elements are
-  never written, and the launch left the first half there (48 of 48 elements
-  were not PyTorch's); members of `[2, 2, 8]` reach `out[1, j]` from the
-  member's `[j, j]` alone, their two dims of one length on one axis (launched:
-  24 of 32), and a member of `[1, 2, 8]` under two rows leaves `out[0]`
-  (launched: 16 of 32). A tile over a selection dim of one, `hl.store(out,
-  [slice(None), slice(0, 1)], tensors[:, tile])`, stores every element of
-  every tile at one element of the number's row: launched with tiles of four,
-  shapes that PyTorch refuses, 1 of 16 elements was written; with tiles of one
-  element, valid shapes, the 16 stores of the member's 16 elements meet at
-  `out[1, 0]`, and `out[0, 0]`, the other of the two elements that PyTorch
-  writes, is never written, whatever the order. What stays at `out[1, 0]` is
-  the order of the 16 stores: the launch left a value that is not PyTorch's.
-  A value of another rank than its selection is stored the same way:
-  `hl.store(out, [slice(None), tile], tensors[tile])`, a member of eight
-  elements into two rows, stores it at `out[1]` alone (launched: it left 8 of
-  16 elements); `hl.store(out,
-  [slice(None), slice(None), tile], tensors[tile])` into `[2, 2, 8]` stores it
-  at the two rows of `out[1]`, where PyTorch stores it at all four (launched,
-  it left 16 of 32 elements), and a value of `[2, 1, 8]` stored at
-  `[slice(None), tile]` of one row, shapes that PyTorch refuses, is stored at
-  row 1, behind the destination (launched: none of the row's 8 elements and 8
-  outside the destination). A value of one dim fewer under a leading dim of
-  one, `hl.store(out, [slice(None), slice(None), tile], tensors[:, tile])` of
-  a member of `[2, 8]` into `[1, 2, 8]`, shapes that PyTorch stores, gives
-  that dim the number: run thread by thread on a CPU, never launched, it wrote
-  none of the 16 elements and 16 elements outside the destination; into `[3,
-  2, 8]` it wrote 16 of the 48 elements. Beside a number the place is the
-  number's:
+  8 outside the destination). Equal-length member axes can share a launch
+  axis (see below). Incompatible scalar-selected shapes and selections that
+  retain a table dimension still reach the positional walk.
+  A scalar-selected member of eight elements broadcasts to a destination
+  of two rows. A `[2, 8]` member also broadcasts into `[1, 2, 8]`
+  or `[3, 2, 8]`, and a leading unit member dimension can be squeezed.
+  A destination of `[2, 2, 8]` with the same full-slice block on both
+  non-singleton axes is refused. A fixed one-element tile may appear on
+  two axes: its single element is the requested diagonal coordinate.
+  A table selection retaining an actual table axis still follows the
+  positional walk. For example,
   `hl.stacktensor_like(example, dev_ptrs[1, :])` of a 3 x 5 table, copied by
   `out[:, tile] = tensors[tile]`, stores the five members at `out[1]`
   (launched into one row, shapes that PyTorch refuses, it wrote none of the
@@ -4829,17 +4739,15 @@ these labelled lines.
   stores goes to that index, which the dim does not have. The refusal judges
   that alone, and not which memory the store would then reach. A
   destination whose stride there is the number zero in the trace is not
-  refused: every index of such a dim is one memory. Rendered, the store
-  multiplies the index by the stride that the launch reads from the layout,
-  and through `dev_ptrs[1]` one row of an expanded tensor
-  (`torch.zeros(8).expand(3, 8)[1:2]`) takes its eight elements where PyTorch
-  stores them. Of the stores above, under static shapes, the refused ones are
-  the plain copy through `dev_ptrs[1]` into one row and through `dev_ptrs[2]`
-  into two rows, the member of no rows into one row, `dev_ptrs[None, 1]`,
+  refused: every index of such a dim is one memory. A shape-preserving one-row
+  copy through `dev_ptrs[1]` uses row zero with both zero and nonzero
+  destination strides. Of the stores above, under static shapes, the
+  refused ones include the two-row copy through `dev_ptrs[1]` into one
+  row, the member of no rows into one row, `dev_ptrs[None, 1]`,
   `dev_ptrs[1, None]` and `dev_ptrs[None, 1, 2]` into `[1, 2, 8]`, the value
-  of `[2, 1, 8]` into one row, the value of one dim fewer into `[1, 2, 8]`,
-  and `dev_ptrs[1, :]` into one row; their counts above are what they stored
-  before the refusals. Nothing else of this entry is refused. Under dynamic
+  of `[2, 1, 8]` into one row, and `dev_ptrs[1, :]` into one row; their counts above are what they stored
+  before the refusals. Scalar-selected copies also check for independent
+  coordinates on non-singleton axes. Under dynamic
   shapes an argument's extent is a symbol of the trace, also where
   `hl.specialize` fixes it, and these copies are written as they were: the
   1 x 2 table into `[1, 1, 4]`, the plain copy through `dev_ptrs[1]` into one
@@ -4924,13 +4832,13 @@ these labelled lines.
   gives the destination (a 1 x 2 table into `[1, 1, 4]` under the sizes of a
   call, a 2 x 1 table into `[2, 2, 4]`, a 1 x 2 table into `[1, 2, 4]` and a 1
   x 1 table into `[1, 0, 4]`), and
-  `test_a_store_through_one_entry_takes_the_number_at_its_first_full_dim`
-  holds the number's place in the plain copy through one entry, as it renders
-  (into two rows under static and under dynamic shapes, into one row under
-  dynamic shapes, and into no rows);
+  `test_copy_of_one_table_entry_preserves_the_destination_row` checks rows
+  under static and dynamic shapes. The incompatible one-row destination and
+  the empty mask remain covered by
+  `test_incompatible_single_member_copy_keeps_its_coordinate_or_empty_mask`.
   `test_a_table_longer_than_the_destinations_second_dim_is_refused` and
-  `test_a_number_at_or_past_the_full_dim_that_takes_it_is_refused` hold the
-  two refusals and the renders without the dispatch guards that they leave; the
+  `test_incompatible_member_copy_past_the_destination_is_refused` cover
+  the checked and unguarded renders of incompatible extents. The
   cells "a table's rows as they are loaded, by the subscript", "a table's rows
   as they are loaded, under a mask" and "the store of a load through a stack
   tensor of a loaded address, as it is loaded" of
@@ -5000,6 +4908,35 @@ these labelled lines.
   either. This affects general Python call and collection inference
   across the backends, beyond basic host tensor indexing.
 - Pinned by: none.
+
+## device-selected-host-tensor-metadata
+
+- Area: Triton and CuTe device control flow selecting a host tensor reference from different
+  sources, followed by a metadata query on the selected reference.
+- What is wrong: for a static-shape kernel, two views of shape `[16, 4]`
+  with column strides 2 and 4, and an output of 16 elements:
+
+      for rows in hl.tile(x.size(0), block_size=8):
+          src = x
+          if rows.begin > 0:
+              src = y
+          out[rows] = x[rows, 0] + src.stride(1)
+
+  The expected stride contribution is 2 for the first tile and 4 for the
+  second. The branch produces an SSA tensor with no unique host origin.
+  The stride query sees the layout of that temporary. On the CPU Triton
+  interpreter the emitted branch also referenced an undefined
+  `_host_tensor` and the kernel failed to launch. Accessing the selected
+  tensor as a memory operand is refused with `TypeInferenceError`.
+- Since: reproduced on main at `765934824`. A single dominating binding used for storage and metadata now keeps
+  the layout of its source.
+- Why deferred: a device-selected reference needs the selected pointer
+  and its layout to flow through device branches or loop state. Each load,
+  store and metadata query must agree on that selection, including under
+  dynamic shapes. Existing device tensor arguments each name one host
+  expression. A local alias rewrite cannot implement this representation.
+- Pinned by: `test/test_device_host_tensor_alias.py::test_an_unproven_branch_does_not_acquire_a_storage_reference`
+  checks the explicit refusal of a dynamic memory operand. The metadata query above was run separately.
 
 ## torch-compile-names-no-argument-for-a-host-branchs-pick
 
@@ -5965,3 +5902,144 @@ these labelled lines.
   would change compile-time specialization and shapes of working kernels.
 - Pinned by: `test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop`
   in `test/test_cartesian_grid_codegen.py` (expected failure).
+
+## torch-compile-unmarked-output-layout
+
+- Area: the Triton and CuTe mutation HOP fake for ordinary tensor
+  results outside the newly resolved local reference accesses.
+- What is wrong: a result allocated as
+  `empty_strided((1, n), (2*n, 1))` has an observable singleton-axis
+  stride of `2*n`. The ordinary HOP fake allocates an empty contiguous
+  tensor and reports `n`. At `n=4`, the eager and fake strides are
+  (8, 1) and (4, 1). The same fake reports contiguous strides for
+  a noncontiguous output, such as the transposed result of a two-kernel
+  add/scale chain. A subsequent consumer can select or materialize a
+  different layout because its producer's actual strides are missing. A
+  kernel that directly returns a tensor held in a module global also
+  loses Python identity. On main the eager identity check returns True
+  and the AOT version returns False.
+- A host choice can also change the dtype or shape of an output.
+  On a sliced float32 input at offset 1, a kernel returns a float32
+  tensor and, second, either that tensor at offset 0 or a fresh int32
+  tensor otherwise. Eager reports int32 for the second output. The
+  isolated HOP bind uses offset 0 and a compiled dtype query returns
+  false. The ordinary control reproduces on main 329695bdb. A newly
+  resolved storage kernel refuses host reads of storage offset that
+  would feed its result capture.
+- Since: main at `64b6f8405` uses `torch.empty(shape)` for each of these
+  output leaves, without storing their object or storage relationships.
+- Why deferred: changing fake layouts for all existing captured kernels
+  changes native fusion outside stable host references. A transposed
+  two-kernel add/scale chain previously included a final transpose copy.
+  A prototype preserving its actual layout removed that GPU launch.
+  The general change needs its own Dynamo, Inductor and performance checks.
+  A newly resolved alias that makes this layout observable is rejected at
+  capture, before any inaccurate fake can reach a consumer. The new
+  capture also refuses externally allocated or distinct view outputs sharing storage.
+  Preserving these generally requires carrying their identity through
+  the HOP fake and native multi-output lowering.
+- Pinned by: `test_unmarked_output_fake_keeps_its_singleton_stride` in
+  and `test_unmarked_global_result_keeps_python_identity` (identity),
+  and `test_unmarked_offset_selected_dtype_matches_eager` (offset-
+  dependent dtype), all in `test/test_device_host_tensor_alias.py`.
+
+## augmented-assignment-does-not-reach-a-views-aliases
+
+- Area: device tracing of augmented assignment
+  (`WalkDeviceAST.visit_AugAssign`, `helion/_compiler/device_ir.py`), on
+  every backend.
+- What is wrong: device code traces `alias += y` as `alias = alias + y`,
+  which rebinds the name, where eager's `Tensor.__iadd__` updates `alias` in
+  place, and so the tensor it views and that tensor's other views. The
+  update never reaches them:
+  ```python
+  for t in hl.tile(x.size(0)):
+      base = x[t]
+      alias = base.view([t, 1])
+      alias += alias
+      out[t] = base
+  ```
+  stores `x` where eager stores `2 * x` (Metal on an M4 Pro). The add, whose
+  result nothing reads, is dropped before lowering, and the view with it
+  when nothing else consumes it. Where a backend lowers the view and a later
+  statement reads the base or another alias, that read gets the old value:
+  Triton's and CuTe's `view` and `reshape` (by reading; it needs a CUDA host
+  to run), and Metal's `unsqueeze`, `squeeze` and `permute` pass-throughs.
+  Metal's singleton-axis `view` and `reshape` refuse a kernel with an
+  augmented assignment to a name, a helper it defines included, whenever
+  such a view survives to lowering.
+- Since: on `main` when the entry was added.
+- Why deferred: device tracing would have to carry storage aliasing through
+  augmented assignment, and through loop and branch bodies, which trace
+  copies of their tensors: a redesign of how device code binds names.
+- Pinned by: none.
+
+## metal-repeated-store-loop-unproven-storage
+
+- Area: Metal backend, a device loop that lane placement repeats whole once
+  per lane and that stores to a buffer argument
+  (`helion/_compiler/metal/repeated_loop.py`, `register_repeated_stores`),
+  called with MPS tensors whose storage PyTorch's MPS allocator does not
+  vouch for: any MPS tensor on Torch 2.9 to 2.11, which lack
+  `torch._C._mps_host_alias_storage`, or a foreign `MTLBuffer` that DLPack
+  hands over on later Torch.
+- What is wrong: each lane's pass of the loop stores before the next lane's
+  pass loads, where the tile program loads first, so the loop computes the
+  program only while its stored buffer shares no bytes with the other
+  buffers of its lane loop. The launch (`metal_jit._MetalKernel._msl`)
+  refuses a call that shows such an overlap (views of one storage or of one
+  host allocation), but runs a call whose two distinct MPS handles it can
+  show neither apart nor overlapping (`buffer_overlap._relation` returns
+  None); two such handles over one allocation get the reorder. Inside
+  `for rows in hl.tile(4):`, at `block_sizes=[4, 16], num_threads=[1, 16]`,
+
+  ```python
+  for cols in hl.tile(32):
+      out[rows, cols] = x[rows, cols]
+  ```
+
+  keeps the `cols` loop inside the `rows` lane loop. Rendered on a CPU, a
+  call on shifted views of one tensor is refused, and the same call with
+  that relation forced to None runs.
+- Since: on `main` at `57246ef7` without any check: there such a loop runs
+  on every overlapping call, shifted views of one tensor included (rendered
+  on a CPU). The check that refuses the overlaps a call shows came with
+  "[metal] Prove lane-loop memory effects and parallelize slice epilogues".
+- Why deferred: refusing the pairs a call cannot show apart would refuse
+  every MPS launch of such a config on Torch 2.9 to 2.11, which ran before.
+  A precise fix needs an ownership proof those versions do not offer, or a
+  lane placement that never repeats a store loop over buffer arguments, a
+  change to the placement the CuTe backend shares.
+- Pinned by: `test/test_metal_repeated_loop.py`,
+  `test_launch_refuses_unproven_pairs_only_where_the_schedule_needs_them_apart`;
+  `test/test_metal.py`,
+  `TestMetalLaneLoopReductions.test_store_loop_repeated_per_lane_runs_without_ownership_check`.
+
+## inductor-compute-cast-skips-emulated-rounding
+
+- Area: helion.inductor's casts under `emulate_precision_casts`, Triton and
+  CuTe kernels.
+- What is wrong: a cast to bf16 or fp16 that computes in float32
+  (`ops.to_dtype(x, dtype)` with compute types) widens a float32 `x`
+  without rounding it to the narrow dtype, as stock Triton does
+  (`triton_compute_type()`). The mode's round trips in the IR round the
+  low-precision pointwise ops, but a lowering that ends with such a cast and
+  no barrier leaves its result unrounded for a consumer fused after it:
+  `quantized_decomposed.dequantize_per_channel(..., out_dtype=torch.bfloat16)`
+  (`torch/_inductor/lowering.py`, its final `ops.to_dtype(val, out_dtype)`),
+  then `.sum(dim=-1)`. For a 64 x 128 int8 input whose rows start
+  `[1, 2, -3]` and are zero otherwise, per-row scale `1.00390625`, zero
+  point 0, axis 0, the three values round in bf16 to 1, 2 and -3.015625, so
+  eager's row sum is -0.015625; the unrounded float32 values sum to 0.
+  Derived from reading Inductor's lowerings; not yet run on a CUDA device.
+  Metal rounds every such cast (`rounds_narrow_casts()` in
+  `helion/inductor/codegen/overrides.py`), as stock Inductor's
+  `MetalOverrides.to_dtype()` does.
+- Since: on `main` when the entry was added (helion.inductor took the mode
+  on Triton and CuTe with "[inductor] Honor emulate_precision_casts as stock
+  Inductor does").
+- Why deferred: rounding every compute-typed narrow cast on Triton and CuTe
+  changes their generated code and results under the mode, against stock
+  Triton's, which only CUDA measurements can judge; the change that found
+  the gap is about Metal.
+- Pinned by: none.

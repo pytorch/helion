@@ -23,8 +23,9 @@ refusal of the call and the capture's record of such a kernel read the
 kernel's own source: a function outside the kernel binds no store through a
 stack tensor.
 
-Every case binds on the CPU and stops there: the tests hold what the call's
-type rule takes, the subscript form's values at the subscript form's indices.
+The stack-tensor capture cases bind on the CPU. The direct keyword
+mutation checks also run the generated kernel in the Triton interpreter and
+through native Inductor on CUDA, checking caller storage and returned identity.
 Which kernel with a store under an ``extra_mask`` CuTe then compiles is the
 question of its list of forms (``test/test_cute_second_reads.py``), and the
 list is shorter than the rule.
@@ -32,11 +33,20 @@ list is shorter than the rule.
 
 from __future__ import annotations
 
+import ast
+import sys
+from types import ModuleType
+
 import pytest
 import torch
 from torch._dynamo.backends.common import aot_autograd
+from torch._dynamo.backends.registry import lookup_backend
+from torch._dynamo.eval_frame import remove_from_cache
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._functorch.aot_autograd import make_boxed_func
+from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import run_and_get_code
+from torch.utils.checkpoint import checkpoint
 
 import helion
 from helion import exc
@@ -45,13 +55,19 @@ from helion._compiler._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from helion._compiler._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
 from helion._compiler._dynamo.variables import _REQUIRES_ISOLATED_LOWERING
 from helion._compiler._dynamo.variables import _STACK_TENSOR_STORES_ALONE
+from helion._compiler._dynamo.variables import _writes_through_a_view
 from helion._compiler._dynamo.variables import infer_output_spec
 from helion._compiler._dynamo.variables import torch_compile_captures_kernel_hop
+from helion._testing import DEVICE
 from helion._testing import _get_backend
+from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessTritonBarriers
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import patch_target_facts
+from helion._testing.triton_codegen import use_triton_cpu_interpreter
 import helion.language as hl
 
 pytestmark = [
@@ -350,10 +366,9 @@ def test_a_capture_marks_a_kernel_of_subscript_stores_alone() -> None:
     keep the call: of a kernel that returns nothing, of one whose store
     stands in a function of the kernel, and of one that returns a number,
     which is a constant of the capture.  The last kernel does write a param,
-    by a store that passes its tensor by keyword, which main's record of
-    written params does not hold (KNOWN_GAPS.md,
-    torch-compile-drops-keyword-stores): the capture finds no write of it
-    either.  The mark is the one thing added to what main records."""
+    by a keyword store alongside an opaque address operation, outside the
+    direct logical-tensor case (KNOWN_GAPS.md, torch-compile-drops-keyword-stores).
+    Its ordinary mutation record still contains no written parameter.  The mark is the one thing added to what main records."""
     args = (torch.zeros(3, dtype=torch.uint64), torch.zeros(8), torch.zeros(8))
     with patch_target_facts(capability=(10, 0), num_sm=148, is_hip=False):
         for kernel, call, returns in (
@@ -541,29 +556,23 @@ def _copies_by_position(x: torch.Tensor, out: torch.Tensor) -> None:
     _store_by_position_alone(x, out)
 
 
-def test_a_capture_records_no_write_of_a_store_by_keyword() -> None:
-    """KNOWN_GAPS.md, torch-compile-drops-keyword-stores: main's record of the
-    params that a kernel writes reads the target of a subscript store and the
-    first positional argument of ``hl.store``.  Of ``hl.store(tensor=out,
-    ...)`` it holds nothing, and of a kernel whose one effect that store is
-    the capture declares none: the graph that an AOT backend compiles
-    holds no call of it.  No stack tensor is stored through, so neither spec
-    holds more than main's."""
+def test_a_capture_records_a_direct_store_by_keyword() -> None:
+    """Both spellings keep the functional HOP when its return is discarded."""
     args = (torch.zeros(8), torch.zeros(8))
     with patch_target_facts(capability=(10, 0), num_sm=148, is_hip=False):
         by_keyword = infer_output_spec(_store_by_keyword_alone, args)
         by_position = infer_output_spec(_store_by_position_alone, args)
-        assert by_keyword["mutated_inputs"] == []
+        assert by_keyword["mutated_inputs"] == ["out"]
         assert by_position["mutated_inputs"] == ["out"]
-        assert set(by_keyword) == set(by_position) == _A_RESULTLESS_SPEC
+        assert set(by_position) == _A_RESULTLESS_SPEC
+        assert set(by_keyword) == _A_RESULTLESS_SPEC | {"_direct_keyword_writes"}
         if not _a_backend_is_handed_the_call():
             return
         kept_by_keyword = _the_calls_a_functional_graph_keeps(_copies_by_keyword, args)
         kept_by_position = _the_calls_a_functional_graph_keeps(
             _copies_by_position, args
         )
-    assert kept_by_keyword == []
-    assert kept_by_position == ["helion_kernel_wrapper_functional"]
+    assert kept_by_keyword == kept_by_position == ["helion_kernel_wrapper_functional"]
 
 
 def _store_handed_over(tensors: object, tile: object, value: object) -> None:
@@ -634,3 +643,635 @@ def test_a_backend_that_does_not_take_the_call_ends_as_it_did(masked: bool) -> N
         else:
             _bind("call", "of the stack's rank")
     _bind("subscript", "of the stack's rank")
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _direct_keyword_update(src: torch.Tensor, dst: torch.Tensor, add: hl.constexpr):
+    for t in hl.tile(src.numel(), block_size=4):
+        if add:
+            hl.atomic_add(target=dst, index=[t], value=src[t])
+        else:
+            hl.store(tensor=dst, index=[t], value=src[t] + 1)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _direct_keyword_returns_source(src: torch.Tensor, dst: torch.Tensor):
+    dst: torch.Tensor
+    n = src.size(0)
+    for t in hl.tile(n, block_size=4):
+        hl.store(tensor=dst, index=[t], value=src[t] + 2)
+    return src
+
+
+def _check_direct_keyword_writes(device: str, backend: str) -> None:
+    def discarded(src, dst, add):
+        _direct_keyword_update(src, dst, add)
+        return dst
+
+    def retained(src, dst):
+        return _direct_keyword_returns_source(src, dst)
+
+    # CPU and native tests may share this code object in one CI worker.
+    # Each backend exercises its own alias, stride and constexpr variants.
+    remove_from_cache(discarded)
+    run = torch.compile(discarded, backend=backend, fullgraph=True)
+    keep = torch.compile(retained, backend=backend, fullgraph=True)
+    src = torch.arange(4, dtype=torch.float32, device=device)
+    for add in (False, True):
+        backing = torch.full((8,), -5.0, device=device)
+        out = backing[::2]
+        assert run(src, out, add) is out
+        expected = torch.full_like(backing, -5)
+        expected[::2] = src - 5 if add else src + 1
+        torch.testing.assert_close(backing, expected)
+
+        duplicate = src.clone()
+        assert run(duplicate, duplicate, add) is duplicate
+        torch.testing.assert_close(duplicate, src + src if add else src + 1)
+    same_storage = torch.arange(8, dtype=src.dtype, device=device)
+    left, right = same_storage[:4], same_storage[4:]
+    assert keep(left, right) is left
+    torch.testing.assert_close(right, left + 2)
+    overlapping = torch.arange(5, dtype=src.dtype, device=device)
+    original = overlapping.clone()
+    with pytest.raises(RuntimeError, match="storage|overlap"):
+        run(overlapping[:-1], overlapping[1:], False)
+    torch.testing.assert_close(overlapping, original)
+    scalar = torch.full((1,), -3.0, device=device)
+    with pytest.raises(RuntimeError, match="overlap|view"):
+        run(src, scalar.expand_as(src), True)
+    torch.testing.assert_close(scalar, torch.full_like(scalar, -3))
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires the functional Helion HOP"
+)
+def test_direct_keyword_store_and_atomic_effects(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        x = torch.empty(4)
+        for add in (False, True):
+            assert infer_output_spec(_direct_keyword_update, (x, x.clone(), add))[
+                "mutated_inputs"
+            ] == ["dst"]
+        _check_direct_keyword_writes("cpu", "aot_eager")
+        report = infer_output_spec(_direct_keyword_returns_source, (x, x.clone()))
+        assert set(report["mutated_inputs"]) == {"src", "dst"}
+        buffer = bytearray(5 * 4)
+        left = torch.frombuffer(buffer, dtype=torch.float32, count=4)
+        right = torch.frombuffer(buffer, dtype=torch.float32, count=4, offset=4)
+        assert left.untyped_storage() != right.untyped_storage()
+
+        def write(a, b):
+            _direct_keyword_update(a, b, False)
+            return b
+
+        with pytest.raises(RuntimeError, match="storage|overlap"):
+            torch.compile(write, backend="aot_eager", fullgraph=True)(left, right)
+        assert buffer == bytearray(len(buffer))
+
+        def read_outside(src, out, peer):
+            _direct_keyword_update(src, out, False)
+            return peer + 1
+
+        with pytest.raises(RuntimeError, match="storage|overlap"):
+            torch.compile(read_outside, backend="aot_eager", fullgraph=True)(
+                torch.ones(4), left, right
+            )
+        assert buffer == bytearray(len(buffer))
+
+
+@pytest.mark.cuda
+@skipIfTileIR("stock Inductor requires KernelMetadata.shared on the TileIR fork")
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires native Helion HOP lowering"
+)
+def test_native_direct_keyword_store_and_atomic_effects() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    _check_direct_keyword_writes(DEVICE, "inductor")
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _existing_runtime_result(items: tuple[torch.Tensor, ...], src: torch.Tensor):
+    out = items[0]
+    fresh = torch.empty_like(src)
+    for t in hl.tile(out.numel(), block_size=4):
+        hl.store(tensor=out, index=[t], value=src[t] + 1)
+        fresh[t] = src[t] + 2
+    return {"value": out if src.storage_offset() == 0 else fresh}
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires the functional Helion HOP"
+)
+def test_runtime_selected_output_keeps_the_existing_capture(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def read(out, src):
+        return _existing_runtime_result((out,), src)["value"]
+
+    call = torch.compile(read, backend="aot_eager", fullgraph=True)
+    with cpu_render_target():
+        base = torch.arange(5, dtype=torch.float32)
+        for source, same in ((base[:4], True), (base[1:], False)):
+            out = torch.zeros(4)
+            got = call(out, source)
+            assert (got is out) == same
+            torch.testing.assert_close(got, source + (1 if same else 2))
+            torch.testing.assert_close(out, source + 1)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="torch-compile-drops-keyword-stores"
+)
+def test_discarded_runtime_selected_output_can_lose_a_keyword_write(
+    monkeypatch,
+) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def drop(out, src):
+        _existing_runtime_result((out,), src)
+        return out
+
+    with cpu_render_target():
+        src = torch.arange(5, dtype=torch.float32)[1:]
+        out = torch.zeros_like(src)
+        got = torch.compile(drop, backend="aot_eager", fullgraph=True)(out, src)
+        torch.testing.assert_close(got, src + 1)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _keyword_read_after_write(
+    read: torch.Tensor, other: torch.Tensor, dst: torch.Tensor
+):
+    for t in hl.tile(dst.numel(), block_size=4):
+        hl.store(tensor=dst, index=[t], value=hl.full([t], 1, dtype=dst.dtype))
+        hl.atomic_add(target=dst, index=[t], value=read[t] + other[t] * 0)
+    return dst
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _mixed_keyword_return(a: torch.Tensor, b: torch.Tensor):
+    for t in hl.tile(a.numel(), block_size=4):
+        a[t] = hl.full([t], 1, dtype=a.dtype)
+        hl.atomic_add(target=b, index=[t], value=a[t])
+    return b
+
+
+@helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4]))
+def _keyword_scalar_choice(
+    src: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale: float,
+    choose: hl.constexpr,
+):
+    span: int = torch.numel(src)
+    width = hl.register_block_size(4, 8)
+    for t in hl.tile(span, block_size=width):
+        hl.store(tensor=a, index=[t], value=src[t] * scale) if choose else hl.store(
+            tensor=b, index=[t], value=src[t] * scale
+        )
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires functionalization"
+)
+def test_keyword_returned_destination_and_conditional_targets(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+
+        def repeat(x):
+            return _keyword_read_after_write(x, x, x)
+
+        x = torch.zeros(4)
+        assert torch.compile(repeat, backend="aot_eager", fullgraph=True)(x) is x
+        torch.testing.assert_close(x, torch.full_like(x, 2))
+
+        def mixed(x):
+            return _mixed_keyword_return(x, x)
+
+        x.zero_()
+        assert torch.compile(mixed, backend="aot_eager", fullgraph=True)(x) is x
+        torch.testing.assert_close(x, torch.full_like(x, 2))
+
+        def local(x):
+            read = torch.zeros_like(x)
+            other = read.view_as(read)
+            return _keyword_read_after_write(read, other, other)
+
+        with pytest.raises(RuntimeError, match="storage|overlap"):
+            torch.compile(local, backend="aot_eager", fullgraph=True)(x)
+
+        def slices(x):
+            left, right = x[:4], x[4:]
+            _direct_keyword_returns_source(left, right)
+            return x
+
+        v = torch.arange(8, dtype=torch.float32)
+        torch.testing.assert_close(
+            torch.compile(slices, backend="aot_eager", fullgraph=True)(v),
+            torch.tensor([0.0, 1.0, 2.0, 3.0, 2.0, 3.0, 4.0, 5.0]),
+        )
+
+        def interleaved(x):
+            _direct_keyword_returns_source(x[::2], x[1::2])
+            return x
+
+        v = torch.arange(8, dtype=torch.float32)
+        torch.testing.assert_close(
+            torch.compile(interleaved, backend="aot_eager", fullgraph=True)(v),
+            torch.tensor([0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0, 8.0]),
+        )
+
+        def select(x, a, b, factor, choice):
+            _keyword_scalar_choice(x, a, b, factor, choice)
+            return x
+
+        src = torch.arange(4, dtype=torch.float32)
+        call = torch.compile(select, backend="aot_eager", fullgraph=True)
+        for choose in (False, True):
+            a, b = torch.full_like(src, -5), torch.full_like(src, -7)
+            call(src, a, b, 2.5, choose)
+            torch.testing.assert_close(
+                a, src * 2.5 if choose else torch.full_like(src, -5)
+            )
+            torch.testing.assert_close(
+                b, torch.full_like(src, -7) if choose else src * 2.5
+            )
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires the captured HOP"
+)
+def test_nested_graph_cannot_escape_a_peer_storage_window(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def read(dst, peer, flag):
+        _direct_keyword_update(peer, dst, False)
+        return torch.cond(
+            flag,
+            lambda p: p.as_strided((4,), (1,), 0).sum(),
+            lambda p: p.sum(),
+            (peer,),
+        )
+
+    with cpu_render_target():
+        backing = torch.zeros(8)
+        dst, peer = backing[:4], torch.from_dlpack(backing)[4:]
+        assert dst.untyped_storage() != peer.untyped_storage()
+        with pytest.raises(RuntimeError, match="storage|overlap"):
+            torch.compile(read, backend="aot_eager", fullgraph=True)(
+                dst, peer, torch.tensor(True)
+            )
+        torch.testing.assert_close(backing, torch.zeros_like(backing))
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(),
+    reason="requires a template-capable legacy route",
+)
+def test_legacy_inline_route_keeps_direct_keyword_view_mutations(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+    monkeypatch.setattr(
+        "helion._compiler._dynamo.variables.supports_torch_compile_fusion",
+        lambda: False,
+    )
+
+    def write(src, out):
+        _direct_keyword_update(src, out, False)
+        return src
+
+    with cpu_render_target():
+        src = torch.arange(4, dtype=torch.float32)
+        backing = torch.full((8,), -4.0)
+        torch.compile(write, backend="aot_eager", fullgraph=True)(src, backing[::2])
+        whole = torch.zeros(8)
+        assert not _writes_through_a_view(
+            _keyword_scalar_choice, (src, whole, whole[1:5], 2.5, True)
+        )
+        assert _writes_through_a_view(
+            _keyword_scalar_choice, (src, whole, whole[1:5], 2.5, False)
+        )
+        expected = torch.full_like(backing, -4)
+        expected[::2] = src + 1
+        torch.testing.assert_close(backing, expected)
+
+
+@helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[1], num_warps=4))
+def _keyword_cross_lane(scratch: torch.Tensor, read: torch.Tensor, out: torch.Tensor):
+    for row in hl.tile(scratch.size(0)):
+        hl.store(tensor=scratch, index=[row, slice(None)], value=scratch[row, :] * 2)
+        half = hl.arange(64)
+        out[row, half] = read[row, half + 64]
+        out[row, half + 64] = read[row, half]
+
+
+@pytest.mark.cuda
+@skipUnlessTritonBarriers
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires native Helion HOP lowering"
+)
+def test_native_keyword_writer_binds_its_shared_read_for_barriers() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    def call(scratch, read, out):
+        _keyword_cross_lane(scratch, read, out)
+        return out
+
+    source = torch.arange(64 * 128, device=DEVICE, dtype=torch.float32).reshape(64, 128)
+    counts = []
+    for aliased in (False, True):
+        scratch = source.clone()
+        read = scratch if aliased else source + 3
+        expected = (source * 2 if aliased else read).roll(64, 1)
+        out = torch.zeros_like(scratch)
+        with fresh_cache():
+            result, codes = run_and_get_code(
+                torch.compile(call, backend="inductor", fullgraph=True),
+                scratch,
+                read,
+                out,
+            )
+        assert result is out
+        torch.testing.assert_close(scratch, source * 2)
+        torch.testing.assert_close(out, expected)
+        counts.append(sum(code.count("tl.debug_barrier()") for code in codes))
+    assert counts[1] > counts[0]
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _ordinary_positional_view(x: torch.Tensor):
+    for t in hl.tile(x.numel(), block_size=4):
+        x[t] = hl.full([t], 1, dtype=x.dtype)
+    return (x.view(-1),)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="torch-compile-positional-clone-can-escape-through-a-view",
+)
+def test_positional_returned_view_publishes_a_later_write(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def after(x):
+        _ordinary_positional_view(x)[0].fill_(7)
+        return x
+
+    with cpu_render_target():
+        x = torch.zeros(4)
+        torch.testing.assert_close(
+            torch.compile(after, backend="aot_eager", fullgraph=True)(x),
+            torch.full_like(x, 7),
+        )
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _layout_dependent_keyword_write(src: torch.Tensor, out: torch.Tensor):
+    for t in hl.tile(out.numel(), block_size=4):
+        hl.store(tensor=out, index=[t], value=src[t] + out.stride(0))
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="torch-compile-drops-keyword-stores"
+)
+def test_unrecorded_resultless_keyword_layout_observer(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def apply(src, out):
+        _layout_dependent_keyword_write(src, out)
+        return out
+
+    with cpu_render_target():
+        src = torch.arange(4, dtype=torch.float32)
+        out = torch.zeros_like(src)
+        torch.testing.assert_close(
+            torch.compile(apply, backend="aot_eager", fullgraph=True)(src, out), src + 1
+        )
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires the captured HOP"
+)
+def test_nested_keyword_writer_does_not_treat_external_placeholders_as_fresh(
+    monkeypatch,
+) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def outer(src, dst, peer, inside):
+        def run(s, d, p):
+            if inside:
+                _keyword_read_after_write(p, p, d)
+            else:
+                _direct_keyword_update(s, d, False)
+            return d.sum()
+
+        return checkpoint(run, src, dst, peer, use_reentrant=False) + peer.sum()
+
+    reasons = []
+
+    def inspect_graph(gm, examples):
+        for module in gm.modules():
+            if isinstance(module, torch.fx.GraphModule):
+                for node in module.graph.nodes:
+                    spec = node.kwargs.get("output_spec", {})
+                    if spec.get("_direct_keyword_writes"):
+                        reasons.append(spec.get("_direct_keyword_write_error"))
+        return lookup_backend("aot_eager")(gm, examples)
+
+    with cpu_render_target():
+        for inside in (False, True):
+            reasons.clear()
+            src = torch.zeros(4)
+            dst = torch.zeros_like(src)
+            peer = torch.from_dlpack(dst)
+            with pytest.raises(
+                RuntimeError, match="nested Helion write|_CachingTorchDispatchMode"
+            ):
+                torch.compile(outer, backend=inspect_graph, fullgraph=True)(
+                    src, dst, peer, inside
+                )
+            assert any(reason and "nested Helion write" in reason for reason in reasons)
+            torch.testing.assert_close(dst, torch.zeros_like(dst))
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _storage_selected_grid_bound(src: torch.Tensor, out: torch.Tensor):
+    n = (torch.numel if out[:].stride(0) == 2 else torch.Tensor.dim)(src)
+    for t in hl.tile(n, block_size=2):
+        hl.store(tensor=out, index=[t], value=src[t] + 1)
+    return src
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _same_destination_two_spellings(
+    peer: torch.Tensor, dst: torch.Tensor, flag: hl.constexpr
+):
+    for t in hl.tile(peer.numel(), block_size=4):
+        one = hl.full([t], 1, dtype=dst.dtype)
+        hl.store(tensor=dst, index=[t], value=one) if flag else hl.store(dst, [t], one)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires a functional Helion HOP"
+)
+def test_keyword_capture_requires_a_fixed_callee_and_the_emitted_call_site(
+    monkeypatch,
+) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+
+    def dynamic_callee(src, out):
+        return _storage_selected_grid_bound(src, out)
+
+    def update(peer, dst, flag):
+        _same_destination_two_spellings(peer, dst, flag)
+        return dst
+
+    with cpu_render_target():
+        src = torch.arange(4, dtype=torch.float32)
+        backing = torch.full((8,), -3.0)
+        assert (
+            torch.compile(dynamic_callee, backend="aot_eager", fullgraph=True)(
+                src, backing[::2]
+            )
+            is src
+        )
+        expected = torch.full_like(backing, -3)
+        expected[::2] = src + 1
+        torch.testing.assert_close(backing, expected)
+        # The same direct parameter can be written by either spelling on
+        # one source line. The positional branch preserves the old behavior.
+        bound = _same_destination_two_spellings._bind_isolated(
+            (src, src.clone(), False)
+        )
+        assert bound.host_function is not None
+        calls = [
+            node
+            for stmt in bound.host_function.body
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "store"
+        ]
+        assert len(calls) == 2
+        assert calls[0].lineno == calls[1].lineno
+        assert calls[0].col_offset != calls[1].col_offset
+        for flag in (False, True):
+            spec = infer_output_spec(
+                _same_destination_two_spellings, (src, src.clone(), flag)
+            )
+            assert ("_direct_keyword_writes" in spec) == flag
+        whole = torch.zeros(5)
+        got = torch.compile(update, backend="aot_eager", fullgraph=True)(
+            whole[:-1], whole[1:], False
+        )
+        torch.testing.assert_close(got, torch.ones(4))
+        torch.testing.assert_close(whole, torch.tensor([0.0, 1.0, 1.0, 1.0, 1.0]))
+
+
+_shape_module = ModuleType("_helion_test_keyword_shape_module")
+_shape_api = torch
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _user_shape_reference(src: torch.Tensor, out: torch.Tensor):
+    # The test installs and rebinds this attribute on a dedicated module.
+    count = _shape_module._keyword_shape_query(out)
+    for t in hl.tile(count, block_size=2):
+        hl.store(tensor=out, index=[t], value=out[t] + 1)
+    return src
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _root_name_can_change(src: torch.Tensor, out: torch.Tensor):
+    count = _shape_api.numel(out)
+    for t in hl.tile(count, block_size=2):
+        hl.store(tensor=out, index=[t], value=out[t] + 1)
+    return src
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _annotation_with_receiver(src: torch.Tensor, out: torch.Tensor):
+    out.fill_(out.stride(0)).unused: int
+    for t in hl.tile(src.numel(), block_size=2):
+        hl.store(tensor=out, index=[t], value=out[t] + 1)
+    return src
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+def test_live_module_reference_and_evaluated_annotation_keep_the_host_wrapper(
+    monkeypatch,
+) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+    monkeypatch.setitem(sys.modules, _shape_module.__name__, _shape_module)
+    monkeypatch.setattr(
+        _shape_module, "_keyword_shape_query", torch.numel, raising=False
+    )
+
+    def change(out):
+        out.fill_(out.stride(0))
+        return out.numel()
+
+    def module_shape(src, out):
+        return _user_shape_reference(src, out)
+
+    def root_name(src, out):
+        return _root_name_can_change(src, out)
+
+    def annotated(src, out):
+        return _annotation_with_receiver(src, out)
+
+    with cpu_render_target():
+        src = torch.ones(4)
+        backing = torch.zeros(8)
+        out = backing[::2]
+        run = torch.compile(module_shape, backend="aot_eager", fullgraph=True)
+        assert run(src, out) is src
+        torch.testing.assert_close(out, torch.ones_like(out))
+        backing.zero_()
+        monkeypatch.setattr(_shape_module, "_keyword_shape_query", change)
+        assert run(src, out) is src
+        torch.testing.assert_close(out, torch.full_like(out, 3))
+        torch.testing.assert_close(backing[1::2], torch.zeros_like(out))
+        backing.zero_()
+        root_call = torch.compile(root_name, backend="aot_eager", fullgraph=True)
+        assert root_call(src, out) is src
+        torch.testing.assert_close(out, torch.ones_like(out))
+        backing.zero_()
+        monkeypatch.setattr(_shape_module, "numel", change, raising=False)
+        monkeypatch.setattr(sys.modules[__name__], "_shape_api", _shape_module)
+        assert root_call(src, out) is src
+        torch.testing.assert_close(out, torch.full_like(out, 3))
+        torch.testing.assert_close(backing[1::2], torch.zeros_like(out))
+        backing.zero_()
+        assert (
+            torch.compile(annotated, backend="aot_eager", fullgraph=True)(src, out)
+            is src
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 3))
+        torch.testing.assert_close(backing[1::2], torch.zeros_like(out))

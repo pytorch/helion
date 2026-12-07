@@ -46,6 +46,7 @@ from ..tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
 from ..tcgen05_constants import TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
@@ -59,6 +60,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
 from ..tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
+from ..tcgen05_constants import TCGEN05_TWO_CTA_NARROW_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
@@ -172,23 +174,22 @@ def _n_block_admits(env: CompileEnvironment, n: int | torch.SymInt, width: int) 
     return bounds is None or bounds[0] <= width <= bounds[1]
 
 
-def _single_column_tma_source(tensor: torch.Tensor | None) -> bool:
-    """Whether a single column's B operand passes the TensorMap proof the
-    tcgen05 pipeline asks (``cute_mma._tcgen05_tma_tensor_is_aligned``), which
-    judges every axis, extent one included: a 16-byte aligned base, exactly
-    one unit stride and every other stride a nonzero multiple of 16 bytes.
-    a.T of a row-major a (strides (1, K)) passes; a contiguous column
-    x.view(-1, 1) (strides (1, 1)) or a column of strides (1, 3) fails, and
-    its tile would load both operands on the unmeasured scalar shared-memory
-    producer."""
+def _tensor_tma_aligned(tensor: torch.Tensor | None) -> bool:
+    """Whether ``tensor``'s static strides and storage offset are 16-byte
+    aligned (the stride/offset half of TensorMap alignment; base-pointer
+    residue is proved once bound in ``CuteTcgen05ClusterM2FfiHeuristic``)."""
     if tensor is None:
         return False
+    raw_strides = tensor.stride()
+    raw_offset = tensor.storage_offset()
     if not all(
-        type(value) is int for value in (*tensor.stride(), tensor.storage_offset())
+        isinstance(value, int)
+        or (isinstance(value, torch.SymInt) and value.node.is_constant())
+        for value in (*raw_strides, raw_offset)
     ):
         return False
-    strides = cast("tuple[int, ...]", tensor.stride())
-    offset = cast("int", tensor.storage_offset())
+    strides = tuple(int(value) for value in raw_strides)
+    offset = int(raw_offset)
     itemsize = tensor.element_size()
     return (
         offset * itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
@@ -199,6 +200,18 @@ def _single_column_tma_source(tensor: torch.Tensor | None) -> bool:
             for stride in strides
         )
     )
+
+
+def _single_column_tma_source(tensor: torch.Tensor | None) -> bool:
+    """Whether a single column's B operand passes the TensorMap proof the
+    tcgen05 pipeline asks (``cute_mma._tcgen05_tma_tensor_is_aligned``), which
+    judges every axis, extent one included: a 16-byte aligned base, exactly
+    one unit stride and every other stride a nonzero multiple of 16 bytes.
+    a.T of a row-major a (strides (1, K)) passes; a contiguous column
+    x.view(-1, 1) (strides (1, 1)) or a column of strides (1, 3) fails, and
+    its tile would load both operands on the unmeasured scalar shared-memory
+    producer."""
+    return _tensor_tma_aligned(tensor)
 
 
 def tcgen05_shape_rejected(
@@ -1597,22 +1610,38 @@ def _double_edge_pair_shape(
     itemsize: int,
     has_leading_passthrough: bool,
     static_m: int,
+    static_n: int,
     static_k: int,
     max_search_k: int,
 ) -> bool:
     """Whether a GEMM ragged in both M and N runs on the 256-row pairs.
 
-    16-bit operands, whole ``max_search_k`` tiles of K (a K tail on both
-    edges is the edge + K-tail family's shape) and an M that no one-CTA tile
-    height (64, 128 rows) divides: no persistent one-CTA schedule runs it, and
-    the pair's TMA store clips both edges. ``_plan_cute_tcgen05_search_candidate``
-    keeps its 256-row M ceiling and ``enable_cute_tcgen05_search`` admits it as
-    an output edge on this one test.
+    16-bit operands, whole K tiles (a K tail on both edges is the edge +
+    K-tail family's shape) and an M that no one-CTA tile height (64, 128
+    rows) divides: no persistent one-CTA schedule runs it, and the pair's TMA
+    store clips both edges. ``_plan_cute_tcgen05_search_candidate`` keeps its
+    256-row M ceiling and ``enable_cute_tcgen05_search`` admits it as an
+    output edge on this one test.
+
+    K is whole in ``max_search_k`` tiles, or in 64-deep ones under an extent
+    below the edge + K-tail family's floor
+    (``TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM``; that family runs the double
+    edges at or above it, a 64-deep K packet included): the output edge caps
+    the K tile at the largest power of two dividing K
+    (``enable_cute_tcgen05_search``), the pairs' deep-pipeline tile. bf16
+    39200x176x192 (K = 128 + 64) was flat-only, its full-effort pick
+    128x64x64 at 9.71 us against QuACK's 6.81; the persistent 128-row pair
+    over one 256-wide N tile runs it in 6.66 (GB300, CUDA graphs over 12
+    input banks).
     """
+    whole_k = static_k % max_search_k == 0 or (
+        static_k % TCGEN05_WHOLE_K_TILE_MIN == 0
+        and min(static_m, static_n, static_k) < TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM
+    )
     return (
         itemsize == 2
         and not has_leading_passthrough
-        and static_k % max_search_k == 0
+        and whole_k
         and _one_cta_heights_miss_m(static_m)
     )
 
@@ -1670,6 +1699,10 @@ class CuteTcgen05SearchPlan:
     # ``batched_pair128_matrix``: the search reaches the 128-row pairs over
     # each matrix's M edge, N edge or K tail.
     batched_pair128_matrix: bool = False
+    # ``contraction_under_device_if`` from planning: persistent-only
+    # admissions skip kernels whose contraction sits inside a device ``if``
+    # (KNOWN_GAPS.md ``cute-persistent-tcgen05-contraction-under-an-if``).
+    contraction_under_device_if: bool = False
     # A batched GEMM's N of one runs as one zero-filled
     # ``RAGGED_BATCHED_MIN_BLOCK_N``-column tile (``batched_unit_n``).
     batched_unit_n: bool = False
@@ -1702,6 +1735,7 @@ def _plan_cute_tcgen05_search_candidate(
     operands_permuted: bool = False,
     operand_casts: bool = False,
     batched_ab_tma: bool = False,
+    contraction_under_device_if: bool = False,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1714,6 +1748,10 @@ def _plan_cute_tcgen05_search_candidate(
     ``batched_ab_tma`` says the tcgen05 pipeline loads both operands of a
     batched candidate through TMA (``batched_pair_matrix``); without the
     operand analysis (``plan_cute_tcgen05_search``) it is not proved.
+    ``contraction_under_device_if`` says the kernel may run the contraction
+    under an ``if`` the device decides, which compiles on the flat one-CTA
+    tile alone: the tall narrow-N carrier, whose tiles are persistent, stays
+    off for it.
     """
     m, n, k = _dot_dimensions(lhs, rhs)
     env = CompileEnvironment.current()
@@ -1863,8 +1901,68 @@ def _plan_cute_tcgen05_search_candidate(
         # instead of two N tiles of 128 + 64 that read A twice, 10.14 us
         # against 11.31 (GB300, cuBLAS 10.47).
         max_tcgen05_n = 256
+    tall_narrow_base = (
+        static_n is not None
+        and static_m is not None
+        and lhs.dtype in (torch.bfloat16, torch.float16)
+        and not has_leading_passthrough
+        and not contraction_under_device_if
+        and -(-static_m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK)
+        >= _cuda_num_sms_or_zero(lhs.device)
+        > 0
+    )
+    narrow_n = cast("int", static_n) if tall_narrow_base else 0
+    narrow_tma_aligned = (
+        narrow_n * lhs.dtype.itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+    )
+    # (``facts.narrow_n_pair_gemm``'s N: more than half the pair's tile, with
+    # output rows the TMA store can address)
+    tall_narrow_tma_rows = (
+        tall_narrow_base
+        and TCGEN05_TWO_CTA_NARROW_BLOCK_N // 2
+        < narrow_n
+        < TCGEN05_TWO_CTA_NARROW_BLOCK_N
+        and narrow_tma_aligned
+    )
+    # Rows no TMA store addresses (16-bit inputs with N * 2 % 16 != 0, which
+    # also excludes powers of two in (16, 128); the planner cannot see the
+    # output dtype, and ``smem.one_cta_odd_row_bulk_shape`` checks output
+    # element size) take their ``carrier_n`` (32, 64 or 128) on one CTA: the
+    # staged store packs each tile of whole rows into one bulk copy
+    # (``store_epilogue``'s ``_staged_store_bulk``), where the pair's edge
+    # store writes them through the predicated SIMT store (45.9 us on bf16
+    # 51200x85x256's 256x128 pair; persistent 128x128x64 at five AB stages
+    # runs 8.19 us vs cuBLAS 37.2; on bf16 44800x36x2304, one 64-wide N tile
+    # avoids re-reading A twice and cuts the kernel from 53.8 us to 34.2 us
+    # on GB300).
+    tall_narrow_odd_rows = (
+        tall_narrow_base
+        and min(TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS) // 2
+        < narrow_n
+        < max(TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS)
+        and not narrow_tma_aligned
+    )
+    if tall_narrow_odd_rows:
+        max_tcgen05_n = carrier_n(narrow_n)
+    if tall_narrow_tma_rows:
+        # Likewise a tall 16-bit GEMM (a 128-row tile per SM at least) with
+        # N between 64 and 128 columns runs one N tile on the 128-wide
+        # carrier, on the CTA pairs, whose TMA store clips it at N
+        # (``facts.narrow_n_pair_gemm``), where the power-of-two floor (64
+        # for 88) reads A once per N tile and keeps the pairs off: bf16
+        # 51200x88x256 (a detection head's 80 + 4 + 4 columns) had no seed,
+        # and its 256x128 pair at the 96-wide aligned width runs 7.07 us
+        # (GB300; cuBLAS 8.04). The M ceiling follows the pair (256, or the
+        # 512-row M pair where M allows it, which repair keeps off an N
+        # edge), and the M floor rises to 128 rows with it.
+        max_tcgen05_n = TCGEN05_TWO_CTA_NARROW_BLOCK_N
     max_tcgen05_m = (
-        256 if max_tcgen05_n >= 128 and (static_m is None or static_m >= 256) else 128
+        256
+        if max_tcgen05_n >= 128
+        and (static_m is None or static_m >= 256)
+        # (the one-CTA carrier of rows no TMA store addresses, above)
+        and not tall_narrow_odd_rows
+        else 128
     )
     max_search_m = (
         max_tcgen05_m
@@ -1873,16 +1971,26 @@ def _plan_cute_tcgen05_search_candidate(
     )
     # block_m=512 (tcgen05 M-paired tiles): two 256-row CtaGroup.TWO UMMA
     # subtiles share each K stage's B buffer, halving B's SMEM/L2/DRAM
-    # traffic (fp16 16384^3: 0.92 -> 1.01 vs cuBLAS). Only searchable on the
-    # 16-bit full-tile plain family the codegen validates; the tcgen05
-    # config projections demote ineligible 512 samples back to 256.
+    # traffic (fp16 16384^3: 0.92 -> 1.01 vs cuBLAS). Searchable on the
+    # 16-bit plain family over whole 512-row M tiles or M-edge shapes with
+    # M > 512, M % 512 > 256, whole 256-wide N and whole 64-deep K; the
+    # tcgen05 config projections demote ineligible 512 samples back to 256.
     if (
         max_tcgen05_m == 256
         and not is_fp8
         and not is_tf32
         and static_m is not None
-        and static_m % 512 == 0
         and static_n is not None
+        and (
+            static_m % 512 == 0
+            or (
+                static_m > 512
+                and static_m % 512 > 256
+                and static_n % 256 == 0
+                and static_k is not None
+                and static_k % 64 == 0
+            )
+        )
         and max_tcgen05_n >= 128
     ):
         max_search_m = 512
@@ -2051,6 +2159,7 @@ def _plan_cute_tcgen05_search_candidate(
                 itemsize=lhs.dtype.itemsize,
                 has_leading_passthrough=has_leading_passthrough,
                 static_m=static_m,
+                static_n=static_n,
                 static_k=static_k,
                 max_search_k=max_search_k,
             )
@@ -2156,6 +2265,7 @@ def _plan_cute_tcgen05_search_candidate(
             batched_pair_matrix=pair_matrix,
             one_row_tile_narrow_n=one_row_tile_narrow_n,
             batched_pair128_matrix=pair128_matrix,
+            contraction_under_device_if=contraction_under_device_if,
             batched_unit_n=batched_unit_n,
         ),
         required_specialized_vars=frozen_required_specialized_vars,
@@ -2199,6 +2309,11 @@ def enable_cute_tcgen05_search(
     output_stores: int = 1,
     plain_epilogue: bool = False,
     radix_store: bool = False,
+    operands_tma_aligned: bool = True,
+    member_count: int = 1,
+    member_b_k_major: bool = True,
+    member_major: bool = False,
+    member_major_offered: bool = False,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2207,10 +2322,18 @@ def enable_cute_tcgen05_search(
     ``plain_epilogue``: the epilogue stores the tile once and reads no other
     tensor (the 128-row pairs' plain GEMMs); ``radix_store``: it stores
     through a hierarchical (view/permute) destination layout
-    (``radix_store``), which the 128-row pairs do not render.
+    (``radix_store``), which the 128-row pairs do not render;
+    ``member_count``: a members loop stacking that many B tiles into one MMA
+    (``CuteTcgen05Config.member_count``); ``member_major``: on member-major
+    tiles instead, ``member_major_offered``: either, by the
+    ``tcgen05_member_major`` knob.
     """
     env = CompileEnvironment.current()
     spec = env.config_spec
+    spec.tcgen05.member_count = member_count
+    spec.tcgen05.member_b_k_major = member_b_k_major
+    spec.tcgen05.member_major = member_major
+    spec.tcgen05.member_major_offered = member_major_offered
     facts.register_mma_analysis(
         spec.tcgen05,
         m_block_id=m_block_id,
@@ -2291,6 +2414,7 @@ def enable_cute_tcgen05_search(
     # M whole in one-CTA tiles keeps the one-CTA N-edge family's schedules,
     # and a K tail on both edges is the edge + K-tail family's shape.
     output_edge_shape = False
+    unbatched_pair128_m_edge = False
     # (whether M is ragged in the search's M tiles)
     m_edge = False
     # the K tile ceiling before an output edge's whole-K cap below
@@ -2345,6 +2469,38 @@ def enable_cute_tcgen05_search(
         )
         m_edge = static_m % max_search_m != 0
         n_edge = static_n % max_search_n != 0
+        # An unbatched plain 16-bit GEMM whose N = 64 holds max_tcgen05_m at
+        # 128 (so max_tcgen05_n == 64; wide-N shapes with 128 < M < 256 keep
+        # max_tcgen05_n >= 128 and stay off), with TMA-aligned operands and
+        # output, no device ``if`` around the contraction, whole 64-deep K,
+        # at least a quarter wave of 128x64 pair CTAs, and M ending in a
+        # partial 128-row tile (e.g. transposed decode projections
+        # 8256x64x4096 and 8200x64x4096): the 128-row pair's TMA loads
+        # zero-fill past M and its TMA store clips M, matching cuBLASLt's
+        # 64x64 2-CTA 16-stage kernel (GB300: 13.03 / 12.22 us vs 12.97 /
+        # 12.22 at 8256; 13.23 / 12.16 vs 13.39 / 12.22 at 8200).
+        narrow_pair_width = min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS)
+        unbatched_pair128_m_edge = (
+            m_edge
+            and not n_edge
+            and not has_leading_passthrough
+            and member_count == 1
+            and not plan.contraction_under_device_if
+            and operands_tma_aligned
+            and input_dtype.itemsize == 2
+            and plain_epilogue
+            and not radix_store
+            and plan.max_tcgen05_m == TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+            and plan.max_tcgen05_n == narrow_pair_width
+            and max_search_n == narrow_pair_width
+            and static_m > TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+            and static_k % TCGEN05_WHOLE_K_TILE_MIN == 0
+            and -(-static_m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK)
+            * (static_n // narrow_pair_width)
+            * 2
+            >= _cuda_num_sms_or_zero(lhs.device) // 4
+            and _cuda_num_sms_or_zero(lhs.device) > 0
+        )
         output_edge_shape = (
             # one ragged edge of a 16-bit GEMM
             (
@@ -2366,6 +2522,7 @@ def enable_cute_tcgen05_search(
                     itemsize=input_dtype.itemsize,
                     has_leading_passthrough=has_leading_passthrough,
                     static_m=static_m,
+                    static_n=static_n,
                     static_k=static_k,
                     max_search_k=max_search_k,
                 )
@@ -2374,8 +2531,9 @@ def enable_cute_tcgen05_search(
             not m_edge
             or max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
             # the 128-row pairs clip a matrix's M edge too
-            # (``batched_pair128_matrix``)
+            # (``batched_pair128_matrix``, ``unbatched_pair128_m_edge``)
             or batched_pair128
+            or unbatched_pair128_m_edge
         )
         whole_k_tile = static_k & -static_k
         if (
@@ -2417,6 +2575,10 @@ def enable_cute_tcgen05_search(
         allow_whole_k_persistent_pid_types = static_k % max_search_k == 0 and (
             output_edge_shape
             or (static_m % max_search_m == 0 and static_n % max_search_n == 0)
+            # a members loop runs on the persistent producer only, its edge
+            # tiles clipped by the TMA loads and stores (8000x1000x4096 and
+            # 4000x712x1024 exact on GB300)
+            or member_count > 1
         )
         allow_small_n_persistent_pid_types = (
             plan.is_small_n
@@ -2469,7 +2631,13 @@ def enable_cute_tcgen05_search(
             allow_whole_k_persistent_pid_types
             and max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
             and (
-                max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
+                # a members loop's pair stacks its members' B tiles: a
+                # 192-column stack (three 64-wide members) runs it as well
+                (
+                    max_search_n * member_count >= 192
+                    if member_count > 1 and not member_major
+                    else max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
+                )
                 # a GEMM one narrow N tile wide runs the 256 x N pair, unless
                 # a registered block size leaves its 256 x 128 tile out
                 or facts.narrow_n_pair_gemm(spec.tcgen05)
@@ -2547,6 +2715,16 @@ def enable_cute_tcgen05_search(
         allow_whole_k_persistent_pid_types or batched_pair128
     )
     spec._cute_tcgen05_config.batched_pair128_matrix = batched_pair128
+    spec._cute_tcgen05_config.unbatched_pair128_m_edge = unbatched_pair128_m_edge
+    if unbatched_pair128_m_edge:
+        # Record the effective pre-cap K ceiling (respecting any user-registered
+        # K bound; None when K is fixed via ``block_size=``) so ``register_facts``
+        # can restore it if the bound base-pointer TMA proof declines TMA.
+        with contextlib.suppress(KeyError):
+            k_spec = spec.block_sizes.block_id_lookup(k_block_id)
+            spec._cute_tcgen05_config.unbatched_pair128_m_edge_flat_max_k = min(
+                k_spec.max_size, flat_max_search_k
+            )
     spec._cute_tcgen05_config.matmul_radix_store = radix_store
     spec._cute_tcgen05_config.tcgen05_min_search_n = plan.min_search_n
     spec._cute_tcgen05_config.one_row_tile_narrow_n = plan.one_row_tile_narrow_n
@@ -2656,9 +2834,10 @@ def enable_cute_tcgen05_search(
         and static_m is not None
         and _one_cta_heights_miss_m(static_m)
         and not allow_cluster_m2_search
-        # (the batched 128-row pairs reach a ragged M through the paired
-        # pipeline: ``batched_pair128_matrix``)
+        # (the 128-row pairs reach a ragged M through the paired pipeline:
+        # ``batched_pair128_matrix``, ``unbatched_pair128_m_edge``)
         and not batched_pair128
+        and not unbatched_pair128_m_edge
     ):
         # An M ragged for every one-CTA tile height runs persistent only
         # through the CtaGroup.TWO pairs: where none is reachable (bf16
@@ -2731,6 +2910,17 @@ def enable_cute_tcgen05_search(
         ab_stages_three_output_stores=output_stores,
         reason="matmul kernel with CuTe tcgen05 backend",
     )
+    if member_count > 1 and any(
+        pid_type.startswith("persistent") for pid_type in spec.allowed_pid_types
+    ):
+        # A members loop's stacked B loads run on the persistent role-local
+        # producer (``cute_mma._tcgen05_member_partition_lines``).
+        spec.disallow_pid_type(
+            "flat", reason="a members loop runs on the persistent producer"
+        )
+        spec.disallow_pid_type(
+            "xyz", reason="a members loop runs on the persistent producer"
+        )
     if plan.small_n_requires_role_local_tma:
         spec.disallow_pid_type(
             "flat",

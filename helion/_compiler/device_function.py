@@ -1392,7 +1392,7 @@ class DeviceFunction:
         self, fake_value: torch.Tensor, prefer_name: str | None = None
     ) -> TensorArg:
         if fake_value not in self._tensor_args:
-            origin = HostFunction.current().tensor_to_origin[fake_value]
+            origin = HostFunction.current().tensor_argument_origin(fake_value)
             arg = TensorArg(
                 self.new_var(prefer_name or origin.suggest_var_name()),
                 fake_value,
@@ -1445,7 +1445,7 @@ class DeviceFunction:
         )
         key = (fake_value, block_size_expr, swizzle, use_host)
         if key not in self._tensor_descriptor_args:
-            origin = host_function.tensor_to_origin[fake_value]
+            origin = host_function.tensor_argument_origin(fake_value)
             desc_name = self.new_var(
                 origin.suggest_var_name()
                 + ("_desc" if ring_swizzle is None else "_ring_desc")

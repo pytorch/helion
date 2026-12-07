@@ -24,6 +24,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
+from torch.utils._triton import has_triton
 
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.cute import cute_mma
@@ -433,6 +434,7 @@ def mock_cuda_unavailable() -> Generator[None, None, None]:
     so source-generation tests stay runnable in Triton-only installations.
     """
     with (
+        ExitStack() as cleanup,
         patch(
             "helion._compiler.cute.backend.CuteBackend.validate_environment",
             side_effect=require_cute_codegen,
@@ -445,6 +447,10 @@ def mock_cuda_unavailable() -> Generator[None, None, None]:
         patch("helion.language.loops.use_tileir_tunables", return_value=False),
         patch("helion.autotuner.config_spec.num_compute_units", return_value=128),
     ):
+        # Inductor caches this probe even when the device is mocked. A real
+        # native test in the same worker must rediscover its available GPU.
+        has_triton.cache_clear()
+        cleanup.callback(has_triton.cache_clear)
         yield
 
 

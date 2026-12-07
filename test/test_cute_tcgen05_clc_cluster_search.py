@@ -64,13 +64,12 @@ def test_the_clc_2x2_seed_reaches_the_search_as_clc(
         (8192, 8192, 8152),
     ],
 )
-def test_the_m_paired_2x2_seed_keeps_its_static_projection(
+def test_the_m_paired_2x2_seed_keeps_static_projection_unless_fallback(
     shape: tuple[int, int, int],
 ) -> None:
-    # The 4-CTA CLC allowance covers the 256-row pair tile: the M-paired
-    # 512-row 2x2 tile (two 256-row subtiles per work tile) has no CLC run on
-    # a GPU, so its CLC-shaped seed still reaches the search static, over a
-    # whole K and over a K tail alike.
+    # Non-fallback M-paired 512-row 2x2 seeds (and every K-tail seed) keep
+    # their static projection; over whole K, a fallback-cluster 2x2 M-paired
+    # seed reaches the search as CLC so fallback pairs load-balance dynamically.
     with gb300_target(), forbid_cuda_work():
         bound = plain_mm_into._bind_isolated(bf16_mm_args(*shape, rhs_k_major=False))
         spec = bound.config_spec
@@ -85,7 +84,20 @@ def test_the_m_paired_2x2_seed_keeps_its_static_projection(
             if config["block_sizes"][0] == 512 and config.get("tcgen05_cluster_n") == 2
         ]
         assert m_paired_2x2
-        assert all(
-            config["tcgen05_persistence_model"] == "static_persistent"
-            for config in m_paired_2x2
-        )
+        if shape[2] % 64 != 0:
+            assert all(
+                config["tcgen05_persistence_model"] == "static_persistent"
+                for config in m_paired_2x2
+            )
+        else:
+            non_fb = [c for c in m_paired_2x2 if not c.get("tcgen05_fallback_cluster")]
+            assert non_fb
+            assert all(
+                config["tcgen05_persistence_model"] == "static_persistent"
+                for config in non_fb
+            )
+            assert any(
+                config.get("tcgen05_fallback_cluster") is True
+                and config["tcgen05_persistence_model"] == "clc_persistent"
+                for config in m_paired_2x2
+            )

@@ -131,7 +131,7 @@ from ..fragment_mma_dot import byte_row_conversion_capability
 from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
-from ..gathered_panel_layout import VALUE_PANEL
+from ..gathered_panel_layout import STAGED_VALUE_WIDTHS
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
 from ..nvfp4_attention_config import normalize_nvfp4_attention_config
 from ..packet_store_policy import store_policy_reaches_a_packet
@@ -321,6 +321,7 @@ from .mma_dag_surface import rederive_overridden_key_clip
 from .mma_dag_surface import take_overridden_partition_transport
 from .mma_dag_surface import value_ring_needs
 from .mma_dag_surface import value_ring_tiles_needs
+from .split_merge import split_merge_admitted
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -479,6 +480,10 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
         lambda spec, config: spec.cute_fragment_producer_cache_root_ids,
         "repeated pure fragment producers",
     ),
+    "cute_parallel_split_merge": _FragmentOption(
+        split_merge_admitted,
+        "a bounded, aligned split reduction and complete four-warp output tiles",
+    ),
     "cute_fragment_topk_network": _FragmentOption(
         active_network_roots,
         "a supported complete fragment top-k",
@@ -562,6 +567,16 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
         "an fp32 hl.dot in a computed fragment under tf32 dot precision",
         ("simt", "tf32_mma"),
     ),
+    "cute_gathered_page_direct_store": _FragmentOption(
+        lambda spec, config: (
+            config.get("cute_gathered_page_pipeline") is True
+            and any(
+                c.get("cute_gathered_page_direct_store")
+                for c in spec.cute_gathered_phase_carriers
+            )
+        ),
+        "a single-page gathered numerator with a proved normalized FP32 destination",
+    ),
     "cute_gathered_page_stages": _FragmentOption(
         lambda spec, config: config.get("cute_gathered_page_pipeline") is True,
         "a 16-byte-aligned asynchronous gathered page",
@@ -572,7 +587,11 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
             config.get("cute_fragment_half_mma") is True
             and (bid := spec.cute_gathered_page_value_bid) is not None
             and isinstance(sizes := config.get("block_sizes"), (list, tuple))
-            and spec.block_sizes.config_get(list(sizes), bid) == VALUE_PANEL
+            and (width := spec.block_sizes.config_get(list(sizes), bid))
+            in STAGED_VALUE_WIDTHS
+            # A gathered streaming carrier proves this value axis has static
+            # extent. The staged producer requires complete output panels.
+            and spec.block_sizes.block_id_lookup(bid).size_hint % width == 0
             and gathered_launch_compatible(
                 config,
                 actual_threads=_fragment_threads(config),
@@ -5515,6 +5534,9 @@ def normalize_knobs(
     _normalize_fragment_option(
         config_spec, config, "cute_gathered_page_stages", fix_invalid=fix_invalid
     )
+    _normalize_fragment_option(
+        config_spec, config, "cute_gathered_page_direct_store", fix_invalid=fix_invalid
+    )
     _normalize_cute_fragment_threads(config_spec, config, fix_invalid=fix_invalid)
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_producer_cache", fix_invalid=fix_invalid
@@ -5524,6 +5546,9 @@ def normalize_knobs(
     )
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_topk_network", fix_invalid=fix_invalid
+    )
+    _normalize_fragment_option(
+        config_spec, config, "cute_parallel_split_merge", fix_invalid=fix_invalid
     )
     _normalize_cute_fragment_cta_topk(config_spec, config, fix_invalid=fix_invalid)
     normalize_selection_handoff(config_spec, config, fix_invalid=fix_invalid)
@@ -7235,7 +7260,14 @@ def cute_flat_fields(
         for c in config_spec.cute_gathered_phase_carriers
     ):
         fields["cute_gathered_page_pipeline"] = BooleanFragment()
+        if any(
+            c.get("cute_gathered_page_direct_store")
+            for c in config_spec.cute_gathered_phase_carriers
+        ):
+            fields["cute_gathered_page_direct_store"] = BooleanFragment()
         fields["cute_gathered_page_stages"] = EnumFragment(choices=RING_STAGES)
+    if config_spec.cute_parallel_split_merge_axes is not None:
+        fields["cute_parallel_split_merge"] = BooleanFragment()
     if config_spec.cute_fragment_warp_scan_search_enabled:
         fields["cute_fragment_warp_scan"] = BooleanFragment()
     if config_spec.cute_fragment_topk_network_search_enabled:
@@ -8368,8 +8400,8 @@ def cute_flat_fields(
         # coordinate even when captured reductions or CTA-local atomics need
         # flat launches for the conservative reference.
         fields["pid_type"] = EnumFragment(config_spec.allowed_pid_types)
-    if config_spec.cross_loop_pipeline is not None:
-        fields["cross_loop_pipeline"] = config_spec.cross_loop_pipeline
+    if (cross_loop := config_spec.cross_loop_pipeline) is not None:
+        fields["cross_loop_pipeline"] = cross_loop
         companion = companion_state_of(config_spec)
         if companion is not None and companion.roots is not None:
             fields.update(companion_search_fields(companion))
@@ -8452,6 +8484,8 @@ def flatten_missing_field_default(
         "cute_fragment_row_carry",
         "cute_fragment_half_mma",
         "cute_gathered_page_pipeline",
+        "cute_gathered_page_direct_store",
+        "cute_parallel_split_merge",
         "cute_fragment_warp_scan",
         "cute_fragment_topk_network",
         "cute_fragment_cta_topk",

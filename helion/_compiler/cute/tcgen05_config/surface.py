@@ -31,7 +31,8 @@ from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARP_CHOICES
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
-from ..dense_aligned_n import ALIGNED_N_CHOICES
+from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import FANOUT_MODES
@@ -144,9 +145,14 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
@@ -368,6 +374,58 @@ def widen_one_cta_pipeline_k_search(
     return False
 
 
+def widen_swapped_m_pair_n_search(state: CuteTcgen05Config) -> bool:
+    """Widen program N's block-size upper bound from 256 to 512 when
+    ``tcgen05_swap_ab=True`` proves an M-paired (``block_m'=512``) swapped
+    aligned-N tile (``facts._swapped_dense_aligned_n_m_paired``). Respects any
+    user ``hl.register_block_size`` bound or structural pin; non-swapped
+    configs demote ``block_n > 256`` back to 256 in
+    ``repair._normalize_swap_ab_knob``."""
+    dense = state.swapped_dense_gemm_facts
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if dense is None or not facts._swapped_dense_aligned_n_m_paired(state):
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(dense.block_ids[0])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bm
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bm
+    block.default_size = old_default
+    return True
+
+
+def widen_swapped_n_pair_m_search(state: CuteTcgen05Config) -> bool:
+    """Widen program M's block-size upper bound from 256 to 512 when
+    ``tcgen05_swap_ab=True`` admits a one-wave N-paired aligned-N tile
+    (carrier 512 along swapped N' = program M, e.g. ``256x352 = 2x176``).
+    Respects any user ``hl.register_block_size`` bound or structural pin."""
+    dense = state.swapped_dense_gemm_facts
+    pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+    if dense is None or not facts._swapped_dense_aligned_n_n_paired_one_wave_widths(
+        state
+    ):
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(dense.block_ids[1])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bn
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bn
+    block.default_size = old_default
+    return True
+
+
 def widen_paired_pipeline_k_search(
     state: CuteTcgen05Config, env: CompileEnvironment
 ) -> bool:
@@ -422,6 +480,17 @@ def widen_paired_pipeline_k_search(
     return True
 
 
+def unbatched_pair128_m_edge_admitted(state: CuteTcgen05Config) -> bool:
+    """Whether ``unbatched_pair128_m_edge`` is admitted on the paired pipeline:
+    the planner proved the 128x64 M-edge shape and TMA alignment, and the
+    heuristic's later TMA/aux fact pass agrees."""
+    return (
+        state.unbatched_pair128_m_edge
+        and state.matmul_operands_tma_provable
+        and not state.aux_kernel_detected
+    )
+
+
 def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -444,8 +513,14 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         # a batch of matrices over an M edge, an N edge or a K tail, which the
         # batched pair's TMA loads zero-fill and its 3-D TMA store clips
-        # (``search_plan.batched_pair128_matrix``)
-        (state.batched_pair128_matrix or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0))
+        # (``search_plan.batched_pair128_matrix``), or an unbatched plain
+        # 16-bit GEMM whose M ends in a partial 128-row tile with a TMA-valid
+        # output (``unbatched_pair128_m_edge``)
+        (
+            state.batched_pair128_matrix
+            or unbatched_pair128_m_edge_admitted(state)
+            or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
+        )
         and _tile_in_fragments(fragments, (128, 64, 64))
     )
 
@@ -472,7 +547,32 @@ def region_pid_type_choices(state: CuteTcgen05Config) -> tuple[str, ...] | None:
         )
     ):
         return None
-    return TCGEN05_REGION_PID_TYPE_CHOICES
+    if region_clc_plain(state):
+        return TCGEN05_REGION_PID_TYPE_CHOICES
+    return tuple(
+        choice
+        for choice in TCGEN05_REGION_PID_TYPE_CHOICES
+        if choice != TCGEN05_REGION_PID_TYPE_CLC
+    )
+
+
+def region_clc_plain(state: CuteTcgen05Config) -> bool:
+    """Whether every GEMM launch of a materialized chain is a plain GEMM the
+    CLC region schedule (``persistent_clc``) may deal: its complete
+    allocation facts, no auxiliary epilogue operand, no batch, as the plain
+    CLC search takes single GEMMs (``_plain_clc_persistence_search_enabled``).
+    The schedule also needs the two-CTA region schedule
+    (``repair._region_clc_supported``)."""
+    return bool(state.materialized_pipeline_facts) and (
+        all(batch == 1 for batch in state.materialized_matmul_batches)
+        and all(
+            pipeline_facts is not None
+            and not pipeline_facts.has_auxiliary_loads
+            and not pipeline_facts.rows
+            and not pipeline_facts.exact_aux_itemsizes
+            for pipeline_facts in state.materialized_pipeline_facts
+        )
+    )
 
 
 def _region_pid_types(
@@ -643,6 +743,22 @@ def split_k_search_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     return split_k_admissible_choices(state)
 
 
+def region_split_k_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The ``tcgen05_region_split_k`` entries the GEMM launches of
+    independent roots offer (``TCGEN05_SPLIT_K_SEARCH_CHOICES``, 1 first):
+    none under ``split_k_reduction="none"``, which keeps every K loop
+    unsplit, nor for a chain of dependent phases, whose launches read one
+    another's outputs.  ``repair._region_split_k_refusal`` judges each
+    launch's entry."""
+    if (
+        state.split_k_reduction == "none"
+        or not state.region_merge_search_enabled
+        or len(state.materialized_matmul_block_ids) < 2
+    ):
+        return ()
+    return TCGEN05_SPLIT_K_SEARCH_CHOICES
+
+
 def split_k_exchange_admitted(state: CuteTcgen05Config) -> bool:
     """Whether a K-split cluster (``tcgen05_cluster_split_k``) may exchange
     its partials rounded to the output dtype
@@ -665,21 +781,25 @@ def split_k_exchange_search_enabled(state: CuteTcgen05Config) -> bool:
 
 def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     """``tcgen05_fallback_cluster`` on the search surface (beside a
-    searched ``tcgen05_cluster_n=2``): a plain unbatched GEMM whose epilogue
-    loads no auxiliary tensor; ``repair._normalize_fallback_cluster`` keeps
-    it on the 4-CTA pair cluster of the persistent pipelines only."""
+    searched ``tcgen05_cluster_n=2``): an unbatched GEMM whose analyzed stores
+    (adopted aux-only stores included) load no non-broadcast auxiliary tensor
+    (plain epilogue, or 1-D broadcast SIMT auxiliary loads such as bias/scale);
+    ``repair._normalize_fallback_cluster`` keeps it on the 4-CTA pair cluster
+    of the persistent pipelines only."""
     return (
         not state.matmul_has_leading_passthrough
         and state.grouped_worklist_smem_facts is None
-        and not state.aux_kernel_detected
+        and not state.non_broadcast_aux_kernel_detected
     )
 
 
 def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the plain GEMM can take: splits no
-    deeper than the K loop of the smallest K tile the search admits,
-    for an unbatched static-shape GEMM (the pipeline reads the operands
-    through TMA on the flat one-CTA path only)."""
+    deeper than the K loop of the smallest K tile the search admits, for an
+    unbatched static-shape GEMM whose 128x128 output tiles make less than
+    one and a half waves.  The flat one-CTA pipeline takes the powers of
+    two, the persistent role-local pipeline every value
+    (``repair._normalize_split_k``)."""
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
     if (
@@ -699,11 +819,14 @@ def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     m, n, k = cast("tuple[int, int, int]", extents)
     if (
         state.device_sm_count > 0
-        and -(-m // 128) * -(-n // 128) >= state.device_sm_count
+        and 2 * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
     ):
-        # Enough output tiles to fill the machine: splitting only adds
-        # the partial exchange. Without an SM count (hosts without a
-        # device) the knob stays searchable and so do its seeds.
+        # At least one and a half waves of 128x128 output tiles: their
+        # quantization costs at most a third of a wave, which splitting
+        # would trade for the partial exchange. Fewer tiles leave a
+        # fractional wave that the (tile, split) units of a persistent
+        # pid type can fill. Without an SM count (hosts without a device)
+        # the knob stays searchable and so do its seeds.
         return ()
     k_tiles = -(-k // fragments[2].low)
     return tuple(
@@ -824,7 +947,10 @@ def prepare_normalization(
         and config.get("tcgen05_cluster_n", 1) == 2
     ):
         config["tcgen05_cluster_n"] = 1
-    repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
+    if not state.materialized_matmul_block_ids:
+        # (independent GEMM roots: ``repair._normalize_region_aligned_n``,
+        # once their merged launch has tied the roots' tiles)
+        repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
     repair._normalize_warp_mma_family(state, config, fix_invalid=fix_invalid)
     repair._normalize_batch_raster(state, config, fix_invalid=fix_invalid)
     repair._normalize_persistent_grid_cap(state, config, fix_invalid=fix_invalid)
@@ -1271,6 +1397,8 @@ def prepare_override_normalization(
                 "fixed block_sizes overrides cannot select a different physical N tile"
             )
         config[TILE_N_KEY] = 0
+        if SWAP_AB_KEY in config:
+            config[SWAP_AB_KEY] = False
     drop_stale_persistence_model(state, config, overrides)
 
 
@@ -1337,6 +1465,8 @@ def flatten_missing_field_default(
         return True, TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
     if key in (TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY, TILE_N_KEY):
         return True, 0
+    if key == SWAP_AB_KEY:
+        return True, False
     if key == TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY:
         # The autotuner search surface for this key is the collapsed
         # ``EnumFragment((True,))``; autotuner-generated configs always
@@ -1468,8 +1598,10 @@ def optional_fragments(
 ) -> dict[str, ConfigSpecFragment]:
     if for_search and state.cluster_m_search_choices is not None:
         cluster_m_choices = state.cluster_m_search_choices
-    else:
+    elif for_search:
         cluster_m_choices = (1, 2)
+    else:
+        cluster_m_choices = (1, 2, 4)
     paired_search = paired_pipeline_search_enabled(state) or bool(
         state.materialized_matmul_block_ids
     )
@@ -1575,11 +1707,15 @@ def optional_fragments(
     # Physical N widths the search samples (the seeded ones and the
     # search's own; computed once).
     aligned_widths = facts._dense_aligned_n_widths(state)
+    swapped_aligned_widths = facts._swapped_dense_aligned_n_widths(state)
+    all_aligned_widths = tuple(
+        dict.fromkeys((*aligned_widths, *swapped_aligned_widths))
+    )
     if state.pipeline_smem_facts is not None and (not for_search or paired_search):
         ab_stages_max = max(
             ab_stages_max, paired_pipeline_max_ab_stages(state.pipeline_smem_facts)
         )
-    if aligned_widths:
+    if all_aligned_widths:
         ab_stages_max = max(
             ab_stages_max,
             TCGEN05_SMEM_AWARE_MAX_AB_STAGES
@@ -1629,15 +1765,23 @@ def optional_fragments(
     }
     split_k_choices = split_k_search_choices(state)
     if not for_search or split_k_choices:
-        # Flat one-CTA kernels run each output tile's K loop on this
-        # many CTAs and reduce the partials in the last arriver's TMEM
-        # (``_normalize_split_k`` keeps the knob at 1 off the
-        # flat one-CTA family). Searched only where the output tiles
+        # Run each output tile's K loop on this many CTAs (the flat
+        # one-CTA grid) or scheduler units (a persistent pid type) and
+        # reduce the partials (``_normalize_split_k`` keeps the knob at 1
+        # off those families). Searched only where the output tiles
         # cannot fill the machine; otherwise the knob stays off the
         # surface (explicit configs may still set it).
         fragments[TCGEN05_SPLIT_K_CONFIG_KEY] = EnumFragment(
             TCGEN05_SPLIT_K_SEARCH_CHOICES
         )
+        # A one-CTA tile's split on the CTAs of a ``(1, S, 1)`` cluster,
+        # reduced through DSMEM, instead of the flat grid's
+        # (``tcgen05_cluster_split_k_one_cta``).
+        fragments[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = BooleanFragment()
+    if not for_search or state.member_major_offered:
+        # A members loop that stacks its members into one MMA may run
+        # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).
+        fragments[TCGEN05_MEMBER_MAJOR_CONFIG_KEY] = BooleanFragment()
     if not for_search or split_k_exchange_search_enabled(state):
         # The K-split cluster's partials in fp32 or rounded to the 16-bit
         # output (``_normalize_split_k_exchange`` keeps "output" on a
@@ -1800,6 +1944,8 @@ def optional_fragments(
     # mode on the plain protocol.
     direct_store_inert = (
         state.epilogue_fanout_search_enabled
+        # a members loop's stores share one TMA-store C ring
+        or state.member_count > 1
         or state.grouped_full_coverage_eligible
         or state.grouped_row_union_eligible
         or state.grouped_row_union_cluster4_eligible
@@ -1815,9 +1961,16 @@ def optional_fragments(
     )
     # Validation admits every aligned width; search admits the proved ones.
     if not for_search:
-        fragments[TILE_N_KEY] = EnumFragment((0, *ALIGNED_N_CHOICES))
-    elif aligned_widths:
-        fragments[TILE_N_KEY] = EnumFragment((0, *aligned_widths))
+        fragments[TILE_N_KEY] = EnumFragment((0, *ALL_ALIGNED_N_CHOICES))
+        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
+    elif all_aligned_widths or (
+        all_aligned_widths := facts.region_all_aligned_n_widths(state)
+    ):
+        # (a merged launch of independent roots reads its ring depth from
+        # ``tcgen05_region_ab_stages``, which its widths leave alone)
+        fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
+    if for_search and swapped_aligned_widths:
+        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
     # tcgen05-enabled kernel validates the keys so an explicit request on
@@ -1879,11 +2032,21 @@ def optional_fragments(
         fragments["tcgen05_region_c_stages"] = ListOf(
             EnumFragment((0, 2, 4)), len(state.materialized_matmul_block_ids)
         )
+        if region_split_k_choices(state):
+            fragments[TCGEN05_REGION_SPLIT_K_CONFIG_KEY] = ListOf(
+                EnumFragment(region_split_k_choices(state)),
+                len(state.materialized_matmul_block_ids),
+            )
     if region_chain:
         fragments[TCGEN05_REGION_PID_TYPES_CONFIG_KEY] = ListOf(
-            EnumFragment(TCGEN05_REGION_PID_TYPE_CHOICES),
+            EnumFragment(cast("tuple[str, ...]", region_pid_type_choices(state))),
             len(state.materialized_matmul_block_ids),
         )
+        if (
+            state.region_merge_search_enabled
+            and len(state.materialized_matmul_block_ids) > 1
+        ):
+            fragments[TCGEN05_MERGE_ROOTS_CONFIG_KEY] = BooleanFragment()
     # The materialized-operand PDL edge belongs to fission plans; an
     # ordered chain's launches already order through ``cute_pdl``.
     if (

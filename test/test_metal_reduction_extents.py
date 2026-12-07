@@ -17,9 +17,12 @@ from helion._compiler.metal.backend import _lane_floor
 from helion._compiler.metal.lane_fold import unroll_lane_folds
 from helion._compiler.metal.mpp_matmul import _jam_lane_loop
 from helion._compiler.metal.mpp_matmul import names_read
+from helion._compiler.metal.multi_root import guard_surplus_stores
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.metal import folded_rms_rotary
+from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 from helion._testing.metal import row_sums_and_positives
 import helion.language as hl
@@ -34,6 +37,82 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 def _no_cuda_work() -> Iterator[None]:
     with forbid_cuda_work():
         yield
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_persistent_fold_beside_half_row_slices(width: int) -> None:
+    heads = 2048 // width
+    x = torch.empty(33, heads, width, dtype=torch.bfloat16)
+    angle = torch.empty(33, width, dtype=x.dtype)
+    config = helion.Config(block_sizes=[32, heads], num_warps=4)
+    code, msl = render_code_and_msl(folded_rms_rotary, (x, angle), config)
+    # Only the contracted axis requests a jam. The epilogue's own slice
+    # stays a loop; its stores have one writer across the reduction threads.
+    assert code.count("_metal_lane_fold('sum'") == 1
+    assert "__lane1" in msl
+    assert re.search(
+        rf"for \(int slice_lane_\d+ = 0; slice_lane_\d+ < {width // 2};", msl
+    )
+    assert msl.count("tid[0] == 0") == 2
+    # The elected writer's out is the kernel's own allocation, proven apart
+    # from x and angle: no launch check, so no Torch refuses the call.
+    assert "_METAL_LANE_ALIAS_CHECKS_" not in code
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_persistent_fold_refuses_overlapping_full_and_half_stores(width: int) -> None:
+    @helion.kernel(backend="metal", static_shapes=True)
+    def overlap(x: torch.Tensor) -> torch.Tensor:
+        half = hl.specialize(x.size(-1)) // 2
+        y, h, _ = x.shape
+        out = torch.empty_like(x)
+        for ty, th in hl.tile([y, h]):
+            row = x[ty, th, :].float()
+            r = row.sum(-1, keepdim=True)
+            out[ty, th, :] = (row + r).to(x.dtype)
+            out[ty, th, :half] = (x[ty, th, :half].float() + r + 1).to(x.dtype)
+        return out
+
+    heads = 2048 // width
+    bound = cpu_bind(overlap, (torch.empty(33, heads, width, dtype=torch.bfloat16),))
+    # The shared lane placement already rejects this exact full/half shape.
+    with pytest.raises(exc.BackendUnsupported, match="lane-invariant store to out"):
+        bound.to_code(helion.Config(block_sizes=[32, heads], num_warps=4))
+
+
+def test_persistent_fold_checks_overlapping_stores_after_lane_placement() -> None:
+    # At the ownership layer, ignore whether the grid's lane placement would
+    # independently refuse this schedule. The first store varies over tid;
+    # every reduction replica used to write the second store's addresses.
+    body = ast.parse("""
+for row in range(4):
+    r = helion_red.group_sum(site, scratch, tid[0], tid, 0, 64, 64, 1, 1)
+    tl.store(out + row * 64 + tid[0], r, None)
+    for slice_lane in range(32):
+        tl.store(out + row * 64 + slice_lane, r + 1, None)
+""").body
+    frame = (64, 1, 1)
+    with pytest.raises(exc.BackendUnsupported, match="overlapping stores to out"):
+        guard_surplus_stores(
+            [body], [frame], [frame], body, {}, prove_store_owners=True
+        )
+
+
+@pytest.mark.parametrize("rhs", ["r + tid[0]", "r + tl.load(out, None, other=0)"])
+def test_persistent_fold_refuses_store_without_an_owner(rhs: str) -> None:
+    # Replicas may neither store different values nor rely on each other
+    # writing a tensor before reading it. The collective itself is uniform.
+    body = ast.parse(
+        f"r = helion_red.group_sum(site, scratch, tid[0], tid, 0, 16, 16, 1, 1)\n"
+        f"tl.store(out, {rhs}, None)"
+    ).body
+    frame = (16, 1, 1)
+    with pytest.raises(
+        exc.BackendUnsupported, match="replicated store has no provable owner"
+    ):
+        guard_surplus_stores(
+            [body], [frame], [frame], body, {}, prove_store_owners=True
+        )
 
 
 @pytest.mark.parametrize("block_size", [16, 32])

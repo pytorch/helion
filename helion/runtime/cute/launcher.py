@@ -1107,21 +1107,28 @@ def _tcgen05_split_k_workspace(
     tiles: int,
     splits: int,
     tile_elems: int,
+    persistent: bool = False,
 ) -> torch.Tensor:
     """The exchange workspace of a ``tcgen05_split_k`` GEMM: per output tile
+    (per CTA slot of a pair, for a persistent split: ``tiles`` counts both)
     the ``splits`` fp32 partial slabs of ``tile_elems`` elements, then one
-    u32 arrival counter per tile. The counters are zeroed once (the slabs
+    32-bit arrival counter per tile. The counters are zeroed once (the slabs
     are written before they are read) and the workspace is kept per
-    (device, geometry, stream, capture): the counters only ever grow (a
-    launch's CTAs derive their base from their ticket's period), so no
-    launch resets them, and the cached pointer stays valid for a captured
-    graph."""
+    (device, geometry, stream, capture): the flat split's counters only ever
+    grow (a launch's CTAs derive their base from their ticket's period), so
+    no launch resets them, and the cached pointer stays valid for a captured
+    graph.  A persistent split's reducer resets its tile's counter
+    instead (any split count), so the two kinds keep separate caches: a
+    flat launch would leave the persistent counters at a multiple of the
+    split rather than at zero."""
     partial_bytes = tiles * splits * tile_elems * 4
     counter_bytes = -(-tiles * 4 // 256) * 256
     stream_handle, capture_id = _cuda_stream_capture_context(device)
     return _cached_exchange_workspace(
         cute_kernel,
-        "_helion_tcgen05_split_k_workspace_cache",
+        "_helion_tcgen05_persistent_split_k_workspace_cache"
+        if persistent
+        else "_helion_tcgen05_split_k_workspace_cache",
         (
             device.type,
             device.index,
@@ -4529,8 +4536,9 @@ def _build_cute_schema_and_args(
     # shift, is validated in this function, after the comparison.
     _validate_compiled_dtypes(cute_kernel, args)
     # Universal MMA needs runtime tensor layouts for its SMEM-load guards.
-    # Full-tile tcgen05 wrapper schemas are specialized by problem shape and
-    # stride, while partial-tile paths still propagate runtime tensor layouts.
+    # Full-tile and TMA-clipped partial-tile tcgen05 wrapper schemas are
+    # specialized by problem shape and stride, while hybrid TMA+SIMT-fringe and
+    # other unbaked partial-tile paths keep runtime tensor layouts.
     if bake_tensor_shapes:
         if not _cute_bake_tensor_shapes_guard(cute_kernel):
             bake_tensor_shapes = False
@@ -4777,15 +4785,17 @@ def _build_cute_schema_and_args(
         )
         param = _plan_str_value(plan, "param")
         tiles = int(cast("int", plan["tiles"]))
+        persistent = plan.get("persistent") is True
         tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
-        # The kernel baked the counter offset from its tile count: the grid
-        # must be exactly that many tiles times the split.
+        # The kernel baked the counter offset from its tile count: the flat
+        # grid must be exactly that many tiles times the split (a persistent
+        # grid walks the (tile, split) units through its scheduler).
         if (
             not tensor_args
             or splits <= 1
             or tile_elems <= 0
             or tiles <= 0
-            or grid[0] != tiles * splits
+            or (not persistent and grid[0] != tiles * splits)
         ):
             raise exc.BackendUnsupported("cute", "invalid tcgen05 split-K launch")
         workspace = _tcgen05_split_k_workspace(
@@ -4794,6 +4804,7 @@ def _build_cute_schema_and_args(
             tiles=tiles,
             splits=splits,
             tile_elems=tile_elems,
+            persistent=persistent,
         )
         schema.append(("wrapper_host_scalar", param, "int"))
         launch_args.append(int(workspace.data_ptr()))

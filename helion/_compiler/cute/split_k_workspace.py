@@ -257,6 +257,51 @@ def _direct_load(
     return tensor, source.args[0], cast("tuple[int, ...]", axes)
 
 
+def _operand_load(
+    node: object, env: CompileEnvironment
+) -> tuple[torch.Tensor, str, tuple[int, ...], Node | None] | None:
+    """An MMA operand: a direct load (``_direct_load``), or a rank-2 load the
+    kernel reads transposed, as nn.Linear reads its weight
+    (``w[tile_n, tile_k].T``, an ``aten.permute`` of the load swapping its
+    axes). The transposed operand is the host-transposed view: its axes
+    swap, and so do the shape and strides its caller reads
+    (``_operand_shape_strides``); the producer's ``as_strided`` views of the
+    host tensor take those strides as they are. The last item is the load
+    under the permute, which the caller marks matched."""
+    source: object = node
+    if (
+        _is_call(node, torch.ops.aten.permute.default)
+        and isinstance(node, torch.fx.Node)
+        and len(node.args) == 2
+        and isinstance(node.args[1], (list, tuple))
+        and len(node.args[1]) == 2
+        and tuple(int(cast("int", dim)) % 2 for dim in node.args[1]) == (1, 0)
+    ):
+        source = node.args[0]
+    load = _direct_load(source, env)
+    if load is None:
+        return None
+    tensor, expression, axes = load
+    if source is node:
+        return tensor, expression, axes, None
+    if tensor.ndim != 2:
+        return None
+    return tensor, expression, (axes[1], axes[0]), cast("Node", source)
+
+
+def _operand_shape_strides(
+    env: CompileEnvironment, tensor: torch.Tensor, transposed: bool
+) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
+    """The static shape and strides of an operand (``_operand_load``), of its
+    transposed view when the kernel reads it transposed: a weight [n, k]
+    with strides (k, 1) is the K-major B [k, n] with strides (1, k)."""
+    shape, strides = _shape(env, tensor), _strides(env, tensor)
+    if transposed:
+        shape = None if shape is None else shape[::-1]
+        strides = None if strides is None else strides[::-1]
+    return shape, strides
+
+
 def _output(info: GraphInfo) -> object:
     outputs = tuple(info.graph.find_nodes(op="output"))
     return outputs[0].args[0] if len(outputs) == 1 else object()
@@ -1002,17 +1047,14 @@ def analyze_split_k_store_reduction(
     (k_axis,) = inner.block_ids
     if k_axis in ir.grid_block_ids[0]:
         return None
-    lhs, rhs = _direct_load(mm.args[1], env), _direct_load(mm.args[2], env)
+    lhs, rhs = _operand_load(mm.args[1], env), _operand_load(mm.args[2], env)
     if lhs is None or rhs is None:
         return None
-    a, a_expression, a_axes = lhs
-    b, b_expression, b_axes = rhs
-    a_shape, b_shape, out_shape = _shape(env, a), _shape(env, b), _shape(env, output)
-    a_strides, b_strides, out_strides = (
-        _strides(env, a),
-        _strides(env, b),
-        _strides(env, output),
-    )
+    a, a_expression, a_axes, a_transposed = lhs
+    b, b_expression, b_axes, b_transposed = rhs
+    a_shape, a_strides = _operand_shape_strides(env, a, a_transposed is not None)
+    b_shape, b_strides = _operand_shape_strides(env, b, b_transposed is not None)
+    out_shape, out_strides = _shape(env, output), _strides(env, output)
     # Each operand is K-major or MN-major, its leading stride 16-byte
     # aligned: the producer's batched views keep the operand's strides (an
     # M-major A [m, k] with strides (1, m) is viewed as [P, m, chunk] with
@@ -1092,6 +1134,8 @@ def analyze_split_k_store_reduction(
         initial,
         cast("Node", mm.args[1]),
         cast("Node", mm.args[2]),
+        # (the loads under a transposed operand's permute)
+        *(load for load in (a_transposed, b_transposed) if load is not None),
     }
     if (
         len(placeholders) != 1

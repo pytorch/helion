@@ -160,6 +160,7 @@ def streaming_phase_carriers(
     """
     # The registry loads before the public Config export; FX analysis imports
     # fragment memory code that depends on that export.
+    from ...analysis.gathered_page_finalization import prove_gathered_page_finalization
     from ...analysis.gathered_softmax import prove_gathered_softmax
     from ...gathered_softmax import can_pipeline_page
 
@@ -246,18 +247,23 @@ def streaming_phase_carriers(
             env, page, width, GATHERED_SEED_THREADS, require_bound_pointer=False
         ):
             pipeline = config.config | {"cute_gathered_page_pipeline": True}
-            choices.extend(
-                (
-                    Config.from_dict(pipeline),
-                    Config.from_dict(pipeline | {"cute_gathered_page_stages": 4}),
-                )
-            )
+            capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
+            for stages in (2, 4):
+                if width > panels.VALUE_PANEL and (
+                    not capacity
+                    or panels.working_set_bytes(
+                        page.qk.rows, page.qk.columns, width, stages
+                    )
+                    > capacity
+                ):
+                    continue
+                settings = {} if stages == 2 else {"cute_gathered_page_stages": stages}
+                choices.append(Config.from_dict(pipeline | settings))
             # A long contraction can start eight distinct cp.async groups
             # immediately. Do not plant this high-storage carrier on a short
             # contraction or a device where even its page buffers do not fit.
             # Codegen subsequently budgets the complete phase and launcher.
             maximum = panels.RING_STAGES[-1]
-            capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
             if (
                 page.qk.depth >= maximum * panels.DEPTH_PANEL
                 and capacity
@@ -270,9 +276,27 @@ def streaming_phase_carriers(
                 choices.append(Config.from_dict(deepest))
                 # A short merge should not pay a second device launch just
                 # to zero its grid counter. Keep the host-zeroed schedule as
-                # a comparison and offer only one additional long-K carrier.
+                # a comparison for each staged value width.
                 if grid_init_carrier(spec, deepest):
                     choices.append(Config.from_dict(deepest | {GRID_INIT_KEY: True}))
+    # Offer direct single-page finalization on the deepest available staged
+    # carrier per value width and grid-initialization policy. Keep every earlier seed.
+    with ir.host_function:
+        has_sink = any(
+            prove_gathered_page_finalization(g.graph, ir.graphs, env) for g in region
+        )
+    if has_sink and all(axis.canonical_origin for axis in ir.task_families[0].axes):
+        direct = {}
+        for choice in choices:
+            if choice.get("cute_gathered_page_pipeline"):
+                width = spec.block_sizes.config_get(choice.block_sizes, value_axis)
+                key = (width, bool(choice.get(GRID_INIT_KEY)))
+                # The staged depths above are appended in increasing order.
+                direct[key] = choice
+        choices.extend(
+            Config.from_dict(c.config | {"cute_gathered_page_direct_store": True})
+            for c in direct.values()
+        )
     return choices
 
 

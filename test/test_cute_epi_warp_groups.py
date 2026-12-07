@@ -42,6 +42,8 @@ from test.test_cute_tcgen05_aux_fragment_hoist import state_of
 
 import helion
 from helion._compiler.cute.epilogue_fanout import FANOUT_CONFIG_KEY
+from helion._compiler.cute.split_k_exchange import Tcgen05SplitKClusterNames
+from helion._compiler.cute.split_k_exchange import render_split_k_cluster_exchange
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
@@ -59,6 +61,10 @@ from helion._compiler.cute.tcgen05_constants import (
     tcgen05_aux_prefetch_bytes_per_thread,
 )
 from helion._compiler.cute.tcgen05_constants import tcgen05_role_launch_n_width
+from helion._compiler.cute.tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNames
+from helion._compiler.cute.tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
+from helion._compiler.cute.tcgen05_epilogue_rounds import render_last_tile_staging
+from helion._compiler.cute.tcgen05_epilogue_rounds import render_round_subtile_loop
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
@@ -198,7 +204,9 @@ def test_defaults_render_byte_identical_to_the_knobless_config() -> None:
         plain = render(bound, config)
         explicit = render(bound, config | {GROUPS: 1, SUBTILE: None, PREFETCH: 0})
         assert explicit == plain
-        assert "range_constexpr" not in plain
+        # The TMA role may emit ``cutlass.range_constexpr`` for its bulk L2
+        # prefetch loop; check that the epilogue role itself stays un-unrolled.
+        assert "range_constexpr" not in _epilogue_role(plain)
         assert "tcgen05_epi_group" not in plain
         assert "tcgen05_aux_ring" not in plain
         assert "_helion_cute_min_blocks_per_mp" not in plain
@@ -666,6 +674,156 @@ def test_epi_warp_groups_coverage_group() -> None:
     # A plain store has no heavy epilogue: no group, the knob off the search.
     assert _group(bind(plain_single), GROUPS) is None
     assert not surface.epilogue_group_search_enabled(state_of(bind(plain_single)))
+
+
+def test_tma_store_shared_fence_runs_only_in_leader_warp_after_barrier() -> None:
+    """Standard, multi-group, wide-round, last-tile-staging, and cluster
+    split-K tcgen05 TMA-store epilogues place ``fence_view_async_shared()``
+    directly inside the TMA-store leader branch after
+    ``epilog_sync_barrier.arrive_and_wait()`` so non-issuer warps skip
+    ``MEMBAR.ALL.CTA``."""
+
+    def _assert_leader_only_fence(
+        src: str, *, barrier: str, leader: str, expected: int
+    ) -> None:
+        lines = [line.rstrip() for line in src.splitlines()]
+        fence_indices = [
+            idx
+            for idx, line in enumerate(lines)
+            if line.strip() == "cute.arch.fence_view_async_shared()"
+        ]
+        assert len(fence_indices) == expected, (fence_indices, src)
+        for idx in fence_indices:
+            assert idx >= 2, src
+            fence_indent = len(lines[idx]) - len(lines[idx].lstrip())
+            leader_line = lines[idx - 1]
+            barrier_line = lines[idx - 2]
+            leader_indent = len(leader_line) - len(leader_line.lstrip())
+            barrier_indent = len(barrier_line) - len(barrier_line.lstrip())
+            assert leader_line.strip() == f"if {leader}:", (leader_line, leader, src)
+            assert barrier_line.strip() == f"{barrier}.arrive_and_wait()", (
+                barrier_line,
+                src,
+            )
+            assert fence_indent > leader_indent == barrier_indent, (
+                barrier_line,
+                leader_line,
+                lines[idx],
+            )
+
+    bound = bind(gated_pair)
+    for config, leader in (
+        (_pair(256, 64, 5), "tcgen05_warp_idx == cutlass.Int32(0)"),
+        (two_groups(ON), "tcgen05_epi_leader"),
+    ):
+        role = _epilogue_role(render(bound, config))
+        _assert_leader_only_fence(
+            role,
+            barrier="tcgen05_epilog_sync_barrier",
+            leader=leader,
+            expected=1,
+        )
+    plain_role = _epilogue_role(
+        render(
+            bind(plain_single),
+            base_config(block_sizes=[256, 256, 64], tcgen05_cluster_m=2),
+        )
+    )
+    _assert_leader_only_fence(
+        plain_role,
+        barrier="tcgen05_epilog_sync_barrier",
+        leader="tcgen05_warp_idx == cutlass.Int32(0)",
+        expected=1,
+    )
+
+    round_names = Tcgen05EpilogueRoundNames(
+        epi_active="epi_active",
+        tile_counter="tile_cnt",
+        c_pipeline="c_pipe",
+        epilog_sync_barrier="epi_bar",
+        epi_leader_predicate="warp_idx == cutlass.Int32(0)",
+        acc_pipeline="acc_pipe",
+        acc_consumer_state="acc_state",
+        ttr_tacc="tTR_tAcc",
+        ttr_tacc_mn="tTR_tAcc_mn",
+        ttr_racc="tTR_rAcc",
+        trs_racc="tRS_rAcc",
+        ttr_rd="tTR_rD",
+        trs_rd="tRS_rD",
+        trs_sd="tRS_sD",
+        bsg_sd="bSG_sD",
+        bsg_gd="bSG_gD",
+        c_buffer="c_buf",
+        acc_vec="acc_vec",
+        tiled_copy_t2r="t2r",
+        tiled_copy_r2s="r2s",
+        tma_store_atom="tma_d",
+        tma_desc_arg="",
+        target_dtype="cutlass.BFloat16",
+    )
+    rounds_src = render_round_subtile_loop(
+        round_names,
+        subtile_count=4,
+        c_stage_count=2,
+        round_subtiles=2,
+        acc_rhs="tRS_rAcc.load().to(cutlass.BFloat16)",
+        acc_wait=True,
+        acc_release=True,
+    )
+    _assert_leader_only_fence(
+        rounds_src,
+        barrier="epi_bar",
+        leader=round_names.epi_leader_predicate,
+        expected=2,
+    )
+
+    last_tile_src = render_last_tile_staging(
+        Tcgen05LastTileStagingNames(
+            rounds=round_names,
+            last_tile_next_work="next_work",
+            staging_smem="sA_ptr",
+            smem_layout="last_layout",
+            smem="last_sD",
+            trs_sd="last_tRS_sD",
+            bsg_sd="last_bSG_sD",
+            epi_tidx="epi_tidx",
+            tcgc_epi="tCgC_epi",
+            d_store_layout="d_layout",
+            epi_tile="epi_tile",
+            subtile_count="4",
+        ),
+        acc_rhs="tRS_rAcc.load().to(cutlass.BFloat16)",
+        default_loop="pass\n",
+    )
+    _assert_leader_only_fence(
+        last_tile_src,
+        barrier="epi_bar",
+        leader=round_names.epi_leader_predicate,
+        expected=1,
+    )
+
+    split_k_src = render_split_k_cluster_exchange(
+        Tcgen05SplitKClusterNames(
+            rounds=round_names,
+            epi_tidx="epi_tidx",
+            split_idx="split_idx",
+            recv="skc_recv",
+            recv_bar="skc_bar",
+            runtime="_helion_skc",
+        ),
+        acc_rhs="tRS_rAcc.load().to(cutlass.BFloat16)",
+        acc_prelude="",
+        subtile_count=4,
+        device_subtile_count="4",
+        c_stage_count=2,
+        epi_threads=128,
+    )
+    _assert_leader_only_fence(
+        split_k_src,
+        barrier="epi_bar",
+        leader=round_names.epi_leader_predicate,
+        expected=2,
+    )
 
 
 # GPU numerics of the epilogue warp groups, the configured epilogue subtile

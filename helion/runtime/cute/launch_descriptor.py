@@ -182,6 +182,25 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         return False
     if kind != "tcgen05_ab_tma":
         return True
+    # Pure-TMA clipped-edge plans (``cute_mma`` sets ``tma_clipped_edges`` when
+    # every A/B load and D output store routes through hardware-clipping TMA
+    # descriptors with no SIMT fringe store or scalar K-tail fallback) only need
+    # static integer extents and blocks (excluding size-1 M/N extents, whose
+    # static mode collapses in CuTe's TMA coordinate tensor): baking their
+    # layouts eliminates constant-bank stride loads and keeps TMA coordinates
+    # 32-bit for bulk ``cute.prefetch``.
+    if plan.get("tma_clipped_edges") is True:
+        return all(
+            type(plan.get(key)) is int and cast("int", plan.get(key)) > minimum
+            for key, minimum in (
+                ("m_size", 1),
+                ("n_size", 1),
+                ("k_total_size", 0),
+                ("bm", 0),
+                ("bn", 0),
+                ("bk", 0),
+            )
+        )
     # A row-union plan records its extents in MMA order already (``cute_mma``
     # swaps them with the profile), so only the plain N,M plan pairs the
     # problem extents crosswise with the MMA tile.
@@ -400,6 +419,13 @@ def _compiled_dtypes(
             if operands == "cutlass.TFloat32":
                 operands = "cutlass.Float32"
             named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
+            # a members loop's own operands: its B tensors
+            # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``)
+            named += [
+                (index, operands)
+                for key in ("rhs_member_idxs", "lhs_member_idxs")
+                for index in cast("Sequence[int]", plan.get(key) or ())
+            ]
         elif kind == "tcgen05_d_tma":
             named = [(plan.get("d_idx"), plan.get("output_dtype"))]
         elif kind == "tcgen05_aux_tma":

@@ -100,7 +100,8 @@ _BASE_VALID_KEYS = """
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
-    cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_gathered_page_direct_store cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_parallel_split_merge
     cute_fragment_integer_atomic_epochs cute_fragment_local_atomic_registers
     cute_fragment_mma_rows cute_fragment_packet_loads cute_fragment_padded_rows
     cute_in_kernel_grid_init cute_fragment_private_scalar_loops cute_fragment_producer_cache
@@ -227,11 +228,15 @@ _BASE_VALID_KEYS = """
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
     tcgen05_layout_overrides_smem_swizzle_b tcgen05_layout_strategy
-    tcgen05_materialized_pdl tcgen05_num_epi_warps tcgen05_persistence_model
+    tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
+    tcgen05_num_epi_warps
+    tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
-    tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
-    tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_tile_n
+    tcgen05_region_pid_types tcgen05_region_split_k
+    tcgen05_sched_consumer_wait_mode
+    tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
+    tcgen05_split_k_exchange
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
@@ -311,7 +316,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
-    cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_gathered_page_direct_store cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_parallel_split_merge
     cute_fragment_integer_atomic_epochs cute_fragment_local_atomic_registers
     cute_fragment_mma_rows cute_fragment_packet_loads cute_fragment_padded_rows
     cute_in_kernel_grid_init cute_fragment_private_scalar_loops cute_fragment_producer_cache
@@ -434,11 +440,15 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
     tcgen05_layout_overrides_smem_swizzle_b tcgen05_layout_strategy
-    tcgen05_materialized_pdl tcgen05_num_epi_warps tcgen05_persistence_model
+    tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
+    tcgen05_num_epi_warps
+    tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
-    tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
-    tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_tile_n
+    tcgen05_region_pid_types tcgen05_region_split_k
+    tcgen05_sched_consumer_wait_mode
+    tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
+    tcgen05_split_k_exchange
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps
@@ -472,7 +482,8 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_fmnmx_extrema cute_fp32_dot cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
-    cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_gathered_page_direct_store cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_parallel_split_merge
     cute_fragment_integer_atomic_epochs cute_fragment_local_atomic_registers
     cute_fragment_mma_rows cute_fragment_packet_loads cute_fragment_padded_rows
     cute_in_kernel_grid_init cute_fragment_private_scalar_loops cute_fragment_producer_cache
@@ -597,7 +608,8 @@ _BASE_CUTE_ACCEPTED = """
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
-    cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_gathered_page_direct_store cute_gathered_page_pipeline cute_gathered_page_stages
+    cute_parallel_split_merge
     cute_fragment_integer_atomic_epochs cute_fragment_local_atomic_registers
     cute_fragment_mma_rows cute_fragment_packet_loads cute_fragment_padded_rows
     cute_in_kernel_grid_init cute_fragment_private_scalar_loops cute_fragment_producer_cache
@@ -715,11 +727,15 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
     tcgen05_layout_overrides_smem_swizzle_b tcgen05_layout_strategy
-    tcgen05_materialized_pdl tcgen05_num_epi_warps tcgen05_persistence_model
+    tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
+    tcgen05_num_epi_warps
+    tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
-    tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
-    tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_exchange
-    tcgen05_strategy tcgen05_tile_n
+    tcgen05_region_pid_types tcgen05_region_split_k
+    tcgen05_sched_consumer_wait_mode
+    tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
+    tcgen05_split_k_exchange
+    tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
     tcgen05_tvm_ffi_launch tcgen05_warp_register_reallocation
     tcgen05_warp_spec_ab_load_warps tcgen05_warp_spec_c_input_warps
     tcgen05_warp_spec_epi_load_warps tcgen05_warp_spec_mma_warps

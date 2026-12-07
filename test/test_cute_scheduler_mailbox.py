@@ -132,8 +132,20 @@ def test_scheduler_thread_count_preserves_cluster_routing(
     with cpu_codegen():
         _plain_matmul.reset()
         code = _plain_matmul.bind(args).to_code(config)
-    _assert_all_lane_releases(code, arrivals=6 * 32 * (2 * cluster_n if clc else 1))
-    assert ("consumer_mask=cutlass.Int32(0)" in code) == clc
+    if clc and inert_c_input == 0:
+        # Direct multicast CLC (`PipelineClcFetchAsync`) releases with one
+        # elected lane per consumer warp after `sync_warp()`, so arrivals equal
+        # consumer warps x cluster size (6 * 2 * cluster_n).
+        assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in code
+        assert (
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            f"cutlass.pipeline.Agent.Thread, cutlass.Int32({6 * 2 * cluster_n}))"
+        ) in code
+        assert code.count("tcgen05_sched_pipeline.consumer_release(") == 3
+        assert "with cute.arch.elect_one():\n" in code
+    else:
+        _assert_all_lane_releases(code, arrivals=6 * 32 * (2 * cluster_n if clc else 1))
+        assert ("consumer_mask=cutlass.Int32(0)" in code) == clc
     assert "defer_sync=True" in code
     assert "tcgen05_c_input_warp_valid" not in code
     assert ("cute.arch.clc_response" in code) == clc
@@ -157,8 +169,19 @@ def test_scheduler_staged_mailbox_releases_all_lanes(wait_mode: str) -> None:
     with cpu_codegen():
         _plain_matmul.reset()
         code = _plain_matmul.bind(args).to_code(config)
-    _assert_all_lane_releases(code, arrivals=6 * 32 * 2)
-    assert "tcgen05_sched_pipeline_consumer_state.index]" in code
+    if wait_mode == "normal":
+        assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in code
+        assert (
+            "tcgen05_clc_response_smem_ptr + tcgen05_sched_pipeline_consumer_state.index"
+            in code
+        )
+        assert (
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(12))"
+        ) in code
+    else:
+        _assert_all_lane_releases(code, arrivals=6 * 32 * 2)
+        assert "tcgen05_sched_pipeline_consumer_state.index]" in code
 
 
 @pytest.mark.parametrize("wait_mode", ["normal", "warp_leader"])

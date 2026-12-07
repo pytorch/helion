@@ -57,13 +57,25 @@ class TestCapabilityHooks(unittest.TestCase):
             # The gluon backend answers as Triton, whose lowering it compiles.
             name = "triton" if registered == "gluon" else registered
             with self.subTest(backend=registered):
-                self.assertEqual(
-                    backend.reserved_device_names(),
-                    {
-                        "cute": frozenset({"_"}),
-                        "metal": frozenset({"helion_phase"}),
-                    }.get(name, frozenset()),
-                )
+                reserved = backend.reserved_device_names()
+                if name == "metal":
+                    # A sample of each kind: the phase and reduction
+                    # namespaces, a helper the body calls by name, a vector
+                    # type name and a word of the MSL.
+                    self.assertLessEqual(
+                        {
+                            "helion_phase",
+                            "helion_red",
+                            "helion_bf16_cast",
+                            "uint4",
+                            "threadgroup",
+                        },
+                        reserved,
+                    )
+                else:
+                    self.assertEqual(
+                        reserved, {"cute": frozenset({"_"})}.get(name, frozenset())
+                    )
                 self.assertEqual(backend.output_only_names(), [])
                 # An MPS kernel takes no part in a process group.
                 self.assertEqual(backend.kernels_sync_across_ranks, name != "metal")
@@ -183,7 +195,9 @@ class TestCapabilityHooks(unittest.TestCase):
         nothing before a root was lowered.  Its ``finish_device_loop_body``
         records the thread axes a finished loop gave its blocks, for a
         reduction after the loop, which ``test_metal_exited_reduction.py``
-        tests."""
+        tests.  Its ``finalize_kernel_def`` records the alias checks of the
+        kernel's stores, which ``test_metal_repeated_loop.py`` tests, and its
+        ``new_device_state`` starts them empty."""
         arg = SimpleNamespace()
         ctx = SimpleNamespace(
             device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
@@ -209,7 +223,9 @@ class TestCapabilityHooks(unittest.TestCase):
                         backend.finish_device_loop_body(arg, arg, outputs, {})
                     )
                 self.assertEqual(outputs, [arg])
-                if name != "gluon":  # gluon finalizes its ring and pipelining
+                # gluon finalizes its ring and pipelining; Metal records the
+                # alias checks of the kernel's stores on its device function.
+                if name not in ("gluon", "metal"):
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
                 result = backend.finalize_host_statements(arg, arg, statements)
@@ -251,7 +267,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertFalse(backend.roots_fissioned(arg))
                 self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())
-                self.assertIsNone(backend.new_device_state(arg))
+                # Metal's holds the storage pairs its launch checks, none yet.
+                self.assertEqual(
+                    backend.new_device_state(arg), {} if name == "metal" else None
+                )
                 surface = backend.config_spec_extension()
                 self.assertIsNone(surface.explain_unavailable_key("block_sizes", arg))
                 self.assertIsNone(

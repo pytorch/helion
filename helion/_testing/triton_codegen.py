@@ -217,6 +217,29 @@ def interpret_triton_kernel(
         return InterpretedFunction(kernel.fn)[grid](*args, **kwargs)
 
 
+def use_triton_cpu_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Interpret new and already-imported native JIT functions on CPU."""
+    from triton.runtime.jit import JITFunction
+
+    def run(
+        kernel: JITFunction,
+        *args: object,
+        grid: tuple[int, ...],
+        warmup: bool,
+        **kwargs: object,
+    ) -> object:
+        if warmup:
+            return None
+        return interpret_triton_kernel(
+            kernel, grid, *args, selected_ops=None, physical_pid=None, **kwargs
+        )
+
+    # triton.jit chooses its function class at decoration time. A generated
+    # Python module can be shared with an earlier native bind in this process.
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    monkeypatch.setattr(JITFunction, "run", run)
+
+
 def interpret_triton_selection(
     source: str,
     inputs: tuple[object, ...],

@@ -90,6 +90,7 @@ from .cute_reshape import is_cute_thread_moving_reshape_value
 from .cute_reshape import run_deferred_rebound_checks
 from .cute_reshape import store_rebound_dims
 from .cute_reshape import tcgen05_rebound_store_error
+from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
 from .emitters.lane_packets import _CUTE_TILE_BYTE_PACKET_WIDTHS
 from .emitters.lane_packets import _CUTE_VECTOR_DTYPES
@@ -108,12 +109,14 @@ from .emitters.lane_packets import _cute_register_tile_unroll_vec_store
 from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import cute_is_byte_word_packet
 from .emitters.memory_access import AccessSite
+from .emitters.memory_access import CuteSubscriptResolution
 from .emitters.memory_access import _cute_access_regions
 from .emitters.memory_access import _cute_active_index_var
 from .emitters.memory_access import _cute_active_mask_var
 from .emitters.memory_access import _cute_combined_mask
 from .emitters.memory_access import _cute_index_exprs
 from .emitters.memory_access import _cute_index_tuple
+from .emitters.memory_access import _cute_resolve_subscript
 from .emitters.memory_access import _cute_scalar_load_expr
 from .emitters.memory_access import _cute_scalar_pointer_expr
 from .emitters.memory_access import _cute_tag_access_regions
@@ -1800,17 +1803,16 @@ def _cute_lane_strategy(state: CodegenState, block_id: int) -> object | None:
     return None
 
 
-def _cute_stack_tensor_index_exprs(
+def _cute_stack_tensor_resolution(
     state: CodegenState,
     tensor_like: torch.Tensor,
     subscript: list[object],
     ast_subscript: list[object] | tuple[object, ...],
     *,
     for_store: bool = False,
-) -> list[str]:
-    """The index of each dim of ``tensor_like[subscript]``, the address of a
-    stack-tensor access."""
-    index_exprs = _cute_index_exprs(
+) -> CuteSubscriptResolution:
+    """Resolve the coordinate and address block of each indexed member axis."""
+    resolution = _cute_resolve_subscript(
         state,
         subscript,
         ast_subscript,
@@ -1819,16 +1821,16 @@ def _cute_stack_tensor_index_exprs(
         inactive_singleton_slice_expr="0",
         for_store=for_store,
     )
-    if "None" in index_exprs:
+    if "None" in resolution.index_exprs:
         raise exc.BackendUnsupported("cute", "inactive stack tensor load dimension")
-    return index_exprs
+    return resolution
 
 
 def _cute_stack_tensor_offset_expr(
     state: CodegenState, tensor_like: torch.Tensor, index_exprs: Sequence[str]
 ) -> str:
     """The element offset of a stack-tensor access at `index_exprs`
-    (``_cute_stack_tensor_index_exprs``)."""
+    (the resolved coordinates of each member axis)."""
     env = CompileEnvironment.current()
     index_dtype = env.index_type()
     terms = []
@@ -1918,29 +1920,38 @@ class StackTensorAddress:
         _tensor_like_ast, dev_ptrs_ast = stack_tensor_ast
         assert isinstance(dev_ptrs_ast, ast.AST)
         tensor_like, dev_ptrs = tensor
-        index_exprs = _cute_stack_tensor_index_exprs(
+        resolution = _cute_stack_tensor_resolution(
             state, tensor_like, [*subscript], ast_subscript, for_store=for_store
         )
+        index_exprs = resolution.index_exprs
         offset_expr = _cute_stack_tensor_offset_expr(state, tensor_like, index_exprs)
         target_dtype = CompileEnvironment.current().backend.dtype_str(tensor_like.dtype)
         pointer = _cute_stack_tensor_pointer_expr(
             target_dtype, dev_ptrs_ast, offset_expr
         )
-        # A full slice is masked by the axis that supplies its address, as in
-        # a plain access (``_cute_resolve_full_slices``).
+        mask_indices = _cute_resolve_full_slices(
+            state, tensor_like, subscript, index_exprs, "store" if for_store else "load"
+        )
+        # A scalar selector contributes no result axis. Mask a literal
+        # member slice on the axis used in its address, for every consumer.
+        if (
+            not for_store
+            and dev_ptrs.ndim == 0
+            and target_dtype not in CUTLASS_UNSIGNED_DTYPE_NAMES
+        ):
+            for dim in resolution.dims:
+                index = subscript[dim.pos]
+                if (
+                    dim.kind == "partial_slice"
+                    and isinstance(index, slice)
+                    and all(
+                        bound is None or isinstance(bound, int)
+                        for bound in (index.start, index.stop, index.step)
+                    )
+                ):
+                    mask_indices[dim.pos] = dim
         mask = _cute_stack_tensor_mask_expr(
-            state,
-            tensor_like,
-            dev_ptrs,
-            _cute_resolve_full_slices(
-                state,
-                tensor_like,
-                [*subscript],
-                index_exprs,
-                "store" if for_store else "load",
-            ),
-            extra_mask,
-            for_store=for_store,
+            state, tensor_like, dev_ptrs, mask_indices, extra_mask, for_store=for_store
         )
         return cls(target_dtype, pointer, mask)
 
@@ -2129,6 +2140,74 @@ def _cute_refuse_number_past_full_dim(
         )
 
 
+def _require_independent_member_copy_axes(
+    device_function: DeviceFunction, shape: Sequence[int | torch.SymInt]
+) -> None:
+    env = CompileEnvironment.current()
+    axes: set[int] = set()
+    for size in shape:
+        block = env.get_block_id(size)
+        if block is None or env.known_equal(size, 1):
+            continue
+        axis = env.canonical_block_id(block)
+        if axis in axes:
+            width = device_function.resolved_block_size(axis)
+            if env.block_sizes[block].is_tile and isinstance(width, int) and width <= 1:
+                continue
+            raise exc.BackendUnsupported(
+                "cute",
+                "a copy of a selected pointer-table member requires independent "
+                "coordinates for its non-singleton dimensions",
+            )
+        axes.add(axis)
+
+
+def _cute_member_copy_broadcasts_to_destination(
+    device_function: DeviceFunction,
+    store_node: torch.fx.Node,
+    load_node: torch.fx.Node,
+    selected_ptr: object,
+) -> bool:
+    """Whether a selected member can broadcast onto the destination's axes."""
+    if not isinstance(selected_ptr, torch.Tensor) or selected_ptr.ndim != 0:
+        return False
+    source_indices, destination_indices = load_node.args[1], store_node.args[1]
+    if not isinstance(source_indices, (list, tuple)) or not isinstance(
+        destination_indices, (list, tuple)
+    ):
+        return False
+    # Source literals use the resolved member-load mask. A destination
+    # part still uses the ordinary partial-store mask, so a shape match
+    # alone cannot establish which rows its lanes can write.
+    if any(
+        isinstance(index, slice) and index != slice(None)
+        for index in destination_indices
+    ):
+        return False
+    for index in (*source_indices, *destination_indices):
+        if isinstance(index, slice) and any(
+            end is not None and not isinstance(end, int)
+            for end in (index.start, index.stop, index.step)
+        ):
+            return False
+        if isinstance(index, torch.fx.Node) and isinstance(
+            index.meta.get("val"), torch.Tensor
+        ):
+            return False
+    selection = SubscriptIndexing.node_shape(store_node)
+    value_shape = load_node.meta["val"].shape
+    env = CompileEnvironment.current()
+    excess = max(0, len(value_shape) - len(selection))
+    if any(not env.known_equal(size, 1) for size in value_shape[:excess]) or any(
+        not env.known_equal(src, 1) and not env.known_equal(dest, src)
+        for dest, src in zip(reversed(selection), reversed(value_shape), strict=False)
+    ):
+        return False
+    for shape in (value_shape, selection):
+        _require_independent_member_copy_axes(device_function, shape)
+    return True
+
+
 def _codegen_cute_store_stack_load(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -2170,6 +2249,15 @@ def _codegen_cute_store_stack_load(
     if not isinstance(tensor_like, torch.Tensor):
         return None
 
+    # Selecting one table entry contributes no dimension to the loaded
+    # member. A compatible copy writes its already loaded value at the
+    # destination's own coordinates, broadcasting singleton source axes.
+    assert state.fx_node is not None
+    if _cute_member_copy_broadcasts_to_destination(
+        state.device_function, state.fx_node, value_node, ptr_node.meta.get("val")
+    ):
+        return None
+
     if (
         dev_ptrs.ndim == 2
         and len(ptr_subscript) == 2
@@ -2192,12 +2280,12 @@ def _codegen_cute_store_stack_load(
         tensor_offset_expr = _cute_stack_tensor_offset_expr(
             state,
             tensor_like,
-            _cute_stack_tensor_index_exprs(
+            _cute_stack_tensor_resolution(
                 state,
                 tensor_like,
                 [*stack_value_subscript_proxy],
                 [*stack_value_subscript_ast],
-            ),
+            ).index_exprs,
         )
         target_index_exprs = _cute_index_exprs(
             state,

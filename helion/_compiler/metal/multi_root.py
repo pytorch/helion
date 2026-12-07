@@ -30,12 +30,15 @@ from ..program_id import ForEachProgramID
 from .lane_fold import is_store
 from .lane_fold import names_in
 from .lane_fold import pointer_base
+from .lane_fold import subscript_read
 from .lane_fold import tl_load
 from .mpp_matmul import MARKER_PREFIX
 from .msl_expr import DEVICE_BARRIER
 from .msl_phases import REPEATED_READS_GLOBAL
+from .store_disjoint import StoreOffsets
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -91,7 +94,8 @@ def axis_max(layouts: Sequence[tuple[int, int, int]]) -> tuple[int, int, int]:
 
 @dataclasses.dataclass
 class StoreReads:
-    """What a ``tl.store`` depends on (:func:`store_reads`)."""
+    """What a device-memory write (a ``tl.store``, or what ``store_reads``'s
+    ``find`` selects) depends on (:func:`store_reads`)."""
 
     node: ast.Call
     #: The axes of ``tid`` it reads.
@@ -121,16 +125,24 @@ class StoreReads:
     #: The axes of ``tid`` its mask reads outside collectives: where the
     #: threads that write may differ.
     mask_axes: set[int]
+    #: The axes of ``tid`` its value varies on, excluding collective replicas.
+    #: All axes if the proof was not requested.
+    value_axes: set[int]
 
 
 def store_reads(
     body: list[ast.stmt],
     context: list[ast.stmt],
     renames: Mapping[str, str],
+    *,
+    prove_values: bool = False,
+    find: Callable[[ast.AST], bool] = is_store,
 ) -> list[StoreReads]:
-    """Each ``tl.store`` of ``body`` and what it depends on: what its pointer,
-    value and mask read, the tests and loop ranges it runs under, and the
-    definitions of the names in those, transitively.  It depends on
+    """Memory writes selected by ``find`` and their transitive dependencies.
+
+    By default this inspects each ``tl.store`` of ``body``. The writes
+    provide pointer, value and mask in their first three positional slots.
+    The tests and loop ranges they run under are counted too. A write depends on
     ``tid[a]`` for each axis ``a`` read, and on every axis for any other
     read of ``tid``.  Outside MPP and fragment matmuls, a thread learns its
     position only from ``tid``, and a collective takes all of it
@@ -178,7 +190,7 @@ def store_reads(
                 continue
             for node in ast.walk(stmt):
                 if found is not None:
-                    if is_store(node):
+                    if isinstance(node, ast.Call) and find(node):
                         found.append((node, control))
                     continue
                 # A name, or the base of a subscript, the statement writes.
@@ -279,6 +291,11 @@ def store_reads(
         address_axes, _, _, _ = reads([node.args[0]], collectives=False)
         control_positions, control_whole, _, _ = reads(control, collectives=False)
         mask_positions, mask_whole, _, _ = reads(node.args[2:], collectives=False)
+        value_positions, value_whole, _, _ = (
+            reads(node.args[1:2], collectives=False)
+            if prove_values
+            else (set(), True, False, set())
+        )
         # What the tests load where each thread reads its own value: a
         # collective's result is the same on all of them whatever its inputs.
         _, _, _, control_loads = reads(
@@ -298,6 +315,7 @@ def store_reads(
                 {0, 1, 2} if control_whole else control_positions,
                 control_loads,
                 {0, 1, 2} if mask_whole else mask_positions,
+                {0, 1, 2} if value_whole else value_positions,
             )
         )
     return out
@@ -360,6 +378,9 @@ class GuardResult:
     update_stores: list[tuple[int, StoreReads, list[int]]] = dataclasses.field(
         default_factory=list
     )
+    #: Each elected writer's target with a tensor the call must prove apart
+    #: from it (``prove_store_owners``; ``lane_reduction.record_alias_checks``).
+    apart: set[tuple[str, str]] = dataclasses.field(default_factory=set)
 
 
 def guard_roots(
@@ -388,6 +409,8 @@ def guard_surplus_stores(
     frames: list[tuple[int, int, int]],
     context: list[ast.stmt],
     renames: Mapping[str, str],
+    *,
+    prove_store_owners: bool = False,
 ) -> GuardResult:
     """Keep the surplus threads of each root from writing, and return what
     this leaves unsafe.  A root runs on the threads of its frame: the
@@ -444,7 +467,7 @@ def guard_surplus_stores(
         # A collective is shared over its group where the group spans the
         # root's own threads: the surplus threads of a frame wider than the
         # root write nothing.
-        stores = store_reads(body, context, renames)
+        stores = store_reads(body, context, renames, prove_values=prove_store_owners)
         if has_matmul:
             sizes = list(frame)
         else:
@@ -502,6 +525,51 @@ def guard_surplus_stores(
             # needs no record: its one writer stores between barriers.
             for target in written - loaded:
                 result.repeated_reads.setdefault(target, set()).update(loaded)
+        if prove_store_owners and repeated:
+            # The mixed fold/slice path must elect a unique writer without
+            # changing which values later loads observe. Keep alias checks
+            # at launch for inputs that could share storage with a target.
+            # A scalar tensor's element (``idx[0]``) is read too.
+            root_reads = {name for store in stores for name in store.loaded} | {
+                base
+                for stmt in body
+                for node in ast.walk(stmt)
+                if (base := subscript_read(node)) is not None
+            }
+            early_exit = contains_return(body)
+            active_axes = {axis for axis, size in enumerate(sizes) if size > 1}
+            offsets: StoreOffsets | None = None
+            for store in repeated:
+                replicas = active_axes - store.address_axes
+                varies = store.value_axes | store.mask_axes | store.control_axes
+                if replicas & varies or store.target in root_reads or early_exit:
+                    raise exc.BackendUnsupported(
+                        "metal",
+                        "a folded reduction beside slices whose replicated store "
+                        "has no provable owner",
+                    )
+                for other in stores:
+                    if other.node is store.node or other.target != store.target:
+                        continue
+                    if offsets is None:
+                        offsets = StoreOffsets(context, renames, frame)
+                    if not offsets.disjoint(store.node, other.node):
+                        raise exc.BackendUnsupported(
+                            "metal",
+                            f"a folded reduction beside slices with potentially "
+                            f"overlapping stores to {store.target}; electing one "
+                            "writer could change their order across threads",
+                        )
+                _and_into_mask(
+                    store.node, " and ".join(f"tid[{a}] == 0" for a in sorted(replicas))
+                )
+                # Distinct names are no disjointness proof: the launch refuses
+                # a call that cannot prove the target apart from what the
+                # root reads and the kernel writes.
+                result.apart.update(
+                    (store.target, other)
+                    for other in (root_reads | kernel_written) - {store.target}
+                )
         terms = [
             f"tid[{axis}] < {size}"
             for axis, (size, wide) in enumerate(zip(sizes, frame, strict=True))
@@ -533,7 +601,10 @@ def record_repeated_reads(
 
 
 def guard_root(
-    device_function: DeviceFunction, dims: tuple[int, int, int]
+    device_function: DeviceFunction,
+    dims: tuple[int, int, int],
+    *,
+    prove_store_owners: bool = False,
 ) -> GuardResult:
     """What :func:`guard_surplus_stores` finds in the body of a kernel with one
     root, laid out in ``dims``, the launch's threads.  It guards the stores as
@@ -545,7 +616,12 @@ def guard_root(
     body = cast("list[ast.stmt]", device_function.body)
     context = cast("list[ast.stmt]", [*device_function.preamble, *body])
     return guard_surplus_stores(
-        [body], [dims], [dims], context, emitted_names(device_function, context)
+        [body],
+        [dims],
+        [dims],
+        context,
+        emitted_names(device_function, context),
+        prove_store_owners=prove_store_owners,
     )
 
 

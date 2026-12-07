@@ -484,21 +484,29 @@ def test_padding_runtime_cluster_peers(
 def test_clc_mailbox_is_read_whole_before_its_release_codegen(
     shape: tuple[int, int, int], cluster_n: int
 ) -> None:
-    # The CLC leader's scheduler warp writes each CTA's mailbox with st.async
-    # once every lane released the stage; each consumer role loads the whole
-    # stage before its valid test, so no release goes out ahead of a pending
-    # mailbox read (the GPU repro: test_cute_scheduler_mailbox's
-    # test_clc_peer_cta_writes_every_tile_it_reads_from_the_mailbox).
+    # Under direct multicast CLC (`PipelineClcFetchAsync`), each consumer role
+    # reads its local 16-byte hardware-multicast CLC response via
+    # `cute.arch.clc_response`, syncs the warp, and only then releases the
+    # stage via `elect_one()` so no stage is reused ahead of a pending read.
     with cpu_codegen():
         code = plain_mm_into.bind(bf16_mm_args(*shape)).to_code(
             clc_fringe_config(tcgen05_cluster_n=cluster_n)
         )
-    assert "consumer_mask=cutlass.Int32(0)" in code
+    assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in code
+    assert "tcgen05_work_tile_smem" not in code
     for role in range(3):
-        mailbox = f"tcgen05_role_local_{role}_mailbox"
-        assert f"{mailbox} = tcgen05_work_tile_smem.load()" in code
-        assert (
-            f"tcgen05_role_local_{role}_valid = {mailbox}[3] != cutlass.Int32(0)"
-        ) in code
-        assert f"virtual_pid = ({mailbox}[0] >> cutlass.Int32(1))" in code
-    assert "tcgen05_work_tile_smem[cutlass.Int32(" not in code
+        resp = (
+            f"tcgen05_role_local_{role}_clc_bidx, "
+            f"tcgen05_role_local_{role}_clc_bidy, "
+            f"tcgen05_role_local_{role}_clc_bidz, "
+            f"tcgen05_role_local_{role}_clc_valid = "
+            "cute.arch.clc_response(tcgen05_clc_response_smem_ptr + "
+            "tcgen05_sched_pipeline_consumer_state.index)"
+        )
+        assert resp in code
+        idx = code.index(resp) + len(resp)
+        after = code[idx : idx + 240]
+        assert after.index("cute.arch.sync_warp()") < after.index(
+            "with cute.arch.elect_one():\n"
+        )
+        assert "tcgen05_sched_pipeline.consumer_release(" in after

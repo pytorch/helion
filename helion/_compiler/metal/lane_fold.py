@@ -387,9 +387,11 @@ def tl_store(node: ast.AST) -> ast.Call | None:
 
 
 def is_store(node: ast.AST) -> TypeGuard[ast.Call]:
-    """Whether ``node`` is a ``tl.store(ptr, value, mask)`` (:func:`tl_store`),
-    the body's only device-memory write (Metal lowers no atomics).  Codegen
-    always passes all three arguments positionally."""
+    """Whether ``node`` is a ``tl.store(ptr, value, mask)`` (:func:`tl_store`).
+
+    Codegen always passes all three arguments positionally. Atomic RMWs
+    use their own marker (``msl_expr.ATOMIC_ADD``).
+    """
     return tl_store(node) is not None
 
 
@@ -399,6 +401,24 @@ def pointer_base(ptr: ast.expr) -> str | None:
     while isinstance(ptr, ast.BinOp) and isinstance(ptr.op, ast.Add):
         ptr = ptr.left
     return ptr.id if isinstance(ptr, ast.Name) else None
+
+
+#: The thread-position arrays a subscript reads without device memory.
+_POSITIONS = frozenset({"tid", "tgid"})
+
+
+def subscript_read(node: ast.AST) -> str | None:
+    """The buffer *node* reads if it is a subscript load, ``idx[0]``: how a
+    scalar tensor's element is read (``MetalBackend.scalar_tensor_index_expr``),
+    a read of device memory like ``tl.load``."""
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Load)
+        and isinstance(node.value, ast.Name)
+        and node.value.id not in _POSITIONS
+    ):
+        return node.value.id
+    return None
 
 
 def names_in(stmts: list[ast.stmt]) -> set[str]:

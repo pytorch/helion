@@ -13,6 +13,7 @@ from helion._compiler.metal.export import record_launches
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
@@ -46,6 +47,16 @@ def _compiled_msl(module: ModuleType) -> str:
         if isinstance(obj, _MetalKernel) and obj.msl_source is not None
     ]
     return msl
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_copy(load_run: torch.Tensor) -> torch.Tensor:
+    """A copy whose input is named like a vector run's temporary (``load_run``
+    for the load ``load``)."""
+    out = torch.empty_like(load_run)
+    for tile in hl.tile(load_run.numel()):
+        out[tile] = load_run[tile]
+    return out
 
 
 def heuristic_seeds(
@@ -105,6 +116,28 @@ def render_code_and_msl(
     return code, launch.source
 
 
+def msl_renderer(
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    config: helion.Config,
+    num_sm: int = 16,
+) -> tuple[str, Callable[[tuple[object, ...]], str]]:
+    """The Python module ``kernel`` generates for ``args`` at ``config``,
+    generated once, and a function from the arguments of a call (the same
+    shapes and dtypes, sharing storage as they may) to the MSL that call
+    renders (:func:`render_msl`): one generation serves several calls."""
+    module, code, _ = _load(kernel, args, config, "render_msl")
+    entry = getattr(module, kernel.fn.__name__)
+
+    def render(run_args: tuple[object, ...]) -> str:
+        (launch,) = record_launches(
+            entry, kernel.normalize_args(*run_args), num_sm=num_sm
+        )
+        return launch.source
+
+    return code, render
+
+
 def run_with_msl(
     kernel: helion.Kernel,
     args: tuple[object, ...],
@@ -120,6 +153,38 @@ def run_with_msl(
     result = getattr(module, kernel.fn.__name__)(*args)
     torch.mps.synchronize()
     return result, code, _compiled_msl(module)
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def folded_rms_rotary(x: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:
+    """One full-row RMS contraction feeds two half-row stores."""
+    half = hl.specialize(x.size(-1)) // 2
+    y, h, _ = x.shape
+    out = torch.empty_like(x)
+    for ty, th in hl.tile([y, h]):
+        row = x[ty, th, :].float()
+        inv_rms = torch.rsqrt((row * row).mean(-1, keepdim=True) + 1e-6)
+        lo = x[ty, th, :half].float() * inv_rms
+        hi = x[ty, th, half:].float() * inv_rms
+        a = angle[ty, :half].float().reshape([ty.block_size, 1, half])
+        b = angle[ty, half:].float().reshape([ty.block_size, 1, half])
+        out[ty, th, :half] = (lo * a - hi * b).to(x.dtype)
+        out[ty, th, half:] = (lo * b + hi * a).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def rotate_half_rows(x: torch.Tensor, out: torch.Tensor) -> None:
+    """An RMS norm, then the two halves of each row combined as rotary
+    embeddings combine them: disjoint terminal slices of one output."""
+    half = hl.specialize(x.size(-1)) // 2
+    for row in hl.tile(x.size(0)):
+        vals = x[row, :].to(torch.float32)
+        inv = torch.rsqrt((vals * vals).mean(-1, keepdim=True) + 1e-6)
+        lo = x[row, :half].to(torch.float32) * inv
+        hi = x[row, half:].to(torch.float32) * inv
+        out[row, :half] = (lo - hi).to(x.dtype)
+        out[row, half:] = (lo + hi).to(x.dtype)
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -569,6 +634,15 @@ def lane_scale_rows_into(
     r, h = x.size()
     for tile_r, tile_c in hl.tile([r, h]):
         out[tile_r, tile_c] = (x[tile_r, tile_c] * w[tile_c][None, :]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_copy_of_a_helper_name(_helion_vload4_selected: torch.Tensor) -> torch.Tensor:
+    """``lane_copy`` with its input named like the vector load it calls."""
+    out = torch.empty_like(_helion_vload4_selected)
+    for tile in hl.tile(_helion_vload4_selected.numel()):
+        out[tile] = _helion_vload4_selected[tile]
     return out
 
 

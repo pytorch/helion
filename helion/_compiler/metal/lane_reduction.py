@@ -33,9 +33,10 @@ CuTe's register stash does for the values it keeps across a split
 
 Only register statements move relative to each other or to stores: a tensor
 stored in the body is not otherwise accessed in it, under its own name or any
-other that may share its memory.  :func:`check_schedule` replays the result
-against the original body.  Every other layout raises
-``BackendUnsupported``.
+other that may share its memory. When codegen cannot prove distinct parameters
+use separate storage, the Metal launch plan checks their actual storage before
+dispatch. :func:`check_schedule` replays the result against the original body.
+Every other layout raises ``BackendUnsupported``.
 
 A lane body that also holds a cooperative MPP op's threadgroup statements
 (staging writes, fences, materializations) is not split: passes can't order
@@ -75,9 +76,12 @@ from ..tile_strategy import _current_rename_groups
 from ..tile_strategy import _merge_carried_names
 from . import mpp_matmul
 from .backend import budget_note
+from .lane_alias import lane_argument_pair_overlaps
 from .lane_fold import LANE_FOLD
 from .lane_fold import LANE_PUT
 from .lane_fold import LaneArrayBudget
+from .lane_fold import subscript_read
+from .msl_expr import is_atomic_add
 from .msl_reduction import SUPPORTED_REDUCTIONS
 from .reduction import reduction_combine_expr
 
@@ -94,6 +98,42 @@ if TYPE_CHECKING:
     from ..tile_strategy import DeviceLoopOrGridState
 
 MARKER = "_metal_lane_reduce"
+ALIAS_CHECKS_PREFIX = "_METAL_LANE_ALIAS_CHECKS_"
+
+#: The storage pairs a shader's launch checks (:func:`record_alias_checks`),
+#: a stored tensor first, each mapped to whether the call must prove the pair
+#: apart (True: a lane split, a pinned peer or an elected writer, which
+#: codegen admits only on that proof) or only must not show it overlapping
+#: (False: a store loop that placement repeats once per lane, which ran
+#: unchecked before, ``repeated_loop.register_repeated_stores``).
+AliasChecks = dict[tuple[str, str], bool]
+
+
+def add_alias_check(
+    checks: AliasChecks, written: str, other: str, strict: bool
+) -> None:
+    """Check ``written`` against ``other`` at launch; a strict check wins."""
+    pair = (other, written) if (other, written) in checks else (written, other)
+    checks[pair] = checks.get(pair, False) or strict
+
+
+def record_alias_checks(fn: DeviceFunction, fn_def: ast.FunctionDef) -> None:
+    """Send this shader's storage pairs to its launch-time guard
+    (``metal_jit._MetalKernel._msl``) as ``(written, other, strict)``."""
+    pairs = cast("AliasChecks", fn.backend_state)
+    if not pairs:
+        return
+    renames = fn.variable_renames()
+    merged: AliasChecks = {}
+    for (a, b), strict in sorted(pairs.items()):
+        add_alias_check(merged, renames.get(a, a), renames.get(b, b), strict)
+    checks = tuple(sorted((a, b, strict) for (a, b), strict in merged.items()))
+    params = {arg.arg for arg in fn_def.args.args}
+    assert all(a != b and a in params and b in params for a, b, _ in checks), checks
+    fn.codegen.module_statements.append(
+        statement_from_string(f"{ALIAS_CHECKS_PREFIX}{fn_def.name} = {checks!r}")
+    )
+
 
 #: A definition no single execution of the original body sees: a lane-variant
 #: value after its pass (the last lane's), or a fold result inside its pass.
@@ -432,7 +472,9 @@ def _tl_call(node: ast.AST, name: str) -> ast.Call | None:
 
 
 def _is_store(stmt: ast.AST) -> bool:
-    return isinstance(stmt, ast.Expr) and _tl_call(stmt.value, "store") is not None
+    return isinstance(stmt, ast.Expr) and (
+        _tl_call(stmt.value, "store") is not None or is_atomic_add(stmt.value)
+    )
 
 
 def _is_name_assign(stmt: ast.AST) -> bool:
@@ -449,7 +491,12 @@ def _lane_body(
     def canonical(names: Iterable[str]) -> set[str]:
         return {groups.get(name, name) for name in names}
 
-    tensors = {arg.name for arg in lanes.fn.arguments if isinstance(arg, TensorArg)}
+    tensor_args = {
+        arg.name: arg.fake_value
+        for arg in lanes.fn.arguments
+        if isinstance(arg, TensorArg)
+    }
+    tensors = tensor_args.keys()
 
     def tensors_in(pointer: ast.expr) -> set[str]:
         names = {node.id for node in ast.walk(pointer) if isinstance(node, ast.Name)}
@@ -479,21 +526,39 @@ def _lane_body(
         for node in ast.walk(stmt):
             if (load := _tl_call(node, "load")) is not None:
                 loaded |= tensors_in(load.args[0])
+            elif (buffer := subscript_read(node)) is not None and buffer in tensors:
+                # A scalar tensor's element (``idx[0]``) is a load too.
+                loaded |= canonical((buffer,))
     if both := sorted(stored & loaded):
         raise _unsupported(
             f"lane reduction: {both[0]} is stored and loaded in its lane loop; "
             "load it in another loop"
         )
-    # Kernel arguments may share memory at any call (``kernel(x, out=x)``),
-    # which fake tensors don't show.
+    # Keep the existing static proof, and the MPP jam's strict requirement.
+    # For unproven direct arguments, screen only the incompatible candidate
+    # configs during tuning, then independently check the actual launch buffers.
     disjoint = lanes.fn.proven_disjoint_tensor_pairs()
+    checks = cast("AliasChecks", lanes.fn.backend_state)
+    cooperative = any(map(_is_mpp_effect, statements))
     for tensor, other in itertools.product(sorted(stored), sorted(stored | loaded)):
-        if tensor != other and frozenset((tensor, other)) not in disjoint:
+        if tensor == other or frozenset((tensor, other)) in disjoint:
+            continue
+        overlaps = (
+            None
+            if cooperative
+            else lane_argument_pair_overlaps(tensor_args[tensor], tensor_args[other])
+        )
+        if overlaps is None:
             raise _unsupported(
                 f"lane reduction: {tensor} is stored in its lane loop and may "
-                f"share memory with {other}; store into a tensor the kernel "
-                "allocates"
+                f"share memory with {other}; store into a tensor the kernel allocates"
             )
+        if overlaps:
+            raise exc.InvalidConfig(
+                f"lane reduction: {tensor} overlaps {other} in memory; "
+                "select a configuration without this lane split"
+            )
+        add_alias_check(checks, tensor, other, strict=True)
     return LaneBody(
         statements=statements,
         reads=[canonical(ReadWrites.from_ast(stmt).reads) for stmt in statements],

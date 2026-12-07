@@ -322,8 +322,12 @@ def prepare_node_lowering(
     inplace_dtype: torch.dtype | None = None
     if (twin := _functional_twins().get(node.target)) is not None:  # pyrefly: ignore [bad-argument-type]
         # ``x.mul_(y)`` lowers as ``aten.mul``; the in-place result keeps the
-        # dtype of ``x`` where the functional op would promote.
+        # dtype of ``x`` where the functional op would promote.  The update
+        # reaches only the receiver's later uses, not other views of its
+        # storage: a backend that aliases a view to its source reads that
+        # the kernel updated a tensor here.
         node.target = twin
+        node.meta["lowered_from_inplace"] = True
         inplace_dtype = node.meta["val"].dtype
 
     backend_lowering = CompileEnvironment.current().backend.pre_inductor_lowering(node)

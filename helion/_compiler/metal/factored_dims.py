@@ -56,7 +56,7 @@ from ..tile_strategy import LoopDimInfo
 from .free_arange import MATMUL_LHS
 from .free_arange import check_lane_carries
 from .free_arange import live_graphs
-from .positional_rebind import canonical_block
+from .positional_rebind import same_axis_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -462,16 +462,6 @@ def factored_store(
         )
 
 
-def _same_layout(size: int | torch.SymInt, other: int | torch.SymInt) -> bool:
-    """Whether two dims lay their elements out over the same threads: the
-    same canonical block when either has one (two tiles with equal literal
-    block sizes have equal sizes but different threads), else equal sizes."""
-    block, other_block = canonical_block(size), canonical_block(other)
-    if block is not None or other_block is not None:
-        return block == other_block
-    return CompileEnvironment.current().known_equal(size, other)
-
-
 def _check_aligned(
     value: FactoredValue, part_shape: list[int | torch.SymInt], dim: int
 ) -> None:
@@ -487,7 +477,7 @@ def _check_aligned(
         offset < 0
         or value.dim + offset != dim
         or not all(
-            env.known_equal(size, 1) or _same_layout(size, part_shape[i + offset])
+            env.known_equal(size, 1) or same_axis_layout(size, part_shape[i + offset])
             for i, size in enumerate(value_shape)
         )
     ):
@@ -538,7 +528,7 @@ def stacked(ctx: LoweringContext, node: Node) -> StackedValue:
     for tensor in tensors[1:]:
         assert isinstance(tensor, Node)
         shape = [*tensor.meta["val"].shape]
-        if not all(starmap(_same_layout, zip(first_shape, shape, strict=True))):
+        if not all(starmap(same_axis_layout, zip(first_shape, shape, strict=True))):
             raise _unsupported(
                 f"aten.stack {node.name} of inputs of shapes {first_shape} and "
                 f"{shape} over different blocks; Metal stacks parts only of one "

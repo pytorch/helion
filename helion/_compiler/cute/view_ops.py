@@ -196,9 +196,8 @@ def _tensor_written_anywhere(cg: GenerateAST, load_node: torch.fx.Node) -> bool:
 #   bytes of a dtype that generated code holds as unsigned bytes.  What it
 #   returns goes into a tensor as it is loaded only where the kernel has
 #   computed the stack tensor's address: where the address is itself a
-#   load, the store is not the ordinary store but a lowering of its own
-#   (``_codegen_cute_store_stack_load``), which no kernel the store was
-#   added for takes.
+#   load, the store can use the pointer-table copy lowering. The masked
+#   store classifier conservatively excludes this value form.
 #
 # The kernel of the scan: one device loop that loads tensors at tiles, scans
 # one tensor once (``hl.associative_scan`` of a tensor, not of a tuple of
@@ -477,9 +476,8 @@ def _tensor_of(holder: object) -> torch.Tensor | None:
 
 def _is_stack_load_of_a_loaded_address(holder: object) -> bool:
     """Whether ``holder`` is an ``hl.load`` through a stack tensor whose
-    address is an ``hl.load`` as it is loaded: the value whose store
-    ``_codegen_cute_store_stack_load`` takes in place of the ordinary
-    store."""
+    address is an ``hl.load``. This is the form the pointer-table copy
+    lowering considers at the store."""
     if not (
         isinstance(holder, torch.fx.Node)
         and holder.op == "call_function"

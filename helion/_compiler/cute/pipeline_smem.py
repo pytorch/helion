@@ -197,11 +197,17 @@ def row_reduction_partials_take(
 
 
 def has_other_store(
-    graphs: Sequence[GraphInfo], store: torch.fx.Node, matmul: torch.fx.Node
+    graphs: Sequence[GraphInfo],
+    store: torch.fx.Node,
+    matmul: torch.fx.Node,
+    *,
+    ring_sharing: frozenset[torch.fx.Node] = frozenset(),
 ) -> bool:
     """Whether any graph stores to memory other than through ``store`` or the
     row-reduction sinks of ``matmul`` (``tcgen05.row_reduction``), which own
-    no C ring; their hand-off is the facts' ``exchange_bytes``."""
+    no C ring; their hand-off is the facts' ``exchange_bytes``.
+    ``ring_sharing``: stores that drain through ``store``'s C ring (a
+    members loop's other members, ``cute_mma._mma_member_chains``)."""
     from ...language import memory_ops
     from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
@@ -211,6 +217,7 @@ def has_other_store(
         and other.target is memory_ops.store
         and other is not store
         and other not in sinks
+        and other not in ring_sharing
         for graph in graphs
         for other in graph.graph.nodes
     )
@@ -224,15 +231,21 @@ def analyze_pipeline_smem_facts(
     capacity_bytes: int,
     allow_leading_passthrough: bool = False,
     allow_broadcasts: bool = False,
+    allow_columns: bool = False,
 ) -> Tcgen05PipelineSmemFacts | None:
     """The allocation facts of ``candidate``'s paired pipeline, or ``None``.
 
     ``allow_broadcasts`` admits broadcast epilogue operands (FP8 scale rows
     and columns, 16-bit bias rows), and with them the whole FP8 family, where
     the caller's launch charges their stages: the single-root, unfissioned
-    kernel, whose ``pre_acc_wait`` row stage the stage limit prices. A
-    materialized region's limits price no placement, so its launches keep
-    refusing them.
+    kernel, whose ``pre_acc_wait`` row stage the stage limit prices, and the
+    16-bit GEMM launches of a materialized chain, whose stage limits price
+    each launch's placement (``smem._materialized_paired_stage_limits``).
+    ``allow_columns`` also admits the 16- and 32-bit broadcast columns of a
+    16-bit epilogue, which take no shared memory: the GEMM launches of an
+    ordered chain (barrier phases, independent roots), whose region
+    schedules need these facts (the single-root kernel keeps the defaults
+    it was measured with, which these facts would deepen).
     """
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
     from .aux_tensor import stages_through_smem_ring
@@ -295,11 +308,17 @@ def analyze_pipeline_smem_facts(
     # no shared memory, plus 16- or 32-bit bias rows: ``bias[tile_n]`` (axis
     # 1) stages through shared memory under ``pre_acc_wait``, a row stage the
     # model charges, and the explicit (1, N) row (axis 0) is read in place.
-    # Broadcast columns of a 16-bit epilogue are not modeled.
+    # With ``allow_columns``, 16- or 32-bit columns too (axis 2:
+    # ``b[tile_m][:, None]``, the swap-AB linear's bias), which the colvec
+    # epilogue reads one scalar per row from global memory
+    # (``tcgen05/store_epilogue``): no shared memory either.
     axes, dtypes = (
         ((0, 1, 2), (torch.float32,))
         if fp8
-        else ((0, 1), (torch.float16, torch.bfloat16, torch.float32))
+        else (
+            (0, 1, 2) if allow_columns else (0, 1),
+            (torch.float16, torch.bfloat16, torch.float32),
+        )
     )
     for leaf in chain.auxiliary_tensor_loads:
         if leaf.broadcast_axis is None and not fp8:
@@ -335,8 +354,15 @@ def analyze_pipeline_smem_facts(
             ):
                 return None
     # A second output can introduce another store ring, even when it does not
-    # consume this MMA. Do not borrow its memory for the AB pipeline.
-    if has_other_store(graphs, store, node):
+    # consume this MMA. Do not borrow its memory for the AB pipeline. A
+    # members loop's other members store through this store's ring.
+    member_stores: set[torch.fx.Node] = set()
+    for chain_node in candidate.member_chains[1:]:
+        member_chain_stores = analyze_tcgen05_matmul_store_chains(graphs, chain_node)
+        if member_chain_stores is None or len(member_chain_stores) != 1:
+            return None
+        member_stores.add(member_chain_stores[0][0])
+    if has_other_store(graphs, store, node, ring_sharing=frozenset(member_stores)):
         return None
     output_node = store.args[0]
     if not isinstance(output_node, torch.fx.Node):
@@ -349,7 +375,11 @@ def analyze_pipeline_smem_facts(
         # or the column-major one when its rows hold the contiguous run.
         output_major = "col" if radix_layout.column_major else "row"
     elif isinstance(output, torch.Tensor):
-        output_major = _tcgen05_tma_matrix_major(output)
+        # (a swapped GEMM stages its tile through the destination's
+        # transposed view, ``CuteTcgen05StoreValue.transposed_output``)
+        output_major = _tcgen05_tma_matrix_major(
+            output.mT if candidate.operands.swapped else output
+        )
     else:
         output_major = None
     if (
@@ -493,24 +523,34 @@ def pipeline_smem_bytes(
     accumulator alone, nothing beside the AB and C rings), whose arena is
     priced as ptxas lays its allocations out
     (``tcgen05_fixed_smem_overhead_bytes``, measured from the cubins)
-    rather than with the flat reserve. ``bm=512`` is the M-paired tile: two
+    rather than with the flat reserve; callers pricing an aux row stage
+    beside it (``dense_aligned_n_plan``'s odd-width check) add that stage's
+    1024-byte-aligned footprint explicitly. ``bm=512`` is the M-paired tile: two
     256-row subtiles, each CTA staging an A ring per subtile beside the one
     B ring, its epilogue draining both subtiles through the 256-row pair's
     C ring:
 
         tcgen05_msub_smem_a = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(sA_layout.outer), alignment=128)
     """
-    # Non-power-of-two N widths are the aligned-N family's physical tiles.
-    assert bn in (64, 128, 256) or (bn % 16 == 0 and 64 < bn < 256)
+    # Non-power-of-two N widths are the aligned-N family's physical tiles;
+    # bn > 256 (512 or N-paired aligned-N 288..480) splits into two equal
+    # UMMA subtiles sharing each A stage and draining through one subtile's C
+    # ring at a time.
+    assert (
+        bn in (64, 128, 256, 512)
+        or (bn % 16 == 0 and 64 < bn < 256)
+        or (bn % 32 == 0 and 256 < bn < 512)
+    )
     assert bm in (128, 256, 512) and bk in (64, 128, 256)
     assert facts.input_dtype_bytes in (1, 2)
     assert facts.output_dtype_bytes in (2, 4)
     assert ab_stages > 0 and c_stages in (2, 4) and acc_stages in (1, 2)
     assert epi_warp_groups >= 1
     two_cta_m128 = bm == 128
+    epi_bn = bn // 2 if bn > 256 else bn
     epi_m, epi_n = tcgen05_priced_epilogue_tile(
         bm=bm,
-        bn=bn,
+        bn=epi_bn,
         output_dtype_bytes=facts.output_dtype_bytes,
         output_column_major=facts.output_column_major,
     )
@@ -597,12 +637,13 @@ def paired_pipeline_tile_modeled(
 def one_cta_pipeline_tile_modeled(
     *, bm: int, bn: int, bk: int, c_stages: int, acc_stages: int
 ) -> bool:
-    """The tiles and ring counts ``one_cta_pipeline_smem_bytes`` prices."""
+    """The tiles and ring counts ``one_cta_pipeline_smem_bytes`` prices
+    (``c_stages=0`` models direct-store schedules with no C staging ring)."""
     return (
         bm in (64, 128)
         and bn in (16, 32, 64, 128, 256)
         and bk in (32, 64, 128, 256)
-        and c_stages in (2, 4)
+        and c_stages in (0, 2, 4)
         and acc_stages in (1, 2)
     )
 
@@ -624,8 +665,11 @@ def one_cta_pipeline_smem_bytes(
     """Conservative AB + actual-width DEFAULT D + bookkeeping bound.
 
     Only post-wait SIMT auxiliary loads are admitted, so scales need no SMEM.
-    Direct stores retain the D-ring charge. The shared DEFAULT sizing helper
-    follows the same with-source convention as the device/descriptor resolver.
+    Normal callers retain the D-ring charge; passing ``c_stages=0`` omits the
+    D ring for direct-store schedules that allocate no C staging buffer
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``). The shared DEFAULT
+    sizing helper follows the same with-source convention as the
+    device/descriptor resolver.
     The model prices one- and two-byte operands (the FP8 persistent pipeline
     and the flat 16-bit launches of an ordered barrier chain run the same
     role-local CtaGroup.ONE schedule).  A staged aux load mode adds one
@@ -643,9 +687,9 @@ def one_cta_pipeline_smem_bytes(
     ) or (
         bm in (64, 128)
         and bn % 16 == 0
-        and 64 < bn < 256
+        and 32 < bn < 256
         and bk in (64, 128)
-        and c_stages in (2, 4)
+        and c_stages in (0, 2, 4)
         and acc_stages in (1, 2)
     )
     assert facts.input_dtype_bytes in (1, 2) and facts.output_dtype_bytes in (2, 4)
@@ -667,6 +711,16 @@ def one_cta_pipeline_smem_bytes(
         if aux_load_mode in TCGEN05_AUX_LOAD_MODES_STAGED
         else 0
     )
+    c_bytes = (
+        tcgen05_c_smem_bytes_per_cta(
+            epi_tile_m=c_tile_m,
+            epi_tile_n=c_tile_n,
+            dtype_bytes=facts.output_dtype_bytes,
+            c_stages=c_stages * epi_warp_groups,
+        )
+        if c_stages
+        else 0
+    )
     return (
         tcgen05_ab_smem_bytes_per_cta(
             bm=bm,
@@ -676,12 +730,7 @@ def one_cta_pipeline_smem_bytes(
             ab_stages=ab_stages,
             cluster_m=1,
         )
-        + tcgen05_c_smem_bytes_per_cta(
-            epi_tile_m=c_tile_m,
-            epi_tile_n=c_tile_n,
-            dtype_bytes=facts.output_dtype_bytes,
-            c_stages=c_stages * epi_warp_groups,
-        )
+        + c_bytes
         + aux_ring_bytes
         + tcgen05_bookkeeping_smem_bytes(ab_stages=ab_stages, acc_stages=acc_stages)
     )

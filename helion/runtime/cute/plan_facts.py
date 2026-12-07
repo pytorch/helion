@@ -323,6 +323,18 @@ def tcgen05_static_tensor_maps(
             if index is not None:
                 staged = view[1 if k_major else 0]
                 maps.append(Tcgen05StaticTensorMap("A/B", index, staged, len(view)))
+        # a members loop's own operands, one map each: its B tensors
+        # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``)
+        b_staged = rhs_view[1 if plan.get("b_k_major") else 0]
+        maps.extend(
+            Tcgen05StaticTensorMap("A/B", index, b_staged, len(rhs_view))
+            for index in cast("Sequence[int]", plan.get("rhs_member_idxs") or ())
+        )
+        a_staged = lhs_view[1 if plan.get("a_k_major", True) else 0]
+        maps.extend(
+            Tcgen05StaticTensorMap("A/B", index, a_staged, len(lhs_view))
+            for index in cast("Sequence[int]", plan.get("lhs_member_idxs") or ())
+        )
         return tuple(maps)
     if kind == "tcgen05_d_tma":
         # The view of ``emit_d_tma``: (M, N[, L]) of the MMA's orientation,
@@ -333,7 +345,9 @@ def tcgen05_static_tensor_maps(
             return ()
         nm = tcgen05_plan_orientation(plan) == "nm"
         if plan.get("rank3_mnl_tensor"):
-            view = (1, 0) if nm else (0, 1)
+            # (a swapped GEMM's map addresses the destination's transposed
+            # view too, ``d_transposed``: its M is the destination's N)
+            view = (1, 0) if nm or plan.get("d_transposed") else (0, 1)
         elif plan.get("d_hier_layout") is not None:
             # A radix store's map is the hierarchical layout of the plan,
             # which records with it what a tensor must have to hold the

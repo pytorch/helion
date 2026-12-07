@@ -384,10 +384,22 @@ def _triton_iota_expr(
         if isinstance(length, int):
             length_expr = str(next_power_of_2(length))
         expr = f"tl.arange(0, {length_expr})"
+    start_expr = "{start}"
+    step_expr = "{step}"
+    if dtype in (torch.uint32, torch.int64, torch.uint64) and (start != 0 or step != 1):
+        # tl.arange starts in int32. Type the operands explicitly so an
+        # unsigned 64-bit lane also accepts negative starts and strides.
+        # Accumulate uint32 coordinates in int64: Triton debug mode checks
+        # each narrow intermediate, even if the final coordinate fits.
+        accumulator_dtype = torch.int64 if dtype == torch.uint32 else dtype
+        arithmetic_type = triton_type(accumulator_dtype)
+        expr = f"({expr}).to({arithmetic_type})"
+        start_expr = f"tl.cast({{start}}, {arithmetic_type})"
+        step_expr = f"tl.cast({{step}}, {arithmetic_type})"
     if step != 1:
-        expr = f"{{step}} * {expr}"
+        expr = f"{step_expr} * {expr}"
     if start != 0:
-        expr = f"{{start}} + {expr}"
+        expr = f"{start_expr} + {expr}"
     if reused_coordinate or dtype != torch.int32:
         expr = f"({expr}).to({triton_type(dtype)})"
     return expr_from_string(

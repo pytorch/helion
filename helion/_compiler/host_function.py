@@ -22,6 +22,7 @@ from torch.utils._sympy.reference import PythonReferenceAnalysis
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import symbol_is_type
 
+from .. import exc
 from . import ast_extension
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
@@ -311,6 +312,10 @@ class HostFunction:
         self.location = location
         self.compiler_state: CompilerState = CompilerState()
         self._device_ir: DeviceIR | None = None
+        self.unresolved_storage_name: str | None = None
+        self.device_host_bindings: dict[ast.Name, bool] = {}
+        self.stable_alias_sources: set[str] = set()
+        self.stable_alias_loop_blocks: set[int] = set()
         self.local_types: dict[str, TypeInfo] | None = None
         # Whether Backend.customize_ast rewrote the kernel body.
         self.backend_rewrote_ast = False
@@ -383,6 +388,24 @@ class HostFunction:
     @property
     def tensor_to_origin(self) -> dict[torch.Tensor, Origin]:
         return self.compiler_state.tensor_to_origin
+
+    def tensor_argument_origin(self, tensor: torch.Tensor) -> Origin:
+        """Find the host expression that supplies a device tensor argument."""
+        if tensor not in self.tensor_to_origin:
+            storages = self.compiler_state.ssa_storages(tensor)
+            if any(
+                source.untyped_storage() in storages and origin.is_host()
+                for source, origin in self.tensor_to_origin.items()
+            ):
+                if self.unresolved_storage_name is not None:
+                    raise exc.TypeInferenceError(
+                        f"A device-local tensor name may expose its copied layout: {self.unresolved_storage_name}"
+                    )
+                raise exc.TypeInferenceError(
+                    "A device-local memory operand needs a proven host tensor reference. "
+                    "Use the host tensor directly or index it explicitly."
+                )
+        return self.tensor_to_origin[tensor]
 
     @property
     def global_imports(self) -> dict[str, GlobalImport]:

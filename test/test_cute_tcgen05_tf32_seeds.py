@@ -232,12 +232,15 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
         with _gb300():
             self.assertEqual(seeds.seed_block_k(bound.config_spec.tcgen05, 128), 128)
         self.assertEqual(_bk_choices(bound)[0], 128)
-        # The CLC 2x2 seeds keep the 128-deep ring (no deep CLC 2x2 twin).
+        # The 256-row CLC 2x2 seeds keep the 128-deep ring (no deep 256x256
+        # CLC 2x2 twin; the M-paired 512x256 tile adds a bk=64 CLC fallback
+        # seed of its own).
         self.assertFalse(
             [
                 seed
                 for seed in _pair_seeds(bound)
-                if seed["tcgen05_cluster_n"] == 2
+                if seed["block_sizes"][0] == 256
+                and seed["tcgen05_cluster_n"] == 2
                 and seed["tcgen05_persistence_model"] == "clc_persistent"
                 and seed["block_sizes"][2] != 128
             ]

@@ -1479,3 +1479,107 @@ for synthetic_lane_2 in cutlass.range_constexpr(16):
     body = ast.parse(source).body
     assert _split_chunked_lanes(body) == {}
     assert ast.unparse(body[0]) == ast.unparse(ast.parse(source).body[0])
+
+
+def test_mixed_layout_pure_load_loop_vectorizes_contiguous_input() -> None:
+    """In a pure-load loop (no stores or appends), a non-contiguous read-only
+    load stays scalar inside the fast arm while a contiguous load in the same
+    loop still vectorizes, while divided copies still take priority over
+    partial vectorization and impure pointer calls decline the whole loop."""
+    source = """
+def kernel(src, other):
+    for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32(128), cutlass.Int32(32)):
+        for lane_1 in range(4):
+            lane_base_1 = tile_offset_1 + cutlass.Int32(lane_1) * 4
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                indices_1 = lane_base_1 + cutlass.Int32(vec_lane_1)
+                a = (src.iterator + cutlass.Int32(indices_1) * cutlass.Int32(src.layout.stride[0])).load()
+                b = (other.iterator + cutlass.Int32(indices_1) * cutlass.Int32(other.layout.stride[0])).load()
+                acc = acc + a * b
+"""
+    tree = ast.parse(source)
+    fn = tree.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    rewriter = _Vectorizer(
+        fn.body,
+        strides={("src", 0): 1, ("other", 0): 58},
+        alignments={"src": 16, "other": 4},
+        dtypes={"src": "cutlass.Float32", "other": "cutlass.Float32"},
+        disjoint={frozenset(("src", "other"))},
+        constexpr={},
+    )
+    fn.body = rewriter.body(fn.body)
+    assert rewriter.changed == 1
+    out = ast.unparse(tree)
+    assert out.count("cute.arch.load(src.iterator") == 1
+    assert "cute.arch.load(other.iterator" not in out
+    assert "(other.iterator +" in out and ".load()" in out
+
+    # An impure call inline inside a declining load's pointer (directly or in a
+    # nested make_ptr dtype arg) must decline the entire loop rather than
+    # hoisting a packet of src ahead of the call.
+    for bad_offset in (
+        "cutlass.Int32(opaque(vec_lane_1))",
+        "(cute.make_ptr(opaque(), cutlass.Int64(0), cute.AddressSpace.gmem) + vec_lane_1).toint()",
+    ):
+        impure = f"""
+def kernel(src, other):
+    for vec_lane_1 in cutlass.range_constexpr(4):
+        b = (other.iterator + {bad_offset}).load()
+        a = (src.iterator + cutlass.Int32(vec_lane_1) * cutlass.Int32(src.layout.stride[0])).load()
+        acc = acc + a * b
+"""
+        impure_tree = ast.parse(impure)
+        impure_fn = impure_tree.body[0]
+        assert isinstance(impure_fn, ast.FunctionDef)
+        impure_rw = _Vectorizer(
+            impure_fn.body,
+            strides={("src", 0): 1, ("other", 0): 1},
+            alignments={"src": 16, "other": 16},
+            dtypes={"src": "cutlass.Float32", "other": "cutlass.Float32"},
+            disjoint={frozenset(("src", "other"))},
+            constexpr={},
+        )
+        impure_rw.body(impure_fn.body)
+        assert impure_rw.changed == 0
+
+    # Strict divided-copy vectorization takes priority over partial pure-load
+    # fallback so an operand whose % unpacks via divided still vectorizes too.
+    mod_src = """
+def kernel(src, other):
+    for lane_1 in range(4):
+        lane_base_1 = cutlass.Int32(lane_1) * 4
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            indices_1 = lane_base_1 + cutlass.Int32(vec_lane_1)
+            a = (src.iterator + cutlass.Int32(indices_1) * cutlass.Int32(src.layout.stride[0])).load()
+            b = (other.iterator + cutlass.Int32(_cute_python_mod(cutlass.Int32(indices_1), cutlass.Int32(32))) * cutlass.Int32(other.layout.stride[0])).load()
+            acc = acc + a * b
+"""
+    mod_tree = ast.parse(mod_src)
+    mod_fn = mod_tree.body[0]
+    assert isinstance(mod_fn, ast.FunctionDef)
+    # Build a matching divided copy where _cute_python_mod(indices_1, 32) is
+    # rewritten to _cute_python_mod(lane_base_1, 32) + vec_lane_1.
+    inner_loop = mod_fn.body[0].body[1]
+    assert isinstance(inner_loop, ast.For)
+    divided_loop = ast.parse(
+        ast.unparse(inner_loop).replace(
+            "_cute_python_mod(cutlass.Int32(indices_1), cutlass.Int32(32))",
+            "_cute_python_mod(cutlass.Int32(lane_base_1), cutlass.Int32(32)) + cutlass.Int32(vec_lane_1)",
+        )
+    ).body[0]
+    assert isinstance(divided_loop, ast.For)
+    mod_rw = _Vectorizer(
+        mod_fn.body,
+        strides={("src", 0): 1, ("other", 0): 1},
+        alignments={"src": 16, "other": 16},
+        dtypes={"src": "cutlass.Float32", "other": "cutlass.Float32"},
+        disjoint={frozenset(("src", "other"))},
+        constexpr={},
+        divided={id(inner_loop): divided_loop},
+    )
+    mod_fn.body = mod_rw.body(mod_fn.body)
+    assert mod_rw.changed == 1
+    mod_out = ast.unparse(mod_tree)
+    assert "cute.arch.load(src.iterator" in mod_out
+    assert "cute.arch.load(other.iterator" in mod_out

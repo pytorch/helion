@@ -308,6 +308,17 @@ def post_kernel_metadata_statements(
                 f"{fn.name}._helion_cute_index_reach = {(reach, tensors)!r}"
             )
         )
+    if fn.cute_state.tcgen05.compiled_dtypes:
+        launcher_arg_positions = _launcher_arg_positions(cg)
+        resolved_dtypes = {
+            launcher_arg_positions[name]: dtype
+            for name, dtype in fn.cute_state.tcgen05.compiled_dtypes.items()
+        }
+        statements.append(
+            statement_from_string(
+                f"{fn.name}._helion_cute_compiled_dtypes = {resolved_dtypes!r}"
+            )
+        )
     if fn.cute_state.tcgen05.cluster_shape is not None:
         statements.append(
             statement_from_string(
@@ -346,10 +357,8 @@ def _capture_pdl_wrapper_parameter_sizes(
     return (128,) * (len(params) - 1) + (4,)
 
 
-def _resolve_plan_arg_positions(
-    cg: GenerateAST, host: HostFunction, plans: list[dict[str, object]]
-) -> list[dict[str, object]]:
-    launcher_arg_positions = {
+def _launcher_arg_positions(cg: GenerateAST) -> dict[str, int]:
+    return {
         arg.name: idx
         for idx, arg in enumerate(
             [
@@ -359,6 +368,12 @@ def _resolve_plan_arg_positions(
             ]
         )
     }
+
+
+def _resolve_plan_arg_positions(
+    cg: GenerateAST, host: HostFunction, plans: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    launcher_arg_positions = _launcher_arg_positions(cg)
     host_arg_positions = {arg.arg: idx for idx, arg in enumerate(host.args.args)}
     resolved_plans: list[dict[str, object]] = []
     for plan in plans:
@@ -388,6 +403,14 @@ def _resolve_plan_arg_positions(
                     arg_name in host_arg_positions
                 ):
                     resolved[key[:-5] + "_bind_idx"] = host_arg_positions[arg_name]
+        # A members loop's B tensors, or its A tensors under one B
+        # (``cute_mma._mma_member_chains``).
+        for side in ("rhs", "lhs"):
+            member_names = resolved.pop(f"{side}_member_names", None)
+            if isinstance(member_names, list):
+                resolved[f"{side}_member_idxs"] = [
+                    launcher_arg_positions[str(name)] for name in member_names
+                ]
         # The cute_mma_dag alias guard names every tensor argument of its
         # program (the names stay for the launcher's error message).
         tensor_names = resolved.get("tensor_names")

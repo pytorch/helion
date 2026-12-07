@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -13,7 +14,9 @@ import torch
 from .._compiler.cute.dense_aligned_n import dense_aligned_n_defaults
 from . import cpu_render_target
 from . import default_cute_mma_support
+from . import patch_cute_mma_support
 from . import patch_target_facts
+from .cute_population_contracts import _cpu_target
 import helion
 from helion._compiler import compile_environment
 from helion._compiler.cute import target_facts
@@ -23,6 +26,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from helion.autotuner.config_generation import ConfigGeneration
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
 
@@ -352,6 +356,18 @@ def plain_mm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         out[rows, cols] = acc.to(out.dtype)
 
 
+# torch's default reduced-precision flags (True, True), through helion.inductor:
+# the K-split cluster's exchange may carry 16-bit partials
+# (``tcgen05_split_k_exchange``).
+plain_mm_into_output = helion.kernel(
+    plain_mm_into.fn,
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    split_k_reduction="output",
+)
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def bias_mm_into(
     a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
@@ -489,11 +505,11 @@ def bf16_mm_args(
 
 
 def clc_fringe_config(**changes: object) -> helion.Config:
-    """The CLC 256x256 CTA pair (a scheduler warp publishing each work tile to
-    both CTAs' mailboxes), the CuTe default of a bf16 GEMM whose N is
-    narrower than the tile (``plain_mm_into`` over 131072x144x288): every tile
-    is a fringe tile, stored by the epilogue warps through the predicated SIMT
-    store, which no named barrier keeps in step."""
+    """The CLC 256x256 CTA pair (hardware multicast CLC delivering responses
+    directly to both CTAs' local response slots), the CuTe default of a bf16
+    GEMM whose N is narrower than the tile (``plain_mm_into`` over
+    131072x144x288): every tile is a fringe tile, stored by the epilogue warps
+    through the predicated SIMT store, which no named barrier keeps in step."""
     return helion.Config.from_dict(
         {
             "block_sizes": [256, 256, 64],
@@ -802,3 +818,75 @@ def sole_block_scaled_plan(source: str) -> dict[str, object]:
     (plan,) = plans
     assert plan["kind"] == "block_scaled_mma"
     return plan
+
+
+@contextmanager
+def sm100_target() -> Generator[None, None, None]:
+    """A 148-SM B200 without CUDA work (tcgen05 on for 16-bit and fp8)."""
+    with ExitStack() as stack:
+        stack.enter_context(_cpu_target())
+        stack.enter_context(patch_cute_mma_support(default_cute_mma_support()))
+        stack.enter_context(
+            patch.object(
+                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
+            )
+        )
+        stack.enter_context(
+            patch(
+                "helion._hardware.get_hardware_info",
+                return_value=HardwareInfo(
+                    device_kind="cuda",
+                    hardware_name="NVIDIA B200",
+                    runtime_version="13.0",
+                    compute_capability="sm100",
+                ),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=148,
+            )
+        )
+        yield
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def split_k_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def split_k_gemm_fp8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(a[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def bind_split_k_gemm(
+    m: int, n: int, k: int, dtype: torch.dtype = torch.bfloat16
+) -> BoundKernel[torch.Tensor]:
+    a = torch.empty(m, k, dtype=dtype)
+    if dtype is torch.float8_e4m3fn:
+        # fp8 tcgen05 operands are K-major on both sides.
+        b = torch.empty(n, k, dtype=dtype).T
+        return split_k_gemm_fp8.bind((a, b))
+    return split_k_gemm.bind((a, torch.empty(k, n, dtype=dtype)))
+
+
+def sample_search_configs(gen: ConfigGeneration, count: int) -> list[dict[str, object]]:
+    return [dict(gen.unflatten(gen.random_flat()).config) for _ in range(count)]

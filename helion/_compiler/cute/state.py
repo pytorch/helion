@@ -359,7 +359,9 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
     (``DeviceFunction.codegen_function_call``).  A split on the CtaGroup.TWO
     4-CTA cluster (``tcgen05_cluster_split_k``) keeps one program id per
     output tile: its splits are the cluster's CTA pairs, which the persistent
-    scheduler places.
+    scheduler places.  So does a split on a persistent pid type: its splits
+    are units of the persistent scheduler (``CuteTcgen05MatmulPlan.
+    persistent_split_k``).
     """
     state = new_unseeded_device_state()
     split_k = config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
@@ -367,6 +369,7 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
         isinstance(split_k, int)
         and split_k > 1
         and tcgen05_cluster_split_k(config) == 1
+        and config.get("pid_type", "flat") == "flat"
     ):
         state.tcgen05.program_id_divisor = split_k
         state.lanes.launch_grid_multiplier = split_k
@@ -391,6 +394,9 @@ class CuteTcgen05State:
     # A same-graph fanout shares one accumulator pipeline transaction.
     # The first store waits; the final store releases/advances only after
     # every output has read TMEM. Each TMA store gets separate descriptors.
+    # A members loop's stores share one C ring (the first member store's
+    # ``(sD layout, sD)``), keyed like ``emitted_store_nodes``.
+    member_c_rings: dict[int, tuple[str, str]] = dataclasses.field(default_factory=dict)
     emitted_store_nodes: dict[int, set[Node | None]] = dataclasses.field(
         default_factory=dict
     )
@@ -401,6 +407,12 @@ class CuteTcgen05State:
     # path uses this to recognize fused epilogue chains that must use the
     # tcgen05 store splice instead of falling through to SIMT store codegen.
     matmul_fx_nodes: set[Node] = dataclasses.field(default_factory=set)
+    # A members loop's first chain -> its pipeline's result variable, which
+    # the later chains' store values alias (``cute_mma._mma_member_chains``).
+    member_owner_results: dict[Node, str] = dataclasses.field(default_factory=dict)
+    # A member-major members loop's member index: the pid variable of the
+    # persistent scheduler's leading axis (``CuteBackend.leading_virtual_pid_axis``).
+    member_index_var: str | None = None
     # Pointwise ops on a tcgen05 epilogue chain whose block-id re-binding
     # check waits for the store's epilogue classifier
     # (``cute_reshape.check_pointwise_rebound_block_ids``).
@@ -470,6 +482,17 @@ class CuteTcgen05State:
     # (``program_id``) syncs on it before every CLC query only then, so a
     # producer path without the credit never leaves the scheduler waiting.
     clc_throttle_barrier: str | None = None
+    # Direct Tile-0 hardware multicast CLC fast path (``PipelineClcFetchAsync``
+    # + ``issue_clc_query(..., multicast=True)``): consumer roles start Tile 0
+    # directly from ``block_idx()`` and decode Tile 1+ from their local
+    # multicast CLC response slots with ``elect_one()`` warp-leader release.
+    clc_direct_multicast: bool = False
+    # Under ``clc_direct_multicast`` with ``cute_pdl=True`` and default
+    # ``cute_pdl_release="auto"``, the TMA-load role releases dependents once
+    # right after its ``while`` loop exits (once CLC cancellation has drained
+    # the launch queue), instead of at entry where the dependent grid races
+    # ``try_cancel``.
+    pdl_clc_after_tma_release: bool = False
     # The materialized-operand dependency wait was emitted inside the
     # initial AB prefetch (independent operand first); the role-local
     # prelude must not wait again ahead of those loads.
@@ -516,6 +539,10 @@ class CuteTcgen05State:
     # preferred body's (the A/B TMA atoms built without the multicast across
     # the cluster's N lanes): preferred name -> fallback name.
     fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Device tensor name -> Cutlass dtype string for direct-store kernels that
+    # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
+    # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
+    compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``
@@ -840,6 +867,7 @@ class CuteLaneState:
     owned_root_block_dims: tuple[int, int, int] | None = None
     # A folded fragment producer shares the ordinary persistent launch.
     gathered_phase_threads: int | None = None
+    gathered_phase_smem_bytes: int = 0
     # The fused body may run one CTA per (grid index, lane): the launch
     # grid is the PID strategy's grid times this factor (``tcgen05_split_k``
     # sets it to the split as well).

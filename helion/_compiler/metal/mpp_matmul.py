@@ -71,6 +71,7 @@ its operands' dims by block (``positional_rebind``).
 from __future__ import annotations
 
 import ast
+import contextvars
 import copy
 import dataclasses
 import itertools
@@ -96,6 +97,7 @@ from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.memory_ops import load
 from ...language.memory_ops import store
+from ...language.tile_ops import tile_begin
 from ...language.tile_ops import tile_index
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
@@ -221,6 +223,11 @@ SLOT_TYPE_GLOBAL_PREFIX = "_METAL_SLOT_TYPE_"
 #: ``metal_jit``'s refusal of a call where one shares its storage with a
 #: tensor the kernel writes.
 INVARIANT_VIEWS_GLOBAL = "_METAL_INVARIANT_VIEWS"
+#: The generated module global naming the tensors the plan staged because
+#: their matrix dims' strides are run-time values, each to those dims
+#: (``MppPlan.runtime_strides``), for the refusals that staging causes
+#: (:func:`stride_hint`).
+RUNTIME_STRIDES_GLOBAL = "_METAL_MPP_RUNTIME_STRIDES"
 #: A fragment operand built before its loop (``fragment_mma``'s
 #: ``codegen_fragment_hoist``): its marker and the loop that builds it.
 FRAG_HOIST = f"{MARKER_PREFIX}frag_hoist"
@@ -379,7 +386,47 @@ def _mpp_round(value: torch.Tensor) -> torch.Tensor:
 
 
 class _NotAView(Exception):
-    """An operand that is not a device view; staging takes it."""
+    """An operand that is not a device view; staging takes it.  ``strides``,
+    when the reason is run-time strides on its matrix dims: the tensor's name
+    and those dims (:func:`stride_hint`)."""
+
+    def __init__(
+        self, message: str, strides: tuple[str, tuple[int, ...]] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.strides = strides
+
+
+#: While :func:`plan_mpp_matmuls` runs the kept plan's ``_plan_matmuls``
+#: (not ``_takes_dots``'s trial plans): the operands it stages because their
+#: matrix dims' strides are run-time values (:func:`_view`), each tensor's host
+#: expression to those dims, which the plan keeps (``MppPlan.runtime_strides``).
+_RUNTIME_STRIDE_OPERANDS: contextvars.ContextVar[dict[str, tuple[int, ...]] | None] = (
+    contextvars.ContextVar("_RUNTIME_STRIDE_OPERANDS", default=None)
+)
+
+
+def stride_hint(runtime_strides: Mapping[str, tuple[int, ...]] | None) -> str:
+    """For a refusal that staging may cause: the operands the plan staged
+    because their strides are run-time values (``runtime_strides``, the
+    plan's ``RUNTIME_STRIDES_GLOBAL``, keyed by their host expressions) and
+    the ``hl.specialize`` calls that make those strides compile-time facts,
+    which MPP needs to read an operand as a device view instead of staging
+    it.  Empty when there are none."""
+    if not runtime_strides:
+        return ""
+    calls = ", ".join(
+        f"hl.specialize({name}.stride({d}))"
+        for name, dims in sorted(runtime_strides.items())
+        for d in dims
+    )
+    one = len(runtime_strides) == 1
+    return (
+        f"; {', '.join(sorted(runtime_strides))} {'is' if one else 'are'} staged "
+        f"because {'its' if one else 'their'} matrix dims' strides are run-time "
+        f"values: {calls} make them compile-time facts, which MPP needs to read "
+        f"{'it as a device view' if one else 'them as device views'}"
+    )
 
 
 def run_operand(call: ast.Call, side: int) -> list[ast.expr]:
@@ -424,7 +471,8 @@ class Dim:
     #: A widened ``hl.arange`` (``factored_dims.widened_iota``): the dim has
     #: length ``factor * block`` from ``factor * tile_begin(block)``.
     factor: int = 1
-    #: A ``:`` slice: origin 0, extent the size.
+    #: Origin 0, extent the size: a ``:`` slice, or a 4-bit view's whole K
+    #: step (:func:`_nibble_view`).
     full: bool = False
 
 
@@ -446,7 +494,8 @@ class View:
     #: or ``uint4b_format`` (unsigned) element type, read from the bytes of
     #: ``tensor``, two elements to a byte along its unit-stride dim, the low
     #: nibble first.  ``positions`` name the byte tensor's dims; ``strides``
-    #: count elements (a byte stride of ``s`` across the bytes is ``2 s``).
+    #: count elements (a byte stride of ``s`` across the bytes is ``2 s``),
+    #: as the outer dims' strides do at codegen (``view_args``).
     nibbles: str | None = None
 
 
@@ -672,6 +721,12 @@ class MppPlan:
     #: Each op's (M, N) when either is over ``MAX_OP_TILE``'s, checked against
     #: the launch's SIMD groups (``check_mpp_launch``).
     wide: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    #: The tensors staged because their matrix dims' strides are run-time
+    #: values, each to those dims (:func:`plan_mpp_matmuls`), which codegen
+    #: publishes as ``RUNTIME_STRIDES_GLOBAL``.
+    runtime_strides: dict[str, tuple[int, ...]] = dataclasses.field(
+        default_factory=dict
+    )
     #: The lowering of every group when the config asks for fragments.
     fragment: FragmentLowering | None = None
     #: The lowering of computed operands in registers (``mpp_registers``),
@@ -1107,7 +1162,20 @@ def _view(
     env = CompileEnvironment.current()
     known = [env.known_stride(tensor, p) for p in positions]
     if None in known:
-        raise _NotAView("an MPP view whose matrix dims have run-time strides")
+        # A hint only for a host tensor whose traced layout has the unit
+        # stride a view needs: fixing its strides is then what stands between
+        # it and a device view (stride_hint).
+        # The hints, which record no guard (a symbolic stride == 1 would).
+        traced = [env.size_hint(tensor.stride(p)) for p in positions]
+        hint = None
+        if host.target is _tracing_ops._host_tensor and 1 in traced:
+            strided = tuple(
+                p for p, s in zip(positions, known, strict=True) if s is None
+            )
+            hint = (cast("str", host.args[0]), strided)
+        raise _NotAView(
+            "an MPP view whose matrix dims have run-time strides", strides=hint
+        )
     strides = cast("list[int]", known)
     if 1 not in strides:
         raise _NotAView("an MPP view without a unit stride")
@@ -1221,7 +1289,7 @@ def _operand(
     (:func:`_nibble_view`)."""
     try:
         view = _view(node, dims, batch, graphs)
-    except _NotAView:
+    except _NotAView as not_a_view:
         val = node.meta["val"]
         assert isinstance(val, torch.Tensor)
         if nibbles and batch is None and left is not None:
@@ -1239,6 +1307,10 @@ def _operand(
         positional_rebind.check_positional_merges(
             _producers(node, graphs), _STAGE_REBIND
         )
+        seen = _RUNTIME_STRIDE_OPERANDS.get()
+        if not_a_view.strides is not None and seen is not None:
+            name, strided = not_a_view.strides
+            seen[name] = tuple(sorted({*seen.get(name, ()), *strided}))
         return _Operand(val.dtype, widened=widened, invariant=invariant)
     return _Operand(view.tensor.dtype, view)
 
@@ -1374,7 +1446,13 @@ def _nibble_view(
     ``((c ^ 8) - 8)`` (``int4b_format``), where ``byte`` loads element ``k
     // 2`` of a uint8 or int8 tensor dim of unit stride, ``w[n, k.index //
     2]`` (optionally through an integer ``.to``), with no mask, ``k`` the K
-    tile's index, and the shift broadcast along K.  MPP pairs an int8 left
+    tile's index, and the shift broadcast along K.  A 3-D tensor holds the
+    bytes one K step at a time, ``w[s, n, b]`` for step ``s`` (a K-step-major
+    layout, each step's rows contiguous): its leading dim takes a uniform
+    index, ``w[s, n, (k.index - k.begin) // 2]``, and each K tile is one
+    whole step (a fixed ``block_size`` of the step's codes, over a loop of
+    whole steps), its codes read from the step's start; the step index
+    moves the view's base (an outer dim).  MPP pairs an int8 left
     operand with signed codes only and a 16-bit float with either; it reads
     the bytes itself, two codes to a byte with the even k in the low nibble,
     as the expression unpacks them, so the codes need no unpacking or
@@ -1450,12 +1528,17 @@ def _nibble_view(
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.dtype not in (torch.uint8, torch.int8)
-        or tensor.ndim != 2
-        or len(index) != 2
+        or tensor.ndim not in (2, 3)
+        or len(index) != tensor.ndim
         or not _parity_shift(_node(shifted.args[1]), k_block, k_axis, graphs)
     ):
         return None
-    k_pos, n_pos = k_axis, 1 - k_axis
+    # A 3-D tensor's leading dim is the K step, the same for every thread.
+    steps = tensor.ndim == 3
+    if steps and not _scalar_index(index[0], graphs):
+        return None
+    lead = int(steps)
+    k_pos, n_pos = lead + k_axis, lead + 1 - k_axis
     half = index[k_pos]
     if not isinstance(half, Node):
         return None
@@ -1464,11 +1547,15 @@ def _nibble_view(
         half.target is torch.ops.aten.div.Tensor_mode
         and half.kwargs.get("rounding_mode") == "floor"
         and half.args[1] == 2
-        and _is_tile_index(half.args[0], k_block, graphs)
+        and (
+            _local_tile_index(half.args[0], k_block, graphs)
+            if steps
+            else _is_tile_index(half.args[0], k_block, graphs)
+        )
     ):
         return None
     try:
-        n_dim = _view_dim(index[n_pos], byte.meta["val"].size(n_pos), graphs)
+        n_dim = _view_dim(index[n_pos], byte.meta["val"].size(n_pos - lead), graphs)
     except _NotAView:
         return None
     if n_dim.block_id != n_block or n_dim.factor != 1:
@@ -1497,13 +1584,47 @@ def _nibble_view(
         or not _even_begin(byte, k_block, graphs)
     ):
         return None
+    k_dim, outer = Dim(k_block), ()
+    if steps:
+        # The tile's local codes are [0, tile) of its step, which the view
+        # reads whole: so the tile is the step, a fixed ``block_size``, and
+        # every tile of the loop is whole.
+        tile = _static_tile(k_block)
+        extent = static_extent(env.block_sizes[k_block].size)
+        if tile is None or tile != 2 * k_size or extent is None or extent % tile:
+            return None
+        step = index[0]
+        assert isinstance(step, (Node, int))
+        k_dim, outer = Dim(k_block, full=True), ((0, step),)
     return View(
         tensor,
-        (Dim(k_block), n_dim),
+        (k_dim, n_dim),
         (k_pos, n_pos),
         (1, 2 * n_stride),
-        (),
+        outer,
         nibbles=fmt,
+    )
+
+
+def _local_tile_index(node: object, block: int, graphs: Graphs) -> bool:
+    """Whether ``node`` is a tile's index from its own start, ``tile.index -
+    tile.begin``, of the tile over ``block``."""
+    if not isinstance(node, Node):
+        return False
+    node = graphs.origin(node)
+    if (
+        node.target is not torch.ops.aten.sub.Tensor
+        or node.kwargs.get("alpha", 1) != 1
+        or not _is_tile_index(node.args[0], block, graphs)
+    ):
+        return False
+    begin = node.args[1]
+    if not isinstance(begin, Node):
+        return False
+    begin = graphs.origin(begin)
+    return (
+        begin.target is tile_begin
+        and block_id_of(_node(begin.args[0]).meta["val"]) == block
     )
 
 
@@ -1655,7 +1776,9 @@ def plan_mpp_matmuls(
     seed that is not a constant fill reaches the K loop through a
     ``_mpp_coop`` node, which stages it into the cooperative tensor.
 
-    Only the graphs the kernel runs (``live_graphs``) are scanned.
+    Only the graphs the kernel runs (``live_graphs``) are scanned.  The plan
+    keeps the operands it staged because their strides are run-time values
+    (``runtime_strides``).
     """
     from .backend import scalar_contraction_blocks
 
@@ -1674,16 +1797,24 @@ def plan_mpp_matmuls(
         and all(_dot_admissible(m, dot_ks) for m in dots)
         and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k)
     )
-    return _plan_matmuls(
-        graphs,
-        take_dots,
-        fragment,
-        widen_k,
-        registers,
-        invariant_views,
-        nibble_k,
-        lines,
-    )
+    # Only the kept plan's operands: _takes_dots's trial plans record none.
+    runtime_strides: dict[str, tuple[int, ...]] = {}
+    token = _RUNTIME_STRIDE_OPERANDS.set(runtime_strides)
+    try:
+        plan = _plan_matmuls(
+            graphs,
+            take_dots,
+            fragment,
+            widen_k,
+            registers,
+            invariant_views,
+            nibble_k,
+            lines,
+        )
+    finally:
+        _RUNTIME_STRIDE_OPERANDS.reset(token)
+    plan.runtime_strides = runtime_strides
+    return plan
 
 
 def has_matmuls(graphs: list[GraphInfo]) -> bool:
@@ -5240,8 +5371,15 @@ def view_args(
         return size, str(size) if size is not None else fn.literal_expr(t.size(i))
 
     def stride_text(i: int) -> str:
-        # Read at run time unless the kernel fixes it.
-        return fn.tensor_stride(t, i).name
+        # Read at run time unless the kernel fixes it.  A 4-bit view counts
+        # its offsets in elements, two to a byte (``View.nibbles``): a fixed
+        # stride doubles here, as an MSL product of two ``int`` literals
+        # could overflow, and a run-time one, bound as ``long``, at run time.
+        stride = fn.tensor_stride(t, i).name
+        if view.nibbles is None:
+            return stride
+        known = CompileEnvironment.current().known_stride(t, i)
+        return repr(2 * known) if known is not None else f"2 * {stride}"
 
     parts = [fn.tensor_arg(t).name]
     anchors: list[tuple[int, str | None]] = []
@@ -6265,13 +6403,15 @@ def elementize(
     tg_size: Sequence[int] | None,
     fragment: FragmentLowering,
     registers: RegisterLowering,
+    runtime_strides: Mapping[str, tuple[int, ...]] | None = None,
 ) -> list[ast.stmt]:
     """Move each store of a cooperative value into a loop over the
     cooperative tensor's elements; ``tensor_dtypes`` are the kernel's tensor
     parameters' dtypes, ``tg_buffers`` its threadgroup buffer names and
     ``tg_size`` its threadgroup's threads per axis.  ``fragment`` lowers
     fragment groups' ops, and ``registers`` ops that take operands in
-    registers.
+    registers.  ``runtime_strides`` (``RUNTIME_STRIDES_GLOBAL``) feeds a
+    refusal's :func:`stride_hint`.
 
     The loop binds the Scalar layout's thread of each element and re-runs the
     recomputed statements the store reads, in body order.  A collective's
@@ -6792,7 +6932,12 @@ def elementize(
     result = _pipeline_loads(
         _stage_early(
             _run_lane_loops_once(
-                process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
+                process(body, []),
+                set(alias),
+                tensor_dtypes,
+                tg_buffers,
+                tg_size,
+                runtime_strides,
             )
         ),
         tg_buffers,
@@ -8133,8 +8278,18 @@ MAX_LOADS_FIRST_LANES = 32
 #: (``_Replicas._deal``'s ``run``): a vector load's width
 #: (``lane_vectors``), and the most whose loads fit the 32-byte budget on the
 #: 4-bit attention kernels' K and V tiles (one int32 word and two half
-#: scales a lane).
+#: scales a lane).  Only a lane of several loads runs so
+#: (:func:`_lane_loads`): a lane's one load has no other to issue beside,
+#: and its round robin's threads load adjacent elements.  Measured on M5
+#: Max against round robin: runs 1-4% slower on the BF16 attention
+#: kernels' q tiles (one bfloat a lane), 0-1.5% faster on the fp16
+#: attention picks' (one half a lane).
 _RUN_LANES = 4
+
+
+def _lane_loads(loop: ast.For) -> int:
+    """The ``tl.load`` calls written in a staging lane loop's body."""
+    return sum(1 for s in loop.body for node in ast.walk(s) if tl_load(node))
 
 
 def _loads_first_plan(
@@ -8195,7 +8350,7 @@ def _loads_first_plan(
         if not budget.take(dtype):
             return None
         moved[i] = dtype
-    loads = sum(1 for s in body for node in ast.walk(s) if tl_load(node))
+    loads = _lane_loads(loop)
     if not moved or len(moved) < loads:
         return None
     return moved, slice_
@@ -8875,6 +9030,7 @@ def _run_lane_loops_once(
     tensor_dtypes: Mapping[str, torch.dtype],
     tg_buffers: frozenset[str],
     tg_size: Sequence[int] | None,
+    runtime_strides: Mapping[str, tuple[int, ...]] | None = None,
 ) -> list[ast.stmt]:
     """Splice in the body of each lane loop that holds a cooperative
     statement: the op reads its whole tile from memory, so the loop's lanes
@@ -8918,12 +9074,13 @@ def _run_lane_loops_once(
         blocks alone, its loads still wait behind its staging writes, at
         addresses a block apart across the SIMD group (0.92-0.95x round
         robin).  Where a whole block is turned down (its lane arrays would
-        pass their budget, or it has more lanes than loads-first takes), it
-        is tried in runs of :data:`_RUN_LANES` lanes, whose loads go first a
+        pass their budget, or it has more lanes than loads-first takes), a
+        loop whose lanes each issue several loads (:func:`_lane_loads`) is
+        tried in runs of :data:`_RUN_LANES` lanes, whose loads go first a
         run at a time; else the lanes are dealt round robin.  Runs that end
         up where ``_loads_first_all`` can't rewrite them are dealt round robin
         there."""
-        for run in (None, _RUN_LANES):
+        for run in (None, _RUN_LANES) if _lane_loads(loop) > 1 else (None,):
             before = set(replicas.blocked)
             names = set(replicas.seen)
             dealt = replicas.spread_nest(loop, run=run)
@@ -9004,6 +9161,7 @@ def _run_lane_loops_once(
                             raise metal_unsupported(
                                 f"a lane loop around an MPP op would run {n} copies "
                                 f"of its Scalar work per thread (max {MAX_LANE_COPIES})"
+                                + stride_hint(runtime_strides)
                             )
                         jam = _jam_lane_loop(s, coop)
                         body = jam.jam()

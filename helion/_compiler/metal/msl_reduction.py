@@ -21,8 +21,9 @@ rather than assuming that SIMD lane order is index order.
 The one primitive it does *not* reuse is ``c10::metal::threadgroup_*``: that
 helper re-reduces with a partially populated SIMD group, which the ``long``
 emulation mis-handles.  ``HELION_TG_REDUCE`` below builds the same two-stage
-reduction on top of ``c10::metal::simd_*``; its second stage never runs on a
-partially populated SIMD group.
+reduction on top of ``helion_red``'s ``simd_*`` wrappers (``c10::metal``'s for
+the numeric kinds, Metal's ``simd_any`` for votes); its second stage never
+runs on a partially populated SIMD group.
 """
 
 from __future__ import annotations
@@ -38,8 +39,8 @@ REDUCTION_C10 = frozenset(
     {"simd_sum", "simd_prod", "simd_max", "simd_min", "max", "min", "simdgroup_size"}
 )
 
-#: Reduction kinds that map onto a ``c10::metal::`` primitive.
-SUPPORTED_REDUCTIONS = frozenset({"sum", "prod", "max", "min"})
+#: Reduction kinds with a Metal group implementation.
+SUPPORTED_REDUCTIONS = frozenset({"sum", "prod", "max", "min", "any"})
 SUPPORTED_ARGREDUCTIONS = frozenset({"argmin", "argmax"})
 
 #: MSL namespace holding Helion's reduction entry points.  Every reduction the
@@ -52,6 +53,69 @@ REDUCTION_NAMESPACE = "helion_red"
 #: reduction site by ``reduction.group_path`` once ``metal_jit`` knows the
 #: launch.  The preamble names each as ``path_<name>`` with its index here.
 GROUP_PATHS = ("contiguous", "strided", "masked", "shared_tree")
+
+#: Group reductions of a value that is the same on every lane of a run of
+#: ``below`` consecutive lanes, that is, whose operand has no dim on the thread
+#: axes below the reduced one (``reduction.uniform_below``): the second stage
+#: of a reduction over two thread axes, which reduces the first stage's
+#: result.  ``strided_*`` reduces each run's lanes on their own, so every
+#: thread folds one partial per SIMD group in sequence; these fold one copy
+#: per run instead.  A butterfly folds the runs that share a SIMD group;
+#: each SIMD group (or each run, where a run spans whole SIMD groups) then
+#: writes one slot, and a SIMD reduction folds the slots, a tree rather than
+#: strided_*'s sequence.  ``metal_jit`` renames a site's ``group_*`` call to
+#: these only where its path is ``strided`` over more lanes than a SIMD group
+#: (``_settle_uniform_sites``; within one SIMD group strided_*'s butterfly
+#: already folds one copy per run).  ``group_uniform_*``'s fallback to
+#: ``group_*`` off that path is only a guard.  ``metal_jit`` appends these to
+#: the preamble of a kernel that calls them, so the MSL of other kernels is
+#: unchanged.
+UNIFORM_PREAMBLE = """
+namespace helion_red {
+
+#define HELION_UNIFORM_REDUCE(NAME, IDENTITY, COMBINE)                        \\
+  template <typename T>                                                      \\
+  inline T uniform_##NAME(threadgroup T* scratch, T v, uint lane, uint below, \\
+                          uint size) {                                       \\
+    constexpr uint w = ::c10::metal::simdgroup_size;                         \\
+    for (uint off = below; off < w; off <<= 1) {                             \\
+      T o = sxor(v, ushort(off));                                            \\
+      v = (COMBINE);                                                         \\
+    }                                                                        \\
+    const uint stride = ::metal::max(below, w);                              \\
+    ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);       \\
+    if (lane % stride == 0) {                                                \\
+      scratch[lane / stride] = v;                                            \\
+    }                                                                        \\
+    ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);       \\
+    const uint first = (lane - lane % size) / stride;                        \\
+    T slot = lane % w < size / stride ? scratch[first + lane % w]            \\
+                                      : T(IDENTITY);                         \\
+    return ::c10::metal::simd_##NAME(slot);                                  \\
+  }                                                                          \\
+  template <typename T>                                                      \\
+  inline T group_uniform_##NAME(uint path, threadgroup T* scratch, T v,      \\
+                                uint3 tid, uint axis, uint span, uint tx,     \\
+                                uint ty, uint tz) {                           \\
+    if (path != path_strided) {                                              \\
+      return group_##NAME(path, scratch, v, tid, axis, span, tx, ty, tz);     \\
+    }                                                                        \\
+    const uint extent = axis == 0 ? tx : (axis == 1 ? ty : tz);              \\
+    const uint below = axis == 0 ? 1 : (axis == 1 ? tx : tx * ty);            \\
+    const uint lane = tid.x + tx * (tid.y + ty * tid.z);                     \\
+    if (span < extent) {                                                     \\
+      v = tid[axis] < span ? v : T(IDENTITY);                                \\
+    }                                                                        \\
+    return uniform_##NAME(scratch, v, lane, below, extent * below);          \\
+  }
+HELION_UNIFORM_REDUCE(sum, 0, v + o)
+HELION_UNIFORM_REDUCE(prod, 1, v * o)
+HELION_UNIFORM_REDUCE(max, max_identity<T>(), ::c10::metal::max(v, o))
+HELION_UNIFORM_REDUCE(min, min_identity<T>(), ::c10::metal::min(v, o))
+#undef HELION_UNIFORM_REDUCE
+
+}  // namespace helion_red
+""".strip()
 
 REDUCTION_PREAMBLE = """
 namespace helion_red {
@@ -69,6 +133,13 @@ HELION_SIMD_REDUCE(prod)
 HELION_SIMD_REDUCE(max)
 HELION_SIMD_REDUCE(min)
 #undef HELION_SIMD_REDUCE
+
+// Bool reductions accumulate in int, since the segmented path shuffles values.
+// Whole SIMD groups can still use Metal's native boolean vote.
+template <typename T>
+inline T simd_any(T v) {
+  return T(::metal::simd_any(bool(v)));
+}
 
 // Metal has no 64-bit simd_shuffle_xor overload; shuffle the halves instead.
 template <typename T>
@@ -103,6 +174,7 @@ HELION_SEG_REDUCE(sum, v + o)
 HELION_SEG_REDUCE(prod, v * o)
 HELION_SEG_REDUCE(max, ::c10::metal::max(v, o))
 HELION_SEG_REDUCE(min, ::c10::metal::min(v, o))
+HELION_SEG_REDUCE(any, v | o)
 #undef HELION_SEG_REDUCE
 
 // "Is this the extremum?" -- NaN counts as one, matching torch and
@@ -195,7 +267,7 @@ inline float min_identity<float>() { return ::metal::numeric_limits<float>::infi
     constexpr uint w = ::c10::metal::simdgroup_size;                         \\
     const uint groups = size / w;                                            \\
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);       \\
-    T part = ::c10::metal::simd_##NAME(v);                                   \\
+    T part = simd_##NAME(v);                                                 \\
     if (idx % w == 0) {                                                      \\
       buf[idx / w] = part;                                                   \\
     }                                                                        \\
@@ -210,12 +282,13 @@ inline float min_identity<float>() { return ::metal::numeric_limits<float>::infi
     }                                                                        \\
     const uint lane = idx % w;                                               \\
     T slot = lane < groups ? buf[lane] : T(IDENTITY);                        \\
-    return ::c10::metal::simd_##NAME(slot);                                  \\
+    return simd_##NAME(slot);                                               \\
   }
 HELION_TG_REDUCE(sum, 0, acc + o)
 HELION_TG_REDUCE(prod, 1, acc * o)
 HELION_TG_REDUCE(max, max_identity<T>(), ::c10::metal::max(acc, o))
 HELION_TG_REDUCE(min, min_identity<T>(), ::c10::metal::min(acc, o))
+HELION_TG_REDUCE(any, 0, acc | o)
 #undef HELION_TG_REDUCE
 
 // Reduction over runs of `span` consecutive lanes: the seg/simd/tg tier for
@@ -239,6 +312,7 @@ HELION_LANE_REDUCE(sum)
 HELION_LANE_REDUCE(prod)
 HELION_LANE_REDUCE(max)
 HELION_LANE_REDUCE(min)
+HELION_LANE_REDUCE(any)
 #undef HELION_LANE_REDUCE
 
 // Reduction over the runs of positions `below` apart in aligned groups of
@@ -280,6 +354,7 @@ HELION_STRIDED_REDUCE(sum, v + o)
 HELION_STRIDED_REDUCE(prod, v * o)
 HELION_STRIDED_REDUCE(max, ::c10::metal::max(v, o))
 HELION_STRIDED_REDUCE(min, ::c10::metal::min(v, o))
+HELION_STRIDED_REDUCE(any, v | o)
 #undef HELION_STRIDED_REDUCE
 
 // Reduce the launched axis. Non-contributing positions enter with the identity.
@@ -334,6 +409,7 @@ HELION_GROUP_REDUCE(sum, 0, v + o)
 HELION_GROUP_REDUCE(prod, 1, v * o)
 HELION_GROUP_REDUCE(max, max_identity<T>(), ::c10::metal::max(v, o))
 HELION_GROUP_REDUCE(min, min_identity<T>(), ::c10::metal::min(v, o))
+HELION_GROUP_REDUCE(any, 0, v | o)
 #undef HELION_GROUP_REDUCE
 
 // Argreductions compose the same collective twice. Masked identities cannot

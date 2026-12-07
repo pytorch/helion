@@ -61,7 +61,12 @@ its warp roles and releases after the MMA warp's last MMA, take the same
 placements: ``entry`` and ``last_wave`` add the (guarded) release right
 after each of those waits, ``exit`` and ``none`` keep the late release
 alone, and ``launch`` adds the release as ``entry`` does
-(``passes.pdl._tcgen05_early_pdl_release``).  The choices live
+(``passes.pdl._tcgen05_early_pdl_release``); on direct-multicast CLC
+kernels (``clc_direct_multicast``), ``auto`` instead places one release
+right after the TMA-load ``while`` loop exits (once ``try_cancel`` has
+drained pending clusters) beside the MMA exit release so the dependent
+grid does not race CLC cancellation at entry, while explicit ``entry``,
+``exit``, and ``none`` keep their usual meanings.  The choices live
 here, a leaf module, because both the config spec (the fragment and
 normalization) and the device-function codegen read them.
 

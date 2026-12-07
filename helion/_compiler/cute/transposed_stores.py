@@ -79,9 +79,10 @@ class BatchedLayoutStore(NamedTuple):
     block on the store's own contiguous dim, the store's other blocks (its
     batch tiles, in subscript order), then the stored tensor, its contiguous
     dim, whether the store has an ``extra_mask`` and whether one of its
-    subscripts is a tile's index plus a scalar (``_shifted``), and the same
-    four of the load, of which only the subscript of its contiguous dim
-    counts as shifted."""
+    subscripts is a tile's index plus a scalar (``_shifted``), the same four
+    of the load (of which only the subscript of its contiguous dim counts as
+    shifted), and ``load_blocks``, the block IDs indexing each dim of
+    ``load_tensor``."""
 
     other: int
     contiguous: int
@@ -94,6 +95,7 @@ class BatchedLayoutStore(NamedTuple):
     load_lane_dim: int
     load_masked: bool
     load_shifted: bool
+    load_blocks: tuple[int, ...]
 
 
 def _tile_dims(fact: MemoryOpFact) -> tuple[int, int] | None:
@@ -317,6 +319,7 @@ def batched_layout_stores(
                         # ``load(tensor, index, extra_mask, eviction_policy)``.
                         load_node.args[2] is not None,
                         _shifted(load_node, load_dim),
+                        load_blocks,
                     )
                 )
     return found

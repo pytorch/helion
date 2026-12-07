@@ -341,12 +341,37 @@ _FORMS = {
         ),
         "the launcher",
     ),
-    # 1000 rows are no whole number of the plan's 128-row tiles: the wrapper
-    # keeps the layouts runtime values and serves every layout.
-    "part tiles": _Form(
+    # 1000 rows on a pure-TMA clipped-edge pair: TMA clips the partial M tile
+    # in hardware, so ``tma_clipped_edges=True`` bakes static layouts and the
+    # emitter validates launches just as for whole tiles.
+    "part tiles, clipped": _Form(
         plain_mm_into,
         lambda: bf16_mm_args(1000, 512, 256, rhs_k_major=False),
         _PLAIN,
+    ),
+    # 1000 rows with a ``pre_acc_wait`` residual (hybrid TMA interior + SIMT
+    # fringe store): the wrapper keeps the layouts runtime values and serves
+    # every layout.
+    "part tiles": _Form(
+        _residual_into,
+        lambda: (
+            _zeros(1000, 256),
+            _zeros(256, 512),
+            _zeros(1000, 512),
+            _zeros(1000, 512),
+        ),
+        {"A": 0, "B": 1, "the output": 3},
+        config=helion.Config(
+            block_sizes=[256, 256, 64],
+            l2_groupings=[1],
+            pid_type="persistent_interleaved",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_cluster_m=2,
+            tcgen05_ab_stages=2,
+            tcgen05_strategy="role_local_with_scheduler",
+            tcgen05_warp_spec_scheduler_warps=1,
+            tcgen05_aux_load_placement="pre_acc_wait",
+        ),
         asks="the launcher",
     ),
     # ``x.T`` of 1026-element rows (2052 bytes): no TensorMap addresses A,
@@ -728,6 +753,7 @@ def _verdicts(
         ("batched into an output", "B200", 21, 15),
         ("a residual staged through TMA", "B200", 28, 20),
         ("column-major output", "B200", 7, 5),
+        ("part tiles, clipped", "B200", 21, 15),
     ],
 )
 def test_a_dense_gemm_is_launched_by_what_its_tensor_maps_address(
@@ -863,22 +889,24 @@ def test_a_staged_dimension_of_one_element_is_asked_nothing(
 def test_a_launch_with_part_tiles_is_asked_by_the_launcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A plan with part tiles keeps the tensors' layouts runtime values of its
-    wrapper: one wrapper serves every layout, and the key shows the alignment
-    of each base and nothing else. The launcher asks the live tensors what
-    the emitter asks a key that bakes the layout, and refuses the same
-    launches. The emitter is left the base, which the key shows."""
+    """A hybrid TMA + SIMT-fringe partial-tile plan keeps the tensors' layouts
+    runtime values of its wrapper: one wrapper serves every layout, and the key
+    shows the alignment of each base and nothing else. The launcher asks the
+    live tensors what the emitter asks a key that bakes the layout, and refuses
+    the same launches. The emitter is left the base, which the key shows."""
     form = "part tiles"
     host = _host(form, tmp_path)
     plans, key = _marshalled(host, _FORMS[form].operands(), monkeypatch)
-    assert key == (("tensor", "torch.bfloat16", 2),) * 3
+    assert key == (("tensor", "torch.bfloat16", 2),) * 4
     verdicts = _verdicts(form, tmp_path, monkeypatch)
     assert {who for _, who in verdicts.values()} == {None, "the launcher"}
     # The launches and their refusals are those of the plain form.
     assert _launches(form) == _launches("A along K, B along N")
     assert sum(text is not None for text, _ in verdicts.values()) == 15
     _emit(plans, key)
-    for index, maps in enumerate(("A/B", "A/B", "output")):
+    # ``_residual_into`` takes ``(a, b, r, out)`` on the host, while the
+    # compiled device kernel orders ``(a, b, out, r)`` so ``out`` sits at 2.
+    for index, maps in ((0, "A/B"), (1, "A/B"), (2, "output")):
         moved = (*key[:index], (*key[index], 2), *key[index + 1 :])
         with _refused(maps, "base"):
             _emit(plans, moved)
@@ -932,8 +960,8 @@ def test_the_launcher_asks_at_the_first_launch_of_a_set_of_tensors_alone(
     assert launch(first) == []
     assert launch(other) == []
     assert len(issued) == 5
-    a, b, out = first
-    refused = (_laid_out(a, (257, 1), 0), b, out)
+    a, b, res, out = first
+    refused = (_laid_out(a, (257, 1), 0), b, res, out)
     for _ in range(2):
         with _refused("A/B", "strides"):
             launch(refused)

@@ -40,6 +40,40 @@ pytestmark = [
 ]
 
 
+@skipUnlessBackends(["triton"])
+def test_proven_nonnegative_tile_divmod_uses_plain_integer_instructions():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def compute(out):
+        for t in hl.tile(8):
+            descending = torch.ops.prims.iota.default(
+                8,
+                start=7,
+                step=-1,
+                dtype=out.dtype,
+                device=out.device,
+                requires_grad=False,
+            )
+            out[0, t] = t.index // 3
+            out[1, t] = descending // t.block_size
+            out[2, t] = (t.index % 5) // 3
+            out[3, t] = descending % 3
+
+    with cpu_render_target():
+        bound = cpu_bind(compute, (torch.empty((4, 8), dtype=torch.int32),))
+        code = bound.to_code(helion.Config(block_sizes=[8]), output_origin_lines=False)
+    device = next(
+        fn
+        for fn in ast.parse(code).body
+        if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_helion_")
+    )
+    operations = [n.op for n in ast.walk(device) if isinstance(n, ast.BinOp)]
+    assert sum(isinstance(op, ast.FloorDiv) for op in operations) == 3
+    assert sum(isinstance(op, ast.Mod) for op in operations) == 2
+    assert not any(isinstance(n, ast.Invert) for n in ast.walk(device))
+    assert "signbit" not in ast.unparse(device)
+    assert "div_floor_integer" not in ast.unparse(device)
+
+
 def _persistent_count(source: str) -> CodeType:
     (count,) = [
         n.value

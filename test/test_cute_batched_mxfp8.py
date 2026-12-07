@@ -1530,7 +1530,10 @@ def test_what_is_admitted_against_what_disqualifies_it(
         if isinstance(value, torch.Tensor)
         and not (row == "placement" and index in _PLACEMENT_RESULT)
     ]
-    source = inspect.getsource(cute_batched_mxfp8)
+    before, kernel_source, after = inspect.getsource(cute_batched_mxfp8).partition(
+        inspect.getsource(batched_mxfp8.fn)
+    )
+    assert kernel_source
 
     def bound_as_before(bound: BoundKernel[object], invalid: bool) -> None:
         spec = bound.config_spec
@@ -1557,12 +1560,12 @@ def test_what_is_admitted_against_what_disqualifies_it(
             if isinstance(fact, int):
                 _in_wider_storage(args, fact)
             else:
-                changed = source
+                changed = kernel_source
                 for old, new, occurrences in _FACTS[fact][0]:
                     assert changed.count(old) == occurrences, old
                     changed = changed.replace(old, new)
                 path = tmp_path / f"batched_mxfp8_{row}_{fact}.py"
-                path.write_text(changed)
+                path.write_text(before + changed + after)
                 kernels = import_path(path)
             bound = cpu_bind(with_index_type(kernels.batched_mxfp8), tuple(args))
             spec = bound.config_spec

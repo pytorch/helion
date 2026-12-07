@@ -864,6 +864,7 @@ class CompileEnvironment:
         # of an output that is not proved fresh (``grouped_sink_alias_plan``,
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
+        self.host_augmented_tensors: set[torch.Tensor] = set()
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -2081,6 +2082,14 @@ class CompileEnvironment:
         self._fresh_allocation_storages.difference_update(invalid)
         self._zero_filled_allocation_storages.difference_update(invalid)
         self._symbolically_exact_layout_storages.difference_update(invalid)
+
+    def host_holds_tensor(self, tensor: torch.Tensor) -> bool:
+        if tensor in self._host_tensors:
+            return True
+        origins = self._joined_tensor_storage_origins.get(tensor.untyped_storage())
+        return bool(origins) and any(
+            held.untyped_storage() in origins for held in self._host_tensors
+        )
 
     def register_host_tensor(self, tensor: torch.Tensor) -> None:
         """Record a tensor that the host code holds:

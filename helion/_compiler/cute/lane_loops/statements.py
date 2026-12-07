@@ -117,6 +117,11 @@ class LaneScope:
     # (``address_maps.AddressMaps``: the range of a lane variable bounds the
     # elements a thread's lanes cover).
     counts: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    # A backend can prove that a structurally pinned peer has only its
+    # recorded tensor effects, guarding any distinct arguments at launch.
+    repeat_read_proof: (
+        Callable[[ast.AST, frozenset[str], frozenset[str], frozenset[str]], bool] | None
+    ) = None
 
 
 @dataclasses.dataclass

@@ -1963,6 +1963,10 @@ class ConfigSpec:
         self.cute_fragment_half_mma_search_enabled = False
         # Validated lane carrier of an ordinary-barrier gathered phase pair.
         self.cute_gathered_phase_carriers: tuple[dict[str, object], ...] = ()
+        # Row, column and split block IDs, output extents and static split capacity.
+        self.cute_parallel_split_merge_axes: (
+            tuple[int, int, int, int, int, int] | None
+        ) = None
         self.cute_gathered_page_value_bid: int | None = None
         self.cute_gathered_phase_search_lanes: frozenset[tuple[int, ...]] = frozenset()
         self.cute_fp32_dot_seed_worthy = False
@@ -5601,11 +5605,14 @@ class RangeWarpSpecializeSpec(_OptionalBoolSpec):
 
 
 class RangeNumStagesSpec(_OptionalIntSpec):
-    # Set by ``CompileEnvironment._pin_range_num_stages_for_aliasing``
-    # (triton#8259) for a loop that reads and writes argument storage: the slot
+    # The source and traced storage checks pin a loop that reads and writes
+    # possibly overlapping argument storage (triton#8259). The slot
     # stays, so the config shape does not depend on the alias analysis, but
     # its value is pinned to 0 (no per-loop ``num_stages``).
     pinned: bool = False
+    # Extra pins from traced aliases were absent from the syntax check that
+    # omitted slots in old configs. The value at that position is still read.
+    present_in_legacy_configs: bool = False
 
     def _fragment(self, base: ConfigSpec) -> IntegerFragment:
         if self.pinned:
@@ -5618,7 +5625,7 @@ class RangeNumStagesSpec(_OptionalIntSpec):
 
     def _omitted_from_legacy_configs(self) -> bool:
         # The workaround used to remove a pinned loop's slot outright.
-        return self.pinned
+        return self.pinned and not self.present_in_legacy_configs
 
 
 class RangeMultiBufferSpec(_OptionalBoolSpec):

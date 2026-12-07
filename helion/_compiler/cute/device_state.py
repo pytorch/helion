@@ -344,6 +344,9 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # role's scheduler lookahead binds (the tile is the last when that one is
     # not valid); "" on every other store.
     last_tile_smem: str = ""
+    # Second drained staging ring (``smem_b``) for N-paired last-tile staging
+    # (subtile 0 stages in ``smem_a``, subtile 1 in ``smem_b``); "" otherwise.
+    last_tile_smem_sub1: str = ""
     last_tile_next_work: str = ""
     # The K-split cluster's partial exchange (``tcgen05_cluster_split_k``):
     # the pair's split index, the receive buffer and its transaction mbarrier
@@ -354,6 +357,11 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     split_k_cluster_recv: str = ""
     split_k_cluster_recv_bar: str = ""
     split_k_cluster_exchange_dtype: torch.dtype | None = None
+    # The cluster's K splits (lanes) and whether they are the CTAs of a
+    # one-CTA tile's ``(1, S, 1)`` cluster (``tcgen05_split_k_cluster``)
+    # rather than the 4-CTA cluster's two pairs.
+    split_k_cluster_splits: int = 2
+    split_k_cluster_one_cta: bool = False
     use_role_local_epi: bool = False
     use_tma_store_epilogue: bool = False
     tma_store_full_tiles_only: bool = False
@@ -387,6 +395,69 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # ``tcgen05_split_k``: CTA-uniform predicate naming the tile's last
     # arriving split (the only CTA that runs the output stores).
     split_k_last: str = ""
+    # A members loop's store (``cute_mma._mma_member_chains``): the member
+    # whose columns it drains, the member count and the member tile's N.
+    # The accumulator holds ``member_count * member_bn`` columns (``bn``).
+    member_index: int = 0
+    member_count: int = 1
+    member_bn: int = 0
+    # Whether a CTA pair splits every member's rows in halves, one per CTA
+    # (the accumulator's columns then run half 0 of each member, then half 1).
+    member_halves: bool = False
+    # Member-major tiles (``cute_mma._tcgen05_member_major_tiles``: required,
+    # ``cute_mma.tcgen05_member_major``, or picked by the
+    # ``tcgen05_member_major`` knob): the accumulator is one member's tile,
+    # and only the store of the tile's member runs
+    # (``if <member_index_var> == member_index``).
+    member_major: bool = False
+    member_index_var: str | None = None
+    # The accumulator is the program's output tile transposed (a swapped
+    # GEMM, ``cute_mma._MmaOperandAnalysis.swapped``): the epilogue stores
+    # it through the destination's transposed view, whose (rows, columns)
+    # are the MMA's (M, N), the program's (N, M).
+    transposed_output: bool = False
+    # Hybrid ``(128, 32) x 2 + (128, 16) x 1`` column-major TMA-store epilogue
+    # for 16-bit CtaGroup.TWO tiles with ``bn % 32 == 16`` (``bn >= 48``).
+    col_major_hybrid_32_16: bool = False
+    mma_slice_tidx: str = ""
+
+    @property
+    def source_tile_n(self) -> int:
+        # a member store's destination tile is its member's
+        if self.member_count > 1:
+            return self.member_bn
+        return super().source_tile_n
+
+    def member_acc_subtile(self, subtile: str, count: str) -> str:
+        """The accumulator subtile that destination subtile ``subtile`` of a
+        member store reads, of the ``count`` its member owns (a members
+        loop, ``cute_mma._mma_member_chains``); ``subtile`` itself
+        otherwise. On a CTA pair each CTA's B stage stacks half of every
+        member, so member ``g``'s columns are ``[v * G * h + g * h, ... + h)``
+        for halves ``v = 0, 1`` of ``h = count // 2`` subtiles each.
+        """
+        if self.member_count <= 1 or self.member_major:
+            return f"cutlass.Int32({subtile})"
+        g, members = self.member_index, self.member_count
+        if self.member_halves:
+            half = f"({count} // 2)"
+            return (
+                f"cutlass.Int32(({subtile} // {half}) * ({members} * {half}) "
+                f"+ {g} * {half} + {subtile} % {half})"
+            )
+        return f"cutlass.Int32({g} * {count} + {subtile})"
+
+    # The persistent split's partial exchange (rendered source,
+    # ``split_k_exchange.render_split_k_exchange_persistent``): the epilogue
+    # role runs it ahead of each unit's store, which it then guards with
+    # ``split_k_last``.  Empty on the flat split, whose exchange the
+    # pipeline emits in the shared tile body.
+    split_k_exchange: str = ""
+    # The reducer's sum of the other splits' slabs into each subtile's
+    # TMEM read (``split_k_exchange.render_split_k_store_addend``, with its
+    # subtile and fragment placeholders), which the store renders after the
+    # read; empty without a persistent split.
+    split_k_addend: str = ""
 
     @property
     def d_store_layout(self) -> str:
@@ -416,6 +487,13 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     @property
     def has_explicit_epilogue_tile(self) -> bool:
         return self.explicit_epi_tile_m is not None
+
+
+def tcgen05_store_site_key(value: CuteTcgen05StoreValue) -> int:
+    """The key of an accumulator's store sites: its pipeline's lifecycle,
+    which the store values of one accumulator share (the members loop's
+    per-member values, ``cute_mma._mma_member_chains``)."""
+    return id(value.lifecycle_context)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -480,6 +558,22 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # tiles; the scheduler then counts ``cluster_split_k`` virtual N tiles
     # per output tile.
     cluster_split_k: int = 1
+    # ``tcgen05_split_k`` on the persistent role-local pipeline: the
+    # scheduler's dim 2 (the L extent of an unbatched kernel) carries
+    # ``persistent_split_k`` K splits per output tile, so each split is a
+    # work unit of its own.  Every role decodes the unit's split index from
+    # its work tile and walks that split's K range
+    # (``split_k_exchange.render_split_k_prologue_persistent`` over
+    # ``persistent_split_k_names``: split index, K-tile begin / end, K begin /
+    # end; ``persistent_split_k_geometry``: K tiles, block K, K extent); the
+    # epilogue role exchanges the partials (``render_split_k_exchange_persistent``).
+    persistent_split_k: int = 1
+    persistent_split_k_names: tuple[str, ...] = ()
+    persistent_split_k_geometry: tuple[int, int, int] | None = None
+    # ``tcgen05_split_k_cluster`` on a one-CTA tile: the ``cluster_split_k``
+    # splits run on a ``(1, S, 1)`` cluster of CTA-local pipelines, whose N
+    # extent the scheduler reads (``_tcgen05_cluster_n``).
+    cluster_split_k_one_cta: bool = False
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # as the fallback; both bodies walk this (2, 2, 1) schedule, and a
     # static grid launches a slot per four SMs instead of per co-resident
@@ -491,6 +585,13 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # (block_m // mma tile M). 2 stages B once per K stage and shares it
     # across both subtiles, with one TMEM accumulator stage per subtile.
     m_subtile_count: int = 1
+    # N-paired tiles: number of UMMA subtiles per work tile along N
+    # (block_n // mma tile N). 2 stages A once per K stage and shares it
+    # across both subtiles, with one TMEM accumulator stage per subtile.
+    n_subtile_count: int = 1
+    # Swapped operand orientation (``tcgen05_swap_ab=True``): logical N is the
+    # MMA's physical M axis and logical M is its physical N axis.
+    swap_ab: bool = False
     flat_role_launch_warp_count: int | None = None
     grouped: CuteTcgen05GroupedPlan | None = None
     row_union: GroupedRowUnionPlan | None = None
@@ -1025,8 +1126,9 @@ class CuteDeviceFunctionState:
         scope. Releasing before its final store would let an independent MMA
         role reuse TMEM while a later epilogue still reads the old tile.
         """
-        value_id = id(value)
-        emitted = self.tcgen05.emitted_store_nodes.setdefault(value_id, set())
+        emitted = self.tcgen05.emitted_store_nodes.setdefault(
+            tcgen05_store_site_key(value), set()
+        )
         expected = value.output_stores
         if expected is None:
             if emitted:

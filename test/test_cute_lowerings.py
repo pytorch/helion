@@ -1644,9 +1644,9 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertLess(r2s_source_store_pos, first_barrier_pos, code)
         self.assertLess(first_barrier_pos, c_buffer_pos, code)
         self.assertLess(c_buffer_pos, r2s_pos, code)
-        self.assertLess(r2s_pos, shared_fence_pos, code)
-        self.assertLess(shared_fence_pos, second_barrier_pos, code)
-        self.assertLess(second_barrier_pos, tma_pos, code)
+        self.assertLess(r2s_pos, second_barrier_pos, code)
+        self.assertLess(second_barrier_pos, shared_fence_pos, code)
+        self.assertLess(shared_fence_pos, tma_pos, code)
         self.assertLess(tma_pos, commit_pos, code)
         self.assertLess(commit_pos, acc_advance_pos, code)
         self.assertLess(acc_advance_pos, tail_pos, code)
@@ -1850,6 +1850,7 @@ class TestCuteLowerings(unittest.TestCase):
                     requires_scalar_fallback=False,
                     operands=SimpleNamespace(
                         output_block_ids=(0, 1),
+                        grid_block_ids=(0, 1),
                         k_block_id=2,
                     ),
                 ),
@@ -4908,25 +4909,19 @@ class TestCuteLowerings(unittest.TestCase):
             bound.env.config_spec.normalize(dual_config)
 
     def test_tcgen05_clc_persistent_codegen(self) -> None:
-        """G2-H CLC scheduler-warp body codegen pin (cute_plan.md).
+        """Direct Tile-0 hardware multicast CLC scheduler-warp codegen pin.
 
         Under ``Tcgen05PersistenceModel.CLC_PERSISTENT +
-        ROLE_LOCAL_WITH_SCHEDULER``, the scheduler-warp role must
-        emit ``nvvm.clusterlaunchcontrol_try_cancel`` (via the
-        ``_cute_issue_clc_query_nomulticast`` wrapper from
-        ``helion._compiler.cute.clc_helpers``) exactly once on the
-        scheduler-warp path. ``StaticPersistentTileScheduler.create``
-        is *also* present in the CLC scheduler-warp body — we reuse
-        its ``_get_current_work_for_linear_idx`` decoder for both
-        the initial ``block_idx`` and each subsequent CLC ``bidz``
-        response so tile-coord arithmetic stays identical to the
-        static path. The CLC SMEM response buffer + mbarrier are
-        allocated alongside the existing ``sched_pipeline`` mbars.
-
-        cluster_m=2 keeps the leader-CTA-only gating (Quack pattern)
-        plus the cluster-broadcast publish via
-        ``_cute_store_shared_remote_x4`` so non-leader CTAs receive
-        the work-tile via cross-CTA SMEM stores.
+        ROLE_LOCAL_WITH_SCHEDULER`` on unpadded ``CtaGroup.TWO`` pairs, the
+        leader CTA's scheduler warp issues hardware multicast
+        ``cute.arch.issue_clc_query(..., multicast=True)`` once per iteration
+        on a 2-stage ``PipelineClcFetchAsync`` pipeline backed by 16-byte-
+        aligned ``Uint128`` response slots (no ``_cute_store_shared_remote_x4``
+        mailbox broadcast and no ``_cute_issue_clc_query_nomulticast``).
+        Consumer roles start Tile 0 directly via
+        ``StaticPersistentTileScheduler.create``, decode Tile 1+ from their
+        local multicast response slots, and release via ``elect_one()``
+        (12 consumer arrivals across the 2-CTA pair).
         """
 
         @helion.kernel(backend="cute")
@@ -4999,100 +4994,44 @@ class TestCuteLowerings(unittest.TestCase):
         )
         self.assertLess(
             code.index("tcgen05_clc_throttle_barrier.arrive_and_wait()"),
-            code.index("_cute_issue_clc_query_nomulticast(tcgen05_clc_mbar_smem_ptr"),
+            code.index("cute.arch.issue_clc_query("),
         )
         self.assertNotIn("tcgen05_clc_throttle_barrier", eager_code)
-        self.assertEqual(eager_code.count("_cute_issue_clc_query_nomulticast"), 2)
+        self.assertEqual(eager_code.count("cute.arch.issue_clc_query("), 1)
 
-        # CLC issuance helper: appears exactly twice in the generated
-        # module (one import line at the top + one call inside the
-        # scheduler-warp body). A second call site would suggest the
-        # scheduler warp issued CLC twice per iteration, which would
-        # double-cancel pending clusters and corrupt scheduling.
-        self.assertEqual(
-            code.count("_cute_issue_clc_query_nomulticast"),
-            2,
-            msg=(
-                "expected 1 import + 1 kernel-body call of "
-                "_cute_issue_clc_query_nomulticast; "
-                f"actual occurrences = {code.count('_cute_issue_clc_query_nomulticast')}"
-            ),
-        )
-        # ``StaticPersistentTileScheduler.create`` IS present in the
-        # CLC scheduler-warp body: we reuse the static scheduler's
-        # ``_get_current_work_for_linear_idx`` to decode both the
-        # initial ``block_idx`` and each subsequent CLC ``bidz``
-        # response back to per-CTA tile coordinates. The decode
-        # arithmetic stays identical to the static path so the
-        # consumer's ``virtual_pid = work_tile_smem[0] // cluster_m``
-        # collapse formula doesn't need to fork. The CLC-specific
-        # markers below (``_cute_issue_clc_query_nomulticast``,
-        # ``cute.arch.clc_response``, ``cute.arch.mbarrier_init``)
-        # pin the actual CLC emission so a regression to a pure
-        # static path would still fail the test loudly.
+        # Direct Tile-0 hardware multicast CLC on CtaGroup.TWO: issues
+        # `cute.arch.issue_clc_query(..., multicast=True)` once on CTA 0's
+        # scheduler warp over a `PipelineClcFetchAsync` pipeline (2 stages,
+        # Uint128 16-byte-aligned response slots, `elect_one()` consumer
+        # releases -> 12 arrivals across the 2-CTA pair) with no
+        # `_cute_store_shared_remote_x4` mailbox broadcast.
+        self.assertEqual(code.count("cute.arch.issue_clc_query("), 1)
+        self.assertIn("multicast=True)", code)
+        self.assertNotIn("_cute_issue_clc_query_nomulticast", code)
+        self.assertNotIn("_cute_store_shared_remote_x4", code)
         self.assertIn("StaticPersistentTileScheduler.create", code)
-        # CLC SMEM allocations (response buffer + mbarrier).
         self.assertIn("tcgen05_clc_response_smem_ptr", code)
-        self.assertIn("tcgen05_clc_mbar_smem_ptr", code)
-        # cute.arch.clc_response decoder reads the response buffer.
+        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", code)
         self.assertIn("cute.arch.clc_response", code)
-        # mbarrier_init for the CLC mbar (arrival count 1, only
-        # the CLC issuer arrives).
-        self.assertIn("cute.arch.mbarrier_init(tcgen05_clc_mbar_smem_ptr, 1)", code)
-        # cluster_m=2: leader-CTA-only gate on the scheduler body
-        # plus the cluster-broadcast publish via _cute_store_shared_remote_x4.
         self.assertIn("cute.arch.block_idx_in_cluster()) == cutlass.Int32(0)", code)
-        self.assertIn("_cute_store_shared_remote_x4", code)
-        # The broadcast branch already restricts peer_rank < cluster_m, so the
-        # CLC hot path should not spend predicate/math work recomputing
-        # peer_m with a modulo or materializing unused cta-in-cluster locals.
-        self.assertIn(
-            "tcgen05_clc_sched_peer_m = tcgen05_clc_sched_peer_rank",
-            code,
-        )
-        self.assertNotIn("tcgen05_clc_sched_peer_rank %", code)
-        self.assertNotIn("tcgen05_clc_cta_in_cluster_m", code)
-        self.assertNotIn("tcgen05_clc_cta_in_cluster_n", code)
         sched_tail = (
             "tcgen05_sched_pipeline.producer_tail("
             "tcgen05_sched_pipeline_producer_state)"
         )
         self.assertEqual(code.count(sched_tail), 1, code)
         self.assertLess(
-            code.rindex("_cute_store_shared_remote_x4"), code.index(sched_tail)
+            code.index("cute.arch.issue_clc_query("), code.index(sched_tail)
         )
-        self.assertIn(
-            "tcgen05_clc_sched_barrier_ptr = "
-            "tcgen05_sched_pipeline.producer_get_barrier("
-            "tcgen05_sched_pipeline_consumer_state)",
-            code,
-        )
-        self.assertNotIn(
-            "tcgen05_clc_sched_barrier_ptr = "
-            "tcgen05_sched_pipeline.producer_get_barrier("
-            "tcgen05_sched_pipeline_producer_state)",
-            code,
-        )
-        # CLC sched_pipeline uses cluster-routed empty mbar
-        # (consumer_mask=Int32(0)) for cluster_m>1, mirroring Quack's
-        # make_sched_pipeline pattern. Anchor on the
-        # ``PipelineAsync.create(...)`` call structure: we look for
-        # the open-paren after ``tcgen05_sched_pipeline = ...`` and
-        # match balanced parens to capture the full call. A naive
-        # ``find("\n\n")`` reliance silently degrades to
-        # ``code[idx:-1]`` if the formatter reflows the call; this
-        # explicit balanced-paren scan is robust to that.
         sched_create_match = re.search(
             r"tcgen05_sched_pipeline = "
-            r"cutlass\.pipeline\.PipelineAsync\.create\(",
+            r"cutlass\.pipeline\.PipelineClcFetchAsync\.create\(",
             code,
         )
         self.assertIsNotNone(
             sched_create_match,
-            msg="CLC kernel did not emit a sched_pipeline.create call",
+            msg="CLC kernel did not emit a PipelineClcFetchAsync.create call",
         )
-        # Walk forward from the open paren matching nested parens
-        # so the captured slice ends at the call's closing paren.
+        assert sched_create_match is not None
         open_idx = sched_create_match.end() - 1
         depth = 0
         close_idx = None
@@ -5108,11 +5047,22 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIsNotNone(
             close_idx, msg="unbalanced parens in sched_pipeline.create call"
         )
+        assert close_idx is not None
         sched_create_call = code[sched_create_match.start() : close_idx + 1]
-        self.assertIn("consumer_mask=cutlass.Int32(0)", sched_create_call)
+        self.assertIn("num_stages=2", sched_create_call)
+        self.assertIn("tx_count=16", sched_create_call)
+        self.assertIn("cta_layout_vmnk=tcgen05_cluster_layout_vmnk", sched_create_call)
+        self.assertIn("defer_sync=True", sched_create_call)
+        self.assertIn(
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(12))",
+            code,
+        )
 
     def test_tcgen05_clc_persistent_sched_stage_count_two_codegen(self) -> None:
-        """Diagnostic CLC sched stage=2 uses a staged work-tile mailbox."""
+        """Diagnostic CLC sched stage=2 uses PipelineClcFetchAsync under
+        default normal wait mode and the staged work-tile mailbox under
+        warp_leader wait mode."""
 
         @helion.kernel(backend="cute")
         def cute_matmul_clc_sched2(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -5130,7 +5080,7 @@ class TestCuteLowerings(unittest.TestCase):
             torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16),
         )
-        config = helion.Config(
+        base_kw = dict(
             block_sizes=[256, 256, 128],
             l2_groupings=[1],
             num_warps=4,
@@ -5154,8 +5104,17 @@ class TestCuteLowerings(unittest.TestCase):
         with patch_cute_mma_support():
             bound = cute_matmul_clc_sched2.bind(args)
             bound.env.config_spec.tcgen05.search_enabled = True
-            code = bound.to_code(config)
+            mcast_code = bound.to_code(helion.Config(**base_kw))
+            code = bound.to_code(
+                helion.Config(**base_kw, tcgen05_sched_consumer_wait_mode="warp_leader")
+            )
 
+        self.assertIn(
+            "tcgen05_sched_pipeline = cutlass.pipeline.PipelineClcFetchAsync.create("
+            "num_stages=2,",
+            mcast_code,
+        )
+        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", mcast_code)
         self.assertIn(
             "tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem("
             "cutlass.Int32, cutlass.Int32(8), alignment=16)",
@@ -5190,15 +5149,15 @@ class TestCuteLowerings(unittest.TestCase):
             "tcgen05_sched_pipeline_producer_state.index].iterator",
             code,
         )
-        # Each consumer loads its stage of the mailbox whole before testing
-        # it (the release to the leader CTA does not wait for a lane's load).
+        # Under warp_leader wait mode, lane 0 reads its stage of the mailbox
+        # via volatile shared loads and broadcasts via shuffle_sync.
         self.assertIn(
-            "tcgen05_role_local_0_mailbox = tcgen05_work_tile_smem[None, "
-            "tcgen05_sched_pipeline_consumer_state.index].load()",
+            "tcgen05_work_tile_smem[None, "
+            "tcgen05_sched_pipeline_consumer_state.index].iterator",
             code,
         )
         self.assertIn(
-            "tcgen05_role_local_0_valid = tcgen05_role_local_0_mailbox[3] "
+            "tcgen05_role_local_0_valid = tcgen05_role_local_0_mailbox_valid "
             "!= cutlass.Int32(0)",
             code,
         )
@@ -5915,9 +5874,9 @@ class TestCuteLowerings(unittest.TestCase):
         tail_region_pos = role_src.find("if True:", r2s_source_store_pos)
         first_barrier_pos = role_src.find(first_barrier, tail_region_pos)
         r2s_copy_pos = role_src.find(r2s_copy, first_barrier_pos)
-        shared_fence_pos = role_src.find(shared_fence, r2s_copy_pos)
-        second_barrier_pos = role_src.find(first_barrier, shared_fence_pos)
-        tma_store_copy_pos = role_src.find(tma_store_copy, second_barrier_pos)
+        second_barrier_pos = role_src.find(first_barrier, r2s_copy_pos)
+        shared_fence_pos = role_src.find(shared_fence, second_barrier_pos)
+        tma_store_copy_pos = role_src.find(tma_store_copy, shared_fence_pos)
         c_commit_pos = role_src.find(c_commit, tma_store_copy_pos)
 
         for needle, pos in (
@@ -5952,9 +5911,9 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertLess(r2s_source_store_pos, tail_region_pos, role_src)
         self.assertLess(tail_region_pos, first_barrier_pos, role_src)
         self.assertLess(first_barrier_pos, r2s_copy_pos, role_src)
-        self.assertLess(r2s_copy_pos, shared_fence_pos, role_src)
-        self.assertLess(shared_fence_pos, second_barrier_pos, role_src)
-        self.assertLess(second_barrier_pos, tma_store_copy_pos, role_src)
+        self.assertLess(r2s_copy_pos, second_barrier_pos, role_src)
+        self.assertLess(second_barrier_pos, shared_fence_pos, role_src)
+        self.assertLess(shared_fence_pos, tma_store_copy_pos, role_src)
         self.assertLess(tma_store_copy_pos, c_commit_pos, role_src)
         self.assertEqual(role_src.count("if True:"), 4, role_src)
         self.assertNotIn("_tcgen05_split_subtile", role_src)
@@ -10658,12 +10617,14 @@ class TestCuteLowerings(unittest.TestCase):
                 bound.to_code(cfg)
 
     def test_tcgen05_clc_cluster_n2_codegen_broadcast_markers(self) -> None:
-        """CLC 4-CTA broadcast codegen pins.
+        """CLC 4-CTA hardware multicast codegen pins.
 
-        The scheduler-warp publish must fan out to all four peers
-        (``lane < 4``) and derive each peer's (M, N) offsets from the
-        x-fastest cluster rank. The cluster_n=1 emission stays on the
-        two-peer M-only form.
+        Under ``cluster_m=2, cluster_n=2``, direct multicast CLC builds a
+        ``PipelineClcFetchAsync`` over the ``(2, 2, 1)`` cluster layout,
+        broadcasts responses via ``issue_clc_query(..., multicast=True)``
+        (with no ``_cute_store_shared_remote_x4`` mailbox broadcast), and
+        sizes the consumer group for 24 ``elect_one()`` warp releases
+        (6 consumer warps x 4 CTAs).
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -10706,11 +10667,15 @@ class TestCuteLowerings(unittest.TestCase):
                 tcgen05_warp_spec_scheduler_warps=1,
             )
             code = bound.to_code(cfg)
-        self.assertIn("tcgen05_clc_sched_peer_n", code)
-        peer_rank_var = "tcgen05_clc_sched_peer_rank"
-        self.assertIn(f"{peer_rank_var} < cutlass.Int32(4)", code)
-        self.assertIn("% cutlass.Int32(2)", code)
-        self.assertIn("// cutlass.Int32(2)", code)
+        self.assertIn("cutlass.pipeline.PipelineClcFetchAsync.create(", code)
+        self.assertIn("multicast=True)", code)
+        self.assertIn("cute.make_layout((2, 2, 1))", code)
+        self.assertIn(
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(24))",
+            code,
+        )
+        self.assertNotIn("_cute_store_shared_remote_x4", code)
 
     def test_tcgen05_persistent_cluster_n2_two_cta_runtime_correctness(
         self,

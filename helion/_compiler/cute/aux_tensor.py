@@ -732,6 +732,29 @@ def host_function_tcgen05_rowvec_aux_facts(
     )
 
 
+def host_function_has_tcgen05_non_broadcast_aux_load(
+    host_function: HostFunction,
+) -> bool:
+    """Whether any analyzed tcgen05 matmul store chain (adopted aux-only
+    stores included) loads a non-broadcast auxiliary tensor
+    (``broadcast_axis is None``), matching ``cute_mma._fallback_cluster_refusal``."""
+    graphs = host_function.device_ir.graphs
+    if not graphs:
+        return False
+    for mma_node in _tcgen05_aux_detector_mma_nodes(graphs):
+        analyzed_stores = analyze_tcgen05_matmul_store_chains(
+            graphs, mma_node, prove_aux_only_reorder=False
+        )
+        if analyzed_stores is None:
+            continue
+        for _store_node, chain in analyzed_stores:
+            if any(
+                leaf.broadcast_axis is None for leaf in chain.auxiliary_tensor_loads
+            ):
+                return True
+    return False
+
+
 def host_function_tcgen05_aux_loads_on_every_store(
     host_function: HostFunction,
 ) -> bool:

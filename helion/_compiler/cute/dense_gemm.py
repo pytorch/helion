@@ -18,6 +18,7 @@ from .cute_epilogue import _UnaryTensorExpr
 from .tcgen05_schedule_facts import prove_full_tile_schedule_facts
 
 if TYPE_CHECKING:
+    from .cute_epilogue import Tcgen05UnaryEpilogueChain
     from .tcgen05_schedule_facts import NativeGemm
 
 
@@ -52,6 +53,13 @@ class DenseGemmFacts:
     # default's, which keeps the tile it was measured with
     # (``CuteTcgen05DefaultTileHeuristic``).
     additive_aux: bool = False
+    # True ONLY on swapped dense GEMM facts (``tcgen05_swap_ab=True``) whose
+    # epilogue consists solely of adding a contiguous 1-D length-N bias vector
+    # along the broadcast-N axis (which indexes physical M after swapping and
+    # lowers as hoisted per-thread scalar colvec loads with zero bias SMEM).
+    # Always False on as-written ``DenseGemmFacts`` so as-written column-major
+    # bias kernels keep their own SMEM pricing and cluster rules unchanged.
+    swapped_colvec_bias: bool = False
     # The epilogue applies an elementwise op to the accumulator itself: a
     # ``_UnaryTensorExpr`` over the current value, such as a ReLU or a GELU,
     # a cast or arithmetic with a scalar literal (``acc * 0.5``, ``acc + 1.0``).
@@ -160,6 +168,34 @@ def _additive_aux_supported(
     m, n, _k = shape
     return (broadcast_axis is None and tensor.shape == (m, n)) or (
         broadcast_axis == 1 and tensor.shape == (n,)
+    )
+
+
+def is_single_rowvec_bias_epilogue(
+    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+) -> bool:
+    """Whether ``chain`` consists solely of adding one contiguous 1-D length-N
+    row-vector bias (``broadcast_axis == 1``) in fp16/bf16/fp32."""
+    if len(chain.steps) != 1:
+        return False
+    addend = _additive_aux(chain.steps[0].expr)
+    if addend is None or addend.broadcast_axis != 1:
+        return False
+    if addend.template not in ("{aux}", "({aux}).to(cutlass.Float32)"):
+        return False
+    tensor_node = addend.load_node.args[0]
+    if not isinstance(tensor_node, torch.fx.Node):
+        return False
+    tensor = tensor_node.meta.get("val")
+    if not isinstance(tensor, torch.Tensor):
+        return False
+    _m, n, _k = shape
+    return (
+        tensor.ndim == 1
+        and tensor.shape == (n,)
+        and tensor.stride() == (1,)
+        and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and _static_extents(tensor)
     )
 
 

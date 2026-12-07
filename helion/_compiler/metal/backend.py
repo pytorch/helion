@@ -31,7 +31,11 @@ from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
+from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
+from .lane_fold import BF16_CAST
+from .lane_fold import BF16_TRUNC
+from .lane_fold import MASKED_LOAD
 from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
 from .mask_elision import MppLinesUnavailable
@@ -40,6 +44,7 @@ from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
 from .msl_expr import parse_msl_expression
 from .msl_phases import PHASE_NAMESPACE
+from .msl_reduction import REDUCTION_NAMESPACE
 from .thread_counts import requested_threads
 from .thread_counts import serialize_auto_threads
 from .thread_counts import shrink_tile_threads
@@ -47,6 +52,7 @@ from .thread_counts import shrink_tile_threads
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     from torch._inductor.ops_handler import OpsHandler
 
@@ -54,6 +60,7 @@ if TYPE_CHECKING:
     from ...autotuner.search_surface import BackendSearchSurface
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ..aten_lowering import Lowering
     from ..aten_lowering import LoweringContext
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import BlockSizeInfo
@@ -80,6 +87,129 @@ if TYPE_CHECKING:
     from .tile_completion import TileCompletion
 
     InductorOpOverrides = OpsHandler[Any]
+
+
+#: Metal's scalar and vector type names, which generated code declares with.
+_MSL_TYPE_NAMES = frozenset(
+    scalar + width
+    for scalar in (
+        "bool",
+        "char",
+        "uchar",
+        "short",
+        "ushort",
+        "int",
+        "uint",
+        "long",
+        "ulong",
+        "half",
+        "float",
+        "bfloat",
+    )
+    for width in ("", "2", "3", "4")
+)
+
+#: Words the generated MSL spells unqualified, which a parameter or local of
+#: that name would hide or break.
+_MSL_RESERVED_WORDS = frozenset(
+    (
+        # C++ keywords (a Python keyword is never a parameter or local name).
+        "alignas",
+        "alignof",
+        "and_eq",
+        "asm",
+        "auto",
+        "bitand",
+        "bitor",
+        "case",
+        "catch",
+        "char16_t",
+        "char32_t",
+        "compl",
+        "const",
+        "const_cast",
+        "constexpr",
+        "decltype",
+        "default",
+        "delete",
+        "do",
+        "double",
+        "dynamic_cast",
+        "enum",
+        "explicit",
+        "export",
+        "extern",
+        "false",
+        "friend",
+        "goto",
+        "inline",
+        "mutable",
+        "namespace",
+        "new",
+        "noexcept",
+        "not_eq",
+        "nullptr",
+        "operator",
+        "or_eq",
+        "private",
+        "protected",
+        "public",
+        "register",
+        "reinterpret_cast",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "static_cast",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "thread_local",
+        "throw",
+        "true",
+        "typedef",
+        "typeid",
+        "typename",
+        "union",
+        "unsigned",
+        "using",
+        "virtual",
+        "void",
+        "volatile",
+        "wchar_t",
+        "xor",
+        "xor_eq",
+        # Metal's address spaces and function qualifiers.
+        "device",
+        "constant",
+        "threadgroup",
+        "thread",
+        "kernel",
+        "vertex",
+        "fragment",
+        # Fixed-width integer types.
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "size_t",
+        # Templates the body names: lane vectors and MPP's tensors.
+        "vec",
+        "tensor",
+        "extents",
+        "dextents",
+        "tensor_inline",
+        # Namespaces the body qualifies with.
+        "metal",
+        "c10",
+        "mpp",
+    )
+)
 
 
 def _contracted_reduction_blocks(device_ir: DeviceIR) -> set[int]:
@@ -584,16 +714,20 @@ class MetalBackend(Backend):
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
+        from .row_reduction_heuristic import MetalStreamingReductionHeuristic
+        from .slice_epilogue_heuristic import MetalSliceEpilogueHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
 
         return (
             MetalRowReductionHeuristic,
+            MetalStreamingReductionHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
             MetalMppMatmulHeuristic,
             MetalSplitReductionHeuristic,
+            MetalSliceEpilogueHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {
@@ -677,11 +811,40 @@ class MetalBackend(Backend):
         # The kernel's root grids and their trips, for screening autotune
         # candidates (``grid_budget``); recorded once the device IR is analysed.
         self._grid_roots: tuple[RootWork, ...] = ()
+        # Whether the kernel updates a tensor in place, in any graph; read by
+        # the view lowering (``aten_lowering.codegen_view_metal``).
+        self.lowers_in_place = False
+
+    def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
+        if node.meta.get("lowered_from_inplace"):
+            self.lowers_in_place = True
+        return super().pre_inductor_lowering(node)
 
     def reserved_device_names(self) -> frozenset[str]:
-        # The phase helpers' namespace: an argument of that name reaches the
-        # kernel renamed, so it can't pass for a phased launch's helpers.
-        return frozenset({PHASE_NAMESPACE})
+        # The phase helpers' namespace, the helpers a kernel body calls by
+        # name, Metal's scalar and vector type names and the other words the
+        # MSL spells unqualified: an argument or local of such a name reaches
+        # the kernel renamed, so it can't hide them.
+        from .lane_vectors import VECTOR_ALIGNED
+        from .lane_vectors import VECTOR_LOADS
+        from .lane_vectors import VECTOR_STORE
+        from .mpp_matmul import ROUND
+
+        return frozenset(
+            {
+                PHASE_NAMESPACE,
+                BF16_CAST,
+                BF16_TRUNC,
+                MASKED_LOAD,
+                ROUND,
+                VECTOR_ALIGNED,
+                *VECTOR_LOADS,
+                VECTOR_STORE,
+                REDUCTION_NAMESPACE,
+                *_MSL_TYPE_NAMES,
+                *_MSL_RESERVED_WORDS,
+            }
+        )
 
     @property
     def name(self) -> str:
@@ -998,6 +1161,21 @@ class MetalBackend(Backend):
 
         return METAL_SEARCH_SURFACE
 
+    def lane_repeat_read_proof(
+        self, renames: Mapping[str, str]
+    ) -> (
+        Callable[[ast.AST, frozenset[str], frozenset[str], frozenset[str]], bool] | None
+    ):
+        from ..device_function import DeviceFunction
+        from ..host_function import NoCurrentFunction
+        from .repeated_loop import prove_repeated_read_peer
+
+        try:
+            fn = DeviceFunction.current()
+        except NoCurrentFunction:
+            return None
+        return functools.partial(prove_repeated_read_peer, fn, renames)
+
     def register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
     ) -> None:
@@ -1005,8 +1183,10 @@ class MetalBackend(Backend):
         ``hl.barrier()`` separates two roots, one per phase
         (``MetalKernelFacts.tile_barrier``, which exposes ``metal_barrier``
         to the search)."""
+        from .lane_alias import register_lane_argument_overlap
         from .search_surface import kernel_facts
 
+        register_lane_argument_overlap(device_ir)
         self._register_search_surface(device_ir, config_spec)
         if [list(phase.roots) for phase in device_ir.phases] == [[0], [1]]:
             config_spec.backend_facts = dataclasses.replace(
@@ -1396,6 +1576,11 @@ class MetalBackend(Backend):
 
         return MetalRetry()
 
+    def new_device_state(self, config: Config) -> dict[tuple[str, str], bool]:
+        # The storage pairs this shader's launch checks
+        # (``lane_reduction.AliasChecks``).
+        return {}
+
     def finalize_kernel_def(
         self,
         fn_def: ast.FunctionDef,
@@ -1412,15 +1597,28 @@ class MetalBackend(Backend):
         (``MppLinesUnavailable``), as before they were kept so.  A pass that
         reads loads at the op names their tensors
         (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
-        shares its storage with a tensor the kernel writes."""
+        shares its storage with a tensor the kernel writes.  The operands the
+        plan staged for their run-time strides go to ``metal_jit`` too
+        (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
+        from .lane_reduction import record_alias_checks
         from .metal_jit import assembled_buffers_fit
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
+        from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
+        from .repeated_loop import register_repeated_stores
 
+        register_repeated_stores(ctx.device_function, fn_def)
+        record_alias_checks(ctx.device_function, fn_def)
         plan = self.mpp_plan
         if plan is None:
             return []
         statements = ctx.device_function.codegen.module_statements
+        if plan.runtime_strides:
+            statements.append(
+                statement_from_string(
+                    f"{RUNTIME_STRIDES_GLOBAL} = {plan.runtime_strides!r}"
+                )
+            )
         if self.invariant_views:
             names = sorted(
                 {
@@ -1696,10 +1894,14 @@ class MetalBackend(Backend):
     def after_device_codegen(
         self, codegen: GenerateAST, host: HostFunction, config: Config
     ) -> None:
+        from ..device_function import TensorArg
+        from .atomic_ops import guard_atomic_adds
+        from .lane_reduction import add_alias_check
         from .multi_root import guard_root
         from .multi_root import guard_roots
         from .multi_root import record_repeated_reads
         from .multi_root import write_updates_once
+        from .reduction_strategy import MetalPersistentReductionStrategy
         from .ticketed_phases import order_phases
 
         if not self._root_dims:
@@ -1709,9 +1911,35 @@ class MetalBackend(Backend):
         if len(self._root_dims) == 1:
             # An in-place update that the root's own threads repeat lands once.
             function = codegen.device_function
-            guarded = guard_root(function, launch)
+            guard_atomic_adds(function, launch)
+            prove_store_owners = any(
+                isinstance(strategy, MetalPersistentReductionStrategy)
+                and strategy.folds_beside_slices
+                for strategy in function.tile_strategy.strategies
+            )
+            guarded = guard_root(
+                function, launch, prove_store_owners=prove_store_owners
+            )
             write_updates_once([cast("list[ast.stmt]", function.body)], guarded)
             record_repeated_reads(function, guarded)
+            if guarded.apart:
+                renames = function.variable_renames()
+                params = {
+                    renames.get(arg.name, arg.name)
+                    for arg in function.arguments
+                    if isinstance(arg, TensorArg)
+                }
+                # A pair codegen proves apart (an allocation of the kernel's
+                # own) needs no check; a name that is no buffer argument is no
+                # memory a caller passes.
+                disjoint = {
+                    frozenset(renames.get(name, name) for name in pair)
+                    for pair in function.proven_disjoint_tensor_pairs()
+                }
+                checks = cast("dict[tuple[str, str], bool]", function.backend_state)
+                for target, other in sorted(guarded.apart):
+                    if other in params and frozenset((target, other)) not in disjoint:
+                        add_alias_check(checks, target, other, strict=True)
             return
         # Each root fits a threadgroup, but their per-axis maximum need not:
         # refuse here rather than when Metal builds the pipeline.  A phased
@@ -1940,7 +2168,12 @@ class MetalBackend(Backend):
         block_size_var: str | None = None,
         threads_in_group: int | None = None,
         dtype: torch.dtype | None = None,
+        operand: torch.Tensor | None = None,
     ) -> str:
+        """``operand``, the reduced value's fake tensor, which Metal's
+        reduction strategies pass (``reduction_strategy.OperandCollective``),
+        lets a value the same along the lower thread axes fold one copy per
+        run (``reduction.uniform_below``)."""
         from .reduction import reduction_expr
 
         # The thread count comes from the strategy that owns block_size_var.
@@ -1950,6 +2183,7 @@ class MetalBackend(Backend):
             reduction_type,
             block_size_var=block_size_var,
             dtype=dtype,
+            operand=operand,
         )
 
     def is_indexed_reduction(self, reduction_type: str) -> bool:
@@ -2000,6 +2234,37 @@ class MetalBackend(Backend):
             value=value,
             index=index,
             dtype=dtype,
+        )
+
+    def admits_fold_beside_slices(self, block_id: int, twins: list[int]) -> bool:
+        """Admit the scalar, single-root case with just one folded axis.
+
+        The other persistent blocks need only walk their slice positions;
+        none can add a nested fold. Keep the existing admission for matmuls,
+        selections and scans, whose ownership is not a scalar reduction's.
+        """
+        from ...language.atomic_ops import ATOMIC_OPS
+        from ...language.reduce_ops import _reduce
+        from ...language.scan_ops import _associative_scan
+        from ..compile_environment import CompileEnvironment
+        from ..host_function import HostFunction
+        from .search_surface import kernel_facts
+
+        env = CompileEnvironment.current()
+        device_ir = HostFunction.current().device_ir
+        return (
+            len(device_ir.grid_block_ids) == 1
+            and not kernel_facts(env.config_spec).scalar_matmuls
+            and not _contracted_reduction_blocks(device_ir).difference(
+                (block_id, *twins)
+            )
+            and not any(
+                node.target in ATOMIC_OPS
+                or node.target
+                in (torch.ops.aten.topk.default, _associative_scan, _reduce)
+                for graph in device_ir.graphs
+                for node in graph.graph.nodes
+            )
         )
 
     def create_reduction_strategy(
@@ -2228,6 +2493,12 @@ class MetalBackend(Backend):
         finally:
             settings.autotune_budget_seconds = original_budget
 
+    @property
+    def controls_fp_contraction(self) -> bool:
+        # ``#pragma clang fp contract(off)`` heads the shader
+        # (``_constants.NO_FP_CONTRACTION_GLOBAL``).
+        return True
+
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
@@ -2238,6 +2509,10 @@ class MetalBackend(Backend):
             # MSL emission takes the setting's max, min and folds.
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{FAST_MATH_GLOBAL} = True"
+            )
+        if not CompileEnvironment.current().settings.fp_contraction:
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{NO_FP_CONTRACTION_GLOBAL} = True"
             )
         dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:

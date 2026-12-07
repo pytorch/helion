@@ -59,6 +59,8 @@ from helion._testing import patch_target_facts
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_dense_tcgen05 import plain_mm_into as _plain_mm_into
+from helion._testing.cute_mma_dag import flat_bmm as _flat_bmm
 from helion._testing.cute_pdl import CONTROL_DELAY as _CONTROL_DELAY
 from helion._testing.cute_pdl import PRODUCER_BLOCK as _BLOCK
 from helion._testing.cute_pdl import PRODUCER_GRID as _PRODUCER_GRID
@@ -1883,3 +1885,144 @@ class TestCutePdl(TestCase):
         self.assertGreater(
             _stale_graph_runs(middle_then_copy, x, sources, sources, 4), 0
         )
+
+    def test_flat_two_cta_per_sm_pdl_waits_before_tmem_alloc_orders_bmm(
+        self,
+    ) -> None:
+        # tcgen05 TMEM exists on SM10x (not SM120/SM121); 2 CTAs/SM at
+        # 128x64x64 ab=4 c=2 needs >= 227 KiB per-CTA opt-in SMEM.
+        props = torch.cuda.get_device_properties(DEVICE)
+        if props.major != 10:
+            pytest.skip("tcgen05 requires SM10x")
+        if props.shared_memory_per_block_optin < 232448:
+            pytest.skip("requires >= 232448 B opt-in SMEM for 2 CTAs/SM")
+        num_sm = props.multi_processor_count
+        if num_sm <= 16:
+            pytest.skip("requires >16 SMs for partial 2-CTA/SM wave")
+        # 8 tiles per batch (m=1024, bm=128, n=64, bn=64); pick batch so
+        # num_sm < batch * 8 < 2 * num_sm on any SM10x GPU (B200/GB200/GB300).
+        batch = max(1, (3 * num_sm // 2) // 8)
+        assert num_sm < batch * 8 < 2 * num_sm
+        a = torch.empty(batch, 1024, 512, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.ones(batch, 64, 512, dtype=torch.bfloat16, device=DEVICE).transpose(
+            1, 2
+        )
+        cfg = helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="flat",
+            tcgen05_ab_stages=4,
+            tcgen05_acc_stages=1,
+            cute_pdl=True,
+        )
+        bound = _flat_bmm.bind((a, b))
+        code = bound.to_code(cfg)
+        self.assertEqual(code.count(_WAIT), 1)
+        self.assertLess(
+            code.index(_WAIT), code.index("tcgen05_tmem_allocator.allocate(")
+        )
+        fn = bound.compile_config(cfg)
+        control = _attribute_only_control(bound, code)
+        sources = [torch.full_like(a, value) for value in (1.0, 2.0)]
+        references = [
+            torch.full(
+                (batch, 1024, 64), value * 512.0, dtype=torch.bfloat16, device=DEVICE
+            )
+            for value in (1.0, 2.0)
+        ]
+        # Moved wait orders reads behind a late-writing releasing producer in a
+        # CUDA graph; stripping the wait exposes stale reads.
+        self.assertEqual(
+            _stale_graph_runs(lambda x: fn(x, b), a, sources, references, 4), 0
+        )
+        self.assertGreater(
+            _stale_graph_runs(lambda x: control(x, b), a, sources, references, 4), 0
+        )
+
+    def test_direct_multicast_clc_matches_and_orders_behind_producer(self) -> None:
+        props = torch.cuda.get_device_properties(DEVICE)
+        if props.major != 10:
+            pytest.skip("tcgen05 CLC requires SM10x")
+
+        gen = torch.Generator(device=DEVICE).manual_seed(0)
+        a_rand = torch.randn(
+            1000, 512, dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / (512**0.5)
+        b_rand = torch.randn(
+            2048, 512, dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ).t()
+        ref_rand = torch.mm(a_rand, b_rand)
+        a = torch.empty_like(a_rand)
+        b_ones = torch.ones_like(b_rand)
+        out = torch.empty(1000, 2048, dtype=torch.bfloat16, device=DEVICE)
+
+        # Verify non-uniform tile mapping on 2x1 and 2x2 fallback-cluster CLC.
+        for cluster_n, fallback in ((1, False), (2, True)):
+            kw: dict[str, object] = {
+                "block_sizes": [256, 128, 64],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": cluster_n,
+                "tcgen05_persistence_model": "clc_persistent",
+                "tcgen05_strategy": "role_local_with_scheduler",
+                "tcgen05_warp_spec_scheduler_warps": 1,
+                "tcgen05_ab_stages": 4,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+                "cute_pdl": True,
+            }
+            if fallback:
+                kw["tcgen05_fallback_cluster"] = True
+            bound = helion.kernel(
+                _plain_mm_into.fn,
+                static_shapes=True,
+                backend="cute",
+                autotune_effort="none",
+            ).bind((a_rand, b_rand, out))
+            cfg = bound.config_spec.normalized_config(helion.Config(**kw))
+            code = bound.to_code(cfg)
+            self.assertIn("cutlass.pipeline.PipelineClcFetchAsync.create(", code)
+            self.assertIn("multicast=True)", code)
+            self.assertNotIn("_cute_store_shared_remote_x4", code)
+            fn = bound.compile_config(cfg)
+            out.zero_()
+            fn(a_rand, b_rand, out)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                out.float(), ref_rand.float(), atol=5e-2, rtol=2e-2
+            )
+
+            if fallback:
+                sources = [torch.full_like(a, value) for value in (1.0, 2.0)]
+                references = [
+                    torch.full(
+                        (1000, 2048), value * 512.0, dtype=torch.bfloat16, device=DEVICE
+                    )
+                    for value in (1.0, 2.0)
+                ]
+
+                def run_into(
+                    x: torch.Tensor, f: Callable[..., object] = fn
+                ) -> torch.Tensor:
+                    dst = torch.empty_like(out)
+                    f(x, b_ones, dst)
+                    return dst
+
+                self.assertEqual(
+                    _stale_graph_runs(run_into, a, sources, references, 4), 0
+                )
+                # Negative control: strip TMA's wait (the first occurrence,
+                # keeping the scheduler warp's wait so CLC queries remain valid)
+                # and confirm the CUDA graph exposes stale reads.
+                control_fn = _attribute_only_control(
+                    bound, code, expected_waits=3, strip_count=1
+                )
+                self.assertGreater(
+                    _stale_graph_runs(
+                        lambda x, cf=control_fn: run_into(x, cf),
+                        a,
+                        sources,
+                        references,
+                        4,
+                    ),
+                    0,
+                )

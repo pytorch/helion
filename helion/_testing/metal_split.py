@@ -50,8 +50,11 @@ def split_gemv_reference(args: tuple[torch.Tensor, ...]) -> torch.Tensor:
 
 @helion.kernel(backend="metal", static_shapes=True)
 def reduced_in_loop(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """x @ W.T with each K chunk summed inside the loop, across its threads:
-    nothing is reduced after it."""
+    """A decayed dot-product carry, with a collective on every K step.
+
+    The decay makes it unsafe to defer the current tile's sum until after
+    the loop: later iterations observe it through the carry.
+    """
     m, k = x.size()
     n = w.size(0)
     bk = hl.register_block_size(1, k)
@@ -61,6 +64,6 @@ def reduced_in_loop(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         for tile_k in hl.tile(k, block_size=bk):
             xk = x[tile_m, tile_k].to(F32)
             wk = w[tile_n, tile_k].to(F32)
-            acc = acc + (xk.unsqueeze(1) * wk.unsqueeze(0)).sum(2)
+            acc = acc * 0.5 + (xk.unsqueeze(1) * wk.unsqueeze(0)).sum(2)
         out[tile_m, tile_n] = acc
     return out

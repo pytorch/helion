@@ -22,6 +22,7 @@ from ....autotuner.config_fragment import IntegerFragment
 from ....exc import InvalidConfig
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
@@ -84,11 +85,15 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KE
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_MIN_TILES
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_AB_STAGES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_C_STAGES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
@@ -361,16 +366,21 @@ CUTE_TCGEN05_TUNABLE_KEYS: tuple[str, ...] = (
     TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY,
     TCGEN05_CTA_GROUP_CONFIG_KEY,
     TILE_N_KEY,
+    SWAP_AB_KEY,
     CLUSTER_M_KEY,
     CLUSTER_N_KEY,
     AB_STAGES_KEY,
     TCGEN05_REGION_AB_STAGES_CONFIG_KEY,
     TCGEN05_REGION_C_STAGES_CONFIG_KEY,
+    TCGEN05_REGION_SPLIT_K_CONFIG_KEY,
     TCGEN05_REGION_PID_TYPES_CONFIG_KEY,
+    TCGEN05_MERGE_ROOTS_CONFIG_KEY,
     MATERIALIZED_PDL_KEY,
     ACC_STAGES_KEY,
     C_STAGES_KEY,
     TCGEN05_SPLIT_K_CONFIG_KEY,
+    TCGEN05_MEMBER_MAJOR_CONFIG_KEY,
+    TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY,
     TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY,
     TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY,
     TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY,

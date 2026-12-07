@@ -547,3 +547,121 @@ def test_trips_count_a_loop_that_steps_down() -> None:
     assert _trips((8, 0, -3)) == 3
     assert _trips((0, 8, -1)) == 0
     assert _trips((0, 8, 0)) == 0
+
+
+def test_masked_and_hinted_packets_share_across_one_trip_loops() -> None:
+    # A producer whose loads are predicated (_cute_load_v16b_if, as affine
+    # vectorization emits for multi-reduction loops) shares them both with
+    # sibling loads in the same loop and with a consumer loop using plain or
+    # L2-hinted loads under the same guard, and prefetches a late masked load
+    # under its combined guard.
+    text = f"""
+    pid = cutlass.Int32(cute.arch.block_idx()[0])
+    for t1 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B1)):
+        for lane_1 in range(2):
+            base_1 = t1 + (cutlass.Int32(lane_1) * 8 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8
+            p0 = _cute_load_v16b_if(x.iterator + pid * 96 + base_1, base_1 < 96, {VT}, 'nc_l2_first')
+            acc = acc + p0[0]
+            p1 = _cute_load_v16b_if(x.iterator + pid * 96 + base_1, base_1 < 96, {VT}, 'nc_l2_first')
+            acc2 = acc2 + p1[0]
+    (m.iterator + pid).store(acc)
+    for t2 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B2)):
+        for lane_2 in range(2):
+            base_2 = t2 + (cutlass.Int32(lane_2) * 8 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8
+            if base_2 < 96:
+                q = _cute_load_nc_l2_evict_first_16b(x.iterator + pid * 96 + base_2, {VT})
+                s = _cute_load_v16b_if(y.iterator + pid * 96 + base_2, base_2 < 80, {VT})
+                _cute_store_u16_vec(out.iterator + pid * 96 + base_2, [q[0] + s[0]])
+    """
+    out = _run_with(text)
+    assert out.count("_cute_load_v16b_if(x.iterator") == 1
+    assert out.count("_cute_load_v16b_if(y.iterator") == 1
+    assert "_cute_load_nc_l2_evict_first_16b(" not in out
+    assert "p0 = _one_trip_packets_0[lane_1]" in out
+    assert "p1 = _one_trip_packets_0[lane_1]" in out
+    assert "q = _one_trip_packets_0[lane_2]" in out
+    assert "s = _one_trip_packets_1[lane_2]" in out
+    assert "base_1 < 96 and base_1 < 80" in out
+    assert "for lane_1 in cutlass.range_constexpr(2)" in out
+    assert "for lane_2 in cutlass.range_constexpr(2)" in out
+
+
+def test_constant_true_masked_packet_keeps_cache_policy() -> None:
+    # A masked packet simplified to predicate True drops its predicate only
+    # when unhinted and <= 16 bytes; a hinted one keeps its policy so two-level
+    # cache reload seeds keep distinct policies.
+    unhinted = f"""
+    pid = cutlass.Int32(cute.arch.block_idx()[0])
+    for t1 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B1)):
+        for lane_1 in range(2):
+            base_1 = t1 + (cutlass.Int32(lane_1) * 8 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8
+            p0 = _cute_load_v16b_if(x.iterator + pid * 96 + base_1, True, {VT})
+            acc = acc + p0[0]
+    (m.iterator + pid).store(acc)
+    for t2 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B2)):
+        for lane_2 in range(2):
+            base_2 = t2 + (cutlass.Int32(lane_2) * 8 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8
+            q = _cute_load_v16b_if(x.iterator + pid * 96 + base_2, True, {VT})
+            _cute_store_u16_vec(out.iterator + pid * 96 + base_2, [q[0]])
+    """
+    out_plain = _run_with(unhinted)
+    assert "cute.arch.load(x.iterator" in out_plain
+    assert "_cute_load_v16b_if(" not in out_plain
+
+    hinted = unhinted.replace(f", True, {VT})", f", True, {VT}, 'l1_l2_last')")
+    out_hinted = _run_with(hinted)
+    assert out_hinted.count("_cute_load_v16b_if(x.iterator") == 1
+    assert "'l1_l2_last'" in out_hinted
+
+
+def test_masked_packet_predicates_keep_narrowing_int32_casts_distinct() -> None:
+    # Two predicates differing only by a narrowing cutlass.Int32(...) cast must
+    # neither share one packet key nor drop an outer guard in the equality check.
+    text = f"""
+    pid = cutlass.Int32(cute.arch.block_idx()[0])
+    limit = cutlass.Int64(4294967295)
+    for t1 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B1)):
+        for lane_1 in range(2):
+            base_1 = t1 + (cutlass.Int32(lane_1) * 8 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8
+            p0 = _cute_load_v16b_if(x.iterator + pid * 96 + base_1, cutlass.Int32(limit) > 0, {VT})
+            acc = acc + p0[0]
+            if cutlass.Int32(limit) > 0:
+                p1 = _cute_load_v16b_if(y.iterator + pid * 96 + base_1, limit > 0, {VT})
+                acc2 = acc2 + p1[0]
+    (m.iterator + pid).store(acc)
+    for t2 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B2)):
+        for lane_2 in range(2):
+            base_2 = t2 + (cutlass.Int32(lane_2) * 8 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8
+            q = _cute_load_v16b_if(x.iterator + pid * 96 + base_2, limit > 0, {VT})
+            s = _cute_load_v16b_if(y.iterator + pid * 96 + base_2, limit > 0, {VT})
+            _cute_store_u16_vec(out.iterator + pid * 96 + base_2, [q[0] + s[0]])
+    """
+    out = _run_with(text)
+    assert "p0 = _cute_load_v16b_if(x.iterator" in out
+    assert "p1 = _cute_load_v16b_if(y.iterator" in out
+    assert out.count("_cute_load_v16b_if(x.iterator") == 2
+    assert out.count("_cute_load_v16b_if(y.iterator") == 2
+    assert "if cutlass.Int32(limit) > 0:" in out
+
+    # Same protection when the narrowing cast lives inside the lane loop's base
+    # assignment rather than directly in the predicate expression.
+    base_cast_text = f"""
+    pid = cutlass.Int32(cute.arch.block_idx()[0])
+    limit = cutlass.Int64(4294967295)
+    for t1 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B1)):
+        for lane_1 in range(2):
+            base_1 = cutlass.Int32(limit + lane_1)
+            p0 = _cute_load_v16b_if(x.iterator + pid * 96 + lane_1 * 8, base_1 > 0, {VT})
+            acc = acc + p0[0]
+    (m.iterator + pid).store(acc)
+    for t2 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(_B2)):
+        for lane_2 in range(2):
+            base_2 = limit + lane_2
+            q = _cute_load_v16b_if(x.iterator + pid * 96 + lane_2 * 8, base_2 > 0, {VT})
+            _cute_store_u16_vec(out.iterator + pid * 96 + lane_2 * 8, [q[0]])
+    """
+    out_base = _run_with(base_cast_text)
+    assert "_one_trip_packets_" not in out_base
+    assert "p0 = _cute_load_v16b_if(x.iterator" in out_base
+    assert "q = _cute_load_v16b_if(x.iterator" in out_base
+    assert out_base.count("_cute_load_v16b_if(x.iterator") == 2

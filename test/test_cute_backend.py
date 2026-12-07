@@ -19242,6 +19242,21 @@ class TestCuteBackend(TestCase):
             (full_tcgen05_plan, False, True),
             ({**full_tcgen05_plan, "n_size": 136}, False, False),
             (
+                {**full_tcgen05_plan, "n_size": 136, "tma_clipped_edges": True},
+                False,
+                True,
+            ),
+            (
+                {
+                    **full_tcgen05_plan,
+                    "n_size": 136,
+                    "m_size": 0,
+                    "tma_clipped_edges": True,
+                },
+                False,
+                False,
+            ),
+            (
                 {
                     **full_tcgen05_plan,
                     "orientation": "nm",

@@ -338,6 +338,12 @@ def _tcgen05_early_pdl_release(
     """
     placement = fn.config.config.get("cute_pdl_release", CUTE_PDL_RELEASE_DEFAULT)
     if placement == "auto":
+        if fn.cute_state.tcgen05.pdl_clc_after_tma_release:
+            # Direct multicast CLC emits a single release right after the
+            # TMA-load loop exits (once ``try_cancel`` has drained all pending
+            # clusters) instead of at entry, where the dependent grid would
+            # race ``try_cancel``.
+            return body
         placement = _implicit_pdl_release(fn, "entry")
     if placement == "launch":
         placement = "entry"

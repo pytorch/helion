@@ -26,8 +26,11 @@ from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_CHOICES
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import DenseAlignedNPlan
 from ..dense_aligned_n import batched_aligned_n_default_tile
@@ -39,9 +42,12 @@ from ..dense_aligned_n import dense_aligned_n_defaults
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import dense_aligned_n_plan
 from ..dense_aligned_n import dense_aligned_n_sixteen_bit
+from ..dense_aligned_n import merged_one_cta_aligned_n_widths
+from ..dense_aligned_n import one_cta_aligned_n_config
 from ..dense_aligned_n import one_cta_aligned_n_defaults
 from ..dense_aligned_n import one_cta_aligned_n_widths
 from ..dense_aligned_n import pair_tile_wave_cost
+from ..dense_aligned_n import transposed_pair_tile_orientation
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
 from ..grouped_row_union import PAIRED_CLC_SCHEDULE
@@ -72,18 +78,26 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODES_STAGED
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_REGION_CLC_LAUNCH_PROJECTION
+from ..tcgen05_constants import TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
-from ..tcgen05_constants import TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -100,12 +114,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from ....autotuner.config_fragment import BlockSizeFragment
     from ....runtime.config import PidTypeLiteral
     from ...compile_environment import CompileEnvironment
+    from ...device_ir import GraphInfo
     from ..dense_gemm import DenseGemmFacts
     from ..grouped_prefix_adaptive_n import GroupedPrefixAdaptiveNProfile
+    from ..tcgen05_schedule_facts import NativeGemm
 
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
@@ -372,11 +389,11 @@ def _shared_ring_flat_launches(
 
     A launch left flat (``inherit``) keeps the kernel's ring unless its
     ``tcgen05_region_ab_stages`` entry replaces it (``_stage_config``);
-    the entries bind only with the complete two-CTA region schedule
-    (``_normalize_epilogue_fanout`` drops them otherwise), and a
+    the entries bind only with a complete region schedule, two-CTA or
+    one-CTA (``_normalize_epilogue_fanout`` drops them otherwise), and a
     persistent launch's ring is validated per region
-    (``_validate_cta_group_config``).  Empty where no launch reads the
-    kernel's knob.
+    (``_validate_cta_group_config``, ``_normalize_region_launches``).  Empty
+    where no launch reads the kernel's knob.
     """
     if config.get("pid_type") != "flat":
         return []
@@ -385,7 +402,10 @@ def _shared_ring_flat_launches(
     if (
         not isinstance(counts, list)
         or len(counts) != len(pid_types)
-        or smem._materialized_paired_stage_limits(state, config) is None
+        or (
+            smem._materialized_paired_stage_limits(state, config) is None
+            and smem._materialized_one_cta_stage_limits(state, config) is None
+        )
     ):
         counts = [0] * len(pid_types)
     return [
@@ -405,7 +425,7 @@ def _region_two_cta_schedule_supported(
     of a fission plan.  An ordered barrier chain's whole-kernel config
     keeps the flat recipe of its ``inherit`` launches; its persistent
     launches receive the paired recipe by projection
-    (``TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION``), so only the
+    (``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``), so only the
     launch-independent coordinates are judged there.
     """
     if state.region_pid_type_search_enabled:
@@ -735,10 +755,15 @@ def region_launch_config(
     ``materialized_fission_codegen._stage_config`` renders exactly this
     (the normalizer judges what the renderer sees): under a flat ordered
     chain's ``tcgen05_region_pid_types`` a persistent launch takes its
-    pid type and the paired pipeline's fixed coordinates
-    (``TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION``) while an ``inherit``
+    pid type and the persistent pipeline's fixed coordinates
+    (``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``; its CTA group and
+    cluster stay the config's, two-CTA or one-CTA), a ``persistent_clc``
+    launch the CLC pipeline's over them
+    (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), while an ``inherit``
     launch sheds the cluster; a non-zero ``tcgen05_region_ab_stages`` /
     ``tcgen05_region_c_stages`` entry replaces the shared ring depth; a
+    ``tcgen05_region_split_k`` entry above 1 becomes the launch's
+    ``tcgen05_split_k`` (its persistent split units); a
     launch that does not own a shared-fanout pair drops the fanout and
     its placement; a launch with no operand a staged ring carries (none,
     or only a boolean mask) takes the register aux reads, and one without
@@ -753,7 +778,9 @@ def region_launch_config(
         pid_type = pid_types[region]
         if pid_type != TCGEN05_REGION_PID_TYPE_INHERIT:
             launch["pid_type"] = pid_type
-            launch.update(TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION)
+            launch.update(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
+            if pid_type == TCGEN05_REGION_PID_TYPE_CLC:
+                launch.update(TCGEN05_REGION_CLC_LAUNCH_PROJECTION)
         else:
             launch["tcgen05_cluster_m"] = 1
             launch["tcgen05_cluster_n"] = 1
@@ -764,6 +791,13 @@ def region_launch_config(
             count = stages[region]
             if type(count) is int and count:
                 launch[f"tcgen05_{kind}_stages"] = count
+    splits = launch.pop(TCGEN05_REGION_SPLIT_K_CONFIG_KEY, None)
+    if isinstance(splits, list) and region < len(splits):
+        split = splits[region]
+        if type(split) is int and split > 1:
+            # the launch's (tile, split) units (``CuteTcgen05MatmulPlan
+            # .persistent_split_k``)
+            launch[TCGEN05_SPLIT_K_CONFIG_KEY] = split
     if launch.get(FANOUT_CONFIG_KEY) == "shared":
         if owns_fanout_pair is None:
             axes = set(state.materialized_matmul_block_ids[region])
@@ -879,10 +913,19 @@ def small_n_persistent_zero_fill_tile(state: CuteTcgen05Config) -> bool:
 def narrow_n_pair_gemm(state: CuteTcgen05Config) -> bool:
     """A GEMM one narrow N tile wide (``TCGEN05_TWO_CTA_NARROW_BLOCK_N``),
     which runs the 256 x N CtaGroup.TWO pair; M may end in a partial pair
-    tile. A registered block size whose range leaves out the pair's tile
+    tile, and N may end before the tile does (more than 64 columns), which
+    the pair's TMA store clips. The fragment check below keeps that to the
+    GEMMs the search gives a 128-wide N tile and a 256-row M tile, which
+    under 128 columns only ``search_plan``'s tall narrow-N carrier does. A
+    registered block size whose range leaves out the pair's tile
     (``hl.register_block_size(16, 64)`` for N) keeps its range."""
     extents = state.matmul_compile_time_static_extents
-    if extents is None or extents[1] != TCGEN05_TWO_CTA_NARROW_BLOCK_N:
+    if extents is None or not (
+        isinstance(extents[1], int)
+        and TCGEN05_TWO_CTA_NARROW_BLOCK_N // 2
+        < extents[1]
+        <= TCGEN05_TWO_CTA_NARROW_BLOCK_N
+    ):
         return False
     fragments = _matmul_block_fragments(state)
     return fragments is None or (
@@ -953,41 +996,446 @@ def _dense_aligned_n_bounds(
 
 
 def _dense_aligned_n_plan(
-    state: CuteTcgen05Config, config: dict[str, object]
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    partial_output_row_slots: int = 0,
+    region: int | None = None,
 ) -> DenseAlignedNPlan | None:
+    """The aligned-N plan of the GEMM ``config`` tiles: the standalone GEMM,
+    or -- with ``region``, by default the launch being rendered
+    (``CuteTcgen05Config.render_region``) -- that GEMM launch of independent
+    roots (``_region_dense_aligned_n_plan``)."""
     if config.get(TILE_N_KEY, 0) == 0:
         return None
+    if region is None:
+        region = state.render_region
+    if region is not None:
+        return _region_dense_aligned_n_plan(
+            state,
+            config,
+            region,
+            partial_output_row_slots=partial_output_row_slots,
+        )
     view = _matmul_config_view(state, config)
     bounds = _dense_aligned_n_bounds(state)
-    facts = state.dense_gemm_facts
+    swapped = config.get(SWAP_AB_KEY) is True
+    facts = state.swapped_dense_gemm_facts if swapped else state.dense_gemm_facts
+    expected_block_ids = (
+        None
+        if state.matmul_block_ids is None
+        else (
+            (
+                state.matmul_block_ids[1],
+                state.matmul_block_ids[0],
+                state.matmul_block_ids[2],
+            )
+            if swapped
+            else state.matmul_block_ids
+        )
+    )
+    expected_shape = (
+        None
+        if state.matmul_compile_time_static_extents is None
+        else (
+            (
+                state.matmul_compile_time_static_extents[1],
+                state.matmul_compile_time_static_extents[0],
+                state.matmul_compile_time_static_extents[2],
+            )
+            if swapped
+            else state.matmul_compile_time_static_extents
+        )
+    )
     if (
         view is None
         or bounds is None
         or facts is None
-        or facts.block_ids != state.matmul_block_ids
-        or facts.shape != state.matmul_compile_time_static_extents
+        or facts.block_ids != expected_block_ids
+        or facts.shape != expected_shape
         or facts.input_dtype != state.matmul_input_dtype
         or config.get("pid_type") not in state.allowed_pid_types
+        or (
+            swapped
+            and (
+                config.get("tcgen05_cluster_n", 1) != 1
+                or one_cta_aligned_n_config(config)
+            )
+        )
     ):
         return None
     blocks, mi, ni, ki = view
-    rowvec_facts = state.rowvec_aux_facts
+    if swapped:
+        mi, ni = ni, mi
+        bounds = (bounds[1], bounds[0], bounds[2])
+        m_paired = _swapped_dense_aligned_n_m_paired(state)
+    else:
+        m_paired = _dense_aligned_n_m_pair_envelope(state)
+    if config.get(TILE_N_KEY, 0) in N_PAIRED_ALIGNED_N_CHOICES:
+        # Explicit N-paired aligned-N configs (carrier 512) validate against
+        # the physical dimension's unpinned extent even when the autotuner did
+        # not widen the N search cap from 256 to 512; user-registered bounds
+        # and structural pins still bind.
+        n_block = state.config_spec.block_sizes.block_id_lookup(facts.block_ids[1])
+        pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+        if (
+            n_block.registered_bounds is None
+            and n_block.structural_pin is None
+            and n_block.bounded_by_block_id is None
+            and n_block.dim_max_size >= pair_bn
+            and bounds[1][1] < pair_bn
+        ):
+            bounds = (bounds[0], (bounds[1][0], pair_bn), bounds[2])
+    rowvec_facts = None if swapped else state.rowvec_aux_facts
     return dense_aligned_n_plan(
-        state.dense_gemm_facts,
+        facts,
         config,
         cast("tuple[int, int, int]", (blocks[mi], blocks[ni], blocks[ki])),
         bounds=bounds,
         sm_pairs=_sm_pairs(state),
-        m_paired=_dense_aligned_n_m_pair_envelope(state),
+        m_paired=m_paired,
         sm_count=state.device_sm_count,
-        batched_partial_tiles=state.flat_edge_tma,
-        smem_facts=state.pipeline_smem_facts,
+        batched_partial_tiles=False if swapped else state.flat_edge_tma,
+        smem_facts=None if swapped else state.pipeline_smem_facts,
         row_stage_itemsizes=(
             ()
             if rowvec_facts is None
             else tuple(row.itemsize for row in rowvec_facts.rows)
         ),
+        row_stage_promoted_count=(
+            0
+            if rowvec_facts is None
+            else sum(row.promoted for row in rowvec_facts.rows)
+        ),
+        partial_output_row_slots=0 if swapped else partial_output_row_slots,
     )
+
+
+def _region_dense_aligned_n_plan(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    region: int,
+    *,
+    partial_output_row_slots: int = 0,
+) -> DenseAlignedNPlan | None:
+    """``_dense_aligned_n_plan`` for GEMM launch ``region`` of independent
+    roots: the launch's own dense facts
+    (``CuteTcgen05Config.materialized_dense_gemm_facts``), tile bounds,
+    pipeline SMEM facts and bias rows (``materialized_row_operands``), on
+    the CTA pair's 256-row tile (no M-paired tile) or the single-CTA
+    aligned-N tile (64 or 128 rows).  ``config`` is the
+    launch's config (``region_launch_config``)."""
+    if region >= len(state.materialized_dense_gemm_facts):
+        return None
+    dense = state.materialized_dense_gemm_facts[region]
+    view = _matmul_config_view(state, config, region=region)
+    if (
+        dense is None
+        or view is None
+        or dense.block_ids != state.materialized_matmul_block_ids[region]
+        or dense.shape != state.materialized_matmul_shapes[region]
+        # The merged launch runs the family's 256-row CTA pair or its
+        # one-CTA tile (64 or 128 rows); the 128-row pair prices whole
+        # carrier tiles.
+        or not (
+            (
+                config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+                and config.get("tcgen05_cluster_m") == 2
+                and view[0][view[1]] == TCGEN05_TWO_CTA_BLOCK_M
+            )
+            or (
+                config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") != "two"
+                and config.get("tcgen05_cluster_m", 1) == 1
+                and view[0][view[1]] in ONE_CTA_ALIGNED_N_BLOCK_MS
+            )
+        )
+    ):
+        return None
+    bounds = []
+    for axis in dense.block_ids:
+        spec = state.config_spec.block_sizes.block_id_lookup(axis)
+        if spec.bounded_by_block_id is not None:
+            return None
+        fragment = cast("BlockSizeFragment", spec._fragment(state.config_spec))
+        bounds.append(
+            (max(spec.min_size, fragment.low), min(spec.max_size, fragment.high))
+        )
+    # A pinned N block is an exact tile, not a carrier that may shrink.
+    if bounds[1][0] == bounds[1][1]:
+        return None
+    blocks, mi, ni, ki = view
+    # The launch's own entries of the per-grid keys (one per root's grid),
+    # which the family pins as a standalone GEMM's (``loop_orders``).
+    spec = state.config_spec
+    region_config = dict(config)
+    for key, keyed in (
+        ("loop_orders", spec.loop_orders),
+        ("l2_groupings", spec.l2_groupings),
+    ):
+        values = config.get(key)
+        if isinstance(values, list) and dense.block_ids[0] in keyed.valid_block_ids():
+            index = keyed.block_id_to_index(dense.block_ids[0])
+            if index < len(values):
+                region_config[key] = [values[index]]
+    return dense_aligned_n_plan(
+        dense,
+        region_config,
+        cast("tuple[int, int, int]", (blocks[mi], blocks[ni], blocks[ki])),
+        bounds=cast(
+            "tuple[tuple[int, int], tuple[int, int], tuple[int, int]]", tuple(bounds)
+        ),
+        sm_pairs=_sm_pairs(state),
+        sm_count=state.device_sm_count,
+        batched_partial_tiles=state.flat_edge_tma,
+        smem_facts=state.materialized_pipeline_facts[region],
+        row_stage_itemsizes=tuple(
+            dtype.itemsize for dtype, _extent in state.materialized_row_operands[region]
+        ),
+        partial_output_row_slots=partial_output_row_slots,
+    )
+
+
+def merged_aligned_n_config(
+    state: CuteTcgen05Config, config: dict[str, object], width: int
+) -> dict[str, object]:
+    """``config``, a merged launch of independent roots
+    (``tcgen05_merge_roots``), on the aligned-N family's tile at physical
+    width ``width``: every root's 256-row CTA pair behind the power-of-two
+    carrier ``carrier_n(width)`` with 64-deep K blocks (the 16-bit pair of
+    ``dense_aligned_n_plan``), its auxiliary loads after the accumulator
+    wait (the placement the family pins).  bf16 1000x2880 into N = 4096,
+    512, 512 at width 144: 116 + 16 + 16 = 148 tiles of 256x144, 1.95
+    waves of 76 pairs (the 256x256 pair: 80 tiles, 1.05 waves)."""
+    values = dict(config)
+    blocks = list(cast("list[object]", values["block_sizes"]))
+    for axes in state.materialized_matmul_block_ids:
+        for axis, size in zip(
+            axes,
+            (
+                TCGEN05_TWO_CTA_BLOCK_M,
+                carrier_n(width),
+                DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+            ),
+            strict=True,
+        ):
+            index = _config_block_index(state, axis)
+            if index is not None and index < len(blocks):
+                blocks[index] = size
+    values["block_sizes"] = blocks
+    values[TILE_N_KEY] = width
+    values["tcgen05_cluster_m"] = 2
+    values["tcgen05_cluster_n"] = 1
+    values[TCGEN05_CTA_GROUP_CONFIG_KEY] = "two"
+    # The values the family pins (``dense_aligned_n_defaults``) where the
+    # config gives others: each root's grid order, the swizzle, the grid
+    # multiplier, the layout overrides, the aux placement.
+    orders = values.get("loop_orders")
+    if isinstance(orders, list):
+        orders = list(orders)
+        keyed = state.config_spec.loop_orders
+        for axes in state.materialized_matmul_block_ids:
+            if axes[0] in keyed.valid_block_ids():
+                index = keyed.block_id_to_index(axes[0])
+                if index < len(orders) and isinstance(orders[index], list):
+                    # the identity of the root's own grid (a batched root's
+                    # leads with its batch axis)
+                    orders[index] = list(range(len(orders[index])))
+        values["loop_orders"] = orders
+    for key, pinned in (
+        ("tcgen05_l2_swizzle_size", 1),
+        ("num_sm_multiplier", 1),
+        (
+            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
+            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+        ),
+        *((key, None) for key in TCGEN05_LAYOUT_OVERRIDES_KEYS),
+    ):
+        if key in values:
+            values[key] = pinned
+    return values
+
+
+def merged_aligned_n_plans(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> list[DenseAlignedNPlan] | None:
+    """Every root's aligned-N plan on its launch config
+    (``region_launch_config``), or None when one root has none."""
+    plans = []
+    for region in range(len(state.materialized_matmul_block_ids)):
+        plan = _dense_aligned_n_plan(
+            state, region_launch_config(state, config, region), region=region
+        )
+        if plan is None:
+            return None
+        plans.append(plan)
+    return plans
+
+
+def merged_one_cta_aligned_n_config(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    width: int,
+    *,
+    block_m: int = 64,
+    block_k: int = DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+) -> dict[str, object]:
+    """``config``, a merged launch of independent roots, on the single-CTA
+    aligned-N tile at physical width ``width`` behind ``carrier_n(width)``."""
+    values = dict(config)
+    blocks = list(cast("list[object]", values["block_sizes"]))
+    for axes in state.materialized_matmul_block_ids:
+        for axis, size in zip(axes, (block_m, carrier_n(width), block_k), strict=True):
+            index = _config_block_index(state, axis)
+            if index is not None and index < len(blocks):
+                blocks[index] = size
+    values["block_sizes"] = blocks
+    values[TILE_N_KEY] = width
+    values["tcgen05_cluster_m"] = 1
+    values["tcgen05_cluster_n"] = 1
+    values[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+    orders = values.get("loop_orders")
+    if isinstance(orders, list):
+        orders = list(orders)
+        keyed = state.config_spec.loop_orders
+        for axes in state.materialized_matmul_block_ids:
+            if axes[0] in keyed.valid_block_ids():
+                index = keyed.block_id_to_index(axes[0])
+                if index < len(orders) and isinstance(orders[index], list):
+                    orders[index] = list(range(len(orders[index])))
+        values["loop_orders"] = orders
+    for key, pinned in (
+        ("tcgen05_l2_swizzle_size", 1),
+        ("num_sm_multiplier", 1),
+        *((key, None) for key in TCGEN05_LAYOUT_OVERRIDES_KEYS),
+    ):
+        if key in values:
+            values[key] = pinned
+    return values
+
+
+def region_one_cta_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The single-CTA aligned widths a merged launch of 64-row plain K-major
+    16-bit roots may take, ranked best first
+    (``merged_one_cta_aligned_n_widths``): those whose roots end N uniformly
+    and whose every root proves a single-CTA aligned-N plan at a K packet in
+    ``ONE_CTA_ALIGNED_N_BLOCK_KS``."""
+    cached = state.region_one_cta_aligned_n_widths_cache
+    if cached is not None:
+        return cached
+    widths: tuple[int, ...] = ()
+    count = len(state.materialized_matmul_block_ids)
+    shapes = state.materialized_matmul_shapes
+    if (
+        state.region_merge_search_enabled
+        and count >= 2
+        and state.device_sm_count > 0
+        and len(state.materialized_dense_gemm_facts) == count
+        and all(
+            dense is not None
+            and dense.batch is None
+            and dense.plain_epilogue
+            and dense.rhs_k_major
+            and dense.shape[0] == 64
+            for dense in state.materialized_dense_gemm_facts
+        )
+        and all(
+            batch == 1 for batch in (state.materialized_matmul_batches or (1,) * count)
+        )
+    ):
+        base: dict[str, object] = {
+            "block_sizes": [
+                cast("BlockSizeFragment", item._fragment(state.config_spec)).default()
+                for item in state.config_spec.block_sizes
+            ],
+            "pid_type": "flat",
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+            TCGEN05_REGION_PID_TYPES_CONFIG_KEY: [
+                TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
+            ]
+            * count,
+            "tcgen05_region_ab_stages": [2] * count,
+            "tcgen05_c_stages": 2,
+        }
+        widths = tuple(
+            width
+            for width in merged_one_cta_aligned_n_widths(
+                shapes, block_m=64, sm_count=state.device_sm_count
+            )
+            if merged_root_edges_uniform(shapes, 64, width)
+            and any(
+                merged_aligned_n_plans(
+                    state,
+                    merged_one_cta_aligned_n_config(
+                        state, base, width, block_m=64, block_k=bk
+                    ),
+                )
+                is not None
+                for bk in ONE_CTA_ALIGNED_N_BLOCK_KS
+            )
+        )
+    state.region_one_cta_aligned_n_widths_cache = widths
+    return widths
+
+
+def region_all_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """Every aligned physical width searchable on a merged launch: the CTA
+    pair's (``region_aligned_n_widths``) and the single-CTA tile's
+    (``region_one_cta_aligned_n_widths``)."""
+    combined = set(region_aligned_n_widths(state)) | set(
+        region_one_cta_aligned_n_widths(state)
+    )
+    return tuple(width for width in ONE_CTA_ALIGNED_N_CHOICES if width in combined)
+
+
+def region_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The physical widths a merged launch of independent roots may take:
+    those every root's aligned-N plan proves on the family's tile
+    (``merged_aligned_n_config``) over the two-CTA region schedule.
+    Computed once per problem."""
+    cached = state.region_aligned_n_widths_cache
+    if cached is not None:
+        return cached
+    widths: tuple[int, ...] = ()
+    count = len(state.materialized_matmul_block_ids)
+    if (
+        state.region_merge_search_enabled
+        and count >= 2
+        and len(state.materialized_dense_gemm_facts) == count
+        and all(
+            dense is not None and dense_aligned_n_sixteen_bit(dense.input_dtype)
+            for dense in state.materialized_dense_gemm_facts
+        )
+    ):
+        spec = state.config_spec
+        base: dict[str, object] = {
+            "block_sizes": [
+                cast("BlockSizeFragment", item._fragment(spec)).default()
+                for item in spec.block_sizes
+            ],
+            "pid_type": "flat",
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+            TCGEN05_REGION_PID_TYPES_CONFIG_KEY: [
+                TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
+            ]
+            * count,
+            "tcgen05_region_ab_stages": [2] * count,
+            "tcgen05_c_stages": 2,
+        }
+        widths = tuple(
+            width
+            for width in ALIGNED_N_CHOICES
+            # every root's last N tile partial on the width, or none's
+            # (``merged_roots``' one kernel for every root)
+            if merged_root_edges_uniform(
+                state.materialized_matmul_shapes, TCGEN05_TWO_CTA_BLOCK_M, width
+            )
+            and smem._materialized_paired_stage_limits(
+                state, merged_aligned_n_config(state, base, width)
+            )
+            is not None
+        )
+    state.region_aligned_n_widths_cache = widths
+    return widths
 
 
 def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
@@ -1006,6 +1454,15 @@ def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
     )
 
 
+TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM = 7
+TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN = 8
+TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH = 192
+# Minimum aligned width for 1-wave swapped M-paired grids with an even 512-row
+# M' tile count (eligible for 4x1 B-multicast + hybrid (128,32)+(128,16),
+# e.g. 512x144 on 1000x5120x2880 -> 10x7 = 70 pairs = 35 4x1 clusters).
+TCGEN05_SWAPPED_M_PAIR_4X1_ONE_WAVE_MIN_WIDTH = 144
+
+
 def m_pair_grid_outnumbers_pairs(state: CuteTcgen05Config, m: int, n: int) -> bool:
     """Whether an ``m x n`` grid of 512x256 M-paired tiles holds more tiles
     than one wave of CTA pairs (``_sm_pairs``)."""
@@ -1013,21 +1470,86 @@ def m_pair_grid_outnumbers_pairs(state: CuteTcgen05Config, m: int, n: int) -> bo
     return tiles > _sm_pairs(state)
 
 
-def _dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
-    """Whether the aligned-N family's search samples and seeds the M-paired
-    tile here (``dense_aligned_n_block_ms``): the kernel admits ``block_m=512``
-    and its 512x256 tiles outnumber the CTA pairs, so a narrower width can fill
-    the grid's last wave (bf16 512x30528: 120 tiles on 76 pairs). A grid of
-    fewer tiles than pairs keeps the 256-row pairs' widths, where the M-paired
-    tile's narrow widths would re-read 512 rows of A per few columns of B
-    (bf16 512x5632x2048: 22 tiles)."""
+def _m_pair_aligned_n_one_wave_fits(
+    state: CuteTcgen05Config,
+    m: int,
+    n: int,
+    *,
+    require_n_edge: bool,
+    min_width: int = TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH,
+) -> bool:
+    """Shared one-wave M-paired aligned-N fit check: ``m`` is divisible by 512,
+    512x256 fits within one wave of ``_sm_pairs``, and some aligned width in
+    ``[min_width, 256)`` runs within one wave filling at least 7/8 of
+    ``_sm_pairs`` with at most ``TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION``
+    (1/16) padded N columns."""
     from . import repair
 
-    facts = state.dense_gemm_facts
-    if facts is None or not repair._m_pair_block_m_is_valid(state):
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    sm_pairs = _sm_pairs(state)
+    if m % pair_bm != 0 or n <= 0:
         return False
+    if require_n_edge and n % TCGEN05_TWO_CTA_BLOCK_N == 0:
+        return False
+    m_tiles = m // pair_bm
+    if m_tiles * -(-n // TCGEN05_TWO_CTA_BLOCK_N) > sm_pairs:
+        return False
+    for width in ALIGNED_N_CHOICES:
+        if width < min_width or width >= TCGEN05_TWO_CTA_BLOCK_N or width > n:
+            continue
+        n_tiles = -(-n // width)
+        tiles = m_tiles * n_tiles
+        padded = n_tiles * width
+        if (
+            tiles <= sm_pairs
+            and tiles * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN
+            >= sm_pairs * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM
+            and padded - n <= padded * repair.TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION
+        ):
+            return True
+    return False
+
+
+def m_pair_aligned_n_one_wave_valid(state: CuteTcgen05Config, m: int, n: int) -> bool:
+    """Whether a one-wave M-paired (block_m=512) aligned-N tile fits an N-edge
+    ``m x n`` grid with high SM fill and low padding (``require_n_edge=True``).
+
+    bf16 4096x2112x7168 on GB300 (76 SM pairs): 512x256 pads 192 of 2304
+    columns (8.3%) across 72 pairs, while 512x240 runs the same 72 pairs
+    (94.7% of one wave) with 48 padded columns (2.2%) and fits ab_stages=4
+    (cold autotune: 65.77 burst / 76.86 sustained us vs cuBLASLt 68.09 / 79.24;
+    same-process A/B: 66.07 / 77.10 vs cuBLASLt 68.28 / 78.79)."""
+    return _m_pair_aligned_n_one_wave_fits(state, m, n, require_n_edge=True)
+
+
+def _dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
+    """Whether the aligned-N family's search samples and seeds the M-paired
+    tile here (``dense_aligned_n_block_ms``): either the kernel admits
+    ``block_m=512`` and its 512x256 tiles outnumber the CTA pairs so a narrower
+    width can fill the last wave (bf16 512x30528: 120 tiles on 76 pairs), or
+    the M-paired aligned-N envelope holds on a one-wave N-edge grid whose wide
+    aligned width fills at least 7/8 of one wave with at most 1/16 padding
+    (``m_pair_aligned_n_one_wave_valid``, e.g. bf16 4096x2112x7168 at 512x240,
+    72 tiles on 76 pairs). Lower-fill one-wave grids keep the 256-row pairs'
+    widths, where narrow M-paired tiles would re-read 512 rows of A per few
+    columns of B (bf16 512x5632x2048: 22 tiles)."""
+    from . import repair
+
+    if not _dense_aligned_n_m_pair_envelope(state):
+        return False
+    facts = state.dense_gemm_facts
+    assert facts is not None
     m, n, _k = facts.shape
-    return m_pair_grid_outnumbers_pairs(state, m, n)
+    if repair._m_pair_block_m_is_valid(state) and m_pair_grid_outnumbers_pairs(
+        state, m, n
+    ):
+        return True
+    constraints = state.cluster_m2_search_constraints
+    return (
+        constraints is not None
+        and not constraints.one_wave_only
+        and m_pair_aligned_n_one_wave_valid(state, m, n)
+    )
 
 
 def _dense_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
@@ -1227,8 +1749,10 @@ def _dense_aligned_n_width_plans(
     its wave fill pays for the clipped columns by
     ``TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN``. The search (``search=True``),
     which measures its samples, also tries the widths in between (144, 176:
-    nvjet's 2-CTA tiles on GB300) and every clipped width the model ranks
-    ahead of the references (``TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN``).
+    nvjet's 2-CTA tiles on GB300), every clipped width the model ranks ahead
+    of the references (``TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN``), and
+    the rounded-up width of a single-tile odd-16 N
+    (``_dense_aligned_n_odd16_roundup``).
     """
     facts = state.dense_gemm_facts
     if not (search or _dense_aligned_n_seedable(state, width)):
@@ -1237,6 +1761,7 @@ def _dense_aligned_n_width_plans(
         facts is not None
         and facts.shape[1] % width
         and width not in _dense_aligned_n_clipped_widths(state, search=search)
+        and not (search and width == _dense_aligned_n_odd16_roundup(state))
     ):
         return
     yield from _dense_aligned_n_proved_plans(state, width)
@@ -1263,8 +1788,50 @@ def _dense_aligned_n_seedable(state: CuteTcgen05Config, width: int) -> bool:
     return width % 32 == 0 or not _dense_aligned_n_sixteen_bit(state)
 
 
+def _dense_aligned_n_odd16_roundup(state: CuteTcgen05Config) -> int | None:
+    """The next multiple of 32 above a single-tile odd-16 N width, when it is
+    an aligned-N width the family proves: a plain row-major 16-bit rank-2
+    GEMM whose N fits in one pair tile (64 < N < 256) and is divisible by
+    neither 32 nor 48 (80, 176, 208 -> 96, 192, 224; 144 and 240 already get
+    (128, 48) subtiles on 256-row pairs, and 144 -> 160 on 128-row pairs was
+    not measured).
+
+    At N = 176 (11 x 16), the exact-fit width forces CuTe's epilogue tile
+    down to 16-column TMA subtiles (11 subtiles per tile), whereas rounding up
+    to 192 (3 x 64) widens the subtiles to (128, 64) on 256-row pairs and
+    (64, 64) on 128-row pairs (3 subtiles each), with the pair's TMA store
+    clipping the 16 extra columns (``cute_mma``'s
+    ``tcgen05_use_output_edge_tma_store_for_full_tiles``). GB300, bf16
+    39200x176x192 (CUDA graphs over rotating inputs, burst / sustained,
+    QuACK 7.27 / 6.65 us): 256x176 c2 ab8 7.59 / 7.07, 128x176 c2 ab8
+    9.13 / 8.60, 128x192 c4 ab9 6.80 / 6.23 us.
+    """
+    dense = state.dense_gemm_facts
+    if (
+        dense is None
+        or not _dense_aligned_n_sixteen_bit(state)
+        or not dense.plain_epilogue
+        or dense.batch is not None
+        or dense.output_column_major
+    ):
+        return None
+    n = dense.shape[1]
+    if not (64 < n < TCGEN05_TWO_CTA_BLOCK_N and n % 32 == 16 and n % 48 != 0):
+        return None
+    rounded = n + 16
+    if rounded not in ALIGNED_N_CHOICES:
+        return None
+    if not _dense_aligned_n_proved(state, rounded):
+        return None
+    return rounded
+
+
 def _dense_aligned_n_proved_plans(
-    state: CuteTcgen05Config, width: int, *, block_m: int | None = None
+    state: CuteTcgen05Config,
+    width: int,
+    *,
+    block_m: int | None = None,
+    c_stages: int = 2,
 ) -> Iterator[tuple[dict[str, Any], DenseAlignedNPlan]]:
     """``_dense_aligned_n_width_plans`` without the clipped-width choice, on
     the family's default pair M or ``block_m``."""
@@ -1315,7 +1882,7 @@ def _dense_aligned_n_proved_plans(
                     state, bm=block_m, bn=carrier_n(width), bk=bk
                 ),
                 "pid_type": pid,
-                "tcgen05_c_stages": 2,
+                "tcgen05_c_stages": c_stages,
             }
             if facts.batch is not None:
                 # A matrix's tiles run together, sharing its narrow
@@ -1324,6 +1891,21 @@ def _dense_aligned_n_proved_plans(
             plan = _dense_aligned_n_plan(state, values)
             if plan is not None:
                 yield values, plan
+
+
+def merged_root_edges_uniform(
+    shapes: Sequence[tuple[int, int, int]], bm: int, bn: int
+) -> bool:
+    """Whether the roots of a merged launch (``tcgen05_merge_roots``) all end
+    their M axis, and all end their N axis, the same way on a ``bm x bn``
+    tile: each axis in a partial tile in every root, or in none.
+
+    Power-of-two merged launches lower every root under the launch's
+    combined edge flags so unlike roots still merge; aligned-N widths
+    (``tcgen05_tile_n``) still require uniform edges so every root's
+    ``dense_aligned_n_plan`` prices the same partial-output row stages.
+    """
+    return len({(m % bm != 0, n % bn != 0) for m, n, _k in shapes}) <= 1
 
 
 def _sm_pairs(state: CuteTcgen05Config) -> int:
@@ -1563,27 +2145,385 @@ def _dense_aligned_n_proved(
 def _dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     """Physical widths the search samples, in seed order: every seeded width
     (``_dense_aligned_n_width_plans``) and the search's own
-    (``search=True``: the 16-multiples and the clipped widths the model ranks
-    ahead of every proved width), and the single-CTA tile's
-    (``_one_cta_aligned_n_widths``)."""
+    (``search=True``: the 16-multiples, the clipped widths the model ranks
+    ahead of every proved width, and ``_dense_aligned_n_odd16_roundup``), and
+    the single-CTA tile's (``_one_cta_aligned_n_widths``)."""
     one_cta = _one_cta_aligned_n_widths(state)
     return tuple(
         width
-        for width in ALIGNED_N_CHOICES
+        for width in ONE_CTA_ALIGNED_N_CHOICES
         if width in one_cta
-        or next(_dense_aligned_n_width_plans(state, width, search=True), None)
-        is not None
-        or next(_dense_aligned_n_width_plans(state, width), None) is not None
+        or (
+            width in ALIGNED_N_CHOICES
+            and (
+                next(_dense_aligned_n_width_plans(state, width, search=True), None)
+                is not None
+                or next(_dense_aligned_n_width_plans(state, width), None) is not None
+            )
+        )
     )
+
+
+def _swapped_m_paired_one_wave_admissible(
+    m: int, n: int, k: int, *, sm_pairs: int
+) -> bool:
+    """Whether swapping an unbatched 16-bit GEMM unlocks a 1-wave M-paired
+    ``512xN`` 4x1 B-multicast cluster (even 512-row M' tiles, whole K) while
+    the as-written 256x256 grid exceeds one wave and M is not divisible by 512.
+
+    Example: bf16 1000x5120x2880 on GB300 (76 SM pairs) or B200 (74 SM pairs):
+    as-written 256x256 runs 4x20 = 80 pairs (> 1 wave) and M=1000 cannot M-pair
+    without M-edge waste, whereas swapped 512x144 runs 10x7 = 70 pairs (35 4x1
+    clusters, 1 wave, 0% M' waste, 0.8% N' pad).
+    """
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if (
+        sm_pairs <= 0
+        or n < 2 * pair_bm
+        or n % pair_bm != 0
+        or (n // pair_bm) % 2 != 0
+        or m % pair_bm == 0
+        or k % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        or k // DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K <= TCGEN05_PAIR_TILE_FIXED_KBLOCKS
+    ):
+        return False
+    as_written_256 = -(-m // TCGEN05_TWO_CTA_BLOCK_M) * -(-n // TCGEN05_TWO_CTA_BLOCK_N)
+    if as_written_256 <= sm_pairs:
+        return False
+    m_pair_tiles = n // pair_bm
+    return any(
+        m_pair_tiles * -(-m // width) <= sm_pairs
+        for width in ALIGNED_N_CHOICES
+        if width <= m
+    )
+
+
+def register_swapped_dense_gemm_facts(
+    state: CuteTcgen05Config,
+    gemm: NativeGemm | None,
+    graphs: Sequence[GraphInfo],
+) -> None:
+    """Register the optional ``tcgen05_swap_ab=True`` dense-GEMM facts when
+    ``gemm`` is an unbatched plain or single-rowvec-bias rank-2 16-bit GEMM
+    with K-major A and either N-major or K-major B whose transposed orientation
+    beats the as-written pair-tile wave model (or unlocks a 1-wave M-paired
+    ``512xN`` 4x1 cluster).
+
+    Always resets prior state first so repeated fact registration cannot retain
+    stale swapped facts."""
+    from ..cute_mma import _tcgen05_swap_ab_pair_admissible
+    from ..dense_gemm import DenseGemmFacts
+    from ..dense_gemm import is_single_rowvec_bias_epilogue
+
+    state.swap_ab_option_node = None
+    state.swapped_dense_gemm_facts = None
+    state._swapped_dense_aligned_n_widths_cache = None
+    dense = state.dense_gemm_facts
+    if (
+        state.swap_ab
+        or gemm is None
+        or gemm.node is None
+        or not gemm.transposed_output_ring
+        or dense is None
+        or dense.batch is not None
+        or dense.output_column_major
+        or dense.exchange_bytes != 0
+        or bool(dense.row_reduction_partials)
+    ):
+        return
+    is_swapped_colvec_bias = (
+        not dense.plain_epilogue
+        and is_single_rowvec_bias_epilogue(gemm.chain, dense.shape)
+    )
+    if not (dense.plain_epilogue or is_swapped_colvec_bias):
+        return
+    m, n, k = dense.shape
+    bounds = _dense_aligned_n_bounds(state)
+    sm_pairs = _sm_pairs(state)
+    if (
+        bounds is None
+        or not (bounds[1][0] <= TCGEN05_TWO_CTA_BLOCK_M <= bounds[1][1])
+        or not (bounds[0][0] <= TCGEN05_TWO_CTA_BLOCK_N <= bounds[0][1])
+        or not (bounds[2][0] <= DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K <= bounds[2][1])
+        or not _tcgen05_swap_ab_pair_admissible(gemm.candidate, gemm.node, graphs)
+        or not (
+            transposed_pair_tile_orientation(
+                m, n, k, sm_pairs=sm_pairs, b_n_major=not dense.rhs_k_major
+            ).transposes
+            or _swapped_m_paired_one_wave_admissible(m, n, k, sm_pairs=sm_pairs)
+        )
+    ):
+        return
+    m_id, n_id, k_id = dense.block_ids
+    state.swap_ab_option_node = gemm.node.name
+    state.swapped_dense_gemm_facts = DenseGemmFacts(
+        (n_id, m_id, k_id),
+        (n, m, k),
+        dense.input_dtype,
+        dense.capacity_bytes,
+        output_dtype=dense.output_dtype,
+        output_column_major=True,
+        plain_epilogue=dense.plain_epilogue,
+        additive_aux=dense.additive_aux,
+        swapped_colvec_bias=is_swapped_colvec_bias,
+        rhs_k_major=True,
+    )
+
+
+def _swapped_dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
+    """Whether ``tcgen05_swap_ab=True`` admits the M-paired tile (swapped
+    ``block_m=512``, mapped onto program N) for
+    ``state.swapped_dense_gemm_facts`` (plain or ``swapped_colvec_bias``):
+    two-CTA cluster search is active and not one-wave-only, swapped M is
+    divisible by 512, and either swapped 512x256 outnumbers one wave
+    (``m_pair_grid_outnumbers_pairs``) or an aligned width fits one wave via
+    ``_m_pair_aligned_n_one_wave_fits(..., require_n_edge=False)`` (down to
+    ``TCGEN05_SWAPPED_M_PAIR_4X1_ONE_WAVE_MIN_WIDTH`` (144) when the 512-row
+    M' tile count is even so 4x1 B-multicast + hybrid 32+16 applies, else
+    ``TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH`` (192))."""
+    dense = state.swapped_dense_gemm_facts
+    constraints = state.cluster_m2_search_constraints
+    if (
+        dense is None
+        or (state.aux_kernel_detected and not dense.swapped_colvec_bias)
+        or dense.batch is not None
+        or constraints is None
+        or constraints.one_wave_only
+    ):
+        return False
+    m, n, _k = dense.shape
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if m % pair_bm != 0 or n <= 0:
+        return False
+    min_width = (
+        TCGEN05_SWAPPED_M_PAIR_4X1_ONE_WAVE_MIN_WIDTH
+        if (m // pair_bm) % 2 == 0
+        else TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH
+    )
+    return m_pair_grid_outnumbers_pairs(state, m, n) or _m_pair_aligned_n_one_wave_fits(
+        state, m, n, require_n_edge=False, min_width=min_width
+    )
+
+
+def _swapped_dense_aligned_n_block_ms(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """Pair Ms admitted for ``tcgen05_swap_ab=True`` inside the swapped M
+    bounds (program N bounds, including 512-row M-paired tiles when
+    ``_swapped_dense_aligned_n_m_paired`` holds), default 256 first."""
+    dense = state.swapped_dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if dense is None or bounds is None:
+        return ()
+    low, high = bounds[1]
+    return tuple(
+        bm
+        for bm in dense_aligned_n_block_ms(
+            dense.input_dtype,
+            n=dense.shape[1],
+            output_column_major=dense.output_column_major,
+            plain_epilogue=dense.plain_epilogue,
+            m_paired=_swapped_dense_aligned_n_m_paired(state),
+            swapped_colvec_bias=dense.swapped_colvec_bias,
+        )
+        if low <= bm <= high
+    )
+
+
+def _swapped_dense_aligned_n_proved_plans(
+    state: CuteTcgen05Config,
+    width: int,
+    *,
+    block_m: int = TCGEN05_TWO_CTA_BLOCK_M,
+) -> Iterator[tuple[dict[str, Any], DenseAlignedNPlan]]:
+    """Proved ``tcgen05_swap_ab=True`` aligned-N pair plans for one physical
+    width on ``state.swapped_dense_gemm_facts``."""
+    dense = state.swapped_dense_gemm_facts
+    pid = _preferred_persistent_pid_type(state)
+    if (
+        not state.search_enabled
+        or dense is None
+        or pid is None
+        or not _tcgen05_mma_impl_allowed()
+        or (
+            dense.shape[0] % block_m
+            and dense.shape[2] % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        )
+    ):
+        return
+    # Swapped block_sizes: program M (= MMA N) carries carrier_n(width),
+    # program N (= MMA M) carries block_m.
+    values: dict[str, Any] = {
+        **_dense_aligned_n_surface(state, acc_stages=2),
+        SWAP_AB_KEY: True,
+        TILE_N_KEY: width,
+        "block_sizes": _matmul_seed_block_sizes(
+            state,
+            bm=carrier_n(width),
+            bn=block_m,
+            bk=DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+        ),
+        "pid_type": pid,
+        "tcgen05_c_stages": 2,
+    }
+    plan = _dense_aligned_n_plan(state, values)
+    if plan is not None:
+        yield values, plan
+
+
+def _swapped_dense_aligned_n_ranked_widths(
+    state: CuteTcgen05Config, block_m: int
+) -> list[tuple[float, int]]:
+    """Ranked ``(wave_cost, width)`` of swapped aligned-N widths (whole or
+    clipped) beating the swapped power-of-two pair references."""
+    dense = state.swapped_dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if dense is None or bounds is None:
+        return []
+    m, n, k = dense.shape
+    low, high = bounds[0]
+    references = [w for w in (64, 128, TCGEN05_TWO_CTA_BLOCK_N) if low <= w <= high]
+    candidates = [
+        width
+        for width in ALIGNED_N_CHOICES
+        if next(
+            _swapped_dense_aligned_n_proved_plans(state, width, block_m=block_m), None
+        )
+        is not None
+    ]
+    if not references or not candidates:
+        return []
+
+    def cost(width: int) -> float:
+        return pair_tile_wave_cost(
+            m, n, k, width=width, block_m=block_m, sm_pairs=_sm_pairs(state)
+        )
+
+    whole_refs = [width for width in candidates if n % width == 0]
+    ref_cost = min(map(cost, (*references, *whole_refs)))
+    limit = (1.0 - TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN) * ref_cost
+    picked = [
+        (cost(width), width)
+        for width in candidates
+        if n % width == 0 or cost(width) <= limit
+    ]
+    return sorted(picked, key=lambda item: (item[0], -item[1]))
+
+
+def _swapped_dense_aligned_n_n_paired_one_wave_widths(
+    state: CuteTcgen05Config,
+) -> tuple[int, ...]:
+    """One-wave N-paired aligned-N widths (``N_PAIRED_ALIGNED_N_CHOICES``,
+    e.g. ``352 = 2 x 176``) on ``state.swapped_dense_gemm_facts``: plain
+    16-bit K-major-B swapped GEMMs whose whole 256-row M' tiles exceed one
+    wave at ``256x256`` but fit within one wave at ``256 x width`` filling at
+    least 7/8 of ``_sm_pairs`` with at most 1/16 N'-padding and both subtiles
+    starting inside N' (``N' % width == 0 or N' % width > width // 2``).
+
+    On GB300 bf16 ``1000x6144x4096`` (swapped ``6144x1000x4096``, 76 SM
+    pairs): ``256x256`` takes 96 pairs (> 1 wave), while N-paired ``256x352``
+    (``2x176``, ``ab=5``) runs 24x3 = 72 pairs (94.7% of 1 wave, 5.3% pad)
+    reading the 50 MB weight matrix 3x instead of 4x."""
+    from . import repair
+
+    dense = state.swapped_dense_gemm_facts
+    sm_pairs = _sm_pairs(state)
+    if (
+        dense is None
+        or not dense.plain_epilogue
+        or not dense.rhs_k_major
+        or dense.batch is not None
+        or not dense_aligned_n_sixteen_bit(dense.input_dtype)
+        or sm_pairs <= 0
+    ):
+        return ()
+    m, n, k = dense.shape
+    if (
+        m % TCGEN05_TWO_CTA_BLOCK_M != 0
+        or k % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        or n <= 0
+        or n % TCGEN05_TWO_CTA_BLOCK_N == 0
+    ):
+        return ()
+    m_tiles = m // TCGEN05_TWO_CTA_BLOCK_M
+    if m_tiles * -(-n // TCGEN05_TWO_CTA_BLOCK_N) <= sm_pairs:
+        return ()
+    candidates: list[tuple[float, int]] = []
+    for width in N_PAIRED_ALIGNED_N_CHOICES:
+        sub_w = width // 2
+        if n <= sub_w or (n % width != 0 and n % width <= sub_w):
+            continue
+        n_tiles = -(-n // width)
+        tiles = m_tiles * n_tiles
+        padded = n_tiles * width
+        if (
+            tiles <= sm_pairs
+            and tiles * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN
+            >= sm_pairs * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM
+            and padded - n <= padded * repair.TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION
+        ):
+            candidates.append(((padded - n) / padded, width))
+    candidates.sort()
+    return tuple(width for _pad, width in candidates)
+
+
+def _swapped_dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """Aligned physical widths admitted for ``tcgen05_swap_ab=True``, cached
+    on the facts, bounds, and device properties."""
+    dense = state.swapped_dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if dense is None or bounds is None:
+        return ()
+    key = (
+        dense,
+        state.device_sm_count,
+        bounds,
+        tuple(state.allowed_pid_types),
+        state.search_enabled,
+        _tcgen05_mma_impl_allowed(),
+    )
+    cached = state._swapped_dense_aligned_n_widths_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    widths: list[int] = []
+    for block_m in _swapped_dense_aligned_n_block_ms(state):
+        for _cost, width in _swapped_dense_aligned_n_ranked_widths(state, block_m):
+            if width not in widths:
+                widths.append(width)
+    for width in _swapped_dense_aligned_n_n_paired_one_wave_widths(state):
+        if (
+            next(
+                _swapped_dense_aligned_n_proved_plans(
+                    state, width, block_m=TCGEN05_TWO_CTA_BLOCK_M
+                ),
+                None,
+            )
+            is not None
+            and width not in widths
+        ):
+            widths.append(width)
+    result = tuple(widths)
+    state._swapped_dense_aligned_n_widths_cache = (key, result)
+    return result
 
 
 def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) -> Config:
     if config.get(TILE_N_KEY, 0) == 0:
         return config
+    if state.render_region is None and state.materialized_matmul_block_ids:
+        # Independent roots: each GEMM launch projects its own tile when
+        # ``materialized_fission_codegen`` renders it (``render_region``).
+        return config
     plan = _dense_aligned_n_plan(state, config.config)
     if plan is None:
         raise InvalidConfig("physical N projection lacks its typed dense plan")
-    indices = _matmul_block_indices(state)
+    if state.render_region is None:
+        indices = _matmul_block_indices(state)
+        if indices is not None and config.get(SWAP_AB_KEY) is True:
+            mi, ni, ki = indices
+            indices = (ni, mi, ki)
+    else:
+        # (a GEMM launch of independent roots: its own block indices)
+        view = _matmul_config_view(state, config.config, region=state.render_region)
+        indices = None if view is None else view[1:]
     assert indices is not None
     blocks = list(config.block_sizes)
     for index, value in zip(indices, plan.physical_tile, strict=True):
@@ -1666,14 +2606,17 @@ def _config_is_two_cta_mma(
     an explicit ``tcgen05_cta_group='two'``. Any other clustered config is
     the clustered single-CTA (CtaGroup.ONE) family.
     """
-    if cluster_m != 2:
+    if cluster_m not in (2, 4):
         return False
     if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") == "two":
         return True
-    if bm == TCGEN05_TWO_CTA_BLOCK_M:
+    if bm == TCGEN05_TWO_CTA_BLOCK_M or (
+        cluster_m == 4 and bm == 2 * TCGEN05_TWO_CTA_BLOCK_M
+    ):
         return True
     return (
-        bm == TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
+        cluster_m == 2
+        and bm == TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
         and state.matmul_input_dtype == torch.float8_e4m3fn
     )
 
@@ -1740,7 +2683,7 @@ def _plain_narrow_subtile_facts(
         and facts.output_count == 1
         and not state.aux_kernel_detected
         and constraints.dtype_bytes == 2
-        and cluster_m == 2
+        and cluster_m in (2, 4)
         and bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
         and not facts.exact_aux_itemsizes
         and tcgen05_explicit_epilogue_tile_supported(

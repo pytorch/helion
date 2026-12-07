@@ -1472,7 +1472,11 @@ def _cute_combined_mask(
                     terms.append(term)
             tensor_dim += 1
             continue
-        if isinstance(idx, torch.SymInt):
+        if isinstance(idx, CuteDimResolution):
+            # A selected member's source mask uses its resolved address
+            # block even when another tile has the same logical width.
+            block_id = idx.block_id
+        elif isinstance(idx, torch.SymInt):
             block_id = env.get_block_id(idx)
             origin = _maybe_get_symbol_origin(idx)
             if (

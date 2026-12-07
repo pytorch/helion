@@ -44,7 +44,7 @@ def emit_gathered_softmax_preamble(cg: GenerateAST) -> None:
 
 
 def can_pack_bf16_k_pairs(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
-    return _aligned_packets(env, tensor, 4)
+    return aligned_packets(env, tensor, 4)
 
 
 def _seed_base_is_aligned(
@@ -74,12 +74,13 @@ def _seed_base_is_aligned(
     )
 
 
-def _aligned_packets(
+def aligned_packets(
     env: CompileEnvironment,
     tensor: torch.Tensor,
     size: int,
     *,
     require_bound_pointer: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> bool:
     # Packet-sized row/page strides preserve base alignment for every
     # possible index. A graph with dynamic placeholder strides must take
@@ -96,13 +97,13 @@ def _aligned_packets(
     ):
         return False
     return (
-        tensor.dtype == torch.bfloat16
+        tensor.dtype == dtype
         and tensor.ndim >= 1
         and env.traced_strides_hold(tensor)
         and type(tensor.stride(-1)) is int
         and tensor.stride(-1) == 1
         and all(
-            type(stride) is int and stride % (size // 2) == 0
+            type(stride) is int and stride % (size // dtype.itemsize) == 0
             for stride in tensor.stride()[:-1]
         )
         and (
@@ -130,9 +131,9 @@ def can_pipeline_page(
         and proof.qk.columns == panels.PAGE_ROWS
         and proof.qk.depth > 0
         and proof.qk.depth % panels.DEPTH_PANEL == 0
-        and width == panels.VALUE_PANEL
+        and width in panels.STAGED_VALUE_WIDTHS
         and all(
-            _aligned_packets(
+            aligned_packets(
                 env,
                 cast("torch.Tensor", node.meta["val"]),
                 16,
@@ -148,6 +149,8 @@ def gathered_softmax_page(
     graph: torch.fx.Graph,
     values: dict[Node, object],
     private_loop_outputs: dict[int, tuple[Node, Fragment]] | None = None,
+    *,
+    direct_output: tuple[Node, int] | None = None,
 ) -> list[Fragment] | None:
     capability = compiler.env.config_spec.target_device_capability
     if (
@@ -220,30 +223,41 @@ def gathered_softmax_page(
         q, keys, v = (
             compiler.host_tensor(x) for x in (proof.qk.lhs, proof.qk.rhs, proof.value)
         )
-        limit, old_m, old_l, old_a = (
-            stage(x)
-            for x in (
-                proof.limit,
-                proof.previous_maximum,
-                proof.previous_denominator,
-                proof.previous_numerator,
+        limit = stage(proof.limit)
+        old_m = old_l = old_a = None
+        if direct_output is None:
+            old_m, old_l, old_a = (
+                stage(x)
+                for x in (
+                    proof.previous_maximum,
+                    proof.previous_denominator,
+                    proof.previous_numerator,
+                )
             )
-        )
 
         def output(
-            index: int, param: Node, old: Fragment, shape: tuple[int, ...]
+            index: int, param: Node, old: Fragment | None, shape: tuple[int, ...]
         ) -> Fragment:
             # The warp program loads the old row or accumulator coordinates
             # into registers before the same owning lanes store their updates.
             # A scratch copy created by stage() is not the private loop carry.
             target = (private_loop_outputs or {}).get(index)
-            if target is not None and target[0] is param and target[1] is old:
+            if (
+                old is not None
+                and target is not None
+                and target[0] is param
+                and target[1] is old
+            ):
                 return old
             return reserve(shape, torch.float32)
 
         out_m = output(0, proof.previous_maximum, old_m, (m,))
         out_l = output(1, proof.previous_denominator, old_l, (m,))
-        out_a = output(2, proof.previous_numerator, old_a, (m, d))
+        out_a = (
+            output(2, proof.previous_numerator, old_a, (m, d))
+            if direct_output is None
+            else None
+        )
         probs = reserve((panels.MMA_ROWS, n), torch.bfloat16)
         scratch = reserve((panels.row_scratch_size(w),), torch.float32)
         pipeline = bool(compiler.df.config.get("cute_gathered_page_pipeline"))
@@ -253,17 +267,19 @@ def gathered_softmax_page(
             )
         stages = compiler.df.config.get("cute_gathered_page_stages", 2)
         assert type(stages) is int and stages in panels.RING_STAGES
-        # The QK stages share this slab with the later V panel. The fragment
+        # The QK stages share this slab with the later V panels. The fragment
         # allocator aligns buffers to 16 bytes; include enough space to round
         # up to the 128-byte bank swizzle origin inside the helper.
-        slab = reserve((panels.slab_bytes(stages),), torch.uint8) if pipeline else None
+        slab = (
+            reserve((panels.slab_bytes(stages, d),), torch.uint8) if pipeline else None
+        )
         compiler.flush_pending_barrier()
         dyn = [
             q.name,
             keys.name,
             v.name,
             *(
-                str(x.storage)
+                str(x.storage) if x is not None else "None"
                 for x in (
                     limit,
                     old_m,
@@ -290,19 +306,22 @@ def gathered_softmax_page(
             for host in (q, keys, v)
             for i in range(host.value.ndim)
         ]
-        assert (
-            old_a.physical_row is not None
-            and out_a.physical_row is not None
-            and probs.physical_row is not None
-        )
+        assert probs.physical_row is not None
+
+        def pitch(frag: Fragment | None) -> int:
+            if frag is None:
+                return 0
+            assert frag.physical_row is not None
+            return frag.physical_row[0] // frag.dtype.itemsize
+
         const = [
             m,
             n,
             k,
             d,
             w,
-            old_a.physical_row[0] // old_a.dtype.itemsize,
-            out_a.physical_row[0] // out_a.dtype.itemsize,
+            pitch(old_a),
+            pitch(out_a),
             probs.physical_row[0] // probs.dtype.itemsize,
             can_pack_bf16_k_pairs(compiler.env, q.value),
             can_pack_bf16_k_pairs(compiler.env, keys.value),
@@ -313,7 +332,16 @@ def gathered_softmax_page(
             args.extend([str(slab.storage), str(stages)])
         if compiler.env.settings.fast_math:
             args.append("fast_math=True")
+        if direct_output is not None:
+            target_node, split_axis = direct_output
+            assert slab is not None
+            args.extend(
+                (
+                    f"direct_out={compiler.host_tensor(target_node).name}",
+                    f"direct_split={compiler.offsets[split_axis]}",
+                )
+            )
         compiler.emit(f"{_RUNTIME}.gathered_softmax_page({', '.join(args)})")
-        return [out_m, out_l, out_a]
+        return [out_m, out_l] if out_a is None else [out_m, out_l, out_a]
     finally:
         compiler.held.pop()

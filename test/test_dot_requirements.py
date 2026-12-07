@@ -928,15 +928,16 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
                 ]
                 # Retain every original family and its baseline depth, while
                 # excluding the old deep-AB CLC seed when its budget is absent.
-                # Beside them the CLC 2x2 seed's twin launched with its pair
-                # as the fallback cluster (128 2x2 slots, at least one per
-                # four SMs of the device), at the same depth.
+                # Beside them the CLC (256x256 and M-paired 512x256) and
+                # moderate-grid static-persistent 2x2 seeds' twins launched
+                # with their pair as the fallback cluster (64..128 2x2 slots,
+                # 1..8 waves of 2x2 slots), at the same depth.
                 fallback = [
                     seed
                     for seed in legacy
                     if seed.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is True
                 ]
-                self.assertEqual(len(fallback), 1)
+                self.assertEqual(len(fallback), 3)
                 self.assertEqual(len(legacy) - len(fallback), 6)
                 self.assertNotIn("tcgen05_ab_stages", legacy[0].config)
                 for seed in legacy:
@@ -1059,8 +1060,9 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         # The same SMEM gate admits the deep-staged short-K variant, which must
         # be seeded alongside the canonical family: bk=64 with the ab=6
         # pipeline (nvjet's 64x6 staging), once for the CLC cluster_n=1 seed,
-        # once each for the static-persistent 2x2 multicast seed and its 2x1
-        # twin, and once for the direct-entry (FFI) seed.
+        # once each for the static-persistent 2x2 multicast seed, its
+        # moderate-grid fallback-cluster twin, and its 2x1 twin, and once for
+        # the direct-entry (FFI) seed.
         deep_seeds = [
             seed
             for seed in cluster_m2_seeds
@@ -1069,16 +1071,18 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         ]
         self.assertEqual(
             sorted(seed.get("tcgen05_cluster_n", 1) for seed in deep_seeds),
-            [1, 1, 1, 2],
+            [1, 1, 1, 2, 2],
         )
         for seed in deep_seeds:
             self.assertEqual(seed["tcgen05_ab_stages"], 6)
             self.assertEqual(seed["tcgen05_c_stages"], 2)
         # M-paired block_m=512 seeds keep the baseline ab=2 at bk=128: the
         # doubled A staging leaves no headroom for a deeper AB pipeline
-        # there. The 64-wide deep ring of the same tile (nvjet's 64x6 class)
-        # halves the per-stage staging: three AB stages next to a four-deep
-        # C ring, on the 2x2 super-tile and the 2x1 pair.
+        # there. The 64-wide deep ring of the same tile halves the per-stage
+        # staging: three AB stages next to a four-deep C ring (l2=[1]), plus
+        # four AB stages next to a two-deep C ring (l2=[4]) under the complete
+        # arena model, each on the 2x2 super-tile (with its moderate-grid
+        # fallback twin) and the 2x1 pair.
         m_pair_seeds = [
             seed
             for seed in cluster_m2_seeds
@@ -1090,15 +1094,17 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
                 self.assertEqual(seed["tcgen05_ab_stages"], 2)
             else:
                 self.assertEqual(seed["block_sizes"][2], 64)
-                self.assertEqual(seed["tcgen05_ab_stages"], 3)
-                self.assertEqual(seed["tcgen05_c_stages"], 4)
+                self.assertIn(
+                    (seed["tcgen05_ab_stages"], seed["tcgen05_c_stages"]),
+                    {(3, 4), (4, 2)},
+                )
         self.assertEqual(
             sorted(
                 seed.get("tcgen05_cluster_n", 1)
                 for seed in m_pair_seeds
                 if seed["block_sizes"][2] == 64
             ),
-            [1, 2],
+            [1, 1, 2, 2, 2, 2, 2],
         )
 
     @onlyBackends(["cute"])
@@ -1460,13 +1466,13 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         # is narrowed to num_epi_warps=4 so the autotuner does not
         # converge on a wrong-output config.
         self.assertEqual(spec.tcgen05.num_epi_warps_search_choices, (4,))
-        # The validated narrowing leaves cluster_m=2 still accepted as a
-        # legal value for an explicit user-supplied helion.Config
+        # The validated narrowing leaves cluster_m in (2, 4) still accepted as
+        # legal values for an explicit user-supplied helion.Config
         # (CUDA-launch-failure is loud and won't silently miscompute).
         validation_fragments = surface.optional_fragments(
             spec.tcgen05, for_search=False
         )
-        self.assertEqual(validation_fragments["tcgen05_cluster_m"].choices, (1, 2))
+        self.assertEqual(validation_fragments["tcgen05_cluster_m"].choices, (1, 2, 4))
         # num_epi_warps is the exception: validation is also tightened
         # to (4,) because non-4 values silently produce wrong output, so
         # an explicit user-supplied helion.Config must be rejected

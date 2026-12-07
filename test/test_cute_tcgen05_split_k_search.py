@@ -3,103 +3,40 @@
 A knob the search can sample but codegen rejects wastes autotune compiles,
 and a seed the search normalization rewrites never reaches the population.
 Both are checked here on a fake SM100 target with 148 SMs: every sampled
-``tcgen05_split_k > 1`` sits on the flat one-CTA tcgen05 envelope the
-pipeline splits, the split-K seeds survive the strict seed transfer, and a
+``tcgen05_split_k > 1`` sits on an envelope a pipeline splits (the flat
+one-CTA grid's powers of two, the 4-CTA cluster's halves, or a persistent
+pid type's units), the split-K seeds survive the strict seed transfer, and a
 grid that fills the machine has no split surface. The splits the seeds take
 per tile are checked on the GB300 stand-in (152 SMs).
 """
 
 from __future__ import annotations
 
-from contextlib import ExitStack
-from contextlib import contextmanager
 import random
-from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import pytest
 import torch
 
-from test.cute_population_contracts import _cpu_target
-
 import helion
-from helion._compiler.cute import target_facts
 from helion._compiler.cute.mma_support import CuteMmaSupport
+from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import tcgen05_cluster_split_k
-from helion._hardware import HardwareInfo
-from helion._testing import default_cute_mma_support
 from helion._testing import patch_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_dense_tcgen05 import bind_split_k_gemm as _bind
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import sample_search_configs as _samples
+from helion._testing.cute_dense_tcgen05 import sm100_target as _sm100_target
+from helion._testing.cute_dense_tcgen05 import split_k_gemm as _gemm
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 import helion.language as hl
 
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
-
-
-@contextmanager
-def _sm100_target() -> Iterator[None]:
-    """A 148-SM B200 without CUDA work (tcgen05 on for 16-bit and fp8)."""
-    with ExitStack() as stack:
-        stack.enter_context(_cpu_target())
-        stack.enter_context(patch_cute_mma_support(default_cute_mma_support()))
-        stack.enter_context(
-            patch.object(
-                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
-            )
-        )
-        stack.enter_context(
-            patch(
-                "helion._hardware.get_hardware_info",
-                return_value=HardwareInfo(
-                    device_kind="cuda",
-                    hardware_name="NVIDIA B200",
-                    runtime_version="13.0",
-                    compute_capability="sm100",
-                ),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
-                return_value=148,
-            )
-        )
-        yield
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    m, k = a.size()
-    _, n = b.size()
-    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(k):
-            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
-        out[tile_m, tile_n] = acc.to(out.dtype)
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _gemm_fp8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    m, k = a.size()
-    _, n = b.size()
-    out = torch.empty([m, n], dtype=torch.bfloat16, device=a.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(k):
-            acc = hl.dot(a[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
-        out[tile_m, tile_n] = acc.to(out.dtype)
-    return out
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -124,29 +61,39 @@ _gemm_split_k_none = helion.kernel(
 )
 
 
-def _bind(m: int, n: int, k: int, dtype: torch.dtype = torch.bfloat16):
-    a = torch.empty(m, k, dtype=dtype)
-    if dtype is torch.float8_e4m3fn:
-        # fp8 tcgen05 operands are K-major on both sides.
-        b = torch.empty(n, k, dtype=dtype).T
-        return _gemm_fp8.bind((a, b))
-    return _gemm.bind((a, torch.empty(k, n, dtype=dtype)))
-
-
-def _samples(gen: ConfigGeneration, count: int) -> list[dict[str, object]]:
-    return [dict(gen.unflatten(gen.random_flat()).config) for _ in range(count)]
-
-
 def _is_flat_one_cta(config: dict[str, object]) -> bool:
     """The flat one-CTA tcgen05 envelope the pipeline splits: a 64- or
-    128-row tile on one CTA with a flat pid."""
+    128-row tile on one CTA with a flat pid and a power-of-two split."""
     block_sizes = config["block_sizes"]
     assert isinstance(block_sizes, list)
+    split = config.get("tcgen05_split_k", 1)
+    assert isinstance(split, int)
     return (
         config.get("pid_type", "flat") == "flat"
         and config.get("tcgen05_cluster_m", 1) == 1
         and config.get("tcgen05_cluster_n", 1) == 1
         and block_sizes[0] in (64, 128)
+        and not split & (split - 1)
+    )
+
+
+def _is_persistent_split(config: dict[str, object]) -> bool:
+    """The persistent split's envelope (``tcgen05_split_k`` on a persistent
+    pid type): the static scheduler, ``tcgen05_cluster_n=1`` and no
+    scheduler, C-input or store warp."""
+    return (
+        config.get("pid_type") in ("persistent_blocked", "persistent_interleaved")
+        and config.get("tcgen05_persistence_model", "static_persistent")
+        == "static_persistent"
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and all(
+            config.get(key, 0) == 0
+            for key in (
+                "tcgen05_warp_spec_scheduler_warps",
+                "tcgen05_warp_spec_c_input_warps",
+                "tcgen05_warp_spec_store_warps",
+            )
+        )
     )
 
 
@@ -160,12 +107,12 @@ def _is_flat_one_cta(config: dict[str, object]) -> bool:
     ),
     ids=("bf16-512x512x65536", "fp8-512x512x16384"),
 )
-def test_sampled_splits_stay_on_the_flat_one_cta_envelope(shape, dtype) -> None:
+def test_sampled_splits_stay_on_the_split_envelopes(shape, dtype) -> None:
     with _sm100_target():
         bound = _bind(*shape, dtype=dtype)
         spec = bound.config_spec
         tcgen05 = spec._cute_tcgen05_config
-        assert surface.split_k_search_choices(tcgen05) == (2, 4, 8, 16)
+        assert surface.split_k_search_choices(tcgen05) == (2, 3, 4, 6, 8, 16)
         gen = ConfigGeneration(spec)
         split = [
             config
@@ -173,11 +120,13 @@ def test_sampled_splits_stay_on_the_flat_one_cta_envelope(shape, dtype) -> None:
             if config.get("tcgen05_split_k", 1) > 1
         ]
         # (or the CtaGroup.TWO pair's 4-CTA cluster splitting K,
-        # ``tcgen05_cluster_split_k``)
+        # ``tcgen05_cluster_split_k``, or a persistent pid type's units)
         off_envelope = [
             config
             for config in split
-            if not _is_flat_one_cta(config) and tcgen05_cluster_split_k(config) == 1
+            if not _is_flat_one_cta(config)
+            and tcgen05_cluster_split_k(config) == 1
+            and not _is_persistent_split(config)
         ]
         assert off_envelope == []
         seeds = [
@@ -191,9 +140,51 @@ def test_sampled_splits_stay_on_the_flat_one_cta_envelope(shape, dtype) -> None:
             assert (
                 normalized.config["tcgen05_split_k"] == seed.config["tcgen05_split_k"]
             )
-            assert _is_flat_one_cta(dict(normalized.config)) or (
-                tcgen05_cluster_split_k(dict(normalized.config)) == 2
+            assert (
+                _is_flat_one_cta(dict(normalized.config))
+                or tcgen05_cluster_split_k(dict(normalized.config)) > 1
+                or _is_persistent_split(dict(normalized.config))
             )
+
+
+def test_a_cluster_split_without_room_for_one_stage_drops_the_cluster() -> None:
+    # A sampled fp8 128x256x256 tile split over a cluster of 8 CTAs: its
+    # 112 KB receive buffer beside one 96 KB AB stage and four C stages
+    # leaves no stage in the CTA's shared memory. The fix pass drops the
+    # cluster and keeps the ring that fits without the buffer; the
+    # search's draw used to fail on InvalidConfig there.
+    with _sm100_target():
+        spec = _bind(512, 512, 16384, dtype=torch.float8_e4m3fn).config_spec
+        sampled = dict(spec.default_config().config) | {
+            "block_sizes": [128, 256, 256],
+            "pid_type": "persistent_blocked",
+            "tcgen05_cta_group": "auto",
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 3,
+            "tcgen05_c_stages": 4,
+            "tcgen05_split_k": 8,
+            "tcgen05_split_k_cluster": True,
+        }
+        with pytest.raises(InvalidConfig, match="maximum AB stages: 0"):
+            spec.normalize(dict(sampled))
+        # The fix pass, whose result is a fixed point of the strict pass, and
+        # the search's repair of a draw, which judges the one-CTA
+        # pipeline's ring first. One 96 KB AB stage fits beside the four C
+        # stages.
+        config = dict(sampled)
+        spec.normalize(config, _fix_invalid=True)
+        strict = dict(config)
+        spec.normalize(strict)
+        assert strict == config
+        drawn = dict(sampled)
+        repair.fix_search_config(spec._cute_tcgen05_config, drawn)
+        spec.normalize(dict(drawn))
+        for repaired in (config, drawn):
+            assert tcgen05_cluster_split_k(repaired) == 1
+            assert repaired["tcgen05_ab_stages"] == 1
+            assert repaired["tcgen05_c_stages"] == 4
 
 
 def test_split_k_seeds_take_the_deepest_one_wave_split() -> None:
@@ -371,7 +362,7 @@ def test_split_k_reduction_none_offers_no_split() -> None:
         tcgen05 = spec._cute_tcgen05_config
         assert tcgen05.split_k_reduction == "none"
         assert surface.split_k_search_choices(tcgen05) == ()
-        assert surface.split_k_admissible_choices(tcgen05) == (2, 4, 8, 16)
+        assert surface.split_k_admissible_choices(tcgen05) == (2, 3, 4, 6, 8, 16)
         gen = ConfigGeneration(spec)
         assert all("tcgen05_split_k" not in config for config in _samples(gen, 50))
         for splits in (

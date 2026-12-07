@@ -15,6 +15,7 @@ from __future__ import annotations
 from enum import IntEnum
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+from typing import cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -29,9 +30,10 @@ TCGEN05_TWO_CTA_BLOCK_N = 256
 # CtaGroup.TWO M tile and K-tail shape. Autotune can admit the same
 # narrow tile for other shapes that still have an N edge at this size.
 TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_N = 128
-# The N of a GEMM one narrow N tile wide that runs the 256 x N CtaGroup.TWO
-# pair (``facts.narrow_n_pair_gemm``): the 256x256 projection would
-# run half of every MMA past N.
+# The N tile of a GEMM one narrow N tile wide (an N of more than half of
+# it, up to all of it) that runs the 256 x N CtaGroup.TWO pair
+# (``facts.narrow_n_pair_gemm``): the 256x256 projection would run half of
+# every MMA past N.
 TCGEN05_TWO_CTA_NARROW_BLOCK_N = 128
 # The narrow-N Target8 row has enough SMEM headroom at ab=2 to double the
 # K tile. B200 measurements put this ahead of the older narrow-N K=128 row.
@@ -185,6 +187,12 @@ TCGEN05_PLAIN_NARROW_SUBTILE_N = 32
 # with-source rule halves its 64-column target down to (128, 16). Measured in
 # ``cute_mma`` next to the decision (``tcgen05_odd_width_subtile``).
 TCGEN05_ODD_WIDTH_SUBTILE_N = 48
+
+
+def tcgen05_m_pair_keeps_wide_epilogue_subtile(*, bm: int, c_stages: int) -> bool:
+    """Whether an M-paired 512-row tile skips the narrow (128, 32) subtile
+    and keeps CuTe's default (128, 64) epilogue subtile."""
+    return bm == 2 * TCGEN05_TWO_CTA_BLOCK_M and c_stages <= 2
 
 
 def tcgen05_odd_width_subtile(width: int) -> bool:
@@ -392,6 +400,63 @@ def tcgen05_tma_l2_prefetch_kblocks(
     ):
         return 0
     return max(1, min(k_tiles // 2, TCGEN05_TMA_L2_PREFETCH_MAX_BYTES // stage_bytes))
+
+
+# Hardware per-CTA SMEM driver reservation and allocation granularity on sm_100+.
+_TCGEN05_CTA_SMEM_DRIVER_RESERVE_BYTES = 1024
+_TCGEN05_CTA_SMEM_ALLOC_GRANULARITY_BYTES = 128
+
+
+def tcgen05_flat_pdl_wait_before_tmem_applies(
+    *,
+    work_ctas: int,
+    num_sm: int,
+    ab_ring_bytes: int,
+    c_ring_bytes: int,
+    ab_stages: int,
+    acc_stages: int,
+    smem_capacity: int,
+) -> bool:
+    """Whether a flat one-CTA tcgen05 PDL kernel should issue
+    ``griddepcontrol_wait`` ahead of ``tcgen05_tmem_allocator.allocate``:
+    when the CTA's full shared-memory footprint fits twice per SM and its
+    grid runs a partial second CTA per SM (``num_sm < work_ctas < 2 * num_sm``).
+
+    On a back-to-back call of this kernel, ``2 * num_sm - work_ctas`` SMs hold
+    one active primary CTA and one free second-CTA slot.  Launching the
+    dependent grid early onto those slots and running ``tcgen05.alloc`` ahead
+    of ``griddepcontrol_wait`` stalls the primary's TMEM/retirement path
+    (GB200 bf16, rotating 4-bank / single CUDA graphs: 8x4096x64x4096 bmm
+    128x64x64 ab4 c2 43.82/45.85 -> 42.66/43.54 us; 2-bank 44.52 -> 42.79 us;
+    40-bank 43.83 -> 42.57 us; 32768x64x4096 43.94/42.63 -> 42.47/41.87 us;
+    64x28672x4096 39.73/39.24 -> 38.78/38.32 us).  Grids with ``<= num_sm``
+    CTAs (empty SMs), ``>= 2 * num_sm`` CTAs (no free slots), or one CTA per
+    SM (``2 * allocated > sm_smem``) keep the wait after ``allocate`` so TMEM
+    allocation overlaps the tail.
+
+    Note: ``passes.pdl.pdl_resident_capacity`` conservatively models tcgen05
+    kernels as one CTA per SM, so ``cute_pdl_release="auto"`` still emits a
+    ``last_wave`` guard right after this wait.
+    """
+    if not (num_sm > 1 and num_sm < work_ctas < 2 * num_sm and smem_capacity > 0):
+        return False
+    # Exact static overhead (AB/acc mbarriers + TMEM holding buffer) plus the
+    # 1 KiB per-CTA driver reservation, rounded to the 128 B hardware
+    # allocation unit, against the SM's total SMEM (``smem_capacity + 1024``,
+    # e.g. 228 KiB on SM100/SM103).
+    fixed_bytes = tcgen05_fixed_smem_overhead_bytes(
+        ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=1
+    )
+    per_cta = (
+        ab_ring_bytes
+        + c_ring_bytes
+        + fixed_bytes
+        + _TCGEN05_CTA_SMEM_DRIVER_RESERVE_BYTES
+    )
+    granularity = _TCGEN05_CTA_SMEM_ALLOC_GRANULARITY_BYTES
+    allocated = -(-per_cta // granularity) * granularity
+    sm_smem = smem_capacity + _TCGEN05_CTA_SMEM_DRIVER_RESERVE_BYTES
+    return 2 * allocated <= sm_smem
 
 
 def tcgen05_transposed_pair_prefetch_fits(
@@ -768,13 +833,16 @@ TCGEN05_ROW_LOOKAHEAD_SLOTS = 2
 TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES = 4
 TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES = 8
 # Small allocations the model does not enumerate, all 8/16 B aligned and
-# placed after the A ring: the scheduler-warp mailbox
-# (``TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES`` per stage), the CLC response
-# buffer and mbarrier (24 B at 16 B alignment) and the DSL's own
-# bookkeeping; measured at +40 B on a scheduler-warp kernel and +68 B on a
-# CLC kernel with a one-stage mailbox. One 128 B chunk covers them with up
-# to ``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES`` mailbox stages; the model
-# charges the stages past those (``smem.default_layout_smem_bytes``).
+# placed before or after the A ring: on the scheduler-warp mailbox path, the
+# work-tile mailbox (``TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES`` per stage)
+# plus the CLC response buffer and query mbarrier (24 B at 16 B alignment);
+# on the direct-multicast CLC path (``PipelineClcFetchAsync``), two 16 B
+# response slots and four 8 B mbarriers (64 B total, fitting inside the
+# 128 B alignment pad ahead of ``smem_a`` at 0 B extra SMEM). Measured at
+# +40 B on a scheduler-warp kernel and +68 B on a one-stage mailbox CLC
+# kernel. One 128 B chunk covers them with up to
+# ``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES`` stages; the model charges stages
+# past those (``smem.default_layout_smem_bytes``).
 TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES = 128
 # One stage of the scheduler warp's work-tile mailbox: its full and empty
 # mbarriers and its four-field record,
@@ -821,12 +889,13 @@ def tcgen05_ab_smem_bytes_per_cta(
     CtaGroup.ONE ab=3 = 294 912 bytes / overflows the 232 KB optin cap).
     """
     assert ab_stages >= 1
-    assert cluster_m in (1, 2)
+    assert cluster_m in (1, 2, 4)
     a_per_stage = bm * bk * dtype_bytes
     b_per_stage = bn * bk * dtype_bytes
-    if cluster_m == 2:
+    if cluster_m in (2, 4):
         # CtaGroup.TWO: tiled MMA partitions both operands across the two
-        # cluster CTAs. Each CTA's SMEM holds half of A and half of B.
+        # pair CTAs (at cluster_m=4 two pairs share B by TMA multicast, keeping
+        # each CTA's per-stage A/B SMEM unchanged).
         a_per_stage //= 2
         b_per_stage //= 2
     return ab_stages * (a_per_stage + b_per_stage)
@@ -854,16 +923,64 @@ def tcgen05_fixed_smem_overhead_bytes(
     its alignment padding stay under one KiB, so an arena that fits holds it.
     """
     assert ab_stages > 0 and acc_stages > 0
-    assert cluster_m in (1, 2)
+    assert cluster_m in (1, 2, 4)
     ab_mbarriers = tcgen05_round_up_smem_bytes(
         2 * ab_stages * TCGEN05_SMEM_MBARRIER_BYTES,
         TCGEN05_SMEM_AB_MBARRIER_CHUNK_BYTES,
     )
     acc_mbarriers = 2 * acc_stages * TCGEN05_SMEM_MBARRIER_BYTES
-    dealloc = TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES if cluster_m == 2 else 0
+    dealloc = (
+        TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES if cluster_m in (2, 4) else 0
+    )
     return (
         ab_mbarriers + acc_mbarriers + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES + dealloc
     )
+
+
+# The staged SIMT store's SMEM tile at most (a 128x128 bf16 tile with its
+# padding is 34 KiB; an fp32 padded tile exceeds 64 KiB and does not stage).
+TCGEN05_STAGED_STORE_MAX_BYTES = 64 * 1024
+# Power-of-two one-CTA N tiles that satisfy ``store_epilogue``'s ``bn % 32 == 0``
+# staged-store precondition for rows no TMA store addresses.
+TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS: tuple[int, ...] = (32, 64, 128)
+# Slack for the staged store's SMEM tile's alignment padding
+# (``store_epilogue._staged_simt_store_lines``).
+TCGEN05_STAGED_STORE_ALIGN_SLACK_BYTES = 1024
+
+
+def tcgen05_staged_store_fits(
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    dtype_bytes: int,
+    ab_stages: int,
+    acc_stages: int,
+    cluster_m: int,
+    staged_bytes: int,
+) -> bool:
+    """Whether the staged store's SMEM tile of ``staged_bytes`` is within
+    the staged-tile cap (``TCGEN05_STAGED_STORE_MAX_BYTES``) and fits beside
+    the AB ring and the fixed reservations (the SIMT store allocates no C
+    ring) in one CTA's opt-in shared memory."""
+    if staged_bytes > TCGEN05_STAGED_STORE_MAX_BYTES:
+        return False
+    used = (
+        tcgen05_ab_smem_bytes_per_cta(
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            dtype_bytes=dtype_bytes,
+            ab_stages=ab_stages,
+            cluster_m=cluster_m,
+        )
+        + tcgen05_fixed_smem_overhead_bytes(
+            ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
+        )
+        + staged_bytes
+        + TCGEN05_STAGED_STORE_ALIGN_SLACK_BYTES
+    )
+    return used <= SM100_SMEM_PER_BLOCK_OPTIN_BYTES
 
 
 # Workstream A Stage 2 (cycle 90): the residual full-tile family gets a deeper
@@ -1020,18 +1137,72 @@ TCGEN05_AUX_LOAD_PLACEMENTS = (
 # entry per ``materialized_matmul_block_ids`` triple, like
 # ``tcgen05_region_ab_stages``).  The chain's own ``pid_type`` is ``flat``
 # (one ordered launch per phase, the SIMT phases flat); ``inherit`` keeps a
-# GEMM launch flat, while a persistent value runs it as the static persistent
-# two-CTA pipeline (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``) of
-# the standalone single-GEMM surface, its ring depths per region
-# (``tcgen05_region_ab_stages`` / ``tcgen05_region_c_stages``).  Pure
-# scheduling: the same tiles, operands and epilogue arithmetic.
+# GEMM launch flat, while a persistent value runs it as a static persistent
+# pipeline of the standalone single-GEMM surface: the two-CTA pipeline
+# (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``) or, on the narrow
+# tiles no CTA pair runs, the one-CTA pipeline (``tcgen05_cta_group`` left
+# ``auto``, no cluster), its ring depths per region
+# (``tcgen05_region_ab_stages`` / ``tcgen05_region_c_stages``);
+# ``persistent_clc`` deals a plain two-CTA launch's tiles through the hardware
+# tile scheduler instead.  Pure scheduling: the same tiles, operands and
+# epilogue arithmetic, each tile computed by one CTA pair.
 TCGEN05_REGION_PID_TYPES_CONFIG_KEY = "tcgen05_region_pid_types"
 TCGEN05_REGION_PID_TYPE_INHERIT = "inherit"
+# The GEMM launch's tiles dealt by the hardware tile scheduler (cluster launch
+# control): a scheduler warp hands each CTA pair the next tile in launch order
+# as it frees up, instead of the static sweep's fixed stride
+# (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``).
+TCGEN05_REGION_PID_TYPE_CLC = "persistent_clc"
+TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED = "persistent_blocked"
 TCGEN05_REGION_PID_TYPE_CHOICES: tuple[str, ...] = (
     TCGEN05_REGION_PID_TYPE_INHERIT,
-    "persistent_blocked",
+    TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED,
     "persistent_interleaved",
+    TCGEN05_REGION_PID_TYPE_CLC,
 )
+# The GEMM launches of independent roots (several top-level ``hl.tile`` loops
+# with no dependency between them) as ONE persistent launch over their
+# concatenated tile list instead of one launch per root
+# (``merged_roots.merge_stage_launches``).  Every launch then runs the same
+# region pipeline, two-CTA or one-CTA: the first root's tile sizes, ring
+# depths and pid type (``repair._normalize_region_merge``).
+TCGEN05_MERGE_ROOTS_CONFIG_KEY = "tcgen05_merge_roots"
+# The merged seed's CLC twin (``persistent_clc``) is seeded where the
+# tile-cost model (``seeds._merged_dealing_gain``) finishes the greedy
+# dealing this much sooner than the static round-robin sweep; a tile costs
+# its K blocks plus ``TCGEN05_MERGED_TILE_FIXED_BLOCKS``.  The model
+# overstates the gain: on GB300 a modelled 1.39-1.44 measured 1.05-1.07
+# (on imbalanced multi-root GEMMs) and a modelled 1.0 lost 5-10% to
+# the CLC queries and the one-cluster-per-tile launch (on balanced roots),
+# so the twin pays from about 1.25.
+TCGEN05_MERGED_CLC_MIN_GAIN = 1.3
+TCGEN05_MERGED_TILE_FIXED_BLOCKS = 3
+# The tile-cost model's price of a split unit's partial exchange
+# (``seeds._merged_makespans``), in K blocks of a 128x256x64 pair (~0.15 us
+# on GB200): 8192x1024x1024 dX beside 1024x1024x8192 dW split in two ran 24.7 us merged against
+# 23.4 for the same units without the exchange, about 1.3 us.
+TCGEN05_MERGED_SPLIT_EXCHANGE_BLOCKS = 6
+# How much sooner the model must finish a merged launch with its long-K
+# root split (``seeds._merged_split``) for the split twin to join its seed.
+TCGEN05_MERGED_SPLIT_MIN_GAIN = 1.1
+# The merged seed's tile score (``seeds.region_merge_seed_configs``) credits
+# tiles whose useful share sits within this tolerance of the cleanest
+# admitted tile alike: within it the extra padding costs
+# less than a wider tile gains.  a ViT qkv projection (12608 x 768 into 3 x 768 +
+# bias): the 256-row pair pads 1.5% (its last M tile holds 64 of 256 rows),
+# the 128-row pair 0.5%, and the exact score (0.739 vs 0.746) seeded the
+# 128 x 256 pair, though the GB300 search measured 256 x 256 x 64 at
+# 28.4 us against 32.0 for the best 128 x 256 x 128.
+TCGEN05_MERGED_SEED_PADDING_TOLERANCE = 0.03
+# A CLC launch starts one cluster per tile on grid z, which CUDA caps at
+# 65535; launches above that grid limit keep static persistence.
+TCGEN05_CLC_MAX_GRID_CLUSTERS = 65535
+# The CLC pipeline's own SMEM beside the rings: on the mailbox path, the 16 B
+# mailbox, 16 B query response, 8 B query mbarrier, and two 8 B scheduler
+# mbarriers; on direct-multicast (``PipelineClcFetchAsync``), two 16 B
+# ``Uint128`` response slots and four 8 B mbarriers (64 B total), bounded
+# above by this 128 B allowance.
+TCGEN05_CLC_SCHEDULER_SMEM_BYTES = 128
 # The monolithic role-local schedule the proved tcgen05 families start from:
 # one AB-load (TMA) warp, one MMA warp, four epilogue warps and no scheduler,
 # C-input, epilogue-load or store warps, static persistent, the default
@@ -1062,8 +1233,10 @@ def tcgen05_role_local_schedule(*, without: tuple[str, ...] = ()) -> dict[str, o
     }
 
 
-# The recipe a persistent GEMM launch of a chain runs under, projected onto
-# its launch config by ``tcgen05_config.facts.region_launch_config`` (the
+# The recipe a persistent GEMM launch of a chain runs under, on either region
+# schedule (the CTA group and the cluster stay the config's: two-CTA, or
+# one-CTA with no cluster), projected onto its launch config by
+# ``tcgen05_config.facts.region_launch_config`` (the
 # standalone paired pipeline's fixed coordinates, ``_paired_pipeline_parameters``;
 # ``materialized_fission_codegen._stage_config`` renders exactly that config).
 # The chain's whole-kernel config keeps the flat recipe of its ``inherit``
@@ -1073,7 +1246,7 @@ def tcgen05_role_local_schedule(*, without: tuple[str, ...] = ()) -> dict[str, o
 # epilogue-issued (``epi_tma``) aux reads, judged per launch by the
 # normalizer, and a launch without an exact-shape auxiliary operand takes
 # the register reads whatever the kernel's knob says.
-TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
+TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
     *TCGEN05_ROLE_LOCAL_SCHEDULE,
     ("tcgen05_acc_stages", 2),
     ("tcgen05_c_store_mode", "normal"),
@@ -1086,6 +1259,16 @@ TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
     ("tcgen05_layout_overrides_smem_swizzle_a", None),
     ("tcgen05_layout_overrides_smem_swizzle_b", None),
     ("tcgen05_layout_overrides_d_store_box_n", None),
+)
+# A ``persistent_clc`` region launch: the persistent projection above, then the
+# CLC schedule of a plain GEMM (``tcgen05_persistence_model="clc_persistent"``:
+# one scheduler warp queries the hardware scheduler and publishes each work tile
+# to both CTAs' mailboxes) over the launch's interleaved tile order.
+TCGEN05_REGION_CLC_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
+    ("pid_type", "persistent_interleaved"),
+    ("tcgen05_strategy", "role_local_with_scheduler"),
+    ("tcgen05_persistence_model", "clc_persistent"),
+    ("tcgen05_warp_spec_scheduler_warps", 1),
 )
 # ``pre_acc_wait`` on an exact-shape auxiliary operand (a full ``(m, n)``
 # residual / gate input) normally issues each subtile's global read just ahead
@@ -1177,18 +1360,46 @@ TCGEN05_SPLIT_K_BARRIER_ID = 7
 # ``tcgen05_split_k``: CTAs per output tile along K (1 = no split). On the
 # flat one-CTA kernel every split stores an fp32 partial tile to a
 # launcher-owned workspace and the last arriver reduces them into its TMEM
-# accumulator before the epilogue. On a CtaGroup.TWO kernel with a 4-CTA
+# accumulator before the epilogue. On a persistent pid type each (output
+# tile, split) is a unit of the static persistent scheduler, and the tile's
+# last split adds the others' partials in its store
+# (``split_k_exchange.render_split_k_exchange_persistent``). On a
+# CtaGroup.TWO kernel with a 4-CTA
 # cluster (``tcgen05_cluster_m=2, tcgen05_cluster_n=2``), ``tcgen05_split_k=2``
 # gives the cluster's two CTA pairs the two K halves of one output tile
 # instead of two N tiles, reduced through DSMEM
 # (``tcgen05_cluster_split_k``).
 TCGEN05_SPLIT_K_CONFIG_KEY = "tcgen05_split_k"
+# ``tcgen05_member_major``: run a members loop whose members stack into one
+# MMA on member-major tiles instead (one member's tile each, on the
+# persistent scheduler's leading axis, ``cute_mma.tcgen05_member_major``):
+# twice the tiles at two members, the tiles of one GEMM over the
+# concatenated weight, which a small launch fills more SMs with.  Searched
+# where both forms are admissible (``CuteTcgen05Config.member_major_offered``).
+TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
+# ``tcgen05_split_k_cluster``: on a one-CTA tile (``tcgen05_cluster_m=1,
+# tcgen05_cluster_n=1``), run ``tcgen05_split_k`` = S's K splits of one
+# output tile on the S CTAs of a ``(1, S, 1)`` cluster, reduced through DSMEM
+# (``tcgen05_cluster_split_k``), instead of the flat grid's split.  The
+# cluster is gang-scheduled, so a CTA that waits for its peers' partials
+# never waits on a CTA that has not started.
+TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+# The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to
+# SM100's 16-CTA cluster (non-portable above 8, enabled by the CuTe launcher).
+TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES: tuple[int, ...] = (2, 4, 8, 16)
+# K tiles (64 deep) a one-CTA K-split cluster seed's slices hold at least
+# (``seeds._one_cta_cluster_split_k_seed_configs``): the reduce-scatter costs
+# about a microsecond, which shorter slices would not amortize.
+TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES = 8
 
 
 def tcgen05_cluster_split_k(config: Mapping[str, object]) -> int:
-    """The K splits of one output tile a config runs on its 4-CTA cluster: 2
-    for ``tcgen05_split_k=2`` on ``tcgen05_cluster_m=2, tcgen05_cluster_n=2``,
-    else 1 (a ``tcgen05_split_k`` above 1 is then the flat grid's split).
+    """The K splits of one output tile a config runs on one cluster: 2 for
+    ``tcgen05_split_k=2`` on ``tcgen05_cluster_m=2, tcgen05_cluster_n=2`` (the
+    4-CTA cluster's two pairs), S for ``tcgen05_split_k=S`` with
+    ``tcgen05_split_k_cluster`` on a one-CTA tile (the ``(1, S, 1)`` cluster's
+    S CTAs, ``tcgen05_cluster_split_k_one_cta``), else 1 (a
+    ``tcgen05_split_k`` above 1 is then the flat grid's split).
 
     A cluster's two CTA pairs sit on the scheduler's N axis.  With
     ``tcgen05_cluster_n=2`` alone they take N tiles ``2j`` and ``2j + 1`` and
@@ -1208,7 +1419,32 @@ def tcgen05_cluster_split_k(config: Mapping[str, object]) -> int:
         and config.get("tcgen05_cluster_n", 1) == 2
     ):
         return 2
+    if tcgen05_cluster_split_k_one_cta(config):
+        return cast("int", config[TCGEN05_SPLIT_K_CONFIG_KEY])
     return 1
+
+
+def tcgen05_cluster_split_k_one_cta(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` splits a one-CTA tile's K over a ``(1, S, 1)``
+    cluster (``tcgen05_split_k_cluster``): CTA ``s`` of the cluster (its
+    rank) runs K tiles ``[s * K / S, (s + 1) * K / S)`` of the cluster's
+    output tile, then the S CTAs reduce-scatter their fp32 partials through
+    DSMEM, each storing either ``1 / S`` of the TMA-store epilogue subtiles
+    (``tcgen05_one_cta_cluster_split_k_subtile``) or ``1 / S`` of the 128
+    epilogue threads' direct-store fragments
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``).  bf16 128x512x32768 on
+    128x128 tiles in 8 splits, 4 tiles on 32 CTAs::
+
+        CTA s of cluster j -> tile (0, j), K [4096 s, 4096 (s + 1)),
+                              stores subtile s of 8 (128 x 16 each)
+    """
+    return (
+        config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY) is True
+        and config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
+        in TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
+        and config.get("tcgen05_cluster_m", 1) == 1
+        and config.get("tcgen05_cluster_n", 1) == 1
+    )
 
 
 # K tiles (64 deep) from which the one-wave seeds include the K-split
@@ -1223,16 +1459,113 @@ TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN_K_TILES = 32
 
 
 def tcgen05_cluster_split_k_exchange_smem_bytes(
-    *, bm: int, bn: int, itemsize: int = 4
+    *, bm: int, bn: int, itemsize: int = 4, splits: int = 2, one_cta: bool = False
 ) -> int:
     """Per-CTA shared memory of a K-split cluster's partial exchange: the
-    receive buffer of half the CTA's ``bm // 2 x bn`` tile (the partner's
-    half of the epilogue subtiles) in ``itemsize``-byte elements, 128-byte
-    aligned, and its transaction mbarrier.  The 128x128 pair: 64 x 128 / 2
-    x 4 B = 16 KiB of fp32 partials, 8 KiB of 16-bit ones
-    (``tcgen05_split_k_exchange="output"``).
+    receive buffer of the peers' partials of this CTA's ``1 / splits`` of
+    the epilogue subtiles (``(splits - 1) / splits`` of the CTA's tile, its
+    ``bm // 2 x bn`` half of a pair's or a one-CTA tile's ``bm x bn``) in
+    ``itemsize``-byte elements, 128-byte aligned, and its transaction
+    mbarrier.  The 128x128 pair: 64 x 128 / 2 x 4 B = 16 KiB of fp32
+    partials, 8 KiB of 16-bit ones (``tcgen05_split_k_exchange="output"``);
+    the one-CTA 128x128 tile in 8 splits: 128 x 128 x 7 / 8 x 4 B = 56 KiB.
     """
-    return (bm // 2) * bn * itemsize // 2 + 128
+    return (
+        tcgen05_cluster_split_k_recv_elements(
+            bm=bm, bn=bn, splits=splits, one_cta=one_cta
+        )
+        * itemsize
+        + 128
+    )
+
+
+def tcgen05_one_cta_cluster_split_k_subtile(
+    *, bm: int, bn: int, splits: int
+) -> tuple[int, int] | None:
+    """The epilogue subtile of a one-CTA K-split cluster's ``bm x bn`` tile
+    in ``splits`` lanes (``tcgen05_cluster_split_k_one_cta``), or None: each
+    CTA stores ``1 / splits`` of the subtiles, so their count must be a
+    multiple of ``splits``.  The tile's rows (at most 128: half-row subtiles,
+    (64, n) of a 128-row tile, fail to launch on the one-CTA TMA-store
+    epilogue) by the wider of 32 and 16 columns whose count is: 128x64 in 2
+    splits on (128, 32), in 4 on (128, 16); 128x128 in 8 on (128, 16).
+    Codegen renders it, the normalizer admits on it, and the SMEM models
+    price its C ring.  Narrow tiles with fewer subtiles than ``splits``
+    (e.g. ``bn in (8, 16)`` or ``64x64`` in 8/16 splits) return None and take
+    the thread-owned direct-store exchange instead
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``)."""
+    rows = min(bm, 128)
+    for columns in (32, 16):
+        if (
+            bm % rows == 0
+            and bn % columns == 0
+            and (bm // rows) * (bn // columns) % splits == 0
+        ):
+            return rows, columns
+    return None
+
+
+# Largest one-CTA tile area (elements) whose thread-owned cluster split-K
+# exchange keeps each thread's own partial fragment in registers across all
+# subtiles without spilling (64 * 128 / 128 = 64 fp32 values per thread;
+# measured on GB200: 64x128 S=16 and 128x64 S=16 compile with 0 STL spills,
+# while 128x128 S=16 holds 128 own floats and spills 35-40 registers).
+# Wider tiles (128x128 at S<=8, 128x256 at S<=16) have enough 16-column
+# subtiles for the subtile-owned TMA-store exchange.
+TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_THREAD_OWNED_MAX_ELEMS = 64 * 128
+
+
+def tcgen05_one_cta_cluster_split_k_thread_owned(
+    *, bm: int, bn: int, splits: int, direct_store: bool = False
+) -> bool:
+    """Whether a one-CTA K-split cluster partitions ownership across its 128
+    epilogue threads (``128 // splits`` threads per CTA) and stores directly
+    with ``CopyR2GOp`` (``split_k_exchange.render_split_k_cluster_thread_exchange``)
+    instead of partitioning TMA-store subtiles.
+
+    Selected automatically when ``tcgen05_one_cta_cluster_split_k_subtile``
+    has no subtile partition (``bn in (8, 16)``, ``bn=32`` at ``S>=4``,
+    ``bn=64`` at ``S>=8``, ``64x128`` at ``S=16``), or when the config
+    explicitly requests ``tcgen05_c_store_mode='direct'`` on a tile within the
+    per-thread register budget (``bm * bn <= 64 * 128``). Skipping the TMA
+    store also frees the C staging ring from SMEM.
+    """
+    if not (
+        bm in (64, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        and bn >= 8
+        and bn % 8 == 0
+        and bm * bn <= TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_THREAD_OWNED_MAX_ELEMS
+        and splits in TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
+    ):
+        return False
+    return (
+        direct_store
+        or tcgen05_one_cta_cluster_split_k_subtile(bm=bm, bn=bn, splits=splits) is None
+    )
+
+
+def tcgen05_one_cta_cluster_split_k_config_thread_owned(
+    config: Mapping[str, object], *, bm: int, bn: int, splits: int | None = None
+) -> bool:
+    """``tcgen05_one_cta_cluster_split_k_thread_owned`` with ``splits`` and
+    ``tcgen05_c_store_mode`` read from ``config``."""
+    return tcgen05_one_cta_cluster_split_k_thread_owned(
+        bm=bm,
+        bn=bn,
+        splits=tcgen05_cluster_split_k(config) if splits is None else splits,
+        direct_store=config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY)
+        == TCGEN05_C_STORE_MODE_DIRECT,
+    )
+
+
+def tcgen05_cluster_split_k_recv_elements(
+    *, bm: int, bn: int, splits: int, one_cta: bool
+) -> int:
+    """Elements of a K-split cluster CTA's receive buffer: each of its
+    ``splits - 1`` peers' partials of its ``1 / splits`` of the CTA's tile
+    (a pair's ``bm // 2 x bn`` half, a one-CTA ``bm x bn`` tile)."""
+    rows = bm if one_cta else bm // 2
+    return rows * bn * (splits - 1) // splits
 
 
 # ``tcgen05_split_k_exchange``: the element type a K-split cluster's pairs
@@ -1270,6 +1603,15 @@ TCGEN05_SPLIT_K_EXCHANGE_CHOICES: tuple[str, ...] = (
 #             _helion_mm_body(..., tma_atom_a_fb, ..., True)
 #     ...launch(grid=..., cluster=[2, 2, 1], fallback_cluster=[2, 1, 1], smem_merge_branch_allocs=True)
 TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY = "tcgen05_fallback_cluster"
+# Upper wave bound (in 2x2 cluster slots) where static_persistent twins of 2x2
+# seeds are also emitted under ``tcgen05_fallback_cluster``: on moderate grids
+# (1..8 waves of 2x2 slots, e.g. bf16 1000x28672x4096: 224 slots = 5.89 waves
+# on GB300's 38 slots), static_persistent beats CLC (122.69 / 146.53 us vs
+# 123.68 / 147.01 us; QuACK 123.48 / 145.36) because the 4 fallback pairs take
+# only 5-6 tiles while CLC pays a larger cluster grid launch and scheduler warp.
+# On deep grids (>8 waves, e.g. 50264x4096: 1576 slots = 41.5 waves), CLC load
+# balancing wins (0.994 vs 0.976) and only CLC twins are seeded.
+TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES = 8
 
 
 def tcgen05_fallback_cluster_shape(
@@ -1287,7 +1629,12 @@ def tcgen05_fallback_cluster_shape(
     return None
 
 
-TCGEN05_SPLIT_K_SEARCH_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+# The flat grid's split takes the powers of two (its exchange counters only
+# grow, so a launch's arrivals are the ticket's low bits); a persistent pid
+# type's split resets each tile's counter and takes 3 and 6 as well, which
+# fill the waves the powers of two cannot: GB300's 76 CTA pairs over 24
+# output tiles (72 units in three splits) or 12 (72 in six).
+TCGEN05_SPLIT_K_SEARCH_CHOICES: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 16)
 # K tiles each split-K slice keeps at least (the seeds and the default): a
 # shorter slice loses its AB pipeline.
 TCGEN05_SPLIT_K_MIN_SLICE_K_TILES = 4
@@ -1403,15 +1750,23 @@ def tcgen05_rowvec_stage_smem_bytes(
 
 
 def tcgen05_partial_output_row_stage_smem_bytes(
-    *, rows: tuple[Tcgen05RowvecAuxRow, ...], bn: int
+    *, rows: tuple[Tcgen05RowvecAuxRow, ...], bn: int, slots: int = 1
 ) -> int:
     """An upper bound on the per-CTA SMEM of the partial-output TMA store's row
-    stages for an N tile of ``bn``: each row-vector operand at its own dtype
-    (``store_epilogue``'s ``stage_partial_tma_rowvec`` stages those its predicated
-    copy covers, promoted or not; boolean masks and rows off the 128-bit copy
-    width read behind the full-tile guard instead, and the facts count every
-    tcgen05 matmul's rows)."""
-    return sum(bn * row.itemsize for row in rows)
+    stages for an N tile of ``bn`` across ``slots`` slots: each row-vector
+    operand at its own dtype (``store_epilogue``'s ``stage_partial_tma_rowvec``
+    stages those its predicated copy covers, promoted or not; boolean masks and
+    rows off the 128-bit copy width read behind the full-tile guard instead,
+    and the facts count every tcgen05 matmul's rows), plus one 128-byte-aligned
+    FP32 promotion buffer per promoted 16-bit row when lookahead prefetching is
+    active (``slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS``)."""
+    raw = slots * sum(bn * row.itemsize for row in rows)
+    promoted = (
+        sum(tcgen05_round_up_smem_bytes(bn * 4, 128) for row in rows if row.promoted)
+        if slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
+        else 0
+    )
+    return raw + promoted
 
 
 def tcgen05_two_cta_edge_k_tail_seed_overrides() -> dict[str, object]:
@@ -1736,6 +2091,10 @@ TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY = "tcgen05_grouped_worklist_mma_n"
 # per tcgen05 region; see ``TCGEN05_REGION_PID_TYPES_CONFIG_KEY``).
 TCGEN05_REGION_AB_STAGES_CONFIG_KEY = "tcgen05_region_ab_stages"
 TCGEN05_REGION_C_STAGES_CONFIG_KEY = "tcgen05_region_c_stages"
+# Each GEMM launch's K splits (``tcgen05_split_k`` per region, one entry per
+# launch, 1 for an unsplit one): the persistent scheduler's (tile, split)
+# units of that launch, alone or in the merged launch of independent roots.
+TCGEN05_REGION_SPLIT_K_CONFIG_KEY = "tcgen05_region_split_k"
 TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES = (None, 64, 128, 256)
 # Independent AB staging may combine two pure logical K64 iterations. The
 # registered logical block and its caller-declared search ceiling stay intact.

@@ -4511,11 +4511,13 @@ class TestHeuristicRegistry(TestCase):
             ),
             "metal": (
                 "metal_row_reduction",
+                "metal_streaming_reduction",
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
                 "metal_nax_matmul",
                 "metal_mpp_matmul",
                 "metal_split_reduction",
+                "metal_slice_epilogue",
             ),
         }
         for backend, names in expected.items():
@@ -9255,8 +9257,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         block_sizes,
                         [2 * TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64],
                     )
-                    self.assertEqual(seed["tcgen05_ab_stages"], 3)
-                    self.assertEqual(seed["tcgen05_c_stages"], 4)
+                    self.assertIn(
+                        (seed["tcgen05_ab_stages"], seed["tcgen05_c_stages"]),
+                        {(3, 4), (4, 2)},
+                    )
                     continue
                 self.assertEqual(
                     block_sizes,
@@ -14633,21 +14637,43 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # The paired seeds are CTA pairs (cluster_n=1); the deepest bk=64
         # SIMT ring of every 256-row pair tile with whole N-tile pairs also
         # carries 2x2 multicast-cluster twins (cluster_n=2) that differ from
-        # their pair in nothing else but the raster: one ungrouped, one on
-        # the grouped raster.  fp16 4096^3 pairs every N tile width, so each
-        # of the three 256-row bk=64 tiles has both twins.
+        # their pair in nothing else but the raster (one ungrouped, one on
+        # the grouped raster), and on moderate grids the canonical 256x256
+        # tile also carries two static-persistent fallback-cluster twins
+        # (``tcgen05_fallback_cluster=True``, default ``sm_pairs`` cap).
         paired_by_tile: dict[tuple[int, ...], list[helion.Config]] = {}
         for config in paired_configs:
             paired_by_tile.setdefault(tuple(config.block_sizes), []).append(config)
+        non_fallback_c2 = [
+            config
+            for config in paired_configs
+            if config["tcgen05_cluster_n"] == 2
+            and not config.config.get("tcgen05_fallback_cluster")
+        ]
+        fallback_c2 = [
+            config
+            for config in paired_configs
+            if config["tcgen05_cluster_n"] == 2
+            and config.config.get("tcgen05_fallback_cluster") is True
+        ]
         self.assertEqual(
             sorted(
                 (tuple(config.block_sizes), config.get("l2_groupings", [1])[0])
-                for config in paired_configs
-                if config["tcgen05_cluster_n"] == 2
+                for config in non_fallback_c2
             ),
             [
                 ((TCGEN05_TWO_CTA_BLOCK_M, bn, 64), grouping)
                 for bn in (64, 128, 256)
+                for grouping in (1, TCGEN05_CLUSTER_N2_SEED_L2_GROUPING)
+            ],
+        )
+        self.assertEqual(
+            sorted(
+                (tuple(config.block_sizes), config.get("l2_groupings", [1])[0])
+                for config in fallback_c2
+            ),
+            [
+                ((TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64), grouping)
                 for grouping in (1, TCGEN05_CLUSTER_N2_SEED_L2_GROUPING)
             ],
         )
@@ -14678,18 +14704,26 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         and sibling["tcgen05_ab_stages"] == deepest
                     ]
                     self.assertEqual(len(pairs), 1)
-                    # The twin keeps its CTAs persistent over the co-resident
-                    # clusters; its sibling takes the default pair cap.
+                    # The non-fallback twin keeps its CTAs persistent over
+                    # co-resident clusters; the moderate-grid fallback twin
+                    # keeps the default cap (grid cap is inert under fallback).
+                    is_fallback = config.config.get("tcgen05_fallback_cluster") is True
                     self.assertEqual(
-                        config["tcgen05_persistent_grid_cap"], "resident_clusters"
+                        config["tcgen05_persistent_grid_cap"],
+                        "sm_pairs" if is_fallback else "resident_clusters",
                     )
+                    base_view = {
+                        **config.config,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_persistent_grid_cap": "sm_pairs",
+                        "l2_groupings": pairs[0].config.get("l2_groupings", [1]),
+                    }
+                    if is_fallback:
+                        base_view["tcgen05_fallback_cluster"] = pairs[0].config.get(
+                            "tcgen05_fallback_cluster", False
+                        )
                     self.assertEqual(
-                        {
-                            **config.config,
-                            "tcgen05_cluster_n": 1,
-                            "tcgen05_persistent_grid_cap": "sm_pairs",
-                            "l2_groupings": pairs[0].config.get("l2_groupings", [1]),
-                        },
+                        base_view,
                         {
                             **pairs[0].config,
                             "l2_groupings": pairs[0].config.get("l2_groupings", [1]),
