@@ -52,6 +52,7 @@ from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
+from ._constants import SIMD_WIDTH
 from .c10_helpers import c10_source
 from .deferred_reduction import defer_group_sums
 from .export import MetalArgument
@@ -118,6 +119,8 @@ from .msl_phases import vector_coherent_loads
 from .msl_reduction import GROUP_PATHS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .msl_reduction import REDUCTION_PREAMBLE
+from .msl_reduction import SUPPORTED_REDUCTIONS
+from .msl_reduction import UNIFORM_PREAMBLE
 from .online_softmax import ONLINE_SOFTMAX_GLOBAL
 from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
@@ -682,6 +685,9 @@ def _generate_msl_kernel(
     reduction_at = preamble_at = None
     referenced = names_in(body_stmts)
     reduction_sites = _reduction_sites(fn_globals, referenced, layout)
+    body_stmts = _settle_uniform_sites(
+        body_stmts, reduction_sites, _uniform_sites(fn_globals), fn_globals, layout
+    )
     topk_sites = _topk_sites(fn_globals, referenced, layout)
     _check_selections_run_once(body_stmts, topk_inits)
     body_stmts, threadgroup_buffers = _threadgroup_buffers(
@@ -752,7 +758,10 @@ def _generate_msl_kernel(
     )
     if uses_reductions:
         reduction_at, preamble_at = len(msl_parts), len(msl_parts) + 2
-        msl_parts.extend(("", "", REDUCTION_PREAMBLE))
+        preamble_text = REDUCTION_PREAMBLE
+        if _uses_uniform_reductions(body_stmts):
+            preamble_text = f"{REDUCTION_PREAMBLE}\n\n{UNIFORM_PREAMBLE}"
+        msl_parts.extend(("", "", preamble_text))
     if topk_sites:
         msl_parts.append(TOPK_PREAMBLE)
         msl_parts.extend(starmap(site_msl, topk_sites.values()))
@@ -1289,6 +1298,67 @@ def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:
     return False
 
 
+def _settle_uniform_sites(
+    body_stmts: list[ast.stmt],
+    reduction_sites: dict[str, tuple[str, int]],
+    uniform_sites: frozenset[str],
+    fn_globals: dict[str, object],
+    threads_per_threadgroup: tuple[int, int, int] | None,
+) -> list[ast.stmt]:
+    """Call ``group_uniform_*`` at each site whose operand is the same along
+    the axes below its own (``uniform_sites``) where that collective folds
+    runs across SIMD groups: the strided path over more lanes than one SIMD
+    group.  Every other site keeps its ``group_*``, the same reduction: no
+    runs on the other paths, and within one SIMD group the strided
+    butterfly folds one copy per run already.  Runs after the passes that
+    match ``group_*`` by name (``defer_group_sums``,
+    ``fuse_online_softmax``): a site they move or rewrite keeps its operand's
+    uniformity, so they see the code they did before."""
+
+    def keeps(site: str) -> bool:
+        if site not in uniform_sites or site not in reduction_sites:
+            return False
+        path, axis = reduction_sites[site]
+        if path != "strided":
+            return False
+        assert threads_per_threadgroup is not None
+        dims = _site_dims(fn_globals, site, threads_per_threadgroup)
+        return dims[axis] * math.prod(dims[:axis]) > SIMD_WIDTH
+
+    class Settle(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == REDUCTION_NAMESPACE
+                and func.attr.removeprefix("group_") in SUPPORTED_REDUCTIONS
+                and node.args
+                and isinstance(site := node.args[0], ast.Name)
+                and keeps(site.id)
+            ):
+                func.attr = "group_uniform_" + func.attr.removeprefix("group_")
+            return node
+
+    if not uniform_sites:
+        return body_stmts
+    return [Settle().visit(stmt) for stmt in body_stmts]
+
+
+def _uses_uniform_reductions(body_stmts: list[ast.stmt]) -> bool:
+    """Whether the body calls a ``helion_red::group_uniform_*`` collective
+    (``_settle_uniform_sites``), whose helpers ``UNIFORM_PREAMBLE`` adds to
+    the preamble."""
+    return any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == REDUCTION_NAMESPACE
+        and node.attr.startswith("group_uniform_")
+        for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
+    )
+
+
 def _site_dims(
     fn_globals: dict[str, object], site: str, launch: tuple[int, int, int]
 ) -> tuple[int, int, int]:
@@ -1316,13 +1386,23 @@ def _reduction_sites(
     for name in sorted(fn_globals):
         if not name.startswith(RED_SITE_GLOBAL_PREFIX):
             continue
-        site, axis = fn_globals[name]  # type: ignore[misc]
+        site, axis, _ = fn_globals[name]  # type: ignore[misc]
         if site not in referenced:
             continue
         assert threads_per_threadgroup is not None
         path = group_path(axis, _site_dims(fn_globals, site, threads_per_threadgroup))
         sites[str(site)] = (path, int(axis))
     return sites
+
+
+def _uniform_sites(fn_globals: dict[str, object]) -> frozenset[str]:
+    """The group reduction sites whose operand is the same along the axes
+    below the reduced one (``reduction.uniform_below``)."""
+    return frozenset(
+        str(value[0])  # type: ignore[index]
+        for name, value in fn_globals.items()
+        if name.startswith(RED_SITE_GLOBAL_PREFIX) and value[2]  # type: ignore[index]
+    )
 
 
 def _topk_sites(
