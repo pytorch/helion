@@ -32,6 +32,8 @@ from ...language import memory_ops
 from ..ast_extension import statement_from_string
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     import cutlass.cute as cute
 
     from ..device_function import DeviceFunction
@@ -601,12 +603,18 @@ def render_split_k_store_addend(
     return "\n".join(lines) + "\n"
 
 
-def host_function_has_plain_store_body(host_function: object) -> bool:
-    """Whether the device program's only side effect is one ``hl.store``.
+def host_function_has_plain_store_body(
+    host_function: object,
+    *,
+    allowed_stores: Collection[object] | None = None,
+) -> bool:
+    """Whether the device program's only side effect is one ``hl.store`` (or,
+    when ``allowed_stores`` is supplied for a dual-B match whose paired stores
+    sit under one ``tcgen05_split_k_last`` guard, exactly those stores).
 
     ``tcgen05_split_k`` runs each output tile's body on several CTAs and
     guards only the tcgen05 tile store with the last-arriver check; any
-    other side effect (an atomic, a second store, a data-dependent branch, a
+    other side effect (an atomic, an extra store, a data-dependent branch, a
     barrier, inline asm, a remote copy, a device print) would run once per
     split. The search offers the knob and the pipeline takes it only when
     this holds.
@@ -619,13 +627,16 @@ def host_function_has_plain_store_body(host_function: object) -> bool:
                 continue
             target = node.target
             if target is memory_ops.store:
+                if allowed_stores is not None and node not in allowed_stores:
+                    return False
                 stores += 1
             elif (
                 getattr(target, "__module__", None) in _SIDE_EFFECT_MODULES
                 or target is _tracing_ops._if
             ):
                 return False
-    return stores == 1
+    expected = len(allowed_stores) if allowed_stores is not None else 1
+    return stores == expected
 
 
 # Modules whose ops have effects besides the tcgen05 tile store.

@@ -860,7 +860,7 @@ def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     fragments = facts._matmul_block_fragments(state)
     if (
         not state.search_enabled
-        # A tile body with an atomic, a second store or a branch would
+        # A tile body with an atomic, an extra store or a branch would
         # run that effect once per split.
         or not state.split_k_plain_body
         or extents is None
@@ -1826,6 +1826,7 @@ def optional_fragments(
             # edge epilogues refuse); let the search ask
             # (``plain_pair128_admitted``).
             or (two_cta_regions and repair.plain_pair128_admitted(state))
+            or (two_cta_regions and state.dual_b_count > 1)
             else ("auto",)
         ),
         "tcgen05_cluster_m": EnumFragment(cluster_m_choices),
@@ -2029,6 +2030,7 @@ def optional_fragments(
         or state.grouped_row_union_eligible
         or state.grouped_row_union_cluster4_eligible
         or state.grouped_row_union_paired_clc_eligible
+        or state.dual_b_count > 1
     )
     fragments[TCGEN05_C_STORE_MODE_CONFIG_KEY] = EnumFragment(
         (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)

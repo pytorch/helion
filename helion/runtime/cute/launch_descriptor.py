@@ -420,12 +420,15 @@ def _compiled_dtypes(
                 operands = "cutlass.Float32"
             named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
             # a members loop's own operands: its B tensors
-            # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``)
+            # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
+            # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).
             named += [
                 (index, operands)
                 for key in ("rhs_member_idxs", "lhs_member_idxs")
                 for index in cast("Sequence[int]", plan.get(key) or ())
             ]
+            if plan.get("rhs2_idx") is not None:
+                named.append((plan.get("rhs2_idx"), operands))
         elif kind == "tcgen05_d_tma":
             output = (
                 "cutlass.Boolean"

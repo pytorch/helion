@@ -501,6 +501,31 @@ def _validate_cta_group_config(
 ) -> None:
     if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two":
         return
+    if state.dual_b_count > 1:
+        view = facts._matmul_config_view(state, config)
+        ok = False
+        if view is not None and config.get("tcgen05_cluster_m", 1) == 2:
+            blocks, mi, ni, ki = view
+            bm, bn, bk = blocks[mi], blocks[ni], blocks[ki]
+            ok = (
+                bm in (128, TCGEN05_TWO_CTA_BLOCK_M)
+                and bn in (32, 64, 128)
+                and bk in (64, 128)
+                and config.get("tcgen05_cluster_n", 1) in (1, 2)
+                and config.get("pid_type")
+                in ("persistent_blocked", "persistent_interleaved")
+                and smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=2)
+                >= 1
+            )
+        if ok:
+            return
+        if fix_invalid:
+            config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+            return
+        raise InvalidConfig(
+            "dual-B tcgen05_cta_group='two' requires persistent tcgen05_cluster_m=2 "
+            "with bm in (128, 256), source_bn in (32, 64, 128), and bk in (64, 128)"
+        )
     if facts._dense_aligned_n_plan(state, config) is not None:
         _normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
         return
@@ -3093,6 +3118,8 @@ def _cluster_split_k_refusal(
         # The grid runs one cluster per tile (``Tcgen05PersistentProgramIDs``),
         # whatever the SMs ``persistent_reserved_sms`` keeps free.
         return reason + "no reserved SMs (persistent_reserved_sms=0)"
+    if state.dual_b_count > 1:
+        return reason + "a non-dual-B GEMM (dual-B supports flat one-CTA split-K only)"
     if not state.split_k_plain_body or state.matmul_has_leading_passthrough:
         # A tile body with another side effect would run it on both pairs.
         return reason + "a plain unbatched GEMM whose only effect is the tile store"
@@ -3204,6 +3231,8 @@ def _persistent_split_k_refusal(
         # a grid past the co-resident CTAs leaves them to a second hardware
         # wave that the waiting reducers keep from starting.
         return reason + "a grid of co-resident CTAs (num_sm_multiplier=1)"
+    if state.dual_b_count > 1:
+        return reason + "a non-dual-B GEMM (dual-B supports flat one-CTA split-K only)"
     if not state.split_k_plain_body or state.matmul_has_leading_passthrough:
         # A tile body with another side effect would run it once per split.
         return reason + "a plain unbatched GEMM whose only effect is the tile store"
@@ -3341,6 +3370,15 @@ def _fix_split_k_workspace_geometry_search_config(
         repair_workspace_geometry(
             config, functools.partial(geometry.max_stages, spec.block_sizes)
         )
+
+
+def _two_cta_block_n_cap(state: CuteTcgen05Config) -> int:
+    cap = TCGEN05_TWO_CTA_BLOCK_N // state.dual_b_count
+    if state.dual_b_count > 1:
+        fragments = facts._matmul_block_fragments(state)
+        if fragments is not None and fragments[1].high < cap:
+            cap = fragments[1].high
+    return cap
 
 
 def _fix_cluster_m2_search_config(
@@ -3519,6 +3557,34 @@ def _fix_cluster_m2_search_config(
     # their sub-paths; doing it once here covers the full-tile and
     # small-grid paths too.
     config.pop("epilogue_subtile", None)
+    if state.dual_b_count > 1:
+        fragments = facts._matmul_block_fragments(state)
+        bm_high = (
+            fragments[0].high if fragments is not None else TCGEN05_TWO_CTA_BLOCK_M
+        )
+        if bm_high < TCGEN05_TWO_CTA_BLOCK_M:
+            n_cap = _two_cta_block_n_cap(state)
+            allowed_ns = tuple(
+                bn
+                for bn in (32, 64, 128)
+                if bn <= n_cap and _block_admits(state, 1, bn)
+            )
+            allowed_ks = tuple(
+                bk
+                for bk in _pair128_block_ks(state, (64, 128))
+                if not _k_tile_outside_kernel_bounds(state, bk)
+            )
+            if not _block_admits(state, 0, 128) or not allowed_ns or not allowed_ks:
+                config["tcgen05_cluster_m"] = 1
+                return
+            config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "two"
+            block_sizes[m_index] = 128
+            if block_sizes[n_index] not in allowed_ns:
+                block_sizes[n_index] = 64 if 64 in allowed_ns else allowed_ns[-1]
+            if block_sizes[k_index] not in allowed_ks:
+                block_sizes[k_index] = allowed_ks[0]
+            _fix_batched_cluster_n2_search_config(state, config, block_sizes[n_index])
+            return
     if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two" and (
         _project_pair128_search_config(state, config)
     ):
@@ -3638,7 +3704,7 @@ def _fix_cluster_m2_search_config(
         if not (isinstance(member_bn, int) and 64 <= member_bn <= member_cap):
             block_sizes[n_index] = member_cap
     else:
-        block_sizes[n_index] = TCGEN05_TWO_CTA_BLOCK_N
+        block_sizes[n_index] = _two_cta_block_n_cap(state)
     _fix_batched_cluster_n2_search_config(state, config, block_sizes[n_index])
     # The edge family's pins below are the 256-row pair's. An M-paired
     # tile keeps its sampled rings, tile order (``l2_groupings``, L2
@@ -6113,6 +6179,12 @@ def _fix_c_stages_search_config(
     if not state.search_enabled:
         return
     if config.get("tcgen05_c_stages") != TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES:
+        return
+    if state.dual_b_count > 1:
+        # Dual-B SMEM pricing (``smem.max_ab_stages_that_fit``) budgets two C
+        # stages across sD / sPre / sPre1; demote c_stages=4 so search samples
+        # stay within the per-CTA SMEM budget.
+        config["tcgen05_c_stages"] = 2
         return
     if _fix_m_pair_column_major_c_stages_search_config(state, config):
         return
@@ -8598,7 +8670,7 @@ def _is_validated_cluster_m2_full_tile_search_candidate(
         and config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is not True
     ):
         return False
-    if block_sizes[n_index] != TCGEN05_TWO_CTA_BLOCK_N:
+    if block_sizes[n_index] != _two_cta_block_n_cap(state):
         return False
     bk = block_sizes[k_index]
     if not isinstance(bk, int) or isinstance(bk, bool):
@@ -9728,6 +9800,16 @@ def normalize_pre_pid_type(
         _normalize_region_aligned_n(state, config, fix_invalid=fix_invalid)
         _normalize_region_m_pair(state, config, fix_invalid=fix_invalid)
         _validate_cta_group_config(state, config, fix_invalid=fix_invalid)
+        if state.dual_b_count > 1:
+            c_stages_val = config.get("tcgen05_c_stages")
+            if type(c_stages_val) is int and c_stages_val > 2:
+                if fix_invalid:
+                    config["tcgen05_c_stages"] = 2
+                else:
+                    raise InvalidConfig(
+                        "tcgen05_c_stages > 2 is not supported with dual-B epilogues "
+                        "(SMEM pricing budgets 2 C stages)"
+                    )
         _normalize_region_launches(state, config, fix_invalid=fix_invalid)
         _check_region_merge(state, config, fix_invalid=fix_invalid)
         _normalize_region_split_k(state, config, fix_invalid=fix_invalid)

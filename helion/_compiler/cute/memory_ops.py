@@ -3824,6 +3824,60 @@ def _pure_epilogue_ancestors(value_node: torch.fx.Node) -> tuple[torch.fx.Node, 
     return tuple(result)
 
 
+def _try_splice_tcgen05_dual_b_epilogue(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    value_node: torch.fx.Node | None,
+) -> tuple[bool, bool]:
+    """Handle stores belonging to a dual-accumulator stacked-B tcgen05 matmul.
+
+    Returns ``(handled, finish_store_needed)`` where ``handled`` is True when
+    this store was either absorbed (an interleaved pre-activation slot store
+    preceding the final combined store) or lowered as the fused dual-B
+    epilogue.
+    """
+    from .tcgen05.dual_b_epilogue import emit_tcgen05_dual_b_epilogue
+
+    df = state.device_function
+    tcgen05 = df.cute_state.tcgen05
+    if not tcgen05.dual_b_matches or state.fx_node is None:
+        return False, False
+    store_node = state.fx_node
+    for anchor, dual_match in tcgen05.dual_b_matches.items():
+        if store_node not in dual_match.all_stores:
+            continue
+        if value_node is not None:
+            state.codegen.allow_dead_assignments_owned_by_nodes(
+                _pure_epilogue_ancestors(value_node)
+            )
+        if store_node is not dual_match.final_store:
+            # Absorbed pre-activation store; emitted alongside the final store.
+            return True, False
+        result_var = tcgen05.matmul_fx_node_result_vars.get(anchor)
+        assert result_var is not None, "dual-B primary matmul missing result_var"
+        tcgen05_value = df.cute_state.get_tcgen05_store_value((result_var,))
+        assert tcgen05_value is not None and tcgen05_value.dual_b, (
+            "dual-B primary matmul missing CuteTcgen05StoreValue"
+        )
+        m_bid, n_bid = tcgen05_value.output_block_ids[-2:]
+        m_index = cute_tile_begin_expr(state.codegen, m_bid)
+        n_index = cute_tile_begin_expr(state.codegen, n_bid)
+        matmul_plan = df.cute_state.tcgen05.matmul_plan
+        stmts = emit_tcgen05_dual_b_epilogue(
+            state,
+            tensor=tensor,
+            m_index=m_index,
+            n_index=n_index,
+            tcgen05_value=tcgen05_value,
+            matmul_plan=matmul_plan,
+            dual_match=dual_match,
+        )
+        for stmt in stmts:
+            state.add_statement(stmt)
+        return True, True
+    return False, False
+
+
 def _try_splice_tcgen05_unary_epilogue(
     state: CodegenState,
     tensor: object,
@@ -4600,6 +4654,14 @@ def _(state: CodegenState) -> ast.AST:
         return _cute_guarded_store(state, store_expr, address.mask)
     if not isinstance(tensor, torch.Tensor):
         raise exc.BackendUnsupported("cute", f"store target type: {type(tensor)}")
+
+    dual_handled, dual_finish = _try_splice_tcgen05_dual_b_epilogue(
+        state, tensor, value_node
+    )
+    if dual_handled:
+        if dual_finish:
+            finish_tcgen05_store()
+        return ast.Constant(value=None)
 
     if isinstance(value, ast.Name):
         rewritten_stmt = _codegen_cute_store_tcgen05_tile(

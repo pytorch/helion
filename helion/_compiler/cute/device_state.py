@@ -460,6 +460,10 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # subtile and fragment placeholders), which the store renders after the
     # read; empty without a persistent split.
     split_k_addend: str = ""
+    # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): two contractions
+    # sharing A lowered into one ``2 * dual_b_source_bn``-wide UMMA.
+    dual_b: bool = False
+    dual_b_source_bn: int = 0
 
     @property
     def d_store_layout(self) -> str:

@@ -13176,6 +13176,8 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         spec = env.config_spec
+        if spec.tcgen05.dual_b_count > 1:
+            return False
         constraints = spec.tcgen05.cluster_m2_search_constraints
         if constraints is None or constraints.one_wave_only:
             # One-wave-only shapes seed their narrow tiles from the config
@@ -15657,6 +15659,8 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        if env.config_spec.tcgen05.dual_b_count > 1:
+            return False
         return seeds.full_tile_direct_entry_seed_eligible(env.config_spec.tcgen05)
 
     @classmethod
