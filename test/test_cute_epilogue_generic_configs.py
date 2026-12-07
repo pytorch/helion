@@ -326,8 +326,8 @@ def mirrored_batch(a: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch
         acc = hl.zeros([m, n], dtype=torch.float32)
         for k in hl.tile(a.shape[2]):
             acc = torch.addmm(acc, a[e, m, k], w[e, k, n])
-        v = acc.to(torch.bfloat16)
-        out[batches - 1 - e, m, n] = torch.sin(v) + torch.cos(v)
+        v = acc.to(torch.float64)
+        out[batches - 1 - e, m, n] = (torch.sin(v) + torch.cos(v)).to(torch.bfloat16)
     return out
 
 

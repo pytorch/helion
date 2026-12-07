@@ -61,6 +61,7 @@ from ..host_function import HostFunction
 from ..indexing_strategy import exact_tile_block_ids
 from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import subscript_tile_info
+from ..inductor_lowering import PointwiseLowering
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..tile_strategy import DeviceLoopState
 from ..variable_origin import BlockSizeOrigin
@@ -196,6 +197,7 @@ from .tcgen05.knobs import epi_subtile_n_knob
 from .tcgen05.knobs import int_knob
 from .tcgen05.operand_row_view import OperandRowView
 from .tcgen05.operand_row_view import operand_row_view
+from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
@@ -12578,6 +12580,24 @@ def tcgen05_sinks_only(graphs: list[GraphInfo], mma_node: Node) -> bool:
     )
 
 
+def _is_shape_preserving_tensorssa_pointwise(cur: Node, user: Node) -> bool:
+    """Whether ``user`` is a shape-preserving ``PointwiseLowering`` node whose
+    dtype is supported on ``cute.TensorSSA`` (excluding index-remapping ops
+    such as ``prims.rev`` / ``torch.flip``)."""
+    lowering = user.meta.get("lowering")
+    if not isinstance(lowering, PointwiseLowering):
+        return False
+    cur_val = cur.meta.get("val")
+    user_val = user.meta.get("val")
+    if not isinstance(cur_val, torch.Tensor) or not isinstance(user_val, torch.Tensor):
+        return False
+    if tuple(cur_val.shape) != tuple(user_val.shape):
+        return False
+    if not is_tensorssa_dtype(user_val.dtype):
+        return False
+    return user.target is not torch.ops.prims.rev.default
+
+
 def _trace_mma_tile_stores(mma_node: Node, graphs: list[GraphInfo]) -> set[Node] | None:
     """The stores ``mma_node``'s accumulator reaches through traced ops, its
     row-reduction sinks left out; ``None`` past an op the trace does not
@@ -12656,6 +12676,7 @@ def _trace_mma_tile_stores(mma_node: Node, graphs: list[GraphInfo]) -> set[Node]
                 or target is operator.getitem
                 or target in TRACE_THROUGH_TARGETS
                 or target in _DTYPE_TRACE_EXTRA_TARGETS
+                or _is_shape_preserving_tensorssa_pointwise(cur, user)
             ):
                 stack.append(user)
                 continue

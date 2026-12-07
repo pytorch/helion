@@ -13,6 +13,7 @@ from . import target_facts
 from .cute_epilogue import _AuxiliaryTensorLoadExpr
 from .cute_epilogue import _BinaryTensorExpr
 from .cute_epilogue import _CurrentTensorExpr
+from .cute_epilogue import _PointwiseTensorExpr
 from .cute_epilogue import _RuntimeScalarExpr
 from .cute_epilogue import _UnaryTensorExpr
 from .tcgen05_schedule_facts import prove_full_tile_schedule_facts
@@ -240,8 +241,13 @@ def prove_dense_gemm_facts(
     pointwise_steps = False
     for step in gemm.chain.steps:
         expr = step.expr
-        if isinstance(expr, _UnaryTensorExpr) and isinstance(
-            expr.operand, _CurrentTensorExpr
+        if (
+            isinstance(expr, _UnaryTensorExpr)
+            and isinstance(expr.operand, _CurrentTensorExpr)
+        ) or (
+            isinstance(expr, _PointwiseTensorExpr)
+            and not step.operands
+            and all(isinstance(op, _CurrentTensorExpr) for op in expr.operands)
         ):
             # An elementwise op of the accumulator reads nothing beside it:
             #

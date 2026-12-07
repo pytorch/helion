@@ -623,50 +623,91 @@ def _chain_key(chain: Tcgen05UnaryEpilogueChain) -> tuple[object, ...]:
     from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_epilogue import _BinaryTensorExpr
     from .cute_epilogue import _CurrentTensorExpr
+    from .cute_epilogue import _PointwiseTensorExpr
     from .cute_epilogue import _RuntimeScalarExpr
     from .cute_epilogue import _SelectTensorExpr
+    from .cute_epilogue import _tensor_expr_children
     from .cute_epilogue import _UnaryTensorExpr
 
-    keys: dict[int, object] = {}
+    def step_key(root: object) -> tuple[object, ...]:
+        # Flat post-order records with integer child indices: two independent
+        # chains of arbitrary depth (e.g. 2,000 nested selects) compare in O(N)
+        # with constant tuple nesting depth (no CPython recursion limit hit).
+        index_of: dict[int, int] = {}
+        interned: dict[tuple[object, ...], int] = {}
+        records: list[tuple[object, ...]] = []
+        stack: list[tuple[object, bool]] = [(root, False)]
+        while stack:
+            expr, ready = stack.pop()
+            if id(expr) in index_of:
+                continue
+            if not ready:
+                stack.append((expr, True))
+                for child in reversed(_tensor_expr_children(expr)):  # type: ignore[arg-type]
+                    if id(child) not in index_of:
+                        stack.append((child, False))
+                continue
+            record: tuple[object, ...]
+            if isinstance(expr, _CurrentTensorExpr):
+                record = (
+                    ("current",)
+                    if expr.actual_dtype is torch.float32
+                    else ("current", expr.actual_dtype)
+                )
+            elif isinstance(expr, _RuntimeScalarExpr):
+                record = ("runtime_scalar", expr.source)
+            elif isinstance(expr, _AuxiliaryTensorLoadExpr):
+                record = (
+                    "aux",
+                    expr.load_node,
+                    expr.broadcast_axis,
+                    expr.template,
+                )
+            elif isinstance(expr, _UnaryTensorExpr):
+                record = ("unary", expr.step, index_of[id(expr.operand)])
+            elif isinstance(expr, _BinaryTensorExpr):
+                record = (
+                    "binary",
+                    expr.op_name,
+                    expr.op_template,
+                    index_of[id(expr.lhs)],
+                    index_of[id(expr.rhs)],
+                )
+            elif isinstance(expr, _SelectTensorExpr):
+                record = (
+                    "select",
+                    index_of[id(expr.condition)],
+                    *(
+                        # spelled, so 0.0 and -0.0 differ
+                        ("literal", float_literal(branch))
+                        if isinstance(branch, float)
+                        else index_of[id(branch)]
+                        for branch in (expr.on_true, expr.on_false)
+                    ),
+                )
+            elif isinstance(expr, _PointwiseTensorExpr):
+                record = (
+                    "pointwise",
+                    expr.op_name,
+                    expr.program,
+                    expr.result_expr,
+                    expr.result_dtype,
+                    expr.actual_dtype,
+                    tuple(index_of[id(operand)] for operand in expr.operands),
+                )
+            else:
+                raise AssertionError(
+                    f"unexpected typed epilogue expression {type(expr)}"
+                )
+            idx = interned.get(record)
+            if idx is None:
+                idx = len(records)
+                interned[record] = idx
+                records.append(record)
+            index_of[id(expr)] = idx
+        return tuple(records)
 
-    def key(expr: object) -> object:
-        # a subtree several uses share is keyed once
-        if id(expr) not in keys:
-            keys[id(expr)] = expr_key(expr)
-        return keys[id(expr)]
-
-    def expr_key(expr: object) -> object:
-        if isinstance(expr, _CurrentTensorExpr):
-            return ("current",)
-        if isinstance(expr, _RuntimeScalarExpr):
-            return ("runtime_scalar", expr.source)
-        if isinstance(expr, _AuxiliaryTensorLoadExpr):
-            return ("aux", expr.load_node, expr.broadcast_axis, expr.template)
-        if isinstance(expr, _UnaryTensorExpr):
-            return ("unary", expr.step, key(expr.operand))
-        if isinstance(expr, _BinaryTensorExpr):
-            return (
-                "binary",
-                expr.op_name,
-                expr.op_template,
-                key(expr.lhs),
-                key(expr.rhs),
-            )
-        if isinstance(expr, _SelectTensorExpr):
-            return (
-                "select",
-                key(expr.condition),
-                *(
-                    # spelled, so 0.0 and -0.0 differ
-                    ("literal", float_literal(branch))
-                    if isinstance(branch, float)
-                    else key(branch)
-                    for branch in (expr.on_true, expr.on_false)
-                ),
-            )
-        raise AssertionError(f"unexpected typed epilogue expression {type(expr)}")
-
-    return tuple(key(step.expr) for step in chain.steps)
+    return tuple(step_key(step.expr) for step in chain.steps)
 
 
 def render_shared_suffix(
