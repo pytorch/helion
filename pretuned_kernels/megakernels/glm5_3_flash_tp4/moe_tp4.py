@@ -1,7 +1,8 @@
 # ruff: noqa: ANN001, ANN201, ANN202
 # pyrefly: ignore-errors
-"""GLM-5.3 Flash NVFP4 MoE sublayer for a TP4 speculative-verify window (T <= 8
-tokens) as one Gluon megakernel, with the TP all-reduce and the FFN -> next
+"""GLM-5.3 Flash NVFP4 MoE sublayer for a TP4 speculative-verify step (windows of
+T <= 8 tokens, one or several requests: ``_common.window_rows``) as one Gluon
+megakernel, with the TP all-reduce and the FFN -> next
 attention mHC boundary folded into its tail (``_mhc``): from the FFN's input
 (its hc_pre output) to the next layer's attention input, R', post' and comb'.
 
@@ -25,9 +26,10 @@ Roots, in launch order (one persistent CTA per SM, TMA ring, dynamic dispatch):
   1. router partials: 128 experts x one of 16 K chunks of 256 (48 tasks, the
      last expert tile masked);
   2. input quant: the routed and the shared NVFP4 copies of the input;
-  3. routing: one token a task (8 tasks), the 16 partials summed in order, the
-     top 8 over 512 lanes (288 experts), two picks per reduction; each token's
-     picks also as a bitmap of 16 int32 words (``token_experts``);
+  3. routing: one row a task (8 tasks a window's lanes), the 16 partials summed
+     in order, the top 8 over 512 lanes (288 experts), two picks per reduction;
+     each token's picks also as a bitmap of 16 int32 words (``token_experts``);
+     rows without a token (padding, a window's dead lanes) pick none;
   4. shared W13 (8 tiles of 128 rows, full K) with the clamped SwiGLU and its
      NVFP4 activation;
   5. routed W13 per (128-row tile, distinct-expert slot j): the window's j-th
@@ -43,6 +45,9 @@ Roots, in launch order (one persistent CTA per SM, TMA ring, dynamic dispatch):
   9-11. the mHC boundary (``_mhc``): the ranks' partials summed in rank order,
      hc_post, the next layer's hc_attn_pre and input RMSNorm -> li, R', post',
      comb'.
+
+The GEMMs take every row in one task per weight tile (``_common.lanes``): the
+weights stream once a step at any request count.
 
 Every split sum is in a fixed order and the all-reduce in rank order (no
 atomics): deterministic run to run.
@@ -76,10 +81,14 @@ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_til
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import clamped_swiglu_nvfp4
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes as token_lanes
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import live
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import nvfp4_pairs
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import requests_of
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import route
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import swiglu_nvfp4
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import up_gate
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import trtllm_gen_w13
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import window_router
 from pretuned_kernels.megakernels.qwen3_5_moe_tp4._common import expert_of
@@ -89,7 +98,6 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-LANES = 8  # window token lanes (T <= 8)
 TOP_K = 8
 ROUTE_LANES = 512  # the routing's expert lanes (a power of two >= 288)
 WORDS = ROUTE_LANES // 32  # int32 words of a token's expert bitmap
@@ -124,14 +132,14 @@ def glmf_moe_tp4(
     # global, shared alpha1, shared alpha2, shared activation global
     scales,
     # scratch
-    router_partials,  # [8, 16, 512] fp32
+    router_partials,  # [L, 16, 512] fp32 (L = lanes(T): the rows' token lanes)
     input_q,  # [T, 2048] uint8: routed NVFP4 input
     input_scale,  # [T, 256] e4m3
     s_input_q,  # [T, 2048] uint8: shared NVFP4 input
     s_input_scale,  # [T, 256] e4m3
-    topk_ids,  # [8, 8] int32
-    topk_weights,  # [8, 8] fp32
-    token_experts,  # [8, 16] int32
+    topk_ids,  # [L, 8] int32
+    topk_weights,  # [L, 8] fp32
+    token_experts,  # [L, 16] int32
     activation_q,  # [8 T, T, 256] uint8: slot j = the j-th distinct expert
     activation_scale,  # [8 T, T, 32] e4m3
     shared_act_q,  # [T, 256] uint8
@@ -173,7 +181,7 @@ def glmf_moe_tp4(
     lanes = 512
     words = 16
     top_k = 8
-    padded_rows = 8
+    padded_rows = token_lanes(tokens)
     w2_parts = 8
     assert (
         experts <= lanes
@@ -216,7 +224,7 @@ def glmf_moe_tp4(
     # 1. router partials: 128 experts x one K chunk (the last expert tile
     # masked)
     for rt_e, rt_c, rt_t in hl.tile(
-        [experts, router_chunks, tokens], block_size=[128, 1, 16]
+        [experts, router_chunks, tokens], block_size=[128, 1, max(16, padded_rows)]
     ):
         rt_acc = hl.zeros([rt_e, rt_t], dtype=torch.float32)
         for rt_k in hl.tile(router_k, block_size=128):
@@ -245,7 +253,7 @@ def glmf_moe_tp4(
         s_input_q_groups[qt_row, qt_grp, :] = qt_sq
         s_input_scale[qt_row, qt_grp] = qt_sbs
 
-    # 3. routing, one token a task (padding rows pick no experts)
+    # 3. routing, one row a task (padding rows and dead lanes pick no experts)
     for rk_t in hl.tile(padded_rows, block_size=1):
         rk_tok = rk_t.begin
         rk_e = hl.arange(lanes)
@@ -257,10 +265,13 @@ def glmf_moe_tp4(
             [rk_tok + rk_c[:, None] * 0, rk_c[:, None], rk_e[None, :]],
             extra_mask=rk_live[None, :],
         )
+        rk_used = hl.arange(top_k) * 0 + rk_tok < tokens
+        if requests_of(tokens) > 1:  # a window's dead lanes
+            rk_used = rk_used & live(hl.arange(top_k) * 0 + rk_tok, window_of(tokens))
         rk_id, rk_w, rk_u = route(
             torch.sum(rk_p, dim=0),
             rk_bias,
-            hl.arange(top_k) * 0 + rk_tok < tokens,
+            rk_used,
             experts,
             lanes,
             2.5,  # the routed scaling factor
@@ -270,7 +281,7 @@ def glmf_moe_tp4(
         token_experts[rk_t, :] = rk_u[None, :]
 
     # 4. shared W13 (a routed W13 task of a fixed expert): clamped SwiGLU, NVFP4
-    for s_tile, s_t in hl.tile([w13_tiles, tokens], block_size=[1, 8]):
+    for s_tile, s_t in hl.tile([w13_tiles, tokens], block_size=[1, padded_rows]):
         s_alpha = hl.load(scales, [3])
         s_gs = hl.load(scales, [5])
         s_acc = hl.zeros([128, s_t], dtype=torch.float32)
@@ -295,7 +306,9 @@ def glmf_moe_tp4(
     # SwiGLU and NVFP4 activation of its 64 intermediates for every window
     # token. Tiles first: an expert's 8 tiles go to 8 workers, the live slots
     # lead.
-    for p_tile, p_t, p_j in hl.tile([w13_tiles, tokens, slots], block_size=[1, 8, 1]):
+    for p_tile, p_t, p_j in hl.tile(
+        [w13_tiles, tokens, slots], block_size=[1, padded_rows, 1]
+    ):
         p_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         p_counts = popcount(p_words)
         p_before = hl.cumsum(p_counts, dim=0) - p_counts
@@ -335,7 +348,7 @@ def glmf_moe_tp4(
     # 6. shared W2: 128-row tiles, K = 512 (one MMA step); after the routed W13
     # in claim order, so that its tasks do not hold workers waiting for the
     # shared activation
-    for s2_tile, s2_t in hl.tile([w2_tiles, tokens], block_size=[1, 8]):
+    for s2_tile, s2_t in hl.tile([w2_tiles, tokens], block_size=[1, padded_rows]):
         s2_alpha = hl.load(scales, [4])
         s2_acc = hl.zeros([128, s2_t], dtype=torch.float32)
         for _s2_k in hl.tile(1, block_size=1):
@@ -356,7 +369,9 @@ def glmf_moe_tp4(
     # 7. routed W2 per (eighth, distinct expert): 128-row tiles of one K step
     # for every window token that picked the expert, stored in the token's row
     # of its pick (physical row b*32 + 8 c + m holds hidden b*32 + 4 m + c).
-    for q_part, q_t, q_j in hl.tile([w2_parts, tokens, slots], block_size=[1, 8, 1]):
+    for q_part, q_t, q_j in hl.tile(
+        [w2_parts, tokens, slots], block_size=[1, padded_rows, 1]
+    ):
         q_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         q_counts = popcount(q_words)
         q_before = hl.cumsum(q_counts, dim=0) - q_counts
@@ -415,6 +430,10 @@ def glmf_moe_tp4(
             c_routed = c_routed + topk_weights[c_t, c_k][:, None] * routed_output[
                 c_n.id, c_k, c_t, c_columns
             ].to(torch.float32)
+        if requests_of(tokens) > 1:  # a dead lane has no pick rows: the shared alone
+            c_routed = torch.where(
+                live(c_t.index, window_of(tokens))[:, None], c_routed, 0.0
+            )
         symmetric_partial[c_t, c_n] = (c_routed + c_shared).to(torch.bfloat16)
 
     hl.pdl_launch_dependents()
@@ -508,17 +527,15 @@ def mk_config(bound) -> helion.Config:
     """The dot operands of ``RING_LOADS`` through the TMA ring, every other
     access by pointer; one persistent CTA per SM claiming tasks root by root;
     the ring roots and their loops warp-specialized (``ring_config_fields``'
-    ``"root_loops"``); the all-reduce in band (Lamport). Every positional list
-    is derived from the bound kernel."""
-    # (Imported here, below the kernel: its source lines stay put.)
-    from pretuned_kernels.megakernels._ring_config import lamport_transports
-
+    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (3 at 64
+    token lanes: the shared memory). Every positional list is derived from the
+    bound kernel."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=4,
+        num_stages=4 if token_lanes(bound.fake_args[0].size(0)) <= 32 else 3,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
@@ -534,16 +551,16 @@ def scratch(device: torch.device, tokens: int, hidden: int) -> dict[str, torch.T
     def z(*shape: int, dtype=f32):
         return torch.zeros(*shape, device=device, dtype=dtype)
 
-    slots = tokens * TOP_K
+    slots, rows = tokens * TOP_K, token_lanes(tokens)
     return {
-        "router_partials": z(LANES, ROUTER_CHUNKS, ROUTE_LANES),
+        "router_partials": z(rows, ROUTER_CHUNKS, ROUTE_LANES),
         "input_q": z(tokens, hidden // 2, dtype=u8),
         "input_scale": z(tokens, hidden // 16, dtype=e4m3),
         "s_input_q": z(tokens, hidden // 2, dtype=u8),
         "s_input_scale": z(tokens, hidden // 16, dtype=e4m3),
-        "topk_ids": z(LANES, TOP_K, dtype=torch.int32),
-        "topk_weights": z(LANES, TOP_K),
-        "token_experts": z(LANES, WORDS, dtype=torch.int32),
+        "topk_ids": z(rows, TOP_K, dtype=torch.int32),
+        "topk_weights": z(rows, TOP_K),
+        "token_experts": z(rows, WORDS, dtype=torch.int32),
         "activation_q": z(slots, tokens, 256, dtype=u8),
         "activation_scale": z(slots, tokens, 32, dtype=e4m3),
         "shared_act_q": z(tokens, 256, dtype=u8),
@@ -684,13 +701,37 @@ def prepared_weights(w: dict) -> dict:
 DISTINCT = (23, 31, 41)
 
 
+def _distinct(d: int, requests: int = _setup.B) -> int:
+    """The distinct experts of ``requests`` windows of ``d`` each, independently
+    drawn from the 288 (one window: ``d``)."""
+    e = _setup.MOE_SHAPE.num_experts
+    return d if requests == 1 else round(e * (1 - (1 - d / e) ** requests))
+
+
 def _window(distinct: int, seed: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """A window [T, 4096] and a router that routes it to ``distinct`` experts
+    """``_setup.B`` windows of ``_setup.T`` tokens (``_setup.ROWS`` rows, dead lanes
+    zero) and a router that routes their tokens to ``distinct`` experts in all
     (``glm5_3_tp4._setup.window_router``)."""
     g = torch.Generator(device=device).manual_seed(seed)
-    x = torch.randn(_setup.T, _setup.HIDDEN, generator=g, device=device)
+    x = torch.randn(_setup.B * _setup.T, _setup.HIDDEN, generator=g, device=device)
     x = x.to(torch.bfloat16)
-    return x, window_router(x, distinct, _setup.MOE_SHAPE, seed=seed)
+    router = window_router(x, distinct, _setup.MOE_SHAPE, seed=seed)
+    return (_setup.pad_rows(x) if _setup.B > 1 else x), router
+
+
+def _live_scratch(sc: dict) -> dict:
+    """The scratch's token rows (``moe_reference`` reads them) at the live rows."""
+    if _setup.B == 1:
+        return sc
+    rows = _setup.live_rows(device=sc["input_q"].device)
+    token_major = ("input_q", "input_scale", "s_input_q", "s_input_scale")
+    token_major += ("shared_act_q", "shared_act_scale", "shared_output")
+    out = dict(sc)
+    for k in token_major:
+        out[k] = sc[k][rows]
+    for k in ("activation_q", "activation_scale"):
+        out[k] = sc[k][:, rows]
+    return out
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -705,13 +746,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     NaN scratch and outputs: the same bits."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    T, H = _setup.T, _setup.HIDDEN
+    T, H = _setup.ROWS, _setup.HIDDEN  # GLMF_B requests of GLMF_T tokens
+    live_rows = _setup.live_rows(device=device)
     t = _setup.boundary_inputs(seed=11, device=device)
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
-    cases = [(f"D={d}", d, 1.0, False) for d in DISTINCT]
+    d31 = _distinct(31)
+    cases = [(f"D={_distinct(d)}", _distinct(d), 1.0, False) for d in DISTINCT]
     cases += [
-        ("D=31, GEMM1 alphas x30", 31, 30.0, False),
-        ("D=31, raw combs", 31, 1.0, True),
+        (f"D={d31}, GEMM1 alphas x30", d31, 30.0, False),
+        (f"D={d31}, raw combs", d31, 1.0, True),
     ]
     weights = _setup.moe_weights(seed=100 + rank, device=device)
     launches, ok = [], True
@@ -731,8 +774,12 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         kernel(*args)
         torch.cuda.synchronize()
         sc = {k: v.clone() for k, v in scratch(device, T, H).items()}
-        reference, ids, y, shared, quant = _setup.moe_reference(x, w, sc)
-        got_ids = sc["topk_ids"][:T].long()
+        reference, ids, y, shared, quant = _setup.moe_reference(
+            x[live_rows], w, _live_scratch(sc)
+        )
+        if _setup.B > 1:  # a dead lane's partial: the shared expert of zeros
+            reference = _setup.pad_rows(reference)
+        got_ids = sc["topk_ids"][live_rows].long()
         rows = [f"  routed experts {len(set(got_ids.flatten().tolist()))}"]
         same_ids = torch.equal(got_ids.sort(-1).values, ids.sort(-1).values)
         rows.append(
@@ -741,9 +788,11 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         ok &= same_ids
         for label, (got, exact) in quant.items():
             ok &= report(rows, label, got, exact, 2e-2)
-        ok &= report(rows, "shared output", sc["shared_output"], shared, 2e-2)
+        shared_rows = sc["shared_output"][live_rows]
+        ok &= report(rows, "shared output", shared_rows, shared, 2e-2)
         # (picks matched by expert: near-equal keys may order differently)
         routed = sc["routed_output"].permute(2, 1, 0, 3).reshape(T, TOP_K, H)
+        routed = routed[live_rows]
         order = got_ids.argsort(-1)[..., None].expand(-1, -1, H)
         expected = y.gather(1, ids.argsort(-1)[..., None].expand(-1, -1, H))
         ok &= report(rows, "routed rows", routed.gather(1, order), expected, 1e-2)
@@ -755,7 +804,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     poisoned = [
         *launches[-1][1],
         *scratch(device, T, H).values(),
-        *_mhc.scratch(device, H).values(),
+        *_mhc.scratch(device, H, T).values(),
     ]
     back_to_back, nan = _setup.repeat_bitwise(launches, poisoned)
     ok &= back_to_back and nan
@@ -776,7 +825,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
-    T = _setup.T
+    T = _setup.ROWS
     t = _setup.boundary_inputs(device=device)
     mhc, out = _mhc.boundary_operands(t), _mhc.new_outputs(t["r"])
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
@@ -786,7 +835,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     ]
     torch.cuda.empty_cache()
     results = {}
-    for distinct in DISTINCT:
+    for distinct in (_distinct(d) for d in DISTINCT):
         launches = []
         for i, pw in enumerate(weights):
             x, router = _window(distinct, i, device)
@@ -800,7 +849,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         median, minimum = graph_time(step, layers, reps)
         if verbose:
-            say(f"rank{rank} D={distinct} us/launch med {median:.2f} min {minimum:.2f}")
+            say(
+                f"rank{rank} B={_setup.B} T={_setup.T} D={distinct} us/launch med "
+                f"{median:.2f} min {minimum:.2f}"
+            )
         results[distinct] = {"latency_us": median, "min_latency_us": minimum}
     return results
 
