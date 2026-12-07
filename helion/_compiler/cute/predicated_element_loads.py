@@ -372,10 +372,18 @@ def has_window_taps(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     for info in device_ir.graphs:
         forms = _IndexForms(env)
         seen: dict[torch.fx.Node, list[tuple[sympy.Expr, ...]]] = {}
-        for node in info.graph.find_nodes(op="call_function", target=load):
+        loads = info.graph.find_nodes(op="call_function", target=load)
+        # A lone load cannot form a window. Its subscript may still be
+        # expensive for SymPy to normalize (e.g. nested symbolic remainders).
+        counts = Counter(
+            node.args[0] for node in loads if isinstance(node.args[0], torch.fx.Node)
+        )
+        for node in loads:
             tensor, index = node.args[0], node.args[1]
-            if not isinstance(tensor, torch.fx.Node) or not isinstance(
-                index, (list, tuple)
+            if (
+                not isinstance(tensor, torch.fx.Node)
+                or counts[tensor] < 2
+                or not isinstance(index, (list, tuple))
             ):
                 continue
             form = tuple(forms.subscript(subscript) for subscript in index)

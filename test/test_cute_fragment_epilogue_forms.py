@@ -15,7 +15,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Annotated
 from typing import Any
+from typing import NamedTuple
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import sympy
@@ -1365,6 +1367,116 @@ def test_remainder_by_a_square_is_planned(form: str) -> None:
     bound = caller_squared._bind_isolated((OPS.a, OPS.w, scale, OPS.out, form))
     assert bound.config_spec.tcgen05.search_enabled
     _assert_native(bound.to_code(cute_epilogue.dense_config()), 64)
+
+
+class _SharedIndices(NamedTuple):
+    bound: BoundKernel
+    lanes: torch.fx.Node
+    origin: torch.fx.Node
+    modulo: torch.fx.Node
+    mixed: torch.fx.Node
+
+
+@functools.cache
+def _shared_index_nodes(size: int = 128) -> _SharedIndices:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def shared_indices(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for t in hl.tile(2, x.size(0)):
+            lane = t.index
+            p = lane % 3 + lane // 5
+            lanes = p % 3 + p // 5
+            base = t.begin
+            q = base % 3 + base // 5
+            origin = q % 3 + q // 5
+            mixed = (lanes + origin) + (lanes * origin)
+            out[t] = x[lanes] + x[origin] + x[7 % (t.begin // 2)] + x[mixed % x.numel()]
+        return out
+
+    bound = shared_indices._bind_isolated((torch.empty(size),))
+    (graph,) = bound.host_function.device_ir.graphs
+    lanes, origin, modulo, mixed = (
+        cast("list[torch.fx.Node]", node.args[1])[0]
+        for node in graph.graph.nodes
+        if node.target is hl.load
+    )
+    return _SharedIndices(bound, lanes, origin, modulo, mixed)
+
+
+def test_uniform_index_reuses_shared_terms_within_one_interpretation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _shared_index_nodes()
+    bound, origin = case.bound, case.origin
+    binary = Mock(wraps=fragment_epilogue._binary)
+    monkeypatch.setattr(fragment_epilogue, "_binary", binary)
+    with bound.env, bound.host_function:
+        # The same tile begin has a different meaning for each interpretation.
+        for start in (7, 15):
+            begin = Mock(return_value=fragment_epilogue._Index.constant(start))
+            binary.reset_mock()
+            result = fragment_epilogue._uniform_index(
+                origin.meta["val"], origin, begin=begin
+            )
+            q = start % 3 + start // 5
+            assert result.semantic == q % 3 + q // 5
+            begin.assert_called_once_with(0)
+            # Both levels have exactly three operations (%3, //5, and +).
+            assert binary.call_count == 6
+
+
+def test_uniform_index_provenance_does_not_invent_a_zero_divisor() -> None:
+    case = _shared_index_nodes()
+    bound, modulo = case.bound, case.modulo
+    with bound.env, bound.host_function:
+        # The tile starts at 2. Substituting zero for its begin while
+        # collecting provenance would evaluate 7 % (0 // 2).
+        assert fragment_epilogue._uniform_block_ids(modulo.meta["val"], modulo) == {0}
+
+
+def test_uniform_index_bounds_declines_a_divisor_that_folds_to_zero() -> None:
+    case = _shared_index_nodes(4)
+    bound, modulo = case.bound, case.modulo
+    # The value proof models the two-row loop from zero and can therefore
+    # only decline its divisor. Shifted loops with a scalar side load are
+    # declined when the planner checks the loop origin.
+    with (
+        bound.env,
+        bound.host_function,
+        pytest.raises(fragment_epilogue._UnsupportedFragment, match="can be zero"),
+    ):
+        fragment_epilogue._prove_uniform_index_in_bounds(modulo.meta["val"], 8, modulo)
+
+
+def test_index_provenance_visits_a_shared_scalar_operand_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _shared_index_nodes()
+    collect = Mock(wraps=fragment_epilogue._uniform_block_ids)
+    monkeypatch.setattr(fragment_epilogue, "_uniform_block_ids", collect)
+    with case.bound.env, case.bound.host_function:
+        assert fragment_epilogue._tile_index_block_ids(case.mixed) == {0}
+    assert [call.args[1] for call in collect.call_args_list] == [case.origin]
+
+
+@pytest.mark.parametrize("walk", ["roots", "blocks", "blocks_before_the_forms"])
+def test_index_provenance_visits_each_pointwise_node_once(
+    walk: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _shared_index_nodes()
+    bound, lane = case.bound, case.lanes
+    operands = Mock(wraps=fragment_epilogue._pointwise_operands)
+    monkeypatch.setattr(fragment_epilogue, "_pointwise_operands", operands)
+    with bound.env, bound.host_function:
+        if walk == "roots":
+            (root,) = fragment_epilogue._tile_index_roots(lane)
+            assert root.target is hl.tile_index
+        else:
+            assert fragment_epilogue._tile_index_block_ids(
+                lane, before_the_forms=walk == "blocks_before_the_forms"
+            ) == {0}
+    visited = [call.args[0] for call in operands.call_args_list]
+    assert visited and len(visited) == len(set(visited))
 
 
 def test_a_power_above_the_grammars_is_refused() -> None:
