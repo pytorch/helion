@@ -37,6 +37,7 @@ from torch._dynamo.source import TensorPropertySource
 
 from ..._utils import next_power_of_2
 from ...autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from ...language.atomic_ops import ATOMIC_OPS
 from ...runtime.cute.structural_policy import CuteStructuralPolicy
 from ...runtime.kernel import PreparedMetadataSpecializationExtractor
 from ...runtime.kernel import evaluate_sympy_expr
@@ -57,6 +58,7 @@ from .block_scaled_config import possible_row_placement
 from .block_scaled_dot import batched_dot_shape
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
+from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -176,8 +178,19 @@ def record_host_structural_facts(
         CompileEnvironment.current().settings.split_k_reduction
     )
     # Codegen refuses an atomic beside the warp roles
-    # (``reject_atomics_beside_warp_roles``); the seeds read this.
-    config_spec.tcgen05.kernel_has_atomics = host_function.device_ir.has_atomic_ops()
+    # (``reject_atomics_beside_warp_roles``); the seeds read this. Relaxed
+    # ``hl.atomic_add`` row-scatter sinks run inside the epilogue warp role,
+    # so they do not count as stray atomics beside the roles.
+    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(
+        host_function.device_ir.graphs
+    )
+    config_spec.tcgen05.kernel_has_atomics = any(
+        node.op == "call_function"
+        and node.target in ATOMIC_OPS
+        and node not in owned_scatter_atomics
+        for graph in host_function.device_ir.graphs
+        for node in graph.graph.nodes
+    )
     config_spec.tcgen05.exact_shape_aux_kernel_detected = (
         host_function_has_tcgen05_exact_shape_aux_kernel_pattern(host_function)
     )

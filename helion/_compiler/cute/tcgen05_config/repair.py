@@ -1876,14 +1876,21 @@ def _m_pair_block_m_is_valid(state: CuteTcgen05Config) -> bool:
     and N may end in a partial last tile too (``_m_pair_n_edge_is_valid``).
     16-bit fused epilogues (SIMT, rowvec/colvec, ``epi_tma``, shared fanout)
     are admitted without a dedicated c_input producer warp. Batched kernels,
-    a single partial M
+    D-less row-scatter sinks (``m_subtile_count == 1``), a single partial M
     tile (M < 512), M tails <= 256 rows, and M-edge + K-tail shapes keep
     block_m=256.
     """
-    if state.matmul_has_leading_passthrough or (
-        state.rowvec_aux_facts is not None
-        and state.rowvec_aux_facts.output_count > 1
-        and not state.epilogue_fanout_plans
+    if (
+        state.matmul_has_leading_passthrough
+        or (
+            state.pipeline_smem_facts is not None
+            and state.pipeline_smem_facts.no_output_ring
+        )
+        or (
+            state.rowvec_aux_facts is not None
+            and state.rowvec_aux_facts.output_count > 1
+            and not state.epilogue_fanout_plans
+        )
     ):
         return False
     constraints = state.cluster_m2_search_constraints

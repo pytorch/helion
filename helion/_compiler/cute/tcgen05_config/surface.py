@@ -739,8 +739,12 @@ def split_k_search_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the search, the seeds and the defaults
     offer: ``split_k_admissible_choices``, or none under
     ``split_k_reduction="none"`` (torch's reduced-precision split-K flag off,
-    through helion.inductor), where every K loop runs unsplit."""
-    if state.split_k_reduction == "none":
+    through helion.inductor) or for D-less row-scatter sinks
+    (``no_output_ring``), where every K loop runs unsplit."""
+    if state.split_k_reduction == "none" or (
+        state.pipeline_smem_facts is not None
+        and state.pipeline_smem_facts.no_output_ring
+    ):
         return ()
     return split_k_admissible_choices(state)
 

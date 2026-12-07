@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
+    from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .warp_row_unroll import WarpRowUnroll
 
 
@@ -485,6 +486,16 @@ class CuteTcgen05State:
     row_reduction_riders: dict[Node, list[Tcgen05RowReductionSink]] = dataclasses.field(
         default_factory=dict
     )
+    # The row-scatter sinks (``tcgen05.row_scatter``) of each registered matmul,
+    # in graph order, the sink of each store and owned node, and the sink stores
+    # whose accumulator walk was emitted.
+    row_scatter_sinks: dict[Node, tuple[Tcgen05RowScatterSink, ...]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    row_scatter_sink_of: dict[Node, Tcgen05RowScatterSink] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_row_scatter_stores: set[Node] = dataclasses.field(default_factory=set)
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None

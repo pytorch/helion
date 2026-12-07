@@ -50,6 +50,7 @@ from .register_loads import has_opaque_inline_asm
 from .register_loads import host_load_is_readonly
 from .register_loads import host_storage_is_exclusive
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
 from .tcgen05_constants import Tcgen05RowvecAuxFacts
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
@@ -192,10 +193,10 @@ def analyze_tcgen05_matmul_store_chains(
     """
     inner_outputs = build_inner_outputs_index_from_graphs(graphs)
     target_fx_nodes = {matmul_fx_node}
-    # Row-reduction sinks store no tile (``tcgen05.row_reduction``).
+    # Row-reduction and row-scatter sinks store no tile.
     sink_stores = {
         sink.store for sink in tcgen05_row_reduction_sinks(graphs, matmul_fx_node)
-    }
+    } | {sink.store for sink in tcgen05_row_scatter_sinks(graphs, matmul_fx_node)}
     analyzed_stores: list[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain]] = []
     for graph_info in graphs:
         for store_node, store_value in _store_value_pairs_from_graph(graph_info.graph):

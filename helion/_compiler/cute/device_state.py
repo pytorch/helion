@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from .register_producers import RegisterProducerRequest
     from .signed_bitfield import SignedBytePacket
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
+    from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .tcgen05_lifecycle import Tcgen05LifecycleContext
 
 
@@ -911,6 +912,10 @@ def is_deferred_tcgen05_fragment_epilogue(value: object) -> bool:
 # the sink's store emits (``tcgen05.row_reduction``).
 DEFERRED_TCGEN05_ROW_REDUCTION = object()
 
+# Stand-in codegen result for a node of a tcgen05 row-scatter sink, which the
+# sink's store or atomic emits (``tcgen05.row_scatter``).
+DEFERRED_TCGEN05_ROW_SCATTER = object()
+
 
 class CuteDeviceFunctionState:
     """CuTe-owned state for one DeviceFunction codegen instance.
@@ -1080,6 +1085,22 @@ class CuteDeviceFunctionState:
         """The sinks that ride the tile store ``store``'s subtile walk."""
         self.tcgen05_row_reduction_sink(graphs, store)
         return tuple(self.tcgen05.row_reduction_riders.get(store, ()))
+
+    def tcgen05_row_scatter_sink(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05RowScatterSink | None:
+        """The row-scatter sink of a registered tcgen05 matmul whose store or
+        owned node ``node`` is (``tcgen05.row_scatter``)."""
+        from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.row_scatter_sinks.keys():
+            sinks = tcgen05_row_scatter_sinks(graphs, anchor)
+            tcgen05.row_scatter_sinks[anchor] = sinks
+            for sink in sinks:
+                for owned in (sink.store, *sink.owned):
+                    tcgen05.row_scatter_sink_of[owned] = sink
+        return tcgen05.row_scatter_sink_of.get(node)
 
     def veto_collective_lane_loop_suppression(self) -> None:
         self.lanes.collective_lane_loop_suppression_vetoed = True

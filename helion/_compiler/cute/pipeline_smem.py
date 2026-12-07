@@ -141,6 +141,7 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     hoisted_rowvec_expr_count: int = 0
     hoisted_rowvec_remaining_rows: tuple[Tcgen05RowvecAuxRow, ...] = ()
     output_count: int = 1
+    no_output_ring: bool = False
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -208,14 +209,18 @@ def has_other_store(
     ring_sharing: frozenset[torch.fx.Node] = frozenset(),
 ) -> bool:
     """Whether any graph stores to memory other than through ``store`` or the
-    row-reduction sinks of ``matmul`` (``tcgen05.row_reduction``), which own
-    no C ring; their hand-off is the facts' ``exchange_bytes``.
+    row-reduction / row-scatter sinks of ``matmul`` (``tcgen05.row_reduction``,
+    ``tcgen05.row_scatter``), which own no C ring; their hand-off is the
+    facts' ``exchange_bytes``.
     ``ring_sharing``: stores that drain through ``store``'s C ring (a
     members loop's other members, ``cute_mma._mma_member_chains``)."""
     from ...language import memory_ops
     from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+    from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
 
-    sinks = {sink.store for sink in tcgen05_row_reduction_sinks(graphs, matmul)}
+    sinks = {sink.store for sink in tcgen05_row_reduction_sinks(graphs, matmul)} | {
+        sink.store for sink in tcgen05_row_scatter_sinks(graphs, matmul)
+    }
     return any(
         other.op == "call_function"
         and other.target is memory_ops.store
@@ -260,6 +265,7 @@ def analyze_pipeline_smem_facts(
     from .cute_mma import _tcgen05_tma_matrix_major
     from .radix_store import proven_radix_store_layout
     from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+    from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
 
     operands = candidate.operands
     rank = 3 if operands.has_leading_passthrough else 2
@@ -294,6 +300,23 @@ def analyze_pipeline_smem_facts(
                 4,
                 capacity_bytes,
                 exchange_bytes=row_reduction_exchange_bytes(graphs, node),
+            )
+        scatter_sinks = tcgen05_row_scatter_sinks(graphs, node)
+        if (
+            scatter_sinks
+            and not operands.has_leading_passthrough
+            and operands.lhs.source_fake.dtype != torch.float8_e4m3fn
+        ):
+            # Row-scatter sinks write directly from registers to global memory
+            # without allocating a C SMEM ring, freeing the full arena for AB.
+            return Tcgen05PipelineSmemFacts(
+                operands.lhs.source_fake.dtype.itemsize,
+                4,
+                capacity_bytes,
+                epilogue_transcendental_ops=sum(
+                    sink.chain.transcendental_op_count for sink in scatter_sinks
+                ),
+                no_output_ring=True,
             )
         return None
     if len(stores) != 1:
@@ -581,12 +604,17 @@ def pipeline_smem_bytes(
         ab_stages=ab_stages,
         cluster_m=2,
     )
-    c_bytes = tcgen05_c_smem_bytes_per_cta(
-        epi_tile_m=c_tile_m,
-        epi_tile_n=c_tile_n,
-        dtype_bytes=facts.output_dtype_bytes,
-        c_stages=c_stages * epi_warp_groups,
-    ) * max(1, facts.output_count)
+    c_bytes = (
+        0
+        if facts.no_output_ring
+        else tcgen05_c_smem_bytes_per_cta(
+            epi_tile_m=c_tile_m,
+            epi_tile_n=c_tile_n,
+            dtype_bytes=facts.output_dtype_bytes,
+            c_stages=c_stages * epi_warp_groups,
+        )
+        * max(1, facts.output_count)
+    )
     # Only the M256+ normal epilogue stages FP32 N-broadcasts and hoisted
     # row-vector subexpressions. The M128 instruction has a 64-row per-CTA
     # epilogue, below the staging and hoisting gate.
@@ -771,7 +799,7 @@ def one_cta_pipeline_smem_bytes(
             ab_stages=ab_stages,
             cluster_m=1,
         )
-        + c_bytes
+        + (0 if facts.no_output_ring else c_bytes)
         + hoisted_bytes
         + aux_ring_bytes
         + tcgen05_bookkeeping_smem_bytes(ab_stages=ab_stages, acc_stages=acc_stages)
