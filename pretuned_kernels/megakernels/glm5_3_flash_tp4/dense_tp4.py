@@ -24,7 +24,9 @@ root's tasks on workers of their own, so every weight stream starts at launch):
      gate|up and the SwiGLU to BF16);
   3. down per (128-row tile, K split): BF16 partials (stock's AR dtype) straight into
      this rank's symmetric buffer [splits, T, 4096] (no combine root);
-  4-6. the mHC boundary (``_mhc``): the ranks' split partials summed split-major in
+  4. the boundary's comb made final per 8 rows (raw: its Sinkhorn, once a tile) ->
+     ``comb_s``;
+  5-7. the mHC boundary (``_mhc``): the ranks' split partials summed split-major in
      rank order, hc_post, the next layer's hc_attn_pre and input RMSNorm -> li, R',
      post', comb'.
 
@@ -96,6 +98,7 @@ def glmf_dense_tp4(
     input_scale,  # [T, 8, 32] e4m3
     act_q,  # [T, I / 2] uint8: the NVFP4 activation
     act_scale,  # [T, I / 16] e4m3
+    comb_s,  # [T, 4, 4] fp32: the final comb (``comb_in_raw``: its Sinkhorn root)
     symmetric_partial,  # [down_splits(T), T, 4096] bf16 symmetric memory: this rank's down partials
     # the mHC boundary after the FFN (``_mhc``, as ``moe_tp4``)
     r,  # [T, 4, 4096] bf16
@@ -202,26 +205,30 @@ def glmf_dense_tp4(
             )
         symmetric_partial[w_s.begin, w_t, w_m] = (w_acc * w_alpha).T.to(torch.bfloat16)
 
+    # 4. the boundary's comb made final once per 8 rows (raw: the previous
+    # boundary's logits, their Sinkhorn here; final: copied), claimed after the
+    # down tasks, long before the down partials arrive: in every chunk task
+    # instead (each 20 serial iterations before its all-reduce wait) it held the
+    # tail 2 us at 4 requests, 3 at 8
+    for cs_t in hl.tile(tokens, block_size=8):
+        cs_c = comb[cs_t, :, :]
+        if comb_in_raw:
+            cs_c = _mhc.sinkhorn_init(cs_c)
+            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                cs_c = _mhc.sinkhorn_step(cs_c)
+        comb_s[cs_t, :, :] = cs_c
     hl.pdl_launch_dependents()
-    # 4-6. the mHC boundary (``_mhc``): the all-reduce of the ranks' split
+    # 5-7. the mHC boundary (``_mhc``): the all-reduce of the ranks' split
     # partials, hc_post, the next layer's hc_attn_pre -> its input, R', post',
     # comb'
     for tt, tc in hl.tile([tokens, hidden], block_size=[8, 128]):
-        # a raw comb made final per chunk task (redundant across chunks, a few
-        # hundred FLOPs) before its all-reduce wait: no root nor barrier of its
-        # own
-        cc = comb[tt, :, :]
-        if comb_in_raw:
-            cc = _mhc.sinkhorn_init(cc)
-            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
-                cc = _mhc.sinkhorn_step(cc)
         _mhc.chunk(
             remote_partials,
             tt,
             tc,
             r,
             post,
-            cc,
+            comb_s,
             fn_pad,
             r_new,
             mix_part,
@@ -229,7 +236,6 @@ def glmf_dense_tp4(
             sq_part,
             ksplit=down_splits,
             mix_t=mix_t,
-            comb_tile=True,
         )
     for tb, tn in hl.tile([tokens, hidden], block_size=[8, 512]):
         _mhc.finalize(
@@ -315,10 +321,11 @@ def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
         "input_scale": torch.zeros(tokens, steps, 32, device=device, dtype=e4m3),
         "act_q": torch.zeros(tokens, inter // 2, device=device, dtype=u8),
         "act_scale": torch.zeros(tokens, inter // 16, device=device, dtype=e4m3),
+        "comb_s": _mhc.comb_scratch(device, tokens),
     }
 
 
-SCRATCH_ORDER = ("input_q", "input_scale", "act_q", "act_scale")
+SCRATCH_ORDER = ("input_q", "input_scale", "act_q", "act_scale", "comb_s")
 
 
 def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:

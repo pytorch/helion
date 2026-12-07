@@ -39,10 +39,12 @@ Roots, in launch order (one persistent CTA per SM, TMA ring, dynamic dispatch):
   7. routed W2 per (eighth of the hidden, slot j): 4 tiles of 128 rows, K = 512
      (one MMA step), each row stored at its hidden column in the row of each
      token's pick, in a part-major scratch [eighth, pick, token, 512];
-  8. combine per eighth of the hidden (it waits for that part's W2 tasks only):
-     each token's 8 pick rows weighted (FP32) plus the shared output -> this
-     rank's partial in symmetric memory;
-  9-11. the mHC boundary (``_mhc``): the ranks' partials summed in rank order,
+  8. the boundary's comb made final per 8 rows (raw: its Sinkhorn, once a tile
+     where the W2 root's last tasks leave workers idle) -> ``comb_s``;
+  9. combine per quarter of an eighth of the hidden: each token's 8 pick rows
+     weighted (FP32) plus the shared output -> this rank's partial in symmetric
+     memory;
+  10-12. the mHC boundary (``_mhc``): the ranks' partials summed in rank order,
      hc_post, the next layer's hc_attn_pre and input RMSNorm -> li, R', post',
      comb'.
 
@@ -147,6 +149,7 @@ def glmf_moe_tp4(
     shared_act_scale,  # [T, 32] e4m3
     routed_output,  # [8, 8, T, 512] bf16: each pick's W2 row, by (eighth of the hidden, pick)
     shared_output,  # [T, 4096] bf16
+    comb_s,  # [T, 4, 4] fp32: the final comb (``comb_in_raw``: its Sinkhorn root)
     symmetric_partial,  # [T, 4096] bf16 symmetric memory: this rank's MoE partial
     # the mHC boundary after the FFN (``_mhc``): its residual streams and mixes
     # in, the next layer's hc_attn fn / base / scale and input norm, outputs
@@ -418,7 +421,19 @@ def glmf_moe_tp4(
     # The tail's code toward L2 again: the experts' weight stream evicted it
     # (runs where workers reach the combine, in the ring's idle MMA partition).
     hl.prefetch_code()
-    # 8. combine per quarter of a W2 part (an eighth of the hidden: the routed
+    # 8. the boundary's comb made final once per 8 rows (raw: the previous
+    # boundary's logits, their Sinkhorn here; final: copied), in the W2 root's
+    # tail where workers go idle: in every chunk task instead (each 20 serial
+    # iterations before its all-reduce wait) it held the tail 1-2 us at 4
+    # requests, 5-7 at 8 (the chunk root's second wave)
+    for cs_t in hl.tile(tokens, block_size=8):
+        cs_c = comb[cs_t, :, :]
+        if comb_in_raw:
+            cs_c = _mhc.sinkhorn_init(cs_c)
+            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                cs_c = _mhc.sinkhorn_step(cs_c)
+        comb_s[cs_t, :, :] = cs_c
+    # 9. combine per quarter of a W2 part (an eighth of the hidden: the routed
     # scratch is part-major, so at one request a task waits only for its part's
     # W2 tasks; over 8 rows for the whole W2 root): each token's pick rows
     # weighted in pick order (FP32 weights) plus the shared output, this rank's
@@ -440,31 +455,22 @@ def glmf_moe_tp4(
         symmetric_partial[c_t, c_n] = (c_routed + c_shared).to(torch.bfloat16)
 
     hl.pdl_launch_dependents()
-    # 9-11. the mHC boundary (``_mhc``): the all-reduce of the ranks' partials,
+    # 10-12. the mHC boundary (``_mhc``): the all-reduce of the ranks' partials,
     # hc_post, the next layer's hc_attn_pre -> its input, R', post', comb'
     for tt, tc in hl.tile([tokens, hidden], block_size=[8, 128]):
-        # a raw comb made final per chunk task (redundant across chunks, a few
-        # hundred FLOPs) before its all-reduce wait: no root nor barrier of its
-        # own
-        cc = comb[tt, :, :]
-        if comb_in_raw:
-            cc = _mhc.sinkhorn_init(cc)
-            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
-                cc = _mhc.sinkhorn_step(cc)
         _mhc.chunk(
             remote_partials,
             tt,
             tc,
             r,
             post,
-            cc,
+            comb_s,
             fn_pad,
             r_new,
             mix_part,
             gram_part,
             sq_part,
             mix_t=mix_t,
-            comb_tile=True,
         )
     for tb, tn in hl.tile([tokens, hidden], block_size=[8, 512]):
         _mhc.finalize(
@@ -573,6 +579,7 @@ def scratch(device: torch.device, tokens: int, hidden: int) -> dict[str, torch.T
             W2_PARTS, TOP_K, tokens, hidden // W2_PARTS, dtype=torch.bfloat16
         ),
         "shared_output": z(tokens, hidden, dtype=torch.bfloat16),
+        "comb_s": _mhc.comb_scratch(device, tokens),
     }
 
 
@@ -649,6 +656,7 @@ SCRATCH_ORDER = (
     "shared_act_scale",
     "routed_output",
     "shared_output",
+    "comb_s",
 )
 
 
