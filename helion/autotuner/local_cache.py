@@ -127,8 +127,13 @@ def _search_policy_json_value(
 #   reading one window four times as long
 #   (``PopulationBasedSearch._bank_cycle_retimings``): the readings its
 #   paths start from and move by, so the configs it visits and returns.
-# A change to either reading takes the next number.
-_BANK_TIMING_VERSION = 1
+# - In ``l2_flush_mode="off"`` with no second L2 regime, final selection
+#   breaks sustained ties within ``tie_tolerance`` whose short search readings
+#   diverge by more than ``tie_tolerance`` with alternating rested burst
+#   windows, avoiding lower-IPC power-capped picks that regress at boost
+#   clocks.
+# A change to any of these takes the next number.
+_BANK_TIMING_VERSION = 2
 
 
 def _hash_search_policy(encoded: bytes, banks: int = 1) -> str:

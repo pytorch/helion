@@ -5500,6 +5500,444 @@ class TestFinalSelection(TestCase):
                 plain._final_rebenchmark_cache_policy(),
             )
 
+    def test_bank_cycle_rested_burst_breaks_sustained_tie(self) -> None:
+        # Rotating-bank search in L2-off mode with TARGET_REGIME=0 (no second
+        # L2 regime): finalists tied within tie_tolerance at sustained whose
+        # short search readings diverge run alternating rested burst windows
+        # (sleep 0.25 s, warmup=0, rep=5, l2_flush_mode=None), and the burst
+        # winner breaks the tie while keeping its sustained median as perf.
+        a = _member(32, 0.0732)
+        b = _member(64, 0.0702)
+        c = _member(128, 0.0750)
+        sustained = {id(a): 0.08008, id(b): 0.08050, id(c): 0.08500}
+        burst = {id(a): 0.0704, id(b): 0.0684, id(c): 0.0650}
+        policy = FinalSelectionConfig(
+            top_k=4,
+            rounds=2,
+            thermal_warmup_ms=0,
+            screen_rep_ms=0,
+            warmup_ms=500,
+            rep_ms=500,
+            tiebreak_rounds=2,
+            tie_tolerance=0.01,
+        )
+        search = _make_search([a, b, c], policy=policy)
+        search._input_bank_count = 4
+        measurer = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+
+        def model(member: PopulationMember, _window: int) -> float:
+            _, _, warmup_ms, rep_ms = measurer.windows[-1]
+            if (warmup_ms, rep_ms) == (0, 5):
+                return burst[id(member)]
+            return sustained[id(member)]
+
+        measurer.model = model
+        env = {
+            **_SHORTLIST_ALL,
+            "HELION_AUTOTUNE_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_TARGET_REGIME": "0",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch.object(search, "_final_selection_measurer", new=measurer),
+            patch.object(base_search_module.time, "sleep") as sleep,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            search.log.level = logging.INFO
+            chosen = search.final_rebenchmark_best(a)
+        self.assertIs(chosen, b)
+        self.assertAlmostEqual(b.perf, 0.08050)
+        # No second L2 flush mode was passed (keeps bank-cycle l2_flush_mode="off")
+        self.assertEqual(measurer.second_windows, [])
+        burst_windows = [
+            w for w in measurer.windows if w[0] == "measure" and w[2:] == (0, 5)
+        ]
+        # Alternating order across 2 rounds over the tied pair (b, a); c excluded
+        # (b precedes a in survivors because its search perf 0.0702 < 0.0732).
+        self.assertEqual([w[1] for w in burst_windows], [b, a, a, b])
+        self.assertEqual(sleep.call_count, 4)
+        self.assertTrue(all(call.args == (0.25,) for call in sleep.call_args_list))
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["l2_flush_mode"], "off")
+        self.assertIsNone(metrics["second_l2_flush_mode"])
+        self.assertTrue(metrics["burst_tiebreak"])
+        self.assertEqual(metrics["selected_config_id"], canonical_config_id(b.config))
+        by_id = {cast("str", row["config_id"]): row for row in _rows(search)}
+        self.assertAlmostEqual(
+            cast("float", by_id[canonical_config_id(b.config)]["second_median_ms"]),
+            0.0684,
+        )
+        self.assertAlmostEqual(
+            cast("float", by_id[canonical_config_id(a.config)]["second_median_ms"]),
+            0.0704,
+        )
+        self.assertNotIn("second_median_ms", by_id[canonical_config_id(c.config)])
+        line = next(line for line in logs.output if "Final selection:" in line)
+        self.assertIn(
+            "the tie within 1.0% broken by 2 rounds of rested burst windows", line
+        )
+        self.assertIn("burst=0.0684[0.0684 0.0684]", line)
+        self.assertIn("burst=0.0704[0.0704 0.0704]", line)
+
+    def test_bank_cycle_rested_burst_gates_and_fallbacks(self) -> None:
+        cases: tuple[
+            tuple[
+                str,
+                int,
+                int,
+                tuple[int, int],
+                tuple[float, float],
+                tuple[float, float],
+                tuple[object, object],
+                int,
+                int,
+                bool,
+            ],
+            ...,
+        ] = (
+            # (label, banks, tiebreak_rounds, (warmup_ms, rep_ms), search_ab,
+            #  sus_ab, burst_ab, expected_burst_windows, expected_winner_idx,
+            #  expect_burst_flag)
+            (
+                "untied_sustained",
+                4,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.080, 0.082),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "agreeing_search",
+                4,
+                2,
+                (500, 500),
+                (0.0702, 0.0706),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "single_bank",
+                1,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "tiebreak_disabled",
+                4,
+                0,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "already_burst_policy",
+                4,
+                2,
+                (0, 5),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "burst_ties_keeps_sustained",
+                4,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.0688, 0.0684),
+                4,
+                0,
+                True,
+            ),
+            (
+                "burst_failure_keeps_sustained",
+                4,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (IsolatedBenchmarkFailure("timeout"), 0.0684),
+                3,
+                0,
+                True,
+            ),
+        )
+        env = {
+            **_SHORTLIST_ALL,
+            "HELION_AUTOTUNE_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_TARGET_REGIME": "0",
+        }
+        for (
+            label,
+            banks,
+            tb_rounds,
+            (warmup_ms, rep_ms),
+            search_ab,
+            sus_ab,
+            burst_ab,
+            exp_burst_windows,
+            exp_winner,
+            exp_flag,
+        ) in cases:
+            with self.subTest(label=label):
+                a = _member(32, search_ab[0])
+                b = _member(64, search_ab[1])
+                members = [a, b]
+                sus = {id(a): sus_ab[0], id(b): sus_ab[1]}
+                bst = {id(a): burst_ab[0], id(b): burst_ab[1]}
+                policy = FinalSelectionConfig(
+                    top_k=2,
+                    rounds=2,
+                    thermal_warmup_ms=0,
+                    screen_rep_ms=0,
+                    warmup_ms=warmup_ms,
+                    rep_ms=rep_ms,
+                    tiebreak_rounds=tb_rounds,
+                    tie_tolerance=0.01,
+                )
+                search = _make_search(members, policy=policy)
+                search._input_bank_count = banks
+                measurer = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+                primary_windows = 2 * len(members)
+
+                def model(
+                    member: PopulationMember,
+                    window: int,
+                    *,
+                    pw: int = primary_windows,
+                    s_map: dict[int, float] = sus,
+                    b_map: dict[int, object] = bst,
+                ) -> object:
+                    if window > pw:
+                        return b_map[id(member)]
+                    return s_map[id(member)]
+
+                measurer.model = model
+                with (
+                    patch.dict(os.environ, env),
+                    patch.object(search, "_final_selection_measurer", new=measurer),
+                    patch.object(base_search_module.time, "sleep") as sleep,
+                ):
+                    chosen = search.final_rebenchmark_best(a)
+                self.assertIs(chosen, members[exp_winner])
+                extra_windows = [w for w in measurer.windows if w[0] == "measure"][
+                    primary_windows:
+                ]
+                self.assertEqual(len(extra_windows), exp_burst_windows)
+                self.assertEqual(sleep.call_count, exp_burst_windows)
+                metrics = search._autotune_metrics.final_selection
+                assert metrics is not None
+                self.assertIsNone(metrics["second_l2_flush_mode"])
+                self.assertIs(metrics["burst_tiebreak"], exp_flag)
+
+    def test_bank_cycle_rested_burst_uses_settled_history_and_respects_budget(
+        self,
+    ) -> None:
+        env = {
+            **_SHORTLIST_ALL,
+            "HELION_AUTOTUNE_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_TARGET_REGIME": "0",
+        }
+        # 1a. Noisy high first search sample (0.0732) settled downward by
+        #     bank-cycle retiming to latest member.perf=0.0703 agrees with
+        #     rival's 0.0702 -> skips burst tiebreak.
+        a = _member(32, 0.0732)
+        a.perfs.extend([0.0702, 0.0703])
+        b = _member(64, 0.0702)
+        b.perfs.extend([0.0702, 0.0702])
+        policy = FinalSelectionConfig(
+            top_k=2,
+            rounds=2,
+            thermal_warmup_ms=0,
+            screen_rep_ms=0,
+            warmup_ms=500,
+            rep_ms=500,
+            tiebreak_rounds=2,
+            tie_tolerance=0.01,
+        )
+        search = _make_search([a, b], policy=policy)
+        search._input_bank_count = 4
+        sus = {id(a): 0.08008, id(b): 0.08050}
+        measurer = _FakeMeasurer(lambda member, _n: sus[id(member)], regime_label="off")
+        with (
+            patch.dict(os.environ, env),
+            patch.object(search, "_final_selection_measurer", new=measurer),
+            patch.object(base_search_module.time, "sleep") as sleep,
+        ):
+            chosen = search.final_rebenchmark_best(a)
+        self.assertIs(chosen, a)
+        self.assertEqual(sleep.call_count, 0)
+        self.assertIs(search._autotune_metrics.final_selection["burst_tiebreak"], False)  # type: ignore[index]
+
+        # 1b. Optimistic low first sample (0.0684) that settled upward to
+        #     member.perf=0.0704 diverges from rival's 0.0684 by 2.9% (even
+        #     though min(perfs) is 0.0684 for both) -> triggers burst tiebreak
+        #     and selects the faster burst rival b.
+        a_up = _member(32, 0.0684)
+        a_up.perfs.append(0.0704)
+        b_up = _member(64, 0.0684)
+        b_up.perfs.append(0.0684)
+        search_up = _make_search([a_up, b_up], policy=policy)
+        search_up._input_bank_count = 4
+        sus_up = {id(a_up): 0.08008, id(b_up): 0.08050}
+        bst_up = {id(a_up): 0.0704, id(b_up): 0.0684}
+        measurer_up = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+
+        def model_up(member: PopulationMember, _window: int) -> float:
+            _, _, w_ms, r_ms = measurer_up.windows[-1]
+            if (w_ms, r_ms) == (0, 5):
+                return bst_up[id(member)]
+            return sus_up[id(member)]
+
+        measurer_up.model = model_up
+        with (
+            patch.dict(os.environ, env),
+            patch.object(search_up, "_final_selection_measurer", new=measurer_up),
+            patch.object(base_search_module.time, "sleep") as sleep_up,
+        ):
+            chosen_up = search_up.final_rebenchmark_best(a_up)
+        self.assertIs(chosen_up, b_up)
+        self.assertEqual(sleep_up.call_count, 4)
+        self.assertIs(
+            search_up._autotune_metrics.final_selection["burst_tiebreak"],
+            True,  # type: ignore[index]
+        )
+
+        # 2. Budget sizing counts burst windows (including idle sleep): a 12 s
+        #    remaining budget with tiebreak_rounds=100 sheds the burst column
+        #    instead of running 200 unbudgeted burst windows.
+        a2 = _member(32, 0.0732)
+        b2 = _member(64, 0.0702)
+        heavy_tb = dataclasses.replace(policy, tiebreak_rounds=100)
+        budgeted = _make_search(
+            [a2, b2],
+            policy=heavy_tb,
+            budget_seconds=1000,
+            budget_elapsed=988.0,
+        )
+        budgeted._input_bank_count = 4
+        sus2 = {id(a2): 0.08008, id(b2): 0.08050}
+        measurer2 = _FakeMeasurer(
+            lambda member, _n: sus2[id(member)], regime_label="off"
+        )
+        with (
+            patch.dict(os.environ, env),
+            patch.object(budgeted, "_final_selection_measurer", new=measurer2),
+            patch.object(base_search_module.time, "sleep") as sleep2,
+            self.assertLogs(budgeted.log._logger, level=logging.INFO) as logs2,
+        ):
+            budgeted.log.level = logging.INFO
+            self.assertEqual(
+                budgeted._final_selection_sizing_policy().tiebreak_rounds, 100
+            )
+            chosen2 = budgeted.final_rebenchmark_best(a2)
+        self.assertIs(chosen2, a2)
+        self.assertEqual(sleep2.call_count, 0)
+        self.assertEqual(len(measurer2.measured()), 4)
+        self.assertTrue(
+            any(
+                "Final selection sized to" in line and "no burst tiebreak" in line
+                for line in logs2.output
+            )
+        )
+
+        # 3. Medium budget sheds the expensive screen first while preserving
+        #    the cheaper rested burst tie-break.
+        members3 = [
+            _member(32, 0.0732),
+            _member(64, 0.0702),
+            _member(96, 0.0790),
+            _member(128, 0.0820),
+            _member(160, 0.0850),
+        ]
+        screened_policy = FinalSelectionConfig(
+            top_k=2,
+            rounds=2,
+            thermal_warmup_ms=0,
+            screen_warmup_ms=500,
+            screen_rep_ms=500,
+            warmup_ms=500,
+            rep_ms=500,
+            tiebreak_rounds=2,
+            tie_tolerance=0.01,
+        )
+        probe = _make_search(members3, policy=screened_policy)
+        probe._input_bank_count = 4
+        with patch.dict(os.environ, env):
+            sizing = probe._final_selection_sizing_policy()
+            tb_win = probe._final_selection_tiebreak_window_s(sizing)
+            assert tb_win is not None
+            with_screen = sizing.estimated_seconds(5, tiebreak_window_s=tb_win)
+            no_screen = dataclasses.replace(sizing, screen_rep_ms=0).estimated_seconds(
+                5, tiebreak_window_s=tb_win
+            )
+        self.assertLess(no_screen, with_screen)
+        mid_remaining = (no_screen + with_screen) / 2.0
+        mid_search = _make_search(
+            members3,
+            policy=screened_policy,
+            budget_seconds=1000,
+            budget_elapsed=1000.0 - mid_remaining,
+        )
+        mid_search._input_bank_count = 4
+        sus3 = {
+            id(members3[0]): 0.08008,
+            id(members3[1]): 0.08050,
+            id(members3[2]): 0.08800,
+            id(members3[3]): 0.09000,
+            id(members3[4]): 0.09200,
+        }
+        bst3 = {id(members3[0]): 0.0704, id(members3[1]): 0.0684}
+        measurer3 = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+
+        def model3(member: PopulationMember, _window: int) -> float:
+            _, _, w_ms, r_ms = measurer3.windows[-1]
+            if (w_ms, r_ms) == (0, 5):
+                return bst3[id(member)]
+            return sus3[id(member)]
+
+        measurer3.model = model3
+        with (
+            patch.dict(os.environ, env),
+            patch.object(mid_search, "_final_selection_measurer", new=measurer3),
+            patch.object(base_search_module.time, "sleep") as sleep3,
+            self.assertLogs(mid_search.log._logger, level=logging.INFO) as logs3,
+        ):
+            mid_search.log.level = logging.INFO
+            chosen3 = mid_search.final_rebenchmark_best(members3[0])
+        self.assertIs(chosen3, members3[1])
+        self.assertEqual(sleep3.call_count, 4)
+        sized_line = next(
+            line for line in logs3.output if "Final selection sized to" in line
+        )
+        self.assertIn("no screen", sized_line)
+        self.assertNotIn("no burst tiebreak", sized_line)
+
 
 @contextlib.contextmanager
 def _seed_spread(
