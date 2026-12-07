@@ -1434,7 +1434,7 @@ class DeviceFunction:
             return  # device pointers may name any allocation
         state = HostFunction.current().compiler_state
         written = [t.meta["val"] for t in targets]
-        described = [key[0] for key in self._tensor_descriptor_args]
+        described = self.described_tensors()
         if any(state.ssa_source(t) is None for t in (*written, *described)):
             return  # an ambiguous SSA join: unknown allocation
         written_ids = {_allocation(t) for t in written}
@@ -1585,6 +1585,12 @@ class DeviceFunction:
                 node.name = final[node.name]
             elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
                 node.id = final[node.id]
+
+    def described_tensors(self) -> list[torch.Tensor]:
+        """The tensors a tensor descriptor reaches: host descriptor arguments'
+        and those the preamble makes (``tl.make_tensor_descriptor``, no kernel
+        argument)."""
+        return [key[0] for key in self._tensor_descriptor_args]
 
     def tensor_descriptor_arg(
         self,
