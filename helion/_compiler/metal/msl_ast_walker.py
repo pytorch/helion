@@ -67,6 +67,7 @@ from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .lane_vectors import VECTOR_ALIGNED
 from .lane_vectors import VECTOR_LOADS
+from .lane_vectors import run_buffer
 from .mpp_matmul import ACC_SEED
 from .mpp_matmul import FRAG_HOIST_LOOP
 from .mpp_matmul import FRAG_RUN
@@ -2092,7 +2093,7 @@ def read_only_buffers(
         for node in ast.walk(stmt)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         for arg in (
-            node.args[1:2]
+            [run_buffer(a) for a in node.args[1:2]]
             if node.func.id in VECTOR_LOADS
             else node.args[:1]
             if node.func.id == VECTOR_ALIGNED

@@ -1,8 +1,9 @@
 """A masked lane loop's consecutive loads and stores, four lanes per vector
 access (``metal/lane_vectors.py``), on the GPU: rows of whole runs and a
 ragged last run, rows one element off a vector (each such run falling back
-to its lanes), halves, floats and integer outputs, and an RMSNorm's lane
-stash.  Each is bitwise equal to torch where the math is exact."""
+to its lanes), halves, bfloats (moved as their bits), floats and integer
+outputs, and an RMSNorm's lane stash.  Each is bitwise equal to torch where
+the math is exact."""
 
 from __future__ import annotations
 
@@ -27,6 +28,11 @@ import helion.language as hl
 from helion.runtime import capture_metal_launches
 
 DEVICE = "mps"
+
+#: Torch's MPS ownership check (absent on 2.9 to 2.11) proves two buffers
+#: apart, which a run that stores needs (``lane_vectors``); without it such
+#: loops keep their lanes, so only the numerical checks below apply.
+_RUNS_STORE = getattr(torch._C, "_mps_host_alias_storage", None) is not None
 
 # Metal kernels on macOS only: other backends' suites skip the module.
 pytestmark = [
@@ -121,11 +127,48 @@ class TestLaneVectorsMPS(unittest.TestCase):
                     helion.Config(block_sizes=[8], num_threads=[2]),
                     module_key="run-name-shadow",
                 )
-                self.assertRegex(
-                    msl[msl.index("kernel void") :],
-                    r"_helion_vload4_selected\(\w+, \w+,",
-                )
+                if _RUNS_STORE:
+                    self.assertRegex(
+                        msl[msl.index("kernel void") :],
+                        r"_helion_vload4_selected\(\w+, \w+,",
+                    )
                 torch.testing.assert_close(out, x, rtol=0, atol=0)
+
+    def test_bfloat_bits_survive_a_copy(self) -> None:
+        """A bfloat copy keeps every element's bits, subnormals and a NaN's
+        payload included: through a whole vector, through a ragged run's
+        per-lane fallback, and from constant memory, where MLX binds an input
+        of fewer than eight elements."""
+        bits = torch.tensor(
+            [0x007F, 0x8001, 0xFFA5, 0x3F80, 0x0001, 0x7FC1, 0x8003],
+            dtype=torch.int32,
+        )
+        x = bits.to(torch.int16).view(torch.bfloat16).to(DEVICE)
+        config = helion.Config(block_sizes=[8], num_threads=[2])
+        out, _, msl = run_with_msl(lane_copy, (x,), config)
+        if _RUNS_STORE:
+            self.assertIn("_helion_bf16_bits(load_run)", msl)
+        torch.testing.assert_close(
+            out.view(torch.int16), x.view(torch.int16), rtol=0, atol=0
+        )
+        (launch,) = capture_metal_launches(lane_copy, (x,), config)
+        device = "device bfloat* load_run [[buffer(0)]]"
+        self.assertIn(device, launch.source)
+        source = launch.source.replace(device, device.replace("device", "constant"))
+        tensors = [a.value for a in launch.arguments if a.binding == "buffer"]
+        (written,) = [a.value for a in launch.arguments if a.written]
+        written.zero_()
+        kernel = getattr(torch.mps.compile_shader(source), launch.name)
+        kernel(
+            *tensors,
+            threads=[
+                g * t for g, t in zip(launch.grid, launch.threadgroup, strict=True)
+            ],
+            group_size=list(launch.threadgroup),
+        )
+        torch.testing.assert_close(
+            written.view(torch.int16), x.view(torch.int16), rtol=0, atol=0
+        )
 
     def test_an_input_bound_in_constant_memory_loads_vectors(self) -> None:
         # MLX binds an input of fewer than eight elements in constant memory:
@@ -152,15 +195,24 @@ class TestLaneVectorsMPS(unittest.TestCase):
 
     def test_rows(self) -> None:
         """Rows of whole runs, a ragged last run, and rows one element off a
-        vector, each masked by its tile, in halves and floats."""
-        for dtype in (torch.float16, torch.float32):
+        vector, each masked by its tile, in halves, bfloats and floats."""
+        # 3 x 3 cases: each element type has its own vector path (half and
+        # float vectors, bfloat as ushort bits), and each layout its own
+        # branch of the run helpers (whole aligned runs, a ragged last run,
+        # every run's per-lane fallback after an unaligned start).
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
             for h, offset in ((1000, 0), (1001, 0), (1000, 1)):
                 with self.subTest(dtype=dtype, h=h, offset=offset):
                     x = _view(8, h, offset, dtype)
                     w = torch.randn(h, device=DEVICE, dtype=dtype)
                     out, _, msl = run_with_msl(lane_scale_rows, (x, w), LANES_4)
-                    self.assertIn("_helion_vload4_selected(load_run, x", msl)
-                    self.assertIn("_helion_vstore4(out", msl)
+                    # A bfloat run moves its buffers' bits.
+                    bits = dtype == torch.bfloat16
+                    src = "_helion_bf16_bits(x)" if bits else "x"
+                    dst = "_helion_bf16_bits(out)" if bits else "out"
+                    if _RUNS_STORE:
+                        self.assertIn(f"_helion_vload4_selected(load_run, {src}", msl)
+                        self.assertIn(f"_helion_vstore4({dst}", msl)
                     torch.testing.assert_close(out, x * w, rtol=0, atol=0)
 
     def test_integer_loads(self) -> None:
@@ -172,7 +224,8 @@ class TestLaneVectorsMPS(unittest.TestCase):
                 x.copy_(torch.randint(-99, 99, (8, h), device=DEVICE))
                 w = torch.randint(-99, 99, (h,), device=DEVICE, dtype=torch.int32)
                 out, _, msl = run_with_msl(lane_add_int_rows, (x, w), LANES_4)
-                self.assertIn("_helion_vload4_selected(load_run, x", msl)
+                if _RUNS_STORE:
+                    self.assertIn("_helion_vload4_selected(load_run, x", msl)
                 torch.testing.assert_close(out, x + w, rtol=0, atol=0)
 
     def test_integer_rows(self) -> None:
@@ -187,7 +240,8 @@ class TestLaneVectorsMPS(unittest.TestCase):
                     result, _, msl = run_with_msl(
                         lane_scale_rows_into, (x, w, out), LANES_4
                     )
-                    self.assertIn("_helion_vstore4(out", msl)
+                    if _RUNS_STORE:
+                        self.assertIn("_helion_vstore4(out", msl)
                     torch.testing.assert_close(
                         result, (x * w).to(dtype), rtol=0, atol=0
                     )
@@ -201,7 +255,8 @@ class TestLaneVectorsMPS(unittest.TestCase):
             block_sizes=[1, 8192], num_threads=[0, 512], num_warps=16
         )
         out, _, msl = run_with_msl(lane_rms_norm, (x, w), config)
-        self.assertIn("_helion_vstore4(out", msl)
+        if _RUNS_STORE:
+            self.assertIn("_helion_vstore4(out", msl)
         xf = x.float()
         expected = (
             w.float()

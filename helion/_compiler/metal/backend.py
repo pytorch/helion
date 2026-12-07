@@ -199,8 +199,9 @@ _MSL_RESERVED_WORDS = frozenset(
         "uint32_t",
         "uint64_t",
         "size_t",
-        # Templates the body names: lane vectors and MPP's tensors.
+        # Templates the body names: lane vectors, bit casts and MPP's tensors.
         "vec",
+        "as_type",
         "tensor",
         "extents",
         "dextents",
@@ -852,6 +853,7 @@ class MetalBackend(Backend):
         # MSL spells unqualified: an argument or local of such a name reaches
         # the kernel renamed, so it can't hide them.
         from .lane_vectors import VECTOR_ALIGNED
+        from .lane_vectors import VECTOR_BF16_BITS
         from .lane_vectors import VECTOR_LOADS
         from .lane_vectors import VECTOR_STORE
         from .mpp_matmul import ROUND
@@ -865,6 +867,7 @@ class MetalBackend(Backend):
                 PHILOX_UNIFORM,
                 ROUND,
                 VECTOR_ALIGNED,
+                VECTOR_BF16_BITS,
                 *VECTOR_LOADS,
                 VECTOR_STORE,
                 REDUCTION_NAMESPACE,
