@@ -117,7 +117,7 @@ _TILE_EFFICIENCY = {
 }
 
 
-def _aligned_n_efficiency(cluster_m: int, bm: int, width: int) -> float | None:
+def _aligned_n_efficiency(cluster_m: int, bm: int, width: int, n: int) -> float | None:
     """Per-SM MMA efficiency of a 16-bit dense aligned-N pair tile at its
     physical ``width`` (``tcgen05_tile_n``), interpolated between the 256x128
     and 256x256 pairs: bf16 1000x2560x2048 runs one wave of 64 256x160 pairs
@@ -125,11 +125,16 @@ def _aligned_n_efficiency(cluster_m: int, bm: int, width: int) -> float | None:
     4096x2560x2560: 256x160 pairs 0.96 against the 256x256 direct-entry
     default's 0.85. Narrower widths are not candidates of the wave-quantized
     default (16384x960x1024: the 96-wide pair runs 40-42 us against 38 for
-    the 256x256 one), nor is the FP8 family's 128-row pair (64 rows per CTA:
-    below the per-SM floor; only the small-grid default takes it)."""
-    if (cluster_m, bm) != (2, TCGEN05_TWO_CTA_BLOCK_M) or width < 128:
+    the 256x256 one), unless one of them covers N, which no wider tile then
+    covers better: at the 256x128 pair's efficiency (bf16 51200x88x256, the
+    96-wide pair 7.08 us, the default's flat 128x16 tile 27.1; GB300). Nor
+    is the FP8 family's 128-row pair a candidate (64 rows per CTA: below the
+    per-SM floor; only the small-grid default takes it)."""
+    if (cluster_m, bm) != (2, TCGEN05_TWO_CTA_BLOCK_M):
         return None
     low = _TILE_EFFICIENCY[(2, TCGEN05_TWO_CTA_BLOCK_M, 128)]
+    if width < 128:
+        return low if n <= width else None
     high = _TILE_EFFICIENCY[(2, TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N)]
     return low + (high - low) * (width - 128) / (TCGEN05_TWO_CTA_BLOCK_N - 128)
 
@@ -1319,7 +1324,16 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             small = cls._small_matrix_batch_default(env)
             if small is not None or not state.matmul_inputs_tma_provable:
                 return small
-            return cls._unaligned_output_split_k_default(env)
+            unaligned = cls._unaligned_output_split_k_default(env)
+            if unaligned is not None or state.kernel_has_atomics:
+                return unaligned
+            # A tall GEMM over rows no TMA store addresses: the persistent
+            # one-CTA tile across N, whose staged store packs each tile's
+            # rows into one bulk copy (``seeds.odd_row_tall_seed_configs``),
+            # where the base default ran the flat 64x16x16 tile: bf16
+            # 51200x85x256 45.1 -> 8.1 us (GB300).
+            odd_rows = seeds.odd_row_tall_seed_configs(state)
+            return odd_rows[0] if odd_rows else None
         if state.kernel_has_atomics:
             # Every tile below is a pair or a persistent CTA owning several
             # tiles, where codegen refuses atomics beside the warp roles
@@ -1422,6 +1436,17 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
                 or (dense.batch is None and not dense.extended_epilogue)
                 else ()
             ),
+            # and, for an N under 128 columns, the search's clipped width
+            # that covers it (``seeds.dense_aligned_n_search_seed_configs``):
+            # no wider tile covers it better (``_aligned_n_efficiency``)
+            *(
+                seeds.dense_aligned_n_search_seed_configs(state)
+                if n < 128
+                and dense is not None
+                and dense.batch is None
+                and not dense.extended_epilogue
+                else ()
+            ),
         ]:
             values: dict[str, Any] = seed.config
             view = _promotable_seed_view(state, values)
@@ -1435,7 +1460,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             width = cast("int", values.get(TILE_N_KEY) or 0)
             if width:
                 bn = width
-                efficiency = _aligned_n_efficiency(cluster_m, bm, width)
+                efficiency = _aligned_n_efficiency(cluster_m, bm, width, n)
             elif bn > n:
                 # A power-of-two tile wider than N (a 16-bit N between 128
                 # and 256 searches the 256-wide aligned carrier) stores

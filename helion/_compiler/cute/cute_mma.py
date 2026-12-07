@@ -2632,6 +2632,68 @@ def host_function_matmul_output_matches_extents(
     return True
 
 
+def host_function_matmul_output_staging(
+    env: CompileEnvironment, host_function: HostFunction
+) -> tuple[int, bool] | None:
+    """The element size every store an MMA's accumulator reaches writes, and
+    whether every such destination is a fresh rank-2 allocation (offset zero)
+    whose rows are contiguous (strides (N, 1)), or None where an MMA reaches
+    more than one store (fanout does not stage), writes a column-major or
+    non-unit-inner-stride destination, or writes different element sizes.
+
+    The staged store's SMEM tile follows it (``store_epilogue``'s
+    ``_staged_store_bulk`` and ``unaligned_rows``): a fresh destination's
+    tile packs its rows for one bulk copy, any other unit-inner-stride
+    row-major destination keeps the padded tile stored row by row. The seeds
+    that size an AB ring beside that tile read it
+    (``smem.odd_row_bulk_ab_stage_limit``).
+    """
+    from .promote_output_axis import _fresh_tensors
+
+    device_ir = host_function.device_ir
+    fresh = _fresh_tensors(host_function, integer_metadata_calls=True)
+    itemsizes: set[int] = set()
+    bulk_rows = True
+    with _host_function_tma_proof_scope(env, host_function):
+        for graph_info in device_ir.graphs:
+            for node in graph_info.graph.nodes:
+                candidate = analyze_cute_mma_node(node, device_ir=device_ir)
+                if candidate is None:
+                    continue
+                if candidate.output_column_major:
+                    return None
+                stores = _trace_mma_to_stores(node, device_ir.graphs)
+                if stores is None or len(stores) != 1:
+                    return None
+                (store,) = stores
+                tensor_node = store.args[0] if store.args else None
+                tensor = (
+                    tensor_node.meta.get("val")
+                    if isinstance(tensor_node, Node)
+                    else None
+                )
+                if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2:
+                    return None
+                strides = tuple(tensor.stride())
+                if not all(isinstance(stride, int) for stride in strides) or (
+                    strides[-1] != 1
+                ):
+                    return None
+                itemsizes.add(tensor.element_size())
+                offset = tensor.storage_offset()
+                n_dim = tensor.shape[1]
+                bulk_rows = bulk_rows and (
+                    tensor in fresh
+                    and isinstance(offset, int)
+                    and offset == 0
+                    and isinstance(n_dim, int)
+                    and strides == (n_dim, 1)
+                )
+    if len(itemsizes) != 1:
+        return None
+    return itemsizes.pop(), bulk_rows
+
+
 def host_function_matmul_operands_tma_provable(
     env: CompileEnvironment, host_function: HostFunction, *, outputs: bool = True
 ) -> bool:

@@ -65,6 +65,8 @@ from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
 from ..tcgen05_constants import TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES
@@ -87,6 +89,7 @@ from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ..tcgen05_constants import tcgen05_partial_output_row_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_round_up_smem_bytes
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
+from ..tcgen05_constants import tcgen05_staged_store_fits
 from . import facts
 from . import repair
 from . import seeds
@@ -1043,6 +1046,137 @@ def one_cta_n_edge_shape(
         and k % bk == 0
         and n % bn != 0
         and n >= bn
+    )
+
+
+def one_cta_small_grid_n_edge_shape(
+    state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
+) -> bool:
+    """A 64-row one-CTA tile over whole M and K tiles and a partial last N
+    tile of a small grid (fewer 128x128 output tiles than SMs) whose
+    epilogue stores the product alone, on ``one_cta_n_edge_shape``'s
+    operands and output. The persistent N-edge body runs it (``cute_mma``'s
+    ``tcgen05_n_edge_only``): the role-local producer's TMA loads
+    zero-fill past N, and every tile goes through the predicated SIMT
+    store, since the partial-output TMA store takes 128-row tiles only. A
+    skinny GEMM writes few output rows, so the persistent schedule's deep
+    AB ring outweighs that store: bf16 64x4096 into 8192 + 8 columns (a
+    projection beside an 8-expert router's logits), 64x64x64 at 12 AB
+    stages, persistent 12.53 us, flat 13.25; 128x2048 into 1000 on
+    64x16x128 at 9, 4.29 against 4.97 (GB300, one process; cuBLAS 12.09 and
+    4.05).
+    """
+    extents = state.matmul_compile_time_static_extents
+    constraints = state.ab_stages_three_search_constraints
+    if (
+        extents is None
+        or state.device_sm_count <= 0
+        or state.matmul_leading_block_id is not None
+        or not state.matmul_operands_tma_provable
+        or not state.matmul_output_matches_extents
+        or state.aux_kernel_detected
+        # 16-bit operands, as ``one_cta_n_edge_shape``
+        or constraints is None
+        or constraints.dtype_bytes != 2
+    ):
+        return False
+    m, n, k = extents
+    if not (isinstance(m, int) and isinstance(n, int) and isinstance(k, int)):
+        return False
+    return (
+        bm == TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and m % bm == 0
+        and k % bk == 0
+        and n % bn != 0
+        and n > bn
+        and -(-m // 128) * -(-n // 128) < state.device_sm_count
+    )
+
+
+def one_cta_odd_row_bulk_shape(
+    state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
+) -> bool:
+    """A 64- or 128-row one-CTA tile with N tile in ``(32, 64, 128)``
+    (``TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS``, satisfying
+    ``store_epilogue``'s ``bn % 32 == 0`` staged-store condition) covering a
+    GEMM whose output rows no TMA store addresses (N x the output's element
+    size not a 16-byte multiple): 16-bit TMA inputs, M and K whole, N over
+    half the tile and under it, and an epilogue that stores the product alone
+    into a destination exactly (M, N). The persistent N-edge body stages each
+    tile in SMEM: as one bulk copy into a fresh destination
+    (``store_epilogue``'s ``_staged_store_bulk``), row by row into any other.
+    bf16 51200x85x256 on 128x128x64 at four AB stages: persistent 8.26 us
+    (bulk) or 9.38 (row by row), flat 128x128x64 at two 9.99; bf16
+    44800x36x2304 on 64x64x64 / 64x64x128: 34.2 us vs 53.8 flat 128x32x32
+    (GB300)."""
+    extents = state.matmul_compile_time_static_extents
+    dtype = state.matmul_input_dtype
+    staging = state.matmul_output_staging
+    if (
+        extents is None
+        or state.matmul_leading_block_id is not None
+        # 16-bit floating-point operands (fp16, bf16)
+        or dtype is None
+        or not dtype.is_floating_point
+        or dtype.itemsize != 2
+        or not state.matmul_inputs_tma_provable
+        or state.matmul_operands_tma_provable
+        or not state.matmul_output_matches_extents
+        or not state.split_k_plain_body
+        or state.aux_kernel_detected
+        or staging is None
+    ):
+        return False
+    m, n, k = extents
+    if not (isinstance(m, int) and isinstance(n, int) and isinstance(k, int)):
+        return False
+    return (
+        bm in (TCGEN05_ONE_CTA_MIN_BLOCK_M, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        and bn in TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
+        and m % bm == 0
+        and k % bk == 0
+        and bn // 2 < n < bn
+        and n * staging[0] % 16 != 0
+    )
+
+
+def odd_row_bulk_ab_stage_limit(
+    state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
+) -> int:
+    """The deepest AB ring of ``one_cta_odd_row_bulk_shape``'s tile that
+    leaves SMEM for its staged tile, or 0: a deeper ring leaves the tile on
+    the predicated SIMT store (51200x85x256's 128x128x64 tile at four
+    stages: 8.26 us beside the staged tile, 47.8 at a ring with no room for
+    it). The tile packs ``bm`` rows of N columns for a fresh destination's
+    bulk copy, and pads each of ``bn`` columns' rows by 16 bytes for any
+    other destination's row-by-row store (``store_epilogue``'s
+    ``_staged_simt_store_lines``)."""
+    extents = state.matmul_compile_time_static_extents
+    staging = state.matmul_output_staging
+    assert extents is not None and staging is not None
+    itemsize, bulk_rows = staging
+    n = cast("int", extents[1])
+    staged_bytes = (
+        bm * n * itemsize if bulk_rows else bm * (bn + 16 // itemsize) * itemsize
+    )
+    return next(
+        (
+            depth
+            for depth in range(
+                max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1), 0, -1
+            )
+            if tcgen05_staged_store_fits(
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                dtype_bytes=2,
+                ab_stages=depth,
+                acc_stages=2,
+                cluster_m=1,
+                staged_bytes=staged_bytes,
+            )
+        ),
+        0,
     )
 
 

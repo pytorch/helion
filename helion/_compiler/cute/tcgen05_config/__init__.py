@@ -268,6 +268,11 @@ class CuteTcgen05Config:
         # (``host_function_matmul_output_matches_extents``): the persistent
         # one-CTA N-edge tiles were measured on exact-shape outputs only.
         self.matmul_output_matches_extents: bool = True
+        # The element size every matmul store writes, and whether every
+        # destination is a fresh rank-2 allocation with contiguous rows
+        # (``host_function_matmul_output_staging``): the staged store packs
+        # such a destination's tile for one bulk copy.
+        self.matmul_output_staging: tuple[int, bool] | None = None
         self.cluster_m_search_choices: tuple[int, ...] | None = None
         self.cluster_m2_search_constraints: Tcgen05ClusterM2SearchConstraints | None = (
             None
@@ -494,8 +499,10 @@ class CuteTcgen05Config:
         self.tcgen05_min_search_n: int = 8
         # A 16-bit output-edge GEMM (ragged M or N, K whole) admitted to the
         # persistent and CtaGroup.TWO schedules; persistent cluster_m=1 runs
-        # whole tiles, or N-edge tiles on the partial-output TMA store
-        # (``one_cta_n_edge_partial_output``), so its other partial-tile
+        # whole tiles, N-edge tiles on the partial-output TMA store
+        # (``one_cta_n_edge_partial_output``), or a small grid's 64-row
+        # N-edge tiles on the predicated SIMT store
+        # (``one_cta_small_grid_n_edge_shape``), so its other partial-tile
         # samples are flattened.
         self.output_edge_persistent_admitted: bool = False
         # The widest power-of-two N tile dividing N of a 16-bit K-tail GEMM
@@ -518,6 +525,15 @@ class CuteTcgen05Config:
         # (``search_plan.batched_pair128_matrix``): the paired pipeline
         # searches and seeds them.
         self.batched_pair128_matrix: bool = False
+        # An unbatched plain 16-bit GEMM with N = 64 whose M ends in a partial
+        # 128-row CTA pair tile (e.g. a transposed decode projection
+        # 8256x64x4096 or 8200x64x4096): the paired pipeline seeds and samples
+        # its 128-row pairs (TMA clips the M edge).
+        self.unbatched_pair128_m_edge: bool = False
+        # Pre-cap K ceiling saved when ``unbatched_pair128_m_edge`` fired, so
+        # the flat surface can be restored if the bound base-pointer TMA proof
+        # declines TMA alignment (e.g. a zero-offset misaligned pointer).
+        self.unbatched_pair128_m_edge_flat_max_k: int | None = None
         # The MMA's epilogue stores through a hierarchical (view/permute)
         # destination layout (``radix_store``: a head merge fused into a
         # bmm's store), which the 128-row CTA pairs' epilogue subtiles do

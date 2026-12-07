@@ -879,10 +879,19 @@ def small_n_persistent_zero_fill_tile(state: CuteTcgen05Config) -> bool:
 def narrow_n_pair_gemm(state: CuteTcgen05Config) -> bool:
     """A GEMM one narrow N tile wide (``TCGEN05_TWO_CTA_NARROW_BLOCK_N``),
     which runs the 256 x N CtaGroup.TWO pair; M may end in a partial pair
-    tile. A registered block size whose range leaves out the pair's tile
+    tile, and N may end before the tile does (more than 64 columns), which
+    the pair's TMA store clips. The fragment check below keeps that to the
+    GEMMs the search gives a 128-wide N tile and a 256-row M tile, which
+    under 128 columns only ``search_plan``'s tall narrow-N carrier does. A
+    registered block size whose range leaves out the pair's tile
     (``hl.register_block_size(16, 64)`` for N) keeps its range."""
     extents = state.matmul_compile_time_static_extents
-    if extents is None or extents[1] != TCGEN05_TWO_CTA_NARROW_BLOCK_N:
+    if extents is None or not (
+        isinstance(extents[1], int)
+        and TCGEN05_TWO_CTA_NARROW_BLOCK_N // 2
+        < extents[1]
+        <= TCGEN05_TWO_CTA_NARROW_BLOCK_N
+    ):
         return False
     fragments = _matmul_block_fragments(state)
     return fragments is None or (

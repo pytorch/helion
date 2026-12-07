@@ -25,6 +25,7 @@ from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
 from ..cute_warp_mma_gemm import warp_mma_k_step
 from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
+from ..dense_aligned_n import carrier_n
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..one_cta_pipeline import one_cta_pipeline_supported
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
@@ -80,6 +81,8 @@ from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
@@ -113,6 +116,8 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_K
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_SCHEDULER_L2_SWIZZLE_SIZE
+from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+from ..tcgen05_constants import TCGEN05_TWO_CTA_NARROW_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
@@ -777,6 +782,7 @@ def _paired_pipeline_seed_configs(
     # pair's TMA loads zero-fill each matrix's A rows past M, its B rows past
     # N and its K tail, and its 3-D TMA store clips the M and N edges.
     ragged = state.batched_pair128_matrix
+    m_edge_pair128 = surface.unbatched_pair128_m_edge_admitted(state)
     # A batched matrix's N that one 128-row pair tile covers is seeded on
     # that width alone (``repair.batched_pair128_whole_n_tile``, which the
     # search's repair projects every sampled 128-row pair onto).
@@ -810,10 +816,11 @@ def _paired_pipeline_seed_configs(
                         pipeline_facts.input_dtype_bytes != 1
                         and extent % value != 0
                         and not (
-                            ragged
+                            (ragged or m_edge_pair128)
                             and axis == 0
                             and (
-                                extent < value or value == TCGEN05_TWO_CTA_BLOCK_M // 2
+                                (ragged and extent < value)
+                                or value == TCGEN05_TWO_CTA_BLOCK_M // 2
                             )
                         )
                         and not (ragged and axis == 1)
@@ -935,6 +942,10 @@ def _paired_pipeline_seed_configs(
                                     tcgen05_flat_role_coordinates=False,
                                     **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
                                 )
+                                if m_edge_pair128:
+                                    facts._drop_inactive_direct_entry_controls(
+                                        state, seed.config
+                                    )
                                 if cluster_n == 2:
                                     # The 2x2 twin keeps its CTAs persistent
                                     # over the device's co-resident clusters
@@ -1064,6 +1075,39 @@ def _paired_pipeline_seed_configs(
     return seeds
 
 
+def _persistent_n_edge_tile(
+    state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
+) -> bool:
+    """A one-CTA tile ending N in a partial tile that the search keeps
+    persistent (``repair._fix_cluster_m1_persistent_search_config``), under
+    an epilogue that stores the product alone: the 128-row tile on the
+    partial-output TMA store (``smem.one_cta_n_edge_shape``) and a small
+    grid's 64-row tile on the predicated SIMT store
+    (``smem.one_cta_small_grid_n_edge_shape``). Both run on the role-local
+    producer, whose TMA loads zero-fill past N."""
+    return not state.aux_kernel_detected and (
+        smem.one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
+        or smem.one_cta_small_grid_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
+    )
+
+
+def _tall_narrow_n_tile(
+    state: CuteTcgen05Config, *, n: int, bn_fragment: BlockSizeFragment
+) -> int | None:
+    """The one small-grid width that covers a tall GEMM's N in one whole
+    tile (8, 16, 32 or 64 columns equal to N, or the 8-column tile a small N
+    zero-fills: ``facts.small_n_persistent_zero_fill_tile``) where the
+    search admits it, or None: a wider tile would leave a partial last N
+    tile on every M tile, which these seeds do not take, and an N past 64
+    columns is the standard tiling's. Over 16-bit operands, as measured."""
+    if state.matmul_input_dtype not in (torch.float16, torch.bfloat16):
+        return None
+    width = 8 if n < 8 and facts.small_n_persistent_zero_fill_tile(state) else n
+    if width in (8, 16, 32, 64) and bn_fragment.low <= width <= bn_fragment.high:
+        return width
+    return None
+
+
 def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """One-CTA seeds for problems the standard 128x128 tiling cannot fill.
 
@@ -1073,14 +1117,28 @@ def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     SMs (the cuBLAS heuristic picks 64x8 .. 64x32 tiles there), beside the
     paired seeds' 128-row pairs, which the small-grid default takes where
     one fills more SMs. The tiles are
-    chosen from the problem's geometry only: whole tiles, the widest K
-    packet the search admits, and an AB ring no deeper than the K loop.
+    chosen from the problem's geometry only: whole tiles, or a partial last
+    N tile the search keeps persistent (``_persistent_n_edge_tile``), the
+    widest K packet the search admits, and an AB ring no deeper than the K
+    loop (a tall GEMM's as deep as SMEM holds, below).
 
     Where the search admits both 64- and 128-row tiles, the 64-row tiles
-    are seeded only while their grid stays within one wave: the row split
-    halves each CTA's A tile and its share of the cold-L2 fetch (fp8 256^3
-    on 64x16 tiles: 2.8 -> 2.6 us device span, cuBLAS's 64x8 tiles 2.6),
-    while a second wave of narrow tiles only re-runs the per-CTA prologue.
+    are seeded only while their grid stays within one wave (a tall GEMM's
+    at any grid, below): the row split halves each CTA's A tile and its
+    share of the cold-L2 fetch (fp8 256^3 on 64x16 tiles: 2.8 -> 2.6 us
+    device span, cuBLAS's 64x8 tiles 2.6), while a second wave of narrow
+    tiles only re-runs the per-CTA prologue.
+
+    A tall GEMM, as many 128x128 tiles as SMs, whose N one of these tiles
+    covers whole (``_tall_narrow_n_tile``) takes them too, on that one
+    width: the persistent narrow tile streams A once where the standard
+    tiling pads N to 128 columns. A persistent CTA runs its prologue once,
+    so the 64-row tiles keep no one-wave limit, and its AB ring prefetches
+    the next tiles' K steps, so the ring runs as deep as SMEM holds. The
+    transposed product of a 16-token decode projection (bf16 28672x16x4096,
+    the weight's 28672 rows on M) had no seed and ran its default's flat
+    tile, 77.5 us; the persistent 64x16x128 tile at 9 AB stages runs 35.5,
+    the 128x16x128 tile at 5 36.6 (GB300; cuBLAS 38.1).
     """
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
@@ -1100,7 +1158,12 @@ def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     # same 64x{16,32,64} spread (cuBLAS runs it as 64 CTAs of 64x8).
     batch = state.matmul_leading_work_multiplier
     standard_tiles = batch * -(-m // 128) * -(-n // 128)
-    if standard_tiles >= state.device_sm_count:
+    tall_bn = (
+        _tall_narrow_n_tile(state, n=n, bn_fragment=bn_fragment)
+        if standard_tiles >= state.device_sm_count
+        else None
+    )
+    if standard_tiles >= state.device_sm_count and tall_bn is None:
         return []
     bk = bk_fragment.high
     while bk >= bk_fragment.low and (k % bk or bk % 16):
@@ -1139,8 +1202,20 @@ def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             zero_filled_n = (
                 bn == 8 and n < bn and facts.small_n_persistent_zero_fill_tile(state)
             )
+            # A partial last N tile where the search keeps it persistent
+            # (``_persistent_n_edge_tile``). A wide member beside a narrow
+            # one in one launch ends that way: bf16 64x4096 into 8192 + 8
+            # columns (a projection beside an 8-expert router's logits, N =
+            # 8200) has no width that divides N, and without these seeds
+            # took only flat split-K tiles (15.59 us at best, GB300); the
+            # 64x64x128 tile here, at 6 AB stages, runs 129 tiles in one
+            # wave (the one-wave seed's 64x64x64 tile at 12 stages, 12.53
+            # us; cuBLAS 12.09).
+            n_edge = bool(n % bn) and _persistent_n_edge_tile(
+                state, bm=bm, bn=bn, bk=bk
+            )
             if not bn_fragment.low <= bn <= bn_fragment.high or (
-                n % bn and not zero_filled_n
+                n % bn and not zero_filled_n and not n_edge
             ):
                 continue
             if bn == 8 and (
@@ -1156,16 +1231,28 @@ def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 # K rows reach 64 bytes: codegen refuses an 8-row TMA box of
                 # 32-byte K-major B rows (``cute_mma``).
                 continue
+            if tall_bn is not None and bn != tall_bn:
+                continue
             if (
                 narrow_rows_need_one_wave
+                # (a tall GEMM's persistent tiles run their prologue once)
+                and tall_bn is None
                 and batch * (m // bm) * -(-n // bn) > state.device_sm_count
             ):
                 continue
             block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
             assert block_sizes is not None
             fit = smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1)
-            # (an AB ring as deep as the K loop, a partial last K tile included)
-            stages = max(1, min(-(-k // bk), fit if fit > 0 else 2))
+            # (an AB ring as deep as the K loop, a partial last K tile
+            # included; a tall GEMM's ring as deep as SMEM holds, which
+            # prefetches the next tiles' K steps: bf16 51200x64x256 on
+            # 64x64x128 tiles, two AB stages 8.63 us, six 6.46)
+            stages = max(
+                1,
+                fit
+                if tall_bn is not None and fit > 0
+                else min(-(-k // bk), fit if fit > 0 else 2),
+            )
             seed_config: dict[str, Any] = {
                 "block_sizes": block_sizes,
                 "pid_type": "persistent_interleaved",
@@ -1198,7 +1285,10 @@ def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
                 )
             seeds.append(Config(**seed_config))
-            if bn <= TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN:
+            # (an N-edge tile keeps the normal store: at 64 rows both modes
+            # run the predicated register store, and at 128 rows the normal
+            # one is the partial-output TMA store)
+            if bn <= TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN and not n_edge:
                 # Narrow tiles store one or two 16-byte chunks per thread:
                 # the register-direct store beats the SMEM-staged TMA
                 # store's fixed cost there (fp8 256^3, 128x16 tiles:
@@ -2114,12 +2204,13 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             if (
                 k_tail
                 or m % bm
-                or n % bn
+                # (a partial last N tile as in ``_small_grid_seed_configs``)
+                or (n % bn and not _persistent_n_edge_tile(state, bm=bm, bn=bn, bk=bk))
                 or not in_range(bm_fragment, bm)
                 or not in_range(bn_fragment, bn)
             ):
                 continue
-            ctas = batch * (m // bm) * (n // bn)
+            ctas = batch * (m // bm) * -(-n // bn)
             if ctas > sm_count:
                 continue
             key = (ctas, bm * bn)
@@ -3688,6 +3779,39 @@ def _clc_aux_tma_narrow_n_seed_config(
     return Config(**seed_config)
 
 
+def _narrow_n_stream_pair128_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """The 128-row CTA pair across the whole N of a tall, narrow 16-bit GEMM
+    over an output edge (``repair.narrow_n_stream_pair128_width``): one
+    pair tile wide, its K in 64-deep stages, persistent over the M tiles
+    on the pairs' interleaved walk (with one N tile every walk visits the
+    same tiles, and the grid needs no L2 grouping). bf16 39200x176x192 on
+    GB300: the 128x256 pair at four AB stages 6.66 us, seven 6.66, the flat
+    search's pick 9.71 (``narrow_n_stream_pair128_width``)."""
+    width = repair.narrow_n_stream_pair128_width(state)
+    if width is None:
+        return []
+    bm = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+    bk = TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+    fit = smem.max_ab_stages_that_fit(state, bm=bm, bn=width, bk=bk, cluster_m=2)
+    if fit <= 0:
+        return []
+    seed_config: dict[str, Any] = {
+        "block_sizes": facts._matmul_seed_block_sizes(state, bm=bm, bn=width, bk=bk),
+        "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+        "l2_groupings": [1],
+        TCGEN05_CTA_GROUP_CONFIG_KEY: "two",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_num_epi_warps": 4,
+        "tcgen05_ab_stages": min(4, fit),
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+    }
+    if state.config_spec.indexing.length == 3:
+        seed_config["indexing"] = ["tensor_descriptor"] * 3
+    return [Config(**seed_config)]
+
+
 def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """A members loop's tiles (``cute_mma._mma_member_chains``): the widest
     member tile whose stacked MMA is at most 256 columns (a plain 256-column
@@ -3868,11 +3992,87 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def odd_row_tall_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Persistent one-CTA tiles across a tall 16-bit GEMM's whole N where no
+    TMA store addresses its rows (``smem.one_cta_odd_row_bulk_shape``): one N
+    tile on ``carrier_n(N)`` in ``TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS``
+    (32, 64 or 128), whose staged store packs each tile's rows into one bulk
+    copy (into a fresh destination; row by row into any other), at each K
+    packet (64, 128) that tiles K whole with the deepest AB ring that fits
+    beside the staged tile (``smem.odd_row_bulk_ab_stage_limit``). For the
+    128-column carrier seeds 128-row tiles; for the 32- and 64-column
+    carriers seeds both 128- and 64-row tiles. bf16 51200x85x256: 128x128x64
+    at six stages (the default) 8.10 us vs 45.1 flat 64x16x16 and cuBLAS
+    37.2; bf16 44800x36x2304: 64x64x64 / 64x64x128 34.2 us vs 53.8 flat
+    128x32x32 (GB300)."""
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if (
+        not state.search_enabled
+        or extents is None
+        or fragments is None
+        or any(not isinstance(value, int) or value <= 0 for value in extents)
+        or state.device_sm_count <= 0
+        or "persistent_interleaved" not in state.allowed_pid_types
+    ):
+        return []
+    m, n, _k = cast("tuple[int, int, int]", extents)
+    bn = carrier_n(n)
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    if not (
+        bn in TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
+        and m // TCGEN05_ONE_CTA_MAX_BLOCK_M >= state.device_sm_count
+        and bn_fragment.low <= bn <= bn_fragment.high
+    ):
+        return []
+    # For bn = 128 keep the 128-row tile; for narrower carriers (32, 64) seed
+    # both 128- and 64-row tiles so the search can trade K-loop depth and L2
+    # reuse against AB ring depth.
+    bms = (
+        (TCGEN05_ONE_CTA_MAX_BLOCK_M,)
+        if bn == TCGEN05_TWO_CTA_NARROW_BLOCK_N
+        else (TCGEN05_ONE_CTA_MAX_BLOCK_M, TCGEN05_ONE_CTA_MIN_BLOCK_M)
+    )
+    seeds: list[Config] = []
+    for bm in bms:
+        if not bm_fragment.low <= bm <= bm_fragment.high:
+            continue
+        for bk in (64, 128):
+            if not (
+                bk_fragment.low <= bk <= bk_fragment.high
+                and smem.one_cta_odd_row_bulk_shape(state, bm=bm, bn=bn, bk=bk)
+            ):
+                continue
+            stages = smem.odd_row_bulk_ab_stage_limit(state, bm=bm, bn=bn, bk=bk)
+            block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+            if not stages or block_sizes is None:
+                continue
+            seeds.append(
+                Config(
+                    block_sizes=block_sizes,
+                    pid_type="persistent_interleaved",
+                    tcgen05_cta_group="auto",
+                    tcgen05_cluster_m=1,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=stages,
+                    tcgen05_c_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_persistence_model="static_persistent",
+                    tcgen05_strategy="role_local_monolithic",
+                    tcgen05_layout_strategy="default",
+                    **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+                )
+            )
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
         return _member_seed_configs(state)
     seeds = _paired_pipeline_seed_configs(state)
+    seeds.extend(_narrow_n_stream_pair128_seed_configs(state))
+    seeds.extend(odd_row_tall_seed_configs(state))
     seeds.extend(_small_grid_seed_configs(state))
     seeds.extend(_split_k_seed_configs(state))
     seeds.extend(_persistent_split_k_seed_configs(state))
