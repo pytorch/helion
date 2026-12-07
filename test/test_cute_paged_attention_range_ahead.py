@@ -8,6 +8,7 @@ together with the raw V ring counted in tiles and the reversed walk."""
 from __future__ import annotations
 
 import ast
+from collections import Counter
 
 import pytest
 
@@ -672,9 +673,18 @@ def test_a_fixed_distance_moves_every_paired_candidate_onto_the_balanced_partiti
             and "l2_last" in seed.config.get("load_eviction_policies", ())
         ]
         assert len(hinted) == int(hinted_cp_async_available())
+        rejected_schedules = Counter(
+            seed.config["cute_mma_dag_pass_warps"] for seed, _moved in others
+        )
+        assert rejected_schedules == {
+            "off": 2 + len(hinted),
+            "attention": 6,
+            "attention_scoped": 3,
+        }
         assert len(failures) == len(others) == 11 + len(hinted)
         assert all(KEY in failure for failure in failures)
-        assert forced[0] == paired[0][1]
+        assert len(forced) == 46
+        assert forced == list(dict.fromkeys(moved for _seed, moved in paired))
         # A fixed page count moves every paired seed to one unit per CTA,
         # the four range-ahead seeds and the look's twenty among them: their
         # distance and their tile count name nothing there and go.
