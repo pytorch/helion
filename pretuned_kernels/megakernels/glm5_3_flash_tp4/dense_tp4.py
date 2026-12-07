@@ -18,10 +18,10 @@ Roots, in launch order (one persistent CTA per SM, TMA ring, dynamic dispatch; e
 root's tasks on workers of their own, so every weight stream starts at launch):
   1. input quant: one task per (8 tokens, K step of 512): the NVFP4 copy of the
      input that the gate|up GEMM reads, in its K-step layout;
-  2. gate|up per 128-row tile (48 tasks) over the full K, with the clamped SwiGLU and
-     the activation's NVFP4 in its epilogue (``_common.clamped_swiglu_nvfp4``, the
-     shared expert's; FP32 until the NVFP4 rounding, where the stock path rounds
-     gate|up and the SwiGLU to BF16);
+  2. gate|up per 128-row tile (48 tasks; 96 over 32 rows) over the full K, with the
+     clamped SwiGLU and the activation's NVFP4 in its epilogue
+     (``_common.clamped_swiglu_nvfp4``, the shared expert's; FP32 until the NVFP4
+     rounding, where the stock path rounds gate|up and the SwiGLU to BF16);
   3. down per (128-row tile, K split): BF16 partials (stock's AR dtype) straight into
      this rank's symmetric buffer [splits, T, 4096] (no combine root);
   4. the boundary's comb made final per 8 rows (raw: its Sinkhorn, once a tile) ->
@@ -159,10 +159,13 @@ def glmf_dense_tp4(
     # and gate rows) over the full K, then SGLang's clamped SwiGLU (after the
     # alpha) and the activation's NVFP4 (``_common.clamped_swiglu_nvfp4``, the
     # MoE shared expert's epilogue); FP32 until the NVFP4 rounding (the stock
-    # path rounds gate|up and the SwiGLU to BF16). Both GEMMs take every row
-    # (several requests: ``_common.window_rows``) in one task per weight tile
-    # (``lanes``): the weights stream once a step.
-    for g_tile, g_t in hl.tile([w13_tiles, tokens], block_size=[1, lanes(tokens)]):
+    # path rounds gate|up and the SwiGLU to BF16). Up to 32 rows in one task per
+    # weight tile (``lanes``, several requests: ``_common.window_rows``); over 32
+    # two tasks a tile: 96 tasks stream the 48 tiles, the ring stays 4 deep (6 or
+    # 8 requests: -2.5 / -3.2 us a launch)
+    for g_tile, g_t in hl.tile(
+        [w13_tiles, tokens], block_size=[1, min(32, lanes(tokens))]
+    ):
         g_acc = hl.zeros([128, g_t], dtype=torch.float32)
         for g_s in hl.tile(gu_steps, block_size=1):
             g_acc = hl.dot_scaled(
@@ -295,15 +298,15 @@ def mk_config(bound) -> helion.Config:
     """The dot operands of ``RING_LOADS`` through the TMA ring, every other
     access by pointer; one persistent CTA per SM claiming tasks root by root;
     the ring roots and their loops warp-specialized (``ring_config_fields``'
-    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (3 at 64
-    token lanes: the shared memory). Every positional list is derived from the
-    bound kernel."""
+    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (both
+    GEMMs' token tiles are at most 32 lanes). Every positional list is derived
+    from the bound kernel."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=4 if lanes(bound.fake_args[0].size(0)) <= 32 else 3,
+        num_stages=4,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
