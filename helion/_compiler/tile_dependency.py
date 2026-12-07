@@ -51,12 +51,6 @@ ConcreteRelationBounds = tuple[tuple[int, int, int, int], ...]
 TargetRanges = tuple[tuple[int, sympy.Expr, sympy.Expr, int], ...]
 RectangularAxis = tuple[int, int, Literal["block", "quotient"], int]
 RectangularFiberSpec = tuple[tuple[RectangularAxis, ...], tuple[int, ...]]
-AffineSubscriptRange = tuple[
-    tuple[tuple[int, IntegerExpression, int], ...],
-    IntegerExpression,
-    IntegerExpression,
-    int,
-]
 
 
 def _relation_product_is_within_budget(*factor_sizes: int) -> bool:
@@ -5431,7 +5425,6 @@ class TileAccess:
     # (``CompileEnvironment.layout_is_non_overlapping``).
     layout_is_injective: bool = False
     graph_node_index: int = -1
-    affine_subscript_ranges: tuple[AffineSubscriptRange, ...] | None = None
     # A later analysis may prove that a non-affine-looking subscript is still
     # one exact dense span.  Keep that distinct from a genuinely unknown
     # indirect index, which this module must conservatively widen.
@@ -5479,36 +5472,6 @@ class TileAccess:
                 description="access storage offset",
             ),
         )
-        if self.affine_subscript_ranges is not None:
-            object.__setattr__(
-                self,
-                "affine_subscript_ranges",
-                tuple(
-                    (
-                        tuple(
-                            (
-                                axis,
-                                _integer_expression(
-                                    coefficient,
-                                    description="affine subscript coefficient",
-                                ),
-                                divisor,
-                            )
-                            for axis, coefficient, divisor in coordinate_terms
-                        ),
-                        _integer_expression(
-                            begin,
-                            description="affine subscript offset",
-                        ),
-                        _integer_expression(
-                            end,
-                            description="affine subscript offset",
-                        ),
-                        step,
-                    )
-                    for coordinate_terms, begin, end, step in self.affine_subscript_ranges
-                ),
-            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6601,7 +6564,6 @@ def _rank_invariant(access: TileAccess, family: TaskFamily) -> TileAccess:
         subscript_dense_spans=tuple(
             span if keep else None for keep, span in zip(kept, spans, strict=True)
         ),
-        affine_subscript_ranges=None,
         rank_invariant=True,
     )
 
