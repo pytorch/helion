@@ -4,10 +4,11 @@ with them.
 A binding is one autotune problem of a kernel of
 ``benchmarks/cute/dist_moe/kernels``: the kernel, the settings it was compiled
 with, and the layout of every argument (``signature``).  ``bindings/<module>.json``
-holds the bindings that Dist-MoE's benchmark cells ran on a GB300, each with
-the config its cell ran it with.  A table names, per binding:
+holds the layouts captured from Dist-MoE's benchmark cells on a GB300 and
+the current preset for each binding. A table records the following fields.
 
-- ``kernel``, ``settings`` and ``config`` (indices into the table's lists);
+- ``kernel`` names an entry in the table's ``kernels`` object. ``settings``
+  and ``config`` are indices into the corresponding lists.
 - ``storages``: the bytes of every argument storage and its address modulo a
   page; ``tensors``: dtype, shape, strides, storage offset and storage of every
   tensor argument, and the values of the small integer tensors a kernel reads
@@ -15,8 +16,8 @@ the config its cell ran it with.  A table names, per binding:
   listed under ``pointers``);
 - ``args``: the arguments in order: a tensor by index, a scalar by value, a
   device address by the bytes of the allocation behind it;
-- ``cell`` and ``regime``: the benchmark cell the binding was captured in and
-  the cache regime it was tuned for.
+- ``cell`` and ``regime`` identify the original benchmark cell and its cache
+  regime. A later preset update retains both.
 
 ``signature`` reads the same facts from the arguments of a call, so a lookup
 finds the binding of a call without its contents (``Table.find``);
