@@ -890,6 +890,13 @@ class Backend(abc.ABC):
         """Reject a new backend schedule the legacy AOT bundle cannot reproduce."""
         return None
 
+    @classmethod
+    def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
+        """The installed launcher and additional helpers allowed in an exact
+        static AOT variant of this backend, or None for a self-contained runtime.
+        """
+        return None
+
     @property
     def reads_aot_export_facts(self) -> bool:
         """Whether code generation reads what an AOT cache holds a binding

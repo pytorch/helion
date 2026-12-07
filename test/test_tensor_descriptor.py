@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import unittest
 
 import torch
+from torch._inductor.codecache import PyCodeCache
 
 import helion
 from helion._compat import get_tensor_descriptor_fn_name
@@ -25,7 +28,10 @@ from helion._testing import skipIfXPU
 from helion._testing import skipUnlessHostTensorDescriptor
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing.row_iota_kernels import onehot_row_update
+from helion.autotuner.aot_compile import _standalone_call_key
+from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.kernel import OutputCodeOptions
 
 
 @onlyBackends(["triton"])
@@ -50,6 +56,27 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x + 1)
         self.assertIn("_helion_tensor_descriptor(", code)
         self.assertNotIn(get_tensor_descriptor_fn_name(), code)
+        # A Triton import can have a Helion-prefixed local alias. Package
+        # the actual descriptor wrapper and execute its public dispatcher.
+        if not self._in_ref_eager_mode:
+            with TemporaryDirectory() as directory:
+                path = generate_standalone_file(
+                    "add_one",
+                    [code],
+                    "",
+                    Path(directory),
+                    dispatch_keys=[_standalone_call_key((x,))],
+                )
+                exported = PyCodeCache.load(path.read_text())
+                torch.testing.assert_close(exported.add_one(x), result)
+            self_contained = add_one.bind((x,)).to_code(
+                helion.Config(
+                    indexing="tensor_descriptor", host_tensor_descriptors=True
+                ),
+                options=OutputCodeOptions(allow_helion_deps=False),
+            )
+            generated = PyCodeCache.load(self_contained)
+            torch.testing.assert_close(generated.add_one(x), result)
 
         @helion.kernel(autotune_effort="none", static_shapes=False)
         def add_one_transposed(x: torch.Tensor) -> torch.Tensor:
@@ -69,6 +96,34 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertIn("_helion_tensor_descriptor(", transposed_code)
         self.assertIn("tl.permute", transposed_code)
         self.assertNotIn(get_tensor_descriptor_fn_name(), transposed_code)
+
+    @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
+    @skipIfTileIR("tileir does not take host_tensor_descriptors")
+    def test_device_function_does_not_shadow_the_host_descriptor(self):
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def tensor_descriptor(_triton_tensor_descriptor: torch.Tensor) -> torch.Tensor:
+            _triton_tensor_descriptor_ = torch.empty_like(_triton_tensor_descriptor)
+
+            def result() -> torch.Tensor:
+                return _triton_tensor_descriptor_
+
+            for tile in hl.tile(_triton_tensor_descriptor.size(), block_size=[16, 16]):
+                _triton_tensor_descriptor_[tile] = _triton_tensor_descriptor[tile] + 1
+            return result()
+
+        x = torch.randn((32, 64), device=DEVICE)
+        code, result = code_and_output(
+            tensor_descriptor,
+            (x,),
+            indexing="tensor_descriptor",
+            host_tensor_descriptors=True,
+        )
+        torch.testing.assert_close(result, x + 1)
+        self.assertIn("_triton_tensor_descriptor__(", code)
+        # The private function can keep the same name on a pointer kernel,
+        # where no host descriptor has to be constructed.
+        _, pointer_result = code_and_output(tensor_descriptor, (x,), indexing="pointer")
+        torch.testing.assert_close(pointer_result, x + 1)
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_packed_fp4_base(self):

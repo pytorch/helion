@@ -34,6 +34,39 @@ these labelled lines.
 - Why deferred: what a fix would take.
 - Pinned by: the tests that hold the current behavior, or none.
 
+## generated-kernel-name-can-shadow-a-backend-helper
+
+- Area: generated module names in CuTe, Triton and Gluon.
+- What is wrong: the device function is named `_helion_<kernel>`. A backend
+  can also import a native helper under that identifier. On current main,
+  render `helion._testing.cute_worklist_program.gated.fn` under the
+  name `tc_prog`, keeping its original body and binding it with static
+  shapes and 32-bit indices to `(*operands(n=512, width=256), "swiglu")`
+  on GB300. Its ordinary grouped default both imports the program runtime
+  as `_helion_tc_prog` and defines `_helion_tc_prog`. The definition
+  replaces the imported module. Its epilogue applies `.lanes_hold` to
+  the device function instead of the module that implements it. The
+  placed-row helper (`_helion_tc_place`) and Gluon's ring module
+  (`_helion_ring`) use the same naming scheme. The tcgen05 prologue and
+  host tensor descriptor choose a distinct alias when their names collide.
+- Since: the generated program above has both bindings at 797a4f555.
+- Why deferred: a general solution needs distinct names for *module
+  imports*, *device functions*, and *source parameters* at every emitter.
+  Both generating a device function and looking it up in precompile
+  workers, materialized-fission children, and backend launch wrappers
+  currently reconstruct its name. Changing all private device names
+  changes generated modules across backends. Refusing the name whenever
+  a backend lists the helper would also refuse kernels that use only
+  ordinary pointers. The static grouped AOT helper allowlist does not
+  admit the failing worklist-program module.
+  Renaming every helper instead requires changing its emitting sites and
+  consumers such as `cross_loop_codegen.py`, which recognizes Gluon's
+  current helper alias by name. A real ordinary-pointer kernel named
+  `tensor_descriptor` still runs with its device name also in the import
+  list, so rejecting any duplicate at module assembly is too broad.
+- Pinned by: none for the remaining program case. The generated source
+  reproducer above shows the collision.
+
 ## aot-heuristic-result-ignores-stride
 
 - Area: result caching for an unversioned model in static AOT compile mode.
