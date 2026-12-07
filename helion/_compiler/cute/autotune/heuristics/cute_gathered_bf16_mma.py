@@ -246,18 +246,23 @@ def streaming_phase_carriers(
             env, page, width, GATHERED_SEED_THREADS, require_bound_pointer=False
         ):
             pipeline = config.config | {"cute_gathered_page_pipeline": True}
-            choices.extend(
-                (
-                    Config.from_dict(pipeline),
-                    Config.from_dict(pipeline | {"cute_gathered_page_stages": 4}),
-                )
-            )
+            capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
+            for stages in (2, 4):
+                if width > panels.VALUE_PANEL and (
+                    not capacity
+                    or panels.working_set_bytes(
+                        page.qk.rows, page.qk.columns, width, stages
+                    )
+                    > capacity
+                ):
+                    continue
+                settings = {} if stages == 2 else {"cute_gathered_page_stages": stages}
+                choices.append(Config.from_dict(pipeline | settings))
             # A long contraction can start eight distinct cp.async groups
             # immediately. Do not plant this high-storage carrier on a short
             # contraction or a device where even its page buffers do not fit.
             # Codegen subsequently budgets the complete phase and launcher.
             maximum = panels.RING_STAGES[-1]
-            capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
             if (
                 page.qk.depth >= maximum * panels.DEPTH_PANEL
                 and capacity
@@ -270,7 +275,7 @@ def streaming_phase_carriers(
                 choices.append(Config.from_dict(deepest))
                 # A short merge should not pay a second device launch just
                 # to zero its grid counter. Keep the host-zeroed schedule as
-                # a comparison and offer only one additional long-K carrier.
+                # a comparison for each staged value width.
                 if grid_init_carrier(spec, deepest):
                     choices.append(Config.from_dict(deepest | {GRID_INIT_KEY: True}))
     return choices

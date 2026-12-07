@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from contextlib import ExitStack
 import copy
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -25,6 +26,7 @@ from helion._compiler.cute.autotune.heuristics.cute_gathered_bf16_mma import (
 from helion._compiler.cute.autotune.heuristics.cute_gathered_bf16_mma import (
     gathered_phase_carrier,
 )
+from helion._compiler.cute.gathered_panel_layout import slab_bytes
 from helion._compiler.cute.gathered_softmax import _seed_base_is_aligned
 from helion._compiler.cute.gathered_softmax import can_pack_bf16_k_pairs
 from helion._compiler.cute.gathered_softmax import can_pipeline_page
@@ -40,6 +42,10 @@ from helion._testing.cute_gathered_bf16 import routed_transposed_product
 from helion._testing.cute_gathered_bf16 import split_paged_attention
 from helion.language import _tracing_ops
 from helion.language import memory_ops
+
+if TYPE_CHECKING:
+    from helion.autotuner.config_spec import ConfigSpec
+
 
 pytestmark = pytest.mark.cpu_only
 
@@ -157,6 +163,62 @@ def test_unproved_reduction_falls_back(
         assert "gathered_mma_page" not in bound.to_code(helion.Config.from_dict(config))
 
 
+def _split_paged_spec(depth: int) -> ConfigSpec:
+    kernel = helion.kernel(backend="cute", static_shapes=False)(split_paged_attention)
+    return cpu_bind(
+        kernel,
+        (
+            torch.empty((1, 1, 16, depth), dtype=torch.bfloat16),
+            torch.empty((2, 1, 64, depth), dtype=torch.bfloat16),
+            torch.zeros((1, 2), dtype=torch.int32),
+            torch.tensor([99], dtype=torch.int32),
+            depth**-0.5,
+        ),
+    ).config_spec
+
+
+def test_staged_value_width_must_tile_the_whole_output() -> None:
+    # Three complete 128-column panels leave half of the last 256-column tile.
+    depth = 3 * 128 + 64
+    with cpu_render_target(
+        fake_device_sm_count=148, mma_support=default_cute_mma_support()
+    ):
+        spec = _split_paged_spec(depth)
+        staged = [
+            c
+            for c in spec.compiler_seed_configs
+            if c.get("cute_gathered_page_pipeline")
+        ]
+        assert {c.block_sizes[2] for c in staged} == {128}
+        config = copy.deepcopy(staged[0].config)
+        config["block_sizes"][2] = 256
+        with pytest.raises(
+            helion.exc.InvalidConfig, match="cute_gathered_page_pipeline"
+        ):
+            spec.normalize(copy.deepcopy(config))
+        spec.normalize(config, _fix_invalid=True)
+        assert not config.get("cute_gathered_page_pipeline")
+
+
+def test_deep_staged_value_seed_respects_shared_memory_capacity() -> None:
+    # A 99-KiB opt-in limit admits the shallow two-panel ring and the deep
+    # single-panel ring, while the deep two-panel ring needs 117,488 bytes.
+    with cpu_render_target(
+        fake_device_sm_count=148,
+        mma_support=default_cute_mma_support(),
+        smem_capacity_bytes=99 * 1024,
+    ):
+        spec = _split_paged_spec(512 + 64)
+        combinations = {
+            (config.block_sizes[2], config.get("cute_gathered_page_stages", 2))
+            for config in spec.compiler_seed_configs
+            if config.get("cute_gathered_page_pipeline")
+        }
+        assert (128, 8) in combinations
+        assert (256, 2) in combinations
+        assert (256, 8) not in combinations
+
+
 def test_ordered_producer_keeps_the_combines_launch_and_barrier() -> None:
     # Keep this real CPU pointer outside the traced host's fake-tensor context.
     misaligned = torch.empty(33, dtype=torch.bfloat16)[1:]
@@ -200,10 +262,11 @@ def test_ordered_producer_keeps_the_combines_launch_and_barrier() -> None:
                 if c.get("cute_in_kernel_grid_init")
                 and c.get("cute_gathered_page_pipeline")
             ]
-            assert len(carriers) == 1
+            assert [c.block_sizes[2] for c in carriers] == [128, 256]
             spec_after = after_rejection.config_spec
-            assert not spec_after.backend.can_reuse_autotune_result(
-                spec_after, carriers[0]
+            assert all(
+                not spec_after.backend.can_reuse_autotune_result(spec_after, c)
+                for c in carriers
             )
             software = next(
                 c
@@ -297,6 +360,8 @@ def test_ordered_producer_keeps_the_combines_launch_and_barrier() -> None:
             page, proof = pages[0]
             query, bank = (n.meta["val"] for n in (proof.qk.lhs, proof.qk.rhs))
             assert can_pipeline_page(bound.env, proof, 128, 128)
+            assert can_pipeline_page(bound.env, proof, 256, 128)
+            assert not can_pipeline_page(bound.env, proof, 512, 128)
             # Seed admission sees the current arguments before the binding
             # snapshots its pointer facts. Do not advertise an unaligned seed.
             with patch.object(bound.env, "live_example_input", return_value=misaligned):
@@ -402,16 +467,15 @@ def test_ordered_producer_keeps_the_combines_launch_and_barrier() -> None:
         )
         with bound.env, bound.host_function:
             seeds = CuteGatheredBf16MmaSeed.get_seed_configs(bound.env, ir)
-        # The ordinary seven remain available without a cooperative toolkit.
-        # Exercise joint seed discovery without probing NVRTC on a CPU job.
+        # Each staged width has a deep-ring seed with either grid initialization.
         original = [s for s in seeds if not s.get("cute_in_kernel_grid_init")]
         extra = [s for s in seeds if s.get("cute_in_kernel_grid_init")]
-        assert len(extra) == 1
-        assert extra[0].config == original[-1].config | {
-            "cute_in_kernel_grid_init": True
-        }
+        deep = [s for s in original if s.get("cute_gathered_page_stages") == 8]
+        assert [s.block_sizes[2] for s in deep] == [128, 256]
+        assert [s.config for s in extra] == [
+            s.config | {"cute_in_kernel_grid_init": True} for s in deep
+        ]
         seeds = original
-        assert len(seeds) == 7
         registered = [
             s
             for s in bound.config_spec.compiler_seed_configs
@@ -423,14 +487,17 @@ def test_ordered_producer_keeps_the_combines_launch_and_barrier() -> None:
             seeds[0].config
             == CuteGatheredBf16MmaSeed.get_seed_config(bound.env, ir).config
         )
-        assert [s.block_sizes[2] for s in seeds[1:]] == [128, 64, 256, 128, 128, 128]
+        assert [s.block_sizes[2] for s in seeds[1:4]] == [128, 64, 256]
+        assert [
+            (s.block_sizes[2], s.get("cute_gathered_page_stages", 2)) for s in seeds[4:]
+        ] == [(width, stages) for width in (128, 256) for stages in (2, 4, 8)]
         assert seeds[2].loop_orders[0] == [1, 0]
         assert not seeds[1].config.get("loop_orders")
         assert all(
             tuple(s.num_threads) in bound.config_spec.cute_gathered_phase_search_lanes
             for s in seeds
         )
-        pipeline = seeds[-1]
+        pipeline = deep[0]
         assert pipeline.config.get("cute_gathered_page_pipeline") is True
         assert pipeline.config.get("cute_gathered_page_stages") == 8
         pipelined = bound.to_code(pipeline)
@@ -492,6 +559,17 @@ def test_ordered_producer_keeps_the_combines_launch_and_barrier() -> None:
         assert len(page_call(pipelined).args) == len(page_call(alternate).args) + 2
         assert isinstance(page_call(pipelined).args[-2], ast.Name)
         assert ast.literal_eval(page_call(pipelined).args[-1]) == 8
+        # A two-stage QK ring holds one V panel. A two-panel producer
+        # needs 32 KiB at the aligned swizzle origin even at this depth.
+        wide = next(s for s in seeds[4:] if s.block_sizes[2] == 256)
+        wide_source = bound.to_code(wide)
+        wide_call = page_call(wide_source)
+        assert ast.literal_eval(wide_call.args[-9]) == 256
+        assert ast.literal_eval(wide_call.args[-1]) == 2
+        size = slab_bytes(2, 256)
+        assert size == 64 * 256 * 2 + 112
+        assert f"cutlass.Uint8, cute.make_layout(({size},))" in wide_source
+        assert ".split_weighted_merge(" in wide_source
         # The producer owns the 128-wide V panel; it does not own the merge
         # tile width. The same eligible producer must survive unrelated tuning.
         different_merge = copy.deepcopy(pipeline.config)

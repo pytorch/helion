@@ -6,8 +6,11 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.gathered_panel_layout import working_set_bytes
+from helion._compiler.cute.target_facts import per_cta_smem_capacity_bytes
 from helion._testing import DEVICE
 from helion._testing import matchesBackends
+from helion._testing.cuda_graph import cuda_graph_for_replay
 from helion._testing.cute_gathered_bf16 import routed_transposed_product
 from helion._testing.cute_gathered_bf16 import split_paged_attention
 from helion._testing.cute_half_mma import batched_dot
@@ -197,19 +200,33 @@ def test_streaming_split_merge_shares_both_halves_of_the_weight_vector(
 
 
 @pytest.mark.parametrize(
-    ("stages", "fast_math"),
-    [(2, False), (4, False), (8, False), (8, True)],
-    ids=("2", "4", "8", "8-fast-math"),
+    ("stages", "fast_math", "width"),
+    [
+        (2, False, 128),
+        (4, False, 128),
+        (8, False, 128),
+        (8, True, 128),
+        (2, False, 256),
+        (8, False, 256),
+    ],
+    ids=("2", "4", "8", "8-fast-math", "2-wide", "8-wide"),
 )
 def test_async_panel_ring_refills_and_reuses_slots(
-    stages: int, fast_math: bool
+    stages: int, fast_math: bool, width: int
 ) -> None:
-    # Nine QK panels require at least one slot refill at every selected
-    # depth. Two distinct pages also exercise a partial last page.
+    required = working_set_bytes(16, 64, width, stages)
+    capacity = per_cta_smem_capacity_bytes(torch.device(DEVICE))
+    if required > capacity:
+        pytest.skip(
+            f"{required} bytes of shared memory required, device has {capacity}"
+        )
+    # Nine QK panels refill the ring. The wide case also carries the partial
+    # through two physical pages per split when the 65th page is live.
     torch.manual_seed(91)
     query = torch.randn((1, 1, 16, 576), device=DEVICE, dtype=torch.bfloat16)
     keys = torch.randn((2, 1, 64, 576), device=DEVICE, dtype=torch.bfloat16)
-    pages = torch.tensor([[-1, -2]], device=DEVICE, dtype=torch.int32)
+    page_ids = ([-1, -2] * 32 + [-1]) if width == 256 else [-1, -2]
+    pages = torch.tensor([page_ids], device=DEVICE, dtype=torch.int32)
     length = torch.tensor([99], device=DEVICE, dtype=torch.int32)
     scale = 576**-0.5
     args = (query, keys, pages, length, scale)
@@ -221,11 +238,28 @@ def test_async_panel_ring_refills_and_reuses_slots(
         for c in bound.config_spec.compiler_seed_configs
         if c.config.get("cute_gathered_page_pipeline")
         and c.config.get("cute_gathered_page_stages", 2) == stages
+        and c.block_sizes[2] == width
     )
-    result = bound.compile_config(cfg)(*args)[0, 0].float()
-    ordered = keys[pages[0].long(), 0].reshape(-1, 576)[:99].float()
-    expected = (query[0, 0].float() @ ordered.T * scale).softmax(-1) @ ordered[:, :512]
-    torch.testing.assert_close(result, expected, rtol=0.02, atol=0.003)
+    compiled = bound.compile_config(cfg)
+    ordered = keys[pages[0].long(), 0].reshape(-1, 576).float()
+
+    def check(result: torch.Tensor, count: int) -> None:
+        visible = ordered[:count]
+        scores = query[0, 0].float() @ visible.T * scale
+        expected = scores.softmax(-1) @ visible[:, :512]
+        torch.testing.assert_close(
+            result[0, 0].float(), expected, rtol=0.02, atol=0.003
+        )
+
+    check(compiled(*args), 99)
+    if width == 256:
+        with cuda_graph_for_replay() as graph:
+            with torch.cuda.graph(graph):
+                output = compiled(*args)
+            for count in (63, 99, 4097):
+                length.fill_(count)
+                graph.replay()
+                check(output, count)
 
 
 def test_split_weighted_merge_respects_fast_math_for_subnormals() -> None:
