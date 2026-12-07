@@ -1401,12 +1401,29 @@ def _accesses(
                         tuple(guards[1:]),
                     )
                 )
+                # Visit the receiver pointer expression so impure calls inside
+                # an inline address expression still decline (e.g. a load kept
+                # scalar under partial load vectorization).
+                if isinstance(node.func, ast.Attribute) and node.func.value is pointer:
+                    visit(pointer, statement, guards)
                 for arg in node.args:
                     visit(arg, statement, guards)
                 return
             if _store_list_append(node):
                 for arg in node.args:
                     visit(arg, statement, guards)
+                return
+            if _device_pointer_call(node):
+                for arg in node.args:
+                    visit(arg, statement, guards)
+                return
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "toint"
+                and not node.args
+                and not node.keywords
+            ):
+                visit(node.func.value, statement, guards)
                 return
             name = ast.unparse(node.func)
             # Scalar comparisons (``operator.ge(a, b)``) are pure like the
@@ -1463,6 +1480,7 @@ class _Vectorizer:
         integer_loads: frozenset[str] = frozenset(),
     ) -> None:
         self.store_tiers = store_tiers
+        self._allow_partial_loads = False
         # ``integer_element_load_names``: the variables that only ever hold
         # a loaded integer element, integers on evidence (``integer_valued``).
         self.integer_loads = integer_loads
@@ -2264,6 +2282,16 @@ class _Vectorizer:
                     _expand(site.pointer, snapshots[site.statement], lane)
                 ).reads
             }
+            # Partial load vectorization applies only when requested as a
+            # fallback after strict vectorization fails (including the divided
+            # copy), and only in pure-load loops (no stores, no device
+            # pointers, and no lane-packet store list appends, whose tests and
+            # lowering require all operands to pack together).
+            has_store_or_append = any(other.store for other in sites) or any(
+                isinstance(n, ast.Call) and _store_list_append(n)
+                for stmt in loop.body
+                for n in ast.walk(stmt)
+            )
             for position, (site, root) in enumerate(zip(sites, roots, strict=True)):
                 assert root is not None
                 if id(site.call) in scalar_loads:
@@ -2283,222 +2311,259 @@ class _Vectorizer:
                         # element accesses.
                         raise _Decline
                     continue
-                device = devices.get(position)
-                dtype = (
-                    self.dtypes[root] if device is None else ast.unparse(device.args[0])
-                )
-                info = _DTYPE_INFO.get(dtype)
-                if info is None:
-                    raise _Decline
-                if (
-                    device is not None
+                can_stay_scalar = (
+                    self._allow_partial_loads
                     and not site.store
-                    and dtype in CUTLASS_UNSIGNED_DTYPE_NAMES
-                ):
-                    # The DSL reads through a pointer to an unsigned integer
-                    # as the signed integer of its width, and the lanes of a
-                    # packet have the element's type: a word with its high
-                    # bit set would be one value in a packet and another in
-                    # the scalar loop.  The load stays scalar.
-                    raise _Decline
-                carrier, itemsize, helper = info
-                memory_width = self.memory_width(width, itemsize)
-                if (
-                    memory_width * itemsize > 16
-                    or width % memory_width
-                    or device is None
-                    and self.alignments.get(root, 1) % (memory_width * itemsize)
-                ):
-                    raise _Decline
-                local = snapshots[site.statement]
-                pointer = _expand(site.pointer, local, lane)
-                if not isinstance(pointer, ast.BinOp) or not isinstance(
-                    pointer.op, ast.Add
-                ):
-                    raise _Decline
-                # Both packet predicates and eager Boolean checks can
-                # evaluate their operands on an inactive lane. Preserve
-                # the scalar conditional around a possibly undefined division.
-                if site.mask is not None and (
-                    _divides(pointer, constant)
-                    or _mask_guards_a_division(
-                        _expand(site.mask, local, lane), constant
+                    and not devices
+                    and not has_store_or_append
+                )
+                try:
+                    device = devices.get(position)
+                    dtype = (
+                        self.dtypes[root]
+                        if device is None
+                        else ast.unparse(device.args[0])
                     )
-                ):
-                    raise _Decline
-                # Preserve the scalar path for lane-varying bitwise masks
-                # in loops that also dereference a device pointer. Tensor-only
-                # loops require a bounded Boolean tree for such a guard.
-                if site.mask is not None and _lane_mask_spells_or(
-                    _expand(site.mask, local, lane), lane
-                ):
-                    if devices:
+                    info = _DTYPE_INFO.get(dtype)
+                    if info is None:
                         raise _Decline
-                    lane_bitwise_mask = True
-                # The mask terms that read no lane are the site's own
-                # condition where its packets can carry one
-                # (``_takes_own_condition``): a store's flush goes under it,
-                # a load takes the predicated packet.
-                own: list[ast.expr] | None = None
-                needs_mask = False
-                if site.mask is not None:
-                    if unwritten is None:
-                        unwritten = dict(outer)
-                        _forget_definitions(unwritten, writes, self.definition_reads)
-                    for term in _and_terms(_expand(site.mask, local, lane))[1:]:
-                        if not self._mask_term_fits(term, {**unwritten, **local}, lane):
-                            # A comparison itself can implicitly convert a
-                            # Python operand. Preserve its short circuit.
-                            raise _Decline
-                    if any(
-                        self._address_cast_needs_mask(
-                            _expand(term, local, lane), lane, known, unwritten, local
-                        )
-                        for term in site.inner_masks
-                    ):
-                        # The scalar access may use a nested conditional
-                        # expression. Its later tests are not unconditional.
-                        raise _Decline
-                    if not self._pointer_offsets_fit(
-                        pointer, {**unwritten, **local}, lane
-                    ):
-                        raise _Decline
-                    needs_mask = self._address_cast_needs_mask(
-                        pointer, lane, known, unwritten, local
-                    )
-                    protect_addresses |= needs_mask
-                    # A store whose value holds a load that stays scalar
-                    # keeps its mask on the fragment: the arm of a store
-                    # with its own condition evaluates the value on every
-                    # lane, and that load has no packet to take a predicate.
                     if (
-                        self.masked_packets
-                        and not needs_mask
-                        and not (
-                            site.store
-                            and any(
-                                id(node) in scalar_loads
-                                for node in ast.walk(site.call.args[0])
+                        device is not None
+                        and not site.store
+                        and dtype in CUTLASS_UNSIGNED_DTYPE_NAMES
+                    ):
+                        # The DSL reads through a pointer to an unsigned integer
+                        # as the signed integer of its width, and the lanes of a
+                        # packet have the element's type: a word with its high
+                        # bit set would be one value in a packet and another in
+                        # the scalar loop.  The load stays scalar.
+                        raise _Decline
+                    carrier, itemsize, helper = info
+                    memory_width = self.memory_width(width, itemsize)
+                    if (
+                        memory_width * itemsize > 16
+                        or width % memory_width
+                        or device is None
+                        and self.alignments.get(root, 1) % (memory_width * itemsize)
+                    ):
+                        raise _Decline
+                    local = snapshots[site.statement]
+                    pointer = _expand(site.pointer, local, lane)
+                    if not isinstance(pointer, ast.BinOp) or not isinstance(
+                        pointer.op, ast.Add
+                    ):
+                        raise _Decline
+                    # Both packet predicates and eager Boolean checks can
+                    # evaluate their operands on an inactive lane. Preserve
+                    # the scalar conditional around a possibly undefined division.
+                    if site.mask is not None and (
+                        _divides(pointer, constant)
+                        or _mask_guards_a_division(
+                            _expand(site.mask, local, lane), constant
+                        )
+                    ):
+                        raise _Decline
+                    # Preserve the scalar path for lane-varying bitwise masks
+                    # in loops that also dereference a device pointer. Tensor-only
+                    # loops require a bounded Boolean tree for such a guard.
+                    site_lane_bitwise_mask = False
+                    if site.mask is not None and _lane_mask_spells_or(
+                        _expand(site.mask, local, lane), lane
+                    ):
+                        if devices:
+                            raise _Decline
+                        site_lane_bitwise_mask = True
+                    # The mask terms that read no lane are the site's own
+                    # condition where its packets can carry one
+                    # (``_takes_own_condition``): a store's flush goes under it,
+                    # a load takes the predicated packet.
+                    own: list[ast.expr] | None = None
+                    needs_mask = False
+                    if site.mask is not None:
+                        if unwritten is None:
+                            unwritten = dict(outer)
+                            _forget_definitions(
+                                unwritten, writes, self.definition_reads
+                            )
+                        for term in _and_terms(_expand(site.mask, local, lane))[1:]:
+                            if not self._mask_term_fits(
+                                term, {**unwritten, **local}, lane
+                            ):
+                                # A comparison itself can implicitly convert a
+                                # Python operand. Preserve its short circuit.
+                                raise _Decline
+                        if any(
+                            self._address_cast_needs_mask(
+                                _expand(term, local, lane),
+                                lane,
+                                known,
+                                unwritten,
+                                local,
+                            )
+                            for term in site.inner_masks
+                        ):
+                            # The scalar access may use a nested conditional
+                            # expression. Its later tests are not unconditional.
+                            raise _Decline
+                        if not self._pointer_offsets_fit(
+                            pointer, {**unwritten, **local}, lane
+                        ):
+                            raise _Decline
+                        needs_mask = self._address_cast_needs_mask(
+                            pointer, lane, known, unwritten, local
+                        )
+                        # A store whose value holds a load that stays scalar
+                        # keeps its mask on the fragment: the arm of a store
+                        # with its own condition evaluates the value on every
+                        # lane, and that load has no packet to take a predicate.
+                        if (
+                            self.masked_packets
+                            and not needs_mask
+                            and not (
+                                site.store
+                                and any(
+                                    id(node) in scalar_loads
+                                    for node in ast.walk(site.call.args[0])
+                                )
+                            )
+                            and self._takes_own_condition(
+                                site,
+                                pointer,
+                                dtype,
+                                memory_width * itemsize,
+                                lane,
+                                local,
+                                unwritten,
+                                known,
+                            )
+                        ):
+                            own = []
+                    site_guards, uniform = self.guard(
+                        site.mask,
+                        local,
+                        outer,
+                        multiples,
+                        lane,
+                        width,
+                        writes,
+                        int32_names,
+                        own,
+                    )
+                    condition = _conjunction(own) if own else None
+                    # The alignment guards of a site with a condition hold the arm
+                    # back only where the site is on.
+                    site_alignment: list[ast.expr] = []
+                    site_prefix: list[ast.expr] = []
+                    site_inactive_proven = True
+                    site_narrower_tier = False
+                    # Lanes the site's alignment is proven or guarded for, and
+                    # lanes per store packet (``_store_tier``).
+                    aligned_width = width
+                    splittable = False
+                    if site.store:
+                        tiers = self._tiers(width, memory_width)
+                        index = (
+                            # No tier proves a device address: every arm guards it.
+                            min(tier, len(tiers) - 1)
+                            if device is not None
+                            else self._store_tier(
+                                tiers,
+                                tier,
+                                pointer,
+                                lane,
+                                writes,
+                                outer,
+                                multiples,
+                                int32_names,
                             )
                         )
-                        and self._takes_own_condition(
-                            site,
-                            pointer,
-                            dtype,
-                            memory_width * itemsize,
+                        aligned_width, memory_width = tiers[index]
+                        splittable = index + 1 < len(tiers)
+                    if device is not None:
+                        # The address is a value of the enclosing scope: one for
+                        # all lanes, and what the scalar loop dereferences.  The
+                        # guard and the fast arm each evaluate it, so it is
+                        # arithmetic on such values, with no call but a cast and
+                        # no memory read (``_pure_address``).
+                        address = device.args[1]
+                        reads = set(ReadWrites.from_ast(address).reads)
+                        # (``writes`` holds the rename groups of what the loop
+                        # writes: the element loop would move an address of
+                        # such a group between its lanes.)
+                        if reads & (writes | {lane}) or not _pure_address(address):
+                            raise _Decline
+                        site_inactive_proven = False
+                        site_narrower_tier |= splittable
+                        site_alignment.append(
+                            ast.Compare(
+                                left=ast.BinOp(
+                                    left=_clone_expr(address),
+                                    op=ast.Mod(),
+                                    right=ast.Constant(value=memory_width * itemsize),
+                                ),
+                                ops=[ast.Eq()],
+                                comparators=[ast.Constant(value=0)],
+                            )
+                        )
+                    site_prefix_guards = self.pointer_prefix_guards(
+                        pointer.left, aligned_width, lane, writes, outer, int32_names
+                    )
+                    site_narrower_tier |= splittable and bool(site_prefix_guards)
+                    site_prefix.extend(site_prefix_guards)
+                    form = _pointer_integer_affine_form(
+                        pointer.right, lane, self.strides, set(), "pointer"
+                    )
+                    # A final integer conversion does not make floating lane
+                    # arithmetic affine: truncation or rounding can merge lanes.
+                    # Require the arithmetic before each varying cast to be integral.
+                    if (
+                        form is None
+                        or form[0] != 1
+                        or not _i32_offset(pointer.right)
+                        or not _integer_expression(
+                            _expand(pointer.right, outer, lane),
                             lane,
-                            local,
-                            unwritten,
-                            known,
+                            int32_names
+                            | self.constexpr.keys()
+                            | self.integer_parameters,
+                            integer_tensors=self.integer_tensors,
                         )
                     ):
-                        own = []
-                site_guards, uniform = self.guard(
-                    site.mask,
-                    local,
-                    outer,
-                    multiples,
-                    lane,
-                    width,
-                    writes,
-                    int32_names,
-                    own,
-                )
-                condition = _conjunction(own) if own else None
-                # The alignment guards of a site with a condition hold the arm
-                # back only where the site is on.
-                site_alignment = alignment_guards if condition is None else []
-                site_prefix = prefix_guards if condition is None else []
-                # Lanes the site's alignment is proven or guarded for, and
-                # lanes per store packet (``_store_tier``).
-                aligned_width = width
-                splittable = False
-                if site.store:
-                    tiers = self._tiers(width, memory_width)
-                    index = (
-                        # No tier proves a device address: every arm guards it.
-                        min(tier, len(tiers) - 1)
-                        if device is not None
-                        else self._store_tier(
-                            tiers,
-                            tier,
-                            pointer,
-                            lane,
-                            writes,
-                            outer,
-                            multiples,
-                            int32_names,
-                        )
-                    )
-                    aligned_width, memory_width = tiers[index]
-                    splittable = index + 1 < len(tiers)
-                if device is not None:
-                    # The address is a value of the enclosing scope: one for
-                    # all lanes, and what the scalar loop dereferences.  The
-                    # guard and the fast arm each evaluate it, so it is
-                    # arithmetic on such values, with no call but a cast and
-                    # no memory read (``_pure_address``).
-                    address = device.args[1]
-                    reads = set(ReadWrites.from_ast(address).reads)
-                    # (``writes`` holds the rename groups of what the loop
-                    # writes: the element loop would move an address of
-                    # such a group between its lanes.)
-                    if reads & (writes | {lane}) or not _pure_address(address):
                         raise _Decline
-                    inactive_proven = False
-                    narrower_tier |= splittable
-                    site_alignment.append(
-                        ast.Compare(
-                            left=ast.BinOp(
-                                left=_clone_expr(address),
-                                op=ast.Mod(),
-                                right=ast.Constant(value=memory_width * itemsize),
-                            ),
-                            ops=[ast.Eq()],
-                            comparators=[ast.Constant(value=0)],
+                    offset = _expand(pointer.right, {}, lane, ast.Constant(value=0))
+                    if set(ReadWrites.from_ast(offset).reads) & writes:
+                        raise _Decline
+                    aligned = self.divisible(offset, aligned_width, outer, multiples)
+                    if not aligned:
+                        site_inactive_proven = False
+                        site_narrower_tier |= splittable
+                        site_alignment.append(
+                            ast.Compare(
+                                left=ast.BinOp(
+                                    left=_clone_expr(offset),
+                                    op=ast.Mod(),
+                                    right=ast.Constant(value=aligned_width),
+                                ),
+                                ops=[ast.Eq()],
+                                comparators=[ast.Constant(value=0)],
+                            )
                         )
-                    )
-                site_prefix_guards = self.pointer_prefix_guards(
-                    pointer.left, aligned_width, lane, writes, outer, int32_names
-                )
-                narrower_tier |= splittable and bool(site_prefix_guards)
-                site_prefix.extend(site_prefix_guards)
-                form = _pointer_integer_affine_form(
-                    pointer.right, lane, self.strides, set(), "pointer"
-                )
-                # A final integer conversion does not make floating lane
-                # arithmetic affine: truncation or rounding can merge lanes.
-                # Require the arithmetic before each varying cast to be integral.
-                if (
-                    form is None
-                    or form[0] != 1
-                    or not _i32_offset(pointer.right)
-                    or not _integer_expression(
-                        _expand(pointer.right, outer, lane),
-                        lane,
-                        int32_names | self.constexpr.keys() | self.integer_parameters,
-                        integer_tensors=self.integer_tensors,
-                    )
-                ):
-                    raise _Decline
-                offset = _expand(pointer.right, {}, lane, ast.Constant(value=0))
-                if set(ReadWrites.from_ast(offset).reads) & writes:
-                    raise _Decline
-                aligned = self.divisible(offset, aligned_width, outer, multiples)
-                if not aligned:
-                    inactive_proven = False
-                    narrower_tier |= splittable
-                    site_alignment.append(
-                        ast.Compare(
-                            left=ast.BinOp(
-                                left=_clone_expr(offset),
-                                op=ast.Mod(),
-                                right=ast.Constant(value=aligned_width),
-                            ),
-                            ops=[ast.Eq()],
-                            comparators=[ast.Constant(value=0)],
-                        )
-                    )
+                except _Decline:
+                    if can_stay_scalar:
+                        # The loop has no stores or effectful calls, so a load
+                        # that cannot vectorize stays safely in place as a
+                        # scalar load inside the loop while contiguous loads
+                        # still hoist into packets before the loop.
+                        inactive_proven = False
+                        continue
+                    raise
+                inactive_proven &= site_inactive_proven
+                narrower_tier |= site_narrower_tier
+                protect_addresses |= needs_mask
+                lane_bitwise_mask |= site_lane_bitwise_mask
+                if condition is None:
+                    alignment_guards.extend(site_alignment)
+                    prefix_guards.extend(site_prefix)
                 predicate: ast.expr | None = None
                 if (
                     # A site with a condition of its own loads under that
@@ -2683,6 +2748,9 @@ class _Vectorizer:
                     replacements[id(site.call)] = ast.parse(
                         f"{carrier}({selected}).bitcast({dtype})", mode="eval"
                     ).body
+
+            if not replacements:
+                raise _Decline
 
             class Replace(ast.NodeTransformer):
                 def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -3345,13 +3413,13 @@ class _Vectorizer:
             active_multiples = dict(scope_multiples)
             definitions.update(snapshots[index])
             if isinstance(statement, ast.For):
+                divided = self.divided.get(id(statement))
                 replacement = self.loop(
                     statement,
                     definitions,
                     active_multiples,
                     frozenset(active_int32_names),
                 )
-                divided = self.divided.get(id(statement))
                 if replacement is None and divided is not None:
                     replacement = self.loop(
                         divided,
@@ -3359,6 +3427,34 @@ class _Vectorizer:
                         active_multiples,
                         frozenset(active_int32_names),
                     )
+                # Mixed-layout pure-load loops (e.g. one contiguous load paired
+                # with a strided/transposed load) fail strict vectorization on
+                # both the plain and divided copies.  Retry with partial load
+                # vectorization (divided copy first, then plain) so contiguous
+                # loads still hoist into packets while non-contiguous loads
+                # stay scalar.
+                if replacement is None and divided is not None:
+                    self._allow_partial_loads = True
+                    try:
+                        replacement = self.loop(
+                            divided,
+                            definitions,
+                            active_multiples,
+                            frozenset(active_int32_names),
+                        )
+                    finally:
+                        self._allow_partial_loads = False
+                if replacement is None:
+                    self._allow_partial_loads = True
+                    try:
+                        replacement = self.loop(
+                            statement,
+                            definitions,
+                            active_multiples,
+                            frozenset(active_int32_names),
+                        )
+                    finally:
+                        self._allow_partial_loads = False
                 if replacement is not None:
                     result.extend(replacement)
                     continue

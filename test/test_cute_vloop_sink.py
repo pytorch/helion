@@ -2563,6 +2563,36 @@ def test_strided_reduction_heuristic_skips_a_contiguous_row(cpu_only: None) -> N
     assert "cute_strided_reduction" not in bound.config_spec.autotuner_heuristics
 
 
+def test_strided_reduction_adds_half_packet_twin_when_maxed_narrow_underfills_sms(
+    cpu_only: None,
+) -> None:
+    """When the narrow 1-thread-per-column seed already hits 1024 reduction
+    threads and still launches fewer than num_sm // 2 CTAs (e.g. 116 bf16
+    columns at vec=4 -> 29 CTAs on 152 SMs), add a half-packet (vec=2) twin."""
+    with patch_target_facts(
+        capability=(10, 3), num_sm=152, smem_capacity_bytes=232448, is_hip=False
+    ):
+        long_spec = cpu_bind(
+            _column_sum, (torch.empty(25088, 116, dtype=torch.bfloat16),)
+        ).config_spec
+        long_seeds = _sunk_seeds(
+            long_spec, "block_sizes", "reduction_threads", "cute_vector_widths"
+        )
+        assert ([4], 1024, [1, 4]) in long_seeds or ([4], 1024, [4, 1]) in long_seeds
+        assert ([2], 1024, [1, 2]) in long_seeds or ([2], 1024, [2, 1]) in long_seeds
+
+        # Shorter reduction does not max out reduction_threads at 1024: no twin.
+        short_spec = cpu_bind(
+            _column_sum, (torch.empty(2048, 116, dtype=torch.bfloat16),)
+        ).config_spec
+        short_blocks = [
+            seed.config["block_sizes"]
+            for seed in short_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        assert [2] not in short_blocks
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _channel_affine_relu(
     x: torch.Tensor,
@@ -3411,9 +3441,9 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
         == frozenset()
     )
     # The seed only enables sinking where the pass can fire: a zero-origin
-    # grid tile whose extent is a multiple of the vector width.
+    # grid tile whose extent is a multiple of an aligned vector width (>= 2).
     for kernel, shape in (
-        (col_reduce_sum_dynamic, (4000, 4002)),
+        (col_reduce_sum_dynamic, (4000, 4001)),
         (col_reduce_sum_from8_static, (1000, 1008)),
         (col_reduce_sum_from8_dynamic, (1000, 1008)),
     ):
@@ -3422,6 +3452,29 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
         assert not any(
             seed.config.get("cute_vloop_sink")
             for seed in declined.config_spec.compiler_seed_configs
+        )
+    # Even column extents that do not divide 8 take the widest aligned sub-16B
+    # vector width (2 for 4002, 4 for 4004), scale grid threads to keep 32-64B
+    # per row, and still sink.
+    for cols, expected_vec, expected_grid_threads in (
+        (4002, 2, 8),
+        (4004, 4, 4),
+    ):
+        sub_bound = cpu_bind(
+            col_reduce_sum_dynamic,
+            (torch.empty(4000, cols, dtype=torch.bfloat16),),
+        )
+        assert "cute_column_reduction" in sub_bound.config_spec.autotuner_heuristics
+        sub_seeds = [
+            seed
+            for seed in sub_bound.config_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        assert sub_seeds
+        assert sub_seeds[0].config["cute_vector_widths"] == [1, expected_vec]
+        assert sub_seeds[0].config["num_threads"][1] == expected_grid_threads
+        assert FRAGMENT_REDUCE in sub_bound.to_code(
+            sub_bound.config_spec.normalized_config(sub_seeds[0])
         )
     # What no metadata could change (a nonzero grid origin, a grid dim that
     # is not contiguous) registers no exact-metadata specialization, so such
@@ -3783,9 +3836,10 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
     assert heuristic.register_facts(dynamic.env, dynamic.host_function.device_ir) == {
         "input_tensor_metadata"
     }
-    # A column dim that is not contiguous, or a column extent that is not a
-    # multiple of the vector width (60 of 64 contiguous columns), gets no
-    # seed; a one-axis grid is the column heuristic's.
+    # A column dim that is not contiguous, or an odd column extent (61 of 64
+    # contiguous columns), gets no seed; a one-axis grid is the column
+    # heuristic's.  Sub-16B aligned extents (60 -> vec=4, 58 -> vec=2) take
+    # scaled column threads and still sink.
     for kernel, args in (
         (
             split_column_sum_static,
@@ -3793,7 +3847,7 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
         ),
         (
             split_column_sum_static,
-            (torch.empty(4700, 64, dtype=torch.bfloat16)[:, :60], 600),
+            (torch.empty(4700, 64, dtype=torch.bfloat16)[:, :61], 600),
         ),
         (col_reduce_sum_static, (torch.empty(4096, 4096, dtype=torch.bfloat16),)),
     ):
@@ -3802,6 +3856,90 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
             "cute_split_column_reduction"
             not in declined.config_spec.autotuner_heuristics
         )
+    for cols, expected_vec, expected_shapes in (
+        (
+            60,
+            4,
+            [
+                ([1, 16, 128], [1, 4, 8]),
+                ([1, 32, 1024], [1, 8, 64]),
+                ([1, 32, 128], [1, 8, 4]),
+            ],
+        ),
+        (
+            58,
+            2,
+            [
+                ([1, 16, 128], [1, 8, 4]),
+                ([1, 32, 1024], [1, 16, 32]),
+                ([1, 32, 128], [1, 16, 2]),
+            ],
+        ),
+    ):
+        sub = cpu_bind(
+            split_column_sum_static,
+            (torch.empty(4700, cols, dtype=torch.bfloat16), 600),
+        )
+        sub_spec = sub.config_spec
+        assert "cute_split_column_reduction" in sub_spec.autotuner_heuristics
+        sub_seeds = [
+            s.config
+            for s in sub_spec.compiler_seed_configs
+            if s.config.get("cute_vloop_sink")
+        ]
+        assert [
+            (s["block_sizes"], s["num_threads"]) for s in sub_seeds
+        ] == expected_shapes
+        assert all(s["cute_vector_widths"] == [1, expected_vec, 1] for s in sub_seeds)
+        assert "_vsink_vec" in sub.to_code(
+            sub_spec.normalized_config(sub_spec.compiler_seed_configs[0])
+        )
+
+    # Stride-only alignment: 64 columns (16B-aligned extent) with row stride 66
+    # (4B-aligned) forces vec=2.
+    strided = cpu_bind(
+        split_column_sum_static,
+        (torch.empty(4700, 66, dtype=torch.bfloat16)[:, :64], 600),
+    )
+    assert "cute_split_column_reduction" in strided.config_spec.autotuner_heuristics
+    strided_seeds = [
+        s.config
+        for s in strided.config_spec.compiler_seed_configs
+        if s.config.get("cute_vloop_sink")
+    ]
+    assert strided_seeds and all(
+        s["cute_vector_widths"] == [1, 2, 1] for s in strided_seeds
+    )
+
+    # Sub-16B seeds decline heavy multi-accumulator carried loops (> 2
+    # loop-carried states, such as Welford var_mean), while 16B-aligned
+    # bindings keep their seeds.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _three_acc_split(x: torch.Tensor) -> torch.Tensor:
+        split, rows, cols = x.size()
+        out = x.new_empty([split, cols], dtype=torch.float32)
+        for tile_s, tile_c in hl.tile([split, cols]):
+            a0 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            a1 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            a2 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            for tile_r in hl.tile(rows):
+                v = x[tile_s, tile_r, tile_c].to(torch.float32)
+                a0 = a0 + torch.sum(v, 1)
+                a1 = a1 + torch.sum(v * v, 1)
+                a2 = a2 + torch.sum(v * v * v, 1)
+            out[tile_s, tile_c] = a0 + a1 + a2
+        return out
+
+    heavy_sub = cpu_bind(
+        _three_acc_split, (torch.empty(8, 600, 60, dtype=torch.bfloat16),)
+    )
+    assert (
+        "cute_split_column_reduction" not in heavy_sub.config_spec.autotuner_heuristics
+    )
+    heavy_full = cpu_bind(
+        _three_acc_split, (torch.empty(8, 600, 64, dtype=torch.bfloat16),)
+    )
+    assert "cute_split_column_reduction" in heavy_full.config_spec.autotuner_heuristics
 
 
 def test_split_column_reduction_folds_threads_into_a_one_packet_column_tile(

@@ -104,7 +104,9 @@ from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import own_nodes
 from ._ast_pass_utils import tensor_roots_may_alias
+from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
+from .cache_policy_loads import PACKET_LOAD_HELPERS
 from .fold_lane_reductions import _exits_lane
 from .fuse_two_pass_loads import _CuteFuseTwoPassLoads
 from .fuse_two_pass_loads import _range_bounds
@@ -649,10 +651,18 @@ def _trip_counts(
     return counts
 
 
+_HELPER_POLICY: dict[str, str] = {
+    helper.name: helper.family
+    for helper in PACKET_LOAD_HELPERS
+    if helper.name in _CUTE_CACHE_LOAD_HELPER_NAMES
+}
+
+
 @dataclass
 class _Packet:
-    """One ``NAME = cute.arch.load(pointer, vector_type)`` of a lane loop,
-    under ``guard`` (the test of the ``if`` it heads, None when unguarded)."""
+    """One packet load of a lane loop (plain ``cute.arch.load``, L2-hinted
+    helper, or predicated ``_cute_load_vNb_if``), under ``guard`` (the test of
+    the ``if`` it heads, or the predicated load's guard; None when unguarded)."""
 
     statement: ast.Assign
     tensor: str
@@ -664,8 +674,10 @@ class _Packet:
     width: int
     carrier: str
     # The predicated load's priority argument (``CachePolicy.masked_priority``:
-    # an L1 priority, "cs" for streaming, "" for none).
+    # an L2 helper family, an L1 priority, "cs" for streaming, "" for none).
     priority: str = ""
+    # The L2 helper name for an unguarded ``hinted_packet`` load, if any.
+    helper: str | None = None
 
     @property
     def keywords(self) -> list[ast.keyword]:
@@ -681,6 +693,7 @@ class _LaneLoop:
     base: str
     lanes: int
     layout: str
+    guard_layout: str
     packets: list[_Packet] = field(default_factory=list)
     # Where the first lane loop of a layout loads the shared packets: before
     # this statement of its body.
@@ -708,15 +721,21 @@ class _Plan:
 
 
 class _Canon(ast.NodeTransformer):
-    """Spell an index expression by what it computes: names assigned once
-    are replaced by their definitions, ``cutlass.Int32(e)`` by ``e``, and
-    the names in ``fixed`` by the given expressions."""
+    """Spell an index or guard expression by what it computes: names assigned
+    once are replaced by their definitions, ``cutlass.Int32(e)`` by ``e`` when
+    ``strip_int32_casts`` is true (for pointer expressions), and the names in
+    ``fixed`` by the given expressions."""
 
     def __init__(
-        self, definitions: dict[str, ast.expr], fixed: dict[str, ast.expr]
+        self,
+        definitions: dict[str, ast.expr],
+        fixed: dict[str, ast.expr],
+        *,
+        strip_int32_casts: bool = True,
     ) -> None:
         self.definitions = definitions
         self.fixed = fixed
+        self.strip_int32_casts = strip_int32_casts
         self.depth = 0
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
@@ -733,7 +752,8 @@ class _Canon(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
         if (
-            ast.unparse(node.func) == "cutlass.Int32"
+            self.strip_int32_casts
+            and ast.unparse(node.func) == "cutlass.Int32"
             and len(node.args) == 1
             and not node.keywords
         ):
@@ -742,9 +762,17 @@ class _Canon(ast.NodeTransformer):
 
 
 def _spell(
-    node: ast.expr, definitions: dict[str, ast.expr], fixed: dict[str, ast.expr]
+    node: ast.expr,
+    definitions: dict[str, ast.expr],
+    fixed: dict[str, ast.expr],
+    *,
+    strip_int32_casts: bool = True,
 ) -> str:
-    return ast.unparse(_Canon(definitions, fixed).visit(deep_clone(node)))
+    return ast.unparse(
+        _Canon(definitions, fixed, strip_int32_casts=strip_int32_casts).visit(
+            deep_clone(node)
+        )
+    )
 
 
 # The most lanes a lane loop may have to share packets: a runtime lane loop
@@ -807,16 +835,29 @@ def _lane_loops(
                 tile.target.id: ast.Constant(0),
                 lane: ast.Name("LANE", ast.Load()),
             }
+            guard_fixed = dict(fixed)
             base = first[0]
             layout = _spell(first[1], definitions, fixed)
+            guard_layout = _spell(
+                first[1], definitions, guard_fixed, strip_int32_casts=False
+            )
             fixed[base] = cast("ast.expr", expr_from_string(layout))
-            lane_loop = _LaneLoop(loop, tile, base, lane_bounds[1], layout)
+            guard_fixed[base] = cast("ast.expr", expr_from_string(guard_layout))
+            lane_loop = _LaneLoop(
+                loop, tile, base, lane_bounds[1], layout, guard_layout
+            )
             for statement in loop.body[1:]:
                 if isinstance(statement, ast.If):
                     heads = []
                     for inner in statement.body:
                         packet = _packet(
-                            inner, statement.test, tensors, definitions, fixed, stable
+                            inner,
+                            statement.test,
+                            tensors,
+                            definitions,
+                            fixed,
+                            guard_fixed,
+                            stable,
                         )
                         if packet is None:
                             break
@@ -826,7 +867,13 @@ def _lane_loops(
                     lane_loop.packets.extend(heads)
                 else:
                     packet = _packet(
-                        statement, None, tensors, definitions, fixed, stable
+                        statement,
+                        None,
+                        tensors,
+                        definitions,
+                        fixed,
+                        guard_fixed,
+                        stable,
                     )
                     if packet is not None:
                         if lane_loop.anchor is None:
@@ -842,6 +889,7 @@ def _packet(
     tensors: set[str],
     definitions: dict[str, ast.expr],
     fixed: dict[str, ast.expr],
+    guard_fixed: dict[str, ast.expr],
     stable: set[str],
 ) -> _Packet | None:
     """The packet ``statement`` loads, keyed by what its pointer, vector type
@@ -855,37 +903,82 @@ def _packet(
     access = match_packet_access(statement.value)
     if (
         access is None
-        or access.kind != "packet"
+        or access.kind not in ("packet", "hinted_packet", "masked_packet")
         or access.width is None
         or access.carrier not in _ITEMSIZES
     ):
-        return None
-    policy = access.cache_policy()
-    if access.keywords and policy is None:
-        # Keywords that are no cache hint (``mode='x'``) keep the packet's
-        # load: the shared load would drop them.
-        return None
-    # ``y.iterator + ... + (m.iterator - m.iterator)`` is no packet of one
-    # tensor.
-    roots = _tensor_arg_roots(access.pointer, tensors)
-    if roots is None or len(roots) != 1:
         return None
     nbytes = access.width * _ITEMSIZES[access.carrier]
     # A 6-byte packet (``VectorType.get([3], Uint16)``) has no predicated
     # load helper.
     if nbytes not in MASKED_PACKET_LOAD_HELPERS:
         return None
+    helper: str | None = None
+    if access.kind == "packet":
+        policy = access.cache_policy()
+        if access.keywords and policy is None:
+            # Keywords that are no cache hint (``mode='x'``) keep the packet's
+            # load: the shared load would drop them.
+            return None
+        priority = "" if policy is None else policy.masked_priority
+    elif access.kind == "hinted_packet":
+        if access.keywords or access.helper not in _HELPER_POLICY:
+            return None
+        priority = _HELPER_POLICY[access.helper]
+        helper = access.helper
+    else:
+        # ``masked_packet``: ``_cute_load_vNb_if(ptr, pred, vt[, priority])``.
+        if access.keywords or access.predicate is None:
+            return None
+        if len(access.call.args) == 4:
+            prio_arg = access.call.args[3]
+            if not (
+                isinstance(prio_arg, ast.Constant) and isinstance(prio_arg.value, str)
+            ):
+                return None
+            priority = prio_arg.value
+        else:
+            priority = ""
+        # Drop a constant-True predicate when an outer guard already covers the
+        # load, or when unhinted and <= 16 bytes so hinted or 32B/64B masked
+        # helpers keep their policy and PTX helper.
+        if (
+            isinstance(access.predicate, ast.Constant)
+            and access.predicate.value is True
+            and (guard is not None or (not priority and nbytes <= 16))
+        ):
+            pass
+        elif guard is None or _spell(
+            guard, definitions, guard_fixed, strip_int32_casts=False
+        ) == _spell(
+            access.predicate, definitions, guard_fixed, strip_int32_casts=False
+        ):
+            guard = access.predicate
+        else:
+            guard = ast.BoolOp(op=ast.And(), values=[guard, access.predicate])
+    # ``y.iterator + ... + (m.iterator - m.iterator)`` is no packet of one
+    # tensor.
+    roots = _tensor_arg_roots(access.pointer, tensors)
+    if roots is None or len(roots) != 1:
+        return None
     vector_type = access.vector_type
     assert vector_type is not None
     spelled = [_Canon(definitions, fixed).visit(deep_clone(access.pointer))]
     if guard is not None:
-        spelled.append(_Canon(definitions, fixed).visit(deep_clone(guard)))
+        spelled.append(
+            _Canon(definitions, guard_fixed, strip_int32_casts=False).visit(
+                deep_clone(guard)
+            )
+        )
     if not all(_names(e) <= stable | {"LANE"} and _reads_no_memory(e) for e in spelled):
         return None
-    keywords = ", ".join(ast.unparse(k) for k in access.keywords)
+    # Two loads with the same (pointer, vector_type, policy, guard) share one
+    # register packet; different cache policies (e.g. l1_l2_last in sweep 1 and
+    # l1_l2_first in sweep 2 for an explicit two-level cache reload seed) stay
+    # distinct.
     key = (
         ast.unparse(spelled[0]),
-        f"{ast.unparse(vector_type)}; {keywords}",
+        f"{ast.unparse(vector_type)}; {priority}",
         "" if guard is None else ast.unparse(spelled[1]),
     )
     (tensor,) = roots
@@ -899,7 +992,8 @@ def _packet(
         key,
         access.width,
         access.carrier,
-        "" if policy is None else policy.masked_priority,
+        priority,
+        helper,
     )
 
 
@@ -923,9 +1017,11 @@ def _keep_one_trip_packets(
     # statement.  A packet's key reads only these, besides its lane.
     stable = set(single_definitions(body, stored)) | _globals(body, stored)
     loops = _lane_loops(body, constexpr_values, definitions, tensors, stable)
-    groups: dict[tuple[int, str], list[_LaneLoop]] = {}
+    groups: dict[tuple[int, str, str], list[_LaneLoop]] = {}
     for lane_loop in loops:
-        groups.setdefault((lane_loop.lanes, lane_loop.layout), []).append(lane_loop)
+        groups.setdefault(
+            (lane_loop.lanes, lane_loop.layout, lane_loop.guard_layout), []
+        ).append(lane_loop)
     writes = _writes(body, tensors)
     assert writes is not None
     order = _order(body)
@@ -991,10 +1087,11 @@ def _keep_one_trip_packets(
             helper = MASKED_PACKET_LOAD_HELPERS[packet.nbytes]
             vector_type = ast.unparse(packet.vector_type)
             if guard is None:
-                keywords = "".join(f", {ast.unparse(k)}" for k in packet.keywords)
-                load = (
-                    f"cute.arch.load({ast.unparse(pointer)}, {vector_type}{keywords})"
-                )
+                if packet.helper is not None:
+                    load = f"{packet.helper}({ast.unparse(pointer)}, {vector_type})"
+                else:
+                    keywords = "".join(f", {ast.unparse(k)}" for k in packet.keywords)
+                    load = f"cute.arch.load({ast.unparse(pointer)}, {vector_type}{keywords})"
             else:
                 load = render_masked_packet_load(
                     helper,
