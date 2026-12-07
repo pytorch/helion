@@ -2545,7 +2545,25 @@ def store_rebound_dims(
     if not rebound:
         return []
     value_shape = _get_tile_shape(value_val, env, config)
-    for dim, _value_block_id, slot_block_id in rebound:
+    for dim, value_block_id, slot_block_id in rebound:
+        value_block = env.block_sizes[value_block_id]
+        slot_block = env.block_sizes[slot_block_id]
+        # A full slice uses the reduction's logical size. Two distinct
+        # sizes can round up to the same launch width, such as 3 and 4.
+        # A tile can cover a portion of its input. Its problem size and
+        # the shape of the tile can therefore differ.
+        if (
+            env.dispatch_guards_enforced
+            and value_block.reduction
+            and slot_block.reduction
+            and isinstance(value_block.size, int)
+            and isinstance(slot_block.size, int)
+            and value_block.size not in (1, slot_block.size)
+        ):
+            raise exc.ShapeMismatch(
+                f"stored tile dim {dim} of logical extent {value_block.size}",
+                f"subscript tile of logical extent {slot_block.size}",
+            )
         slot_extent = block_extent(env, config, slot_block_id)
         if value_shape[dim] != slot_extent:
             raise exc.ShapeMismatch(
@@ -2595,7 +2613,26 @@ def codegen_cute_store_rebound_value(
     assert isinstance(value_val, torch.Tensor)
     cg = state.codegen
     assert isinstance(cg, GenerateAST)
-    _slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
+    slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
+    env = CompileEnvironment.current()
+    # A store must reach every destination slot, even a slot filled by
+    # broadcasting a single source element. A zero-stride source axis
+    # can repeat a read; the store's independently resolved slots decide
+    # whether all output coordinates are written.
+    destination_blocks = [
+        env.canonical_block_id(block)
+        for size, block in zip(slot_sizes, slot_block_ids, strict=True)
+        if block is not None
+        and not env.known_equal(size, 1)
+        and block_extent(env, state.device_function.config, block) not in (0, 1)
+    ]
+    if len(set(destination_blocks)) != len(destination_blocks) and not any(
+        env.known_equal(size, 0) for size in slot_sizes
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a store exchange requires independent coordinates for its destination slots",
+        )
     value_node = state.fx_node.args[2] if state.fx_node is not None else None
     return codegen_cute_rebound_exchange(
         cg,
@@ -2687,6 +2724,19 @@ def codegen_cute_rebound_exchange(
                 f"{description} to a block without a thread coordinate",
             )
         read_coords[dim] = coord
+    # Coordinates used twice by a producer fill only a diagonal of shared
+    # memory. A consumer with two independent coordinates would read cells
+    # the exchange never staged. Use the actual slot coordinates chosen by
+    # the access resolver, since equal-size full slices can use distinct lanes.
+    consumers_by_writer: dict[str, str] = {}
+    for extent, writer, reader in zip(
+        value_shape, own_coords, read_coords, strict=True
+    ):
+        if extent > 1 and consumers_by_writer.setdefault(writer, reader) != reader:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{description} requires independent coordinates for the unstaged cells",
+            )
     value_blocks = {
         env.canonical_block_id(block_id)
         for size in value_val.shape
