@@ -520,17 +520,25 @@ def pipeline_smem_bytes(
 
         tcgen05_msub_smem_a = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(sA_layout.outer), alignment=128)
     """
-    # Non-power-of-two N widths are the aligned-N family's physical tiles.
-    assert bn in (64, 128, 256) or (bn % 16 == 0 and 64 < bn < 256)
+    # Non-power-of-two N widths are the aligned-N family's physical tiles;
+    # bn > 256 (512 or N-paired aligned-N 288..480) splits into two equal
+    # UMMA subtiles sharing each A stage and draining through one subtile's C
+    # ring at a time.
+    assert (
+        bn in (64, 128, 256, 512)
+        or (bn % 16 == 0 and 64 < bn < 256)
+        or (bn % 32 == 0 and 256 < bn < 512)
+    )
     assert bm in (128, 256, 512) and bk in (64, 128, 256)
     assert facts.input_dtype_bytes in (1, 2)
     assert facts.output_dtype_bytes in (2, 4)
     assert ab_stages > 0 and c_stages in (2, 4) and acc_stages in (1, 2)
     assert epi_warp_groups >= 1
     two_cta_m128 = bm == 128
+    epi_bn = bn // 2 if bn > 256 else bn
     epi_m, epi_n = tcgen05_priced_epilogue_tile(
         bm=bm,
-        bn=bn,
+        bn=epi_bn,
         output_dtype_bytes=facts.output_dtype_bytes,
         output_column_major=facts.output_column_major,
     )
@@ -617,12 +625,13 @@ def paired_pipeline_tile_modeled(
 def one_cta_pipeline_tile_modeled(
     *, bm: int, bn: int, bk: int, c_stages: int, acc_stages: int
 ) -> bool:
-    """The tiles and ring counts ``one_cta_pipeline_smem_bytes`` prices."""
+    """The tiles and ring counts ``one_cta_pipeline_smem_bytes`` prices
+    (``c_stages=0`` models direct-store schedules with no C staging ring)."""
     return (
         bm in (64, 128)
         and bn in (16, 32, 64, 128, 256)
         and bk in (32, 64, 128, 256)
-        and c_stages in (2, 4)
+        and c_stages in (0, 2, 4)
         and acc_stages in (1, 2)
     )
 
@@ -644,8 +653,11 @@ def one_cta_pipeline_smem_bytes(
     """Conservative AB + actual-width DEFAULT D + bookkeeping bound.
 
     Only post-wait SIMT auxiliary loads are admitted, so scales need no SMEM.
-    Direct stores retain the D-ring charge. The shared DEFAULT sizing helper
-    follows the same with-source convention as the device/descriptor resolver.
+    Normal callers retain the D-ring charge; passing ``c_stages=0`` omits the
+    D ring for direct-store schedules that allocate no C staging buffer
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``). The shared DEFAULT
+    sizing helper follows the same with-source convention as the
+    device/descriptor resolver.
     The model prices one- and two-byte operands (the FP8 persistent pipeline
     and the flat 16-bit launches of an ordered barrier chain run the same
     role-local CtaGroup.ONE schedule).  A staged aux load mode adds one
@@ -665,7 +677,7 @@ def one_cta_pipeline_smem_bytes(
         and bn % 16 == 0
         and 64 < bn < 256
         and bk in (64, 128)
-        and c_stages in (2, 4)
+        and c_stages in (0, 2, 4)
         and acc_stages in (1, 2)
     )
     assert facts.input_dtype_bytes in (1, 2) and facts.output_dtype_bytes in (2, 4)
@@ -687,6 +699,16 @@ def one_cta_pipeline_smem_bytes(
         if aux_load_mode in TCGEN05_AUX_LOAD_MODES_STAGED
         else 0
     )
+    c_bytes = (
+        tcgen05_c_smem_bytes_per_cta(
+            epi_tile_m=c_tile_m,
+            epi_tile_n=c_tile_n,
+            dtype_bytes=facts.output_dtype_bytes,
+            c_stages=c_stages * epi_warp_groups,
+        )
+        if c_stages
+        else 0
+    )
     return (
         tcgen05_ab_smem_bytes_per_cta(
             bm=bm,
@@ -696,12 +718,7 @@ def one_cta_pipeline_smem_bytes(
             ab_stages=ab_stages,
             cluster_m=1,
         )
-        + tcgen05_c_smem_bytes_per_cta(
-            epi_tile_m=c_tile_m,
-            epi_tile_n=c_tile_n,
-            dtype_bytes=facts.output_dtype_bytes,
-            c_stages=c_stages * epi_warp_groups,
-        )
+        + c_bytes
         + aux_ring_bytes
         + tcgen05_bookkeeping_smem_bytes(ab_stages=ab_stages, acc_stages=acc_stages)
     )

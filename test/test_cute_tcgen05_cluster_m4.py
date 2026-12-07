@@ -104,6 +104,31 @@ def test_cluster_m4_unswapped_m_paired_aligned_n_codegen() -> None:
     )
 
 
+def test_cluster_m4_swapped_m_paired_aligned_n_codegen() -> None:
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        a = torch.empty(4096, 4096, dtype=torch.bfloat16)
+        w = torch.empty(2048, 4096, dtype=torch.bfloat16)
+        out = torch.empty(4096, 2048, dtype=torch.bfloat16)
+        bound = plain_mm_into._bind_isolated((a, w.t(), out))
+        code = bound.to_code(
+            _cm4_config(
+                block_sizes=[256, 512, 64], tile_n=224, ab_stages=4, swap_ab=True
+            )
+        )
+    assert "cute.make_layout((4, 1, 1))" in code
+    assert "'use_2cta_instrs': True" in code
+    assert (
+        "PersistentTileSchedulerParams(((2048 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 "
+        "* 2, (4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0, 1), (4, 1, 1), "
+        "raster_along_m=False)" in code
+    )
+    assert (
+        "virtual_pid = tcgen05_role_local_0_work_tile.tile_idx[1] + "
+        "(tcgen05_role_local_0_work_tile.tile_idx[0] >> cutlass.Int32(1)) * "
+        "((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0)" in code
+    )
+
+
 def test_cluster_m4_plain_power_of_two_codegen_and_search_surface_unchanged() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         a = torch.empty(2048, 512, dtype=torch.bfloat16)
@@ -221,6 +246,17 @@ def test_cluster_m4_unswapped_and_swapped_match_torch_mm() -> None:
     )
     fn1(w1, a1.t(), o1.t())
     torch.testing.assert_close(o1, torch.mm(a1, w1.t()), rtol=1e-2, atol=1e-2)
+
+    # 2) Swapped 3000x2048x1024 M-paired 512x224 4x1 (row-major out; SM-agnostic)
+    a2 = torch.randn(3000, 1024, dtype=torch.bfloat16, device=DEVICE) * 0.05
+    w2 = torch.randn(2048, 1024, dtype=torch.bfloat16, device=DEVICE) * 0.05
+    o2 = torch.empty(3000, 2048, dtype=torch.bfloat16, device=DEVICE)
+    b2 = plain_mm_into._bind_isolated((a2, w2.t(), o2))
+    fn2 = b2.compile_config(
+        _cm4_config(block_sizes=[256, 512, 64], tile_n=224, ab_stages=4, swap_ab=True)
+    )
+    fn2(a2, w2.t(), o2)
+    torch.testing.assert_close(o2, torch.mm(a2, w2.t()), rtol=1e-2, atol=1e-2)
 
     # 3) Multi-wave plain power-of-two 2048x2048x512 256x128 4x1 (64 clusters)
     a3 = torch.randn(2048, 512, dtype=torch.bfloat16, device=DEVICE) * 0.05

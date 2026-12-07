@@ -26,8 +26,10 @@ from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import DenseAlignedNPlan
 from ..dense_aligned_n import batched_aligned_n_default_tile
@@ -39,9 +41,11 @@ from ..dense_aligned_n import dense_aligned_n_defaults
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import dense_aligned_n_plan
 from ..dense_aligned_n import dense_aligned_n_sixteen_bit
+from ..dense_aligned_n import one_cta_aligned_n_config
 from ..dense_aligned_n import one_cta_aligned_n_defaults
 from ..dense_aligned_n import one_cta_aligned_n_widths
 from ..dense_aligned_n import pair_tile_wave_cost
+from ..dense_aligned_n import transposed_pair_tile_orientation
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
 from ..grouped_row_union import PAIRED_CLC_SCHEDULE
@@ -78,6 +82,7 @@ from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -100,12 +105,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from ....autotuner.config_fragment import BlockSizeFragment
     from ....runtime.config import PidTypeLiteral
     from ...compile_environment import CompileEnvironment
+    from ...device_ir import GraphInfo
     from ..dense_gemm import DenseGemmFacts
     from ..grouped_prefix_adaptive_n import GroupedPrefixAdaptiveNProfile
+    from ..tcgen05_schedule_facts import NativeGemm
 
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
@@ -971,29 +979,84 @@ def _dense_aligned_n_plan(
         return None
     view = _matmul_config_view(state, config)
     bounds = _dense_aligned_n_bounds(state)
-    facts = state.dense_gemm_facts
+    swapped = config.get(SWAP_AB_KEY) is True
+    facts = state.swapped_dense_gemm_facts if swapped else state.dense_gemm_facts
+    expected_block_ids = (
+        None
+        if state.matmul_block_ids is None
+        else (
+            (
+                state.matmul_block_ids[1],
+                state.matmul_block_ids[0],
+                state.matmul_block_ids[2],
+            )
+            if swapped
+            else state.matmul_block_ids
+        )
+    )
+    expected_shape = (
+        None
+        if state.matmul_compile_time_static_extents is None
+        else (
+            (
+                state.matmul_compile_time_static_extents[1],
+                state.matmul_compile_time_static_extents[0],
+                state.matmul_compile_time_static_extents[2],
+            )
+            if swapped
+            else state.matmul_compile_time_static_extents
+        )
+    )
     if (
         view is None
         or bounds is None
         or facts is None
-        or facts.block_ids != state.matmul_block_ids
-        or facts.shape != state.matmul_compile_time_static_extents
+        or facts.block_ids != expected_block_ids
+        or facts.shape != expected_shape
         or facts.input_dtype != state.matmul_input_dtype
         or config.get("pid_type") not in state.allowed_pid_types
+        or (
+            swapped
+            and (
+                config.get("tcgen05_cluster_n", 1) != 1
+                or one_cta_aligned_n_config(config)
+            )
+        )
     ):
         return None
     blocks, mi, ni, ki = view
-    rowvec_facts = state.rowvec_aux_facts
+    if swapped:
+        mi, ni = ni, mi
+        bounds = (bounds[1], bounds[0], bounds[2])
+        m_paired = _swapped_dense_aligned_n_m_paired(state)
+    else:
+        m_paired = _dense_aligned_n_m_pair_envelope(state)
+    if config.get(TILE_N_KEY, 0) in N_PAIRED_ALIGNED_N_CHOICES:
+        # Explicit N-paired aligned-N configs (carrier 512) validate against
+        # the physical dimension's unpinned extent even when the autotuner did
+        # not widen the N search cap from 256 to 512; user-registered bounds
+        # and structural pins still bind.
+        n_block = state.config_spec.block_sizes.block_id_lookup(facts.block_ids[1])
+        pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+        if (
+            n_block.registered_bounds is None
+            and n_block.structural_pin is None
+            and n_block.bounded_by_block_id is None
+            and n_block.dim_max_size >= pair_bn
+            and bounds[1][1] < pair_bn
+        ):
+            bounds = (bounds[0], (bounds[1][0], pair_bn), bounds[2])
+    rowvec_facts = None if swapped else state.rowvec_aux_facts
     return dense_aligned_n_plan(
-        state.dense_gemm_facts,
+        facts,
         config,
         cast("tuple[int, int, int]", (blocks[mi], blocks[ni], blocks[ki])),
         bounds=bounds,
         sm_pairs=_sm_pairs(state),
-        m_paired=_dense_aligned_n_m_pair_envelope(state),
+        m_paired=m_paired,
         sm_count=state.device_sm_count,
-        batched_partial_tiles=state.flat_edge_tma,
-        smem_facts=state.pipeline_smem_facts,
+        batched_partial_tiles=False if swapped else state.flat_edge_tma,
+        smem_facts=None if swapped else state.pipeline_smem_facts,
         row_stage_itemsizes=(
             ()
             if rowvec_facts is None
@@ -1004,7 +1067,7 @@ def _dense_aligned_n_plan(
             if rowvec_facts is None
             else sum(row.promoted for row in rowvec_facts.rows)
         ),
-        partial_output_row_slots=partial_output_row_slots,
+        partial_output_row_slots=0 if swapped else partial_output_row_slots,
     )
 
 
@@ -1027,6 +1090,10 @@ def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
 TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM = 7
 TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN = 8
 TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH = 192
+# Minimum aligned width for 1-wave swapped M-paired grids with an even 512-row
+# M' tile count (eligible for 4x1 B-multicast + hybrid (128,32)+(128,16),
+# e.g. 512x144 on 1000x5120x2880 -> 10x7 = 70 pairs = 35 4x1 clusters).
+TCGEN05_SWAPPED_M_PAIR_4X1_ONE_WAVE_MIN_WIDTH = 144
 
 
 def m_pair_grid_outnumbers_pairs(state: CuteTcgen05Config, m: int, n: int) -> bool:
@@ -1036,34 +1103,32 @@ def m_pair_grid_outnumbers_pairs(state: CuteTcgen05Config, m: int, n: int) -> bo
     return tiles > _sm_pairs(state)
 
 
-def m_pair_aligned_n_one_wave_valid(state: CuteTcgen05Config, m: int, n: int) -> bool:
-    """Whether a one-wave M-paired (block_m=512) aligned-N tile fits an N-edge
-    ``m x n`` grid with high SM fill and low padding: ``m`` is divisible by
-    512, ``n`` is not divisible by 256, 512x256 fits within one wave, and some
-    aligned width in ``[192, 256)`` runs within one wave filling at least 7/8
-    of ``_sm_pairs`` with at most ``TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION``
-    (1/16) padded N columns.
-
-    bf16 4096x2112x7168 on GB300 (76 SM pairs): 512x256 pads 192 of 2304
-    columns (8.3%) across 72 pairs, while 512x240 runs the same 72 pairs
-    (94.7% of one wave) with 48 padded columns (2.2%) and fits ab_stages=4
-    (cold autotune: 65.77 burst / 76.86 sustained us vs cuBLASLt 68.09 / 79.24;
-    same-process A/B: 66.07 / 77.10 vs cuBLASLt 68.28 / 78.79)."""
+def _m_pair_aligned_n_one_wave_fits(
+    state: CuteTcgen05Config,
+    m: int,
+    n: int,
+    *,
+    require_n_edge: bool,
+    min_width: int = TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH,
+) -> bool:
+    """Shared one-wave M-paired aligned-N fit check: ``m`` is divisible by 512,
+    512x256 fits within one wave of ``_sm_pairs``, and some aligned width in
+    ``[min_width, 256)`` runs within one wave filling at least 7/8 of
+    ``_sm_pairs`` with at most ``TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION``
+    (1/16) padded N columns."""
     from . import repair
 
     pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
     sm_pairs = _sm_pairs(state)
-    if m % pair_bm != 0 or n <= 0 or n % TCGEN05_TWO_CTA_BLOCK_N == 0:
+    if m % pair_bm != 0 or n <= 0:
+        return False
+    if require_n_edge and n % TCGEN05_TWO_CTA_BLOCK_N == 0:
         return False
     m_tiles = m // pair_bm
     if m_tiles * -(-n // TCGEN05_TWO_CTA_BLOCK_N) > sm_pairs:
         return False
     for width in ALIGNED_N_CHOICES:
-        if (
-            width < TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH
-            or width >= TCGEN05_TWO_CTA_BLOCK_N
-            or width > n
-        ):
+        if width < min_width or width >= TCGEN05_TWO_CTA_BLOCK_N or width > n:
             continue
         n_tiles = -(-n // width)
         tiles = m_tiles * n_tiles
@@ -1076,6 +1141,18 @@ def m_pair_aligned_n_one_wave_valid(state: CuteTcgen05Config, m: int, n: int) ->
         ):
             return True
     return False
+
+
+def m_pair_aligned_n_one_wave_valid(state: CuteTcgen05Config, m: int, n: int) -> bool:
+    """Whether a one-wave M-paired (block_m=512) aligned-N tile fits an N-edge
+    ``m x n`` grid with high SM fill and low padding (``require_n_edge=True``).
+
+    bf16 4096x2112x7168 on GB300 (76 SM pairs): 512x256 pads 192 of 2304
+    columns (8.3%) across 72 pairs, while 512x240 runs the same 72 pairs
+    (94.7% of one wave) with 48 padded columns (2.2%) and fits ab_stages=4
+    (cold autotune: 65.77 burst / 76.86 sustained us vs cuBLASLt 68.09 / 79.24;
+    same-process A/B: 66.07 / 77.10 vs cuBLASLt 68.28 / 78.79)."""
+    return _m_pair_aligned_n_one_wave_fits(state, m, n, require_n_edge=True)
 
 
 def _dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
@@ -1700,6 +1777,347 @@ def _dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     )
 
 
+def _swapped_m_paired_one_wave_admissible(
+    m: int, n: int, k: int, *, sm_pairs: int
+) -> bool:
+    """Whether swapping an unbatched 16-bit GEMM unlocks a 1-wave M-paired
+    ``512xN`` 4x1 B-multicast cluster (even 512-row M' tiles, whole K) while
+    the as-written 256x256 grid exceeds one wave and M is not divisible by 512.
+
+    Example: bf16 1000x5120x2880 on GB300 (76 SM pairs) or B200 (74 SM pairs):
+    as-written 256x256 runs 4x20 = 80 pairs (> 1 wave) and M=1000 cannot M-pair
+    without M-edge waste, whereas swapped 512x144 runs 10x7 = 70 pairs (35 4x1
+    clusters, 1 wave, 0% M' waste, 0.8% N' pad).
+    """
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if (
+        sm_pairs <= 0
+        or n < 2 * pair_bm
+        or n % pair_bm != 0
+        or (n // pair_bm) % 2 != 0
+        or m % pair_bm == 0
+        or k % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        or k // DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K <= TCGEN05_PAIR_TILE_FIXED_KBLOCKS
+    ):
+        return False
+    as_written_256 = -(-m // TCGEN05_TWO_CTA_BLOCK_M) * -(-n // TCGEN05_TWO_CTA_BLOCK_N)
+    if as_written_256 <= sm_pairs:
+        return False
+    m_pair_tiles = n // pair_bm
+    return any(
+        m_pair_tiles * -(-m // width) <= sm_pairs
+        for width in ALIGNED_N_CHOICES
+        if width <= m
+    )
+
+
+def register_swapped_dense_gemm_facts(
+    state: CuteTcgen05Config,
+    gemm: NativeGemm | None,
+    graphs: Sequence[GraphInfo],
+) -> None:
+    """Register the optional ``tcgen05_swap_ab=True`` dense-GEMM facts when
+    ``gemm`` is an unbatched plain or single-rowvec-bias rank-2 16-bit GEMM
+    with K-major A and either N-major or K-major B whose transposed orientation
+    beats the as-written pair-tile wave model (or unlocks a 1-wave M-paired
+    ``512xN`` 4x1 cluster).
+
+    Always resets prior state first so repeated fact registration cannot retain
+    stale swapped facts."""
+    from ..cute_mma import _tcgen05_swap_ab_pair_admissible
+    from ..dense_gemm import DenseGemmFacts
+    from ..dense_gemm import is_single_rowvec_bias_epilogue
+
+    state.swap_ab_option_node = None
+    state.swapped_dense_gemm_facts = None
+    state._swapped_dense_aligned_n_widths_cache = None
+    dense = state.dense_gemm_facts
+    if (
+        state.swap_ab
+        or gemm is None
+        or gemm.node is None
+        or not gemm.transposed_output_ring
+        or dense is None
+        or dense.batch is not None
+        or dense.output_column_major
+        or dense.exchange_bytes != 0
+        or bool(dense.row_reduction_partials)
+    ):
+        return
+    is_swapped_colvec_bias = (
+        not dense.plain_epilogue
+        and is_single_rowvec_bias_epilogue(gemm.chain, dense.shape)
+    )
+    if not (dense.plain_epilogue or is_swapped_colvec_bias):
+        return
+    m, n, k = dense.shape
+    bounds = _dense_aligned_n_bounds(state)
+    sm_pairs = _sm_pairs(state)
+    if (
+        bounds is None
+        or not (bounds[1][0] <= TCGEN05_TWO_CTA_BLOCK_M <= bounds[1][1])
+        or not (bounds[0][0] <= TCGEN05_TWO_CTA_BLOCK_N <= bounds[0][1])
+        or not (bounds[2][0] <= DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K <= bounds[2][1])
+        or not _tcgen05_swap_ab_pair_admissible(gemm.candidate, gemm.node, graphs)
+        or not (
+            transposed_pair_tile_orientation(
+                m, n, k, sm_pairs=sm_pairs, b_n_major=not dense.rhs_k_major
+            ).transposes
+            or _swapped_m_paired_one_wave_admissible(m, n, k, sm_pairs=sm_pairs)
+        )
+    ):
+        return
+    m_id, n_id, k_id = dense.block_ids
+    state.swap_ab_option_node = gemm.node.name
+    state.swapped_dense_gemm_facts = DenseGemmFacts(
+        (n_id, m_id, k_id),
+        (n, m, k),
+        dense.input_dtype,
+        dense.capacity_bytes,
+        output_dtype=dense.output_dtype,
+        output_column_major=True,
+        plain_epilogue=dense.plain_epilogue,
+        additive_aux=dense.additive_aux,
+        swapped_colvec_bias=is_swapped_colvec_bias,
+        rhs_k_major=True,
+    )
+
+
+def _swapped_dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
+    """Whether ``tcgen05_swap_ab=True`` admits the M-paired tile (swapped
+    ``block_m=512``, mapped onto program N) for
+    ``state.swapped_dense_gemm_facts`` (plain or ``swapped_colvec_bias``):
+    two-CTA cluster search is active and not one-wave-only, swapped M is
+    divisible by 512, and either swapped 512x256 outnumbers one wave
+    (``m_pair_grid_outnumbers_pairs``) or an aligned width fits one wave via
+    ``_m_pair_aligned_n_one_wave_fits(..., require_n_edge=False)`` (down to
+    ``TCGEN05_SWAPPED_M_PAIR_4X1_ONE_WAVE_MIN_WIDTH`` (144) when the 512-row
+    M' tile count is even so 4x1 B-multicast + hybrid 32+16 applies, else
+    ``TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH`` (192))."""
+    dense = state.swapped_dense_gemm_facts
+    constraints = state.cluster_m2_search_constraints
+    if (
+        dense is None
+        or (state.aux_kernel_detected and not dense.swapped_colvec_bias)
+        or dense.batch is not None
+        or constraints is None
+        or constraints.one_wave_only
+    ):
+        return False
+    m, n, _k = dense.shape
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if m % pair_bm != 0 or n <= 0:
+        return False
+    min_width = (
+        TCGEN05_SWAPPED_M_PAIR_4X1_ONE_WAVE_MIN_WIDTH
+        if (m // pair_bm) % 2 == 0
+        else TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH
+    )
+    return m_pair_grid_outnumbers_pairs(state, m, n) or _m_pair_aligned_n_one_wave_fits(
+        state, m, n, require_n_edge=False, min_width=min_width
+    )
+
+
+def _swapped_dense_aligned_n_block_ms(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """Pair Ms admitted for ``tcgen05_swap_ab=True`` inside the swapped M
+    bounds (program N bounds, including 512-row M-paired tiles when
+    ``_swapped_dense_aligned_n_m_paired`` holds), default 256 first."""
+    dense = state.swapped_dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if dense is None or bounds is None:
+        return ()
+    low, high = bounds[1]
+    return tuple(
+        bm
+        for bm in dense_aligned_n_block_ms(
+            dense.input_dtype,
+            n=dense.shape[1],
+            output_column_major=dense.output_column_major,
+            plain_epilogue=dense.plain_epilogue,
+            m_paired=_swapped_dense_aligned_n_m_paired(state),
+            swapped_colvec_bias=dense.swapped_colvec_bias,
+        )
+        if low <= bm <= high
+    )
+
+
+def _swapped_dense_aligned_n_proved_plans(
+    state: CuteTcgen05Config,
+    width: int,
+    *,
+    block_m: int = TCGEN05_TWO_CTA_BLOCK_M,
+) -> Iterator[tuple[dict[str, Any], DenseAlignedNPlan]]:
+    """Proved ``tcgen05_swap_ab=True`` aligned-N pair plans for one physical
+    width on ``state.swapped_dense_gemm_facts``."""
+    dense = state.swapped_dense_gemm_facts
+    pid = _preferred_persistent_pid_type(state)
+    if (
+        not state.search_enabled
+        or dense is None
+        or pid is None
+        or not _tcgen05_mma_impl_allowed()
+        or (
+            dense.shape[0] % block_m
+            and dense.shape[2] % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        )
+    ):
+        return
+    # Swapped block_sizes: program M (= MMA N) carries carrier_n(width),
+    # program N (= MMA M) carries block_m.
+    values: dict[str, Any] = {
+        **_dense_aligned_n_surface(state, acc_stages=2),
+        SWAP_AB_KEY: True,
+        TILE_N_KEY: width,
+        "block_sizes": _matmul_seed_block_sizes(
+            state,
+            bm=carrier_n(width),
+            bn=block_m,
+            bk=DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+        ),
+        "pid_type": pid,
+        "tcgen05_c_stages": 2,
+    }
+    plan = _dense_aligned_n_plan(state, values)
+    if plan is not None:
+        yield values, plan
+
+
+def _swapped_dense_aligned_n_ranked_widths(
+    state: CuteTcgen05Config, block_m: int
+) -> list[tuple[float, int]]:
+    """Ranked ``(wave_cost, width)`` of swapped aligned-N widths (whole or
+    clipped) beating the swapped power-of-two pair references."""
+    dense = state.swapped_dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if dense is None or bounds is None:
+        return []
+    m, n, k = dense.shape
+    low, high = bounds[0]
+    references = [w for w in (64, 128, TCGEN05_TWO_CTA_BLOCK_N) if low <= w <= high]
+    candidates = [
+        width
+        for width in ALIGNED_N_CHOICES
+        if next(
+            _swapped_dense_aligned_n_proved_plans(state, width, block_m=block_m), None
+        )
+        is not None
+    ]
+    if not references or not candidates:
+        return []
+
+    def cost(width: int) -> float:
+        return pair_tile_wave_cost(
+            m, n, k, width=width, block_m=block_m, sm_pairs=_sm_pairs(state)
+        )
+
+    whole_refs = [width for width in candidates if n % width == 0]
+    ref_cost = min(map(cost, (*references, *whole_refs)))
+    limit = (1.0 - TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN) * ref_cost
+    picked = [
+        (cost(width), width)
+        for width in candidates
+        if n % width == 0 or cost(width) <= limit
+    ]
+    return sorted(picked, key=lambda item: (item[0], -item[1]))
+
+
+def _swapped_dense_aligned_n_n_paired_one_wave_widths(
+    state: CuteTcgen05Config,
+) -> tuple[int, ...]:
+    """One-wave N-paired aligned-N widths (``N_PAIRED_ALIGNED_N_CHOICES``,
+    e.g. ``352 = 2 x 176``) on ``state.swapped_dense_gemm_facts``: plain
+    16-bit K-major-B swapped GEMMs whose whole 256-row M' tiles exceed one
+    wave at ``256x256`` but fit within one wave at ``256 x width`` filling at
+    least 7/8 of ``_sm_pairs`` with at most 1/16 N'-padding and both subtiles
+    starting inside N' (``N' % width == 0 or N' % width > width // 2``).
+
+    On GB300 bf16 ``1000x6144x4096`` (swapped ``6144x1000x4096``, 76 SM
+    pairs): ``256x256`` takes 96 pairs (> 1 wave), while N-paired ``256x352``
+    (``2x176``, ``ab=5``) runs 24x3 = 72 pairs (94.7% of 1 wave, 5.3% pad)
+    reading the 50 MB weight matrix 3x instead of 4x."""
+    from . import repair
+
+    dense = state.swapped_dense_gemm_facts
+    sm_pairs = _sm_pairs(state)
+    if (
+        dense is None
+        or not dense.plain_epilogue
+        or not dense.rhs_k_major
+        or dense.batch is not None
+        or not dense_aligned_n_sixteen_bit(dense.input_dtype)
+        or sm_pairs <= 0
+    ):
+        return ()
+    m, n, k = dense.shape
+    if (
+        m % TCGEN05_TWO_CTA_BLOCK_M != 0
+        or k % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        or n <= 0
+        or n % TCGEN05_TWO_CTA_BLOCK_N == 0
+    ):
+        return ()
+    m_tiles = m // TCGEN05_TWO_CTA_BLOCK_M
+    if m_tiles * -(-n // TCGEN05_TWO_CTA_BLOCK_N) <= sm_pairs:
+        return ()
+    candidates: list[tuple[float, int]] = []
+    for width in N_PAIRED_ALIGNED_N_CHOICES:
+        sub_w = width // 2
+        if n <= sub_w or (n % width != 0 and n % width <= sub_w):
+            continue
+        n_tiles = -(-n // width)
+        tiles = m_tiles * n_tiles
+        padded = n_tiles * width
+        if (
+            tiles <= sm_pairs
+            and tiles * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN
+            >= sm_pairs * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM
+            and padded - n <= padded * repair.TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION
+        ):
+            candidates.append(((padded - n) / padded, width))
+    candidates.sort()
+    return tuple(width for _pad, width in candidates)
+
+
+def _swapped_dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """Aligned physical widths admitted for ``tcgen05_swap_ab=True``, cached
+    on the facts, bounds, and device properties."""
+    dense = state.swapped_dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if dense is None or bounds is None:
+        return ()
+    key = (
+        dense,
+        state.device_sm_count,
+        bounds,
+        tuple(state.allowed_pid_types),
+        state.search_enabled,
+        _tcgen05_mma_impl_allowed(),
+    )
+    cached = state._swapped_dense_aligned_n_widths_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    widths: list[int] = []
+    for block_m in _swapped_dense_aligned_n_block_ms(state):
+        for _cost, width in _swapped_dense_aligned_n_ranked_widths(state, block_m):
+            if width not in widths:
+                widths.append(width)
+    for width in _swapped_dense_aligned_n_n_paired_one_wave_widths(state):
+        if (
+            next(
+                _swapped_dense_aligned_n_proved_plans(
+                    state, width, block_m=TCGEN05_TWO_CTA_BLOCK_M
+                ),
+                None,
+            )
+            is not None
+            and width not in widths
+        ):
+            widths.append(width)
+    result = tuple(widths)
+    state._swapped_dense_aligned_n_widths_cache = (key, result)
+    return result
+
+
 def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) -> Config:
     if config.get(TILE_N_KEY, 0) == 0:
         return config
@@ -1707,6 +2125,9 @@ def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) ->
     if plan is None:
         raise InvalidConfig("physical N projection lacks its typed dense plan")
     indices = _matmul_block_indices(state)
+    if indices is not None and config.get(SWAP_AB_KEY) is True:
+        mi, ni, ki = indices
+        indices = (ni, mi, ki)
     assert indices is not None
     blocks = list(config.block_sizes)
     for index, value in zip(indices, plan.physical_tile, strict=True):

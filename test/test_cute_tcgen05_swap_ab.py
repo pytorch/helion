@@ -12,14 +12,18 @@ the plain lowering unchanged.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 import helion
 from helion._compiler.cute import cute_mma
+from helion._compiler.cute.tcgen05 import search_plan
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_mm_into
 import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -493,3 +497,311 @@ def test_swapped_gemm_direct_store_uses_transposed_static_extents() -> None:
     assert "CopyR2GOp" in code
     # Full-tile direct store emits no per-element bounds predicate loop.
     assert "tcgen05_edge_" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_kn_fp32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(1)
+    y = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        y[tile_m, tile_n] = acc
+    return y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_kn_k16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(1)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    bk = hl.register_block_size(16, 16)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=bk):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        y[tile_m, tile_n] = acc.to(x.dtype)
+    return y
+
+
+def test_tcgen05_swap_ab_knob_for_n_major_b_aligned_n() -> None:
+    # A plain pair-tiled 16-bit GEMM with K-major A and N-major B ([K, N]
+    # row-major) whose transposed wave model beats the as-written one offers
+    # the per-config ``tcgen05_swap_ab=True`` aligned-N orientation while
+    # keeping plain seeds (including cluster_n=2) intact. Swapping turns B'
+    # K-major (128B atoms) and A' M-major (128-row CTA slabs = 128B atoms),
+    # unlocking 256x224 and 256x144 plus the l2=[4] twin for tall swapped N.
+    with gb300_target(), forbid_cuda_work():
+        for m, n, k, expected_w in (
+            (8192, 3072, 1024, 224),
+            (8008, 2560, 4096, 224),
+            (2048, 2560, 2560, 144),
+        ):
+            x = torch.empty(m, k, dtype=torch.bfloat16)
+            w = torch.empty(k, n, dtype=torch.bfloat16)
+            bound = mm_kn._bind_isolated((x, w))
+            state = bound.config_spec.tcgen05
+            assert not state.swap_ab
+            assert state.swap_ab_option_node is not None
+            swapped = state.swapped_dense_gemm_facts
+            assert swapped is not None
+            assert swapped.shape == (n, m, k)
+            assert swapped.rhs_k_major and swapped.output_column_major
+            seeds = bound.config_spec.compiler_seed_configs
+            # Plain 2x2 multicast seeds stay intact alongside swapped seeds.
+            assert any(s.config.get("tcgen05_cluster_n") == 2 for s in seeds)
+            sw_seeds = [
+                s
+                for s in seeds
+                if s.config.get("tcgen05_swap_ab") is True
+                and s.config.get("tcgen05_tile_n") == expected_w
+            ]
+            assert sw_seeds
+            for seed in sw_seeds:
+                bound.config_spec.normalize(dict(seed.config), _fix_invalid=False)
+            l2s = {tuple(s.config.get("l2_groupings") or ()) for s in sw_seeds}
+            assert (1,) in l2s and (4,) in l2s
+            code = bound.to_code(sw_seeds[0])
+            assert (
+                "OperandMajorMode.MN, cute.nvgpu.OperandMajorMode.K, "
+                f"cutlass.Float32, cute.nvgpu.tcgen05.CtaGroup.TWO, (256, {expected_w})"
+            ) in code
+            assert "'d_column_major': True, 'd_transposed': True" in code
+            assert "'lhs_tma_order': (1, 0)" in code
+            assert "'rhs_tma_order': (0, 1)" in code
+
+        # Explicit refusal & search repair for tcgen05_swap_ab knob:
+        b2048 = mm_kn._bind_isolated(
+            (
+                torch.empty(2048, 2560, dtype=torch.bfloat16),
+                torch.empty(2560, 2560, dtype=torch.bfloat16),
+            )
+        )
+        sw_seed = next(
+            s
+            for s in b2048.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_swap_ab") is True
+        )
+        # tcgen05_swap_ab=True without tcgen05_tile_n is refused strictly, repaired off.
+        no_tile = dict(sw_seed.config) | {"tcgen05_tile_n": 0}
+        with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_swap_ab=True"):
+            b2048.config_spec.normalize(dict(no_tile), _fix_invalid=False)
+        b2048.config_spec.normalize(no_tile, _fix_invalid=True)
+        assert no_tile["tcgen05_swap_ab"] is False
+        # tcgen05_swap_ab=True with cluster_n=2 is refused strictly, repaired to 1.
+        cn2 = dict(sw_seed.config) | {"tcgen05_cluster_n": 2}
+        with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_cluster_n=1"):
+            b2048.config_spec.normalize(dict(cn2), _fix_invalid=False)
+        b2048.config_spec.normalize(cn2, _fix_invalid=True)
+        assert cn2["tcgen05_cluster_n"] == 1
+        b2048.config_spec.normalize(dict(cn2), _fix_invalid=False)
+        # An odd-16 width (144) sampled with swap_ab=False flips to swap_ab=True
+        # and reaches a fixed point of strict normalization.
+        flipped = dict(sw_seed.config) | {"tcgen05_swap_ab": False}
+        b2048.config_spec.normalize(flipped, _fix_invalid=True)
+        assert flipped["tcgen05_swap_ab"] is True
+        assert flipped["tcgen05_tile_n"] == 144
+        b2048.config_spec.normalize(dict(flipped), _fix_invalid=False)
+        # 128-row swapped pair (block_sizes=[256, 128, 64], tcgen05_tile_n=224)
+        # renders cleanly on a 128-row CTA pair.
+        b_sa62 = mm_kn._bind_isolated(
+            (
+                torch.empty(8192, 1024, dtype=torch.bfloat16),
+                torch.empty(1024, 3072, dtype=torch.bfloat16),
+            )
+        )
+        sw128 = helion.Config(
+            block_sizes=[256, 128, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cta_group="two",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_swap_ab=True,
+            tcgen05_tile_n=224,
+            tcgen05_ab_stages=9,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+        )
+        code128 = b_sa62.to_code(sw128)
+        assert "CtaGroup.TWO, (128, 224)" in code128
+        assert "'d_column_major': True, 'd_transposed': True" in code128
+        # On 148-SM B200 (74 SM pairs), 2048x2560x1024 swapped picks 160
+        # (130 tiles = 2 waves vs 144's 150 tiles = 3 waves), while explicit
+        # 144 still renders cleanly.
+        with patch.object(search_plan, "_cuda_num_sms_or_zero", return_value=148):
+            b148 = mm_kn._bind_isolated(
+                (
+                    torch.empty(2048, 1024, dtype=torch.bfloat16),
+                    torch.empty(1024, 2560, dtype=torch.bfloat16),
+                )
+            )
+            sw148_widths = {
+                s.config["tcgen05_tile_n"]
+                for s in b148.config_spec.compiler_seed_configs
+                if s.config.get("tcgen05_swap_ab") is True
+            }
+            assert sw148_widths == {160}
+            explicit144 = helion.Config(
+                block_sizes=[256, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cta_group="two",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_swap_ab=True,
+                tcgen05_tile_n=144,
+                tcgen05_ab_stages=8,
+                tcgen05_c_stages=2,
+                tcgen05_acc_stages=2,
+            )
+            assert "CtaGroup.TWO, (256, 144)" in b148.to_code(explicit144)
+
+
+def test_tcgen05_swap_ab_knob_refusals() -> None:
+    # M-major A (swapped B would stay N-major), K-major B where as-written wins
+    # (8192x3072x1024), N-major B shapes where the
+    # wave model prefers as-written (8192x2304x768), unaligned output stride,
+    # FP32 outputs, and kernels with K pinned below 64 do not offer
+    # tcgen05_swap_ab and refuse explicit tcgen05_swap_ab=True.
+    with gb300_target(), forbid_cuda_work():
+        for kern, args in (
+            (
+                mm_kn,
+                (
+                    torch.empty(1024, 8192, dtype=torch.bfloat16).t(),
+                    torch.empty(1024, 3072, dtype=torch.bfloat16),
+                ),
+            ),
+            (
+                mm_kn,
+                (
+                    torch.empty(8192, 1024, dtype=torch.bfloat16),
+                    torch.empty(3072, 1024, dtype=torch.bfloat16).t(),
+                ),
+            ),
+            (
+                mm_kn,
+                (
+                    torch.empty(8192, 768, dtype=torch.bfloat16),
+                    torch.empty(768, 2304, dtype=torch.bfloat16),
+                ),
+            ),
+            (
+                plain_mm_into,
+                (
+                    torch.empty(8192, 1024, dtype=torch.bfloat16),
+                    torch.empty(1024, 3072, dtype=torch.bfloat16),
+                    torch.empty(8192, 3074, dtype=torch.bfloat16)[:, :3072],
+                ),
+            ),
+            (
+                mm_kn_fp32,
+                (
+                    torch.empty(8192, 1024, dtype=torch.bfloat16),
+                    torch.empty(1024, 3072, dtype=torch.bfloat16),
+                ),
+            ),
+            (
+                mm_kn_k16,
+                (
+                    torch.empty(8192, 1024, dtype=torch.bfloat16),
+                    torch.empty(1024, 3072, dtype=torch.bfloat16),
+                ),
+            ),
+        ):
+            bound = kern._bind_isolated(args)
+            assert bound.config_spec.tcgen05.swapped_dense_gemm_facts is None
+            bad = dict(bound.config_spec.default_config().config) | {
+                "tcgen05_swap_ab": True,
+                "tcgen05_tile_n": 224,
+            }
+            with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_swap_ab=True"):
+                bound.config_spec.normalize(bad, _fix_invalid=False)
+
+
+def test_tcgen05_swap_ab_k_major_b_and_idle_sm_runner_up() -> None:
+    # Tall K-major B GEMMs where transposed tiling beats as-written
+    # (4096x2048x4096 -> swapped 2048x4096) register swapped_dense_gemm_facts
+    # and seed both the top width (224, filling 152/152 pairs = 2.00 waves) and
+    # the same-wave runner-up that leaves >= 4 pairs idle for PDL warm-up
+    # (240, 144 pairs = 1.89 waves, 16 idle SMs), each with l2=[1] and [4].
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(4096, 4096, dtype=torch.bfloat16)
+        b = torch.empty(2048, 4096, dtype=torch.bfloat16).t()
+        out = torch.empty(4096, 2048, dtype=torch.bfloat16)
+        bound = plain_mm_into._bind_isolated((a, b, out))
+        assert bound.config_spec.tcgen05.swapped_dense_gemm_facts is not None
+        sw_seeds = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_swap_ab") is True
+        ]
+        widths = {
+            (s.config.get("tcgen05_tile_n"), tuple(s.config.get("l2_groupings") or ()))
+            for s in sw_seeds
+        }
+        assert (224, (1,)) in widths
+        assert (224, (4,)) in widths
+        assert (240, (1,)) in widths
+        assert (240, (4,)) in widths
+        mp_seeds = [s for s in sw_seeds if s.config["block_sizes"][1] == 512]
+        assert len(mp_seeds) == 2
+        assert {s.config.get("tcgen05_cluster_m") for s in mp_seeds} == {2, 4}
+        assert all(s.config.get("tcgen05_tile_n") == 224 for s in mp_seeds)
+        assert all(s.config.get("tcgen05_ab_stages") == 4 for s in mp_seeds)
+        mp_code = bound.to_code(mp_seeds[0])
+        assert "tcgen05_msub_tiled_mma" in mp_code
+        assert "CtaGroup.TWO, (256, 224)" in mp_code
+        assert "'d_transposed': True" in mp_code
+        # Non-swapped search samples demote block_n=512 back to 256; strict
+        # validation accepts explicit 256x512 N-paired tiles and refuses
+        # non-swapped block_n=512 outside the N-paired envelope (e.g. 512x512).
+        bad_non_sw = dict(bound.config_spec.default_config().config) | {
+            "block_sizes": [256, 512, 64],
+            "tcgen05_swap_ab": False,
+        }
+        repaired = dict(bad_non_sw)
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["block_sizes"][1] <= 256
+        bad_non_sw_512m = dict(bad_non_sw) | {"block_sizes": [512, 512, 64]}
+        with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_swap_ab=True"):
+            bound.config_spec.normalize(bad_non_sw_512m, _fix_invalid=False)
+        # Swapped M-paired demotes tcgen05_warp_spec_ab_load_warps > 1 back to 1.
+        mp_load2 = dict(mp_seeds[0].config) | {"tcgen05_warp_spec_ab_load_warps": 2}
+        bound.config_spec.normalize(mp_load2, _fix_invalid=True)
+        assert mp_load2["tcgen05_warp_spec_ab_load_warps"] == 1
+        code = bound.to_code(sw_seeds[0])
+        assert "tma_atom_a" in code
+        assert "'d_transposed': True" in code
+
+        # Already-wide K-major B (2048x4096x4096) stays as-written.
+        a_w = torch.empty(2048, 4096, dtype=torch.bfloat16)
+        b_w = torch.empty(4096, 4096, dtype=torch.bfloat16).t()
+        out_w = torch.empty(2048, 4096, dtype=torch.bfloat16)
+        bound_w = plain_mm_into._bind_isolated((a_w, b_w, out_w))
+        assert bound_w.config_spec.tcgen05.swapped_dense_gemm_facts is None
+
+        # Small-grid tall GEMMs where cluster_m=2 search is off (1024x512 on
+        # 152 SMs) must NOT widen block_n to 512.
+        a_sm = torch.empty(1024, 4096, dtype=torch.bfloat16)
+        b_sm = torch.empty(512, 4096, dtype=torch.bfloat16).t()
+        out_sm = torch.empty(1024, 512, dtype=torch.bfloat16)
+        bound_sm = plain_mm_into._bind_isolated((a_sm, b_sm, out_sm))
+        assert bound_sm.config_spec.tcgen05.cluster_m2_search_constraints is None
+        n_frag = bound_sm.config_spec.block_sizes[1]._fragment(bound_sm.config_spec)
+        assert n_frag.high <= 256
+
+
+def test_non_swapped_tall_gemm_keeps_n_search_ceiling_at_256() -> None:
+    # A tall 16-bit GEMM with N % 512 == 0 whose K-major B is rejected for
+    # swapped dense facts must not widen program N's search ceiling past 256.
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(8192, 1024, dtype=torch.bfloat16)
+        w = torch.empty(3072, 1024, dtype=torch.bfloat16)
+        out = torch.empty(8192, 3072, dtype=torch.bfloat16)
+        bound = plain_mm_into._bind_isolated((a, w.t(), out))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.swapped_dense_gemm_facts is None
+        n_block = bound.config_spec.block_sizes[1]
+        assert n_block.max_size == 256

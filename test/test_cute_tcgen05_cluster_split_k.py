@@ -28,6 +28,7 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
+from helion._testing.cute_dense_tcgen05 import plain_mm_into_output
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -144,7 +145,7 @@ def test_the_pairs_exchange_half_their_partials() -> None:
     order = [
         code.index(
             "cute.arch.mbarrier_arrive_and_expect_tx(tcgen05_split_k_recv_bar, "
-            "1 * skc_frag * 128 * 4)"
+            "1 * 1 * skc_frag * 128 * 4)"
         ),
         code.index(
             "tcgen05_acc_pipeline.consumer_wait(tcgen05_acc_consumer_state)",
@@ -157,9 +158,10 @@ def test_the_pairs_exchange_half_their_partials() -> None:
         code.index("tcgen05_bSG_gD[None, skc_mine + cutlass.Int32(0)]"),
     ]
     assert order == sorted(order)
+    # the partner pair's CTA holding the same rows: rank m + 2 * lane
     assert (
-        "skc_peer = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) ^ cutlass.Int32(2)"
-        in code
+        "skc_peer = (cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+        " & cutlass.Int32(1)) + cutlass.Int32(2) * skc_q" in code
     )
     assert (
         "import helion._compiler.cute._split_k_cluster_runtime as _helion_skc" in code
@@ -311,7 +313,13 @@ def _split_seeds(
         with bound.env:
             gen = ConfigGeneration(bound.config_spec)
             seeds = [dict(config.config) for _, config in gen.seed_flat_config_pairs()]
-    return [s for s in seeds if tcgen05_cluster_split_k(s) == 2]
+    # (the 4-CTA cluster's pairs: the one-CTA ``(1, S, 1)`` cluster seeds
+    # are ``test_cute_tcgen05_one_cta_cluster_split_k``'s)
+    return [
+        s
+        for s in seeds
+        if tcgen05_cluster_split_k(s) == 2 and s.get("tcgen05_cluster_m") == 2
+    ]
 
 
 def test_the_one_wave_seeds_split_a_deep_k() -> None:
@@ -370,7 +378,7 @@ def test_an_epilogue_over_the_accumulator_runs_on_the_sum() -> None:
         bound = _relu_mm_into._bind_isolated(_cr_args(1024, 512, 4096))
         code = bound.to_code(helion.Config(**seed))
     wait = code.index("cute.arch.mbarrier_wait(tcgen05_split_k_recv_bar, 0)")
-    add = code.index("+ skc_recv_view[0, skc_j, tcgen05_epi_tidx, skc_e]", wait)
+    add = code.index("+ skc_recv_view[0, 0, skc_j, tcgen05_epi_tidx, skc_e]", wait)
     assert "cute.where" in code[add:] or "max(" in code[add:]
     # An auxiliary tensor (a bias row) has per-subtile loads the exchange
     # has no place for: no seed, and the config layer refuses the split.
@@ -396,17 +404,6 @@ def test_the_grid_cap_is_inert_on_the_split() -> None:
             bound.to_code(_config(tcgen05_persistent_grid_cap="resident_clusters"))
 
 
-# torch's default reduced-precision flags (True, True), through helion.inductor:
-# the exchange may carry 16-bit partials (``tcgen05_split_k_exchange``).
-_plain_mm_into_output = helion.kernel(
-    plain_mm_into.fn,
-    backend="cute",
-    static_shapes=True,
-    autotune_effort="none",
-    split_k_reduction="output",
-)
-
-
 def _args(m: int, n: int, k: int, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
     # (``Tensor.to`` keeps the CR strides)
     return tuple(t.to(dtype) for t in _cr_args(m, n, k))
@@ -424,7 +421,7 @@ def test_a_16_bit_exchange_sends_half_the_bytes(dtype, pack, element) -> None:
     # rounded to the output dtype in pairs, into an 8 KiB receive buffer of
     # that dtype; the receiver adds them to its own fp32 partials.
     with gb300_target(), forbid_cuda_work():
-        bound = _plain_mm_into_output._bind_isolated(_args(768, 768, 2048, dtype))
+        bound = plain_mm_into_output._bind_isolated(_args(768, 768, 2048, dtype))
         code = bound.to_code(_config(tcgen05_split_k_exchange="output"))
     assert (
         f"tcgen05_split_k_recv = cute.arch.alloc_smem({element}, 4096, alignment=128)"
@@ -433,18 +430,19 @@ def test_a_16_bit_exchange_sends_half_the_bytes(dtype, pack, element) -> None:
     assert "assert cutlass.const_expr(skc_frag % 8 == 0)" in code
     assert (
         "cute.arch.mbarrier_arrive_and_expect_tx(tcgen05_split_k_recv_bar, "
-        "1 * skc_frag * 128 * 2)" in code
+        "1 * 1 * skc_frag * 128 * 2)" in code
     )
     assert (
-        "_helion_skc.st_async_b32x4(skc_remote_recv + ((cutlass.Int32(skc_s) * "
-        "cutlass.Int32(skc_frag // 8) + cutlass.Int32(skc_j)) * cutlass.Int32(128) "
-        "+ tcgen05_epi_tidx) * cutlass.Int32(16), skc_remote_bar, "
+        "_helion_skc.st_async_b32x4(skc_remote_recv + (((skc_slot * "
+        "cutlass.Int32(1) + cutlass.Int32(skc_s)) * cutlass.Int32(skc_frag // 8) "
+        "+ cutlass.Int32(skc_j)) * cutlass.Int32(128) + tcgen05_epi_tidx) * "
+        "cutlass.Int32(16), skc_remote_bar, "
         f"_helion_skc.{pack}(tcgen05_tTR_rAcc[8 * skc_j + 0], "
         "tcgen05_tTR_rAcc[8 * skc_j + 1]), " in code
     )
     assert (
         "tcgen05_tTR_rAcc[8 * skc_j + skc_e] = skc_own[0][8 * skc_j + skc_e] + "
-        "cutlass.Float32(skc_recv_view[0, skc_j, tcgen05_epi_tidx, skc_e])" in code
+        "cutlass.Float32(skc_recv_view[0, 0, skc_j, tcgen05_epi_tidx, skc_e])" in code
     )
     assert "st_async_f32x4" not in code
     # The fp32 exchange of the same kernel is the default.
@@ -462,7 +460,7 @@ def test_a_16_bit_exchange_needs_split_k_reduction_output() -> None:
         accumulator = plain_mm_into._bind_isolated(_cr_args(768, 768, 2048))
         with pytest.raises(helion.exc.InvalidConfig, match="split_k_reduction"):
             accumulator.to_code(_config(tcgen05_split_k_exchange="output"))
-        output = _plain_mm_into_output._bind_isolated(_cr_args(768, 768, 2048))
+        output = plain_mm_into_output._bind_isolated(_cr_args(768, 768, 2048))
         unsplit = _config(tcgen05_split_k_exchange="output", tcgen05_split_k=1)
         with pytest.raises(helion.exc.InvalidConfig, match="applies to"):
             output.to_code(unsplit)
@@ -481,7 +479,7 @@ def test_the_16_bit_exchange_seed_splits_a_shallower_k() -> None:
         tcgen05_cluster_split_k_exchange_smem_bytes(bm=128, bn=128, itemsize=2)
         == 8192 + 128
     )
-    kernel = _plain_mm_into_output
+    kernel = plain_mm_into_output
     (seed,) = _split_seeds(768, 768, 2048, kernel=kernel)
     assert seed["tcgen05_split_k_exchange"] == "output"
     assert seed["tcgen05_ab_stages"] == 12
@@ -518,7 +516,7 @@ def test_the_16_bit_exchange_matches_torch_mm(
             m, n, k, lhs_k_major=False, rhs_k_major=False, device=DEVICE
         )
     )
-    bound = _plain_mm_into_output.bind((a, b, out))
+    bound = plain_mm_into_output.bind((a, b, out))
     bound.set_config(_config(tcgen05_split_k_exchange="output"))
     out.fill_(float("nan"))
     bound(a, b, out)

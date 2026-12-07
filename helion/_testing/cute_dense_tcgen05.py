@@ -356,6 +356,18 @@ def plain_mm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         out[rows, cols] = acc.to(out.dtype)
 
 
+# torch's default reduced-precision flags (True, True), through helion.inductor:
+# the K-split cluster's exchange may carry 16-bit partials
+# (``tcgen05_split_k_exchange``).
+plain_mm_into_output = helion.kernel(
+    plain_mm_into.fn,
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    split_k_reduction="output",
+)
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def bias_mm_into(
     a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor

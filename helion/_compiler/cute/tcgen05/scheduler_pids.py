@@ -66,6 +66,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
 from ..tcgen05_constants import Tcgen05GroupedRuntimeTileField
 from ..tcgen05_constants import tcgen05_cluster_split_k
+from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from ..tcgen05_prologue import inline_floordiv_nonneg_expr
 from ..tcgen05_prologue import inline_mod_nonneg_expr
 from .aux_producer import plan_aux_producer_body
@@ -634,9 +635,17 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # the plan). Outside the matmul codegen path the helper falls back
         # to the config knob; non-tcgen05 paths see cluster_n=1 from the
         # config default and never reach this method's result anyway.
+        # A one-CTA K-split cluster (``tcgen05_cluster_split_k_one_cta``)
+        # launches ``(1, S, 1)`` clusters whose N lanes are the K splits:
+        # the launch, the capacity and the scheduler see its S, as they see
+        # the 4-CTA K-split cluster's 2.
         if (plan := self._tcgen05_plan()) is not None:
-            return plan.cluster_n
+            return (
+                plan.cluster_split_k if plan.cluster_split_k_one_cta else plan.cluster_n
+            )
         config = DeviceFunction.current().config
+        if tcgen05_cluster_split_k_one_cta(config):
+            return tcgen05_cluster_split_k(config)
         return clamp_cluster_extent(parsed_int_knob(config, CLUSTER_N_KEY, 1))
 
     def _tcgen05_cluster_split_k(self) -> int:

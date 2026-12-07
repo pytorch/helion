@@ -110,6 +110,7 @@ def _refusal(
         or plan is None
         or plan.grouped is not None
         or plan.m_subtile_count != 1
+        or plan.n_subtile_count != 1
     ):
         return "a dense M,N tile without K splits"
     if plan.has_store_warp:

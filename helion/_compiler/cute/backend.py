@@ -938,7 +938,9 @@ def _detect_specialized_mma_loop(
         if getattr(graph_info, "block_ids", None) != block_ids:
             continue
         for node in graph_info.graph.nodes:
-            candidate = analyze_cute_mma_node(node, graphs=fn.codegen.codegen_graphs)
+            candidate = analyze_cute_mma_node(
+                node, graphs=fn.codegen.codegen_graphs, config=config
+            )
             if (
                 candidate is not None
                 and not candidate.requires_scalar_fallback

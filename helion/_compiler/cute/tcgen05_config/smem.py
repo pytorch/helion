@@ -85,10 +85,13 @@ from ..tcgen05_constants import tcgen05_aux_subtile_fragment_bytes_per_thread
 from ..tcgen05_constants import tcgen05_c_smem_bytes_per_cta
 from ..tcgen05_constants import tcgen05_cluster_split_k
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
+from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
 from ..tcgen05_constants import tcgen05_fixed_smem_overhead_bytes
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ..tcgen05_constants import tcgen05_m_pair_keeps_wide_epilogue_subtile
+from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_config_thread_owned
+from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
 from ..tcgen05_constants import tcgen05_partial_output_row_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from ..tcgen05_constants import tcgen05_round_up_smem_bytes
@@ -136,14 +139,42 @@ def _one_cta_pipeline_stage_limit(
     facts = state.one_cta_pipeline_facts
     assert facts is not None
     bm, bn, bk, c_stages, acc_stages = parameters
+    is_one_cta_cluster = tcgen05_cluster_split_k_one_cta(config)
+    cluster_splits = tcgen05_cluster_split_k(config) if is_one_cta_cluster else 1
+    thread_owned = (
+        is_one_cta_cluster
+        and tcgen05_one_cta_cluster_split_k_config_thread_owned(
+            config, bm=bm, bn=bn, splits=cluster_splits
+        )
+    )
+    cluster_subtile = (
+        tcgen05_one_cta_cluster_split_k_subtile(bm=bm, bn=bn, splits=cluster_splits)
+        if is_one_cta_cluster and not thread_owned
+        else None
+    )
     return max_pipeline_ab_stages(
         facts.allocations,
         bm=bm,
         bn=bn,
         bk=bk,
-        c_stages=c_stages,
+        # The thread-owned direct-store exchange allocates no C staging ring.
+        c_stages=0 if thread_owned else c_stages,
         acc_stages=acc_stages,
         cluster_m=1,
+        # the one-CTA K-split cluster's narrower C subtile
+        epi_subtile_n=None if cluster_subtile is None else cluster_subtile[1],
+        # the one-CTA K-split cluster's receive buffer
+        # (``tcgen05_cluster_split_k_one_cta``)
+        exchange_bytes=(
+            tcgen05_cluster_split_k_exchange_smem_bytes(
+                bm=bm,
+                bn=bn,
+                splits=cluster_splits,
+                one_cta=True,
+            )
+            if is_one_cta_cluster
+            else 0
+        ),
     )
 
 
@@ -194,7 +225,11 @@ def _paired_pipeline_stage_limit(
         aux_stages=aux_stages_knob(config),
         exchange_bytes=(
             tcgen05_cluster_split_k_exchange_smem_bytes(
-                bm=bm, bn=bn, itemsize=split_k_exchange_itemsize(state, config)
+                bm=bm,
+                bn=bn,
+                itemsize=split_k_exchange_itemsize(state, config),
+                splits=tcgen05_cluster_split_k(config),
+                one_cta=tcgen05_cluster_split_k_one_cta(config),
             )
             if tcgen05_cluster_split_k(config) > 1
             else 0
@@ -1444,7 +1479,20 @@ def _config_arena_fits(
     epi_subtile_n: int | None,
     extra_stage_bytes: int = 0,
 ) -> bool:
-    """``default_layout_smem_fits`` with every other input read from ``config``."""
+    """``default_layout_smem_fits`` with every other input read from ``config``
+    (and the one-CTA K-split cluster's receive buffer,
+    ``tcgen05_cluster_split_k_one_cta``)."""
+    if tcgen05_cluster_split_k_one_cta(config):
+        cluster_splits = tcgen05_cluster_split_k(config)
+        extra_stage_bytes += tcgen05_cluster_split_k_exchange_smem_bytes(
+            bm=bm, bn=bn, splits=cluster_splits, one_cta=True
+        )
+        if tcgen05_one_cta_cluster_split_k_config_thread_owned(
+            config, bm=bm, bn=bn, splits=cluster_splits
+        ):
+            # Thread-owned direct store allocates no C staging ring in SMEM.
+            c_stages = 0
+            epi_subtile_n = None
     return default_layout_smem_fits(
         state,
         bm=bm,
