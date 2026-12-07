@@ -2711,13 +2711,15 @@ class TestGluonRing(TestCase):
             * ((table * 0.5).sum() + table.sum(1)[torch.arange(rows) % 8, None])
         )
         torch.testing.assert_close(reference, expected, atol=1e-4, rtol=1e-4)
-        # Alone, without a cluster transport to launch clusters, it falls back.
+        # Alone, without a cluster transport to launch clusters, it is refused.
         flags = [True, False, False, False]
-        code, out = code_and_output(
-            scaled_gather_rms_norm, args, **config, cross_loop_dsmem=flags
-        )
-        self.assertNotIn("cluster_send", code)
-        torch.testing.assert_close(out, reference, atol=0, rtol=0)
+        with self.assertRaisesRegex(
+            helion.exc.InvalidConfig,
+            "C2: local or replicated slabs without a cluster transport",
+        ):
+            code_and_output(
+                scaled_gather_rms_norm, args, **config, cross_loop_dsmem=flags
+            )
         flags = [True, False, True, True]
         code, out = code_and_output(
             scaled_gather_rms_norm, args, **config, cross_loop_dsmem=flags

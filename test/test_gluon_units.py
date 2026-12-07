@@ -688,19 +688,12 @@ def _dsmem_gemv_code() -> str:
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 class TestDsmem(TestCase):
-    def _fallback(self, kernel: object, args: tuple[object, ...], config: dict) -> str:
-        """The kernel's code under ``config`` and the fallback it logged."""
-        with (
-            gluon_cpu_codegen(),
-            self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs,
-        ):
-            code = kernel.bind(args).to_triton_code(helion.Config(**config))
-        self.assertNotIn("cluster_send", code)
-        self.assertNotIn("_cluster_size", code)
-        (reason,) = [
-            line for line in logs.output if "cross_loop_dsmem fallback" in line
-        ]
-        return reason
+    def _refusal(self, kernel: object, args: tuple[object, ...], config: dict) -> str:
+        """The refusal (``exc.InvalidConfig``) the kernel's code under
+        ``config`` raises."""
+        with gluon_cpu_codegen(), self.assertRaises(helion.exc.InvalidConfig) as caught:
+            kernel.bind(args).to_triton_code(helion.Config(**config))
+        return str(caught.exception)
 
     def test_dsmem_codegen(self) -> None:
         """An entry the rules accept: one send and one receive in the body, the
@@ -729,35 +722,39 @@ class TestDsmem(TestCase):
         self.assertEqual(shell[-1].strip(), "_helion_gluon.cluster_exit('')")
         self.assertIn("_helion_split_k_parts_finish(", shell[-2])
 
-    def test_dsmem_falls_back(self) -> None:
+    def test_normalize_refuses(self) -> None:
         """Parts stored at every K step (each task's slab sent more than once),
-        under a mask, or of 16 bits break a C1 rule under every config:
-        normalize turns their entry off, so the kernel never regenerates.
-        Phase loops (``cross_loop_pipeline`` barrier) have no task lanes (C2),
-        so normalize resets the key there, as for dynamic packets."""
+        under a mask, or of 16 bits break a C1 rule under every config, and
+        phase loops (``cross_loop_pipeline`` barrier) have no task lanes (C2):
+        normalize refuses the config, naming the entry and the rule."""
         args = _split_k_inputs()
         for kernel, kernel_args, rule in (
-            (_split_k_parts_variant, (*args, True, False), "a store in a loop"),
-            (_split_k_parts_variant, (*args, False, True), "a masked store"),
-            (split_k_parts, _split_k_inputs(part_dtype=torch.float16), "16 bits"),
+            (_split_k_parts_variant, (*args, True, False), "C1: an access in a loop"),
+            (_split_k_parts_variant, (*args, False, True), "C1: a masked access"),
+            (
+                split_k_parts,
+                _split_k_inputs(part_dtype=torch.float16),
+                "C1: not 32-bit elements",
+            ),
         ):
             with self.subTest(rule=rule), gluon_cpu_codegen():
                 bound = kernel.bind(kernel_args)
-                config = helion.Config(**_DSMEM_RING)
-                bound.config_spec.normalize(config)
-                self.assertEqual(config["cross_loop_dsmem"], [False])
-                with self.assertNoLogs("helion._compiler.triton.gluon_ring", "INFO"):
-                    self.assertNotIn("cluster_send", bound.to_triton_code(config))
+                with self.assertRaisesRegex(
+                    helion.exc.InvalidConfig, rf"cross_loop_dsmem\[0\]: .*{rule}"
+                ):
+                    bound.config_spec.normalize(helion.Config(**_DSMEM_RING))
         with gluon_cpu_codegen():
             bound = split_k_parts.bind(args)
-            config = helion.Config(num_warps=4, cross_loop_dsmem=[True])
-            bound.config_spec.normalize(config)
-            self.assertEqual(config["cross_loop_dsmem"], [False])
-            self.assertNotIn("cluster_send", bound.to_triton_code(config))
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "cross_loop_pipeline='barrier'"
+            ):
+                bound.config_spec.normalize(
+                    helion.Config(num_warps=4, cross_loop_dsmem=[True])
+                )
 
-    def test_slab_rules_fall_back(self) -> None:
+    def test_slab_rules_refuse(self) -> None:
         """C1: parts whose rows overlap (a row stride of 32 under 64-element
-        blocks) and dynamic strides keep the counter edge."""
+        blocks) and dynamic strides refuse the config."""
         x, w4, part = _split_k_inputs()
         overlapping = torch.empty(part.numel()).as_strided(
             part.shape, (part.stride(0), 32, 1)
@@ -775,12 +772,12 @@ class TestDsmem(TestCase):
             ),
         ):
             with self.subTest(reason=reason):
-                self.assertIn(reason, self._fallback(kernel, args, _DSMEM_RING))
+                self.assertIn(reason, self._refusal(kernel, args, _DSMEM_RING))
 
-    def test_dropped_entry_warns_once(self) -> None:
-        """An entry the config sets that codegen (overlapping rows) or
-        normalize (a rule broken under every config) turns off warns with its
-        reason (ConfigRequestDropped), once a kernel."""
+    def test_refusal_names_the_entry(self) -> None:
+        """A refused entry, whether codegen (overlapping rows) or normalize (a
+        rule broken under every config) finds the rule, names its entry, its
+        load and the rule."""
         x, w4, part = _split_k_inputs()
         overlapping = torch.empty(part.numel()).as_strided(
             part.shape, (part.stride(0), 32, 1)
@@ -789,35 +786,22 @@ class TestDsmem(TestCase):
             (split_k_parts, (x, w4, overlapping), "the load's region overlaps itself"),
             (_split_k_parts_variant, (x, w4, part, False, True), "a masked access"),
         ):
-            # A fresh binding: another test's may have warned already.
-            kernel.reset()
-            with self.subTest(reason=reason), gluon_cpu_codegen():
-                bound = kernel.bind(args)
-                with contextlib.redirect_stderr(io.StringIO()) as stderr:
-                    for _ in range(2):
-                        bound.to_triton_code(helion.Config(**_DSMEM_RING))
-                (line,) = [
-                    line
-                    for line in stderr.getvalue().splitlines()
-                    if "ConfigRequest" in line
-                ]
+            with self.subTest(reason=reason):
                 self.assertEqual(
-                    line,
-                    "WARNING[ConfigRequestDropped]: The config asks for "
-                    "cross_loop_dsmem[0]=True, which this kernel drops: part4: "
-                    f"C1: {reason}.",
+                    self._refusal(kernel, args, _DSMEM_RING).splitlines()[0],
+                    f"cross_loop_dsmem[0]: part4: C1: {reason}",
                 )
 
-    def test_codegen_rules_fall_back(self) -> None:
-        """The C1 and C2 rules codegen checks turn their entries off: a
+    def test_codegen_rules_refuse(self) -> None:
+        """The C1 and C2 rules codegen checks refuse their entries: a
         replicated slab's producer root storing an element twice in a task
         (the zero then the sum: a later cluster's zero could land after
         cluster 0 arrives; or elements 1023 and -1 of 1024), storing in a
         loop, adding atomically, reading what it stores or read before a later
-        root's write, or carrying other slabs (whose fallback then leaves no
-        cluster transport); per-rank slabs of one consumer root on different
-        axes; a load that indexes neither of two consumer axes.  The code is
-        the code with the named loads' entries off.  Stores a constant apart
+        root's write, or carrying other slabs (with no cluster transport
+        beside it); per-rank slabs of one consumer root on different axes; a
+        load that indexes neither of two consumer axes.  Without the refused
+        entries the config compiles.  Stores a constant apart
         (``2 * e`` and ``2 * e + 1``) keep the replicated slab, and a row's
         tiles that every task of the next root reads whole their per-rank
         slab."""
@@ -836,7 +820,7 @@ class TestDsmem(TestCase):
             "block_sizes": [256, 256],
         }
         # One case a rule, no grid: (kernel, args, config, the loads carried,
-        # those the code drops, the first fallback's reason; None: none)
+        # those refused, the refusal's reason; None: none)
         cases = [
             (
                 _scaled_gather_variant,
@@ -909,51 +893,50 @@ class TestDsmem(TestCase):
                     for enabled in (on, [n for n in on if n not in off])
                 )
                 if reason is None:
-                    with self.assertNoLogs(
-                        "helion._compiler.triton.gluon_ring", "INFO"
-                    ):
-                        code = bound.to_triton_code(carried)
+                    code = bound.to_triton_code(carried)
                     self.assertNotEqual(code, bound.to_triton_code(kept))
                     continue
-                with self.assertLogs(
-                    "helion._compiler.triton.gluon_ring", "INFO"
-                ) as logs:
-                    code = bound.to_triton_code(carried)
-                first = next(line for line in logs.output if "dsmem fallback" in line)
-                self.assertIn(reason, first)
-                self.assertEqual(code, bound.to_triton_code(kept))
+                with self.assertRaises(helion.exc.InvalidConfig) as caught:
+                    bound.to_triton_code(carried)
+                self.assertIn(reason, str(caught.exception))
+                bound.to_triton_code(kept)
 
     def test_normalize_holds_slab_limits(self) -> None:
-        """Normalize turns off the entries whose slabs break a limit of the
-        config alone, in candidate order, so they never regenerate the kernel:
+        """Normalize refuses the configs whose entries' slabs break a limit of
+        the config alone, naming the first such entry in candidate order:
         clusters of 16 (more than 8), slabs past ``MAX_CLUSTER_SLAB`` (2 x 256
         x 64 fp32 parts, or 2 x 2 x 128 x 64 halves from two stores), and of
-        two pairs of 4 and 2 splits the second (a launch has one cluster size),
-        whose first is carried.  A whole table that a root of two axes of
+        two pairs of 4 and 2 splits the second (a launch has one cluster size;
+        the first alone is carried).  A whole table that a root of two axes of
         several tasks reads is replicated (clusters of 1); with one axis, of
         the table's 8 producer tasks, per-rank (clusters of 8)."""
         x, w4, part = _split_k_inputs(splits=4)
         pairs = (x, w4, part, torch.empty([2, *part.shape[1:]]))
         halves = (*_split_k_inputs(t=128)[:2], torch.empty([2, 2, 128, 1024]))
-        for kernel, args, flags, expected in (
-            (split_k_parts, _split_k_inputs(), [True], [True]),
-            (split_k_parts, _split_k_inputs(splits=16), [True], [False]),
-            (split_k_parts, _split_k_inputs(t=256), [True], [False]),
-            (split_k_halves, halves, [True], [False]),
-            (_two_split_k_pairs, pairs, [True, True], [True, False]),
-            (_two_split_k_pairs, pairs, [False, True], [False, True]),
+        for kernel, args, flags, refused in (
+            (split_k_parts, _split_k_inputs(), [True], None),
+            (split_k_parts, _split_k_inputs(splits=16), [True], 0),
+            (split_k_parts, _split_k_inputs(t=256), [True], 0),
+            (split_k_halves, halves, [True], 0),
+            (_two_split_k_pairs, pairs, [True, True], 1),
+            (_two_split_k_pairs, pairs, [True, False], None),
+            (_two_split_k_pairs, pairs, [False, True], None),
         ):
             with self.subTest(args=[a.shape for a in args], flags=flags):
                 config = helion.Config(**{**_DSMEM_RING, "cross_loop_dsmem": flags})
                 with gluon_cpu_codegen():
                     bound = kernel.bind(args)
-                    bound.config_spec.normalize(config)
-                    self.assertEqual(config["cross_loop_dsmem"], expected)
-                    if expected == [True, False]:
-                        with self.assertNoLogs(
-                            "helion._compiler.triton.gluon_ring", "INFO"
+                    if refused is not None:
+                        with self.assertRaisesRegex(
+                            helion.exc.InvalidConfig,
+                            rf"^cross_loop_dsmem\[{refused}\]: C1: ",
                         ):
-                            code = bound.to_triton_code(config)
+                            bound.config_spec.normalize(config)
+                        continue
+                    bound.config_spec.normalize(config)
+                    self.assertEqual(config["cross_loop_dsmem"], flags)
+                    if flags == [True, False]:
+                        code = bound.to_triton_code(config)
                         self.assertIn("_cluster_size=4", code)
                         self.assertEqual(code.count("cluster_send("), 1)
         table = DsmemSlabFacts(numel=(8, 16), tiles=((1, 16),), axes=((8, 1), (4, 1)))
@@ -962,11 +945,24 @@ class TestDsmem(TestCase):
 
     def test_normalize_counts_entries_without_slab_facts(self) -> None:
         """An entry whose slab normalize cannot evaluate still takes one of the
-        15 entries, so entries past the 15th turn off with or without slab
-        facts."""
+        15 entries, so a 16th entry is refused with or without slab facts."""
         facts = DsmemSlabFacts(numel=(2048,), tiles=((1024,),))
         spec = SimpleNamespace(cross_loop_dsmem_slabs=(None,) * 16 + (facts,))
-        config = {"cross_loop_dsmem": [True] * 17}
+        for flags, refused in (
+            ([True] * 15 + [False, True], 16),
+            ([True] * 16 + [False], 15),
+        ):
+            with (
+                self.subTest(refused=refused),
+                self.assertRaisesRegex(
+                    helion.exc.InvalidConfig,
+                    rf"^cross_loop_dsmem\[{refused}\]: C1: more than 15 entries",
+                ),
+            ):
+                ConfigSpec._normalize_dsmem(
+                    cast("ConfigSpec", spec), {"cross_loop_dsmem": flags}
+                )
+        config = {"cross_loop_dsmem": [True] * 15 + [False] * 2}
         ConfigSpec._normalize_dsmem(cast("ConfigSpec", spec), config)
         self.assertEqual(config["cross_loop_dsmem"], [True] * 15 + [False] * 2)
 
@@ -986,20 +982,26 @@ class TestDsmem(TestCase):
             )
             self.assertEqual(code.count(f"tl.float32, {barrier}, 4)"), 1)
 
-    def test_config_wide_rejection_regenerates_once(self) -> None:
+    def test_config_wide_refusal_names_every_entry(self) -> None:
         """A reason of the whole config (the cluster occupancy query fails)
-        turns off every enabled entry in one regeneration."""
+        refuses it, naming every enabled entry."""
         x, w4, part = _split_k_inputs()
         with mock.patch(
             "helion._testing.triton_codegen._cluster_capacity",
             side_effect=RuntimeError("CUDA cluster occupancy query failed"),
         ):
-            reason = self._fallback(
+            reason = self._refusal(
                 _two_split_k_pairs,
                 (x, w4, part, torch.empty_like(part)),
                 {**_DSMEM_RING, "cross_loop_dsmem": [True, True]},
             )
-        self.assertIn("C2: CUDA cluster occupancy query failed", reason)
+        self.assertTrue(
+            reason.startswith(
+                "cross_loop_dsmem[0], cross_loop_dsmem[1]: C2: CUDA cluster "
+                "occupancy query failed"
+            ),
+            reason,
+        )
 
     def test_small_tiles_send_copies(self) -> None:
         """C3 lays out the tile of this config's block sizes, never their
@@ -1114,7 +1116,7 @@ class TestDsmem(TestCase):
     def test_split_axes_of_one_root_agree(self) -> None:
         """Two entries from one root whose keys split on different task axes
         (``crossed_parts``): one dispatch of the root serves one axis, so the
-        second entry falls back; alone, each takes its own axis."""
+        pair is refused; alone, each takes its own axis."""
         args = tuple(torch.empty([2, 2, 512]) for _ in range(3))
         lane = "tl.program_id(0) // 2 * 2 // 2"
         codes = {}
@@ -1125,17 +1127,16 @@ class TestDsmem(TestCase):
                 codes[entries.index(True)] = bound.to_triton_code(
                     helion.Config(**config)
                 )
-            with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
+            with self.assertRaises(helion.exc.InvalidConfig) as caught:
                 config = {**_DSMEM_RING, "cross_loop_dsmem": [True, True]}
-                both = bound.to_triton_code(helion.Config(**config))
+                bound.to_triton_code(helion.Config(**config))
         self.assertIn(f"{lane} * 2 + tl.program_id(0) % 2", codes[0])
         self.assertIn(
             f"{lane} % 2 + {lane} // 2 * 4 + tl.program_id(0) % 2 * 2", codes[1]
         )
-        self.assertEqual(both, codes[0])
         self.assertIn(
             "q: C2: allocations of one producer root split on different axes",
-            "\n".join(logs.output),
+            str(caught.exception),
         )
 
     def test_narrow_tiles_send_words(self) -> None:
@@ -1182,8 +1183,8 @@ class TestDsmem(TestCase):
         """With an entry on, the launch takes the SMs whole clusters keep
         resident (132 of 148 in clusters of 4), host and device alike, with
         no ``persistent_reserved_sms``; a capacity of 4 SMs leaves a producer
-        root of more than one wave, and of 2 no whole cluster: both fall
-        back."""
+        root of more than one wave, and of 2 no whole cluster: both are
+        refused."""
         args = _split_k_inputs(splits=4)
         with (
             mock.patch(
@@ -1204,7 +1205,7 @@ class TestDsmem(TestCase):
                 "helion._testing.triton_codegen._cluster_capacity",
                 return_value=capacity,
             ):
-                self.assertIn(reason, self._fallback(split_k_parts, args, _DSMEM_RING))
+                self.assertIn(reason, self._refusal(split_k_parts, args, _DSMEM_RING))
 
     def test_check_runs_on_the_host(self) -> None:
         """C2's element check builds host tensors whatever the default device
@@ -1215,9 +1216,9 @@ class TestDsmem(TestCase):
                 code = bound.to_triton_code(helion.Config(**_DSMEM_RING))
         self.assertIn("cluster_send", code)
 
-    def test_multi_wave_producer_falls_back_on_counts(self) -> None:
+    def test_multi_wave_producer_refused_on_counts(self) -> None:
         """C2: a producer root of more than one wave (2 x 160 tasks on 148
-        workers) falls back on its task count, before the elements are
+        workers) is refused on its task count, before the elements are
         enumerated."""
         x = torch.empty([16, 2048], dtype=torch.bfloat16)
         w4 = torch.empty([160, 16, 64, 128], dtype=torch.bfloat16)
@@ -1227,7 +1228,7 @@ class TestDsmem(TestCase):
         ):
             self.assertIn(
                 "C2: a producer root of more than one wave",
-                self._fallback(split_k_parts, (x, w4, part), _DSMEM_RING),
+                self._refusal(split_k_parts, (x, w4, part), _DSMEM_RING),
             )
 
 

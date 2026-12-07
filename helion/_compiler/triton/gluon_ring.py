@@ -18,7 +18,6 @@ import logging
 import math
 import operator
 from typing import TYPE_CHECKING
-from typing import Any
 from typing import TypeGuard
 from typing import cast
 
@@ -43,7 +42,6 @@ from ...autotuner.config_spec import ring_depth
 from ...language import memory_ops
 from ...language._tracing_ops import _for_loop
 from ...language.matmul_ops import dot_scaled
-from ...runtime.config import Config
 from ..ast_extension import clone_ast
 from ..ast_extension import create
 from ..ast_extension import create_arg
@@ -71,10 +69,9 @@ from ..cross_loop_codegen import _stored_names
 from ..cross_loop_codegen import _written_allocations
 from ..cross_loop_codegen import peer_state
 from ..cross_loop_dsmem import CLUSTER_FLAG
-from ..cross_loop_dsmem import DsmemFallback
 from ..cross_loop_dsmem import cluster_entry
 from ..cross_loop_dsmem import cluster_exit
-from ..cross_loop_dsmem import config_fallback
+from ..cross_loop_dsmem import config_refusal
 from ..cross_loop_dsmem import dsmem_transports
 from ..device_function import DeviceFunction
 from ..device_function import RingFallback
@@ -106,6 +103,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
 
+    from ...runtime.config import Config
     from ..cross_loop_timeline import Timeline
     from ..device_function import DeviceBodyContext
     from ..device_function import SyncRole
@@ -2514,7 +2512,7 @@ class RingLowering:
             # A dsmem send lays its tile over ``num_warps`` warps (C3,
             # ``cross_loop_dsmem``): the body's.  A receive reads its slab in
             # any partition's layout.  The entries whose sends (by the barrier
-            # each names) sit in a narrower partition go off.
+            # each names) sit in a narrower partition are refused.
             barriers = {
                 ast.literal_eval(node.args[3])
                 for (warps, _), partition in zip(workers, partitions, strict=True)
@@ -2525,7 +2523,7 @@ class RingLowering:
                 and node.func.attr == "cluster_send"
             }
             if barriers:
-                raise config_fallback(
+                raise config_refusal(
                     {a: t for a, t in transports.items() if t.barrier in barriers},
                     f"C3: a send in a ring partition of fewer than {df.config.num_warps}"
                     " warps",
@@ -4347,19 +4345,16 @@ class GluonRegeneration(RetryPolicy):
       plain (``env.ring_disabled``, the rejection's reason).
     - Operand fills the ring rejects (``RingFillFallback``) leave the ring and
       issue those dots from the body (``env.ring_fills_disabled``).
-    - Dsmem transports a rule only codegen checks rejects
-      (``DsmemFallback``) have their ``cross_loop_dsmem`` entries switched
-      off (every enabled one for a reason of the whole config).
 
-    The first three fire at most once per ``generate_ast`` call (their repair
-    switches off what raised them), the last at most once per enabled entry.
+    Each fires at most once per ``generate_ast`` call (its repair switches off
+    what raised it).  (A dsmem entry a rule rejects is no repair: the config
+    is invalid, ``DsmemRefusal``.)
     """
 
     signals: tuple[type[BaseException], ...] = (
         TaggedPeerFallback,
         RingFallback,
         RingFillFallback,
-        DsmemFallback,
     )
 
     @contextlib.contextmanager
@@ -4379,19 +4374,6 @@ class GluonRegeneration(RetryPolicy):
         self, signal: BaseException, config: Config, *, caller_graphs: bool
     ) -> Config | None:
         env = CompileEnvironment.current()
-        if isinstance(signal, DsmemFallback):
-            # The entries that raised go off (each at most once).
-            log.info("%s", signal.report())
-            flags = list(cast("list[bool]", config.get("cross_loop_dsmem", [])))
-            for index in signal.indices:
-                warn_dropped(f"cross_loop_dsmem[{index}]", True, str(signal))
-                flags[index] = False
-            return Config(
-                **cast(
-                    "dict[str, Any]",
-                    {**config.config, "cross_loop_dsmem": flags},
-                )
-            )
         if isinstance(signal, RingFillFallback):
             if env.ring_fills_disabled:
                 return None
