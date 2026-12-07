@@ -44,6 +44,8 @@ from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
 import helion.language as hl
+from helion.runtime.cute.host_wrappers.context import HostWrapperContext
+from helion.runtime.cute.host_wrappers.tcgen05 import emit_d_tma
 from helion.runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -1358,6 +1360,12 @@ def test_tma_clipped_n_edge_and_m_paired_tma_l2_prefetch() -> None:
     assert not wrapper_plan_bakes_tensor_shapes(
         {**partial_plan, "tma_clipped_edges": True, "n_size": 0}
     )
+    assert not wrapper_plan_bakes_tensor_shapes(
+        {**partial_plan, "tma_clipped_edges": True, "m_size": 1}
+    )
+    assert not wrapper_plan_bakes_tensor_shapes(
+        {**partial_plan, "tma_clipped_edges": True, "n_size": 1}
+    )
 
     # Under 4x1 two-CTA B-multicast (two pairs per cluster holding disjoint
     # halves of B), B sharer turns step over clusters (``bm * 2 = 1024``) so
@@ -1592,3 +1600,92 @@ def test_tma_l2_prefetch_covers_batched_one_cta_grids() -> None:
         assert "cute.prefetch(" not in code_pair
         assert "cute.arch.prefetch(" not in code_pair
         assert "tcgen05_l2_warm_" not in code_pair
+
+
+def test_tma_clipped_edges_excludes_size_one_extents_and_dynamic_d_extents() -> None:
+    """Size-1 M or N on CtaGroup.TWO pure-TMA clipped-edge plans must not bake
+    static size-1 tensor layouts, and ``emit_d_tma`` keeps size-1 ``d_extents``
+    dynamic via ``cutlass.Int32(1)``."""
+    with gb300_target(), forbid_cuda_work():
+        # M=1 pure-TMA 2-CTA clipped-edge plan (emitted tma_clipped_edges before fix)
+        a_m1 = torch.empty(1, 256, dtype=torch.bfloat16)
+        b_m1 = torch.empty(256, 256, dtype=torch.bfloat16).t()
+        o_m1 = torch.empty(1, 256, dtype=torch.bfloat16)
+        code_m1 = plain_mm_into._bind_isolated((a_m1, b_m1, o_m1)).to_code(
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cta_group="two",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_c_stages=2,
+                tcgen05_acc_stages=2,
+            )
+        )
+        assert "CtaGroup.TWO" in code_m1
+        assert "'kind': 'tcgen05_ab_tma'" in code_m1
+        assert "'kind': 'tcgen05_d_tma'" in code_m1
+        assert "'m_size': 1" in code_m1
+        assert "tma_clipped_edges" not in code_m1
+
+        # N=1 col-major output pure-TMA 2-CTA clipped-edge plan
+        a_n1 = torch.empty(512, 256, dtype=torch.bfloat16)
+        b_n1 = torch.empty(1, 256, dtype=torch.bfloat16).t()
+        o_n1 = torch.empty(1, 512, dtype=torch.bfloat16).t()
+        code_n1 = plain_mm_into._bind_isolated((a_n1, b_n1, o_n1)).to_code(
+            helion.Config(
+                block_sizes=[256, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cta_group="auto",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_c_stages=2,
+                tcgen05_acc_stages=2,
+            )
+        )
+        assert "CtaGroup.TWO" in code_n1
+        assert "'kind': 'tcgen05_ab_tma'" in code_n1
+        assert "'kind': 'tcgen05_d_tma'" in code_n1
+        assert "'n_size': 1" in code_n1
+        assert "tma_clipped_edges" not in code_n1
+
+    # Padded destination larger than a size-1 GEMM keeps size-1 d_extents dynamic.
+    for d_extents, extra, expected_layout in (
+        ([1, 256], {}, "cute.make_layout((cutlass.Int32(1), 256),"),
+        ([256, 1], {}, "cute.make_layout((256, cutlass.Int32(1)),"),
+        (
+            [1, 256],
+            {"d_leading_passthrough": True},
+            "cute.make_layout((cutlass.Int32(1), 256, arg2_shape0),",
+        ),
+        (
+            [1, 256],
+            {"d_column_major": True, "rank3_mnl_tensor": True},
+            "cute.make_layout((cutlass.Int32(1), 256, 1),",
+        ),
+    ):
+        plan: dict[str, object] = {
+            "kind": "tcgen05_d_tma",
+            "bm": 128,
+            "bn": 128,
+            "c_stage_count": 2,
+            "output_dtype": "cutlass.BFloat16",
+            "kernel_args": ["tcgen05_tma_store_atom", "tcgen05_tma_store_tensor"],
+            "d_idx": 2,
+            "d_extents": d_extents,
+            **extra,
+        }
+        ctx = HostWrapperContext(
+            body=[],
+            call_args=[],
+            plan=plan,
+            num_sm=152,
+            schema_key=None,
+            device=None,
+            descriptors=None,
+        )
+        emit_d_tma(ctx, plan)
+        body = "\n".join(ctx.body)
+        assert expected_layout in body

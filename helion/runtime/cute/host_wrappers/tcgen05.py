@@ -68,6 +68,11 @@ def _refuse_layouts_off_their_tensor_maps(ctx: HostWrapperContext) -> None:
         )
 
 
+def _dynamic_size_one_extent(size: int) -> str:
+    """Keep a size-1 TMA layout extent dynamic so CuTe preserves its coordinate mode."""
+    return "cutlass.Int32(1)" if size == 1 else str(size)
+
+
 def append_epilogue_tma_wrapper(
     ctx: HostWrapperContext,
     *,
@@ -187,7 +192,9 @@ def append_epilogue_tma_wrapper(
         # A destination larger than the GEMM (``d_extents``): the TensorMap
         # clips the edge tiles at the GEMM's (M, N), a column-major one too.
         rows, cols = extents
-        rank3_gmem_shape = f"({rows}, {cols}, 1)"
+        rank3_gmem_shape = (
+            f"({_dynamic_size_one_extent(rows)}, {_dynamic_size_one_extent(cols)}, 1)"
+        )
     gmem_layout = (
         ctx.descriptors.layout(f"arg{tensor_idx}", output=True)
         if ctx.descriptors is not None and extents is None and not transposed
@@ -256,22 +263,31 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
         else:
             # A batched destination larger than the GEMM: its (M, N, L) view
-            # stops at the GEMM's (M, N), as a rank-2 one's does below.
+            # stops at the GEMM's (M, N), as a rank-2 one's does below. Keep
+            # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
+            # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
             rows, cols = cast("list[int]", d_extents)
+            rows_expr = _dynamic_size_one_extent(rows)
+            cols_expr = _dynamic_size_one_extent(cols)
             ctx.body.append(
                 f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
-                f"layout=cute.make_layout(({rows}, {cols}, arg{d_idx}_shape0), "
+                f"layout=cute.make_layout(({rows_expr}, {cols_expr}, "
+                f"arg{d_idx}_shape0), "
                 f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
                 f"arg{d_idx}_stride0)))"
             )
     elif (d_extents := plan.get("d_extents")) is not None:
         # A destination larger than the GEMM: the TensorMap clips the edge
-        # tiles at the GEMM's (M, N), not at the destination's shape.
+        # tiles at the GEMM's (M, N), not at the destination's shape. Keep
+        # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
+        # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
         rows, cols = cast("list[int]", d_extents)
+        rows_expr = _dynamic_size_one_extent(rows)
+        cols_expr = _dynamic_size_one_extent(cols)
         d_tensor_name = f"{kernel_args[0]}_d_view"
         ctx.body.append(
             f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
-            f"layout=cute.make_layout(({rows}, {cols}), "
+            f"layout=cute.make_layout(({rows_expr}, {cols_expr}), "
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride1)))"
         )
     _refuse_layouts_off_their_tensor_maps(ctx)

@@ -185,13 +185,21 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
     # Pure-TMA clipped-edge plans (``cute_mma`` sets ``tma_clipped_edges`` when
     # every A/B load and D output store routes through hardware-clipping TMA
     # descriptors with no SIMT fringe store or scalar K-tail fallback) only need
-    # static integer extents and blocks: baking their layouts eliminates
-    # constant-bank stride loads and keeps TMA coordinates 32-bit for bulk
-    # ``cute.prefetch``.
+    # static integer extents and blocks (excluding size-1 M/N extents, whose
+    # static mode collapses in CuTe's TMA coordinate tensor): baking their
+    # layouts eliminates constant-bank stride loads and keeps TMA coordinates
+    # 32-bit for bulk ``cute.prefetch``.
     if plan.get("tma_clipped_edges") is True:
         return all(
-            type(plan.get(key)) is int and cast("int", plan.get(key)) > 0
-            for key in ("m_size", "n_size", "k_total_size", "bm", "bn", "bk")
+            type(plan.get(key)) is int and cast("int", plan.get(key)) > minimum
+            for key, minimum in (
+                ("m_size", 1),
+                ("n_size", 1),
+                ("k_total_size", 0),
+                ("bm", 0),
+                ("bn", 0),
+                ("bk", 0),
+            )
         )
     # A row-union plan records its extents in MMA order already (``cute_mma``
     # swaps them with the profile), so only the plain N,M plan pairs the
