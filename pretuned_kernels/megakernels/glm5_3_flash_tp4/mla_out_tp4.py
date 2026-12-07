@@ -42,6 +42,7 @@ synthetic weights; ``main()`` runs it, then times the kernel with cold weights::
 from __future__ import annotations
 
 import functools
+import itertools
 import os
 import sys
 from typing import Any
@@ -56,6 +57,7 @@ from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import requests_of
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import make_cache
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import out_reference
@@ -72,9 +74,10 @@ TOPK_WIDTH = _setup.ATTN_SHAPE.top_k + _setup.ATTN_SHAPE.kpool - 1
 
 def splits_for(tokens: int, width: int = TOPK_WIDTH) -> tuple[int, int]:
     """(picks a split, splits a token): 64-pick splits up to 4 tokens a window, 128
-    past 4 (one window's split tasks stay within one wave of workers); ``tokens``:
-    the rows (``_common.window_rows``)."""
-    n = 64 * (1 + window_of(tokens) // 5)
+    past 4 or at several requests (one window's split tasks stay within one wave of
+    workers, as several requests' row tiles' at 128); ``tokens``: the rows
+    (``_common.window_rows``)."""
+    n = 64 * (1 + min(1, requests_of(tokens) - 1 + window_of(tokens) // 5))
     return n, (width + n - 1) // n
 
 
@@ -148,6 +151,111 @@ def attention_split(
     )
 
 
+def lanes_picks(topk, tile, split, split_n, sizes):
+    """The picks of ``tile``'s rows (lanes of one request: ``_common.window_rows``)
+    at ``split`` * ``split_n`` onward: their slots [rows, split_n] (at each row's
+    dense top-k row), which are picks, and per row the count of its picks off the
+    shared list (the tile's last live row's, at the same positions: a request's
+    rows list the same slots when its context is within the top-k width, each
+    row's list a prefix of the next's) and which row is the last live one.
+    ``sizes``: (top-k width, rows, window)."""
+    top_k, rows, window = sizes
+    lane = tile.index % 8
+    live = (lane < window) & (tile.index < rows)
+    cols = split * split_n + hl.arange(split_n)
+    listed = cols < top_k
+    slots = hl.load(
+        topk,
+        [((tile.index // 8) * window + lane).unsqueeze(1), cols.unsqueeze(0)],
+        extra_mask=live.unsqueeze(1) & listed.unsqueeze(0),
+    )
+    ok = (slots >= 0) & live.unsqueeze(1) & listed.unsqueeze(0)
+    owner = (hl.arange(lane.size(0)) == torch.sum(live.to(torch.int32)) - 1).unsqueeze(
+        1
+    )
+    shared = torch.sum(torch.where(owner, slots, 0), dim=0)
+    miss = torch.sum((ok & (slots != shared.unsqueeze(0))).to(torch.int32), dim=1)
+    return slots, ok, miss, owner.squeeze(1)
+
+
+def attention_shared(
+    q, kv_cache, lse_ws, tile, split, picks, lanes, split_n, sizes, scale_log2
+):
+    """``tile``'s rows over one split (``lanes_picks``' ``picks``) sharing one key
+    tile, the list of ``lanes``' first (one-hot over the rows): its keys gathered
+    once, every row's scores in one MMA (N = rows x 16 heads) masked to the row's
+    picks on it, the one-block softmax as ``attention_split``'s, and the
+    log2-sum-exp2 of the rows ``lanes``' second serves (whose picks are all on the
+    list; the dead lanes': no picks) into ``lse_ws``. Returns the list (slots,
+    which are picks), the probabilities [picks, rows, 16], their sums [rows, 16]
+    and the served rows, for O^T = K^T P^T (``output_chunk``). ``sizes``: (latent
+    width, rows, window, the tile's rows)."""
+    slots, ok, _, _ = picks
+    owner, rows_in = lanes
+    kv_lora, rows, window, width = sizes
+    rows_q = hl.load(
+        q,
+        [
+            tile.index[:, None, None],
+            hl.arange(16)[None, :, None],
+            hl.arange(kv_lora)[None, None, :],
+        ],
+        extra_mask=((tile.index % 8 < window) & (tile.index < rows))[:, None, None],
+    ).reshape(width * 16, kv_lora)
+    keys = torch.sum(torch.where(owner.unsqueeze(1), slots, 0), dim=0)
+    keys_ok = (
+        torch.sum(torch.where(owner.unsqueeze(1), ok.to(torch.int32), 0), dim=0) > 0
+    )
+    use = ok & (slots == keys.unsqueeze(0))
+    key = hl.load(
+        kv_cache,
+        [torch.where(keys_ok, keys, 0).unsqueeze(1), hl.arange(kv_lora).unsqueeze(0)],
+        extra_mask=keys_ok.unsqueeze(1),
+    )
+    scores = hl.dot(key, rows_q.T, out_dtype=torch.float32).reshape(split_n, width, 16)
+    scores = torch.where(use.T.unsqueeze(2), scores * scale_log2, float("-inf"))
+    sp_max = torch.amax(scores, dim=0)
+    safe_max = torch.where(sp_max == float("-inf"), 0.0, sp_max)
+    prob = torch.exp2(scores - safe_max.unsqueeze(0))
+    sp_sum = torch.sum(prob, dim=0)
+    seen = sp_sum > 0.0
+    safe_sum = torch.where(seen, sp_sum, 1.0)
+    hl.store(
+        lse_ws,
+        [split, tile, ALL],
+        torch.where(seen, safe_max + torch.log2(safe_sum), float("-inf")),
+        extra_mask=rows_in[:, None],
+    )
+    return (keys, keys_ok), prob, safe_sum, rows_in
+
+
+def output_chunk(
+    kv_cache, keys, prob, sums, rows_in, att_ws, tile, split, cols, sizes, p_scale
+):
+    """O^T = K^T P^T of ``attention_shared``'s rows at latent columns ``cols`` (the
+    keys' columns gathered again, not held in registers through the softmax) into
+    ``att_ws``, as ``attention_split``'s (P in E4M3 scaled by ``p_scale``).
+    ``keys``: the shared list's slots and which are picks."""
+    rows, width, split_n = sizes
+    slot, slot_ok = keys
+    key_c = hl.load(
+        kv_cache,
+        [torch.where(slot_ok, slot, 0).unsqueeze(1), cols.index.unsqueeze(0)],
+        extra_mask=slot_ok.unsqueeze(1),
+    )
+    acc = hl.dot(
+        key_c.T,
+        (prob * p_scale).to(torch.float8_e4m3fn).reshape(split_n, width * 16),
+        out_dtype=torch.float32,
+    ).reshape(cols.block_size, width, 16)
+    hl.store(
+        att_ws,
+        [split, tile, cols, ALL],
+        (acc / (p_scale * sums.unsqueeze(0))).permute(1, 0, 2).to(torch.bfloat16),
+        extra_mask=rows_in[:, None, None],
+    )
+
+
 def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
     """Row ``token``'s split outputs at latent columns ``cols`` merged in split
     order -> ``attn`` (BF16)."""
@@ -161,6 +269,22 @@ def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
     attn[token, :, cols] = (
         mg_out / torch.where(mg_den > 0, mg_den, 1.0).unsqueeze(0)
     ).T.to(torch.bfloat16)
+
+
+def merge_rows(lse_ws, att_ws, attn, tile, cols) -> None:
+    """``merge_splits`` of the rows of ``tile`` at latent columns ``cols``."""
+    mg_lse = lse_ws[:, tile, :]
+    mg_vals = att_ws[:, tile, cols, :].to(torch.float32)
+    mg_best = torch.amax(mg_lse, dim=0)
+    mg_best = torch.where(mg_best == float("-inf"), 0.0, mg_best)
+    mg_w = torch.exp2(mg_lse - mg_best.unsqueeze(0))
+    mg_out = torch.sum(mg_w.unsqueeze(2) * mg_vals, dim=0)
+    mg_den = torch.sum(mg_w, dim=0)
+    attn[tile, :, cols] = (
+        (mg_out / torch.where(mg_den > 0, mg_den, 1.0).unsqueeze(1))
+        .permute(0, 2, 1)
+        .to(torch.bfloat16)
+    )
 
 
 @helion.kernel(
@@ -274,6 +398,9 @@ def glmf_mla_out_tp4(
     reqs = (rows + 7) // 8  # requests_of
     win = rows - 8 * (reqs - 1)  # window_of
     tn = max(16, 8 * reqs, 32 * (reqs // 3))  # lanes (<= 4 requests), at least 16
+    # the sparse MLA's rows a task (a request's lanes sharing a key tile): one wave
+    # of (row tile, split) tasks at 2 and 4 requests
+    lt = tn // 8
     assert heads == 16 and kv_lora == 512 and q_width == heads * v_head
     # (4 <= win: a dead lane's dense row stays inside the top-k rows)
     assert rows <= 8 if reqs == 1 else reqs <= 4 and 4 <= win <= 8
@@ -281,7 +408,7 @@ def glmf_mla_out_tp4(
     assert mix_part.size(0) * 128 == hidden
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     # (Arithmetic on the specialized row count: a branch merges into a symbol.)
-    longer = win // 5
+    longer = min(1, reqs - 1 + win // 5)  # splits_for
     split_n = 64 * (1 + longer)
     splits = (top_k + split_n - 1) // split_n
     # P's E4M3 scale: the format's maximum for the longer splits (their smaller
@@ -308,26 +435,81 @@ def glmf_mla_out_tp4(
                 cs_c = _mhc.sinkhorn_step(cs_c)
         comb_s[cs_t, :, :] = cs_c
 
-    # 1. sparse MLA splits per (row, split).
-    for sp_t, sp_s in hl.tile([rows, splits], block_size=[1, 1]):
-        attention_split(
-            q,
-            kv_cache,
-            topk,
-            att_ws,
-            lse_ws,
-            sp_t.begin,
-            sp_s.begin,
-            split_n,
-            (top_k, kv_lora),
-            scale_log2,
-            p_scale,
-            *(() if reqs == 1 else (win,)),
-        )
+    # 1. sparse MLA splits per (row, split); several requests: per (``lt`` rows of
+    # a request, split), one pass sharing a key tile when the rows' lists nest (a
+    # context within the top-k width), else a pass per row.
+    for sp_t, sp_s in hl.tile([rows, splits], block_size=[1 if reqs == 1 else lt, 1]):
+        if reqs == 1:
+            attention_split(
+                q,
+                kv_cache,
+                topk,
+                att_ws,
+                lse_ws,
+                sp_t.begin,
+                sp_s.begin,
+                split_n,
+                (top_k, kv_lora),
+                scale_log2,
+                p_scale,
+            )
+        else:
+            # the rows over the tile's last live row's list when each row's picks
+            # are a prefix of it, else each row over its own
+            sp_picks = lanes_picks(topk, sp_t, sp_s.begin, split_n, (top_k, rows, win))
+            sp_split = torch.sum((sp_picks[2] > 0).to(torch.int32))
+            sp_shared = (sp_split == 0).to(torch.int32)
+            for _sp_p in hl.tile(0, sp_shared, block_size=1):
+                sp_key, sp_prob, sp_sum, sp_in = attention_shared(
+                    q,
+                    kv_cache,
+                    lse_ws,
+                    sp_t,
+                    sp_s.begin,
+                    sp_picks,
+                    (sp_picks[3], sp_picks[2] == 0),
+                    split_n,
+                    (kv_lora, rows, win, lt),
+                    scale_log2,
+                )
+                for sp_c in hl.tile(kv_lora, block_size=128):
+                    output_chunk(
+                        kv_cache,
+                        sp_key,
+                        sp_prob,
+                        sp_sum,
+                        sp_in,
+                        att_ws,
+                        sp_t,
+                        sp_s.begin,
+                        sp_c,
+                        (rows, lt, split_n),
+                        p_scale,
+                    )
+            sp_alone = (1 - sp_shared) * torch.sum((sp_t.index < rows).to(torch.int32))
+            for sp_r in hl.tile(0, sp_alone, block_size=1):
+                attention_split(
+                    q,
+                    kv_cache,
+                    topk,
+                    att_ws,
+                    lse_ws,
+                    sp_t.begin + sp_r.begin,
+                    sp_s.begin,
+                    split_n,
+                    (top_k, kv_lora),
+                    scale_log2,
+                    p_scale,
+                    win,
+                )
 
-    # 2. merge per (token, 32 latent columns): the splits in split order.
-    for mg_t, mg_c in hl.tile([rows, kv_lora], block_size=[1, 32]):
-        merge_splits(lse_ws, att_ws, attn, mg_t.begin, mg_c)
+    # 2. merge per (row, 32 latent columns; several requests: the sparse MLA's row
+    # tile): the splits in split order.
+    for mg_t, mg_c in hl.tile([rows, kv_lora], block_size=[1 if reqs == 1 else lt, 32]):
+        if reqs == 1:
+            merge_splits(lse_ws, att_ws, attn, mg_t.begin, mg_c)
+        else:
+            merge_rows(lse_ws, att_ws, attn, mg_t, mg_c)
 
     # 3. value up-projection per (head, 128 value rows).
     for uv_h, uv_n, uv_t in hl.tile([heads, v_head, rows], block_size=[1, 128, tn]):
@@ -408,6 +590,30 @@ RING_LOADS = frozenset(["w_uv", "attn", "w_o", "attn_v_chunks"])
 O_CHUNKS = 4  # o_proj's K chunks (BF16 partials each: the all-reduce sums them)
 
 
+def _sparse_mla_loops(bound) -> list[int]:
+    """The loops nested in the sparse MLA's root (the root that reads ``topk``) at
+    several requests, their indices in the ``range_*`` lists: the shared pass, its
+    latent chunks and the per-row passes (the loops in source order, a root's
+    nested loops after it)."""
+    spec = bound.config_spec
+    grid = spec.kernel_grid_fact
+    groups = [tuple(group.block_ids) for group in spec.range_warp_specialize]
+    root = groups.index(
+        next(
+            grid.group_for_graph(fact.graph_id)
+            for fact in spec.memory_op_facts
+            if fact.tensor_name == "topk"
+        )
+    )
+    nested = list(
+        itertools.takewhile(
+            lambda i: groups[i] not in grid.grid_groups, range(root + 1, len(groups))
+        )
+    )
+    assert len(nested) == 3, nested
+    return nested
+
+
 def mk_config(bound) -> helion.Config:
     """The weight streams (W_UV, o_proj) and their activation operands through the TMA
     ring, every other access by pointer (the key gathers among them); the dot roots
@@ -418,15 +624,27 @@ def mk_config(bound) -> helion.Config:
     from pretuned_kernels.megakernels._ring_config import lamport_transports
 
     fields = ring_config_fields(bound, RING_LOADS)
+    default = bound.config_spec.default_config().config
+    several = bound.fake_args[0].size(0) > 8  # rows of several requests
+    # (several requests: every loop but the weight streams unpipelined, a pipelined
+    # shared pass would multi-buffer its key tile, but its latent chunks' key
+    # gathers and the per-row passes' query and top-k row loads 3 deep, through
+    # shared memory: -3 / -7 us at 4 requests, short / long contexts)
+    stages = [1 if ws is None else 0 for ws in fields["range_warp_specializes"]]
+    if several:
+        _, chunks, row_passes = _sparse_mla_loops(bound)
+        stages[chunks] = stages[row_passes] = 3
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
         num_stages=6,
-        num_warps=4,
+        num_warps=8 if several else 4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_transport=lamport_transports(bound),
+        **({"range_num_stages": stages} if several else {}),
+        cross_loop_inband_protocol=["lamport"]
+        * len(default.get("cross_loop_inband_protocol", [])),
     )
 
 
