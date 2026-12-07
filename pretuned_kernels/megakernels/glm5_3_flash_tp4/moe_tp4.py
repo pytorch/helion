@@ -71,6 +71,7 @@ from typing import Any
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
+from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
@@ -802,6 +803,44 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         launches.append((functools.partial(kernel, *args), out))
         if verbose or not ok:
             say(f"rank{rank} {name}\n" + "\n".join(rows))
+    if _setup.B > 1:
+        # request 0 alone gives its rows of the step's outputs: the kernel's math
+        # is per token (routing, expert slots, combine order): bitwise, but post'
+        # and comb' (comb_logits sums the chunk mixes token-major over 8 rows,
+        # split-major in one request's window: FP32 rounding)
+        w0, t0 = _setup.T, _setup.request_rows(t, 0)
+        partial0 = symmetric_buffer(
+            *symmetric_partial_spec(w0), group.group_name, device
+        )
+        out0 = _mhc.new_outputs(t0["r"])
+        args0 = kernel_args(
+            x[:w0],
+            prepared_weights(w),
+            partial0,
+            _mhc.boundary_operands(t0),
+            out0,
+            group.group_name,
+            raw,
+            raw,
+        )
+        compile_kernel(args0)(*args0)
+        torch.cuda.synchronize()
+        rows = []
+        for label, a, b in zip(
+            ("partial", "li", "r_new"),
+            (partial, *out[:2]),
+            (partial0, *out0[:2]),
+            strict=True,
+        ):
+            bitwise = same(a[:w0], b)
+            ok &= bitwise
+            rows.append(
+                f"  {label:<22} {'bitwise' if bitwise else 'DIFFERS  <-- FAIL'}"
+            )
+        for label, a, b in zip(("post", "comb"), out[2:], out0[2:], strict=True):
+            ok &= report(rows, label, a[:w0], b, 1e-6)
+        if verbose or not ok:
+            say(f"rank{rank} request 0 alone\n" + "\n".join(rows))
     poisoned = [
         *launches[-1][1],
         *scratch(device, T, H).values(),

@@ -154,6 +154,14 @@ def unpad_rows(rows: torch.Tensor, requests: int = B, tokens: int = T) -> torch.
     return rows[live_rows(requests, tokens, rows.device)]
 
 
+def request_rows(t: dict, request: int, tokens: int = T) -> dict:
+    """A boundary's inputs (``boundary_inputs``' names) of one request alone: its
+    rows of the per-request layout's streams (one request's dense window)."""
+    rows = slice(8 * request, 8 * request + tokens)
+    streams = ("r", "x", "post", "comb")
+    return {k: v[rows].contiguous() if k in streams else v for k, v in t.items()}
+
+
 def boundary_inputs(
     seed: int = 0, tokens: int = T, device="cuda", requests: int = B
 ) -> dict:
