@@ -854,7 +854,8 @@ def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
     waits on in every task: root 2's own wait on root 0's counter is redundant
     (dropped, its obligation joining the carrying wait), as are root 0's
     arrivals on a counter root 1 also arrives on.  Not without the barrier
-    order, nor when the carrying wait skips tasks."""
+    order, nor when the carrying wait skips tasks.  The plan records that it
+    carries (its producers' arrivals must release)."""
     roots = [_domain((10 + root, 4), identity=root) for root in range(3)]
     keys = _domain((0, 4), kind="event", identity=0)
     pairs = tuple((key, key) for key in range(4))
@@ -881,6 +882,7 @@ def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
     )
     assert kept.producers[0].producer_root == 1
     assert kept.consumers[0].covered_obligations == {first, carried}
+    assert kept.carries_ordered_roots
     unordered = cross_loop_scheduler._without_counter_ordered_waits(
         counters, set(), pair_obligations
     )
@@ -908,6 +910,7 @@ def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
     )
     assert [producer.producer_root for producer in single.producers] == [1]
     assert single.consumers == join.consumers
+    assert single.carries_ordered_roots
 
 
 def test_a_one_key_counter_keeps_its_producer_inline() -> None:
