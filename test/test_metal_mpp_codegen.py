@@ -22,6 +22,7 @@ from helion._compiler.metal import coop_layout
 from helion._compiler.metal.lane_fold import MSL_SCALAR_BYTES
 from helion._compiler.metal.metal_jit import least_threadgroup_buffers
 from helion._compiler.metal.metal_jit import least_threadgroup_bytes
+from helion._compiler.metal.mpp_matmul import stride_hint
 from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import Q_VIEW
@@ -1162,6 +1163,126 @@ class TestMppFreshResults(unittest.TestCase):
             r"\} else \{\s*#pragma clang loop unroll\(full\)\s*for \(ushort _e = 0; "
             r"_e < (_mpp_c_\d+)\.get_capacity\(\); _e\+\+\) \1\[_e\] = 0\.0f;",
         )
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def dynamic_online_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """Online-softmax attention of dynamic size over a 256-wide ':' head dim:
+    K and V's strides are run-time values, so MPP stages them inside the key
+    loop, and their tiles overflow the threadgroup memory."""
+    b, m, d = q.size()
+    n = k.size(1)
+    d = hl.specialize(d)
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=F32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=F32)
+        qq = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            qk = torch.bmm(qq, k[tile_b, tile_n, :].transpose(1, 2))
+            m_new = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_new[:, :, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.baddbmm(acc * alpha[:, :, None], p, v[tile_b, tile_n, :])
+            m_i = m_new
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def dynamic_online_attention_fixed_strides(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``dynamic_online_attention`` with K and V's matrix-dim strides
+    specialized, as the refusal of the former suggests: MPP reads them as
+    device views and the kernel compiles for any row and key count."""
+    b, m, d = q.size()
+    n = k.size(1)
+    d = hl.specialize(d)
+    hl.specialize(k.stride(1))
+    hl.specialize(k.stride(2))
+    hl.specialize(v.stride(1))
+    hl.specialize(v.stride(2))
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=F32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=F32)
+        qq = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            qk = torch.bmm(qq, k[tile_b, tile_n, :].transpose(1, 2))
+            m_new = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_new[:, :, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.baddbmm(acc * alpha[:, :, None], p, v[tile_b, tile_n, :])
+            m_i = m_new
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+class TestRuntimeStrideHint(unittest.TestCase):
+    """A refusal that staging may cause names the operands staged for their
+    run-time strides and the ``hl.specialize`` calls that make those strides
+    compile-time facts, which MPP needs to read them as device views."""
+
+    ARGS = (torch.randn(2, 32, 256), torch.randn(2, 96, 256), torch.randn(2, 96, 256))
+    CONFIG = helion.Config(block_sizes=[1, 16, 32], num_warps=8, metal_matmul="mpp")
+
+    def test_refusal_names_the_strides_to_specialize(self) -> None:
+        with self.assertRaises(exc.BackendUnsupported) as ctx:
+            render_msl(dynamic_online_attention, self.ARGS, self.CONFIG)
+        message = str(ctx.exception)
+        self.assertIn(
+            "k, v are staged because their matrix dims' strides are run-time values",
+            message,
+        )
+        for call in (
+            "hl.specialize(k.stride(1))",
+            "hl.specialize(k.stride(2))",
+            "hl.specialize(v.stride(1))",
+            "hl.specialize(v.stride(2))",
+        ):
+            self.assertIn(call, message)
+        self.assertNotIn("stride(0)", message)
+
+    def test_hint_wording(self) -> None:
+        """One operand reads in the singular, several in the plural, each
+        dim a call; no operand, no hint."""
+        one = stride_hint({"kv[0]": (1, 2)})
+        self.assertIn("kv[0] is staged because its", one)
+        self.assertIn(
+            "hl.specialize(kv[0].stride(1)), hl.specialize(kv[0].stride(2))", one
+        )
+        self.assertIn("to read it as a device view", one)
+        two = stride_hint({"v": (2,), "k": (1,)})
+        self.assertIn("k, v are staged because their", two)
+        self.assertIn("hl.specialize(k.stride(1)), hl.specialize(v.stride(2))", two)
+        self.assertEqual(stride_hint(None), "")
+        self.assertEqual(stride_hint({}), "")
+
+    def test_no_hint_without_a_unit_stride(self) -> None:
+        """K and V read every other element of their rows: fixing their
+        strides leaves no unit-stride dim, which a view needs, so the
+        refusal names no ``hl.specialize``.  A kernel of its own: a
+        dynamic-shape kernel's binding serves calls of any layout, so one
+        shared with the other tests would keep the first call's plan."""
+        kernel = helion.kernel(
+            dynamic_online_attention.fn, backend="metal", static_shapes=False
+        )
+        q = torch.randn(2, 32, 256)
+        k, v = (torch.randn(2, 96, 512)[:, :, ::2] for _ in "kv")
+        with self.assertRaises(exc.BackendUnsupported) as ctx:
+            render_msl(kernel, (q, k, v), self.CONFIG)
+        self.assertNotIn("hl.specialize", str(ctx.exception))
+
+    def test_specialized_strides_compile(self) -> None:
+        msl = render_msl(dynamic_online_attention_fixed_strides, self.ARGS, self.CONFIG)
+        self.assertIn("matmul2d", msl)
 
 
 if __name__ == "__main__":
