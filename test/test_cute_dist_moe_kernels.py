@@ -137,9 +137,7 @@ def _marks(case: dict) -> list[pytest.MarkDecorator]:
 
 @pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
 def test_kernel_source_is_the_measured_one(case: dict) -> None:
-    """Every kernel's function text hashes to the measured one, the kernels
-    whose render is expected to fail included: the hash is the tuning store's
-    key, so an edit would make the kernel another one than the one measured."""
+    """The tuning store keys each measured kernel by its function source hash."""
     module = importlib.import_module(f"{PACKAGE}.{case['module']}")
     attr = getattr(module, case["kernel"])
     fn = attr.fn if isinstance(attr, Kernel) else attr
