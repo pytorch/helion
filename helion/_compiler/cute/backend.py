@@ -2005,6 +2005,12 @@ class CuteBackend(Backend):
     def warns_fast_math_unused(self) -> bool:
         return True
 
+    @property
+    def controls_fp_contraction(self) -> bool:
+        # libNVVM's -fma=0 (compile_options.config_compile_options) and the
+        # fuse_fma gate (passes.pipeline._contracts_products).
+        return True
+
     def fast_math_reaches_code(self) -> bool:
         # A kernel whose SM120 native plan is its only lowering
         # (ConfigSpec.cute_sm120_block_scaled_native_only) runs the native GEMM and

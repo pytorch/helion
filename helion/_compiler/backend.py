@@ -621,6 +621,15 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def controls_fp_contraction(self) -> bool:
+        """Whether this backend can compile a kernel with
+        ``Settings.fp_contraction`` off, contracting no separately written
+        float multiply and add into an FMA (Triton's ``enable_fp_fusion=False``,
+        CuTe's libNVVM ``-fma=0``).  A backend without it refuses the setting
+        (``exc.BackendUnsupported``) rather than ignoring it."""
+        return False
+
+    @property
     def supports_debug_dtype_asserts(self) -> bool:
         """Whether ``Settings.debug_dtype_asserts`` can run on this backend.
 

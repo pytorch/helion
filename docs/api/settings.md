@@ -226,6 +226,40 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    NaN/Inf behavior. Default is ``False``.
    Controlled by ``HELION_FAST_MATH=1``.
 
+.. autoattribute:: Settings.fp_contraction
+
+   Whether the backend compilers may contract a floating-point multiply and the add or subtract
+   that reads it into one fused multiply-add (FMA), which rounds once where the source rounds
+   twice. A new, additive setting: its default, ``True``, keeps the behavior from before it
+   existed. ``HELION_FP_CONTRACTION=0`` sets ``False`` for every kernel.
+
+   With ``False``, every product and every sum the kernel writes separately is rounded on its
+   own, as PyTorch eager rounds each op of a chain such as ``x * y + z``, and which products
+   round on their own no longer depends on the config (which products a compiler contracts can
+   depend on the block size and the number of warps; a reduction's order still does):
+
+   - Triton (and Gluon): the kernel compiles with Triton's ``enable_fp_fusion=False``, so LLVM
+     contracts nothing and ptxas runs with ``--fmad=false`` (PTX ``mul.rn.f32`` and
+     ``add.rn.f32`` where the default has ``fma.rn.f32``). Triton's process-wide
+     ``TRITON_FORCE_DISABLE_FP_FUSION=1`` disables contraction for every kernel and wins over
+     ``True``. Helion names the option only for ``False``, so with ``True`` Triton's default
+     decides: ``TRITON_DEFAULT_FP_FUSION``, on in Triton 3.9, which warns that it turns off in
+     3.10.
+   - CuTe: libNVVM compiles with ``-fma=0`` and ptxas with ``--fmad=false``, and the backend's
+     rewrites that write a separate multiply and add as one explicit FMA skip the kernel: the
+     contraction of ``t = a * b; w = t + c`` into ``cute.math.fma``, the paired square sums of
+     an RMS norm's row (``cute_packed_row_publication`` is not offered) and, under
+     ``fast_math``, the packings into ``fma_packed_f32x2`` and BF16x2 FMAs and the rank-1
+     recurrence templates, whose kernels then take the generic lowering. The attention
+     templates (flash, paged and conditional attention, a flash kernel's fused row epilogue
+     included) compute in forms of their own, such as their scores' scale and biases folded into
+     ``exp2``'s argument, and keep the FMAs they write.
+
+   An FMA the program asks for stays fused: ``torch.addcmul`` (Inductor's ``ops.fma``), and the
+   internal steps of math functions such as ``exp``, ``erf`` and the IEEE division of
+   ``cute_exact_division``. TileIR, Pallas, Metal and FlyDSL raise ``BackendUnsupported`` for
+   ``False``.
+
 .. autoattribute:: Settings.split_k_reduction
 
    The split-K reductions the compiler may introduce into a dot's K loop, where several
@@ -634,6 +668,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_INDEX_DTYPE`` | ``index_dtype`` | Choose the index dtype (accepts any ``torch.<dtype>`` name, e.g. ``int64``), or set to ``auto``/unset to allow Helion to pick ``int32`` vs ``int64`` based on input sizes. |
 | ``HELION_STATIC_SHAPES`` | ``static_shapes`` | Set to ``0``/``false`` to disable global static shape specialization. |
 | ``HELION_FAST_MATH`` | ``fast_math`` | Set to ``1`` to enable fast math approximations (Helion-level and Inductor-level). May reduce numerical precision and change NaN/Inf behavior. |
+| ``HELION_FP_CONTRACTION`` | ``fp_contraction`` | Set to ``0`` to round every float product and sum on its own: no FMA contraction (Triton ``enable_fp_fusion=False``, CuTe libNVVM ``-fma=0``). Default ``1``. |
 | ``HELION_SPLIT_K_REDUCTION`` | ``split_k_reduction`` | ``accumulator`` (default) allows split-K with partials summed in the accumulator dtype, ``output`` also lets a 16-bit output's partials be kept or exchanged in its dtype, ``none`` disables split-K. |
 | ``HELION_PERSISTENT_RESERVED_SMS`` | ``persistent_reserved_sms`` | Reserve this many streaming multiprocessors when launching persistent kernels (``0`` uses all available SMs). |
 | ``HELION_FORCE_AUTOTUNE`` | ``force_autotune`` | Force the autotuner to run even when explicit configs are provided. The result is saved to the cache. |

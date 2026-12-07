@@ -478,6 +478,7 @@
  "test/test_external_autotune.py": 2.2,
  "test/test_fast_math_warning.py": 1.5,
  "test/test_filtered_collection_provenance.py": 3.5,
+ "test/test_fp_contraction.py": 4.6,
  "test/test_generate_ast.py": 8.5,
  "test/test_global_device_float_gpu.py": 1.9,
  "test/test_graph_module.py": 1.4,

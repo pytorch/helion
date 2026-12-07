@@ -773,6 +773,11 @@ class CompileEnvironment:
                 "debug_dtype_asserts=True (it emits Triton tl.cast / "
                 "tl.static_assert checks)",
             )
+        if not settings.fp_contraction and not self._backend.controls_fp_contraction:
+            raise exc.BackendUnsupported(
+                self._backend.name,
+                "fp_contraction=False (no FMA contraction of float multiply-adds)",
+            )
         if self._backend.state is BackendState.EXPERIMENTAL:
             from torch._dynamo.utils import warn_once
 

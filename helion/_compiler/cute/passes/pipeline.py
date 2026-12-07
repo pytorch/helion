@@ -112,6 +112,9 @@ class PassContext:
     env: CompileEnvironment
     config: Config
     fast_math: bool
+    # ``Settings.fp_contraction``: off, no pass contracts a multiply and an
+    # add into ``cute.math.fma`` (``fuse_fma``).
+    fp_contraction: bool
     exact_division: bool
     target_device_capability: tuple[int, int] | None
     # ``env.config_spec.matmul_facts`` is set: the tcgen05 scheduling passes
@@ -359,6 +362,7 @@ def build_pass_context(ctx: DeviceBodyContext) -> PassContext:
         env=env,
         config=fn.config,
         fast_math=env.settings.fast_math,
+        fp_contraction=env.settings.fp_contraction,
         exact_division=env.settings.cute_exact_division,
         target_device_capability=env.config_spec.target_device_capability,
         matmul_kernel=bool(env.config_spec.matmul_facts),
@@ -960,12 +964,34 @@ def _not_matmul_kernel(s: _DeviceBodyState) -> bool:
     return not s.ctx.matmul_kernel
 
 
+def _contracts_products(s: _DeviceBodyState) -> bool:
+    """``fuse_fma``'s gate: not a matmul kernel, and ``Settings.fp_contraction``
+    on.  Off, ``t = a * b; w = t + c`` keeps its multiply and add, which
+    libNVVM's ``-fma=0`` (``config_compile_options``) emits as ``mul.rn.f32``
+    and ``add.rn.f32``; the contraction ``w = cute.math.fma(a, b, c)`` is an
+    explicit FMA, which ``-fma=0`` keeps."""
+    return not s.ctx.matmul_kernel and s.ctx.fp_contraction
+
+
+def _may_contract(s: _DeviceBodyState) -> bool:
+    """The gate of the fast-math packings that contract as they pack: a pair
+    of ``acc = acc + a * b`` lanes becomes one ``cute.arch.fma_packed_f32x2``
+    (``pack_fp32_constexpr_loops``, and ``hoist_packed_factored_reductions``
+    over its loops) and a bf16 recurrence's update a BF16x2 FMA
+    (``pack_bf16_recurrences``), explicit FMAs that ``-fma=0`` keeps.
+    Without ``Settings.fp_contraction`` they skip the kernel, as without
+    ``fast_math``."""
+    return s.ctx.fp_contraction
+
+
 def _fuse_fma(s: _DeviceBodyState) -> None:
     # Contract single-use fp32 ``t = a*b; w = t + c`` chains into
-    # ``cute.math.fma`` (the DSL's arith ops carry no contract
-    # flag, so NVVM won't fuse them itself).  Triton contracts by
-    # default, so this brings cute numerics closer to the triton
-    # backend.
+    # ``cute.math.fma``.  libNVVM contracts some multiply-adds itself
+    # (``out = x * y + z`` compiles to fma.rn.f32,
+    # ``test_fp_contraction.py``) but not every chain the backend emits
+    # (a bf16 gelu kept FMUL + FADD chains, ``fuse_fma.py``).  Triton
+    # contracts by default, so this brings cute numerics closer to the
+    # triton backend.
     from ..fuse_fma import fuse_fma
 
     s.kernel_body = fuse_fma(
@@ -2182,7 +2208,7 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
     DeviceBodyPass(
         "hoist_loop_invariant_recips", _always, _hoist_loop_invariant_recips
     ),
-    DeviceBodyPass("fuse_fma", _not_matmul_kernel, _fuse_fma, provides=("fma_fused",)),
+    DeviceBodyPass("fuse_fma", _contracts_products, _fuse_fma, provides=("fma_fused",)),
     DeviceBodyPass(
         "ring_mma_dot",
         _config_flag(RING_MMA_KEY),
@@ -2248,7 +2274,7 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
     ),
     DeviceBodyPass(
         "pack_fp32_constexpr_loops",
-        _always,
+        _may_contract,
         _pack_fp32_constexpr_loops,
         # Packing first would obscure the state-load matcher.
         requires=("state_loads_pipelined",),
@@ -2256,13 +2282,13 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
     ),
     DeviceBodyPass(
         "hoist_packed_factored_reductions",
-        _always,
+        _may_contract,
         _hoist_packed_factored_reductions,
         requires=("fp32_loops_packed",),
     ),
     DeviceBodyPass(
         "pack_bf16_recurrences",
-        _always,
+        _may_contract,
         _pack_bf16_recurrences,
         # Needs the proved private recurrence and the generic fp32 pairs.
         requires=(LAUNCH_SHAPE, "state_loads_pipelined", "fp32_loops_packed"),
