@@ -121,6 +121,23 @@ def inband_partial_polls_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def inband_unit_tiles_kernel(
+    symm: torch.Tensor, x: torch.Tensor, group_name: hl.ProcessGroupName
+) -> torch.Tensor:
+    """The ranks' x summed, pushed one element a tile."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tile in hl.tile(symm.size(0), block_size=1):
+        symm[tile] = x[tile]
+    for tile in hl.tile(symm.size(0)):
+        acc = hl.zeros([tile], dtype=symm.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def keyed_then_inband_kernel(
     symm: torch.Tensor,
     m: torch.Tensor,
@@ -615,6 +632,53 @@ class TestInbandCodegen(TestCase):
         words = 3 * world * n // 2 + 2 * (2 * world * n) + 1
         self.assertIn(f"(x, {words}, torch.uint64, True)", code)
         self.assertIn("tile_dependency_peer_epoch << 32", code)
+        self.assertIn("tile_dependency_peer_epoch % 3", code)
+
+    def test_inband_lamport_rows_fill_words(self) -> None:
+        """A Lamport word holds 8 bytes of a tile row: rows of one fp32
+        element under every config make no candidate (the search proposes
+        none, and a request refuses the config), and a config whose tuned rows
+        fill no word refuses."""
+        world = 4
+        group = fake_world(world)
+        symm, x = torch.zeros(2, 64)
+        with cuda_metadata_trace():
+            with self.assertLogs(tile_dependency.log, "INFO") as logs:
+                bound = cpu_bind(inband_unit_tiles_kernel, (symm, x, group))
+            config = bound.config_spec.default_config().config
+            self.assertEqual(bound.config_spec.cross_loop_inband_protocol.length, 0)
+            self.assertNotIn("cross_loop_inband_protocol", config)
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "this kernel has no Lamport candidate"
+            ):
+                bound.to_triton_code(
+                    helion.Config(
+                        **{**config, "cross_loop_inband_protocol": ["lamport"]}
+                    )
+                )
+            symm, x = torch.zeros(2, 4096)
+            bound = cpu_bind(
+                pipelined_allreduce_kernel, (symm, x, group, "inband", world)
+            )
+            config = bound.config_spec.default_config().config
+            lamport = {**config, "cross_loop_inband_protocol": ["lamport"]}
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig,
+                r"cross_loop_inband_protocol\[0\]='lamport': symm's tiles' rows "
+                "of 1 elements do not fill 8-byte words",
+            ):
+                bound.to_triton_code(
+                    helion.Config(**{**lamport, "block_sizes": [1, 1024]})
+                )
+            code = bound.to_triton_code(
+                helion.Config(**{**lamport, "block_sizes": [2, 1024]})
+            )
+        (line,) = [line for line in logs.output if "on peers/symm" in line]
+        self.assertIn(
+            "use inband (epoch words: its tiles' rows fill no 8-byte word under "
+            "any config)",
+            line,
+        )
         self.assertIn("tile_dependency_peer_epoch % 3", code)
 
     def test_unit_tile_on_a_size_one_dim_polls_like_a_scalar_index(self) -> None:

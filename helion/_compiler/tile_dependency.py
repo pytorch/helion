@@ -4927,53 +4927,11 @@ class TileDependencyGraph:
     ) -> int | None:
         """Elements a store tile writes along ``dim`` from a multiple of their
         count, or None if unknown."""
-        extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-        if dim not in store.subscript_dims:
-            return extent
-        position = store.subscript_dims.index(dim)
-        block_id = store.subscript_affine_block_ids[position]
-        family = self.task_families[store.root]
-        axis = None if block_id is None else family.axis(block_id)
-        span = (
-            store.subscript_dense_spans[position]
-            if position < len(store.subscript_dense_spans)
-            else None
-        )
-        if store.subscript_is_full_slice[position]:
-            return extent
-        if span is not None:
-            extent = block_size(span[0]) * span[1]
-            return None if span[2] % extent else extent
-        if (
-            axis is not None
-            and axis.canonical_origin
-            and store.subscript_index_scales[position] == 1
-            and store.subscript_offsets[position] == 0
-            and not store.subscript_is_scalar[position]
-        ):
-            return block_size(axis.block_id)
-        offset = store.subscript_offsets[position]
-        if block_id is None and store.subscript_is_scalar[position]:
-            return None if offset is None else 1
-        static = (
-            store.subscript_static_extents[position]
-            if position < len(store.subscript_static_extents)
-            else None
-        )
-        # A proved contiguous static vector, like hl.arange(n), from its offset.
-        if block_id is None and offset is not None and static:
-            return None if offset % static else static
-        return None
+        return _inband_extent(self.task_families, store, dim, block_size)
 
     def inband_row(self, store: TileAccess, block_size: Callable[[int], int]) -> int:
         """Consecutive elements each store tile writes, aligned to their count."""
-        dim = len(store.tensor_shape) - 1
-        row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-        extent = self.inband_extent(store, dim, block_size) or 1
-        stride = _concrete_integer(
-            store.tensor_strides[dim], description="inband stride"
-        )
-        return extent if stride == 1 and row % extent == 0 else 1
+        return _inband_row(self.task_families, store, block_size)
 
     def scatter_position(self, allocation_id: int) -> int | None:
         """The data-dependent row subscript of an inband scatter store, else None."""
@@ -7120,13 +7078,80 @@ LAMPORT_KEYS: dict[torch.dtype, int] = {
 }
 
 
-def _lamport_failure(accesses: list[TileAccess], read_in_full: bool) -> str | None:
+def _inband_extent(
+    task_families: tuple[TaskFamily, ...],
+    store: TileAccess,
+    dim: int,
+    block_size: Callable[[int], int],
+) -> int | None:
+    """``TileDependencyGraph.inband_extent``."""
+    extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
+    if dim not in store.subscript_dims:
+        return extent
+    position = store.subscript_dims.index(dim)
+    block_id = store.subscript_affine_block_ids[position]
+    family = task_families[store.root]
+    axis = None if block_id is None else family.axis(block_id)
+    span = (
+        store.subscript_dense_spans[position]
+        if position < len(store.subscript_dense_spans)
+        else None
+    )
+    if store.subscript_is_full_slice[position]:
+        return extent
+    if span is not None:
+        extent = block_size(span[0]) * span[1]
+        return None if span[2] % extent else extent
+    if (
+        axis is not None
+        and axis.canonical_origin
+        and store.subscript_index_scales[position] == 1
+        and store.subscript_offsets[position] == 0
+        and not store.subscript_is_scalar[position]
+    ):
+        return block_size(axis.block_id)
+    offset = store.subscript_offsets[position]
+    if block_id is None and store.subscript_is_scalar[position]:
+        return None if offset is None else 1
+    static = (
+        store.subscript_static_extents[position]
+        if position < len(store.subscript_static_extents)
+        else None
+    )
+    # A proved contiguous static vector, like hl.arange(n), from its offset.
+    if block_id is None and offset is not None and static:
+        return None if offset % static else static
+    return None
+
+
+def _inband_row(
+    task_families: tuple[TaskFamily, ...],
+    store: TileAccess,
+    block_size: Callable[[int], int],
+) -> int:
+    """``TileDependencyGraph.inband_row``."""
+    dim = len(store.tensor_shape) - 1
+    row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
+    extent = _inband_extent(task_families, store, dim, block_size) or 1
+    stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
+    return extent if stride == 1 and row % extent == 0 else 1
+
+
+def _lamport_failure(
+    accesses: list[TileAccess],
+    read_in_full: bool,
+    task_families: tuple[TaskFamily, ...],
+    fixed_block_size: Callable[[int], int | None],
+) -> str | None:
     """Why an inband allocation's words cannot travel as Lamport words, else None.
 
     A reader zeroes the Lamport words it read in the previous launch's slot,
     and a source writes a slot again three launches on, after reading this
     rank's pushes of the launch in between: every rank must surely poll every
-    word, every launch.
+    word, every launch.  A Lamport word holds 8 bytes of one tile row
+    (``_inband_row``): codegen refuses a config whose rows do not fill words,
+    so rows no config fills (``fixed_block_size``: the block size of an axis
+    no config moves, else None) make no candidate the search would propose.
     """
     store = next(access for access in accesses if access.kind == "store")
     if _scatter_position(store) is not None:
@@ -7139,6 +7164,26 @@ def _lamport_failure(accesses: list[TileAccess], read_in_full: bool) -> str | No
         return f"{store.dtype}: no spare NaN encoding to mean unwritten"
     if not read_in_full:
         return "a rank may not poll every word"
+    lanes = 8 // store.dtype.itemsize
+    moved = False
+
+    def block_size(block_id: int) -> int:
+        nonlocal moved
+        size = fixed_block_size(block_id)
+        moved |= size is None
+        return lanes if size is None else size
+
+    dim = len(store.tensor_shape) - 1
+    if _inband_row(task_families, store, block_size) % lanes and (
+        # A config moves some axis to tiles of whole words, unless the
+        # tensor's last dim is strided or no multiple of a word.
+        not moved
+        or _concrete_integer(store.tensor_strides[dim], description="inband stride")
+        != 1
+        or _concrete_integer(store.tensor_shape[dim], description="inband shape")
+        % lanes
+    ):
+        return "its tiles' rows fill no 8-byte word under any config"
     return None
 
 
@@ -7556,9 +7601,22 @@ def build_tile_dependency_graph(
         for access in accesses_by_allocation[allocation_id]
         if access.kind == "store" and access.root not in keyed_peer_roots
     }
+
+    def fixed_block_size(block_id: int) -> int | None:
+        if device_ir is None:
+            return None
+        from .compile_environment import CompileEnvironment
+        from .device_ir_analysis import _immovable_extent
+
+        env = CompileEnvironment.current()
+        return _immovable_extent(env, env.config_spec, block_id)
+
     lamport_failures = {
         allocation_id: _lamport_failure(
-            accesses_by_allocation[allocation_id], allocation_id in read_in_full_ids
+            accesses_by_allocation[allocation_id],
+            allocation_id in read_in_full_ids,
+            task_families,
+            fixed_block_size,
         )
         for allocation_id in inband_allocation_ids
     }

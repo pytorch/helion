@@ -1238,17 +1238,22 @@ class TestDsmem(TestCase):
 
     def test_entry_without_a_candidate_refused(self) -> None:
         """An entry set on a kernel with no cluster candidate refuses the
-        config."""
+        config, as does a value that is no list (a bare True)."""
         x = torch.empty([64, 64])
         with gluon_cpu_codegen():
             bound = _add_one_gluon.bind((x,))
             self.assertEqual(bound.config_spec.cross_loop_dsmem.length, 0)
-            with self.assertRaisesRegex(
-                helion.exc.InvalidConfig, "this kernel has no cluster candidate"
-            ):
-                bound.to_triton_code(
-                    helion.Config(block_sizes=[32, 32], cross_loop_dsmem=[True])
-                )
+            for value in ([True], True):
+                with (
+                    self.subTest(value=value),
+                    self.assertRaisesRegex(
+                        helion.exc.InvalidConfig,
+                        "this kernel has no cluster candidate",
+                    ),
+                ):
+                    bound.to_triton_code(
+                        helion.Config(block_sizes=[32, 32], cross_loop_dsmem=value)
+                    )
 
     def test_check_runs_on_the_host(self) -> None:
         """C2's element check builds host tensors whatever the default device

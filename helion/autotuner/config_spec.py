@@ -793,13 +793,6 @@ def dsmem_replicated(size: int, tasks: Sequence[int | None]) -> bool:
     return len(several) > 1 or (len(several) == 1 and several[0] != size)
 
 
-def _warn_dropped(key: str, value: object, reason: str) -> None:
-    """``compile_environment.warn_dropped`` (which imports this module)."""
-    from .._compiler.compile_environment import warn_dropped
-
-    warn_dropped(key, value, reason)
-
-
 class DsmemSlabFacts(NamedTuple):
     """A dsmem candidate's slab under a config (``cross_loop_dsmem``): the
     factors of its elements (the ranges its load reads), of each store's tile
@@ -3294,20 +3287,20 @@ class ConfigSpec:
         ):
             if not (self.supports_config_key(key) and flags.length > 0):
                 requested = config.pop(key, None)
-                # A request is an entry other than the default ("tagged" asks
-                # for nothing a kernel without candidates drops; a dsmem entry
-                # without a candidate refuses the config).
+                # A request (any value but a list of defaults: "tagged" or
+                # False asks for nothing) a kernel without candidates cannot
+                # honor refuses the config.
                 if (
                     self.supports_config_key(key)
-                    and isinstance(requested, (list, tuple))
-                    and any(value != flags.inner.default() for value in requested)
+                    and requested is not None
+                    and not (
+                        isinstance(requested, (list, tuple))
+                        and all(value == flags.inner.default() for value in requested)
+                    )
                 ):
-                    if key == "cross_loop_dsmem":
-                        raise InvalidConfig(
-                            f"cross_loop_dsmem={list(requested)!r}: this kernel has "
-                            f"no {candidate}"
-                        )
-                    _warn_dropped(key, requested, f"this kernel has no {candidate}")
+                    raise InvalidConfig(
+                        f"{key}={requested!r}: this kernel has no {candidate}"
+                    )
                 continue
             values = config.setdefault(key, flags.default())
             if (
