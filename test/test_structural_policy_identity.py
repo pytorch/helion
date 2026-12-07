@@ -133,9 +133,12 @@ def test_kernel_metadata_and_cache_keys_are_frozen() -> None:
     bound = SimpleNamespace(
         kernel=SimpleNamespace(cute_structural_policy=policy),
         env=SimpleNamespace(
+            backend=get_backend_class("cute")(),
+            device=torch.device("cpu"),
             input_alignment_limit=None,
             dispatch_guards_enforced=True,
             symbolic_stride_sources=(),
+            settings=Settings(backend="cute", autotune_effort="none"),
         ),
     )
     assert (

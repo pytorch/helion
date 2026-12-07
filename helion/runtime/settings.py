@@ -404,16 +404,34 @@ def _get_ref_mode() -> RefMode:
     return RefMode.EAGER if interpret else RefMode.OFF
 
 
+def default_dot_precision(
+    backend: str, device: torch.device | int | None = None
+) -> DotPrecision:
+    """Return the static default ``dot_precision`` for ``backend`` on ``device``
+    (or the current host device), ignoring environment variable overrides."""
+    if backend == "pallas":
+        return "default"
+    if is_hip():
+        tf32_ok = (
+            supports_tf32_precision_on_amd()
+            if device is None
+            else supports_tf32_precision_on_amd(device)
+        )
+        return "tf32" if tf32_ok else "ieee"
+    return "tf32"
+
+
 def _get_dot_precision() -> DotPrecision:
     """
     Gets the dot precision setting from the TRITON_F32_DEFAULT environment variable.
     Defaults to 'tf32', 'ieee' if rocm and not CDNA.
     For Pallas, gets the precision setting from the JAX_DEFAULT_MATMUL_PRECISION environment variable, defaulting to 'default'.
     """
-    if _get_backend() == "pallas":
+    backend = _get_backend()
+    if backend == "pallas":
         return _env_get_literal(
             "JAX_DEFAULT_MATMUL_PRECISION",
-            cast("DotPrecision", "default"),
+            default_dot_precision(backend),
             mapping={
                 "default": "default",
                 "high": "high",
@@ -424,14 +442,9 @@ def _get_dot_precision() -> DotPrecision:
             },
         )
 
-    if is_hip():
-        default_precision = "tf32" if supports_tf32_precision_on_amd() else "ieee"
-    else:
-        default_precision = "tf32"
-
     return _env_get_literal(
         "TRITON_F32_DEFAULT",
-        cast("DotPrecision", default_precision),
+        default_dot_precision(backend),
         mapping={k: k for k in get_args(DotPrecision)},
     )
 
@@ -811,6 +824,7 @@ class Settings(_Settings):
     # Not a dataclass field: public serialization, equality and existing cache
     # fingerprints continue to contain only the effective setting values.
     _cute_structural_origins: CuteStructuralOrigins
+    _host_default_dot_precision: DotPrecision
 
     __slots__ = {
         "backend": (
@@ -1421,6 +1435,7 @@ class Settings(_Settings):
         # pyrefly: ignore [bad-argument-type]
         super().__init__(**settings)
         self._cute_structural_origins = CuteStructuralOrigins(**origins)
+        self._host_default_dot_precision = default_dot_precision(self.backend)
 
         if self.backend == "tileir" and os.environ.get("ENABLE_TILE", "0") != "1":
             raise exc.MissingEnableTile
@@ -1524,6 +1539,8 @@ class Settings(_Settings):
             self._cute_structural_origins = CuteStructuralOrigins().with_explicit(
                 *CUTE_STRUCTURAL_SETTINGS
             )
+        if "_host_default_dot_precision" not in self.__dict__:
+            self._host_default_dot_precision = default_dot_precision(self.backend)
 
     def copy(self, **overrides: object) -> Settings:
         """Copy values and origins, marking supplied structural overrides explicit.
@@ -1537,6 +1554,8 @@ class Settings(_Settings):
         result._cute_structural_origins = self._cute_structural_origins.with_explicit(
             *(name for name in CUTE_STRUCTURAL_SETTINGS if name in overrides)
         )
+        if "backend" not in overrides:
+            result._host_default_dot_precision = self._host_default_dot_precision
         return result
 
     @property
