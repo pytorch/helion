@@ -2328,15 +2328,6 @@ class CuteBackend(Backend):
             return self.standalone_config(spec, config, stored=True)
         return super().aot_fallback_config(spec, config)
 
-    def config_is_left_to_the_caller(
-        self, config_spec: ConfigSpec, config: Config
-    ) -> bool:
-        # The ragged-K lowering on a flat buffer whose rows a position can
-        # cut.
-        from .ragged_k_gemm_config import ragged_k_config_is_offered
-
-        return not ragged_k_config_is_offered(config_spec, config)
-
     def autotune_config_is_viable(
         self, config_spec: ConfigSpec, config: Config
     ) -> bool:
