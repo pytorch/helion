@@ -31,7 +31,7 @@ from .cross_loop_dsmem import CLUSTER_FLAG
 from .cross_loop_dsmem import CLUSTER_READY
 from .cross_loop_dsmem import check_dispatch
 from .cross_loop_dsmem import check_replicated
-from .cross_loop_dsmem import config_fallback
+from .cross_loop_dsmem import config_refusal
 from .cross_loop_dsmem import dsmem_transports
 from .cross_loop_dsmem import dsmem_worker_count
 from .cross_loop_dsmem import split_task
@@ -4306,8 +4306,8 @@ def emit_cross_loop_schedule(
         if extent is not None:
             guarded_extents[root] = extent
     if clusters and (uses_packet_dispatch or static_pipeline_plan.continuation_roots):
-        # Of the whole config: every entry goes off at once.
-        raise config_fallback(
+        # Of the whole config: every enabled entry is refused at once.
+        raise config_refusal(
             clusters,
             "C2: packet dispatch" if uses_packet_dispatch else "C2: continuations",
         )
@@ -4333,7 +4333,7 @@ def emit_cross_loop_schedule(
                 else None
             )
             if unfit is not None:
-                raise transport.fallback(f"C2: root {root}: {unfit}")
+                raise transport.refusal(f"C2: root {root}: {unfit}")
     split_multipliers = check_dispatch(
         clusters,
         config=device_function.config,

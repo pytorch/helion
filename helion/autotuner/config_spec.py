@@ -2815,13 +2815,14 @@ class ConfigSpec:
         config["num_threads"] = new_num_threads
 
     def _normalize_dsmem(self, config: dict[str, object]) -> None:
-        """Turn off the ``cross_loop_dsmem`` entries whose slabs break a limit
-        of the config alone (clusters of 1 to ``MAX_CLUSTER_SIZE``, one size
-        for every entry but local and replicated ones, ``MAX_DSMEM_ENTRIES``
-        entries, ``MAX_CLUSTER_SLAB`` bytes of slabs), in candidate order as
-        codegen takes them, so they never regenerate the kernel.  A candidate
-        whose slab has no value here (``DsmemSlabFacts``) keeps its entry for
-        codegen to check, and to count against the later entries' limits."""
+        """Refuse (``exc.InvalidConfig``) a config whose ``cross_loop_dsmem``
+        entries' slabs break a limit of the config alone (clusters of 1 to
+        ``MAX_CLUSTER_SIZE``, one size for every entry but local and replicated
+        ones, ``MAX_DSMEM_ENTRIES`` entries, ``MAX_CLUSTER_SLAB`` bytes of
+        slabs), in candidate order as codegen takes them, or a rule it breaks
+        under every config.  A candidate whose slab has no value here
+        (``DsmemSlabFacts``) keeps its entry for codegen to check, and to count
+        against the later entries' limits."""
         flags = list(cast("list[bool]", config["cross_loop_dsmem"]))
         # Set together from the candidates (``lower_to_device_ir``).
         assert len(self.cross_loop_dsmem_slabs) == len(flags)
@@ -2846,9 +2847,7 @@ class ConfigSpec:
             else:
                 refusal = f"C1: {refusal}"
             if refusal is not None:
-                flags[index] = False
-                _warn_dropped(f"cross_loop_dsmem[{index}]", True, refusal)
-        config["cross_loop_dsmem"] = flags
+                raise InvalidConfig(f"cross_loop_dsmem[{index}]: {refusal}")
 
     def normalize(
         self,
@@ -3374,20 +3373,22 @@ class ConfigSpec:
                     )
             # Only workers that own their tasks carry a dsmem transport
             # (cross_loop_dsmem's C2): the barrier pipeline and dynamic packets
-            # (no ring) keep one tune point.
+            # (no ring) refuse an enabled entry.
             pipeline = config["cross_loop_pipeline"]
-            if "cross_loop_dsmem" in config and (
+            dsmem = cast("list[bool]", config.get("cross_loop_dsmem") or [])
+            if any(dsmem) and (
                 pipeline == "barrier"
                 or (pipeline == "dynamic" and not ring_depth(config, self.backend_name))
             ):
                 reason = f"C2: cross_loop_pipeline={pipeline!r}" + (
                     " without a Gluon ring" if pipeline == "dynamic" else ""
                 )
-                dsmem = cast("list[bool]", config["cross_loop_dsmem"])
-                for index, flag in enumerate(dsmem):
-                    if flag:
-                        _warn_dropped(f"cross_loop_dsmem[{index}]", True, reason)
-                config["cross_loop_dsmem"] = self.cross_loop_dsmem.default()
+                entries = ", ".join(
+                    f"cross_loop_dsmem[{index}]"
+                    for index, flag in enumerate(dsmem)
+                    if flag
+                )
+                raise InvalidConfig(f"{entries}: {reason}")
         dsmem = config.get("cross_loop_dsmem")
         if isinstance(dsmem, list) and any(dsmem):
             self._normalize_dsmem(config)
