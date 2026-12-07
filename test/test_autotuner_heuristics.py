@@ -8319,6 +8319,7 @@ class TestSmallMReductionGrid(TestCase):
             out = torch.empty([m], device=x.device, dtype=torch.float32)
             for tile_m in hl.tile(m):
                 view[tile_m, :] = x[tile_m, :]
+            hl.barrier()
             for tile_m in hl.tile(m):
                 out[tile_m] = view[tile_m, :].to(torch.float32).sum(-1)
             return out
@@ -8330,6 +8331,7 @@ class TestSmallMReductionGrid(TestCase):
             out = torch.empty([m], device=x.device, dtype=torch.float32)
             for tile_m in hl.tile(m):
                 view[tile_m, :] = x[tile_m, :]
+            hl.barrier()
             for tile_m in hl.tile(m):
                 out[tile_m] = view[tile_m, :].to(torch.float32).sum(-1)
             return out
