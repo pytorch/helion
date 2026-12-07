@@ -4580,6 +4580,7 @@ class TestHeuristicRegistry(TestCase):
                 "metal_reread_row",
                 "metal_counted_row_scan",
                 "metal_streaming_reduction",
+                "metal_mpp_stage_nibbles",
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
                 "metal_nax_matmul",
