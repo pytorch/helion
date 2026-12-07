@@ -17,15 +17,17 @@ kernels measured before:
    several switches together; move an ordered knob one value and on while
    that helps; fill a per-site list). A move can be limited to kernels whose
    incumbent reads below a duration, and can be one that stays unless it
-   costs time. The moves a policy lists for a search whose readings hold
-   the launch gap behind the kernel before the candidate
-   (``HeuristicPolicy.sequence_moves``) go ahead of the others in such a
-   search (``_reads_launch_gaps``).
+   costs time. They come in three lists, tried in this order: the moves a
+   policy lists for a search whose readings hold the launch gap behind the
+   kernel before the candidate (``HeuristicPolicy.sequence_moves``), in such
+   a search alone (``_reads_launch_gaps``); its lead moves
+   (``HeuristicPolicy.lead_moves``), the few that gained most; and its other
+   moves (``HeuristicPolicy.moves``).
 3. **Geometry.** Steps of the loops the policy says a config lays out on
    threads (:class:`LoopAxis`), which no change of one knob makes: a loop's
    size and its thread count together, a lane loop together with the width it
-   is read at and, on a kernel without seeds, a thread count away from
-   automatic (``_run_geometry``).
+   is read at and, in a search that starts from no seed, a thread count away
+   from automatic (``_run_geometry``).
 4. **Walk.** Coordinate descent over the other knobs, the ones the policy names
    first; knobs it says to leave as the seed has them are not walked. Then
    the geometry steps again, from the config the walk tuned.
@@ -35,7 +37,66 @@ kernels measured before:
    branch's best config is compared with the incumbent.
 6. **Leftover.** What is left of the budget goes to the seeds that were not
    timed, then to random configs, with a branch from any that reads near the
-   incumbent.
+   incumbent. The random configs end once half or more of the configs that
+   a batch of them counted timed out (not in the search of a kernel of a
+   process group): each of those cost a deadline, far more than a timed
+   config, and the next batch would be drawn the same way.
+
+A search can start from no seed: the kernel has none, neither the compiler's
+nor the user's, or none of them compiled and ran (a backend can decline
+every seed of a kernel when it generates the code). It starts from the
+default config, or from what the recovery of its first batch found (the
+config the kernel runs with untuned, or a random one), and nothing chose
+that config's loop geometry or structure. A seed that ran did, the user's
+as much as the compiler's: a search that starts from one goes through the
+stages above and no others. Before those stages, a search that starts from
+no seed takes these steps, in this order (``_autotune``):
+
+- The lead moves, and the sequence moves where they are due. The steps
+  after them can take a small budget whole, and with ten configs such a
+  search would reach no move at all.
+- The loop layouts (``_run_layouts``). For each loop that a config sizes:
+  that loop whole in a block and read in lanes (at the widest width, on the
+  threads that leave each thread that many elements), with every other loop
+  at its smallest size; and, for three such loops or more, every sized
+  loop but the first one the policy lists whole. That layout takes the
+  policy's first sized loop for the outermost one: it is every loop inside
+  the outermost whole where the policy lists a kernel's loops from the
+  outside in. The CuTe backend lists them by block id, which is the
+  nesting order of nested ``hl.tile`` loops and the registration order
+  where a kernel registers its block sizes itself
+  (``hl.register_block_size``): for such a kernel the layout can hold the
+  outermost loop whole, which costs one trial and gives no wrong result. A
+  thread count or a width that the user pinned stays, and the layout is
+  made around it. A layout that the backend declines, or that does not
+  run, is asked for again in a plain form: as many elements as the loop
+  has threads for, one per thread. The layouts contest the incumbent
+  together. The walk reaches none of them inside a small budget: it
+  changes one knob by one value at a time, and the layout a full search
+  finds for nested loops (the innermost whole, on many threads that read
+  several elements at a time) is many steps of several knobs from the
+  untuned one.
+- A walk of the geometry knobs, the geometry steps, a walk of the loop
+  structure and the branches.
+
+The moves stage then tries every list again from the incumbent these steps
+left; a move whose config was timed before costs nothing.
+
+Where no config of the first batch compiles and runs, the search recovers
+before it gives up (``_recover``): it times the config the kernel runs with
+untuned, then random configs a batch at a time, until one runs or the
+budget ends, and no more than 100 of them where the budget is larger
+(``_RECOVERY_TRIALS``): the cap of a search that runs until it converges is
+not what a kernel on which nothing compiles should cost. Seeds that still
+wait for a slot of their allowance (the first batch left one where its
+configs cost nothing) take it after the first random batch, ahead of the
+others. Until a config has run, every batch is timed as the first one is,
+and the first reading settles the timer of the candidates
+(``_first_batch``). The compile error of the first batch that had one is
+raised when no config runs. In the search of a kernel of a process group
+the recovery ends after its first random batch, and where a batch had a
+compile error by then and nothing ran, the search ends with it there,
+ahead of the seeds that wait.
 
 A step that changes a loop's size or thread count can leave the width of its
 lane loop one that no longer divides it, which a backend ignores: the step
@@ -61,6 +122,12 @@ one, so that a kernel whose every config is declined still ends: the ones
 after them are counted as failed trials. So is every declined config where
 the provider does not name them (a multi-shape search, a kernel of a process
 group).
+
+One kind of config is compiled and timed and not counted: a config of the
+batch that settles the timer of the candidates which the settled timer
+cannot read (``_first_batch``). It has no reading in this search, which does
+not keep it; where a step comes back to its config, that is timed, and
+counted, like any candidate. These are configs of one batch of a search.
 
 ``max_trials`` is the budget. With ``max_generations`` the search runs until
 it converges instead: a generation is a window of ``convergence_window`` timed
@@ -120,6 +187,9 @@ _MAX_VALUES_PER_COORDINATE = 96
 # changes again, spread over its sites.
 _UNORDERED_VALUES_PER_VISIT = 8
 _LIST_VALUES_PER_VISIT = 16
+# The random configs of the last stage end once one in this many, or more,
+# of the configs that a batch of them counted timed out (``_run_leftover``).
+_TIMEOUT_PART = 2
 # The results that cost a compile or a timing: what the budget counts, but
 # for the errors of configs the backend declined (``HeuristicSearch._counted``).
 _COUNTED_STATUSES = frozenset(
@@ -136,6 +206,29 @@ _AXIS_STEPS = ((1, 1), (-1, -1), (1, 0), (0, -1), (-1, 0), (0, 1))
 # The geometry stage times at most one config in this many of the budget
 # (and at most ``geometry_trials``).
 _GEOMETRY_BUDGET_PART = 8
+# The trials of the recovery of a first batch of which nothing ran, where the
+# budget has room for more (``HeuristicSearch._recover``). A kernel whose
+# compiler accepts one config in 36 finds one among that many 94 times in
+# 100. One on which nothing compiles gets its error after them: not after
+# the cap of a search that runs until it converges (800 configs at 20
+# generations), where a window of failures is no progress, nor after a
+# large ``max_trials``.
+_RECOVERY_TRIALS = 100
+
+
+@dataclasses.dataclass
+class _Recovery:
+    """What the recovery of a first batch has left
+    (``HeuristicSearch._recover``): the configs of its own it may count, the
+    configs the backend declines that are free in it and the random batches
+    it may draw; whether it drew one, and whether it stopped for the seeds
+    that still wait, to go on after them."""
+
+    trials: int
+    free: int
+    batches: int
+    drawn: bool = False
+    waits: bool = False
 
 
 class _Axis(NamedTuple):
@@ -324,7 +417,12 @@ class HeuristicSearch(PopulationBasedSearch):
                 fewer: what it can take from the stages after it.
             restart_batch: Configs timed at a time once the stages have
                 nothing left to try: the seeds not timed yet, then random
-                configs. 0 disables the random configs.
+                configs, until the budget ends or, outside a process
+                group, half or more of the configs that a batch of them
+                counted time out (``_run_leftover``). 0 disables the
+                random configs. Also the random
+                configs drawn at a time where nothing of the first batch
+                ran (one where this is 0; ``_recover``).
             restart_ratio: Such a config starts a branch when it reads
                 within this factor of the incumbent.
             convergence_window: A search that runs until it converges
@@ -401,13 +499,40 @@ class HeuristicSearch(PopulationBasedSearch):
         # The config the steps go on from, for an incumbent that a kept move
         # left with another config of its kernel (``_apply_move``).
         self._goes_on_from: dict[int, FlatConfig] = {}
+        # Whether a batch was timed, and whether a config of one ran: until
+        # then every batch is timed as an initial population, and the first
+        # reading settles the timer of the candidates (``_first_batch``).
+        # What the recovery of the first batch has left once it has begun
+        # (``_recover``), and the first compile error that a batch kept
+        # while nothing had run.
+        self._begun = False
         self._timer_settled = False
+        self._recovery: _Recovery | None = None
+        self._first_error: Exception | None = None
         self._compiler_seeds: list[FlatConfig] = []
-        # The policy's loop axes, what the geometry stage may still time and
-        # how many of its steps the search took.
+        # Whether a seed, the compiler's or the user's, compiled and ran
+        # when the search timed its seeds (``_run_seeds``). Where none did,
+        # nothing chose the loop geometry the search starts from: it lays
+        # the loops out first (``_autotune``), and its geometry steps
+        # replace automatic threads (``_axis_step``). The seeds that wait
+        # for the leftover do not change it: the search did not start from
+        # them.
+        self._seed_ran = False
+        # Of the batch that ``_time`` timed last: the configs it counted
+        # and those of them that timed out, as the batch left them. And
+        # whether half or more of the configs that a batch of random
+        # configs counted timed out, which ends them for the search
+        # (``_run_leftover``).
+        self._batch_counted = 0
+        self._batch_timeouts = 0
+        self._restarts_ended = False
+        # The policy's loop axes, what the geometry stage may still time,
+        # how many of its steps the search took and how many loop layouts
+        # it timed (``_run_layouts``).
         self._axes: list[_Axis] = []
         self._geometry_left = 0
         self._geometry_taken = 0
+        self._layouts_timed = 0
         # The seeds not timed yet, in the order the search takes them.
         self._untimed_seeds: Iterator[FlatConfig] = iter(())
         # Why the search ended, for the log and the tests.
@@ -428,7 +553,16 @@ class HeuristicSearch(PopulationBasedSearch):
     def _algorithm_cache_policy(self) -> dict[str, object]:
         return {
             # 2: configs the backend declined are not counted.
-            "heuristic_version": 2,
+            # 3: the policy's lead moves go ahead of its other moves, and of
+            # the loop geometry in a search that starts from no seed; that
+            # is a search of which no seed ran (it was the search of a
+            # kernel without compiler seeds), and it times loop layouts
+            # ahead of its geometry walk; a first batch of which nothing
+            # ran recovers with random batches for as long as the budget
+            # has room (``_RECOVERY_TRIALS`` at most), where it drew one;
+            # and the random configs of the last stage end once half or
+            # more of the configs that a batch of them counted timed out.
+            "heuristic_version": 3,
             "max_trials": self.max_trials,
             "max_generations": self.max_generations,
             "seed_trials": self.seed_trials,
@@ -480,20 +614,27 @@ class HeuristicSearch(PopulationBasedSearch):
             self._timed >= self._budget or self._autotune_budget_exceeded_across_ranks()
         )
 
-    def _note_declined(self, members: Sequence[PopulationMember]) -> None:
+    def _note_declined(
+        self, members: Sequence[PopulationMember], free: int | None = None
+    ) -> None:
         """Of ``members``, the batch just timed, those whose config the
         backend declined when it generated the code are not counted
-        (``_counted``), ``_declined_limit`` of them over the search. Each
-        attempt is one of them, whichever config it was asked as: a user's
-        filter can give many candidates the one config the backend declines,
-        and its code is generated for each that the batch attempted."""
+        (``_counted``), ``_declined_limit`` of them over the search (and
+        ``free`` of them so far, where the caller allows fewer: the first
+        batch's recovery). Each attempt is one of them, whichever config it
+        was asked as: a user's filter can give many candidates the one
+        config the backend declines, and its code is generated for each that
+        the batch attempted."""
         declined = ConfigSet(self.benchmark_provider.batch_declined_configs)
         if not declined:
             return
+        limit = self._declined_limit
+        if free is not None:
+            limit = min(limit, free)
         for member in members:
             if member.status == "error" and member.config in declined:
                 self._declined_seen += 1
-                if len(self._uncounted) < self._declined_limit:
+                if len(self._uncounted) < limit:
                     self._uncounted[id(member)] = member
 
     def _counted(self, member: PopulationMember) -> bool:
@@ -502,22 +643,30 @@ class HeuristicSearch(PopulationBasedSearch):
         return member.status in _COUNTED_STATUSES and id(member) not in self._uncounted
 
     def _time(
-        self, flats: Sequence[FlatConfig], desc: str
+        self, flats: Sequence[FlatConfig], desc: str, *, free: int | None = None
     ) -> list[PopulationMember | None]:
         """Time the configs the budget allows: a member per flat config,
         None for an invalid one, one that was not attempted or one the
         budget left out. A config asked for before gives the member it was
         timed as, and one that generates code already timed the member that
-        holds that code, both at no cost. The budget cuts the batch before
+        holds that code, both at no cost. (The member it is known by once
+        the batch was timed: a config of the batch can repair a member that
+        failed, which the member that holds the kernel then stands for,
+        ``_fold_repaired``, or which leaves the search with that config
+        where the settled timer cannot read the kernel, ``_first_batch``:
+        no member then.) The budget cuts the batch before
         it is timed: a config it left out is not attempted in the place of
         one the backend declined at no cost, unless the caller asks again
-        (the seeds do). The first configs timed are the search's first batch
-        (``_first_batch``); a call without configs before that runs the
-        first batch's recovery alone."""
+        (the seeds do). Until a config has run, each batch is timed as an
+        initial population (``_first_batch``): the seeds' first batch, the
+        batches of its recovery (``_recover``, which gives ``free``) and
+        the seeds that take their slots between those."""
         results: list[PopulationMember | None] = [None] * len(flats)
+        self._batch_counted = self._batch_timeouts = 0
         fresh: list[tuple[int, PopulationMember, Config]] = []
         in_batch: ConfigCache[PopulationMember] = ConfigCache()
         repeats: list[tuple[int, PopulationMember]] = []
+        hits: list[tuple[int, Config]] = []
         for position, flat in enumerate(flats):
             member = self.make_unbenchmarked(_copy_flat(flat))
             if member is None:
@@ -525,6 +674,7 @@ class HeuristicSearch(PopulationBasedSearch):
             known = self._known.get(member.config)
             if known is not None:
                 results[position] = known
+                hits.append((position, member.config))
                 continue
             earlier = in_batch.get(member.config)
             if earlier is not None:
@@ -536,20 +686,14 @@ class HeuristicSearch(PopulationBasedSearch):
             fresh.append((position, member, _stored_config(member.config.config)))
         budget_left = max(self._budget - self._timed, 0)
         fresh = fresh[:budget_left]
-        if not fresh and (self._timer_settled or flats):
-            # Nothing to time. (Only the call without configs starts the
-            # first batch's recovery: ``_run_seeds`` makes it once every
-            # seed was considered and none was a valid config.)
+        if not fresh:
             return results
         members = [member for _, member, _ in fresh]
-        # The config each member is asked for and where its result goes (the
-        # first batch asks for more configs than ``flats``: its recovery's).
-        asked: dict[int, tuple[int | None, Config]] = {
-            id(member): (position, config) for position, member, config in fresh
-        }
+        # The config each member is asked for and where its result goes.
+        asked = {id(member): (position, config) for position, member, config in fresh}
         if not self._timer_settled:
-            self._timer_settled = True
-            kept = self._first_batch(members, budget_left, asked)
+            self._begun = True
+            kept = self._first_batch(members, desc, free)
         else:
             kept = self.benchmark_population(
                 members, desc=desc, raise_if_no_viable_config=False
@@ -561,6 +705,8 @@ class HeuristicSearch(PopulationBasedSearch):
                 member.perfs.append(math.inf)
             if self._counted(member):
                 self._timed += 1
+                self._batch_counted += 1
+                self._batch_timeouts += member.status == "timeout"
             # A config that repeats code already timed is that code's
             # candidate: the member that holds the kernel stands for it.
             holder = self._kernel_holder(member, kept)
@@ -573,12 +719,10 @@ class HeuristicSearch(PopulationBasedSearch):
             # saw that config as a request): what the search timed in a
             # config's own name stands, and only that moves the config a
             # kept move goes on from (``_timed_flat``).
-            if id(member) in asked:
-                position, config = asked[id(member)]
-                self._known[config] = holder
-                self._timed_as[config] = member.flat_values
-                if position is not None:
-                    results[position] = holder
+            position, config = asked[id(member)]
+            self._known[config] = holder
+            self._timed_as[config] = member.flat_values
+            results[position] = holder
             if member.config not in self._known:
                 self._known[member.config] = holder
             if all(holder is not other for other in self.population):
@@ -586,97 +730,201 @@ class HeuristicSearch(PopulationBasedSearch):
         for position, member in repeats:
             if id(member) in resolved:
                 results[position] = resolved[id(member)]
+        self._fold_repaired(kept)
+        # (a member this call found known can be one the batch repaired)
+        for position, config in hits:
+            results[position] = self._known.get(config)
         return results
 
+    def _fold_repaired(self, batch: Sequence[PopulationMember]) -> None:
+        """A member that failed in an earlier batch can take the reading of
+        a config of ``batch`` that generates the same code and ran
+        (``_apply_effective_source_repairs``). In a search that drops
+        source aliases it is an alias of that config's kernel from then on,
+        and the member that holds the kernel stands for it, as it does for
+        an alias that a batch times (``_time``): it takes the configs the
+        repaired member was known by, and that member leaves the
+        population, where the kernel has one entry. The holder is then what
+        ``_time`` returns for a config of the batch that was known as the
+        repaired member, and it is what ``_contest`` reads a repaired
+        member as, which a stage can still hold among the candidates it
+        timed."""
+        if not self._collapses_source_aliases():
+            return
+        for member in [*self.population]:
+            if not self._is_source_alias(member):
+                continue
+            holder = self._kernel_holder(member, batch)
+            if holder is member:
+                # (an alias that stands in for a kernel no config holds)
+                continue
+            self.population = [m for m in self.population if m is not member]
+            for config in [c for c, known in self._known.items() if known is member]:
+                self._known[config] = holder
+
     def _first_batch(
-        self,
-        members: list[PopulationMember],
-        budget_left: int,
-        asked: dict[int, tuple[int | None, Config]],
+        self, members: list[PopulationMember], desc: str, free: int | None
     ) -> list[PopulationMember]:
-        """Time the first batch, whose readings choose the timer of the
-        candidates (``benchmark_initial_population`` does the same for the
-        other searches), and recover where none of it compiled and ran: with
-        the config the kernel runs with untuned, then with random configs,
-        within the budget. So the search returns nothing slower than no
-        tuning at all where that config runs; the compile error is raised
-        only when nothing ran. Members that were never attempted, or that
-        the settled timer cannot read, are not returned. The configs the
-        recovery asks for join ``asked`` (``_time``)."""
+        """Time a batch of a search in which no config has run yet, as an
+        initial population is timed: the first readings choose the timer of
+        the candidates (``benchmark_initial_population`` does the same for
+        the other searches). Of the configs that the backend declines in a
+        batch of the recovery, no more than ``free`` are not counted
+        (``_note_declined``). A batch of which nothing compiled keeps its
+        compile error, and the search the first of them (``_first_error``),
+        which it ends with where nothing runs. Members that were never
+        attempted, or that the settled timer cannot read, are not returned:
+        the search does not keep them, and does not count them (module
+        docstring).
 
-        def ran(batch: Sequence[PopulationMember]) -> bool:
-            return any(m.perfs and math.isfinite(m.perf) for m in batch)
-
-        def time_batch(batch: list[PopulationMember], desc: str) -> None:
-            self._benchmark_initial_batch(
-                batch, desc=desc, raise_if_no_viable_config=False, visited=None
-            )
-            self._note_declined(batch)
-
-        tried: list[PopulationMember] = []
-        error: Exception | None = None
-        if members:
-            time_batch(members, "Initial population")
-            tried.extend(members)
-            error = self.benchmark_provider.take_no_viable_config_error()
-        if not ran(tried):
-            # The configs that were tried, as they were asked for and as
-            # they were timed, which the user's filter can make another
-            # config: the recovery asks for neither again. (A seed the batch
-            # never attempted is none of them: the untuned config may be
-            # one.)
-            seen: ConfigCache[bool] = ConfigCache()
-            for member in tried:
-                seen[asked[id(member)][1]] = True
-                seen[member.config] = True
-
-            def untuned(room: int) -> list[FlatConfig]:
-                return [self._untuned_flat()]
-
-            def random_configs(room: int) -> list[FlatConfig]:
-                # Unique valid draws, within a bounded number of attempts
-                # (the helper lists the configs it was given first).
-                wanted = min(max(self.restart_batch, 1), room)
-                known = [self.config_gen.flatten(config) for config in seen]
-                return self._pad_initial_population_with_unique_random(
-                    known, len(known) + wanted, keep_every_draw=True
-                )
-
-            for desc, flats in (
-                ("Untuned config", untuned),
-                ("Random fallback population", random_configs),
-            ):
-                # (a config the user's filter dropped cost nothing, nor did
-                # one the backend declined)
-                room = budget_left - sum(map(self._counted, tried))
-                batch: list[PopulationMember] = []
-                for flat in flats(room) if room > 0 else []:
-                    member = self.make_unbenchmarked(flat)
-                    if (
-                        member is not None
-                        and len(batch) < room
-                        and member.config not in seen
-                    ):
-                        seen[member.config] = True
-                        batch.append(member)
-                        asked[id(member)] = (
-                            None,
-                            _stored_config(member.config.config),
-                        )
-                if not batch:
-                    continue
-                time_batch(batch, desc)
-                tried.extend(batch)
-                for member in batch:
-                    seen[member.config] = True
-                error = self.benchmark_provider.take_no_viable_config_error() or error
-                if ran(batch):
-                    break
-            if not ran(tried) and error is not None:
-                raise error
-        if tried:
+        The timer is settled over everything tried so far, not this batch
+        alone: a config of this batch that runs can give a member of an
+        earlier one, which failed with the same generated code, its reading
+        (``_apply_effective_source_repairs``), and that member moves to the
+        settled timer with the kernel, or leaves the search with it where
+        that timer cannot read it (``_forget``)."""
+        self._benchmark_initial_batch(
+            members, desc=desc, raise_if_no_viable_config=False, visited=None
+        )
+        self._note_declined(members, free)
+        # (taken from every batch: the provider keeps one at a time)
+        error = self.benchmark_provider.take_no_viable_config_error()
+        self._first_error = self._first_error or error
+        if any(member.perfs and math.isfinite(member.perf) for member in members):
+            self._timer_settled = True
+            earlier = [*self.population]
+            tried = [*earlier, *members]
             self._settle_candidate_timer(tried, None)
-        return tried
+            readable = {id(member) for member in tried}
+            members[:] = [member for member in members if id(member) in readable]
+            self._forget([m for m in earlier if id(m) not in readable])
+        return members
+
+    def _forget(self, members: Sequence[PopulationMember]) -> None:
+        """Take ``members``, which the settled timer cannot read, out of the
+        population and of the configs the search knows: a config of theirs
+        that is asked for again is timed like any candidate."""
+        if not members:
+            return
+        gone = {id(member) for member in members}
+        self.population = [m for m in self.population if id(m) not in gone]
+        for config in [c for c, holder in self._known.items() if id(holder) in gone]:
+            del self._known[config]
+            self._timed_as.pop(config, None)
+
+    def _recover(self, *, waiting: bool = False) -> None:
+        """Look for a config that runs where no config of the first batch
+        did, or where the search has no first batch (no seed is a valid
+        config): time the config the kernel runs with untuned, then random
+        configs, a batch of ``restart_batch`` at a time (one config where
+        that is 0), until a config runs. So the search returns nothing
+        slower than no tuning at all where the untuned config runs, and a
+        kernel whose compiler accepts one config in dozens gets more than
+        one batch to find one.
+
+        Seeds that still wait for a slot of their allowance come before
+        its further batches (``waiting``: ``_run_seeds`` has more seeds to
+        take, and the first batch left them a slot where its configs cost
+        nothing). The recovery then stops after the untuned config and one
+        random batch. The seeds take the slots that are left of the
+        allowance, which the recovery's configs count against as the seeds
+        do, and where none of them ran either, ``_run_seeds`` calls again
+        and the recovery goes on with its random batches.
+
+        The recovery stays within the budget: its configs are counted like
+        any others, and no more of them are asked for than the budget has
+        room for. Its own trials are the room the budget has when it starts,
+        which is the budget less what the first batch counted, or
+        ``_RECOVERY_TRIALS`` where the room is larger (a search that runs
+        until it converges has its whole cap as the budget here, which is
+        not what a kernel on which nothing compiles should cost): it counts
+        no more configs of its own than those, and no more of the configs
+        the backend declines are free in it. The seeds that take their slots
+        between its batches are none of its own. It asks for no config that
+        was tried, and ends when a draw gives it none that was not (a kernel
+        with fewer valid configs than the budget has trials). It draws at
+        most as many batches as it has trials, a batch with a config the
+        backend declined at no cost not being one of them (those are bounded
+        as said, and by ``_declined_limit``): batches of configs that cost
+        nothing, which the user's filter dropped or whose code was tried
+        before, do not go on for ever. Past ``autotune_budget_seconds`` it
+        draws one batch and no further one, since the provider still
+        attempts a few configs of every batch for as long as nothing was
+        measured.
+
+        In the search of a kernel of a process group the recovery is the
+        untuned config and one random batch, and ends there, with or
+        without seeds that wait: the ranks have to take the same steps, and
+        whether a further batch is drawn depends on the time budget, which
+        each rank reads off its own clock. Where nothing ran by then and a
+        batch kept a compile error, that search ends with it here, ahead of
+        the seeds that wait, for which ``_run_seeds`` asks the time budget.
+
+        Where no config runs, the search ends with the first compile error
+        that a batch kept (``_first_batch``; ``_run_seeds`` raises it):
+        that of the seeds' first batch, where it had one, and not that of
+        the last random draw."""
+        begun = self._recovery
+        if begun is None:
+            trials = min(self._budget - self._timed, _RECOVERY_TRIALS)
+            left = self._recovery = _Recovery(trials, trials, max(trials, 1))
+        else:
+            left = begun
+
+        def room() -> int:
+            return min(self._budget - self._timed, left.trials)
+
+        def attempt(flats: Sequence[FlatConfig], desc: str) -> bool:
+            """Time the configs of ``flats`` that were not tried, as many
+            as the recovery has room for; False where there is none to
+            time."""
+            space = room()
+            untried: list[FlatConfig] = []
+            for flat in flats:
+                member = self.make_unbenchmarked(_copy_flat(flat))
+                if (
+                    member is not None
+                    and len(untried) < space
+                    and member.config not in self._known
+                ):
+                    untried.append(flat)
+            if not untried:
+                return False
+            # (a config the user's filter dropped cost nothing, nor did one
+            # the backend declined, for as many of them as are still free)
+            timed, uncounted = self._timed, len(self._uncounted)
+            self._time(untried, desc, free=uncounted + left.free)
+            left.trials -= self._timed - timed
+            left.free -= len(self._uncounted) - uncounted
+            return True
+
+        def random_flats() -> list[FlatConfig]:
+            # Unique valid draws, within a bounded number of attempts (the
+            # helper lists the configs it was given first).
+            wanted = min(max(self.restart_batch, 1), room())
+            known = [self.config_gen.flatten(config) for config in self._known]
+            return self._pad_initial_population_with_unique_random(
+                known, len(known) + wanted, keep_every_draw=True
+            )
+
+        if begun is None:
+            attempt([self._untuned_flat()], "Untuned config")
+        group = self.kernel.env.process_group_name is not None
+        while not self._timer_settled and room() > 0 and left.batches > 0:
+            if left.drawn and (
+                waiting or group or self._autotune_budget_exceeded_across_ranks()
+            ):
+                break
+            left.drawn = True
+            uncounted = len(self._uncounted)
+            if not attempt(random_flats(), "Random fallback population"):
+                # No draw that was not tried: nothing is left to ask for.
+                break
+            if len(self._uncounted) == uncounted:
+                left.batches -= 1
+        left.waits = waiting and not group
+        if group and not self._timer_settled and self._first_error is not None:
+            raise self._first_error
 
     def _contest(
         self, candidates: Sequence[PopulationMember | None], *, keep: bool = False
@@ -692,6 +940,12 @@ class HeuristicSearch(PopulationBasedSearch):
         reading, as a kept move only."""
         holder = self._incumbent
         assert holder is not None
+        # (a candidate that a later batch repaired is its kernel's member:
+        # ``_fold_repaired``)
+        candidates = [
+            None if member is None else self._kernel_holder(member)
+            for member in candidates
+        ]
         lost = self._slower if keep else self._lost
         # A candidate that took this incumbent's place before takes it again
         # (a search that runs until it converges starts its stages over).
@@ -857,7 +1111,24 @@ class HeuristicSearch(PopulationBasedSearch):
         converges has no allowance: it takes its seeds a window at a time,
         for as long as a window's seeds made the incumbent faster (the rule
         its stages follow afterwards), so a kernel with thousands of seeds
-        does not spend the search on them."""
+        does not spend the search on them.
+
+        Whether a seed ran is kept for the stages (``_seed_ran``): one, the
+        user's or the compiler's, that the search asked for here, in any
+        window, and that came back with a candidate reading. A seed that
+        repeats code already timed is that code's member, and ran where the
+        code did. The configs of the first batch's recovery are no seeds,
+        and neither is the default config that a kernel without any seed
+        starts from.
+
+        Where nothing of the first batch ran, its recovery times the
+        untuned config and, while seeds still wait for a slot of the
+        allowance, one random batch (``_recover``). Those seeds take their
+        slots next: the recovery draws its further random batches, which
+        can take the whole budget, only where none of them ran either.
+        Where no config runs at all, the search ends with the first compile
+        error that a batch kept (``_first_batch``), and with
+        ``NoConfigFound`` where none did."""
         seeds, count, requested = self._seed_flats()
         converge = self.max_generations is not None
         if converge:
@@ -881,14 +1152,32 @@ class HeuristicSearch(PopulationBasedSearch):
                     break
                 batch = list(itertools.islice(seeds, room))
                 taken += len(batch)
-                window.extend(self._time(batch, "Seeds"))
+                first = not self._begun
+                members = self._time(batch, "Initial population" if first else "Seeds")
+                window.extend(members)
+                # (without any seed, the config asked for is the default)
+                if (requested or self._compiler_seeds) and any(
+                    member is not None and math.isfinite(self._first(member))
+                    for member in members
+                ):
+                    self._seed_ran = True
+                if first and self._begun and not self._timer_settled:
+                    # Nothing of the first batch ran: the untuned config,
+                    # and one random batch while seeds wait for the slots
+                    # that are left.
+                    self._recover(waiting=taken < count)
             if self._incumbent is None:
-                if not self._timer_settled:
-                    # No seed was a valid config: the first batch is its
-                    # recovery.
-                    self._time([], "Seeds")
+                recovery = self._recovery
+                if not self._timer_settled and (recovery is None or recovery.waits):
+                    # No seed was a valid config: the recovery. Or none of
+                    # the seeds it waited for ran: what is left of it.
+                    self._recover()
                 timed = [m for m in self.population if math.isfinite(self._first(m))]
                 if not timed:
+                    # The first compile error that a batch kept, where one
+                    # did (``_first_batch``).
+                    if self._first_error is not None:
+                        raise self._first_error
                     raise exc.NoConfigFound
                 self._incumbent = min(timed, key=self._first)
                 self._contest(timed)
@@ -1174,12 +1463,13 @@ class HeuristicSearch(PopulationBasedSearch):
         walk makes.
 
         Automatic threads stay automatic where the count they stand for is
-        the step's. Another count replaces them only on a kernel without
-        compiler seeds: there nothing chose them, and the walk's one step
-        from automatic is a single thread; a seed's automatic count is the
-        compiler's choice, and steps away from it did not pay. A lane loop
-        that grows takes its width along where it was read at its full
-        width; one that shrinks keeps a width that divides it
+        the step's. Another count replaces them only where no seed ran
+        (``_seed_ran``: the kernel has none, or all of them failed): there
+        nothing chose them, and the walk's one step from automatic is a
+        single thread; a seed's automatic count is a choice, the compiler's
+        or the user's, and steps away from the compiler's did not pay. A
+        lane loop that grows takes its width along where it was read at its
+        full width; one that shrinks keeps a width that divides it
         (``_fitted``)."""
         base = self._base()
         state = self._axis_state(base, axis)
@@ -1198,7 +1488,7 @@ class HeuristicSearch(PopulationBasedSearch):
         if base[axis.threads] != 0:
             flat[axis.threads] = new_threads
         elif new_threads != min(new_size, axis.most_threads):
-            if self._compiler_seeds:
+            if self._seed_ran:
                 return None
             flat[axis.threads] = new_threads
         if self._axis_state(flat, axis) != (new_size, new_threads):
@@ -1235,6 +1525,216 @@ class HeuristicSearch(PopulationBasedSearch):
         ):
             return None
         return self._fitted(flat)
+
+    def _whole_numbers(self, index: int) -> list[int]:
+        """The whole numbers above zero that the knob at flat coordinate
+        ``index`` searches, in ascending order."""
+        values = self.config_gen.flat_spec[index].search_values(limit=4096)
+        return sorted(v for v in values or () if type(v) is int and v > 0)
+
+    def _sizes(self, axis: _Axis) -> list[int]:
+        """The sizes that the knob of ``axis`` searches, in ascending order;
+        none for a loop that no config sizes."""
+        return [] if axis.size is None else self._whole_numbers(axis.size)
+
+    def _lane_reads(self, flat: FlatConfig, axis: _Axis) -> tuple[int | None, int]:
+        """Where the lane loop of ``axis`` is read under ``flat``, and what
+        it holds beside the axis's own elements: the coordinate of its
+        width (None: none) and the factor a thread's share of ``axis`` is
+        multiplied by. The axis's own width and 1, unless ``flat`` merges
+        the loop with others (``LoopAxis.merged``): a thread of the merged
+        loop walks its share of every one of them, so the factor is the
+        product of the others' shares, and the width is the merged loop's.
+        No width where ``flat`` does not say another loop's share (its
+        thread count does not divide it): the lane loop is not known."""
+        if axis.merged is None or flat[axis.merged] is not True:
+            return axis.width, 1
+        beside = 1
+        for other in self._axes:
+            if other is not axis and other.merged == axis.merged:
+                asked = self._asked(flat, other)
+                if asked is None or asked[0] % asked[1]:
+                    return None, 1
+                beside *= asked[0] // asked[1]
+        return axis.merged_width, beside
+
+    def _layout(self, whole: Sequence[_Axis], *, lanes: bool) -> FlatConfig | None:
+        """The config the steps change (``_base``) with the loops that a
+        config sizes laid out anew: each axis of ``whole`` whole in a block,
+        every other one at the smallest size its knob searches, all of them
+        on automatic threads. Whole is the largest size the knob searches
+        within the loop's extent. A loop whose axis names no extent
+        (``LoopAxis.extent`` 0) has no such bound: the largest size its knob
+        searches stands for the whole loop.
+
+        With ``lanes``, the last axis of ``whole`` is read in lanes: at the
+        widest width its knob searches, on the thread count that leaves
+        each thread that many elements. Where the knob searches no such
+        count (the loop holds more elements than its most threads read at
+        once), it is on the most threads whose share a width divides, read
+        at the widest of those; where the knob searches no width above one,
+        it stays on automatic threads. The lane loop is the one the layout
+        leaves that axis (``_lane_reads``): in a config that merges the
+        loop with others, the width is the merged loop's and a thread's
+        elements are its share of every loop merged. Without ``lanes`` (the
+        plain form) that axis holds as many elements as it has threads for
+        instead: one element per thread, which needs no lane loop.
+
+        A thread count or a width that the user pinned stays, and the
+        layout is made around it. A pinned count of the axis read in lanes
+        is the one count that axis can be on (an automatic one as the
+        count it stands for), and its plain form holds an element for each
+        of those threads; a pinned width is the one width its lane loop
+        can be read at; a pinned count of another axis is left as it is.
+        None where the layout is not to be asked for: it would change a
+        size the user pinned, or set a knob to a value it does not search
+        (a thread count without an automatic value)."""
+        base = self._base()
+        pinned = self.config_gen.overridden_flat_indices
+        flat = _copy_flat(base)
+        lane = whole[-1]
+        elements = 0
+        for axis in self._axes:
+            sizes = self._sizes(axis)
+            if axis.size is None or not sizes:
+                continue
+            size = sizes[0]
+            if any(axis is other for other in whole):
+                bound = axis.extent or sizes[-1]
+                if axis is lane and not lanes:
+                    # One element per thread: no more of them than the
+                    # knob has threads for, or than the count it is
+                    # pinned at.
+                    held = flat[axis.threads]
+                    count = axis.most_threads
+                    if axis.threads in pinned and type(held) is int and held > 0:
+                        count = held
+                    bound = min(bound, count)
+                size = max((v for v in sizes if v <= bound), default=size)
+            flat[axis.size] = size
+            if axis.threads not in pinned:
+                flat[axis.threads] = 0
+            if axis is lane:
+                # (a size past the extent is the extent, as in ``_asked``)
+                elements = min(size, axis.extent) if axis.extent else size
+        width_at, beside = self._lane_reads(flat, lane)
+        if lanes and width_at is not None:
+            # The thread counts and the widths the layout can take: the
+            # values the knobs search, or the one a knob is pinned at.
+            counts = self._whole_numbers(lane.threads)
+            if lane.threads in pinned:
+                asked = self._asked(flat, lane)
+                counts = [] if asked is None else [asked[1]]
+            widths = self._whole_numbers(width_at)
+            if width_at in pinned:
+                held = flat[width_at]
+                widths = [held] if type(held) is int else []
+            # Those, with a width above one, that divide the lane loop into
+            # whole vectors; of them, those that leave a thread one.
+            fits = [
+                (threads, width)
+                for threads in counts
+                for width in widths
+                if width > 1
+                and elements % threads == 0
+                and (elements // threads * beside) % width == 0
+            ]
+            at_once = [
+                (threads, width)
+                for threads, width in fits
+                if elements // threads * beside == width
+            ]
+            if fits:
+                threads, width = (
+                    max(at_once, key=operator.itemgetter(1, 0))
+                    if at_once
+                    else max(fits)
+                )
+                flat[width_at] = width
+                if lane.threads not in pinned:
+                    flat[lane.threads] = threads
+        if any(
+            index in pinned or not self._searches(index, new)
+            for index, (old, new) in enumerate(zip(base, flat, strict=True))
+            if not _same_search_value(old, new)
+        ):
+            return None
+        return self._fitted(flat)
+
+    def _run_layouts(self) -> None:
+        """Time the loop layouts of a search that starts from no seed (no
+        seed compiled and ran, ``_seed_ran``; ``_autotune``), and let them
+        contest the incumbent together. Nothing chose the sizes and thread
+        counts such a search starts from, and the walk gets from them to
+        another layout one value of one knob at a time, which a small
+        budget does not last for.
+
+        One layout per loop axis that a config sizes: that axis whole in a
+        block and read in lanes, every other one at its smallest size
+        (``_layout``). With three such axes or more, one more: every sized
+        axis but the first one the policy lists whole. (With two axes that
+        is the second one's own layout, and with one there is none.) That
+        layout takes the policy's first sized axis for the outermost loop:
+        it is every loop inside the outermost one where the policy lists a
+        kernel's loops from the outside in. The CuTe backend lists a
+        kernel's axes by block id, which is the nesting order of nested
+        ``hl.tile`` loops and the registration order where a kernel
+        registers its block sizes itself (``hl.register_block_size``). For
+        a kernel that registers an inner loop's block size first, the
+        layout can hold the outermost loop whole and an inner one at its
+        smallest size: one trial, and no wrong result. A kernel whose axes
+        have no size has no layout.
+
+        Where a layout is not to be had with lanes, its plain form is asked
+        for in its place: the layout would change a knob the user pinned
+        and the plain form does not (a size pinned at the plain form's; a
+        pinned thread count or width stays in both, ``_layout``); the
+        backend declined it; or it did not run, which is a config that
+        is not valid or that came back without a candidate reading (a
+        compile error, a timeout, a wrong result, one the user's filter
+        dropped). A layout that ran is not asked for again, whatever it
+        read, and neither is one that is the incumbent's own config.
+
+        The layouts are counted like any other config, and one whose code
+        was timed before is free (the layout the search starts from is the
+        incumbent). No more of them are asked for at a time than the budget
+        has room for, as for the seeds: a layout that the budget cut from a
+        batch would come back as one that did not run. So a layout the
+        budget leaves out is asked for in no form, unless a config that
+        cost nothing (one the backend declined, one whose code was timed
+        before) left it a trial; the plain forms come after the layouts
+        with lanes. Nothing is asked for again once the time budget has
+        run out: a batch leaves configs out then."""
+        sized = [axis for axis in self._axes if self._sizes(axis)]
+        wholes: list[Sequence[_Axis]] = [[axis] for axis in sized]
+        if len(sized) >= 3:
+            wholes.append(sized[1:])
+        # Each config to ask for, with the one to ask for where it does not
+        # run. (All of them are made from the config the steps change now:
+        # the stage's one contest comes last.)
+        before = self._timed
+        queue: list[tuple[FlatConfig, FlatConfig | None]] = []
+        for whole in wholes:
+            flat = self._layout(whole, lanes=True)
+            plain = self._layout(whole, lanes=False)
+            if flat is not None:
+                queue.append((flat, plain))
+            elif plain is not None:
+                queue.append((plain, None))
+        timed: list[PopulationMember | None] = []
+        while queue and not self._out_of_budget():
+            room = self._budget - self._timed
+            batch, queue = queue[:room], queue[room:]
+            members = self._time([flat for flat, _plain in batch], "Layouts")
+            timed.extend(members)
+            queue.extend(
+                (plain, None)
+                for (_flat, plain), member in zip(batch, members, strict=True)
+                if plain is not None
+                and (member is None or not math.isfinite(self._first(member)))
+            )
+        self._layouts_timed = self._timed - before
+        self._contest(timed)
 
     def _run_geometry(self) -> None:
         """Step each loop axis by a factor of two where the walk cannot
@@ -1449,18 +1949,29 @@ class HeuristicSearch(PopulationBasedSearch):
         last kernel: the trace reads the candidate's own span behind it,
         and a sequence move costs such a search a trial, as it does where
         the device finishes the work before the host queues the
-        candidate.) Asked after the first batch, which settles the timer
-        (``_first_batch``)."""
+        candidate.) Asked after the seeds: the first batch with a config
+        that ran settled the timer (``_first_batch``)."""
         return (
             self._benchmark_prelude is not None
             and self.settings.autotune_prelude_regime == "flush"
             and self.traces_candidates
         )
 
-    def _run_moves(self) -> None:
-        moves = self.policy.moves
+    def _run_moves(self, *, lead_only: bool = False) -> None:
+        """Try the policy's moves, each from the incumbent of its turn: the
+        sequence moves where the search's readings hold the launch gap
+        (``_reads_launch_gaps``), the lead moves, then its other moves.
+        ``lead_only`` leaves the other moves out: that is what a search
+        that starts from no seed tries ahead of its loop geometry
+        (``_autotune``). The moves are tried again after that geometry, in
+        every branch and in every window of a search that runs until it
+        converges: a move whose config was timed before costs nothing then,
+        and from an incumbent that changed since, it is another config."""
+        moves = self.policy.lead_moves
         if self._reads_launch_gaps():
             moves = (*self.policy.sequence_moves, *moves)
+        if not lead_only:
+            moves = (*moves, *self.policy.moves)
         for move in moves:
             if self._out_of_budget():
                 break
@@ -1508,7 +2019,11 @@ class HeuristicSearch(PopulationBasedSearch):
         """Search from ``start`` as if it were the incumbent, with a budget of
         its own that is renewed while the branch still makes progress and
         has something left to try, then let its best config contest the
-        incumbent."""
+        incumbent. Its first lot starts with the policy's moves
+        (``_run_moves``), the lead moves ahead of the others: from ``start``
+        a move is another config than it was from the incumbent, so one
+        that lost there costs every branch a trial of its lot again, ahead
+        of the branch's walk."""
         holder = self._incumbent
         assert holder is not None
         saved = self._budget
@@ -1568,8 +2083,26 @@ class HeuristicSearch(PopulationBasedSearch):
         timed, most different first, then random configs. A batch at a time,
         with a branch from the fastest of a batch if it reads near the
         incumbent: a structure none of the first seeds has may be the right
-        one."""
+        one.
+
+        The random configs end once half or more of the configs that a
+        batch of them counted timed out (one in ``_TIMEOUT_PART``), after
+        that batch's branch: of the configs the batch counted, which
+        leaves out those timed before and those the backend declined at no
+        cost, the ones the provider reports as "timeout", as the batch
+        left them. That is a config whose compile, or compile and first
+        call, outran the compile deadline, and one whose timing or
+        accuracy check outran the worker's. Either costs its deadline, a
+        minute where a timed config
+        costs seconds, and the batches are drawn alike: on a kernel whose
+        random configs mostly take that long, the rest of the budget would
+        go the same way. That holds for the rest of the search, the later
+        windows of one that runs until it converges included. Not in the
+        search of a kernel of a process group: the ranks have to take the
+        same steps, and a config that timed out on one rank is a peer's
+        failure on the others, which a compile error is too."""
         batch = max(self.restart_batch, 1)
+        group = self.kernel.env.process_group_name is not None
         # At most as many batches as could each time one config. A batch
         # with a config the backend declined at no cost is not one of them:
         # the configs behind it take its trial.
@@ -1580,13 +2113,16 @@ class HeuristicSearch(PopulationBasedSearch):
             flats = list(itertools.islice(self._untimed_seeds, take))
             desc = "Seeds"
             if not flats:
-                if self.restart_batch <= 0:
+                if self.restart_batch <= 0 or self._restarts_ended:
                     break
                 flats = [self.config_gen.random_flat() for _ in range(batch)]
                 desc = "Restarts"
             assert self._incumbent is not None
             uncounted = len(self._uncounted)
             timed = self._time(flats, desc)
+            # (the batch's own tally: the branch below times batches too,
+            # and a config of it can repair a member that timed out here)
+            counted, timeouts = self._batch_counted, self._batch_timeouts
             if len(self._uncounted) == uncounted:
                 batches -= 1
             drawn = [
@@ -1599,6 +2135,17 @@ class HeuristicSearch(PopulationBasedSearch):
                 bar = self._first(self._incumbent) * self.restart_ratio
                 if start is not self._incumbent and self._first(start) < bar:
                     self._branch_from(start)
+            if (
+                desc == "Restarts"
+                and not group
+                and timeouts
+                and timeouts * _TIMEOUT_PART >= counted
+            ):
+                self._restarts_ended = True
+                self.log(
+                    f"Random configs end: {timeouts} of the {counted} configs "
+                    "the last batch counted timed out"
+                )
 
     def _run_stages(self, early: Sequence[int], every: Sequence[int]) -> None:
         """The stages after the seeds, each until it has nothing left to try
@@ -1683,7 +2230,13 @@ class HeuristicSearch(PopulationBasedSearch):
         self._slower = set()
         self._replaced_by = {}
         self._goes_on_from = {}
+        self._begun = False
         self._timer_settled = False
+        self._recovery = None
+        self._first_error = None
+        self._seed_ran = False
+        self._batch_counted = self._batch_timeouts = 0
+        self._restarts_ended = False
         self.stopped_because = ""
         self.population = []
         self._compiler_seeds = [
@@ -1693,6 +2246,7 @@ class HeuristicSearch(PopulationBasedSearch):
         geometry_cap = min(self.geometry_trials, self._budget // _GEOMETRY_BUDGET_PART)
         self._geometry_left = geometry_cap
         self._geometry_taken = 0
+        self._layouts_timed = 0
         budget = (
             f"until convergence (at most {self._budget} timed configs)"
             if converge
@@ -1700,7 +2254,8 @@ class HeuristicSearch(PopulationBasedSearch):
         )
         self.log(
             f"Starting HeuristicSearch {budget}, seed_trials={self.seed_trials}, "
-            f"{len(self.policy.moves)} policy moves, "
+            f"{len(self.policy.lead_moves)} lead and {len(self.policy.moves)} "
+            "other policy moves, "
             f"{len(self._compiler_seeds)} compiler seeds"
         )
         self._run_seeds()
@@ -1722,10 +2277,19 @@ class HeuristicSearch(PopulationBasedSearch):
             before = self._timed
             if converge:
                 self._budget = min(cap, self._timed + self.convergence_window)
-            if rounds == 1 and not self._compiler_seeds:
-                # Nothing chose the default's loop geometry or structure:
-                # those first, then the other structures while most of the
-                # budget is left.
+            if rounds == 1 and not self._seed_ran:
+                # The search starts from no seed (the kernel has none, or
+                # none of them ran), so nothing chose the loop geometry or
+                # structure of its incumbent: those first, then the other
+                # structures while most of the budget is left.
+                # The geometry starts with the loop layouts, which are
+                # further from the incumbent than the walk gets in a small
+                # budget. Ahead of all that the moves that lead every
+                # search (``_run_moves``): the geometry can take a small
+                # budget whole, and a kernel that needs one of those moves
+                # would end without it.
+                self._run_moves(lead_only=True)
+                self._run_layouts()
                 self._walk(self._coordinates(self.policy.geometry), 1)
                 self._run_geometry()
                 self._walk(self._coordinates(self.policy.loop_structure), 1)
@@ -1759,10 +2323,16 @@ class HeuristicSearch(PopulationBasedSearch):
             if self._axes
             else ""
         )
+        # (the layouts of a search that started from no seed)
+        layouts = (
+            f", {self._layouts_timed} of them loop layouts"
+            if self._axes and not self._seed_ran
+            else ""
+        )
         self.log(
             f"HeuristicSearch stops ({self.stopped_because}) after {self._timed} "
-            f"timed configs{declined} in {rounds} round(s){geometry}: best seed "
-            f"{self.format_performance(seeds_best)}, selected "
+            f"timed configs{declined} in {rounds} round(s){layouts}{geometry}: "
+            f"best seed {self.format_performance(seeds_best)}, selected "
             f"{self.format_performance(best.perf)}"
         )
         self.population = [best, *[m for m in self.population if m is not best]]
