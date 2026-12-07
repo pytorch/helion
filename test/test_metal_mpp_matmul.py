@@ -41,6 +41,7 @@ from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_split_p
 from helion._testing.metal import attention_v_converted
+from helion._testing.metal import bits_scaled_products
 from helion._testing.metal import chained_addmm
 from helion._testing.metal import chained_addmm_scaled
 from helion._testing.metal import chained_around_another
@@ -11359,6 +11360,28 @@ class TestMppFold(_MppCase):
                 out, code, msl = _run(fold_scaled, (x, y, s), config)
                 self._folded(code, msl)
                 self.assertIn("simdgroup_multiply_accumulate", msl)
+                _close(out, ref)
+
+    def test_scale_from_bits(self) -> None:
+        """Each tile's column scales decoded from their float16 bits in the
+        update, on MPP and on fragments."""
+        x = torch.randn(48, 128, device=DEVICE)
+        w = torch.randn(32, 128, device=DEVICE)
+        scales = (torch.rand(32, 4, device=DEVICE) + 0.5).half()
+        tiles = torch.einsum(
+            "mtk,ntk->tmn", _d(x).view(48, 4, 32), _d(w).view(32, 4, 32)
+        )
+        ref = (tiles * _d(scales).T[:, None, :]).sum(0)
+        for config, op in (
+            (helion.Config(block_sizes=[16, 16], metal_matmul="mpp"), "matmul2d"),
+            (fragment_config([16, 32]), "simdgroup_multiply_accumulate"),
+        ):
+            with self.subTest(config=config):
+                out, code, msl = _run(
+                    bits_scaled_products, (x, w, scales.view(torch.int16)), config
+                )
+                self._folded(code, msl)
+                self.assertIn(op, msl)
                 _close(out, ref)
 
     def test_int_carry(self) -> None:

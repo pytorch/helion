@@ -3656,6 +3656,21 @@ def _pointwise(node: Node) -> bool:
     )
 
 
+def _moves_elements(node: Node) -> bool:
+    """Whether ``node`` hands each element of its input on in place: an alias,
+    or a bitcast to a type of the same width (``x.view(dtype)`` traces as
+    both; ``codegen_view_dtype_metal`` refuses another width).  A value
+    computed through one is recomputable where its input is, but no
+    cooperative value's update: an alias of the carry names its storage."""
+    if node.target is torch.ops.aten.alias.default:
+        return True
+    return (
+        node.target is torch.ops.aten.view.dtype
+        and _node(node.args[0]).meta["val"].dtype.itemsize
+        == node.meta["val"].dtype.itemsize
+    )
+
+
 class Recomputable:
     """Whether a value can be computed at any (m, n) of a group's tile, by
     any thread, from uniform values, the M and N indices and loads alone.
@@ -3663,9 +3678,10 @@ class Recomputable:
     A 0-d tensor is admitted without looking inside it: it has no block dim,
     so every thread holds the same value, and :func:`elementize` reads it by
     name.  It may hold a threadgroup reduction, whose collective stays at its
-    own statement.  Every other admitted value is an iota, a fill, a load or
-    an element-wise op, none of which exchanges data between threads, so
-    every collective statement an element loop can reach computes a 0-d
+    own statement.  Every other admitted value is an iota, a fill, a load,
+    an element-wise op, an alias or a same-width bitcast
+    (:func:`_moves_elements`), none of which exchanges data between threads,
+    so every collective statement an element loop can reach computes a 0-d
     value.
     """
 
@@ -3719,7 +3735,7 @@ class Recomputable:
             ok = isinstance(node.args[1], (int, float))
         elif node.target is load:
             ok = all(map(self, _seq(node.args[1]))) and self(node.args[2])
-        elif _pointwise(node):
+        elif _pointwise(node) or _moves_elements(node):
             ok = all(map(self, node.all_input_nodes))
         else:
             ok = False

@@ -188,6 +188,26 @@ def rotate_half_rows(x: torch.Tensor, out: torch.Tensor) -> None:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def bits_scaled_products(
+    x: torch.Tensor, w: torch.Tensor, d: torch.Tensor
+) -> torch.Tensor:
+    """Each 32-deep K tile's product scaled by its columns' half-precision
+    scales, which ``d`` holds as int16 bits: a bitcast (``.view``, traced as
+    ``aten.view.dtype`` and ``aten.alias``) decodes them in the update."""
+    m, k = x.size()
+    n = w.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=32):
+            part = x[tile_m, tile_k] @ w[tile_n, tile_k].T
+            scale = d[tile_n, tile_k.begin // 32].view(torch.float16).to(torch.float32)
+            acc = acc + part * scale[None, :]
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def addmm_k_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """A K loop accumulating ``torch.addmm``: every Metal matmul lowering
     takes it."""
