@@ -1,29 +1,33 @@
 # ruff: noqa: ANN001, ANN201, ANN202
 # pyrefly: ignore-errors
 """GLM-5.3 Flash KDA speculative verification as one Gluon megakernel: a KDA
-layer's TP4 shard (16 heads of 128) for one request of T <= 8 draft tokens,
-from the layer's mHC pre output to the FFN's input (the attention -> FFN mHC
-boundary folded into its tail), writing the per-token recurrent states
+layer's TP4 shard (16 heads of 128) for up to 4 requests of T <= 8 draft tokens
+each, from the layer's mHC pre output to the FFN's input (the attention -> FFN
+mHC boundary folded into its tail), writing the per-token recurrent states
 (``intermediate_ssm``) and conv windows that SGLang's commit reads
-(``_setup.kda_reference`` has the PyTorch reference).
+(``_setup.kda_reference`` has the PyTorch reference). The rows of several
+requests are ``_common.window_rows``': request b's token t at row 8 b + t, the
+lanes past its window dead (one request: its T rows).
 
 Roots, in launch order (one persistent CTA per SM, TMA ring):
   1. f_a projection in 8 K splits of 512 (8 tasks); each task also computes its
      split of the beta projection by a register dot from a plain-load alias of
      the hidden states (off the ring); partials into ``pfa`` and ``pbeta``.
   2. g_a projection (the low-rank output gate's first factor), 8 K splits.
-  3. q/k/v projection: [T, 4096] x [6144, 4096]^T per head (its q, k, v rows)
-     in 4 K splits of 1024 (12 tasks a head, 192 tasks, head-major), each
-     split's partial into ``pq`` at the task's head.
-  4. recurrence per (head, 16 value rows) (128 tasks): the decay (the F_B
-     projection of f_a), the causal conv of q, k (all 128 channels) and v (the
-     task's 16 rows), the q/k L2 norm and the delta rule over the T tokens in
-     order; each token's conv window and recurrent state.
-  5. gated RMSNorm per head (16 tasks) with the gate G_B(g_a), the BF16 operand
-     of
-  6. the output projection [T, 2048] x [4096, 2048]^T in 2 K splits (128 tasks),
-     BF16 partials into this rank's symmetric buffer; then the boundary's comb
-     (raw: the previous boundary's logits, their Sinkhorn here);
+  3. q/k/v projection: [rows, 4096] x [6144, 4096]^T per head (its q, k, v
+     rows) in 4 K splits of 1024 (12 tasks a head, 192 tasks, head-major), each
+     split's partial into ``pq`` at the task's head. Every projection takes all
+     rows in one task per weight tile: the weights stream once a step.
+  4. recurrence per (request, head, 16 value rows a request) (128 tasks): the
+     decay (the F_B projection of f_a), the causal conv of q, k (all 128
+     channels) and v (the task's rows), the q/k L2 norm and the delta rule over
+     the request's T tokens in order; each token's conv window and recurrent
+     state (a padding request's slot, -1: zero state, no writes).
+  5. gated RMSNorm per (request, head) (16 tasks a request) with the gate
+     G_B(g_a), the BF16 operand of
+  6. the output projection [rows, 2048] x [4096, 2048]^T in 2 K splits (128
+     tasks), BF16 partials into this rank's symmetric buffer; then the
+     boundary's comb (raw: the previous boundary's logits, their Sinkhorn here);
   7-9. the mHC boundary (``_mhc``): the ranks' partials summed split-major in
      rank order (FP32, BF16), hc_post, the FFN's hc_pre and
      post_attention_layernorm -> the FFN input, R', the FFN's post / comb.
@@ -32,19 +36,22 @@ Split-K partials are summed by their readers in split order and the all-reduce
 in rank order (no atomics): the kernel is deterministic run to run. Lanes past
 the window (T < 8) are masked off every partial load and cache store; their
 register lanes never mix into a window token's values (every cross-lane
-reduction is over channels, the delta rule runs the T tokens only).
+reduction is over channels, the delta rule runs the T tokens only). The norm
+writes them zero, so the output projection and the boundary give them zero
+li and R' (finite post' / comb').
 
 A task waits for a producer root at its first read of that root's output, in
 source order: the recurrence reads f_a's partials (and computes the decay)
 before the q/k/v projection's, and the norm reads the gate before the
 recurrence output. A recurrence task waits for its head's 12 projection tasks
-only (a readiness counter per head: ``pq`` keeps the head an axis of its own),
-so the first heads' recurrences run beside the projection's second wave.
+only (a readiness counter per head: ``pq`` keeps the head an axis of its own,
+and a request's rows are a tile of 8 rows, not an index tensor), so the first
+heads' recurrences run beside the projection's second wave.
 
 ``correctness_check()`` compares every rank with the torch reference (``_setup``) on
 synthetic weights; ``main()`` runs it, then times the kernel with cold weights::
 
-    NVSHMEM_DISABLE_CUDA_VMM=1 PYTHONPATH=. \\
+    GLMF_B=4 GLMF_T=6 NVSHMEM_DISABLE_CUDA_VMM=1 PYTHONPATH=. \\
       python -m torch.distributed.run --standalone --nproc-per-node=4 \\
       pretuned_kernels/megakernels/glm5_3_flash_tp4/kda_tp4.py [--check]
 """
@@ -65,12 +72,12 @@ from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
 from pretuned_kernels.megakernels.kda_mtp._common import conv_tap
 from pretuned_kernels.megakernels.kda_mtp._common import conv_weights
 from pretuned_kernels.megakernels.kda_mtp._common import conv_window
 from pretuned_kernels.megakernels.kda_mtp._common import delta_step
 from pretuned_kernels.megakernels.kda_mtp._common import silu_conv
-from pretuned_kernels.megakernels.kda_mtp._common import token_operands
 import torch
 import torch.distributed as dist
 
@@ -89,6 +96,21 @@ def _psum(p, live):
     0 past the window."""
     p = torch.where(live[None, :, None], p, 0.0)
     return torch.sum(p, dim=0).to(torch.bfloat16).to(torch.float32)
+
+
+def _token_operands(stg, sdec, sbeta, task, d, t, vt):
+    """Token ``t``'s recurrence operands for a task of ``vt`` value rows: q, k,
+    decay [1, 128], v [vt, 1], beta (``kda_mtp``'s ``token_operands`` at any
+    value tile)."""
+    zd = d[None, :] * 0
+    j = hl.arange(vt)[:, None]
+    zj = j * 0
+    q = hl.load(stg, [task + zd, zd, zd + t, d[None, :]])
+    k = hl.load(stg, [task + zd, zd + 1, zd + t, d[None, :]])
+    e = hl.load(sdec, [task + zd, zd + t, d[None, :]])
+    v = hl.load(stg, [task + zj, zj + 2, zj + t, j])
+    b = hl.load(sbeta, [task, t])
+    return q, k, e, v, b
 
 
 def _win3(iconv, row, okt, col, x0, x1, x2, cmask):
@@ -275,7 +297,7 @@ def glmf_kda_tp4(
     hl.specialize(comb_out.stride())
     hl.specialize(comb_s.size())
     hl.specialize(comb_s.stride())
-    tokens = x4.size(0)
+    tokens = x4.size(0)  # the rows: ``_common.window_rows(requests, window)``
     heads = a_log.size(0)
     head = f_b.size(1)
     seg = heads * head
@@ -284,13 +306,32 @@ def glmf_kda_tp4(
     gate_k = w_fa.size(2)
     qkv_splits = w_qkv.size(2)
     out_k = w_out.size(2)  # (host code: a size read in a device loop stays symbolic)
+    # Several requests: request b's window token t at row 8 b + t (lanes past the
+    # window dead). The projections take every row in one task per weight tile
+    # (token tile ``tn``: the weights stream once a step); the recurrence and the
+    # gated norm run per request on its 8 lanes, a tile of the rows (a task reads
+    # the partials of its head and request only).
+    # (Arithmetic, not the _common helpers: pure host statements, gone from the
+    # generated host code.)
+    reqs = (tokens + 7) // 8  # requests_of
+    win = tokens - 8 * (reqs - 1)  # window_of
+    rl = max(8 * reqs, 32 * (reqs // 3))  # lanes (<= 4 requests): one request 8
+    tn = max(16, rl)  # the projections' token tile
+    vt = 16 * reqs  # value rows a recurrence task: 128 tasks at any request count
     assert (
         w_qkv.size(0) == 3 * heads
         and w_qkv.size(1) == head
         and w_fa.size(1) == 8
         and pq.size(1) == qkv_splits
     )
-    assert tokens <= 8 and head == 128 and heads * 8 == stg.size(0)
+    # up to 4 requests (32 rows; 8 requests need a recurrence that fits its value
+    # rows in registers), a slot and scratch row each
+    assert (
+        tokens <= 32
+        and state_idx.size(0) == (tokens + 7) // 8
+        and head == 128
+        and heads * 8 == stg.size(0)
+    )
     assert li.size() == (tokens, hidden) and symmetric_partial.size() == (
         2,
         tokens,
@@ -310,8 +351,8 @@ def glmf_kda_tp4(
     # evicted it.
     hl.prefetch_code()
     # 1. f_a (128 rows) and beta (16 rows), 8 K splits of 512 (8 tasks)
-    for tile_s, tile_m, tile_n in hl.tile([8, 128, tokens], block_size=[1, 128, 16]):
-        t8 = hl.arange(8)
+    for tile_s, tile_m, tile_n in hl.tile([8, 128, tokens], block_size=[1, 128, tn]):
+        t8 = hl.arange(rl)
         j16 = hl.arange(16)
         kk = hl.arange(gate_k)
         hx = hl.load(
@@ -338,7 +379,7 @@ def glmf_kda_tp4(
             )
         pfa[tile_s.begin, tile_n, tile_m] = acc.T
     # 2. g_a (128 rows), 8 K splits of 512 (8 tasks)
-    for tile_s, tile_m, tile_n in hl.tile([8, 128, tokens], block_size=[1, 128, 16]):
+    for tile_s, tile_m, tile_n in hl.tile([8, 128, tokens], block_size=[1, 128, tn]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(gate_k, block_size=64):
             acc = hl.dot(
@@ -353,7 +394,7 @@ def glmf_kda_tp4(
     # of its own (written at the task's head): a recurrence task waits for its
     # head's 12 tasks, not the whole projection.
     for tile_ks, tile_n, tile_h in hl.tile(
-        [3 * qkv_splits, tokens, heads], block_size=[1, 16, 1]
+        [3 * qkv_splits, tokens, heads], block_size=[1, tn, 1]
     ):
         kind = tile_ks.begin // qkv_splits
         sp = tile_ks.begin % qkv_splits
@@ -366,47 +407,79 @@ def glmf_kda_tp4(
             )
         pq[kind, sp, tile_n, tile_h.begin, :] = acc.T
 
-    # 4. per (head, 16 value rows): the F_B decay and beta, the conv (q, k all
-    # channels; v this task's 16), q/k L2 norm, then the delta rule over the
-    # window's tokens in order. The operands go through task-private scratch
-    # (the compiler places the CTA barriers between) so the chain runs in the
-    # state's layout: key vectors [1, 128], value columns [16, 1].
-    for tile_h, tile_v in hl.tile([heads, head], block_size=[1, 16]):
+    # 4. per (request, head, value rows: 16 a request): the F_B decay and beta,
+    # the conv (q, k all channels; v this task's rows), q/k L2 norm, then the
+    # delta rule over the window's tokens in order. The operands go through
+    # task-private scratch (the compiler places the CTA barriers between) so the
+    # chain runs in the state's layout: key vectors [1, 128], value columns
+    # [vt, 1]. Several requests: the request is a tile of 8 rows (its lanes), so
+    # a task still waits for its head's projection tasks only.
+    for rec in hl.tile(
+        [heads, head] if reqs == 1 else [tokens, heads, head],
+        block_size=[1, 16] if reqs == 1 else [8, 1, vt],
+    ):
+        tile_h, tile_v = rec[-2], rec[-1]
         h = tile_h.begin
         v0 = tile_v.begin
         tt = hl.arange(8)
         d = hl.arange(128)
-        vr = v0 + hl.arange(16)
+        vr = v0 + hl.arange(vt)
         zt = tt[:, None] * 0
         z2 = vr[:, None] * 0
-        live = tt < tokens
-        slot = hl.load(state_idx, [0])
-        row = hl.load(iconv_idx, [0])
+        live = tt < win
+        if reqs == 1:
+            slot = hl.load(state_idx, [0])
+            row = hl.load(iconv_idx, [0])
+        else:
+            tile_r = rec[0]  # the request: its 8 lanes
+            slot = hl.load(state_idx, [tile_r.id])
+            row = hl.load(iconv_idx, [tile_r.id])
         ok = slot >= 0
         sl = torch.where(ok, slot, 0)
         # int64 through the loaded slot: the scratch addresses need no widening
-        task = h * 8 + tile_v.id + slot * 0
-        mine = (d >= v0) & (d < v0 + 16)
+        if reqs == 1:
+            task = h * 8 + tile_v.id + slot * 0
+        else:
+            task = (tile_r.id * heads + h) * (head // vt) + tile_v.id + slot * 0
+        mine = (d >= v0) & (d < v0 + vt)
         okt = ((zt + ok) != 0) & live[:, None]
         # every global load first; the f_a and beta sums are this task's first
         # reads of a projection: it waits for f_a here, for q/k/v at _psum
         s8 = hl.arange(8)[:, None, None]
-        fa = torch.sum(
-            hl.load(
-                pfa,
-                [s8, tt[None, :, None], d[None, None, :]],
-                extra_mask=live[None, :, None],
-            ),
-            dim=0,
-        )
-        braw = torch.sum(
-            hl.load(
-                pbeta,
-                [s8, tt[None, :, None], h + zt[None, :, :]],
-                extra_mask=live[None, :, None],
-            ),
-            dim=0,
-        )  # [8, 1]
+        if reqs == 1:
+            fa = torch.sum(
+                hl.load(
+                    pfa,
+                    [s8, tt[None, :, None], d[None, None, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )
+            braw = torch.sum(
+                hl.load(
+                    pbeta,
+                    [s8, tt[None, :, None], h + zt[None, :, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )  # [8, 1]
+        else:
+            fa = torch.sum(
+                hl.load(
+                    pfa,
+                    [s8, tile_r.index[None, :, None], d[None, None, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )
+            braw = torch.sum(
+                hl.load(
+                    pbeta,
+                    [s8, tile_r.index[None, :, None], h + zt[None, :, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )
         fb = hl.load(f_b, [h * 128 + d[:, None], d[None, :]])  # [d, j]
         dtb = hl.load(dt_bias, [h * 128 + zt + d[None, :]])
         al = hl.load(a_log, [h])
@@ -417,7 +490,7 @@ def glmf_kda_tp4(
             rec_state,
             [sl + z2, h + z2, vr[:, None], d[None, :]],
             extra_mask=(z2 + ok) != 0,
-        )  # [16 v, 128 k]
+        )  # [vt v, 128 k]
         beta = torch.sigmoid(braw.to(torch.bfloat16).to(torch.float32))  # [8, 1]
         gate = hl.dot(fa.to(torch.bfloat16), fb.T)  # [8, 128] fp32
         graw = gate.to(torch.bfloat16).to(torch.float32) + dtb
@@ -439,9 +512,14 @@ def glmf_kda_tp4(
         hv1 = conv_window(conv_state, sl, ok, cv, 1)
         hv2 = conv_window(conv_state, sl, ok, cv, 2)
         hv3 = conv_window(conv_state, sl, ok, cv, 3)
-        q_0 = _psum(pq[0, :, :, h, :], live)
-        k_0 = _psum(pq[1, :, :, h, :], live)
-        v_0 = _psum(pq[2, :, :, h, tile_v], live)
+        if reqs == 1:
+            q_0 = _psum(pq[0, :, :, h, :], live)
+            k_0 = _psum(pq[1, :, :, h, :], live)
+            v_0 = _psum(pq[2, :, :, h, tile_v], live)
+        else:
+            q_0 = _psum(pq[0, :, tile_r, h, :], live)
+            k_0 = _psum(pq[1, :, tile_r, h, :], live)
+            v_0 = _psum(pq[2, :, tile_r, h, tile_v], live)
         hl.store(stg, [task + zt, zt, tt[:, None], d[None, :]], q_0)
         hl.store(stg, [task + zt, zt + 1, tt[:, None], d[None, :]], k_0)
         hl.store(stg, [task + zt, zt + 2, tt[:, None], (vr - v0)[None, :]], v_0)
@@ -459,7 +537,7 @@ def glmf_kda_tp4(
         _win3(iconv, row, okt, cv, v_0, v_1, v_2, vr >= 0)
         yq = silu_conv(q_3, q_2, q_1, q_0, wq0, wq1, wq2, wq3)
         yk = silu_conv(k_3, k_2, k_1, k_0, wk0, wk1, wk2, wk3)
-        yv = silu_conv(v_3, v_2, v_1, v_0, wv0, wv1, wv2, wv3)  # [8, 16]
+        yv = silu_conv(v_3, v_2, v_1, v_0, wv0, wv1, wv2, wv3)  # [8, vt]
         hl.store(
             stg,
             [task + zt, zt, tt[:, None], d[None, :]],
@@ -472,8 +550,8 @@ def glmf_kda_tp4(
         )
         hl.store(stg, [task + zt, zt + 2, tt[:, None], (vr - v0)[None, :]], yv)
         okv = (z2 + ok) != 0
-        for t in hl.static_range(tokens):
-            q_t, k_t, e_t, v_t, b_t = token_operands(stg, sdec, sbeta, task, d, t)
+        for t in hl.static_range(win):
+            q_t, k_t, e_t, v_t, b_t = _token_operands(stg, sdec, sbeta, task, d, t, vt)
             st, o_t = delta_step(st, q_t, k_t, e_t, v_t, b_t)
             hl.store(
                 issm,
@@ -481,50 +559,98 @@ def glmf_kda_tp4(
                 st,
                 extra_mask=okv,
             )
-            hl.store(opre, [t + z2, h * 128 + vr[:, None]], o_t)
-    # 5. per head: gated RMSNorm (gate = sigmoid(G_B(g_a))) -> bf16 operand of
-    # the output projection
-    for tile_h in hl.tile(heads, block_size=1):
+            if reqs == 1:
+                hl.store(opre, [t + z2, h * 128 + vr[:, None]], o_t)
+            else:
+                hl.store(opre, [tile_r.begin + t + z2, h * 128 + vr[:, None]], o_t)
+    # 5. per (request, head): gated RMSNorm (gate = sigmoid(G_B(g_a))) -> bf16
+    # operand of the output projection
+    for nrm in hl.tile(
+        [heads] if reqs == 1 else [tokens, heads],
+        block_size=[1] if reqs == 1 else [8, 1],
+    ):
+        tile_h = nrm[-1]
         h = tile_h.begin
         tt = hl.arange(8)
         d = hl.arange(128)
-        live = tt < tokens
-        lane = torch.where(live, tt, 0)
-        slot = hl.load(state_idx, [0])
+        live = tt < win
+        if reqs == 1:
+            lane = torch.where(live, tt, 0)
+            slot = hl.load(state_idx, [0])
+        else:
+            tile_r = nrm[0]  # the request: its 8 lanes
+            slot = hl.load(state_idx, [tile_r.id])
         s8 = hl.arange(8)[:, None, None]
         # the gate first: its projection finishes long before the recurrence
-        ga = torch.sum(
-            hl.load(
-                pga,
-                [s8, tt[None, :, None], d[None, None, :]],
-                extra_mask=live[None, :, None],
-            ),
-            dim=0,
-        )
+        if reqs == 1:
+            ga = torch.sum(
+                hl.load(
+                    pga,
+                    [s8, tt[None, :, None], d[None, None, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )
+        else:
+            ga = torch.sum(
+                hl.load(
+                    pga,
+                    [s8, tile_r.index[None, :, None], d[None, None, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )
         gb = hl.load(g_b, [h * 128 + d[:, None], d[None, :]])  # [d, j]
         nw = hl.load(norm_w, [tt[:, None] * 0 + d[None, :]])  # [8, 128]
         g = torch.sigmoid(
             hl.dot(ga.to(torch.bfloat16), gb.T).to(torch.bfloat16).to(torch.float32)
         )
         # SGLang's verify rounds the recurrence output to BF16 before the norm
-        o = (
-            hl.load(opre, [lane[:, None], h * 128 + d[None, :]])
-            .to(torch.bfloat16)
-            .to(torch.float32)
-        )
+        if reqs == 1:
+            o = (
+                hl.load(opre, [lane[:, None], h * 128 + d[None, :]])
+                .to(torch.bfloat16)
+                .to(torch.float32)
+            )
+        else:
+            o = (
+                hl.load(
+                    opre,
+                    [tile_r.index[:, None], h * 128 + d[None, :]],
+                    extra_mask=live[:, None],
+                )
+                .to(torch.bfloat16)
+                .to(torch.float32)
+            )
         rinv = torch.rsqrt(torch.sum(o * o, dim=1) * (1.0 / 128) + eps)
         on = o * rinv[:, None] * nw * g
-        hl.store(
-            ob,
-            [lane[:, None], tt[:, None] * 0 + h // 8, (h % 8) * 128 + d[None, :]],
-            torch.where((tt[:, None] * 0 + slot) >= 0, on, 0.0).to(torch.bfloat16),
-            extra_mask=live[:, None],
-        )
+        if reqs == 1:
+            hl.store(
+                ob,
+                [lane[:, None], tt[:, None] * 0 + h // 8, (h % 8) * 128 + d[None, :]],
+                torch.where((tt[:, None] * 0 + slot) >= 0, on, 0.0).to(torch.bfloat16),
+                extra_mask=live[:, None],
+            )
+        else:
+            # every lane of the request: the dead ones (and a padding request's)
+            # zero, the output projection's columns
+            hl.store(
+                ob,
+                [
+                    tile_r.index[:, None],
+                    tt[:, None] * 0 + h // 8,
+                    (h % 8) * 128 + d[None, :],
+                ],
+                torch.where(
+                    ((tt[:, None] * 0 + slot) >= 0) & live[:, None], on, 0.0
+                ).to(torch.bfloat16),
+                extra_mask=(tile_r.index < tokens)[:, None],
+            )
     # 6. output projection in 2 K splits (128 tasks of 128 KB: the ring holds
     # most of a task's weights before its input is ready), BF16 into this rank's
     # symmetric partial (stock's AR dtype: the all-reduce's in-band bytes, not
     # its sum, set its latency)
-    for tile_m, tile_n, tile_s in hl.tile([hidden, tokens, 2], block_size=[64, 16, 1]):
+    for tile_m, tile_n, tile_s in hl.tile([hidden, tokens, 2], block_size=[64, tn, 1]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(out_k, block_size=128):
             acc = hl.dot(
@@ -603,16 +729,17 @@ RING_LOADS = frozenset(["w_qkv", "x4", "w_fa", "w_ga", "x8", "w_out", "ob"])
 
 
 def mk_config(bound) -> helion.Config:
-    """The loads of ``RING_LOADS`` through the TMA ring (8 deep), every other
-    access by pointer; one persistent CTA per SM claiming the tasks root by root;
-    every projection's K loop warp-specialized (``k_loops``: each projection is a
-    3-D root, the output projection with a unit split dimension)."""
+    """The loads of ``RING_LOADS`` through the TMA ring (8 deep; 6 at 32 token
+    lanes: the shared memory), every other access by pointer; one persistent CTA
+    per SM claiming the tasks root by root; every projection's K loop
+    warp-specialized (``k_loops``: each projection is a 3-D root, the output
+    projection with a unit split dimension)."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="k_loops")
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=8,
+        num_stages=8 if lanes(bound.fake_args[0].size(0)) <= 16 else 6,
         num_warps=8,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
@@ -621,22 +748,25 @@ def mk_config(bound) -> helion.Config:
 
 @functools.cache
 def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
-    """The kernel's scratch buffers on ``device``, one set for every call."""
+    """The kernel's scratch buffers on ``device`` for ``tokens`` rows
+    (``_common.window_rows``), one set for every call of a width."""
     f32 = torch.float32
     S, D, H = _setup.SEGMENT, _setup.KDA_HEAD_DIM, _setup.KDA_HEADS
+    rows = lanes(tokens)  # the projections' row lanes (one request: LANES)
+    tasks = H * D // V_TILE  # recurrence tasks (V_TILE value rows a request)
 
     def z(*shape: int, dtype=f32):
         return torch.zeros(*shape, device=device, dtype=dtype)
 
     return {
-        "pq": z(3, QKV_SPLITS, LANES, H, D),
-        "pfa": z(GATE_SPLITS, LANES, D),
-        "pga": z(GATE_SPLITS, LANES, D),
-        "pbeta": z(GATE_SPLITS, LANES, H),
-        "stg": z(H * D // V_TILE, 3, LANES, D),
-        "sdec": z(H * D // V_TILE, LANES, D),
-        "sbeta": z(H * D // V_TILE, LANES),
-        "opre": z(LANES, S),
+        "pq": z(3, QKV_SPLITS, rows, H, D),
+        "pfa": z(GATE_SPLITS, rows, D),
+        "pga": z(GATE_SPLITS, rows, D),
+        "pbeta": z(GATE_SPLITS, rows, H),
+        "stg": z(tasks, 3, LANES, D),
+        "sdec": z(tasks, LANES, D),
+        "sbeta": z(tasks, LANES),
+        "opre": z(rows, S),
         "ob": z(tokens, 2, S // 2, dtype=torch.bfloat16),
         "comb_s": z(tokens, 4, 4),
     }
@@ -781,17 +911,97 @@ def _args(t: dict, partial, mhc, out, group_name, raw=False) -> tuple:
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
 
+def _inputs(seed: int, padded: bool = False, device="cuda") -> dict:
+    """``_setup.kda_inputs``' layer for ``_setup.B`` requests of ``_setup.T`` tokens
+    (one request: as is): request b's window in rows 8 b + t (``_setup.pad_rows``,
+    dead lanes zero), its own state slot and scratch row (``padded``: every odd
+    request a padding slot, -1), the scratch rows in reverse order."""
+    t = _setup.kda_inputs(seed=seed, padded=padded and _setup.B == 1, device=device)
+    B, T = _setup.B, _setup.T
+    if B == 1:
+        return t
+    g = torch.Generator(device=device).manual_seed(seed + 1)
+    dense = torch.randn(B * T, _setup.HIDDEN, device=device, generator=g)
+    slots = [-1 if padded and b % 2 else (5 + 3 * b) % 8 for b in range(B)]
+    shape = t["intermediate_ssm"].shape[1:]
+    return {
+        **t,
+        "hidden_states": _setup.pad_rows(dense.to(torch.bfloat16)),
+        "state_indices": torch.tensor(slots, device=device).int(),
+        "intermediate_ssm": torch.full((B + 2, *shape), 42.0, device=device),
+        "intermediate_conv": torch.full(
+            (B + 2, *t["intermediate_conv"].shape[1:]),
+            42.0,
+            device=device,
+            dtype=torch.bfloat16,
+        ),
+        "intermediate_indices": torch.arange(B + 1, 1, -1, device=device).int(),
+    }
+
+
+def _reference(t: dict) -> torch.Tensor:
+    """``_setup.kda_reference`` request by request (the caches written into ``t``):
+    the o_proj partial in ``t``'s rows (BF16 [rows, 4096], dead lanes zero)."""
+    B, T = _setup.B, _setup.T
+    if B == 1:
+        return _setup.kda_reference(t)
+    x = _setup.unpad_rows(t["hidden_states"])
+    parts = [
+        _setup.kda_reference(
+            {
+                **t,
+                "hidden_states": x[b * T : (b + 1) * T],
+                "state_indices": t["state_indices"][b : b + 1],
+                "intermediate_indices": t["intermediate_indices"][b : b + 1],
+            }
+        )
+        for b in range(B)
+    ]
+    return _setup.pad_rows(torch.cat(parts))
+
+
+def _writes_correct(candidate: dict, reference: dict) -> bool:
+    """``_setup.kda_writes_correct`` for every request: the scratch rows of the
+    padding requests (and of none) unchanged, the requests' rows within
+    tolerance."""
+    ok = True
+    for name in _setup.KDA_WRITES:
+        value, want = candidate[name], reference[name]
+        untouched = torch.ones(value.shape[0], dtype=torch.bool, device=value.device)
+        for slot, row in zip(
+            candidate["state_indices"].tolist(),
+            candidate["intermediate_indices"].tolist(),
+            strict=True,
+        ):
+            untouched[row] &= slot < 0
+        ok &= torch.equal(value[untouched], want[untouched])
+        atol, rtol = (2e-3, 8e-3) if name == "intermediate_conv" else (3e-4, 2e-2)
+        ok &= torch.allclose(value.float(), want.float(), atol=atol, rtol=rtol)
+    return ok
+
+
+def _dead_lanes_ok(out) -> bool:
+    """Every output finite; the dead lanes of li and R' zero (several requests)."""
+    ok = all(bool(torch.isfinite(o).all()) for o in out)
+    if _setup.B > 1:
+        dead = torch.ones(_setup.ROWS, dtype=torch.bool, device=out[0].device)
+        dead[_setup.live_rows(device=out[0].device)] = False
+        ok &= not bool(out[0][dead].any()) and not bool(out[1][dead].any())
+    return ok
+
+
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
-    """Every rank its own layer shard and window (``_setup.kda_inputs``), for a
-    request, a padding slot and a request with raw combs in and out: li, R',
+    """Every rank its own layer shard and ``_setup.B`` windows (``_inputs``), for
+    requests, padding slots and requests with raw combs in and out: li, R',
     post', comb' against the boundary of the ranks' ``_setup.kda_reference``
-    partials (``_setup.report_boundary``) and the cache writes against the
-    reference's (``_setup.kda_writes_correct``). Then every case again back to
-    back (no host synchronization) and once more with NaN scratch and outputs:
-    the same bits, cache writes included."""
+    partials, request by request (``_setup.report_boundary``), the cache writes
+    against the reference's (``_writes_correct``), every output finite and the
+    dead lanes zero. Then every case again back to back (no host
+    synchronization) and once more with NaN scratch and outputs: the same bits,
+    cache writes included."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    T, H = _setup.T, _setup.HIDDEN
+    T, H = _setup.ROWS, _setup.HIDDEN  # GLMF_B requests of GLMF_T tokens
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     t = _setup.boundary_inputs(seed=11, device=device)
     launches, ok = [], True
@@ -802,7 +1012,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     ):
         if raw:  # the comb as logits
             t = dict(t, comb=_setup.comb_logits(seed=5, device=device))
-        inputs = _setup.kda_inputs(seed=3 + rank, padded=padded, device=device)
+        inputs = _inputs(seed=3 + rank, padded=padded, device=device)
         reference = {**inputs, **{n: inputs[n].clone() for n in _setup.KDA_WRITES}}
         out = _mhc.new_outputs(t["r"])
         args = _args(
@@ -812,20 +1022,22 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         kernel(*args)
         torch.cuda.synchronize()
         rows = []
-        ok &= _setup.report_boundary(
-            rows, out, _setup.kda_reference(reference), t, group, raw
-        )
-        writes = _setup.kda_writes_correct(inputs, reference)
+        ok &= _setup.report_boundary(rows, out, _reference(reference), t, group, raw)
+        writes = _writes_correct(inputs, reference)
         rows.append(f"  {'cache writes':<22} {'ok' if writes else 'DIFFER  <-- FAIL'}")
-        ok &= writes
+        dead = _dead_lanes_ok(out)
+        rows.append(
+            f"  {'finite, dead lanes 0':<22} {'ok' if dead else 'NO  <-- FAIL'}"
+        )
+        ok &= writes and dead
         written = [inputs[n] for n in _setup.KDA_WRITES]
         launches.append((functools.partial(kernel, *args), [*out, *written]))
         if verbose or not ok:
-            say(f"rank{rank} {name}\n" + "\n".join(rows))
+            say(f"rank{rank} B={_setup.B} T={_setup.T} {name}\n" + "\n".join(rows))
     poisoned = [
         *launches[-1][1][:4],
         *scratch(device, T).values(),
-        *_mhc.scratch(device, H).values(),
+        *_mhc.scratch(device, H, T).values(),
     ]
     back_to_back, nan = _setup.repeat_bitwise(launches, poisoned)
     ok &= back_to_back and nan
@@ -839,18 +1051,19 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
 
 def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     """Cold-weight timing: ``LAYERS`` distinct layers (default 8: weights and
-    states) back to back, ``REPS`` times (default 4) in one CUDA graph."""
+    states) of ``_setup.B`` requests back to back, ``REPS`` times (default 4) in
+    one CUDA graph."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
-    T = _setup.T
+    T = _setup.ROWS
     t = _setup.boundary_inputs(device=device)
     mhc, out = _mhc.boundary_operands(t), _mhc.new_outputs(t["r"])
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     args = [
         _args(
-            _setup.kda_inputs(seed=1000 * i + rank, device=device),
+            _inputs(seed=1000 * i + rank, device=device),
             partial,
             mhc,
             out,
@@ -866,7 +1079,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
     median, minimum = graph_time(step, layers, reps)
     if verbose:
-        say(f"rank{rank} T={T} us/launch med {median:.2f} min {minimum:.2f}")
+        say(
+            f"rank{rank} B={_setup.B} T={_setup.T} rows={T} us/launch med {median:.2f} "
+            f"min {minimum:.2f}"
+        )
     return {T: {"latency_us": median, "min_latency_us": minimum}}
 
 
