@@ -58,6 +58,7 @@ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_til
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import clamped_swiglu_nvfp4
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import nvfp4_pairs
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import trtllm_gen_w13
 from pretuned_kernels.megakernels.qwen3_5_moe_tp4._setup import _nvfp4_quant
@@ -121,7 +122,7 @@ def glmf_dense_tp4(
     down_splits = symmetric_partial.size(0)
     # (host code: a size read inside a device loop stays symbolic)
     down_split_steps = down_steps // down_splits
-    assert tokens <= 8 and x.shape[2:] == (32, 16) and w13.shape[1:] == (gu_steps, 256)
+    assert tokens <= 64 and x.shape[2:] == (32, 16) and w13.shape[1:] == (gu_steps, 256)
     assert down_steps % down_splits == 0 and w13_tiles * 64 == down_steps * 512
     assert symmetric_partial.shape[1:] == (tokens, hidden)
     act_q_groups = act_q.view(tokens, w13_tiles, 4, 8)
@@ -151,8 +152,10 @@ def glmf_dense_tp4(
     # and gate rows) over the full K, then SGLang's clamped SwiGLU (after the
     # alpha) and the activation's NVFP4 (``_common.clamped_swiglu_nvfp4``, the
     # MoE shared expert's epilogue); FP32 until the NVFP4 rounding (the stock
-    # path rounds gate|up and the SwiGLU to BF16)
-    for g_tile, g_t in hl.tile([w13_tiles, tokens], block_size=[1, 8]):
+    # path rounds gate|up and the SwiGLU to BF16). Both GEMMs take every row
+    # (several requests: ``_common.window_rows``) in one task per weight tile
+    # (``lanes``): the weights stream once a step.
+    for g_tile, g_t in hl.tile([w13_tiles, tokens], block_size=[1, lanes(tokens)]):
         g_acc = hl.zeros([128, g_t], dtype=torch.float32)
         for g_s in hl.tile(gu_steps, block_size=1):
             g_acc = hl.dot_scaled(
@@ -174,7 +177,9 @@ def glmf_dense_tp4(
     # 3. down per (128-row tile, K split): BF16 partials into this rank's
     # symmetric buffer (the boundary's all-reduce sums every rank's splits: no
     # combine root)
-    for w_m, w_t, w_s in hl.tile([hidden, tokens, down_splits], block_size=[128, 8, 1]):
+    for w_m, w_t, w_s in hl.tile(
+        [hidden, tokens, down_splits], block_size=[128, lanes(tokens), 1]
+    ):
         w_alpha = hl.load(scales, [3])
         w_acc = hl.zeros([w_m, w_t], dtype=torch.float32)
         for w_k in hl.tile(down_split_steps, block_size=1):
@@ -277,17 +282,15 @@ def mk_config(bound) -> helion.Config:
     """The dot operands of ``RING_LOADS`` through the TMA ring, every other
     access by pointer; one persistent CTA per SM claiming tasks root by root;
     the ring roots and their loops warp-specialized (``ring_config_fields``'
-    ``"root_loops"``); the all-reduce in band (Lamport). Every positional list
-    is derived from the bound kernel."""
-    # (Imported here, below the kernel: its source lines stay put.)
-    from pretuned_kernels.megakernels._ring_config import lamport_transports
-
+    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (3 at 64
+    token lanes: the shared memory). Every positional list is derived from the
+    bound kernel."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=4,
+        num_stages=4 if lanes(bound.fake_args[0].size(0)) <= 32 else 3,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
@@ -402,7 +405,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     and outputs: the same bits."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    T = _setup.T
+    T = _setup.ROWS  # GLMF_B requests of GLMF_T tokens (dead lanes zero)
     t = _setup.boundary_inputs(seed=11, device=device)
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     weights = _setup.dense_weights(seed=100 + rank, device=device)
@@ -418,7 +421,12 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             t = dict(t, comb=_setup.comb_logits(seed=5, device=device))
         w = dict(weights, alpha1=weights["alpha1"] * factor)
         g = torch.Generator(device=device).manual_seed(10 * i + rank)
-        x = torch.randn(T, _setup.HIDDEN, generator=g, device=device).to(torch.bfloat16)
+        x = torch.randn(_setup.B * _setup.T, _setup.HIDDEN, generator=g, device=device)
+        x = (
+            _setup.pad_rows(x.to(torch.bfloat16))
+            if _setup.B > 1
+            else x.to(torch.bfloat16)
+        )
         out = _mhc.new_outputs(t["r"])
         args = kernel_args(
             x,
@@ -450,7 +458,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     poisoned = [
         *launches[-1][1],
         *scratch(device, T).values(),
-        *_mhc.scratch(device, _setup.HIDDEN).values(),
+        *_mhc.scratch(device, _setup.HIDDEN, T).values(),
     ]
     back_to_back, nan = _setup.repeat_bitwise(launches, poisoned)
     ok &= back_to_back and nan
@@ -469,7 +477,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
-    T = _setup.T
+    T = _setup.ROWS
     t = _setup.boundary_inputs(device=device)
     mhc, out = _mhc.boundary_operands(t), _mhc.new_outputs(t["r"])
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
@@ -493,7 +501,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
     median, minimum = graph_time(step, layers, reps)
     if verbose:
-        say(f"rank{rank} T={T} us/launch med {median:.2f} min {minimum:.2f}")
+        say(
+            f"rank{rank} B={_setup.B} T={_setup.T} rows={T} us/launch med {median:.2f} "
+            f"min {minimum:.2f}"
+        )
     return {T: {"latency_us": median, "min_latency_us": minimum}}
 
 
