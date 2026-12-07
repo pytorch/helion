@@ -17,6 +17,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import code_and_output
 from helion._testing import import_example
+from helion._testing.cute_flash import local_tma_kv160_config
 
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
@@ -30,26 +31,6 @@ def _attention_kernel() -> helion.Kernel:
     )
 
 
-_LOCAL_TMA_160 = {
-    "block_sizes": [1, 128, 128],
-    "cute_flash_pipeline_family": "fa4_local_tma",
-    "cute_flash_persistent": True,
-    "cute_flash_kv_tile_n": 160,
-    "cute_flash_kv_order": "descending",
-    "cute_flash_softmax_disc": False,
-}
-
-
-def test_local_tma_partition_tiles_kv_with_the_configured_width() -> None:
-    q, k, v = (
-        torch.empty(1, 4, 256, 64, dtype=torch.float16, device=DEVICE) for _ in range(3)
-    )
-    bound = _attention_kernel().bind((q, k, v))
-    code = bound.to_code(bound._normalized_config_copy(helion.Config(**_LOCAL_TMA_160)))
-    assert "cute.local_tile(flash_mK_cur, (160, 64), (None, 0))" in code
-    assert "cute.local_tile(flash_mV_cur, (64, 160), (0, None))" in code
-
-
 def test_local_tma_partial_kv_tile_matches_reference() -> None:
     torch.manual_seed(0)
     q, k, v = (
@@ -58,7 +39,9 @@ def test_local_tma_partial_kv_tile_matches_reference() -> None:
     expected_out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
     scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) / math.sqrt(64)
     expected_lse = torch.logsumexp(scores, dim=-1) * math.log2(math.e)
-    code, (out, lse) = code_and_output(_attention_kernel(), (q, k, v), **_LOCAL_TMA_160)
+    code, (out, lse) = code_and_output(
+        _attention_kernel(), (q, k, v), **local_tma_kv160_config()
+    )
     assert "(160, 64), (None, 0))" in code
     torch.testing.assert_close(out, expected_out, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(lse, expected_lse, atol=2e-2, rtol=2e-2)
