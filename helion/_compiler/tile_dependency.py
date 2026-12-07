@@ -1121,9 +1121,6 @@ class CoordinateRelation:
         projection = KeyPartition.projection(self.target_domain, source)
         if projection is not None and projection.fine_keys_by_coarse_key == self:
             return projection.coarse_key_by_fine_key
-        dense_inverse = _dense_point_fiber_inverse(self)
-        if dense_inverse is not None:
-            return dense_inverse
         separable = _separable_converse(self)
         if separable is not None:
             return separable
@@ -4017,86 +4014,6 @@ def _factor_inverse(
         # pyrefly: ignore [unsupported-operation]
         FloorDiv(high - 1, divisor) + offset + 1,
     ), {axis: (sympy.Max(low, first), sympy.Min(high, first + divisor), 1)}
-
-
-def _dense_point_fiber_inverse(
-    relation: CoordinateRelation,
-) -> CoordinateRelation | None:
-    """Invert one dense mixed-radix point embedding on its exact support."""
-    source, target_domain = relation.source_domain, relation.target_domain
-    piece = relation.pieces[0] if len(relation.pieces) == 1 else None
-    if piece is None or piece.source_bounds_items != _full_bounds(source):
-        return None
-    bounds = piece.source_bounds_items
-    expressions = tuple(
-        (axis, _simplify_logical_expression(begin, source, bounds))
-        for axis, begin, end, step in piece.target_ranges
-        # pyrefly: ignore [unsupported-operation]
-        if step == 1 and sympy.simplify(end - begin) == 1
-    )
-    varying = tuple(pair for pair in expressions if pair[1].free_symbols)
-    if (
-        len(expressions) != len(piece.target_ranges)
-        or len(varying) != 1
-        or not _target_ranges_are_valid(
-            tuple((axis, value, value + 1, 1) for axis, value in expressions),  # pyrefly: ignore [unsupported-operation]
-            source_domain=source,
-            source_bounds=bounds,
-            target_domain=target_domain,
-            clipped=False,
-        )
-    ):
-        return None
-    varying_axis, expression = varying[0]
-    affine = _static_affine_coefficients(expression, domain=source)
-    if affine is None:
-        return None
-    coefficients, offset = affine
-    active = tuple(
-        axis
-        for _value, axis in sorted(
-            (value, axis) for axis, value in coefficients.items() if value
-        )
-    )
-    order = DenseTaskOrder.from_pid(
-        source, active + tuple(axis for axis in source.axis_order if axis not in active)
-    )
-    ordinal = (
-        None
-        if order is None or not order.ordinal_by_task.pieces
-        else _simplify_logical_expression(
-            order.ordinal_by_task.pieces[0].target_ranges[0][1], source, bounds
-        )
-    )
-    if (
-        not active
-        or order is None
-        or ordinal is None
-        or sympy.simplify(expression - offset - ordinal)  # pyrefly: ignore [unsupported-operation]
-        or any(
-            axis != varying_axis and not isinstance(value, sympy.Integer)
-            for axis, value in expressions
-        )
-    ):
-        return None
-    target = coordinate_axis_symbol(varying_axis)
-    ordinal_by_target = CoordinateRelation.point_map(
-        target_domain,
-        order.tasks_by_ordinal.source_domain,
-        (
-            (
-                tuple(
-                    (axis, offset, offset + order.task_count, 1)
-                    if axis == varying_axis
-                    else (axis, value, value + 1, 1)  # pyrefly: ignore [unsupported-operation]
-                    for axis, value in expressions
-                ),
-                # pyrefly: ignore [unsupported-operation]
-                (target - offset,),
-            ),
-        ),
-    )
-    return ordinal_by_target.then(order.tasks_by_ordinal)
 
 
 def _source_bounds_are_disjoint(
