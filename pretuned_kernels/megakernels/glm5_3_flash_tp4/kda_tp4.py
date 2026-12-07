@@ -124,16 +124,17 @@ def _token_operands(stg, sdec, sbeta, task, d, t, vt):
     return q, k, e, v, b
 
 
-def _rows_operands(stg, sdec, sbeta, task, d, t, vr, j):
-    """Token ``t``'s recurrence operands (``t`` a device value) for the value rows
-    ``vr`` of a head's task slot (its stg v columns ``j``): q, k, decay [1, 128],
-    v [len(vr), 1], beta."""
-    zd = d[None, :] * 0
-    zj = vr[:, None] * 0
-    q = hl.load(stg, [task + zd, zd, zd + t, d[None, :]])
-    k = hl.load(stg, [task + zd, zd + 1, zd + t, d[None, :]])
-    e = hl.load(sdec, [task + zd, zd + t, d[None, :]])
-    v = hl.load(stg, [task + zj, zj + 2, zj + t, j[:, None]])
+def _chunked_operands(stg, sdec, sbeta, task, k3, t, v3):
+    """Token ``t``'s recurrence operands (``t`` a device value) for a head's state
+    held as [key chunk, value row, key in chunk] (``k3`` [C, 1, 128 / C] the
+    keys, ``v3`` [1, 128, 1] the value rows): q, k, decay [C, 1, 128 / C], v
+    [1, 128, 1], beta."""
+    zk = k3 * 0
+    zv = v3 * 0
+    q = hl.load(stg, [task + zk, zk, zk + t, k3])
+    k = hl.load(stg, [task + zk, zk + 1, zk + t, k3])
+    e = hl.load(sdec, [task + zk, zk + t, k3])
+    v = hl.load(stg, [task + zv, zv + 2, zv + t, v3])
     b = hl.load(sbeta, [task, t])
     return q, k, e, v, b
 
@@ -650,31 +651,32 @@ def glmf_kda_tp4(
             ok = slot >= 0
             sl = torch.where(ok, slot, 0)
             task = tile_r.id * heads + h + slot * 0
+            # The state as [4 key chunks, 128 value rows, 32 keys]: its
+            # coalesced layout (32 contiguous keys: 4 a thread on 8 lanes, then
+            # the value rows on lanes and warps) keeps a row's chunks in its
+            # thread, so a key sum is in-thread adds and 3 shuffles a row: 24
+            # shuffles a token per thread, 160 as [128, 128] (32 lanes a row).
             vs = hl.arange(128)
-            zs = vs[:, None] * 0
-            okv = (zs + ok) != 0
-            st = hl.load(
-                rec_state,
-                [sl + zs, h + zs, vs[:, None], d[None, :]],
-                extra_mask=okv,
-            )  # [128 v, 128 k]
+            v3 = vs[None, :, None]
+            k3 = hl.arange(4)[:, None, None] * 32 + hl.arange(32)[None, None, :]
+            z3 = v3 * 0
+            okv = (z3 + ok) != 0
+            st = hl.load(rec_state, [sl + z3, h + z3, v3, k3], extra_mask=okv)
             for tok in hl.tile(win, block_size=1):
-                q_t, k_t, e_t, v_t, b_t = _rows_operands(
-                    stg, sdec, sbeta, task, d, tok.begin, vs, vs
+                q_t, k_t, e_t, v_t, b_t = _chunked_operands(
+                    stg, sdec, sbeta, task, k3, tok.begin, v3
                 )
                 st = st * e_t
-                r_t = v_t - torch.sum(st * k_t, dim=1)[:, None]
-                st = st + (b_t * r_t) * k_t
-                o_t = torch.sum(st * q_t, dim=1, keepdim=True)
+                kv = torch.sum(torch.sum(st * k_t, dim=0), dim=1)  # chunks first
+                st = st + (b_t * (v_t - kv[None, :, None])) * k_t
+                o_t = torch.sum(torch.sum(st * q_t, dim=0), dim=1)
                 hl.store(
                     issm,
-                    [row + zs, tok.begin + zs, h + zs, vs[:, None], d[None, :]],
+                    [row + z3, tok.begin + z3, h + z3, v3, k3],
                     st,
                     extra_mask=okv,
                 )
-                hl.store(
-                    opre, [tile_r.begin + tok.begin + zs, h * 128 + vs[:, None]], o_t
-                )
+                hl.store(opre, [tile_r.begin + tok.begin, h * 128 + vs], o_t)
         # SGLang's verify rounds the recurrence output to BF16 before the norm
         if reqs == 1:
             o = (
