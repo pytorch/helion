@@ -61,6 +61,7 @@ from .tile_dependency import DenseTaskOrder
 from .tile_dependency import TileDependencyKind
 from .tile_dependency import _access_interval_expression
 from .tile_dependency import _concrete_integer
+from .tile_dependency import _logical_expression_bounds
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import instantiate_coordinate_domains
 from .tile_dependency import nested_logical_axes
@@ -548,6 +549,9 @@ class _Held:
     pending: str
     next: str
     high: str
+    # A claimed root whose held keys all end in its final wave releases them
+    # once after its loop, with no per-task tests (``held_publication``).
+    end_only: bool = False
 
 
 # No position: past every task of a root.
@@ -6157,11 +6161,18 @@ def emit_cross_loop_schedule(
         """The arrivals ``root``'s workers hold instead of releasing per task.
 
         A worker adds each task's arrivals to its held counts and releases a
-        key's once no later task of its own can arrive on it: once its next
-        position is past the key's last (``last_ordinal_by_source``; positions
-        are the root's task order, which a worker walks upward, statically or
-        by claims), and every held key at the end of its loop.  One drain and
-        one vector release then publish what several tasks wrote.  Every wait
+        key's at the earliest program point where it proves that none of its
+        own later tasks arrives on it, i.e. that its next position is past the
+        key's last (``last_ordinal_by_source``), and every held key at the
+        end of its loop.  Its next position after task p is p + ``task_step``
+        statically and at least p + 1 under claims: when every task's keys
+        end within that, each task's end proves it and nothing is held.  A
+        claimed worker's next position is otherwise known only once claimed,
+        and when every key ends in the final wave only a claim in that wave
+        can pass one: its loop's end, at most its final-wave tasks later,
+        proves it with no test a task (``end_only``).  Else the worker tests
+        its next position after each task.  One drain and one vector release
+        then publish what several tasks wrote.  Every wait
         is an equality on the total, so counts may rise by more than one.  The
         root-barrier arrival (``barrier``) is one more lane, held until the
         worker's last task.
@@ -6174,9 +6185,8 @@ def emit_cross_loop_schedule(
         Not for counters whose arrival runs a continuation (one arrival a
         task), roots publishing to peers, claim groups, warp specialization
         without the ring partitions (no task-loop state), a root with a
-        single task a worker (nothing to hold), a key domain with more lanes
-        than the publishing threads, nor a key with no closed-form last
-        position."""
+        single task a worker, a key domain with more lanes than the
+        publishing threads, nor a key with no closed-form last position."""
         counters = root_counters_by_producer.get(root, ())
         if (
             not counters
@@ -6210,8 +6220,18 @@ def emit_cross_loop_schedule(
                 return None
             held.append((plan, producer, lanes, last))
             lanes += size
-        if lanes + barrier > cta_threads(device_function):
+        claimed = root in claim_indices and guarded_extents.get(root) is not None
+        advance = 1 if claimed else task_step
+        if lanes + barrier > cta_threads(device_function) or all(
+            keys_end_within(root, advance, producer, last)
+            for _plan, producer, _lane, last in held
+        ):
             return None
+        final_wave = static_pipeline_plan.execution_orders[root].task_count - task_step
+        end_only = claimed and all(
+            (bounds := last.value_bounds()) is not None and bounds[0] >= final_wave
+            for _plan, _producer, _lane, last in held
+        )
         return _Held(
             root,
             tuple(held),
@@ -6221,7 +6241,52 @@ def emit_cross_loop_schedule(
             device_function.new_var("tile_dependency_held", dce=False),
             device_function.new_var("tile_dependency_held_next", dce=False),
             device_function.new_var("tile_dependency_held_high", dce=False),
+            end_only,
         )
+
+    def keys_end_within(
+        root: int,
+        advance: int,
+        producer: ReadinessProducer,
+        last: CoordinateRelation,
+    ) -> bool:
+        """Whether each task's keys end (``last``) less than ``advance``
+        positions past it: the largest lag last(key(p)) - p over the root's
+        task order, bounded symbolically (``n // d`` rewritten as
+        ``(n - n mod d) / d`` so the ordinal cancels)."""
+        keys = producer.incidence.keys_by_item
+        if keys is None:
+            return False
+        execution = static_pipeline_plan.execution_orders[root]
+        by_ordinal = execution.tasks_by_ordinal.then(keys)
+        lasts = None if by_ordinal is None else by_ordinal.then(last)
+        if lasts is None or len(lasts.source_domain.axis_order) != 1:
+            return False
+        (axis,) = lasts.source_domain.axis_order
+        ordinal = coordinate_axis_symbol(axis)
+
+        def as_remainder(term: sympy.Expr) -> sympy.Expr:
+            numerator, denominator = term.args
+            return (numerator - sympy.Mod(numerator, denominator)) / denominator
+
+        for piece in lasts.pieces:
+            if len(piece.target_ranges) != 1 or piece.target_ranges[0][3] != 1:
+                return False
+            ((_axis, _begin, end, _step),) = piece.target_ranges
+            lag = sympy.expand(
+                (end - 1 - ordinal).replace(  # pyrefly: ignore[unsupported-operation]
+                    lambda term: isinstance(term, FloorDiv), as_remainder
+                )
+            )
+            bounds = _logical_expression_bounds(
+                lag, lasts.source_domain, piece.source_bounds_items
+            )
+            if bounds is None:
+                return False
+            top = sympy.simplify(bounds[1])
+            if not (top.is_number and top < advance):
+                return False
+        return True
 
     def last_position(last: CoordinateRelation, key: str) -> str:
         """The last position of key ``key`` (a lane vector or a scalar): -1
@@ -6255,7 +6320,10 @@ def emit_cross_loop_schedule(
         return [
             statement_from_string(f"{held.lanes} = tl.arange(0, {held.width})"),
             statement_from_string(f"{held.pending} = tl.zeros_like({held.lanes})"),
-            statement_from_string(f"{held.next} = tl.cast({_NO_POSITION}, tl.int32)"),
+            # An end-only hold is due at the end of the loop whatever it holds.
+            statement_from_string(
+                f"{held.next} = tl.cast({-1 if held.end_only else _NO_POSITION}, tl.int32)"
+            ),
             statement_from_string(f"{held.high} = tl.cast(-1, tl.int32)"),
         ]
 
@@ -6280,15 +6348,21 @@ def emit_cross_loop_schedule(
                             f"{held.pending} = {held.pending} + "
                             f"tl.where({held.lanes} == {offset} + ({key}), 1, 0)"
                         ),
-                        statement_from_string(
-                            f"{position} = tl.cast("
-                            f"{last_position(last, f'({key})')}, tl.int32)"
-                        ),
-                        statement_from_string(
-                            f"{held.next} = tl.minimum({held.next}, {position})"
-                        ),
-                        statement_from_string(
-                            f"{held.high} = tl.maximum({held.high}, {position})"
+                        *(
+                            []
+                            if held.end_only
+                            else [
+                                statement_from_string(
+                                    f"{position} = tl.cast("
+                                    f"{last_position(last, f'({key})')}, tl.int32)"
+                                ),
+                                statement_from_string(
+                                    f"{held.next} = tl.minimum({held.next}, {position})"
+                                ),
+                                statement_from_string(
+                                    f"{held.high} = tl.maximum({held.high}, {position})"
+                                ),
+                            ]
                         ),
                     ],
                 )
@@ -6812,11 +6886,15 @@ def emit_cross_loop_schedule(
                     *task_body,
                     *(
                         []
-                        if held is None
+                        if held is None or held.end_only
                         else held_release(held, f"({local_task})", ran=True)
                     ),
                     statement_from_string(take),
-                    *([] if held is None else held_release(held, index, ran=False)),
+                    *(
+                        []
+                        if held is None or held.end_only
+                        else held_release(held, index, ran=False)
+                    ),
                 ],
                 orelse=[],
             )
@@ -6877,7 +6955,9 @@ def emit_cross_loop_schedule(
             # A guarded loop may end before a held key's last position.
             *(
                 held_release(held, str(_NO_POSITION), ran=False)
-                if held is not None and extent is not None and not claimed
+                if held is not None
+                and extent is not None
+                and (not claimed or held.end_only)
                 else []
             ),
             *no_task_waits,
