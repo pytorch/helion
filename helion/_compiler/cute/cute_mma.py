@@ -151,6 +151,7 @@ from .matmul_utils import strip_new_vars
 from .mma_support import cute_fp32_dot_uses_tf32
 from .mma_support import get_cute_mma_support
 from .mma_support import tcgen05_supports_input_dtype
+from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from .pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from .pipeline_smem import tcgen05_epi_tma_ring_split
 from .pipeline_smem import tcgen05_priced_epilogue_tile
@@ -277,6 +278,8 @@ from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_M
 from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_N
 from .tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
+from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
 from .tcgen05_constants import TCGEN05_SPLIT_K_BARRIER_ID
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
@@ -287,7 +290,10 @@ from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
 from .tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
+from .tcgen05_constants import tcgen05_c_smem_bytes_per_cta
+from .tcgen05_constants import tcgen05_default_epilogue_tile_size
 from .tcgen05_constants import tcgen05_fallback_cluster_shape
+from .tcgen05_constants import tcgen05_flat_pdl_wait_before_tmem_applies
 from .tcgen05_constants import tcgen05_grouped_mn_tile_unseeded
 from .tcgen05_constants import tcgen05_grouped_nm_tile_unseeded
 from .tcgen05_constants import tcgen05_grouped_worklist_block_sizes
@@ -1125,6 +1131,9 @@ class _Tcgen05SchedPipelinePlan:
     # Named barrier pacing the CLC queries to the TMA-load warp's tile starts
     # (``TCGEN05_CLC_QUERY_PACING_CONFIG_KEY`` = "tile"); empty when eager.
     clc_throttle_barrier: str = ""
+    # Hardware multicast CLC pipeline (``PipelineClcFetchAsync`` + direct Tile 0
+    # in consumer roles + ``issue_clc_query(..., multicast=True)``).
+    clc_multicast: bool = False
 
 
 _ConfigLike = Mapping[str, object]
@@ -10563,20 +10572,29 @@ def _build_tma_l2_prefetch(
     loads after the wait read it.
     """
     src = [f"if {args.tma_producer_state}.count == cutlass.Int32(0):"]
-    for atom, view, tile_offset, tile, sharers in (
+    # Each entry carries ``(atom, (views...), tile_offset, tile, sharers)``
+    # so an M-paired tile (``args.tma_gA2``) prefetches both A subtiles inside
+    # one sharer-turns loop without repeating the offset arithmetic.  Under
+    # B-multicast along M (e.g. a 4x1 two-CTA cluster whose two CTA pairs hold
+    # disjoint halves of B), turns step over clusters (``bm * b_mcast``) so
+    # every CTA pair's slice of a k-block is covered.
+    b_mcast = max(1, plan.tcgen05_cluster_m // (2 if plan.tcgen05_is_two_cta else 1))
+    b_tile = plan.bm * b_mcast
+    a_views = (args.tma_gA, args.tma_gA2) if args.tma_gA2 else (args.tma_gA,)
+    for atom, views, tile_offset, tile, sharers in (
         (
             args.tma_atom_a,
-            args.tma_gA,
+            a_views,
             plan.n_offset_var,
             plan.bn,
             -(-plan.n_size // plan.bn),
         ),
         (
             args.tma_atom_b,
-            args.tma_gB,
+            (args.tma_gB,),
             plan.m_offset_var,
-            plan.bm,
-            -(-plan.m_size // plan.bm),
+            b_tile,
+            -(-plan.m_size // b_tile),
         ),
     ):
         first, r, k = (
@@ -10589,7 +10607,7 @@ def _build_tma_l2_prefetch(
             if step > 1
             else "cutlass.Int32(0)"
         )
-        prefetch = f"cute.prefetch({atom}, {view}[None, {k}])"
+        prefetch = [f"cute.prefetch({atom}, {view}[None, {k}])" for view in views]
         src += [
             f"    {first} = {first_src}",
             f"    for {r} in cutlass.range_constexpr({turns}):",
@@ -10600,10 +10618,10 @@ def _build_tma_l2_prefetch(
             # remainder)
             src += [
                 f"        if {k} < cutlass.Int32({kblocks}):",
-                f"            {prefetch}",
+                *(f"            {line}" for line in prefetch),
             ]
         else:
-            src.append(f"        {prefetch}")
+            src.extend(f"        {line}" for line in prefetch)
     stmt = statement_from_string("\n".join(src) + "\n")
     assert isinstance(stmt, ast.If)
     return stmt
@@ -19485,6 +19503,7 @@ def _ab_tma_wrapper_plan(
     tma_tensor_b: str,
     smem_swizzle_a: int | None,
     smem_swizzle_b: int | None,
+    tma_clipped_edges: bool = False,
 ) -> dict[str, object]:
     """The ``tcgen05_ab_tma`` host wrapper plan: the A/B TMA descriptors' facts.
 
@@ -19522,6 +19541,8 @@ def _ab_tma_wrapper_plan(
     }
     if plan.tcgen05_cp_async_a:
         ab_tma_plan["a_cp_async"] = True
+    if tma_clipped_edges:
+        ab_tma_plan["tma_clipped_edges"] = True
     if plan.tcgen05_nm_orientation:
         ab_tma_plan["orientation"] = "nm"
     if plan.row_profile is not None:
@@ -19720,6 +19741,7 @@ def _emit_mma_pipeline(
     paired_prefetch_args: _InitialPrefetchTmaArgs | None = None
     tcgen05_tmem_setup_emitted = False
     tcgen05_tmem_publication: ast.stmt | None = None
+    tcgen05_flat_pdl_wait_before_tmem = False
 
     def _emit_tcgen05_tmem_setup() -> None:
         nonlocal tcgen05_tmem_setup_emitted, tcgen05_tmem_publication
@@ -19835,6 +19857,8 @@ def _emit_mma_pipeline(
                 ).body
             )
         if not tcgen05_alloc_tmem_before_cluster_wait:
+            if tcgen05_flat_pdl_wait_before_tmem:
+                prefix.append(statement_from_string("cute.arch.griddepcontrol_wait()"))
             prefix.append(tcgen05_tmem_allocate_stmt)
         prefix.append(
             statement_from_string(
@@ -20280,6 +20304,8 @@ def _emit_mma_pipeline(
     tcgen05_one_shot_role_scheduler = False
     tcgen05_hoist_tma_role = False
     tcgen05_hoist_persistent_tma_role = False
+    tcgen05_use_direct_clc_multicast = False
+    tcgen05_tma_clipped_edges = False
     tcgen05_tma_wait_after_first_acquire = False
     tcgen05_operand_l2_prefetch = 0
     tcgen05_tma_l2_prefetch = 0
@@ -20733,6 +20759,39 @@ def _emit_mma_pipeline(
         )
         tcgen05_tma_store_full_tiles_only = plan.tma_store_full_tiles_only_for(
             tcgen05_partial_output_tma_store
+        )
+        # Pure-TMA clipped-edge plans (every A/B load zero-fills past M/N/K and
+        # every D store clips at M/N in hardware, with no SIMT fringe store or
+        # scalar K-tail fallback) can safely bake static tensor layouts into the
+        # host wrapper schema: eliminates constant-bank stride loads and keeps
+        # TMA coordinates 32-bit for bulk L2 prefetch (GB300 cold A/B on
+        # swapped 5120x1000x2880 512x144 4x1: -0.16 us sustained / -0.22 mJ
+        # from layout baking alone, plus -0.21 us burst / -0.26 us sustained
+        # once bulk TMA L2 prefetch runs over the baked 32-bit coordinates).
+        tcgen05_tma_clipped_edges = (
+            not plan.tcgen05_static_full_tiles
+            and plan.tcgen05_use_tma_store_epilogue
+            and (
+                tcgen05_partial_output_tma_store
+                or (
+                    plan.tcgen05_static_output_tiles
+                    and plan.tcgen05_role_local_uses_k_tail_tma
+                )
+            )
+            and plan.tcgen05_grouped_plan is None
+            and plan.row_profile is None
+            and not plan.tcgen05_nm_orientation
+            and not plan.tcgen05_cp_async_a
+            and not plan.tcgen05_grouped_dynamic_ab_tensormaps
+            and not plan.tcgen05_grouped_fixed_tensormaps
+            and not plan.tcgen05_grouped_full_allocation_a
+            and not plan.tcgen05_shared_rhs
+            and type(plan.m_size) is int
+            and type(plan.n_size) is int
+            and type(plan.k_total_size) is int
+            and plan.m_size > 0
+            and plan.n_size > 0
+            and plan.k_total_size > 0
         )
         if plan.tcgen05_grouped_worklist_persistent:
             # The worklist output is either covered by an ALL_TILES dynamic
@@ -21386,18 +21445,80 @@ def _emit_mma_pipeline(
         # count is 0 exactly at the first tile's first stage; each thread
         # waits once per ``barrier.cluster.arrive``.
         #
+        # Direct Tile-0 hardware multicast CLC fast path for ungrouped, unbatched
+        # CtaGroup.TWO CLC kernels (``PipelineClcFetchAsync`` +
+        # ``issue_clc_query(..., multicast=True)``). Consumer roles start Tile 0
+        # directly from ``block_idx()`` (enabling TMA role hoisting, deferred
+        # ``pipeline_init_wait``, and hoisted ``tma_partition``) and decode
+        # Tile 1+ from their local multicast CLC response slots with
+        # ``elect_one()`` warp-leader release (32x fewer cross-CTA empty-barrier
+        # arrivals and no ``_cute_store_shared_remote_x4`` mailbox broadcast).
+        # Under default ``cute_pdl_release="auto"``, the TMA-load role releases
+        # dependents once right after its loop exits (once ``try_cancel`` has
+        # drained the launch queue) instead of at entry.
+        tcgen05_use_direct_clc_multicast = bool(
+            tcgen05_persistence_model_str
+            == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            and tcgen05_effective_scheduler_warps > 0
+            and plan.tcgen05_cluster_m == 2
+            and plan.tcgen05_use_cluster_deferred_pipelines
+            and plan.tcgen05_use_role_local_persistent_body
+            and plan.tcgen05_use_role_local_tma_producer
+            and plan.tcgen05_use_role_local_epi
+            and tcgen05_warp_spec.c_input_warps == 0
+            and tcgen05_warp_spec.store_warps == 0
+            and tcgen05_ab_load_warps == 1
+            and tcgen05_epi_warp_groups_value == 1
+            and grouped_mode is None
+            and plan.tcgen05_grouped_plan is None
+            and plan.row_union_plan is None
+            and not plan.tcgen05_grouped_static_persistent
+            and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
+            and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+            and not plan.rhs_rank3_segment_metadata
+            and not plan.tcgen05_nm_orientation
+            and not plan.knobs.ab_startup_prefill
+            and not plan.knobs.materialized_pdl
+            and plan.tcgen05_m_subtile_count == 1
+            and not plan.tcgen05_cp_async_a
+            and df.config.get(
+                TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY,
+                TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL,
+            )
+            == TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
+            and not _tcgen05_swizzle_pads_schedule(
+                df.pid,
+                swizzle=tcgen05_l2_swizzle_size_value,
+                cluster_n=plan.tcgen05_cluster_n,
+            )
+        )
+        df.cute_state.tcgen05.clc_direct_multicast = tcgen05_use_direct_clc_multicast
+        df.cute_state.tcgen05.pdl_clc_after_tma_release = bool(
+            tcgen05_use_direct_clc_multicast
+            and plan.tcgen05_pdl_launch
+            and df.config.get("cute_pdl_release", CUTE_PDL_RELEASE_DEFAULT)
+            == CUTE_PDL_RELEASE_DEFAULT
+        )
         # ``cute_pdl`` on the role-local TMA producer: the role waits for the
         # previous kernel per tile, after the tile's address math and stage 0's
         # acquire (the per-tile statements below).
         tcgen05_tma_wait_after_first_acquire = bool(
-            plan.tcgen05_pdl_launch
+            (plan.tcgen05_pdl_launch or tcgen05_use_direct_clc_multicast)
             and plan.tcgen05_use_role_local_tma_producer
-            and tcgen05_effective_scheduler_warps == 0
+            and (
+                tcgen05_effective_scheduler_warps == 0
+                or tcgen05_use_direct_clc_multicast
+            )
             and not plan.tcgen05_grouped_static_persistent
         )
-        # A plain 2-D 16-bit GEMM released by its TMA warps' dependent-launch
-        # wait: the kernels whose operand rows the L2 prefetches below address
-        # directly (the one-tile prefetch also needs one tile per CTA).  A
+        # A plain 16-bit GEMM released by its TMA warps' dependent-launch
+        # wait: the common envelope of the L2 prefetches below. The per-line
+        # prefetch and PDL warm-up additionally require 2-D operands without a
+        # batch axis (``tcgen05_2d_operand_prefetch``; the one-tile prefetch
+        # also needs one tile per CTA), while the bulk TMA prefetch
+        # (``tcgen05_tma_l2_prefetch``) also covers rank-3 batched one-CTA
+        # grids where both operands carry the batch axis
+        # (``tcgen05_batched_both_operands``).  A
         # grid of 4-CTA clusters (``tcgen05_cluster_n=2``, A multicast across
         # the two pairs) of at most one CTA per SM takes them as the pair grid
         # does, each pair its own tile's rows. bf16 1000x768x128 CR on the
@@ -21426,8 +21547,23 @@ def _emit_mma_pipeline(
         # free slot starts only as this call's clusters exit, and the release
         # test stops its warm-up once the dependency releases.  The prefetches
         # are cache hints either way.
+        # Per-line operand prefetch and PDL warm-up address 2-D operand rows
+        # directly (a batched GEMM's rows would need its batch offset); bulk
+        # TMA prefetch below reads the already batch-sliced TMA views instead,
+        # restricted to batched products where both operands carry the batch
+        # axis so a batch-shared rank-2 operand is not prefetched once per
+        # batch.
+        tcgen05_2d_operand_prefetch = (
+            plan.analysis is None or not plan.analysis.has_leading_passthrough
+        )
+        tcgen05_batched_both_operands = (
+            plan.analysis is not None
+            and plan.analysis.lhs.is_leading_passthrough
+            and plan.analysis.rhs.is_leading_passthrough
+        )
         tcgen05_prefetch_shape = (
             tcgen05_tma_wait_after_first_acquire
+            and not tcgen05_use_direct_clc_multicast
             and not plan.knobs.materialized_pdl
             and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
             and (
@@ -21438,14 +21574,12 @@ def _emit_mma_pipeline(
                     and one_shot_work_ctas <= env.config_spec.num_sm
                 )
             )
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_m_subtile_count in (1, 2)
             and not plan.tcgen05_cp_async_a
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
             and plan.input_dtype in (torch.bfloat16, torch.float16)
-            # (rows of one 2-D operand: a batched GEMM's rows would need its
-            # batch offset)
-            and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+            and (tcgen05_2d_operand_prefetch or tcgen05_batched_both_operands)
         )
         # The lines per operand row a one-tile CTA L2-prefetches ahead of its
         # dependent-launch wait (``_build_operand_l2_prefetch``, emitted with
@@ -21461,7 +21595,11 @@ def _emit_mma_pipeline(
                     num_sm=env.config_spec.num_sm,
                 ),
             )
-            if tcgen05_prefetch_shape and tcgen05_one_tile_per_cta
+            if tcgen05_prefetch_shape
+            and tcgen05_2d_operand_prefetch
+            and plan.tcgen05_m_subtile_count == 1
+            and not tcgen05_use_direct_clc_multicast
+            and tcgen05_one_tile_per_cta
             else 0
         )
         # The flat one-CTA kernel's footprint prefetch, ahead of the
@@ -21497,6 +21635,79 @@ def _emit_mma_pipeline(
             work_ctas=cast("int", one_shot_work_ctas), num_sm=env.config_spec.num_sm
         ):
             tcgen05_flat_l2_prefetch = None
+        if (
+            plan.tcgen05_pdl
+            and plan.tcgen05_use_tma
+            and plan.tcgen05_use_tma_pipeline
+            and not plan.tcgen05_pid_is_persistent
+            and not plan.tcgen05_grouped_static_persistent
+            and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
+            and plan.tcgen05_cluster_m == 1
+            and plan.tcgen05_cluster_n == 1
+            and not plan.tcgen05_cp_async_a
+            and tcgen05_ab_load_warps == 1
+            and tcgen05_flat_l2_prefetch is None
+            and one_shot_work_ctas is not None
+            # Restrict to plain single-output TMA or direct epilogues whose
+            # entire SMEM footprint is the AB ring, optional single D ring, and
+            # fixed bookkeeping (no auxiliary operands, no staged SIMT store,
+            # no row-reduction exchange, no multi-output C rings, no cp.async A,
+            # and no members loop).
+            and (
+                plan.tcgen05_use_tma_store_epilogue
+                or plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_DIRECT
+            )
+            and not aux_tensor_descriptors_value
+            and not sinks
+            and (
+                plan.tcgen05_traced_output_stores is None
+                or len(plan.tcgen05_traced_output_stores) == 1
+            )
+        ):
+            tcgen05_flat_ab_bytes = tcgen05_ab_smem_bytes_per_cta(
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                bk=plan.bk,
+                dtype_bytes=plan.input_dtype.itemsize,
+                ab_stages=plan.tcgen05_ab_stage_count_value,
+                cluster_m=1,
+            )
+            tcgen05_flat_c_bytes = 0
+            if plan.tcgen05_use_tma_store_epilogue:
+                out_bytes = (plan.epi_elem_dtype or plan.input_dtype).itemsize
+                if tcgen05_explicit_epi_tile_n is not None:
+                    flat_epi_m = (
+                        tcgen05_explicit_epi_tile_m
+                        if tcgen05_explicit_epi_tile_m is not None
+                        else min(plan.tcgen05_mma_bm, 128)
+                    )
+                    flat_epi_n = tcgen05_explicit_epi_tile_n
+                else:
+                    flat_epi_m, flat_epi_n = tcgen05_default_epilogue_tile_size(
+                        plan.tcgen05_mma_bm,
+                        plan.tcgen05_mma_bn,
+                        elem_width_d=out_bytes * 8,
+                        elem_width_c=out_bytes * 8,
+                    )
+                tcgen05_flat_c_bytes = tcgen05_c_smem_bytes_per_cta(
+                    epi_tile_m=flat_epi_m,
+                    epi_tile_n=flat_epi_n,
+                    dtype_bytes=out_bytes,
+                    c_stages=(
+                        plan.tcgen05_c_stage_count_value * tcgen05_epi_warp_groups_value
+                    ),
+                )
+            tcgen05_flat_pdl_wait_before_tmem = (
+                tcgen05_flat_pdl_wait_before_tmem_applies(
+                    work_ctas=one_shot_work_ctas,
+                    num_sm=env.config_spec.num_sm,
+                    ab_ring_bytes=tcgen05_flat_ab_bytes,
+                    c_ring_bytes=tcgen05_flat_c_bytes,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    acc_stages=plan.tcgen05_acc_stage_count_value,
+                    smem_capacity=target_facts.per_cta_smem_capacity_bytes(env.device),
+                )
+            )
         # The k-blocks per A and B row the grid's first CTAs warm into L2
         # from the SMs the previous call leaves idle
         # (``_tcgen05_pdl_l2_warmup_kblocks``), 0 for none; a grid whose
@@ -21512,6 +21723,8 @@ def _emit_mma_pipeline(
                 one_tile_per_cta=tcgen05_one_tile_per_cta,
             )
             if tcgen05_prefetch_shape
+            and tcgen05_2d_operand_prefetch
+            and plan.tcgen05_m_subtile_count == 1
             and plan.tcgen05_pid_is_persistent
             and one_shot_work_ctas is not None
             and plan.tcgen05_is_two_cta
@@ -21548,20 +21761,30 @@ def _emit_mma_pipeline(
                 )
             )
             and tcgen05_prefetch_shape
-            # (K-major A and B, the operands measured)
-            and plan.tcgen05_mma_a_k_major
-            and plan.tcgen05_mma_b_k_major
+            and not tcgen05_use_direct_clc_multicast
+            # All operand majors (K-major, mixed-major, MN-major) and rank-3
+            # batched one-CTA grids where both operands carry the batch axis
+            # (``tcgen05_batched_both_operands``) work: ``cute.prefetch`` reads
+            # the same TMA atom and batch-sliced partitioned view as the copy
+            # (GB300 cold A/B, burst/sustained: 64x6144x4096 col-A 64x48x64
+            # ab=15 1.033x/1.027x; 1024x512x1024 1-wave pair TF 1.170x/1.173x;
+            # 2048x3072x768 2-wave pair FF 1.037x/1.024x; batched
+            # 8x64x4096x4096 64x256x64 ab=4 1.014x/1.013x, 8x512x512x512
+            # 128x128x64 ab=6 1.093x/1.094x).
             # 32-bit TMA coordinates, which the DSL hands to the bulk tensor
             # prefetch unconverted, as it does not to TMA copies (with a
             # 64-bit one NVVM rejects the module; see
             # ``CuteBackend.finalize_host_statements``, which empties the
             # prefetch where the host wrapper does not bake the tensor
-            # layouts): whole tiles, whose layouts the launcher bakes (with an
-            # M or N edge, 1000x512x1024 on 128x64 pairs, the coordinates are
-            # runtime 64-bit values), 32-bit tile offsets, and a grouped
-            # program-id count that fits Int32
-            # (``ProgramIDs.grouped_count_dtype``).
-            and plan.tcgen05_static_full_tiles
+            # layouts): whole tiles, and N-edge TMA-clipped tiles whose
+            # layouts the launcher bakes (``tcgen05_tma_clipped_edges``),
+            # 32-bit tile offsets, and a grouped program-id count that fits
+            # Int32 (``ProgramIDs.grouped_count_dtype``).  M-edge grids keep
+            # their existing L2 warm-up path.
+            and (
+                plan.tcgen05_static_full_tiles
+                or (plan.tcgen05_role_local_n_edge_tma and tcgen05_tma_clipped_edges)
+            )
             and env.index_type() == env.backend.dtype_str(torch.int32)
             and one_shot_work_ctas is not None
             and one_shot_work_ctas * max(plan.knobs.l2_groupings, default=1) < 2**31
@@ -21573,7 +21796,7 @@ def _emit_mma_pipeline(
             and not plan.tcgen05_grouped_dynamic_ab_tensormaps
         ):
             tcgen05_tma_stage_bytes = tcgen05_ab_smem_bytes_per_cta(
-                bm=plan.tcgen05_mma_bm,
+                bm=plan.bm,
                 bn=plan.tcgen05_mma_bn,
                 bk=plan.bk,
                 dtype_bytes=plan.input_dtype.itemsize,
@@ -21615,7 +21838,10 @@ def _emit_mma_pipeline(
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
             and not plan.tcgen05_grouped_static_persistent
-            and tcgen05_effective_scheduler_warps == 0
+            and (
+                tcgen05_effective_scheduler_warps == 0
+                or tcgen05_use_direct_clc_multicast
+            )
             and not plan.knobs.ab_startup_prefill
             and not plan.knobs.materialized_pdl
             and not tcgen05_operand_l2_prefetch
@@ -22471,6 +22697,7 @@ def _emit_mma_pipeline(
                     and plan.tcgen05_use_role_local_tma_producer
                     and plan.knobs.clc_query_pacing == TCGEN05_CLC_QUERY_PACING_TILE
                 ),
+                clc_multicast=tcgen05_use_direct_clc_multicast,
             )
             df.cute_state.register_tcgen05_sched_pipeline_plan(tcgen05_sched_plan)
             # WITH_SCHEDULER's scheduler-warp topology: every CTA in
@@ -22574,49 +22801,82 @@ def _emit_mma_pipeline(
                 # store warp. The store warp is a sched consumer + the C-store
                 # ring consumer; it is NOT an acc-pipeline or AB consumer.
             )
-            # All lanes read the scheduler mailbox and arrive after their own
-            # reads. Count threads, not elected warp leaders: a leader-only
-            # release does not protect other lanes from stage reuse.
-            tcgen05_sched_consumer_thread_count = tcgen05_sched_consumer_role_count * 32
-            if tcgen05_matmul_plan.is_clc_persistent and tcgen05_sched_cluster_size > 1:
-                # (a fallback pair's CTAs alone release the leader's mailbox)
-                tcgen05_sched_consumer_arrive_count = fallback_cluster_select(
+            if tcgen05_use_direct_clc_multicast:
+                # Hardware multicast CLC (`PipelineClcFetchAsync`): each
+                # consumer warp releases with `elect_one()` after reading its
+                # local multicast response slot, so empty-barrier arrival count
+                # is consumer warps x cluster size (not x 32 lanes). Default to
+                # 2 stages so the scheduler overlaps Tile 1+ without stalling
+                # on epilogue while `clc_throttle_barrier` prevents over-eager
+                # stealing on ~2-wave grids.
+                clc_stage_count = max(2, tcgen05_matmul_plan.sched_stage_count)
+                clc_consumer_arrive_count = fallback_cluster_select(
                     df,
-                    tcgen05_sched_consumer_thread_count * tcgen05_sched_cluster_size,
-                    tcgen05_sched_consumer_thread_count * plan.tcgen05_cluster_m,
+                    tcgen05_sched_consumer_role_count * tcgen05_sched_cluster_size,
+                    tcgen05_sched_consumer_role_count * plan.tcgen05_cluster_m,
                 )
-                tcgen05_sched_consumer_mask_to_leader = True
+                prefix.extend(
+                    _emit_clc_multicast_pipeline_setup(
+                        tcgen05_sched_plan,
+                        sched_stage_count=clc_stage_count,
+                        consumer_arrive_count=clc_consumer_arrive_count,
+                        cta_layout_vmnk=plan.tcgen05_cluster_layout_vmnk,
+                        defer_sync=(
+                            plan.tcgen05_use_cluster_deferred_pipelines
+                            or tcgen05_use_merged_pipeline_init
+                        ),
+                    )
+                )
             else:
-                tcgen05_sched_consumer_arrive_count = str(
-                    tcgen05_sched_consumer_thread_count
+                # All lanes read the scheduler mailbox and arrive after their own
+                # reads. Count threads, not elected warp leaders: a leader-only
+                # release does not protect other lanes from stage reuse.
+                tcgen05_sched_consumer_thread_count = (
+                    tcgen05_sched_consumer_role_count * 32
                 )
-                tcgen05_sched_consumer_mask_to_leader = False
-            prefix.extend(
-                _emit_sched_pipeline_setup(
-                    tcgen05_sched_plan,
-                    sched_stage_count=tcgen05_matmul_plan.sched_stage_count,
-                    consumer_arrive_count=tcgen05_sched_consumer_arrive_count,
-                    cluster_size=tcgen05_sched_cluster_size,
-                    defer_sync=(
-                        plan.tcgen05_use_cluster_deferred_pipelines
-                        or tcgen05_use_merged_pipeline_init
-                    ),
-                    consumer_mask_to_leader=tcgen05_sched_consumer_mask_to_leader,
-                    # One leader thread (lane 0 of the scheduler
-                    # warp) arrives on the full barrier per stage
-                    # via ``producer_commit``.
-                    producer_arrive_count=1,
+                if (
+                    tcgen05_matmul_plan.is_clc_persistent
+                    and tcgen05_sched_cluster_size > 1
+                ):
+                    # (a fallback pair's CTAs alone release the leader's mailbox)
+                    tcgen05_sched_consumer_arrive_count = fallback_cluster_select(
+                        df,
+                        tcgen05_sched_consumer_thread_count
+                        * tcgen05_sched_cluster_size,
+                        tcgen05_sched_consumer_thread_count * plan.tcgen05_cluster_m,
+                    )
+                    tcgen05_sched_consumer_mask_to_leader = True
+                else:
+                    tcgen05_sched_consumer_arrive_count = str(
+                        tcgen05_sched_consumer_thread_count
+                    )
+                    tcgen05_sched_consumer_mask_to_leader = False
+                prefix.extend(
+                    _emit_sched_pipeline_setup(
+                        tcgen05_sched_plan,
+                        sched_stage_count=tcgen05_matmul_plan.sched_stage_count,
+                        consumer_arrive_count=tcgen05_sched_consumer_arrive_count,
+                        cluster_size=tcgen05_sched_cluster_size,
+                        defer_sync=(
+                            plan.tcgen05_use_cluster_deferred_pipelines
+                            or tcgen05_use_merged_pipeline_init
+                        ),
+                        consumer_mask_to_leader=tcgen05_sched_consumer_mask_to_leader,
+                        # One leader thread (lane 0 of the scheduler
+                        # warp) arrives on the full barrier per stage
+                        # via ``producer_commit``.
+                        producer_arrive_count=1,
+                    )
                 )
-            )
-            # G2-H (cute_plan.md): allocate the CLC response
-            # buffer + mbarrier on the CLC path. The mbarrier-init
-            # call inside the scheduler-warp body (gated on
-            # lane 0 of the scheduler warp) follows in
-            # ``scheduler_pids._build_scheduler_warp_role_local_while_clc``.
-            # The SMEM allocations themselves are warp-uniform and
-            # safe to emit at the kernel prefix.
-            if tcgen05_matmul_plan.is_clc_persistent:
-                prefix.extend(_emit_clc_smem_setup(tcgen05_sched_plan))
+                # G2-H (cute_plan.md): allocate the CLC response
+                # buffer + mbarrier on the CLC path. The mbarrier-init
+                # call inside the scheduler-warp body (gated on
+                # lane 0 of the scheduler warp) follows in
+                # ``scheduler_pids._build_scheduler_warp_role_local_while_clc``.
+                # The SMEM allocations themselves are warp-uniform and
+                # safe to emit at the kernel prefix.
+                if tcgen05_matmul_plan.is_clc_persistent:
+                    prefix.extend(_emit_clc_smem_setup(tcgen05_sched_plan))
             # C-input warp aux SMEM ring + ``c_pipeline_aux``
             # ``PipelineAsync`` (``cute_plan.md`` §7.5.3.2 cycle 2
             # of the producer-body split). Fires only when the
@@ -23577,9 +23837,8 @@ def _emit_mma_pipeline(
     #         tcgen05_last_sD = cute.make_tensor(cute.recast_ptr(smem_a, ...), ...)  # 11 stages
     #         for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, unroll_full=True):
     #             <T2R, convert, R2S into tcgen05_last_sD[_tcgen05_subtile]>
-    #         cute.arch.fence_view_async_shared()
     #         tcgen05_epilog_sync_barrier.arrive_and_wait()
-    #         <warp 0: eleven TMA stores, one commit>
+    #         <warp 0: fence_view_async_shared(), eleven TMA stores, one commit>
     #     else:
     #         <the C-ring loop>
     #
@@ -23893,6 +24152,7 @@ def _emit_mma_pipeline(
                 tma_tensor_b=tma_tensor_b,
                 smem_swizzle_a=tcgen05_smem_swizzle_a,
                 smem_swizzle_b=tcgen05_smem_swizzle_b,
+                tma_clipped_edges=tcgen05_tma_clipped_edges,
             )
             if (
                 plan.row_union_plan is not None
@@ -23930,6 +24190,7 @@ def _emit_mma_pipeline(
                     tma_tensor_b=fallback_ab_args[3],
                     smem_swizzle_a=tcgen05_smem_swizzle_a,
                     smem_swizzle_b=tcgen05_smem_swizzle_b,
+                    tma_clipped_edges=tcgen05_tma_clipped_edges,
                 )
                 fallback_ab_plan["cluster_n"] = 1
                 cute_codegen_state(cg).wrapper_plans.append(fallback_ab_plan)
@@ -24504,7 +24765,10 @@ def _emit_mma_pipeline(
             tcgen05_hoist_tma_partitions = (
                 plan.tcgen05_use_role_local_tma_producer
                 and plan.tcgen05_pid_is_persistent
-                and tcgen05_effective_scheduler_warps == 0
+                and (
+                    tcgen05_effective_scheduler_warps == 0
+                    or tcgen05_use_direct_clc_multicast
+                )
                 and not plan.tcgen05_grouped_static_persistent
                 and plan.tcgen05_m_subtile_count == 1
                 and not plan.tcgen05_cp_async_a
@@ -25314,6 +25578,7 @@ def _emit_mma_pipeline(
                             if (
                                 plan.tcgen05_pdl
                                 and not plan.tcgen05_use_role_local_tma_producer
+                                and not tcgen05_flat_pdl_wait_before_tmem
                             ):
                                 # ``cute_pdl`` on the flat one-CTA kernel: every
                                 # warp passes this point after the prologue and
@@ -25935,7 +26200,7 @@ def _emit_mma_pipeline(
                         plan.tcgen05_static_full_tma_fast_path
                         and plan.tcgen05_is_two_cta
                         and plan.tcgen05_cluster_m == 2
-                        and plan.tcgen05_cluster_n == 1
+                        and plan.tcgen05_cluster_n in (1, 2)
                     )
                     exec_loop_body: list[ast.stmt] = [
                         mma_stage_stmt,
@@ -26039,11 +26304,17 @@ def _emit_mma_pipeline(
                     )
                     exec_role_stmt: ast.stmt = exec_loop
                     if outer_owner_gated_exec:
-                        # Only the V-leader consumes AB stages and issues UMMA.
-                        # Keep the follower out of the cloned K loop entirely;
-                        # it still participates in the TMA-load role.
+                        # Only the V-leader consumes AB stages and issues UMMA
+                        # (rank 0 in a 2x1 pair, ranks 0 and 2 in a 2x2 cluster;
+                        # ``block_idx_in_cluster() % 2 == 0`` also selects rank 0
+                        # in a 2x1 fallback cluster). Keep the follower CTAs out
+                        # of the cloned K loop entirely; they still participate in
+                        # the TMA-load role.
                         exec_role_stmt = _wrap_stmt_in_if(
-                            exec_loop, _TCGEN05_CLUSTER_LEADER_PREDICATE
+                            exec_loop,
+                            _TCGEN05_V_LEADER_PREDICATE
+                            if plan.tcgen05_cluster_n == 2
+                            else _TCGEN05_CLUSTER_LEADER_PREDICATE,
                         )
                     exec_stmt: ast.stmt = exec_role_stmt
                     prefix.append(exec_stmt)
@@ -27475,6 +27746,7 @@ def _new_tcgen05_sched_pipeline_plan(
     *,
     use_clc: bool = False,
     clc_throttle: bool = False,
+    clc_multicast: bool = False,
 ) -> _Tcgen05SchedPipelinePlan:
     """Allocate variable names for the scheduler-broadcast pipeline.
 
@@ -27498,10 +27770,11 @@ def _new_tcgen05_sched_pipeline_plan(
     clc_throttle_barrier = ""
     if use_clc:
         clc_response_smem_ptr = df.new_var("tcgen05_clc_response_smem_ptr")
-        clc_response_tensor = df.new_var("tcgen05_clc_response_tensor")
-        clc_mbar_smem_ptr = df.new_var("tcgen05_clc_mbar_smem_ptr")
-        clc_mbar_tensor = df.new_var("tcgen05_clc_mbar_tensor")
-        clc_mbar_phase = df.new_var("tcgen05_clc_mbar_phase")
+        if not clc_multicast:
+            clc_response_tensor = df.new_var("tcgen05_clc_response_tensor")
+            clc_mbar_smem_ptr = df.new_var("tcgen05_clc_mbar_smem_ptr")
+            clc_mbar_tensor = df.new_var("tcgen05_clc_mbar_tensor")
+            clc_mbar_phase = df.new_var("tcgen05_clc_mbar_phase")
         if clc_throttle:
             clc_throttle_barrier = df.new_var("tcgen05_clc_throttle_barrier")
     return _Tcgen05SchedPipelinePlan(
@@ -27517,7 +27790,72 @@ def _new_tcgen05_sched_pipeline_plan(
         clc_mbar_tensor=clc_mbar_tensor,
         clc_mbar_phase=clc_mbar_phase,
         clc_throttle_barrier=clc_throttle_barrier,
+        clc_multicast=clc_multicast,
     )
+
+
+def _emit_clc_throttle_barrier_stmts(plan: _Tcgen05SchedPipelinePlan) -> list[ast.AST]:
+    if not plan.clc_throttle_barrier:
+        return []
+    return [
+        statement_from_string(
+            f"{plan.clc_throttle_barrier} = cutlass.pipeline.NamedBarrier("
+            f"barrier_id={_TCGEN05_CLC_THROTTLE_BARRIER_ID}, "
+            f"num_threads={_TCGEN05_CLC_THROTTLE_BARRIER_THREADS})"
+        )
+    ]
+
+
+def _emit_clc_multicast_pipeline_setup(
+    plan: _Tcgen05SchedPipelinePlan,
+    *,
+    sched_stage_count: int,
+    consumer_arrive_count: int | str,
+    cta_layout_vmnk: str,
+    defer_sync: bool,
+) -> list[ast.AST]:
+    """Emit ``PipelineClcFetchAsync`` + 16-byte-aligned response slots for
+    direct Tile-0 hardware multicast CLC.
+    """
+    assert plan.clc_multicast and plan.clc_response_smem_ptr
+    defer_arg = ", defer_sync=True" if defer_sync else ""
+    return [
+        statement_from_string(
+            f"{plan.barriers} = cute.arch.alloc_smem("
+            f"cutlass.Int64, cutlass.Int32({sched_stage_count * 2}))"
+        ),
+        statement_from_string(
+            f"{plan.clc_response_smem_ptr} = cute.arch.alloc_smem("
+            f"cutlass.Uint128, cutlass.Int32({sched_stage_count}), alignment=16)"
+        ),
+        statement_from_string(
+            f"{plan.producer_group} = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, 1)"
+        ),
+        statement_from_string(
+            f"{plan.consumer_group} = cutlass.pipeline.CooperativeGroup("
+            f"cutlass.pipeline.Agent.Thread, cutlass.Int32({consumer_arrive_count}))"
+        ),
+        statement_from_string(
+            f"{plan.pipeline} = cutlass.pipeline.PipelineClcFetchAsync.create("
+            f"num_stages={sched_stage_count}, "
+            f"producer_group={plan.producer_group}, "
+            f"consumer_group={plan.consumer_group}, "
+            "tx_count=16, "
+            f"barrier_storage={plan.barriers}, "
+            f"cta_layout_vmnk={cta_layout_vmnk}"
+            f"{defer_arg})"
+        ),
+        statement_from_string(
+            f"{plan.producer_state} = cutlass.pipeline.make_pipeline_state("
+            f"cutlass.pipeline.PipelineUserType.Producer, {sched_stage_count})"
+        ),
+        statement_from_string(
+            f"{plan.consumer_state} = cutlass.pipeline.make_pipeline_state("
+            f"cutlass.pipeline.PipelineUserType.Consumer, {sched_stage_count})"
+        ),
+        *_emit_clc_throttle_barrier_stmts(plan),
+    ]
 
 
 def _emit_clc_smem_setup(plan: _Tcgen05SchedPipelinePlan) -> list[ast.AST]:
@@ -27575,17 +27913,7 @@ def _emit_clc_smem_setup(plan: _Tcgen05SchedPipelinePlan) -> list[ast.AST]:
         # body flips this each iteration; initialized to 0 so the
         # first wait pairs with the first arrival's phase.
         statement_from_string(f"{plan.clc_mbar_phase} = cutlass.Int32(0)"),
-        *(
-            [
-                statement_from_string(
-                    f"{plan.clc_throttle_barrier} = cutlass.pipeline.NamedBarrier("
-                    f"barrier_id={_TCGEN05_CLC_THROTTLE_BARRIER_ID}, "
-                    f"num_threads={_TCGEN05_CLC_THROTTLE_BARRIER_THREADS})"
-                )
-            ]
-            if plan.clc_throttle_barrier
-            else []
-        ),
+        *_emit_clc_throttle_barrier_stmts(plan),
     ]
 
 

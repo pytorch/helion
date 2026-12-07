@@ -525,9 +525,9 @@ def render_split_k_cluster_exchange(
                 f"{r.epilog_sync_barrier}.arrive_and_wait()",
                 f"{r.c_buffer} = cutlass.Int32({subtile % c_stage_count})",
                 f"cute.copy({r.tiled_copy_r2s}, {r.trs_rd}, {r.trs_sd}[(None, None, None, {r.c_buffer})])",
-                "cute.arch.fence_view_async_shared()",
                 f"{r.epilog_sync_barrier}.arrive_and_wait()",
                 f"if {r.epi_leader_predicate}:",
+                "    cute.arch.fence_view_async_shared()",
                 (
                     f"    cute.copy({r.tma_store_atom}, {r.bsg_sd}[(None, {r.c_buffer})], "
                     f"{r.bsg_gd}[(None, skc_mine + cutlass.Int32({subtile}))]{r.tma_desc_arg})"

@@ -137,6 +137,7 @@ _CUTLASS_TYPE_BYTES: dict[str, int] = {
     "cutlass.TFloat32": 4,
     "cutlass.Int64": 8,
     "cutlass.Uint64": 8,
+    "cutlass.Uint128": 16,
     "cutlass.Float64": 8,
 }
 

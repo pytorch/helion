@@ -164,9 +164,9 @@ def render_round_subtile_loop(
             )
         body.extend(
             [
-                "cute.arch.fence_view_async_shared()",
                 f"{names.epilog_sync_barrier}.arrive_and_wait()",
                 f"if {names.epi_leader_predicate}:",
+                "    cute.arch.fence_view_async_shared()",
             ]
         )
         for slot, subtile in enumerate(group):
@@ -248,9 +248,9 @@ def render_last_tile_staging(
             f"    cute.copy({r.tiled_copy_r2s}, {r.trs_rd}, "
             f"{names.trs_sd}[(None, None, None, cutlass.Int32(_tcgen05_subtile))])"
         ),
-        "cute.arch.fence_view_async_shared()",
         f"{r.epilog_sync_barrier}.arrive_and_wait()",
         f"if {r.epi_leader_predicate}:",
+        "    cute.arch.fence_view_async_shared()",
         f"    for _tcgen05_subtile in cutlass.range({names.subtile_count}, unroll_full=True):",
         (
             f"        cute.copy({r.tma_store_atom}, {names.bsg_sd}[(None, cutlass.Int32(_tcgen05_subtile))], "

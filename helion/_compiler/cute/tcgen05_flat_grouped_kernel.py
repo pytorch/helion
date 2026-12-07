@@ -449,9 +449,9 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
                     tcgen05_epilog_sync_barrier.arrive_and_wait()
                     tcgen05_c_buffer = (tcgen05_tma_store_role_tile * cutlass.Int32(tcgen05_subtile_count) + cutlass.Int32(_tcgen05_subtile)) % cutlass.Int32(2)
                     cute.copy(tcgen05_tiled_copy_r2s, tcgen05_tRS_rD, tcgen05_tRS_sD[None, None, None, tcgen05_c_buffer])
-                    cute.arch.fence_view_async_shared()
                     tcgen05_epilog_sync_barrier.arrive_and_wait()
                     if tcgen05_warp_idx == cutlass.Int32(0):
+                        cute.arch.fence_view_async_shared()
                         cute.copy(tcgen05_tma_store_atom, tcgen05_bSG_sD[None, tcgen05_c_buffer], tcgen05_bSG_gD[None, cutlass.Int32(_tcgen05_subtile)], tma_desc_ptr=tcgen05_grouped_d_tensormap_desc_ptr)
                         tcgen05_c_pipeline.producer_commit()
                 if tcgen05_epi_active:

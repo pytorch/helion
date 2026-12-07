@@ -116,9 +116,11 @@ def test_original_ordinary_caller_profile_and_queues(case):
     assert "Int32(0)" in ast.unparse(issuer.test) and "Int32(2)" in ast.unparse(
         issuer.test
     )
-    assert isinstance(issuer.body[0], ast.If)
-    assert "Int32(10240)" in ast.unparse(issuer.body[0].test)
-    assert "Int32(32)" in ast.unparse(issuer.body[0].test)
+    assert isinstance(issuer.body[0], ast.Expr)
+    assert "fence_view_async_shared()" in ast.unparse(issuer.body[0])
+    assert isinstance(issuer.body[1], ast.If)
+    assert "Int32(10240)" in ast.unparse(issuer.body[1].test)
+    assert "Int32(32)" in ast.unparse(issuer.body[1].test)
     assert source.count("tcgen05_c_pipeline.producer_tail()") == 1
 
 

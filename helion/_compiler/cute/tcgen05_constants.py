@@ -394,6 +394,63 @@ def tcgen05_tma_l2_prefetch_kblocks(
     return max(1, min(k_tiles // 2, TCGEN05_TMA_L2_PREFETCH_MAX_BYTES // stage_bytes))
 
 
+# Hardware per-CTA SMEM driver reservation and allocation granularity on sm_100+.
+_TCGEN05_CTA_SMEM_DRIVER_RESERVE_BYTES = 1024
+_TCGEN05_CTA_SMEM_ALLOC_GRANULARITY_BYTES = 128
+
+
+def tcgen05_flat_pdl_wait_before_tmem_applies(
+    *,
+    work_ctas: int,
+    num_sm: int,
+    ab_ring_bytes: int,
+    c_ring_bytes: int,
+    ab_stages: int,
+    acc_stages: int,
+    smem_capacity: int,
+) -> bool:
+    """Whether a flat one-CTA tcgen05 PDL kernel should issue
+    ``griddepcontrol_wait`` ahead of ``tcgen05_tmem_allocator.allocate``:
+    when the CTA's full shared-memory footprint fits twice per SM and its
+    grid runs a partial second CTA per SM (``num_sm < work_ctas < 2 * num_sm``).
+
+    On a back-to-back call of this kernel, ``2 * num_sm - work_ctas`` SMs hold
+    one active primary CTA and one free second-CTA slot.  Launching the
+    dependent grid early onto those slots and running ``tcgen05.alloc`` ahead
+    of ``griddepcontrol_wait`` stalls the primary's TMEM/retirement path
+    (GB200 bf16, rotating 4-bank / single CUDA graphs: 8x4096x64x4096 bmm
+    128x64x64 ab4 c2 43.82/45.85 -> 42.66/43.54 us; 2-bank 44.52 -> 42.79 us;
+    40-bank 43.83 -> 42.57 us; 32768x64x4096 43.94/42.63 -> 42.47/41.87 us;
+    64x28672x4096 39.73/39.24 -> 38.78/38.32 us).  Grids with ``<= num_sm``
+    CTAs (empty SMs), ``>= 2 * num_sm`` CTAs (no free slots), or one CTA per
+    SM (``2 * allocated > sm_smem``) keep the wait after ``allocate`` so TMEM
+    allocation overlaps the tail.
+
+    Note: ``passes.pdl.pdl_resident_capacity`` conservatively models tcgen05
+    kernels as one CTA per SM, so ``cute_pdl_release="auto"`` still emits a
+    ``last_wave`` guard right after this wait.
+    """
+    if not (num_sm > 1 and num_sm < work_ctas < 2 * num_sm and smem_capacity > 0):
+        return False
+    # Exact static overhead (AB/acc mbarriers + TMEM holding buffer) plus the
+    # 1 KiB per-CTA driver reservation, rounded to the 128 B hardware
+    # allocation unit, against the SM's total SMEM (``smem_capacity + 1024``,
+    # e.g. 228 KiB on SM100/SM103).
+    fixed_bytes = tcgen05_fixed_smem_overhead_bytes(
+        ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=1
+    )
+    per_cta = (
+        ab_ring_bytes
+        + c_ring_bytes
+        + fixed_bytes
+        + _TCGEN05_CTA_SMEM_DRIVER_RESERVE_BYTES
+    )
+    granularity = _TCGEN05_CTA_SMEM_ALLOC_GRANULARITY_BYTES
+    allocated = -(-per_cta // granularity) * granularity
+    sm_smem = smem_capacity + _TCGEN05_CTA_SMEM_DRIVER_RESERVE_BYTES
+    return 2 * allocated <= sm_smem
+
+
 def tcgen05_transposed_pair_prefetch_fits(
     m: int,
     n: int,
@@ -768,13 +825,16 @@ TCGEN05_ROW_LOOKAHEAD_SLOTS = 2
 TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES = 4
 TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES = 8
 # Small allocations the model does not enumerate, all 8/16 B aligned and
-# placed after the A ring: the scheduler-warp mailbox
-# (``TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES`` per stage), the CLC response
-# buffer and mbarrier (24 B at 16 B alignment) and the DSL's own
-# bookkeeping; measured at +40 B on a scheduler-warp kernel and +68 B on a
-# CLC kernel with a one-stage mailbox. One 128 B chunk covers them with up
-# to ``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES`` mailbox stages; the model
-# charges the stages past those (``smem.default_layout_smem_bytes``).
+# placed before or after the A ring: on the scheduler-warp mailbox path, the
+# work-tile mailbox (``TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES`` per stage)
+# plus the CLC response buffer and query mbarrier (24 B at 16 B alignment);
+# on the direct-multicast CLC path (``PipelineClcFetchAsync``), two 16 B
+# response slots and four 8 B mbarriers (64 B total, fitting inside the
+# 128 B alignment pad ahead of ``smem_a`` at 0 B extra SMEM). Measured at
+# +40 B on a scheduler-warp kernel and +68 B on a one-stage mailbox CLC
+# kernel. One 128 B chunk covers them with up to
+# ``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES`` stages; the model charges stages
+# past those (``smem.default_layout_smem_bytes``).
 TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES = 128
 # One stage of the scheduler warp's work-tile mailbox: its full and empty
 # mbarriers and its four-field record,

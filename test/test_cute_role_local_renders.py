@@ -1619,7 +1619,14 @@ class TestRoleLocalRenders(RenderPins):
                 tcgen05_persistence_model="clc_persistent",
             ),
         )
-        self._pin(code, CLC_BIDX, CLC_PEER_BROADCAST, absent=(CLC_PEER_N,))
+        self._pin(
+            code,
+            CLC_BIDX,
+            F1_TILE_SCHEDULER,
+            "PipelineClcFetchAsync.create(",
+            "multicast=True)",
+            absent=(CLC_PEER_BROADCAST, CLC_PEER_N, MAILBOX_VALID),
+        )
 
     def test_p3_clc_cluster_n2(self) -> None:
         code = _render(
@@ -1632,7 +1639,14 @@ class TestRoleLocalRenders(RenderPins):
                 tcgen05_persistence_model="clc_persistent",
             ),
         )
-        self._pin(code, CLC_BIDX, CLC_PEER_BROADCAST, CLC_PEER_N)
+        self._pin(
+            code,
+            CLC_BIDX,
+            F1_TILE_SCHEDULER,
+            "PipelineClcFetchAsync.create(",
+            "multicast=True)",
+            absent=(CLC_PEER_BROADCAST, CLC_PEER_N, MAILBOX_VALID),
+        )
 
     def test_products_of_two_k_loops_take_no_role_local_body(self) -> None:
         # The warp roles walk the tiles of one K loop. A second loop's

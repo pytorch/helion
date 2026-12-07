@@ -803,6 +803,11 @@ def combine_stores(first: FanoutStore, second: FanoutStore) -> None:
         right.auxiliary_names,
     )
     pre_wait_aux = left.pre_wait_aux
+    # Both TMA strings share the leader predicate in ``first.tma``; keep the
+    # post-barrier async shared fence inside that leader branch (see
+    # ``store_epilogue``).
+    first_tma_guard, first_tma_body = first.tma.split("\n", 1)
+    assert first_tma_guard.lstrip().startswith("if "), first.tma
     body = (
         (left.auxiliary_loads + right.auxiliary_loads if pre_wait_aux else "")
         + first.acquire
@@ -823,13 +828,13 @@ def combine_stores(first: FanoutStore, second: FanoutStore) -> None:
         + f"        {second.buffer} = {second.buffer_prefix}({second.buffer_expr}) % cutlass.Int32({second.c_stages})\n"
         + first.r2s
         + second.r2s
-        + "        cute.arch.fence_view_async_shared()\n"
         + f"        {first.barrier}.arrive_and_wait()\n"
-        + first.tma
+        + f"{first_tma_guard}\n"
+        + "            cute.arch.fence_view_async_shared()\n"
+        + first_tma_body
         + second.tma
         + first.commit
     )
-    # Both TMA strings include their shared warp-0 predicate only in `first.tma`.
     loop = (
         f"assert cutlass.const_expr({first.subtile_count} == {second.subtile_count})\n"
         + first.pre_loop

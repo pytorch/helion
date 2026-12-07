@@ -76,7 +76,7 @@ def _assert_full_empty_storage(code: str) -> dict[str, int]:
     )
     accepted = ab_acc_constructors | {
         f"cutlass.pipeline.{kind}.create"
-        for kind in ("PipelineAsync", "PipelineTmaAsync")
+        for kind in ("PipelineAsync", "PipelineTmaAsync", "PipelineClcFetchAsync")
     }
     pipelines = {}
     seen_ab_acc = False
@@ -153,7 +153,11 @@ def test_clc_full_empty_allocations(wait_mode: str, sched_stages: int) -> None:
     with cpu_codegen():
         code = _plain_matmul._bind_isolated(args).to_code(config)
     pipelines = _assert_full_empty_storage(code)
-    assert pipelines["tcgen05_sched_pipeline_mbars"] == sched_stages
+    # Direct multicast CLC (`wait_mode="normal"`) defaults to at least 2
+    # PipelineClcFetchAsync stages so the scheduler overlaps Tile 1+ without
+    # stalling on epilogue.
+    expected_stages = max(2, sched_stages) if wait_mode == "normal" else sched_stages
+    assert pipelines["tcgen05_sched_pipeline_mbars"] == expected_stages
     assert pipelines["tcgen05_ab_pipeline_mbars"] == 2
 
 

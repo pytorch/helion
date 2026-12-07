@@ -1267,8 +1267,21 @@ def test_complete_store_registration_and_single_commit_group() -> None:
     assert emitted.count("barrier0.arrive_and_wait()") == 2
     assert "barrier1.arrive_and_wait()" not in emitted
     assert emitted.index("tma0()") < emitted.index("tma1()") < emitted.index("commit()")
-    assert emitted.index("r2s0()") < emitted.index("fence_view_async_shared()")
-    assert emitted.index("r2s1()") < emitted.index("fence_view_async_shared()")
+    second_barrier = emitted.index(
+        "barrier0.arrive_and_wait()", emitted.index("r2s1()")
+    )
+    assert (
+        emitted.index("r2s0()")
+        < emitted.index("r2s1()")
+        < second_barrier
+        < emitted.index("fence_view_async_shared()")
+        < emitted.index("tma0()")
+    )
+    # The fence sits inside warp 0's branch right after the second barrier.
+    assert (
+        "barrier0.arrive_and_wait()\n        if warp0:\n            cute.arch.fence_view_async_shared()\n            tma0()"
+        in emitted
+    )
     assert state.is_tcgen05_epi_role(first.main)
     assert not state.is_tcgen05_epi_role(second.main)
     assert not state.is_tcgen05_per_tile(second.main)
