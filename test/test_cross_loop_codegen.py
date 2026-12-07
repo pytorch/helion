@@ -4351,9 +4351,16 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         self.assertIn("tile_dependency_readiness_wait", code)
         self.assertNotIn("tile_dependency_root_barrier", code)
         # A row's key moves with the guarded axis: the skipped tasks arrive as
-        # one vector per worker, released, not one loop iteration each.
+        # one vector per worker, not one loop iteration each, and relaxed (a
+        # skipped task writes nothing; no counter here carries other roots).
         self.assertIn("tile_dependency_skipped_tasks", code)
         self.assertNotIn("tile_dependency_skipped_task ", code)
+        (skipped,) = [
+            line
+            for line in code.splitlines()
+            if "atomic_add" in line and "tile_dependency_skipped_tasks" in line
+        ]
+        self.assertIn("sem='relaxed'", skipped)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -4376,9 +4383,15 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
             halves = torch.arange(2, device=DEVICE, dtype=x.dtype)[:, None, None]
             torch.testing.assert_close(out, expected[None] * 2 + halves)
         # Every row tile arrives on the column keys alike: one worker adds each
-        # key's skipped rows once, released.
+        # key's skipped rows once, relaxed.
         launch = ast.unparse(_generated_function(code, "_helion_guarded_column_fanin"))
         self.assertIn("tile_dependency_skipped_keys", launch)
+        (skipped,) = [
+            line
+            for line in launch.splitlines()
+            if "atomic_add" in line and "tile_dependency_skipped_keys" in line
+        ]
+        self.assertIn("sem='relaxed'", skipped)
         self.assertNotIn(
             "tile_dependency_skipped_task", launch.replace("skipped_keys", "")
         )
