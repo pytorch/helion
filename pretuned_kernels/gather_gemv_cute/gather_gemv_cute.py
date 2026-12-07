@@ -1,4 +1,4 @@
-"""Gather + GEMV for Blackwell (sm100) -- Helion CuTe backend.
+"""Gather + GEMV for Blackwell (sm100, sm103) -- Helion CuTe backend.
 
 The kernel is ``gather_gemv`` of ``examples/gather_gemv.py``, the kernel that
 TritonBench runs as gather_gemv (``w[idx].to(x.dtype) @ x``: the matrix-vector
@@ -15,10 +15,10 @@ weights or a vector whose data starts off a 16-byte boundary: the ring loads
 ``main()`` times what the benchmark times, the benchmark's own tensors under
 CUDA graphs, against ``torch.compile`` of the eager expression, which is the
 fastest of the benchmark's implementations, and against the same example on
-Helion's Triton backend with the configs that its own cold searches selected,
-which is faster than that at the three larger inputs.  The eager expression
-itself is no timed baseline: it copies the gathered matrices and converts the
-copy before it multiplies.
+Helion's Triton backend with the configs that its own cold searches selected
+on the GPU that runs the benchmark, which on a B200 is faster than that at
+the three larger inputs.  The eager expression itself is no timed baseline:
+it copies the gathered matrices and converts the copy before it multiplies.
 """
 
 from __future__ import annotations
@@ -55,7 +55,8 @@ MATRICES = 8
 GATHERED = 2
 
 # The config that a cold full autotune of the example selected on a B200 for
-# each input under HELION_BACKEND=triton: the "helion_triton" baseline.
+# each input under HELION_BACKEND=triton: the "helion_triton" baseline on a
+# B200. _TRITON_CONFIGS_GB300 is the same for a GB300 (its own cold searches).
 _TRITON_CONFIGS = {
     2048: {
         "block_sizes": [8, 256],
@@ -116,6 +117,84 @@ _TRITON_CONFIGS = {
     },
 }
 
+_TRITON_CONFIGS_GB300 = {
+    2048: {
+        "atomic_indexing": [],
+        "block_sizes": [8, 256],
+        "host_tensor_descriptors": False,
+        "indexing": ["pointer", "pointer", "tensor_descriptor", "pointer"],
+        "load_eviction_policies": ["last", "last", ""],
+        "num_stages": 6,
+        "num_warps": 1,
+        "pid_type": "flat",
+        "range_flattens": [None, True],
+        "range_multi_buffers": [None, False],
+        "range_num_stages": [0, 3],
+        "range_unroll_factors": [0, 1],
+        "range_warp_specializes": [None, False],
+    },
+    4096: {
+        "atomic_indexing": [],
+        "block_sizes": [32, 256],
+        "host_tensor_descriptors": True,
+        "indexing": [
+            "pointer",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "pointer",
+        ],
+        "load_eviction_policies": ["last", "last", ""],
+        "num_stages": 6,
+        "num_warps": 2,
+        "pid_type": "flat",
+        "range_flattens": [None, True],
+        "range_multi_buffers": [None, True],
+        "range_num_stages": [0, 4],
+        "range_unroll_factors": [0, 0],
+        "range_warp_specializes": [None, False],
+    },
+    8192: {
+        "atomic_indexing": [],
+        "block_sizes": [32, 512],
+        "host_tensor_descriptors": False,
+        "indexing": [
+            "pointer",
+            "tensor_descriptor",
+            "pointer",
+            "tensor_descriptor",
+        ],
+        "load_eviction_policies": ["last", "first", "last"],
+        "num_stages": 3,
+        "num_warps": 1,
+        "pid_type": "flat",
+        "range_flattens": [None, None],
+        "range_multi_buffers": [None, True],
+        "range_num_stages": [0, 4],
+        "range_unroll_factors": [0, 0],
+        "range_warp_specializes": [None, None],
+    },
+    16384: {
+        "atomic_indexing": [],
+        "block_sizes": [64, 256],
+        "host_tensor_descriptors": False,
+        "indexing": [
+            "pointer",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "pointer",
+        ],
+        "load_eviction_policies": ["", "last", "last"],
+        "num_stages": 3,
+        "num_warps": 2,
+        "pid_type": "flat",
+        "range_flattens": [None, None],
+        "range_multi_buffers": [None, False],
+        "range_num_stages": [0, 0],
+        "range_unroll_factors": [0, 1],
+        "range_warp_specializes": [None, False],
+    },
+}
+
 
 def _gather_gemv_torch(
     w: torch.Tensor, idx: torch.Tensor, x: torch.Tensor
@@ -133,13 +212,22 @@ def _inputs(size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return w, idx, x
 
 
+def _triton_configs() -> dict[int, dict[str, object]]:
+    """The Triton baseline's configs for the current GPU: the GB300 table's
+    on an sm103 GPU, the B200 table's elsewhere (each input's tensors are
+    on the current GPU)."""
+    if torch.cuda.get_device_capability() == (10, 3):
+        return _TRITON_CONFIGS_GB300
+    return _TRITON_CONFIGS
+
+
 def _helion_triton(size: int) -> Callable[..., torch.Tensor]:
     """The example's kernel on the Triton backend with the config of its own
     search for the input of ``size``."""
     return helion.kernel(
         _example.gather_gemv.fn,
         backend="triton",
-        config=helion.Config(**_TRITON_CONFIGS[size]),
+        config=helion.Config(**_triton_configs()[size]),
         static_shapes=True,
         ignore_warnings=[*_example.gather_gemv.settings.ignore_warnings, *_QUIET],
     )

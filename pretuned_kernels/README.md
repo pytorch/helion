@@ -56,7 +56,7 @@ pretuned_kernels/
 ├── bf16_kv_prefill_attention_cute/   # RTX 50-series (sm120) CuTe prefill attention over a BF16 KV pool
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
-├── gather_gemv_cute/                 # B200 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
+├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
@@ -106,7 +106,7 @@ there rather than replacing the discovery file.
 | `rms_norm` | TritonBench `(M=2048, H)` default + NPOT shapes + realistic LLM hidden-size and production-style shapes | `F.rms_norm` |
 | `layer_norm_bwd_cute` | The ten FP32 inputs of TritonBench's layer_norm-bwd that the benchmark runs, `M=4096, N` from 1024 to 15872 (B200 CuTe only) | backward of `F.layer_norm` through autograd |
 | `rms_norm_bwd_cute` | The five FP32 inputs of TritonBench's rms_norm-bwd that the benchmark runs, `M=2048, N` from 1024 to 32768 (B200 CuTe only) | backward of `F.rms_norm` through autograd |
-| `gather_gemv_cute` | The four inputs of TritonBench's gather_gemv: int8 weights of eight `S x S` matrices, two gathered, a bfloat16 vector, `S` from 2048 to 16384 (B200 CuTe only) | `torch.compile` of `w[idx].to(x.dtype) @ x`; the example on Helion's Triton backend |
+| `gather_gemv_cute` | The four inputs of TritonBench's gather_gemv: int8 weights of eight `S x S` matrices, two gathered, a bfloat16 vector, `S` from 2048 to 16384 (B200/GB300 CuTe only) | `torch.compile` of `w[idx].to(x.dtype) @ x`; the example on Helion's Triton backend |
 | `cross_entropy` | TritonBench/Liger token-vocab sweep + realistic LLM vocabulary shapes | `F.cross_entropy` |
 | `rope` | TritonBench RoPE `(H, T)` defaults with exact shape buckets and `H8192_T2048` fallback | eager RoPE reference |
 | `scaled_mm` | vLLM Qwen3 FP8 `(K, N)` weight shapes at small token counts `M in {16, 64}` | `torch._scaled_mm` |
@@ -184,16 +184,18 @@ for seconds at a stretch, so every call reports the median of seven readings
 kernel through a Python autograd function.
 
 `gather_gemv_cute` is such an entry for the kernel of `examples/gather_gemv.py`:
-the config that a cold search selected for each of the four inputs of
+the config that a cold search selected on a B200, and another that one
+selected on a GB300, for each of the four inputs of
 TritonBench's gather_gemv (contiguous int8 weights of eight matrices, two 64-bit
 indices, a bfloat16 vector, the data of the weights and of the vector at
 16-byte boundaries), and a search for any other input. Its benchmark
 times the benchmark's own tensors under CUDA graphs. Its baselines are
 `torch.compile` of the eager expression, the fastest of the benchmark's
 implementations, and the same example on Helion's Triton backend with the
-configs of its own cold searches, which is faster than that at the three larger
-inputs. The eager expression is not timed: it copies the gathered matrices and
-converts the copy.
+configs of its own cold searches on the GPU that runs the benchmark (the
+B200's on a B200, the GB300's on a GB300), which is faster than that at the
+three larger inputs on a B200. The eager expression is not timed: it copies
+the gathered matrices and converts the copy.
 
 `int4_int8_gemm_cute` and `int4_int8_gate_up_cute` are int4 x int8 prefill
 linears for RTX 50-series GPUs (sm120): the CuTe backend lowers their group-size
