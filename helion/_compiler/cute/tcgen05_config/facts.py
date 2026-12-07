@@ -2234,7 +2234,8 @@ def register_swapped_dense_gemm_facts(
     from ..dense_gemm import DenseGemmFacts
     from ..dense_gemm import is_swapped_pointwise_or_rowvec_epilogue
 
-    state.swap_ab_option_node = None
+    if not state.dense_swap_ab_eligible:
+        state.swap_ab_option_node = None
     state.swapped_dense_gemm_facts = None
     state._swapped_dense_aligned_n_widths_cache = None
     dense = state.dense_gemm_facts

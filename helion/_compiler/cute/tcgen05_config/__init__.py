@@ -486,6 +486,7 @@ class CuteTcgen05Config:
         # search evaluates both orientations alongside plain cluster_n=2 seeds.
         self.swap_ab_option_node: str | None = None
         self.swapped_dense_gemm_facts: DenseGemmFacts | None = None
+        self.dense_swap_ab_eligible: bool = False
         self.one_cta_pipeline_facts: Tcgen05OneCtaPipelineFacts | None = None
         # (K block id, owned max_size revision, exact owning object) of the
         # native K128 search cap that a proved dense pipeline may widen.

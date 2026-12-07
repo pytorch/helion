@@ -110,6 +110,7 @@ def _refusal(
         return "a 64- or 128-row tile per CTA"
     if (
         value.orientation is not Tcgen05Orientation.MN
+        or value.transposed_output
         or value.row_union is not None
         or value.segment_store_m_offset
         or value.split_k_last

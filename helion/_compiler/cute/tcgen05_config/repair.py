@@ -104,6 +104,8 @@ from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEYS
 from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
+from ..strategies import TCGEN05_WARP_SPEC_EPI_LOAD_WARPS_KEY
+from ..strategies import TCGEN05_WARP_SPEC_MMA_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
 from ..strategies import Tcgen05LayoutStrategy
@@ -236,6 +238,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -271,6 +274,8 @@ from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_config_thread_ow
 from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
 from ..tcgen05_constants import tcgen05_role_launch_n_width
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
+from ..tcgen05_constants import tcgen05_swap_ab_block_ks
+from ..tcgen05_constants import tcgen05_swap_ab_block_ms
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
 from ..tcgen05_constants import tcgen05_worklist_program_tile
 from ..tcgen05_schedule_facts import n_edge_cluster_geometry_supported
@@ -1704,8 +1709,13 @@ def _normalize_warp_mma_family(
     if view is None or not state.warp_mma_admitted:
         return
     block_sizes, m_index, n_index, _k_index = view
+    m_floor = (
+        min(tcgen05_swap_ab_block_ms(state.matmul_input_dtype == torch.float8_e4m3fn))
+        if state.dense_swap_ab_eligible and config.get(SWAP_AB_KEY) is True
+        else state.tcgen05_min_search_m
+    )
     for index, floor in (
-        (m_index, state.tcgen05_min_search_m),
+        (m_index, m_floor),
         (n_index, state.tcgen05_min_search_n),
     ):
         value = block_sizes[index]
@@ -4843,17 +4853,288 @@ def _normalize_warp_register_reallocation(
             )
 
 
+def dense_swap_ab_refusal(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> str | None:
+    """Why one-CTA skinny-M ``tcgen05_swap_ab=True`` cannot run on ``config``,
+    or ``None``."""
+    if not surface.dense_swap_ab_search_enabled(state):
+        return (
+            "an eligible skinny-M (1 <= M < 64) 16-bit or FP8 e4m3 rank-2 dense matmul"
+        )
+    if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+        return "the tcgen05 matmul family"
+    if (
+        config.get("tcgen05_cluster_m", 1) != 1
+        or config.get("tcgen05_cluster_n", 1) != 1
+    ):
+        return "one-CTA cluster geometry (cluster_m=1, cluster_n=1)"
+    if config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) != 1:
+        return "tcgen05_split_k=1"
+    if config.get(WORKSPACE_KEY) is True:
+        return "tcgen05_split_k_workspace=False"
+    if config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is True:
+        return "tcgen05_fallback_cluster=False"
+    if config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY) is True:
+        return "tcgen05_flat_role_coordinates=False"
+    if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") != "auto":
+        return "tcgen05_cta_group='auto'"
+    if config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1) != 1:
+        return "one epilogue warp group"
+    if config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY) is not None:
+        return "tcgen05_epi_subtile_n=None"
+    if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, TCGEN05_AUX_LOAD_MODE_SIMT) != (
+        TCGEN05_AUX_LOAD_MODE_SIMT
+    ):
+        return "tcgen05_aux_load_mode='simt'"
+    if (
+        config.get(
+            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
+            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+        )
+        != TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+    ):
+        return "tcgen05_aux_load_placement='post_acc_wait'"
+    if config.get(TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY) is True:
+        return "tcgen05_aux_fragment_hoist=False"
+    if config.get(TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY, 0) != 0:
+        return "tcgen05_aux_prefetch_subtiles=0"
+    if config.get(FANOUT_CONFIG_KEY, "separate") != "separate":
+        return "tcgen05_epilogue_fanout='separate'"
+    if config.get(TILE_N_KEY, 0) != 0:
+        return "no dense aligned-N projection"
+    if (
+        config.get(
+            TCGEN05_STRATEGY_CONFIG_KEY, Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+        )
+        != Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+    ):
+        return "tcgen05_strategy='role_local_monolithic'"
+    if config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent") not in (
+        "static_persistent",
+        "non_persistent",
+    ):
+        return "static_persistent or non_persistent schedule"
+    if (
+        config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
+        or config.get(TCGEN05_WARP_SPEC_MMA_WARPS_KEY, 1) != 1
+        or any(
+            config.get(key, 0) != 0
+            for key in (
+                TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY,
+                TCGEN05_WARP_SPEC_EPI_LOAD_WARPS_KEY,
+                TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY,
+                TCGEN05_WARP_SPEC_STORE_WARPS_KEY,
+            )
+        )
+    ):
+        return "default one-CTA warp specialization counts"
+    if config.get(
+        TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY, Tcgen05LayoutStrategy.DEFAULT.value
+    ) != Tcgen05LayoutStrategy.DEFAULT.value or any(
+        config.get(key) is not None for key in TCGEN05_LAYOUT_OVERRIDES_KEYS
+    ):
+        return "the default epilogue layout"
+    view = facts._matmul_config_view(state, config)
+    extents = state.matmul_compile_time_static_extents
+    if view is None or extents is None:
+        return "the tcgen05 matmul block view and static extents"
+    blocks, mi, ni, ki = view
+    bm, bn, bk = blocks[mi], blocks[ni], blocks[ki]
+    is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
+    swap_ms = tcgen05_swap_ab_block_ms(is_fp8)
+    swap_ks = tcgen05_swap_ab_block_ks(is_fp8)
+    if (
+        bm not in swap_ms
+        or bn not in TCGEN05_SWAP_AB_BLOCK_NKS
+        or bk not in swap_ks
+        or not isinstance(extents[0], int)
+        or not isinstance(extents[1], int)
+        or not isinstance(extents[2], int)
+        or extents[1] % bn != 0
+        or extents[2] % bk != 0
+    ):
+        return (
+            f"block sizes bm in {set(swap_ms)}, bn in {{64, 128}} dividing N, "
+            f"bk in {set(swap_ks)} dividing K"
+        )
+    pid_type = config.get("pid_type", "flat")
+    if pid_type not in ("flat", "persistent_interleaved", "persistent_blocked"):
+        return "pid_type in {'flat', 'persistent_interleaved', 'persistent_blocked'}"
+    if pid_type == "flat" and extents[0] % bm != 0 and not state.flat_edge_tma:
+        return "cute_flat_edge_tma=True for flat partial-M tiles"
+    return None
+
+
+def _normalize_skinny_swap_ab(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Keep one-CTA skinny-M ``tcgen05_swap_ab=True`` within its validated
+    1-CTA N,M envelope, and keep non-swapped tcgen05 configs at
+    ``bm >= state.tcgen05_min_search_m``."""
+    if config.get(SWAP_AB_KEY) is not True:
+        if (
+            state.dense_swap_ab_eligible
+            and config.get(WARP_MMA_FAMILY_KEY) != MATMUL_FAMILY_WARP_MMA
+        ):
+            view = facts._matmul_config_view(state, config)
+            if view is not None:
+                blocks, mi, _ni, _ki = view
+                bm = blocks[mi]
+                if type(bm) is int and bm < state.tcgen05_min_search_m:
+                    blocks = list(blocks)
+                    blocks[mi] = state.tcgen05_min_search_m
+                    config["block_sizes"] = blocks
+        return
+    if fix_invalid and surface.dense_swap_ab_search_enabled(state):
+        if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+            config[SWAP_AB_KEY] = False
+            return
+        if "tcgen05_cluster_m" in config:
+            config["tcgen05_cluster_m"] = 1
+        if "tcgen05_cluster_n" in config:
+            config["tcgen05_cluster_n"] = 1
+        if TCGEN05_SPLIT_K_CONFIG_KEY in config:
+            config[TCGEN05_SPLIT_K_CONFIG_KEY] = 1
+        if WORKSPACE_KEY in config:
+            config[WORKSPACE_KEY] = False
+        if TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY in config:
+            config[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = False
+        if TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY in config:
+            config[TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY] = False
+        if TCGEN05_CTA_GROUP_CONFIG_KEY in config:
+            config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+        if TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY in config:
+            config[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = 1
+        if TCGEN05_EPI_SUBTILE_N_CONFIG_KEY in config:
+            config[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = None
+        if TCGEN05_AUX_LOAD_MODE_CONFIG_KEY in config:
+            config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
+        if TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY in config:
+            config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+            )
+        if TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY in config:
+            config[TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY] = False
+        if TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY in config:
+            config[TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY] = 0
+        if FANOUT_CONFIG_KEY in config:
+            config[FANOUT_CONFIG_KEY] = "separate"
+        if TILE_N_KEY in config:
+            config[TILE_N_KEY] = 0
+        if TCGEN05_STRATEGY_CONFIG_KEY in config:
+            config[TCGEN05_STRATEGY_CONFIG_KEY] = (
+                Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+            )
+        if TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY in config:
+            config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = 1
+        if TCGEN05_WARP_SPEC_MMA_WARPS_KEY in config:
+            config[TCGEN05_WARP_SPEC_MMA_WARPS_KEY] = 1
+        for key in (
+            TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY,
+            TCGEN05_WARP_SPEC_EPI_LOAD_WARPS_KEY,
+            TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY,
+            TCGEN05_WARP_SPEC_STORE_WARPS_KEY,
+        ):
+            if key in config:
+                config[key] = 0
+        if config.get("pid_type") not in (
+            "flat",
+            "persistent_interleaved",
+            "persistent_blocked",
+        ):
+            config["pid_type"] = "persistent_interleaved"
+        view = facts._matmul_config_view(state, config)
+        extents = state.matmul_compile_time_static_extents
+        if view is not None:
+            raw_blocks, mi, ni, ki = view
+            blocks = list(raw_blocks)
+            config["block_sizes"] = blocks
+            is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
+            swap_ms = tcgen05_swap_ab_block_ms(is_fp8)
+            swap_ks = tcgen05_swap_ab_block_ks(is_fp8)
+            if blocks[mi] not in swap_ms:
+                blocks[mi] = swap_ms[0]
+            bn_val = blocks[ni]
+            if bn_val not in TCGEN05_SWAP_AB_BLOCK_NKS or (
+                extents is not None
+                and isinstance(extents[1], int)
+                and isinstance(bn_val, int)
+                and extents[1] % bn_val != 0
+            ):
+                blocks[ni] = 64
+            bk_val = blocks[ki]
+            if bk_val not in swap_ks or (
+                extents is not None
+                and isinstance(extents[2], int)
+                and isinstance(bk_val, int)
+                and extents[2] % bk_val != 0
+            ):
+                blocks[ki] = swap_ks[0]
+            bm_val = blocks[mi]
+            if (
+                config.get("pid_type") == "flat"
+                and not state.flat_edge_tma
+                and extents is not None
+                and isinstance(extents[0], int)
+                and isinstance(bm_val, int)
+                and extents[0] % bm_val != 0
+            ):
+                config["pid_type"] = "persistent_interleaved"
+            ab_stages = config.get("tcgen05_ab_stages")
+            if isinstance(ab_stages, int) and not isinstance(ab_stages, bool):
+                fit_max = smem.max_ab_stages_that_fit(
+                    state,
+                    bm=cast("int", blocks[ni]),
+                    bn=cast("int", blocks[mi]),
+                    bk=cast("int", blocks[ki]),
+                    cluster_m=1,
+                )
+                if fit_max > 0 and ab_stages > fit_max:
+                    config["tcgen05_ab_stages"] = fit_max
+        if TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY in config and config[
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
+        ] not in ("static_persistent", "non_persistent"):
+            config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                "non_persistent"
+                if config.get("pid_type") == "flat"
+                else "static_persistent"
+            )
+        elif (
+            config.get("pid_type") != "flat"
+            and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY) == "non_persistent"
+        ):
+            config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = "static_persistent"
+    refusal = dense_swap_ab_refusal(state, config)
+    if refusal is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(f"{SWAP_AB_KEY}=True needs {refusal}")
+    if surface.dense_swap_ab_search_enabled(state):
+        config[SWAP_AB_KEY] = False
+    else:
+        config.pop(SWAP_AB_KEY, None)
+
+
 def _normalize_swap_ab_knob(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    """Validate or repair the per-config ``tcgen05_swap_ab`` knob.
+    """Validate or repair the unified per-config ``tcgen05_swap_ab`` knob.
 
-    ``tcgen05_swap_ab=True`` runs a proved N-major or K-major B dense GEMM
-    transposed (``C^T = B^T A^T``) on a CTA-pair aligned-N tile
-    (``tcgen05_tile_n > 0``, ``tcgen05_cluster_n=1``), including swapped
-    M-paired tiles (``block_sizes[n_index] == 512``) when admitted. When
-    ``tcgen05_swap_ab`` is not True, any tcgen05 sample with ``block_n > 256``
-    is demoted back to 256."""
+    Dispatches cleanly between the two disjoint regimes backed by
+    ``cute_mma._tcgen05_swapped_candidate``:
+    - One-CTA skinny-M (``1 <= M < 64``, ``state.dense_swap_ab_eligible``):
+      swapped N,M tiles with ``bm in {8, 16, 32, 64}`` and ``bk in {64, 128}``
+      (16-bit) or ``bm in {16, 32, 64}`` and ``bk in {128}`` (FP8 e4m3),
+      ``bn in {64, 128}``, direct SIMT or hoisted-bias TMA epilogue stores, and
+      transposed aux views.
+    - CTA-pair aligned-N (``M >= 128``, ``state.swapped_dense_gemm_facts``):
+      aligned-N / M-paired / N-paired / 1-D bias CTA pairs
+      (``tcgen05_tile_n > 0``, ``tcgen05_cluster_n=1``).
+    """
+    if state.dense_swap_ab_eligible:
+        _normalize_skinny_swap_ab(state, config, fix_invalid=fix_invalid)
+        return
     if config.get(SWAP_AB_KEY) is True:
         if (
             state.swapped_dense_gemm_facts is None
@@ -4865,7 +5146,8 @@ def _normalize_swap_ab_knob(
             else:
                 raise InvalidConfig(
                     "tcgen05_swap_ab=True requires a proved swappable dense "
-                    "GEMM with a CTA-pair tcgen05_tile_n"
+                    "GEMM with a CTA-pair tcgen05_tile_n (or eligible skinny-M "
+                    "one-CTA GEMM)"
                 )
         elif config.get("tcgen05_cluster_n", 1) != 1:
             if fix_invalid:
@@ -8352,7 +8634,7 @@ def _fix_cluster_m1_persistent_search_config(
         config["pid_type"] = "flat"
         return
     if (
-        state.output_edge_persistent_admitted
+        (state.output_edge_persistent_admitted or state.dense_swap_ab_eligible)
         and isinstance(bm, int)
         and isinstance(bn, int)
         and isinstance(bk, int)
@@ -8361,6 +8643,7 @@ def _fix_cluster_m1_persistent_search_config(
         and not smem.one_cta_small_grid_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_odd_row_bulk_shape(state, bm=bm, bn=bn, bk=bk)
         and not _small_n_persistent_zero_fill_sample(state, config, bm=bm, bn=bn)
+        and not (state.dense_swap_ab_eligible and config.get(SWAP_AB_KEY) is True)
     ):
         # The output-edge admission's persistent schedules belong to its
         # CtaGroup.TWO pairs; one CTA runs persistent partial tiles only
@@ -9831,6 +10114,7 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     _normalize_split_k(state, config, fix_invalid=True)
     _normalize_split_k_exchange(state, config, fix_invalid=True)
     _normalize_fallback_cluster(state, config, fix_invalid=True)
+    _normalize_swap_ab_knob(state, config, fix_invalid=True)
     _fix_persistent_grid_cap_search_config(state, config)
     _fix_split_k_workspace_search_config(state, config)
     # The L2 swizzle was clamped in ``normalize_pre_pid_type`` against the

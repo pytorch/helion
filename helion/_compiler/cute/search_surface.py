@@ -764,6 +764,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     else:
         from .aux_tensor import analyze_tcgen05_matmul_store_chains
         from .cute_mma import _rank3_grouped_root_axes
+        from .cute_mma import _tcgen05_swap_ab_skinny_admissible
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
@@ -922,6 +923,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     candidate.operands.lhs.source_to_logical_order is not None
                     or candidate.operands.rhs.source_to_logical_order is not None
                 ),
+                lhs_permuted=(
+                    candidate.operands.lhs.source_to_logical_order is not None
+                ),
+                rhs_permuted=(
+                    candidate.operands.rhs.source_to_logical_order is not None
+                ),
+                rhs_is_grouped=candidate.operands.rhs.rhs_is_grouped,
                 operand_casts=candidate in cast_candidates,
                 batched_ab_tma=(
                     candidate.operands.has_leading_passthrough
@@ -1049,6 +1057,19 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             config_spec._cute_tcgen05_config.fission_bundle = (
                 env_state.fission_plan is not None
             )
+            dense_swap_ab_plain_kernel = (
+                len(mma_candidates) == 1
+                and not cast_candidates
+                and not config_spec.tcgen05.swap_ab_nodes
+                and env_state.fission_plan is None
+                and not device_ir.has_atomic_ops()
+                and not (
+                    config_spec.reduction_block_ids - {candidate.operands.k_block_id}
+                )
+                and _tcgen05_swap_ab_skinny_admissible(
+                    candidate, mma_node, device_ir.graphs
+                )
+            )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1066,6 +1087,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
                 warp_mma_plain_kernel=gemm_body,
+                dense_swap_ab_plain_kernel=dense_swap_ab_plain_kernel,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),
@@ -1078,6 +1100,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 member_major=tcgen05_member_major(candidate),
                 member_major_offered=tcgen05_member_major_offered(candidate),
             )
+            if config_spec.tcgen05.dense_swap_ab_eligible:
+                config_spec.tcgen05.swap_ab_option_node = mma_node.name
             if (
                 # one GEMM, or the chains of one members loop
                 len(mma_candidates) == max(1, len(candidate.member_chains))
