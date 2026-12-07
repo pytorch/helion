@@ -3,7 +3,7 @@
 """GLM-5.3 Flash MLA prologue + DSA indexer as one Gluon megakernel (``mla_front_tp4``'s
 roots and the pooled indexer's in one launch): both read the layer input, the
 indexer's query reads q_lora, so the two chains overlap instead of the indexer
-waiting for the whole front. For up to 4 requests of T <= 8 verify rows each: the
+waiting for the whole front. For up to 8 requests of T <= 8 verify rows each: the
 FP8 absorbed queries and the windows' MLA cache rows, each request's tail-ring /
 pooled-cache writes and every row's logits over its request's pools (SGLang's top-k
 v2 reads them). The rows of several requests are ``_common.window_rows``': request
@@ -141,7 +141,7 @@ def glmf_mla_frontidx_tp4(
     cache_scales,  # [pages, 2112] fp32: its scales
     page_table,  # [W] int32: the request's pooled pages ([B, W] for B > 1: a view)
     pool_lens,  # [B T] int32 (dense)
-    ak_parts,  # [A, L, 2432] fp32 scratch (L = _common.lanes(R): 8, 16, 32)
+    ak_parts,  # [A, L, 2432] fp32 scratch (L = _common.lanes(R): 8, 16, 32, 64)
     q_lora,  # [R, 1536] bf16 out
     q_parts,  # [2, L, 8192] fp32 scratch
     q8,  # [R, 16, 512] e4m3 out: the MLA queries
@@ -523,13 +523,14 @@ def mk_config(bound) -> helion.Config:
     """The weights and their activation operands through the TMA ring; the dot roots
     warp-specialized. No tensor-memory prefetch: neither K loop takes one (q's
     [128, 1, 128] BF16 weight tiles have 256-byte rows, a tail 128-byte ones; the
-    absorb's dot issues from the body)."""
+    absorb's dot issues from the body). 3 ring stages up to 32 rows' lanes, 2 at 64
+    (3 exceed the shared memory)."""
     fields = ring_config_fields(bound, RING_LOADS)
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=3,
+        num_stages=3 if lanes(bound.fake_args[0].size(0)) <= 32 else 2,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
@@ -775,6 +776,11 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         sc = scratch(device, _setup.ROWS, st["page_table"].shape[-1])
         keys, scales = cache_views(st["cache"])
         ref_keys, ref_scales = cache_views(rs["cache"])
+        # (the scales past the keys: the view's first 32 x 64 words are key bytes,
+        # where a pooled key's one-ulp E4M3 rounding reads as a wild FP32)
+        scales, ref_scales = (
+            v[:, 32 * _setup.POOL_PAGE :] for v in (scales, ref_scales)
+        )
         lens = [int(n) for n in st0["pool_lens"]]
         others = kv_cache.clone()
         others[cache_loc] = 0

@@ -1,7 +1,7 @@
 # ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
 """GLM-5.3 Flash MLA attention output side as one Gluon megakernel: a TP4 rank's
-16 heads for up to 4 requests of T <= 8 verify tokens each, from the FP8 absorbed
+16 heads for up to 8 requests of T <= 8 verify tokens each, from the FP8 absorbed
 queries and the DSA top-k to the FFN's input (SGLang: trtllm-gen sparse MLA, W_UV
 bmm, o_proj, all-reduce, mHC boundary; ``glm5_3_tp4._setup.out_reference`` and
 ``_setup.boundary`` the PyTorch references). The rows of several requests are
@@ -57,6 +57,7 @@ from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import requests_of
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import make_cache
@@ -397,13 +398,15 @@ def glmf_mla_out_tp4(
     # (Arithmetic, not the _common helpers: pure host statements.)
     reqs = (rows + 7) // 8  # requests_of
     win = rows - 8 * (reqs - 1)  # window_of
-    tn = max(16, 8 * reqs, 32 * (reqs // 3))  # lanes (<= 4 requests), at least 16
+    tn = max(16, 8 * reqs, 32 * (reqs // 3), 64 * (reqs // 5))  # lanes, at least 16
     # the sparse MLA's rows a task (a request's lanes sharing a key tile): one wave
-    # of (row tile, split) tasks at 2 and 4 requests
-    lt = tn // 8
+    # of (row tile, split) tasks at 2 and 4 requests; past 4 (a request's 8 lanes
+    # overflow the shared memory and spill) 2 at 5-6 requests and 4 at 7-8, the
+    # fewer waves' time (3 / 4 short tasks against 2 long ones)
+    lt = tn // 8 - 6 * (reqs // 5) + 2 * (reqs // 7)
     assert heads == 16 and kv_lora == 512 and q_width == heads * v_head
     # (4 <= win: a dead lane's dense row stays inside the top-k rows)
-    assert rows <= 8 if reqs == 1 else reqs <= 4 and 4 <= win <= 8
+    assert rows <= 8 if reqs == 1 else reqs <= 8 and 4 <= win <= 8
     assert topk.size(0) == reqs * win
     assert mix_part.size(0) * 128 == hidden
     # Literals: a module-level int reaches the kernel as a runtime scalar.
@@ -619,10 +622,8 @@ def mk_config(bound) -> helion.Config:
     ring, every other access by pointer (the key gathers among them); the dot roots
     warp-specialized; the all-reduce in band (Lamport). No tensor-memory prefetch:
     at T=6 with raw combs (as served), cold, W_UV's tail gains nothing and W_UV's
-    and o_proj's together cost 6%."""
-    # (Imported here, below the kernel: its source lines stay put.)
-    from pretuned_kernels.megakernels._ring_config import lamport_transports
-
+    and o_proj's together cost 6%. 6 ring stages up to 32 rows' lanes, 5 at 64 (6
+    exceed the shared memory)."""
     fields = ring_config_fields(bound, RING_LOADS)
     default = bound.config_spec.default_config().config
     several = bound.fake_args[0].size(0) > 8  # rows of several requests
@@ -638,7 +639,7 @@ def mk_config(bound) -> helion.Config:
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=6,
+        num_stages=6 if lanes(bound.fake_args[0].size(0)) <= 32 else 5,
         num_warps=8 if several else 4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
