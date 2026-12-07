@@ -189,7 +189,9 @@ def test_dropout_rows_pack_beside_the_philox_draw(vec_width: int) -> None:
 
 def test_rows_pack_beside_a_deep_elementwise_chain() -> None:
     code = _code(_chain_rows, (_rows(),), 8)
-    assert code.count("cute.math.fma(") == 12, code
+    # Twelve contracted steps of two lanes each: ``cute_pair_lane_math`` is
+    # on where a config leaves it out.
+    assert code.count("cute.arch.fma_packed_f32x2(") == 12, code
     _assert_both_rows_packed(code)
 
 
