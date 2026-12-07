@@ -681,26 +681,33 @@ class Config(Mapping[str, object]):
                 another (bf16, fp16, fp32, int16 or int32 tensors), without
                 a matmul, and elsewhere rejected (an explicit False is
                 dropped).
-            cute_staged_load: Read one tensor of a pointwise kernel through a
-                shared-memory image of each block's footprint of it: the
-                block copies the rows it reads into the image as 16-byte
-                packets, each warp reading 32 consecutive packets, meets at
-                one barrier, and each load reads its element from the image
-                (its 16-byte chunks swizzled so a warp's reads spread over
-                the banks; the block's threads may be relabeled so that its
-                stores run along the warp).  For a kernel whose stores are
-                contiguous along one tile and whose loads along another (a
-                transposing copy) this is what lets the loads be packets.
-                The values loaded and computed are those of the knob-off
-                code.  Applied only where the generated kernel is proven to
-                read a box of rows of one input per block, with no masked
-                load and no store into that input; where the proof fails the
-                code is the knob-off code.  One barrier and ``box elements x
-                element size`` bytes of shared memory per block.  Off by
-                default; offered to the autotuner on kernels with static
-                shapes that load a tensor contiguous along another tile than
-                a store (bf16, fp16, fp32, int16 or int32 loads), without a
-                matmul, and elsewhere rejected (an explicit False is
+            cute_staged_load: Read one or more tensors of a pointwise kernel
+                through shared-memory images of each block's footprint: the
+                block copies each staged box into shared memory with coalesced
+                16-, 8-, or 4-byte packets (or bank-padded scalars when the
+                row stride or masked extent is narrower), batching packet
+                loads ahead of shared-memory stores (up to 64 bytes in flight)
+                for masked, multi-tensor, and batch-loop fills, meets at a
+                barrier, and each load reads its element from the image (with
+                XOR swizzling on vector fills and optional thread relabeling
+                and CTA reordering so stores coalesce).  For a kernel whose
+                stores are contiguous along one tile and whose loads run along
+                another (a transposing copy) this lets both sides coalesce.
+                The values loaded and computed match the knob-off code.
+                Applied where the generated kernel is proven to read an exact
+                rectangular box (unmasked, or with proven upper-bound masks
+                for predicated fills) of each staged input with no store into
+                that input; single-row boxes stage only with unmasked 16-byte
+                packets, and loads inside a single static outer batch loop
+                allocate shared memory once above the loop and add a trailing
+                barrier per iteration.  Where the proof fails, the code is the
+                knob-off code.  Costs one barrier (two per iteration in batch-
+                loop mode) and the aligned shared-memory image bytes per
+                staged tensor (including scalar row padding when applied).
+                Off by default; offered to the autotuner on kernels with
+                static shapes that load a tensor contiguous along another tile
+                than a store (bf16, fp16, fp32, int16 or int32 loads), without
+                a matmul, and elsewhere rejected (an explicit False is
                 dropped).
             cute_wide_packet_hints: Carry the ``l2_last`` / ``l1_l2_first`` /
                 ``l1_l2_last`` load eviction policies onto 32-byte CuTe packets

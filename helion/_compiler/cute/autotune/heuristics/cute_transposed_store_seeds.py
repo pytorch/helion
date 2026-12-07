@@ -196,65 +196,189 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                         seeds.append(seed)
         return seeds
 
-    # A batched layout change whose loads ``cute_staged_load`` stages: 16-byte
-    # packets of the store's contiguous tile on ``STAGED_PACKET_THREADS``
-    # threads (a 128-byte row of the output per warp row once the pass
-    # relabels the threads), ``STAGED_ROW_THREADS`` threads along the load's
-    # contiguous tile with ``STAGED_ROW_BYTES`` of it per CTA (a 128-byte image
-    # row), the batch tiles at their smallest block.  On 35b8's
-    # [32, 512, 768] bf16 copy: 5.98 us, against 7.70 us for the best
-    # unstaged search result and 5.4-6.0 us for inductor_cd's.
+    # A batched layout change whose loads ``cute_staged_load`` stages: 16- or
+    # 8-byte packets of the store's contiguous tile on
+    # ``STAGED_PACKET_THREADS`` threads with ``STAGED_ROW_THREADS`` threads
+    # along the load's contiguous tile and pure batch tiles at their search
+    # floor, or, for 4-byte store packets, a full ``STAGED_ROW_BYTES`` store
+    # row of column threads with CTA threads capped at
+    # ``STAGED_4B_CTA_THREADS`` and pure batch tiles planted at their natural
+    # minimum (``min_size``, typically 1) even below
+    # ``raise_grid_block_minimums``, with ``STAGED_ROW_BYTES`` of the load per
+    # CTA (a 128-byte image row).  On 35b8's [32, 512, 768] bf16 copy:
+    # 5.98 us, against 7.70 us for the best unstaged search result and
+    # 5.4-6.0 us for inductor_cd's.
     STAGED_PACKET_THREADS = 8
     STAGED_ROW_THREADS = 16
     STAGED_ROW_BYTES = 128
+    STAGED_4B_CTA_THREADS = 256
 
     @classmethod
     def _staged_load_seed(
         cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
     ) -> Config | None:
         """The staged-load seed of a batched layout change, where the config
-        spec offers ``cute_staged_load`` and the store's tile takes 16-byte
-        packets (``_packet``); None elsewhere."""
+        spec offers ``cute_staged_load`` and the store's tile takes aligned
+        16-byte packets, 8-byte packets alongside an at least 8-byte-aligned
+        load row, or 4-byte packets (columns >= 16) alongside aligned 16-byte
+        load packets; None elsewhere."""
         spec = env.config_spec
         if not spec.supports_config_key("cute_staged_load"):
             return None
         if not spec.cute_transposed_load_sites:
             return None
-        packet = cls._packet(
-            env,
-            device_ir,
-            store.tensor,
-            store.lane_dim,
-            store.contiguous,
-            16,
-            store.masked,
-            store.shifted,
-        )
+        packet = None
+        packet_bytes = 16
+        for cand_bytes in (16, 8, 4):
+            packet = cls._packet(
+                env,
+                device_ir,
+                store.tensor,
+                store.lane_dim,
+                store.contiguous,
+                cand_bytes,
+                store.masked,
+                store.shifted,
+            )
+            if packet is not None:
+                packet_bytes = cand_bytes
+                break
         if packet is None:
             return None
-        load_elements = cls.STAGED_ROW_BYTES // store.load_tensor.dtype.itemsize
-        columns = cls._block_size(
-            spec, store.contiguous, cls.STAGED_PACKET_THREADS * packet
+        load_itemsize = store.load_tensor.dtype.itemsize
+        load_elements = cls.STAGED_ROW_BYTES // load_itemsize
+        # Target a full 128-byte store row when store packets are 4 bytes
+        # (e.g. 64 bf16 = 32 col threads x 2 elements) so warp stores write
+        # whole cache lines instead of 32-byte quarter lines.
+        want_col_threads = (
+            cls.STAGED_ROW_BYTES // packet_bytes
+            if packet_bytes == 4
+            else cls.STAGED_PACKET_THREADS
         )
-        rows = cls._block_size(spec, store.other, load_elements)
+        columns = cls._block_size(spec, store.contiguous, want_col_threads * packet)
+        other_extent = store.load_tensor.size(store.load_lane_dim)
+        # Keep the load tile width <= the contiguous dim extent so adjacent
+        # rows in a CTA's 2D box never overlap in flat memory offsets.
+        want_rows = (
+            min(load_elements, other_extent)
+            if isinstance(other_extent, int) and other_extent >= cls.STAGED_ROW_THREADS
+            else load_elements
+        )
+        rows = cls._block_size(spec, store.other, want_rows)
+        outer_block: int | None = None
+        outer_rows = 1
+        load_row_extent = other_extent if isinstance(other_extent, int) else None
+        if rows % cls.STAGED_ROW_THREADS:
+            # A reshaped contiguous load dim (e.g. [N, H, C, 2] where dim 3 has
+            # extent 2 and dim 2 sits contiguously outside it with stride 2):
+            # take all of store.other and tile the contiguous outer dim to reach
+            # the 128-byte staged image row.
+            if (
+                isinstance(other_extent, int)
+                and 1 <= other_extent < cls.STAGED_ROW_THREADS
+                and (other_extent & (other_extent - 1)) == 0
+                and cls._block_size(spec, store.other, other_extent) == other_extent
+                and len(store.load_blocks) == store.load_tensor.ndim
+            ):
+                for dim, blk in enumerate(store.load_blocks):
+                    if (
+                        blk in store.batch
+                        and store.load_tensor.stride(dim) == other_extent
+                    ):
+                        dim_extent = store.load_tensor.size(dim)
+                        want_outer = max(1, load_elements // other_extent)
+                        if isinstance(dim_extent, int):
+                            want_outer = min(want_outer, dim_extent)
+                        cand = cls._block_size(spec, blk, want_outer)
+                        if cand % cls.STAGED_ROW_THREADS == 0:
+                            outer_block = blk
+                            outer_rows = cand
+                            rows = other_extent
+                            load_row_extent = (
+                                dim_extent * other_extent
+                                if isinstance(dim_extent, int)
+                                else None
+                            )
+                            break
+            if outer_block is None:
+                return None
+        if packet_bytes == 8 and (
+            load_row_extent is None or (load_row_extent * load_itemsize) % 8 != 0
+        ):
+            return None
+        if packet_bytes == 4 and (
+            columns < 16
+            or cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.other,
+                16,
+                store.load_masked,
+                store.load_shifted,
+            )
+            is None
+        ):
+            return None
+        image_rows = rows * outer_rows
+        col_threads = columns // packet
+        row_threads = (
+            min(cls.STAGED_ROW_THREADS, cls.STAGED_4B_CTA_THREADS // col_threads)
+            if packet_bytes == 4
+            else cls.STAGED_ROW_THREADS
+        )
+        row_axis_extent = outer_rows if outer_block is not None else rows
+        cta_threads = col_threads * row_threads
         if (
             columns % packet
-            or rows % cls.STAGED_ROW_THREADS
-            or columns // packet * cls.STAGED_ROW_THREADS > cls.SEED_CTA_THREADS
+            or row_threads < 1
+            or row_axis_extent % row_threads
+            or cta_threads < 32
+            or cta_threads > cls.SEED_CTA_THREADS
             # The image: the CTA's footprint of the load.
-            or columns * rows * store.load_tensor.dtype.itemsize > static_smem_budget()
+            or columns * image_rows * load_itemsize > static_smem_budget()
         ):
             return None
         sizes = cls._default_block_sizes(spec)
         sizes.update({store.contiguous: columns, store.other: rows})
-        threads = {
-            store.contiguous: columns // packet,
-            store.other: cls.STAGED_ROW_THREADS,
-        }
+        threads: dict[int, int] = {store.contiguous: col_threads}
+        if outer_block is not None:
+            sizes[outer_block] = outer_rows
+            threads[store.other] = 1
+            threads[outer_block] = row_threads
+        else:
+            threads[store.other] = row_threads
         for block_id in store.batch:
-            sizes[block_id] = cls._block_size(spec, block_id, 1)
+            if block_id == outer_block:
+                continue
+            if packet_bytes == 4:
+                # Plant pure batch tiles at their natural minimum (typically 1)
+                # even below ``raise_grid_block_minimums`` to avoid extra
+                # batch-loop barriers on the wider 128B store tile.
+                sizes[block_id] = max(
+                    1, spec.block_sizes.block_id_lookup(block_id).min_size
+                )
+            else:
+                sizes[block_id] = cls._block_size(spec, block_id, 1)
             threads[block_id] = 1
         blocks = {store.other, store.contiguous, *store.batch}
+        # Put pure batch tiles outermost (so a multi-slice batch loop wraps the
+        # 2D SMEM transpose cleanly), then the load's contiguous tile(s), then
+        # the store's contiguous tile innermost so its packet store vectorizes.
+        orders: dict[int, list[int]] = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                pure_batch = [b for b in store.batch if b != outer_block]
+                ordered_blocks = [
+                    *pure_batch,
+                    *([outer_block] if outer_block is not None else []),
+                    store.other,
+                    store.contiguous,
+                ]
+                order = [item.block_ids.index(b) for b in ordered_blocks]
+                if order != list(range(len(item.block_ids))):
+                    orders[item.block_id] = order
         values: dict[str, object] = {
             "block_sizes": _seq_config_list(spec.block_sizes, sizes),
             "num_threads": _seq_config_list(spec.num_threads, threads),
@@ -264,6 +388,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             ),
             "cute_staged_load": True,
         }
+        if orders:
+            values["loop_orders"] = _seq_config_list(spec.loop_orders, orders)
         return Config.from_dict(values)
 
     # A batched layout change whose store's contiguous tile takes no 16-byte
@@ -271,9 +397,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     # STAGED_LOAD_PACKET_BYTES packet of the load's contiguous tile per
     # thread, the threads on the other tiles from the innermost out until
     # the CTA has STAGED_LOAD_CTA_THREADS (each tile its largest power-of-two
-    # divisor that fits, so that no tile is partial: the staged pass images
-    # unmasked boxes only), the load's tile first in the loop order and the
-    # others innermost first; a CTA of fewer than a warp gets no seed.  MobileViT's
+    # divisor that fits so every box is whole without masking), the load's tile
+    # first in the loop order and the others innermost first; a CTA of fewer
+    # than a warp gets no seed.  MobileViT's
     # fold after a LayerNorm, tiled [v 2, w 2, z 128, y 240, u 4, x 4] with
     # its loads stride-1 along y and its store along w, of 2 elements: the
     # seed's [1, 1, 8, 16, 4, 4] tile with threads on z, u and x took the
