@@ -1,0 +1,239 @@
+{
+ "derived_from": "b200-bb33-budget100-round5.json",
+ "changes": [
+  "lead_moves added: single changes tried ahead of moves in every search, and ahead of the loop geometry in a search that starts from no seed (the kernel has none, or none of them compiled and ran), which reached no move inside ten configs. The switches that gained most per attempt in 100-config searches of the whole benchmark set (lead_moves_measured says how they were measured, each move what it measured); the moves the policy listed before gain 0.2% to 2.5% per attempt there",
+  "flatten_loops false at every site is not among the lead_moves, though it gained 4.3% per attempt in those searches (14 attempts, 4 faster). It was first listed as a fill, which changes no config: the sites of flatten_loops are one switch per block and no per-site list, so no search has tried it ahead of the other moves. As a move it is {\"key\": \"flatten_loops\", \"to\": false, \"together\": [\"flatten_loops\"]}, one config with every site false and a trial on every kernel whose incumbent flattens a loop; open until searches with it are measured",
+  "burst_moves: cute_pdl to true for an incumbent under 20 us (was 5 us), tried ahead of the lead moves (was: ahead of moves)",
+  "cute_mma_dag_warps to 4 added to the lead_moves: the one other single change that gained 4% or more per attempt in those searches on more than one module (cute_mma_dag_persistent to 2, which the configs of some of the same kernels need, gained 1.7% per attempt, 12 of 56 faster, and is not one)"
+ ],
+ "budget": 100,
+ "seed_order": "diverse",
+ "moves": [
+  {
+   "key": "cute_warp_fp32_redux",
+   "to": true,
+   "together": [
+    "cute_tail_peel",
+    "cute_defer_tile_reduce"
+   ],
+   "keep": true,
+   "measured": "ten-config searches with it and with cute_warp_fp32_redux alone, their choices timed in one process per kernel: on the 11 kernels that offer the tail peel beside it, 1.25 against 1.04 of a full search's choice (six rows of a max, a sum and a store at 0.70 to 0.79 of the search without it, the others at 0.94 to 0.98). The same config as a trial of its own on 8 kernels that offer the tail peel and the deferred reduce without cute_warp_fp32_redux showed no gain (1.31 without it, 1.33 with it: two kernels 11% faster, two 8% and 28% slower, which is what two searches of one kernel differ by), so those get no move; open. On a kernel that offers cute_warp_fp32_redux alone the move is that switch, and it stays at a tie as well: on 12 of the 30 such kernels, among them the seven whose earlier search had dropped it at a tie, 1.028 before and 1.032 after (0.98 to 1.03 per kernel, and 0.999 on the six where it now stayed)"
+  },
+  {
+   "key": "load_eviction_policies",
+   "fill": "l1_l2_last",
+   "mean_gain": 0.01755,
+   "gain_kernels": 9,
+   "kernels": 54
+  },
+  {
+   "key": "cute_min_blocks_per_mp",
+   "to": 2,
+   "mean_gain": 0.01623,
+   "gain_kernels": 10,
+   "kernels": 56
+  },
+  {
+   "key": "num_threads",
+   "step": -1,
+   "mean_gain": 0.01058,
+   "gain_kernels": 9,
+   "kernels": 56
+  },
+  {
+   "key": "cute_uniform_lane_compares",
+   "to": true,
+   "mean_gain": 0.00896,
+   "gain_kernels": 2,
+   "kernels": 56
+  },
+  {
+   "key": "block_sizes",
+   "step": 1,
+   "mean_gain": 0.0084,
+   "gain_kernels": 6,
+   "kernels": 53
+  },
+  {
+   "key": "load_eviction_policies",
+   "fill": "nc_l2_first",
+   "mean_gain": 0.00748,
+   "gain_kernels": 6,
+   "kernels": 54
+  },
+  {
+   "key": "cute_vector_widths",
+   "step": 1,
+   "mean_gain": 0.00734,
+   "gain_kernels": 8,
+   "kernels": 56
+  },
+  {
+   "key": "block_sizes",
+   "step": -1,
+   "mean_gain": 0.00631,
+   "gain_kernels": 5,
+   "kernels": 53
+  },
+  {
+   "key": "num_threads",
+   "step": 1,
+   "mean_gain": 0.00553,
+   "gain_kernels": 4,
+   "kernels": 56
+  },
+  {
+   "key": "cute_compiler_pipeline",
+   "to": "opt2",
+   "mean_gain": 0.00339,
+   "gain_kernels": 2,
+   "kernels": 56
+  },
+  {
+   "key": "num_threads",
+   "to": 256,
+   "mean_gain": 0.00315,
+   "gain_kernels": 2,
+   "kernels": 56
+  },
+  {
+   "key": "reduction_loops",
+   "step": -1,
+   "mean_gain": 0.00315,
+   "gain_kernels": 3,
+   "kernels": 24
+  },
+  {
+   "key": "cute_min_blocks_per_mp",
+   "to": 8,
+   "mean_gain": 0.00148,
+   "gain_kernels": 8,
+   "kernels": 56
+  },
+  {
+   "key": "load_eviction_policies",
+   "fill": "streaming",
+   "mean_gain": 0.00147,
+   "gain_kernels": 6,
+   "kernels": 54
+  },
+  {
+   "key": "cute_min_blocks_per_mp",
+   "to": 4,
+   "mean_gain": 0.00103,
+   "gain_kernels": 8,
+   "kernels": 56
+  }
+ ],
+ "lead_moves_measured": "This policy's are the switches that gained most per attempt in 100-config searches of 842 kernels of the whole benchmark set on a B200, over every timed config that changes one knob of the best config timed before it (the gain per attempt is the mean log speedup over all attempts, a loss counting as 0); its other moves gain 0.2% to 2.5% per attempt there. flatten_loops false at every site gained 4.3% per attempt there (14 attempts, 4 faster) and is not one of them: no search has tried it ahead of the other moves, where it costs a trial on every kernel whose incumbent flattens a loop",
+ "lead_moves": [
+  {
+   "key": "cute_fp32_dot",
+   "to": "tf32_mma",
+   "measured": "21 attempts on 21 kernels, 21 faster by 1% or more, gain per attempt 0.66 (1.93x at the geometric mean). A kernel has the knob only where its dot_precision permits tf32, so the move sets nothing that the kernel's search does not offer. Without the move, 28 kernels (24 of them without compiler seeds: chunk_cumsum_gc_helion and chunk_cumsum_gc_varlen_helion of the linear-attention examples) end a ten-config search 2.27x behind a full search at the geometric mean because nothing proposes it inside the budget: a fifth of the whole set's shortfall at ten configs"
+  },
+  {
+   "key": "cute_fragment_padded_rows",
+   "to": true,
+   "measured": "10 attempts, 7 faster, 8.7% per attempt"
+  },
+  {
+   "key": "cute_fragment_vector_io",
+   "to": true,
+   "measured": "21 attempts, 16 faster, 5.1% per attempt"
+  },
+  {
+   "key": "cute_mma_dag_warps",
+   "to": 4,
+   "measured": "83 attempts on 67 kernels of 13 example modules (the linear-attention examples and others that run their matmuls on the warp DAG), 43 faster, 4.3% per attempt, and 2.0% or more per attempt in each of the eight modules with five attempts or more. The compiler's seeds have 8 or 2 warps there: the ten-config searches ended on 8 or 2 on 45 kernels where the 100-config search and the full search both chose 4, 1.18 of the full search's choice at the geometric mean"
+  },
+  {
+   "key": "cute_fragment_unrolled_loops",
+   "to": true,
+   "measured": "28 attempts, 14 faster, 4.1% per attempt"
+  },
+  {
+   "key": "cute_fragment_packet_loads",
+   "to": true,
+   "measured": "13 attempts, 3 faster, 2.9% per attempt; in the ten-config searches 13 attempts, 8 faster, 9.8% per attempt"
+  }
+ ],
+ "burst_moves": [
+  {
+   "key": "cute_pdl",
+   "to": true,
+   "below_us": 20.0,
+   "measured": "pairs of timed configs of one search that differ in cute_pdl alone, in searches that time bursts (B200), by the reading without the dependent launch: under 3 us it is 1.29x faster (329 of 348 pairs faster by 2%), from 3 to 5 us 1.11x (92 of 121), from 5 to 8 us 1.12x (68 of 94), from 8 to 12 us 1.04 at the median (55 of 87 faster, 9 slower by 2%) and from 12 to 20 us 1.02 at the median (17 of 35 faster, 4 slower); from 20 to 35 us 13 of 76 are faster, and nothing above. An earlier bound of 5 us came from 12 kernels at 7 to 14 us. As a single change of the best config timed before it in the 100-config searches of 842 kernels of the whole benchmark set: 260 attempts, 107 faster, 5.0% per attempt (the mean log speedup over all attempts, a loss counting as 0)"
+  }
+ ],
+ "sequence_moves": [
+  {
+   "key": "cute_pdl",
+   "to": true,
+   "below_us": 100.0,
+   "measured": "candidates timed behind the earlier kernels of their better-benchmark port (B200): a ten-config search's choice and the same config with cute_pdl on, read in one process per kernel, twice: on 53 later kernels of 27 ports with three re-readings, and on 42 of 18 ports (every later kernel above 30 us among them) with five. Read from the CUDA activity trace, second measurement (36 pairs with both read): all 12 under 10 us are faster with it, by 0.8 to 2.9 us (0.33 to 0.83), with re-readings that do not overlap (in the raw traces of four kernels the gap between the two launches goes from 1.4-3.1 us to 0.0-0.4 us at the same kernel duration); neither of 2 at 10 to 30 us (0.3 and 1.5 us slower); 12 of 13 at 30 to 100 us, by 0.2 to 6.5 us (0.89 to 0.995; 7 with re-readings that do not overlap); of 5 at 100 to 310 us one by more than 1% (2.1 us at 108 us), two by 1.4 and 1.6 us (0.8 and 0.7% at 164 and 217 us), one by nothing and one inside re-readings of 237 to 380 us; 4 above 310 us 0.92 to 1.02 with re-readings that overlap. First measurement (39 pairs): 16 of 17 under 10 us, 0 of 5 at 10 to 30 us (0.5 to 3.6 us slower), 11 of 11 at 30 to 100 us (0.6 to 5.7 us), 2.7 us at 109 us. Read with CUDA events (13 pairs of both measurements, in searches whose first configs the trace did not read): 9 within 0.5%, 4 apart by 0.9 to 1.9 us, the launch slower in two and faster in two. The bound: the 1.0 to 3.1 us a dependent launch saves are 1% (the search's tolerance) to 3.1% of 100 us. In ten-config searches without the move, 7 of 77 later kernels timed a config with cute_pdl and 2 chose it"
+  }
+ ],
+ "derived_from_kernels": 56,
+ "seed_trials": 8,
+ "tiers": [
+  [
+   "cute_defer_tile_reduce",
+   "load_eviction_policies",
+   "cute_pair_lane_math",
+   "cute_warp_fp32_redux",
+   "num_threads",
+   "block_sizes",
+   "cute_min_blocks_per_mp",
+   "reduction_loops",
+   "loop_orders",
+   "cute_vector_widths",
+   "cute_tail_peel",
+   "cute_lane_unroll",
+   "cute_replicated_reduction"
+  ],
+  [
+   "*"
+  ]
+ ],
+ "skip": [
+  "cute_packet_prefetch",
+  "cute_pdl_spread",
+  "cute_reduction_sequence",
+  "cute_register_row",
+  "cute_register_tile_store_first",
+  "cute_scalar_epilogue_keep_inputs",
+  "cute_store_packet_tiers",
+  "cute_unpadded_rows",
+  "cute_vloop_sink",
+  "flatten_loops"
+ ],
+ "passes": 3,
+ "confirm_top": 3,
+ "branch_keys": [
+  "flatten_loops",
+  "cute_vloop_sink",
+  "cute_lane_layouts",
+  "cute_tail_peel",
+  "cute_unpadded_rows",
+  "cute_reduction_reloads",
+  "cute_packet_prefetch",
+  "cute_pdl_spread",
+  "cute_reduction_sequence",
+  "cute_register_row",
+  "cute_register_tile_store_first",
+  "cute_scalar_epilogue_keep_inputs",
+  "cute_store_packet_tiers"
+ ],
+ "bundles": [
+  {
+   "set": {
+    "cute_proven_bounds": true,
+    "flatten_loops": [
+     true
+    ]
+   },
+   "kernels": 2
+  }
+ ]
+}

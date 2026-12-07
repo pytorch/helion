@@ -110,8 +110,9 @@ def test_a_search_on_the_trace_behind_a_kernel_tries_the_dependent_launch(
     if not pdl_searched(bound.config_spec):
         pytest.skip("no search flips cute_pdl on this device (it needs sm_90)")
     # The seeds a search times before its first move: at most SEEDS of the
-    # kernel's compiler seeds. (Without any, a search walks the loop
-    # geometry before its moves.)
+    # kernel's compiler seeds. (Without any, a search starts from the
+    # default config and walks the loop geometry before most of its moves:
+    # another search than the one this test is of.)
     compiler_seeds = HeuristicSearch(bound, args).config_gen.seed_flat_config_pairs()
     if not compiler_seeds:
         pytest.skip("the kernel has no compiler seeds")

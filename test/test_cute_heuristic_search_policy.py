@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Any
 from unittest.mock import patch
 
 from benchmarks.cute.autotune_study import policy_module
@@ -24,13 +25,17 @@ from helion._compiler.cute.autotune import heuristic_search_policy
 from helion._compiler.cute.autotune.heuristic_search_policy import CUTE_BURST_MOVES
 from helion._compiler.cute.autotune.heuristic_search_policy import CUTE_HEURISTIC_POLICY
 from helion._compiler.cute.autotune.heuristic_search_policy import cute_heuristic_policy
+from helion._compiler.cute.autotune.loop_axes import cute_loop_axes
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_fragment_kernels import chunk_cumsum
 from helion._testing.search_harness import skip_accuracy_baseline
 from helion.autotuner.base_search import BenchmarkResult
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import PreludeStep
 from helion.autotuner.benchmarking import times_replay_bursts
+from helion.autotuner.config_fragment import ListOf
+from helion.autotuner.heuristic_policy import UNSET
 from helion.autotuner.heuristic_policy import HeuristicMove
 from helion.autotuner.heuristic_search import HeuristicSearch
 import helion.language as hl
@@ -42,13 +47,12 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.cpu_only
 
-POLICY_FILE = (
-    Path(policy_module.__file__).parent / "policies/b200-bb33-budget100-round5.json"
-)
+POLICY_FILE = Path(policy_module.__file__).parent / "policies/b200-fullset-round7.json"
 # The switch of the policy's first move and the ones it turns on with it,
 # and the launch knob.
 SWITCHES = ("cute_warp_fp32_redux", "cute_tail_peel", "cute_defer_tile_reduce")
 PDL = "cute_pdl"
+MMA_DAG_WARPS = "cute_mma_dag_warps"
 # The environment of a search that times bursts of back-to-back calls.
 BURSTS = {"HELION_AUTOTUNE_L2_FLUSH": "replay", "HELION_BENCHMARK_CUDAGRAPH": "1"}
 SEEDS = 3
@@ -103,6 +107,26 @@ def _pointwise(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(autotune_log_level=logging.CRITICAL)
+def _running_logsumexp(x: torch.Tensor) -> torch.Tensor:
+    """Three nested tile loops with a running reduction over the innermost:
+    a kernel without a compiler seed whose config sizes every loop."""
+    b, n, v = x.size()
+    out = torch.empty([b, n], dtype=torch.float32, device=x.device)
+    for tile_b, tile_n in hl.tile([b, n]):
+        peak = hl.full([tile_b, tile_n], float("-inf"), dtype=torch.float32)
+        total = hl.zeros([tile_b, tile_n], dtype=torch.float32)
+        for tile_v in hl.tile(v):
+            part = x[tile_b, tile_n, tile_v]
+            new_peak = torch.maximum(peak, torch.amax(part, dim=-1))
+            total = total * torch.exp(peak - new_peak) + torch.sum(
+                torch.exp(part - new_peak[:, :, None]), dim=-1
+            )
+            peak = new_peak
+        out[tile_b, tile_n] = peak + torch.log(total)
+    return out
+
+
 @functools.cache
 def _bound(
     name: str, in_cycles: bool = False
@@ -116,6 +140,16 @@ def _bound(
         "row_softmax": (_row_softmax, (torch.zeros(64, 512),)),
         "row_sum": (_row_sum, (torch.zeros(64, 512),)),
         "pointwise": (_pointwise, (torch.zeros(4096),)),
+        # two loops in one tile: a kernel that offers ``flatten_loops``
+        "pointwise_2d": (_pointwise, (torch.zeros(64, 512),)),
+        # an fp32 dot that tf32 computes exactly, with no compiler seed: a
+        # kernel that offers the knob of every lead move
+        "chunk_cumsum": (
+            chunk_cumsum,
+            (torch.ones(4, 64, 128, dtype=torch.bfloat16),),
+        ),
+        # three sized loops and no compiler seed
+        "running_logsumexp": (_running_logsumexp, (torch.zeros(4, 16, 4096),)),
     }[name]
     regime = "cycle" if in_cycles else "flush"
     if kernel.settings.autotune_prelude_regime != regime:
@@ -134,13 +168,16 @@ def _search(
     behind_sequence: bool = False,
     traced: bool = False,
     in_cycles: bool = False,
+    max_trials: int = SEEDS + 1,
+    stages: list[str] | None = None,
 ) -> tuple[list[Config], Config]:
     """The configs a search of ``name`` asks the benchmark for, in order
-    (``SEEDS`` seeds, then what one more trial reaches), and the config it
-    chooses. Every config reads about ``reading_ms`` and the first seed is
-    the fastest. With ``dead_switches`` the switches change no code: a
-    config that differs only in them from one asked for before comes back
-    as the benchmark provider reports a source alias, deduplicated, with
+    (``SEEDS`` seeds, then what one more trial reaches, or what
+    ``max_trials`` allows), and the config it chooses; ``stages`` takes the
+    batch each was asked in. Every config reads about ``reading_ms`` and the
+    first seed is the fastest. With ``dead_switches`` the switches change no
+    code: a config that differs only in them from one asked for before comes
+    back as the benchmark provider reports a source alias, deduplicated, with
     that config's compiled function and reading. ``behind_sequence`` and
     ``traced`` are what the search's first batch leaves it with: a prelude
     it is timed behind, and the CUDA activity trace as the timer of its
@@ -161,6 +198,8 @@ def _search(
         results = []
         for config in configs:
             asked.append(config)
+            if stages is not None:
+                stages.append(desc)
             code = {
                 key: value
                 for key, value in config.config.items()
@@ -236,7 +275,7 @@ def _search(
         ),
         skip_accuracy_baseline(),
     ):
-        search = HeuristicSearch(bound, args, max_trials=SEEDS + 1, seed_trials=SEEDS)
+        search = HeuristicSearch(bound, args, max_trials=max_trials, seed_trials=SEEDS)
         best = search.autotune()
     return asked, best
 
@@ -259,26 +298,315 @@ def _changed(before: Config, after: Config) -> dict[str, object]:
     }
 
 
+def _printed(policy: dict[str, object]) -> dict[str, Any]:
+    """The names of the module the generator prints from ``policy``, run as
+    a module of the package the tree's own is in."""
+    names: dict[str, Any] = {
+        "__name__": f"{heuristic_search_policy.__name__}_printed",
+        "__package__": heuristic_search_policy.__package__,
+    }
+    source = policy_module.module_source(policy, "a policy file")
+    exec(compile(source, "<printed policy module>", "exec"), names)
+    return names
+
+
 def test_the_module_is_what_the_generator_prints_from_its_policy_file() -> None:
     policy = json.loads(POLICY_FILE.read_text())
-    generated = ast.parse(policy_module.module_source(policy, "a policy file"))
+    # What the module's docstring has for the generator's ``--source``: the
+    # text between the two parts of the docstring that the generator prints
+    # around it from this policy.
+    mark = "<the source>"
+    printed = ast.get_docstring(
+        ast.parse(policy_module.module_source(policy, mark)), clean=False
+    )
+    assert printed is not None
+    before, after = printed.split(mark)
+    doc = heuristic_search_policy.__doc__ or ""
+    assert doc.startswith(before)
+    assert doc.endswith(after)
+    source = doc[len(before) : len(doc) - len(after)]
+    assert POLICY_FILE.name in source
+    # With it, the generator prints the module: its docstring and its code.
+    generated = ast.parse(policy_module.module_source(policy, source))
     module = ast.parse(Path(heuristic_search_policy.__file__).read_text())
-    # (everything but the docstring, which names where the policy is from)
-    assert [ast.dump(node) for node in generated.body[1:]] == [
-        ast.dump(node) for node in module.body[1:]
+    assert [ast.dump(node) for node in generated.body] == [
+        ast.dump(node) for node in module.body
     ]
-    assert POLICY_FILE.name in (heuristic_search_policy.__doc__ or "")
+
+
+def test_the_generator_prints_a_policys_lead_moves() -> None:
+    """``lead_moves`` of a policy file take the fields its ``moves`` take
+    and become the module's ``lead_moves``, which the burst moves lead; a
+    file without them prints a module that has none. A step that the file
+    says not to repeat while it helps (``follow`` false, which the study's
+    search honours) is one the module's move does not repeat either."""
+    policy = json.loads(POLICY_FILE.read_text())
+    lead = [
+        {"key": "cute_fp32_dot", "to": "tf32_mma", "measured": "21 attempts"},
+        {"key": "load_eviction_policies", "fill": "streaming"},
+        {"key": "cute_min_blocks_per_mp", "to": 2, "below_us": 30.0},
+        {"key": SWITCHES[0], "to": True, "together": SWITCHES[1:], "keep": True},
+        {"key": "num_threads", "step": -1, "follow": False, "below_us": 30.0},
+        {"key": "block_sizes", "step": 1, "follow": True},
+    ]
+    moves = (
+        HeuristicMove("cute_fp32_dot", to="tf32_mma"),
+        HeuristicMove("load_eviction_policies", fill="streaming"),
+        HeuristicMove("cute_min_blocks_per_mp", to=2, below_us=30.0),
+        HeuristicMove(SWITCHES[0], to=True, together=SWITCHES[1:], keep=True),
+        HeuristicMove("num_threads", step=-1, follow=False, below_us=30.0),
+        HeuristicMove("block_sizes", step=1),
+    )
+    assert not moves[4].follow and moves[5].follow
+    printed = _printed({**policy, "lead_moves": lead})
+    assert printed["CUTE_HEURISTIC_POLICY"] == dataclasses.replace(
+        CUTE_HEURISTIC_POLICY, lead_moves=moves
+    )
+    doc = " ".join(printed["__doc__"].split())
+    assert "``num_threads`` by a step of ``-1``, taken once, while the" in doc
+    assert "``block_sizes`` by a step of ``1``." in doc
+    # in the other lists as well
+    once = {"key": "num_threads", "step": 1, "follow": False}
+    others = _printed({**policy, "moves": [once], "burst_moves": [once]})
+    move = HeuristicMove("num_threads", step=1, follow=False)
+    assert others["CUTE_HEURISTIC_POLICY"].moves == (move,)
+    assert others["CUTE_BURST_MOVES"] == (move,)
+    assert printed["CUTE_BURST_MOVES"] == CUTE_BURST_MOVES
+    in_bursts = printed["cute_heuristic_policy"](bursts=True)
+    assert in_bursts.lead_moves == (*CUTE_BURST_MOVES, *moves)
+    assert in_bursts.moves == CUTE_HEURISTIC_POLICY.moves
+
+    without = {
+        key: value for key, value in policy.items() if not key.startswith("lead_moves")
+    }
+    printed = _printed(without)
+    assert printed["CUTE_HEURISTIC_POLICY"] == dataclasses.replace(
+        CUTE_HEURISTIC_POLICY, lead_moves=()
+    )
+    in_bursts = printed["cute_heuristic_policy"](bursts=True)
+    assert in_bursts.lead_moves == CUTE_BURST_MOVES
+
+
+def test_the_policy_file_says_what_its_lead_moves_measured() -> None:
+    """The policy file round-trips: what it lists as lead moves and as the
+    burst move is what the module has, and each says what was measured."""
+    policy = json.loads(POLICY_FILE.read_text())
+    assert _printed(policy)["CUTE_HEURISTIC_POLICY"] == CUTE_HEURISTIC_POLICY
+    assert CUTE_HEURISTIC_POLICY.lead_moves == (
+        HeuristicMove("cute_fp32_dot", to="tf32_mma"),
+        HeuristicMove("cute_fragment_padded_rows", to=True),
+        HeuristicMove("cute_fragment_vector_io", to=True),
+        HeuristicMove(MMA_DAG_WARPS, to=4),
+        HeuristicMove("cute_fragment_unrolled_loops", to=True),
+        HeuristicMove("cute_fragment_packet_loads", to=True),
+    )
+    assert [move["key"] for move in policy["lead_moves"]] == [
+        move.key for move in CUTE_HEURISTIC_POLICY.lead_moves
+    ]
+    (launch,) = policy["burst_moves"]
+    assert (launch["key"], launch["to"], launch["below_us"]) == (PDL, True, 20.0)
+    for move in policy["lead_moves"]:
+        assert "attempts" in move["measured"], move
+    assert "pairs" in launch["measured"]
+
+
+def test_the_docstring_says_of_lead_and_burst_moves_what_the_policy_says() -> None:
+    """What the lead moves and the burst move measured is held once, in the
+    policy file: the generator prints it into the module's docstring. So
+    the module in the tree says what its file says, and one printed from
+    another policy says what that one says of its moves, with its bound,
+    and claims no move it lacks."""
+
+    def words(text: str) -> str:
+        return " ".join(text.split())
+
+    policy = json.loads(POLICY_FILE.read_text())
+    doc = words(heuristic_search_policy.__doc__ or "")
+    assert words(policy["lead_moves_measured"]) in doc
+    for move in (*policy["lead_moves"], *policy["burst_moves"]):
+        assert words(move["measured"]) in doc, move["key"]
+    assert '``cute_fp32_dot`` to ``"tf32_mma"``: 21 attempts' in doc
+    bound = "``cute_pdl`` to ``True``, while the incumbent reads under {} us"
+    assert bound.format(20) in doc
+
+    # the policy the module was generated from before: a bound of 5 us and
+    # no lead moves
+    older = json.loads(
+        (POLICY_FILE.parent / "b200-bb33-budget100-round5.json").read_text()
+    )
+    printed = _printed(older)
+    assert printed["CUTE_BURST_MOVES"] == (HeuristicMove(PDL, to=True, below_us=5.0),)
+    assert printed["CUTE_HEURISTIC_POLICY"].lead_moves == ()
+    doc = words(printed["__doc__"])
+    assert bound.format(5) in doc
+    assert words(older["burst_moves"][0]["measured"]) in doc
+    assert bound.format(20) not in doc
+    assert f"- {words(policy_module.LEAD_MOVES)} This policy has none. -" in doc
+    assert "cute_fp32_dot" not in doc
+
+    # a policy without burst moves, and text that a docstring has to escape
+    text = 'read "as is", with """three""" quotes and a back\\slash'
+    lead = [{"key": "cute_min_blocks_per_mp", "to": 2, "measured": text}]
+    printed = _printed({**older, "lead_moves": lead, "burst_moves": []})
+    assert printed["CUTE_BURST_MOVES"] == ()
+    doc = words(printed["__doc__"])
+    assert f"``cute_min_blocks_per_mp`` to ``2``: {text}." in doc
+    assert f"{words(policy_module.BURST_MOVES)} This policy has none." in doc
+
+
+def test_every_move_is_of_the_kind_of_its_knob() -> None:
+    """A move that fills names a per-site list, and one that sets or steps
+    a knob names one that is no list: the search passes over a move of the
+    other kind without a word, on every kernel (``_move_target``), so the
+    policy would list a move that no search tries. ``flatten_loops`` is one
+    switch per block: a move that fills it changes no config. Checked on
+    the kernels of this module, which between them offer the knob of every
+    lead, burst and sequence move but ``cute_mma_dag_warps``: a kernel has
+    that one where its matmuls run on the warp DAG, and the spec holds it as
+    one enum (``ConfigSpec.cute_mma_dag_warps``), which a move sets."""
+    policy = CUTE_HEURISTIC_POLICY
+    first = (*CUTE_BURST_MOVES, *policy.sequence_moves, *policy.lead_moves)
+    offered: dict[str, set[bool]] = {}
+    for name in ("row_softmax", "row_sum", "pointwise", "pointwise_2d", "chunk_cumsum"):
+        generation = _bound(name)[0].config_spec.create_config_generation()
+        for (key, _position), fragment in zip(
+            generation._flat_coordinate_identities(), generation.flat_spec, strict=True
+        ):
+            offered.setdefault(key, set()).add(isinstance(fragment, ListOf))
+    assert offered["flatten_loops"] == {False}
+    assert offered["load_eviction_policies"] == {True}
+    for move in (*first, *policy.moves):
+        for key in (move.key, *move.together):
+            if key in offered:
+                assert offered[key] == {move.fill is not UNSET}, move
+    assert {move.key for move in first} - {MMA_DAG_WARPS} <= set(offered)
+    (warps,) = (move for move in policy.lead_moves if move.key == MMA_DAG_WARPS)
+    assert (warps.to, warps.fill, warps.step) == (4, UNSET, 0)
+    assert _bound("row_sum")[0].config_spec.cute_mma_dag_warps is None
+
+
+def test_a_kernel_without_seeds_tries_every_lead_move_inside_ten_configs() -> None:
+    """``chunk_cumsum`` has no compiler seed and offers the knob of every
+    lead move but the warp DAG's, which costs it nothing. A ten-config search
+    tries each of the others as a single change of
+    the untuned config, in the policy's order, before the walk of the loop
+    geometry that such a kernel starts with: that walk used to take the ten
+    configs, and nothing proposed ``cute_fp32_dot="tf32_mma"``. A lead move
+    that changes no config (the wrong kind of knob, a value the knob does
+    not search) is missing from the configs asked for here."""
+    lead = tuple(
+        move for move in CUTE_HEURISTIC_POLICY.lead_moves if move.key != MMA_DAG_WARPS
+    )
+    assert len(lead) == len(CUTE_HEURISTIC_POLICY.lead_moves) - 1
+    assert lead[0] == HeuristicMove("cute_fp32_dot", to="tf32_mma")
+
+    def difference(before: Config, after: Config) -> dict[str, object]:
+        return {
+            key: value
+            for key, value in after.config.items()
+            if before.config.get(key) != value
+        }
+
+    stages: list[str] = []
+    asked, _best = _search("chunk_cumsum", 0.02, {}, max_trials=10, stages=stages)
+    moves = slice(1, 1 + len(lead))
+    assert stages == [
+        "Initial population",
+        *["Moves"] * len(lead),
+        *["Walk"] * (9 - len(lead)),
+    ]
+    assert [difference(asked[0], config) for config in asked[moves]] == [
+        {move.key: move.to} for move in lead
+    ]
+    # the walk goes on from the untuned config, which no move replaced
+    for config in asked[moves.stop :]:
+        assert not {move.key for move in lead} & set(difference(asked[0], config))
+
+    # in bursts the dependent launch leads them, for an incumbent under its
+    # bound of 20 us
+    for reading_ms, launched in ((0.012, True), (0.02, False)):
+        stages = []
+        asked, _best = _search(
+            "chunk_cumsum", reading_ms, BURSTS, max_trials=10, stages=stages
+        )
+        assert asked[0].config[PDL] is False
+        keys = [PDL] * launched + [move.key for move in lead]
+        assert stages[1 : 2 + len(keys)] == [*["Moves"] * len(keys), "Walk"]
+        assert [
+            difference(asked[0], config)[key]
+            for key, config in zip(keys, asked[1:], strict=False)
+        ] == [True] * launched + [move.to for move in lead]
+        assert len(asked) == 10
+
+
+def test_a_kernel_without_seeds_lays_its_loops_out_before_it_walks_them() -> None:
+    """``running_logsumexp`` has three nested tile loops (4 x 16 x 4096
+    elements), no compiler seed and the knob of no lead move, as the kernel
+    the loop layouts were measured on. Its search times the four layouts
+    right after the untuned config, ahead of the walk of the loop geometry:
+    each loop whole in a block and read in lanes, with the others at one
+    element, and the two inner loops whole. Each is a config of the
+    kernel's spec: the backend settles only the threads of the last one,
+    whose 16 x 256 are more than a block has."""
+    bound, _args = _bound("running_logsumexp")
+    generation = bound.config_spec.create_config_generation()
+    assert generation.seed_flat_config_pairs() == []
+    sized = [
+        axis
+        for axis in cute_loop_axes(bound.config_spec)
+        if axis.size is not None and axis.size[0] == "block_sizes"
+    ]
+    assert len(sized) == 3
+
+    stages: list[str] = []
+    asked, _best = _search("running_logsumexp", 0.02, {}, max_trials=10, stages=stages)
+    assert stages == ["Initial population", *["Layouts"] * 4, *["Walk"] * 5]
+    untuned, layouts = asked[0], asked[1:5]
+    assert untuned.config["block_sizes"] == [4, 16, 16]
+    assert "num_threads" not in untuned.config
+    assert [
+        (
+            config.config["block_sizes"],
+            config.config["num_threads"],
+            config.config["cute_vector_widths"],
+        )
+        for config in layouts
+    ] == [
+        ([4, 1, 1], [1, 0, 0], [4, 1, 1]),
+        ([1, 16, 1], [0, 1, 0], [1, 16, 1]),
+        ([1, 1, 4096], [0, 0, 256], [1, 1, 16]),
+        ([1, 16, 4096], [0, 0, 64], [1, 1, 16]),
+    ]
+    for config in layouts:
+        # a layout changes the loop geometry alone
+        assert {
+            key
+            for key in {*config.config, *untuned.config}
+            if config.config.get(key) != untuned.config.get(key)
+        } == {"block_sizes", "num_threads", "cute_vector_widths"}
+    for config in asked:
+        # every config of the search is one the spec takes as it is: it
+        # flattens and normalizes to itself (an invalid one raises)
+        flat = generation.flatten(config)
+        assert generation.canonicalize_flat(flat)[1].config == config.config
 
 
 def test_the_launch_move_leads_where_bursts_are_timed() -> None:
-    launch = HeuristicMove(PDL, to=True, below_us=5.0)
+    launch = HeuristicMove(PDL, to=True, below_us=20.0)
     assert (launch,) == CUTE_BURST_MOVES
     assert cute_heuristic_policy(bursts=False) is CUTE_HEURISTIC_POLICY
-    assert cute_heuristic_policy(bursts=True).moves == (
-        launch,
-        *CUTE_HEURISTIC_POLICY.moves,
+    # it leads the lead moves, which every search tries ahead of the others
+    # (a search that starts from no seed ahead of its loop geometry as
+    # well), and the policy is otherwise the one of any other search
+    in_bursts = cute_heuristic_policy(bursts=True)
+    assert in_bursts.lead_moves == (launch, *CUTE_HEURISTIC_POLICY.lead_moves)
+    assert in_bursts == dataclasses.replace(
+        CUTE_HEURISTIC_POLICY, lead_moves=in_bursts.lead_moves
     )
-    keys = [move.key for move in CUTE_HEURISTIC_POLICY.moves]
+    keys = [
+        move.key
+        for move in (*CUTE_HEURISTIC_POLICY.lead_moves, *CUTE_HEURISTIC_POLICY.moves)
+    ]
     assert PDL not in keys
     # every seed has it: a move to it never changed a config
     assert "cute_pair_lane_math" not in keys
@@ -310,7 +638,8 @@ def test_a_kernels_policy_follows_how_the_search_times(
         policy = bound.config_spec.search_surface.heuristic_search_policy(
             bound.config_spec
         )
-    assert (policy.moves[0].key == PDL) is bursts
+    assert (policy.lead_moves[0].key == PDL) is bursts
+    assert PDL not in [move.key for move in policy.moves]
 
 
 def test_the_first_switch_takes_the_others_a_kernel_offers_along() -> None:
@@ -346,12 +675,14 @@ def test_switches_that_change_no_code_are_on_for_the_move_after_them() -> None:
 
 
 def test_a_short_kernel_in_bursts_tries_a_dependent_launch_first() -> None:
+    # (at 5 us too, which was the bound once)
     for name in ("pointwise", "row_softmax"):
-        seed, move = _first_move(name, 0.002, BURSTS)
-        assert seed.config[PDL] is False
-        assert _changed(seed, move) == {PDL: True}, name
-    # not from 5 us on, and not behind a flush before every call
-    seed, move = _first_move("row_softmax", 0.005, BURSTS)
+        for reading_ms in (0.002, 0.005, 0.019):
+            seed, move = _first_move(name, reading_ms, BURSTS)
+            assert seed.config[PDL] is False
+            assert _changed(seed, move) == {PDL: True}, (name, reading_ms)
+    # not from 20 us on, and not behind a flush before every call
+    seed, move = _first_move("row_softmax", 0.02, BURSTS)
     assert _changed(seed, move) == dict.fromkeys(SWITCHES, True)
     seed, move = _first_move("row_softmax", 0.002, {})
     assert _changed(seed, move) == dict.fromkeys(SWITCHES, True)

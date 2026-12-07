@@ -113,18 +113,63 @@ a backend lists as the ones that paid off on kernels measured before
 ({py:class}`~helion.autotuner.heuristic_policy.HeuristicPolicy`), a
 coordinate walk over the remaining knobs and a short search around each alternative
 structure. What is left of the budget goes to the seeds that were not timed and then to
-random configs. Every step is decided by re-timing the candidate beside the incumbent.
+random configs, which end once half or more of the configs that a batch of them counted
+timed out (except in the search of a kernel of a process group). Every step is decided by
+re-timing the candidate beside the incumbent.
+A backend names the few changes that gained most as lead moves
+(`HeuristicPolicy.lead_moves`): they are tried ahead of its other changes.
+A search starts from no seed when the kernel has none, neither the compiler's nor the
+user's, or when none of them compiled and ran. Nothing chose the loop geometry of the
+config such a search starts from (the default config, or the config the kernel runs
+with untuned), so it goes through that geometry before its other changes, which can
+take a budget of 10 configs whole, with the lead moves ahead of it. A seed that ran
+chose the geometry, the user's as much as the compiler's: a search that starts from one
+keeps to the order above. Where the backend names the kernel's loops (below), the
+geometry of a search that starts from no seed begins with loop layouts: each loop that
+a config sizes in turn whole in a block and read in lanes, with the other loops at
+their smallest size, and, for three such loops or more, every sized loop but the first
+one the backend lists whole; a layout that the backend declines or that does not run is
+tried again with one element per thread. That last layout takes the first sized loop
+the backend lists for the outermost one, so it is every loop inside the outermost
+whole where the backend lists a kernel's loops from the outside in. The CuTe backend
+lists them by block id: the nesting order of nested `hl.tile` loops, and the
+registration order where a kernel registers its block sizes itself
+(`hl.register_block_size`). For a kernel that registers an inner loop's block size
+first, the layout can hold the outermost loop whole instead, which costs one trial and
+gives no wrong result. A layout keeps a thread count or a lane width that the user
+pinned and is made around it. The layouts contest the incumbent together, and the walk
+of the geometry knobs goes on from the winner.
 A config whose generated code was already timed is not counted against the budget.
 Neither is one the backend declines before anything is compiled, for as many of them
 as the budget has timed configs: the ones after that count as failed trials, as every
-such config does in a multi-shape search and under a process group.
+such config does in a multi-shape search and under a process group. The search chooses
+the timer of its candidates from the first batch in which a config runs; a config of
+that one batch that the chosen timer cannot read is not kept and not counted, and is
+timed like any other config where the search comes back to it.
+Where none of the first configs compiles and runs, the search times the config the
+kernel runs with untuned and then random configs, a batch at a time, until one runs or
+the budget is spent (one batch once `autotune_budget_seconds` has run out). Seeds that
+still wait for a place among the first configs, which a config that cost nothing left
+free, take it after the first batch of random configs, and the further batches are
+drawn only where none of those seeds ran either. The search tries at most as many
+configs this way as the budget has left after its first configs, and at most 100
+however large the budget is; as many again are free where the backend declines them
+before anything is compiled. So a kernel on which nothing compiles reports that after
+100 failed attempts and not after the cap of a search that runs until it converges
+(below), which is 40 configs per generation. When no config runs, the search ends
+with a compile error of the first batch of configs that kept one (a batch of which
+nothing compiled keeps one of its compile errors), and with `NoConfigFound` where no
+batch kept one, as when every config gives a wrong result. Under a process group the
+search times the untuned config and one batch of random configs, and no further batch;
+where a batch kept a compile error by then and no config ran, it ends with that error
+there, before any seeds that still wait.
 
 Where the backend names the loops a config lays out on threads
 ({py:class}`~helion.autotuner.heuristic_policy.LoopAxis`: a size, a thread count and
 the width of the lane loop each thread walks its elements in), the search also steps
 what no single knob does: a loop's size and its threads together, a lane loop together
-with its width and, on a kernel without compiler seeds, a thread count away from
-automatic. These geometry steps run after the
+with its width and, in a search that starts from no seed, a thread count
+away from automatic. These geometry steps run after the
 backend's single changes and again after the walk, a step that wins is followed, and
 all of them together time at most `geometry_trials` configs (12 of the 100; none of
 the 10) and at most an eighth of the budget. Any step that changes a lane loop keeps
@@ -142,7 +187,7 @@ kernel before the candidate ends when it runs alone (its start plus its duration
 without the candidate behind it), so it holds the gap between the two launches and any
 delay of that kernel the candidate causes, and what a config does about its launch
 shows in it. Such a search tries these changes
-ahead of the others: on CuTe, the incumbent launched as a programmatic dependent
+ahead of all others: on CuTe, the incumbent launched as a programmatic dependent
 (`cute_pdl`), while the incumbent reads under 100 us. A search that keeps CUDA events
 behind the same kernels reads no such gap and tries none of them. Neither does a search
 that is timed behind them in back-to-back cycles (`autotune_prelude_regime="cycle"`),

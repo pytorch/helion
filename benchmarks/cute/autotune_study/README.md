@@ -52,11 +52,20 @@ go to a run directory outside version control.
   `HeuristicSearch` alone has: a move's `together` (more switches set in the
   same config), its `keep` (the config stays unless it reads slower), its
   `below_us` (the incumbent's duration below which it is tried),
-  `burst_moves` (the moves of a search that times bursts of back-to-back
-  calls) and `sequence_moves` (those of a search that reads its candidates
-  from the trace behind the kernels that run before them in a sequence).
-  `StagedSearch` takes such a move as a change of its own key and neither
-  burst nor sequence moves.
+  `lead_moves` (the moves a search tries ahead of the others, and ahead of
+  the loop geometry where it starts from no seed: the kernel has none, or
+  none of them compiled and ran), `burst_moves` (the moves of a search that
+  times bursts of back-to-back calls, which go ahead of its lead moves) and
+  `sequence_moves` (those of a search that reads its candidates from the
+  trace behind the kernels that run before them in a sequence).
+  `StagedSearch` takes such a move as a change of its own key and no lead,
+  burst or sequence moves. A step that a policy says to take once (`follow`
+  false, which `StagedSearch` honours: a step is otherwise repeated while it
+  helps) is one the module's move does not repeat either. The module's
+  docstring says of the lead moves and of the burst moves what the policy
+  says: each move's bound and its
+  `measured` text and, ahead of the lead moves, the policy's
+  `lead_moves_measured`, so those numbers are held in the policy file alone.
 - `dataset.py`, `analyze.py`: load a run and tabulate it (`convergence`,
   `oat`, `knobs`, `staged`, `compare`, `verify`, `phases`).
 - `verify_port.py`: times a better-benchmark port under several autotune
@@ -73,8 +82,14 @@ go to a run directory outside version control.
   fold and one from all of them). `b200-bb33-budget100-round5.json` is its
   policy from all of them with moves that were measured in ten-config
   searches instead of derived from the sweeps (its `changes` list them, each
-  such move says what was `measured`): the one Helion's CuTe policy module
-  is generated from. The three derived ones come from sweeps whose records did not
+  such move says what was `measured`). `b200-fullset-round7.json` is that
+  policy with `lead_moves`, measured in the configs that 100-config searches
+  of 842 kernels of the whole benchmark set timed, and a wider bound of the
+  burst move, measured in pairs of configs that searches timing bursts
+  timed (its `changes` list them, each such move says what was `measured`):
+  the one Helion's CuTe policy module is generated from. Its `changes` also
+  say why `flatten_loops` is not a lead move, and what it would be as one.
+  The three derived ones come from sweeps whose records did not
   yet name a base's other labels (`aliases`): a kernel whose tuned config is
   its best seed has no `best_seed` rows there, so their gains are over the
   kernels where the two differ.
@@ -109,6 +124,11 @@ python $S/policy_module.py $S/policies/<name>.json --source "<what it was derive
     > helion/_compiler/cute/autotune/heuristic_search_policy.py
 ./lint.sh helion/_compiler/cute/autotune/heuristic_search_policy.py
 ```
+
+`--source` becomes the "This one:" sentence of the module's docstring and has
+to name the policy file; `test/test_cute_heuristic_search_policy.py` reads it
+back from there and checks that the module is what the generator prints from
+that file with it. Point the test's `POLICY_FILE` at a new file.
 
 `HeuristicSearch` against the tuners (`--worktree` a checkout that has it):
 
