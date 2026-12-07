@@ -13,10 +13,6 @@ import numpy as np
 import pytest
 import torch
 
-from test.test_cute_resident_sequence import _indent
-from test.test_cute_resident_sequence import _Tensor
-from test.test_cute_resident_sequence import _YieldCollectives
-
 import helion
 from helion import exc
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
@@ -32,6 +28,9 @@ from helion._compiler.cute.resident_sequence import materialize_resident_sequenc
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_resident_sequence import _indent
+from helion._testing.cute_resident_sequence import _Tensor
+from helion._testing.cute_resident_sequence import _YieldCollectives
 from helion.autotuner.config_generation import ConfigGeneration
 
 pytestmark = pytest.mark.cpu_only

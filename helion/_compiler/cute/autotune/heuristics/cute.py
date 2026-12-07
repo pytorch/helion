@@ -5582,7 +5582,7 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
         if isinstance(env.block_sizes[column_block_id].size, torch.SymInt) or any(
             isinstance(source.stride(dim), torch.SymInt) for dim in range(source.ndim)
         ):
-            return cls.CACHE_SPECIALIZATION_FACTS
+            return frozenset({"input_tensor_metadata"})
         return frozenset()
 
     @classmethod
@@ -5606,27 +5606,33 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     exist in the space (lanes and the vector along the contiguous grid axis)
     only pay off together with ``cute_vloop_sink``, which interchanges the
     grid axis' constexpr vector loop into the row loops so each thread issues
-    one 16-byte vector load per row.  Seed that layout: a few threads along
-    the contiguous grid axis owning one vector each (32-64 contiguous bytes
-    per row per CTA), the remaining threads along the reduced axis with a
-    strided lane layout, the whole reduced extent per CTA, sinking on and
-    the row lane loop unrolled.  Sinking and the unroll depth become
-    searchable knobs once seeded.
+    one 8- or 16-byte vector load per row.  Seed that layout: a few threads
+    along the contiguous grid axis owning one vector each (32-64 contiguous
+    bytes per row per CTA for wide grids, plus 16- and 8-byte tiles when the
+    narrowest 2 * vec tile under-fills the device's SMs), the remaining
+    threads along the reduced axis with a strided lane layout, the whole
+    reduced extent per CTA, sinking on and the row lane loop unrolled.
+    Sinking and the unroll depth become searchable knobs once seeded.
     """
 
     name = "cute_column_reduction"
     priority = 46
+    CACHE_SPECIALIZATION_FACTS: ClassVar[
+        frozenset[CompilerHeuristicSpecializationFact]
+    ] = frozenset({"device_num_sm", "input_tensor_metadata"})
 
     @classmethod
     def _match(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> tuple[int, int, torch.Tensor] | None:
-        """``(grid_block_id, reduced_block_id, source)`` when the kernel reduces
-        a ``[reduced, grid]`` tile loaded from the 2-D 16/32-bit input
-        ``source`` along its serial device-loop axis, the grid tile has a zero
-        origin, ``source`` is contiguous along the grid axis and the seed
-        vector fits one transaction: what sinking needs independently of this
-        binding's extents and strides (``_plan`` checks those)."""
+        """``(grid_block_id, reduced_block_id, source)`` when the kernel's
+        single grid loop tiles one zero-origin axis, its single device loop
+        reduces ``[reduced, grid]`` tiles, and that loop loads a rank >= 2
+        16/32-bit input ``source`` (preferring the reduction's direct 2-D
+        source modulo casts, then falling back to the first qualifying stride-1
+        rank >= 2 load for transformed or higher-rank inputs): what sinking
+        needs independently of this binding's extents and strides (``_plan``
+        checks those)."""
         spec = env.config_spec
         nest = _device_loop_reduction(env, device_ir)
         if nest is None or len(nest[0]) != 1:
@@ -5640,10 +5646,39 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
             return None
         grid_symbol = _symint_sympy_expr(env.block_sizes[grid_block_id].var)
         reduced_symbol = _symint_sympy_expr(env.block_sizes[reduced_block_id].var)
+        reduces_rows = False
+        fallback: tuple[int, int, torch.Tensor] | None = None
         for node in calls:
+            if node.target is language_load:
+                if fallback is not None:
+                    continue
+                tensor, subscript = _load_operands(node)
+                loaded = _shape_exprs(node.meta.get("val"))
+                if not (
+                    tensor is not None
+                    and tensor.ndim >= 2
+                    and tensor.dtype in cls.SEED_DTYPES
+                    and isinstance(subscript, (list, tuple))
+                    and len(subscript) == tensor.ndim
+                    and isinstance(subscript[-1], torch.fx.Node)
+                    and loaded is not None
+                    and reduced_symbol in loaded
+                ):
+                    continue
+                column = subscript[-1].meta.get("val")
+                stride = tensor.stride(-1)
+                if (
+                    isinstance(column, torch.SymInt)
+                    and isinstance(stride, int)
+                    and stride == 1
+                    and _symint_sympy_expr(column) == grid_symbol
+                ):
+                    fallback = (grid_block_id, reduced_block_id, tensor)
+                continue
             # The sum over the ``[reduced, grid]`` tile's rows.
             if _reduced_sizes(node, reduced_symbol) != [reduced_symbol, grid_symbol]:
                 continue
+            reduces_rows = True
             source = cast("Node", node.args[0])
             while (
                 source.op == "call_function"
@@ -5653,20 +5688,19 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                 and isinstance(source.args[0], torch.fx.Node)
             ):
                 source = source.args[0]
-            loaded = source.meta.get("val")
-            tensor, _ = _load_operands(source)
-            if not (
+            loaded_val = source.meta.get("val")
+            direct_tensor, _ = _load_operands(source)
+            if (
                 source.target is language_load
-                and isinstance(loaded, torch.Tensor)
-                and loaded.dtype in cls.SEED_DTYPES
-                and tensor is not None
-                and tensor.ndim == 2
+                and isinstance(loaded_val, torch.Tensor)
+                and loaded_val.dtype in cls.SEED_DTYPES
+                and direct_tensor is not None
+                and direct_tensor.ndim == 2
+                and isinstance(direct_tensor.stride(1), int)
+                and direct_tensor.stride(1) == 1
             ):
-                continue
-            column_stride = tensor.stride(1)
-            if isinstance(column_stride, int) and column_stride == 1:
-                return grid_block_id, reduced_block_id, tensor
-        return None
+                return grid_block_id, reduced_block_id, direct_tensor
+        return fallback if reduces_rows else None
 
     @classmethod
     def get_seed_configs(
@@ -5681,6 +5715,7 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         block_specs = {item.block_id: item for item in spec.block_sizes}
         grid_fragment = block_specs[grid_block_id]._fragment(spec)
         reduced_fragment = block_specs[reduced_block_id]._fragment(spec)
+        grid_hint = max(1, block_specs[grid_block_id].size_hint)
         reduced_hint = max(1, block_specs[reduced_block_id].size_hint)
         # The whole reduced extent per CTA (one serial trip), capped by the
         # fragment so the seed stays reachable for very tall inputs.
@@ -5691,20 +5726,34 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         # vector.  The half-width vector (four grid threads owning 8-byte
         # vectors, 128 row threads) keeps that sector with twice the rows in
         # flight per CTA and was the measured best at 1024^2 and 4096^2.
-        for grid_threads, cta_threads, vec_divisor in (
+        shapes: list[tuple[int, int, int]] = [
             (2, 512, 1),
             (4, 512, 1),
             (2, 256, 1),
             (4, 512, 2),
-        ):
+        ]
+        # When the narrowest 2 * vec column tile leaves SMs idle (e.g. a 256-
+        # or 512-column float32 sum on a 152-SM GPU gives 32 or 64 CTAs at 8
+        # columns per CTA), also seed one-packet (2 x vec/2) and half-packet
+        # (1 x vec/2) column tiles so CTAs fill the GPU with 8-byte vectors.
+        num_sm = _device_num_sm(env)
+        if num_sm is not None and num_sm > 0 and grid_hint // (2 * vec) < num_sm:
+            shapes.append((2, 256, 2))
+            if grid_hint // vec < num_sm:
+                shapes.append((1, 256, 2))
+        for grid_threads, cta_threads, vec_divisor in shapes:
             seed_vec = vec // vec_divisor
             if seed_vec < 2:
                 continue
             columns = grid_threads * seed_vec
             row_threads = _column_row_threads(cta_threads // grid_threads, rows)
+            while row_threads > rows and row_threads > 1:
+                row_threads //= 2
             if not (
                 grid_fragment.low <= columns <= grid_fragment.high
                 and reduced_fragment.low <= rows <= reduced_fragment.high
+                and rows % row_threads == 0
+                and grid_threads * row_threads >= 32
             ):
                 continue
             seeds.append(
@@ -5757,6 +5806,36 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     # The fewest CTAs a grid of two splits per CTA keeps for the two-split
     # seed: several per SM of a B200 or GB300.
     TWO_SPLIT_MIN_CTAS = 1024
+
+    @staticmethod
+    def _folded_shapes(
+        spec: ConfigSpec,
+        plan: tuple[int, int, torch.Tensor],
+        shapes: tuple[tuple[int, int | None, int | None], ...],
+    ) -> tuple[tuple[int, int | None, int | None], ...]:
+        """``shapes`` for ``_shape_seeds`` with, where ``plan``'s column tile
+        is narrower than every shape's 16-byte packets but a packet wide or
+        more, the column threads each shape has no columns for folded into
+        its row threads: a fixed row thread count multiplied by the fold,
+        which keeps the CTA's threads, and a computed one (None) left to be
+        computed for the folded shape.  The channels-last BatchNorm backward
+        sums of GhostNet over 8 bf16 channels, one 16-byte packet per row,
+        whose first kernel otherwise starts its search from no seed.  On GB300
+        (``[16384, 392, 8]`` splits, trace timer), its search picked 8 x 8 x 8
+        threads over 4- and 2-element packets, 82.4 us; folded, ``(2, 16,
+        128)`` becomes one column thread over 32 row threads, 63.7 us, and
+        ``(4, None, None)`` one over 128 row threads, 70.8 us (stock
+        Inductor's kernel, 60.1 us warm)."""
+        column_block_id, _, source = plan
+        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        column = spec.block_sizes.block_id_lookup(column_block_id)
+        fit = next_power_of_2(max(1, column.size_hint)) // vec
+        if not fit or any(threads <= fit for threads, _, _ in shapes):
+            return shapes
+        return tuple(
+            (fit, None if row_threads is None else row_threads * (threads // fit), rows)
+            for threads, row_threads, rows in shapes
+        )
 
     @classmethod
     def _match(
@@ -5850,7 +5929,11 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         # chunk, its 128 row threads halved (``_column_row_threads``) for the
         # rows the chunk gets once clamped.
         seeds = cls._shape_seeds(
-            spec, plan, ((2, 16, 128), (4, None, None), (4, 8, 128))
+            spec,
+            plan,
+            cls._folded_shapes(
+                spec, plan, ((2, 16, 128), (4, None, None), (4, 8, 128))
+            ),
         )
         # Two splits per thread: the split axis the loop nest tiles last
         # (Inductor's split of the rows, beside the column tile) at a block
