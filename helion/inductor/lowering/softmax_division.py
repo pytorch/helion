@@ -42,9 +42,10 @@ on slower configs there with the reciprocal), and every division that
 rounds the quotient once, where the product rounds twice: a float64
 division, the CuTe backend's IEEE division (Settings.cute_exact_division,
 HELION_CUTE_EXACT_DIVISION, which helion.inductor's kernels take as their
-default), a ROCm build (whose float32 / is not div.full), and Inductor's
-IEEE division (eager_numerics.division_rounding; helion.inductor refuses
-that mode today, support.NUMERICS_MODES)."""
+default), a ROCm build (whose float32 / is not div.full), ref eager mode
+(Settings.ref_mode, HELION_INTERPRET=1, whose kernels run in eager
+PyTorch), and Inductor's IEEE division (eager_numerics.division_rounding;
+helion.inductor refuses that mode today, support.NUMERICS_MODES)."""
 
 from __future__ import annotations
 
@@ -59,6 +60,7 @@ from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
 
+from ...runtime.ref_mode import RefMode
 from ...runtime.settings import Settings
 from .. import config as helion_config
 from ..support import indexes_with_int32
@@ -112,10 +114,17 @@ def normalize(exps: object, total: object) -> ir.TensorBox:
 def ieee_division() -> bool:
     """Whether helion.inductor's kernels divide float32 with the IEEE
     quotient: CuTe kernels under the default of Settings.cute_exact_division
-    (their @helion.kernel sets none of its own), and Inductor's
-    eager_numerics.division_rounding."""
-    return inductor_config.eager_numerics.division_rounding or (
-        helion_config.backend == "cute" and Settings(backend="cute").cute_exact_division
+    (their @helion.kernel sets none of its own), kernels in ref eager mode
+    (the default of Settings.ref_mode), which run in eager PyTorch, and
+    Inductor's eager_numerics.division_rounding. The settings are those of
+    the kernels' backend (config.backend), not of HELION_BACKEND, which
+    can name one helion.inductor does not write (tileir, whose Settings
+    require ENABLE_TILE)."""
+    settings = Settings(backend=helion_config.backend)
+    return (
+        inductor_config.eager_numerics.division_rounding
+        or settings.ref_mode is RefMode.EAGER
+        or (helion_config.backend == "cute" and settings.cute_exact_division)
     )
 
 

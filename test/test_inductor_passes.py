@@ -45,6 +45,7 @@ from helion._compiler.cute import inductor_plan
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
+from helion._testing import in_ref_eager_mode
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
@@ -875,8 +876,11 @@ class TestSoftmaxDivision(TestCase):
 
             tmp5 = torch.sum(tmp4, -1)
             tmp6 = tmp5.reshape([tile_x, 1])
-            tmp7 = tmp4 / tmp6"""
-        if torch.version.hip is None:
+            tmp7 = tmp4 / tmp6
+
+        So does ref eager mode (HELION_INTERPRET=1, ieee_division()), whose
+        kernels run in eager PyTorch."""
+        if torch.version.hip is None and not in_ref_eager_mode():
             self.assertIn("torch.reciprocal(", source)
             self.assertNotIn(" / ", source)
         else:
@@ -923,7 +927,11 @@ class TestSoftmaxDivision(TestCase):
         softmax = lambda x: torch.softmax(x, -1)  # noqa: E731
 
         def uuid(exact, backend):
-            env = {"HELION_CUTE_EXACT_DIVISION": "1" if exact else "0"}
+            # Ref eager mode keeps the division whatever the setting.
+            env = {
+                "HELION_CUTE_EXACT_DIVISION": "1" if exact else "0",
+                "HELION_INTERPRET": "0",
+            }
             with (
                 patch.dict(os.environ, env),
                 config.patch(cuda_backend="helion"),
@@ -941,6 +949,44 @@ class TestSoftmaxDivision(TestCase):
         self.assertNormalized(triton)
         self.assertNotEqual(uuid(True, "cute"), uuid(False, "cute"))
         self.assertEqual(uuid(True, "triton"), uuid(False, "triton"))
+
+    def test_ref_eager_mode_keeps_the_division(self):
+        # Ref eager mode (HELION_INTERPRET=1) runs the kernels in eager
+        # PyTorch, whose float32 division rounds the quotient once: the
+        # softmax keeps it on either backend, and the mode is part of the FX
+        # graph cache key.
+        softmax = lambda x: torch.softmax(x, -1)  # noqa: E731
+
+        def uuid(interpret):
+            with (
+                patch.dict(os.environ, {"HELION_INTERPRET": "1" if interpret else "0"}),
+                config.patch(cuda_backend="helion"),
+                helion_config.patch(backend="triton"),
+            ):
+                return HelionPostGradPass(None).uuid()
+
+        with patch.dict(os.environ, {"HELION_INTERPRET": "1"}):
+            for backend in ("cute", "triton"):
+                with self.subTest(backend):
+                    source = "\n".join(
+                        helion_sources(softmax, cuda_tensor(7, 100), backend=backend)
+                    )
+                    self.assertNotIn("torch.reciprocal(", source)
+                    self.assertIn(" / ", source)
+        self.assertNotEqual(uuid(True), uuid(False))
+
+    def test_division_reads_the_kernels_backend(self):
+        # ieee_division() reads the settings of helion.inductor's own backend:
+        # HELION_BACKEND=tileir has it write Triton kernels
+        # (config._default_backend()), which need no ENABLE_TILE, and their
+        # softmax takes the reciprocal (keeps the division on a ROCm build,
+        # assertNormalized()).
+        env = {"HELION_BACKEND": "tileir", "ENABLE_TILE": "0", "HELION_INTERPRET": "0"}
+        with patch.dict(os.environ, env):
+            sources = helion_sources(
+                lambda x: torch.softmax(x, -1), cuda_tensor(7, 100), backend="triton"
+            )
+            self.assertNormalized("\n".join(sources))
 
     def test_declines(self):
         # A float64 softmax and exps over a sum without the max subtracted:
