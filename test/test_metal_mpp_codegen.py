@@ -31,6 +31,7 @@ from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_q_before_loop_into
 from helion._testing.metal import attention_split_p
 from helion._testing.metal import attention_v_converted
+from helion._testing.metal import bits_scaled_products
 from helion._testing.metal import chained_addmm
 from helion._testing.metal import chained_addmm_scaled
 from helion._testing.metal import chained_around_another
@@ -395,6 +396,20 @@ def grouped_int8_products(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def mm_of_an_alias(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """x @ y, the accumulator detached each K tile."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc.detach(), x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def dot_transposed_accumulator(
     a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
 ) -> torch.Tensor:
@@ -464,6 +479,44 @@ class TestMppCodegen(unittest.TestCase):
             msl = render_msl(kernel, _float_args(), config)
             self.assertIn("matmul2d_descriptor", msl)
             self.assertIn("_mpp_mat", msl)
+
+    def test_fold_decoding_bits(self) -> None:
+        """A fold's update may decode a scale from its bits: an element loop
+        recomputes a same-width bitcast and the alias it traces with.  MPP
+        keeps the carry in the product's layout, with no materialization of
+        the product, and the fragment run takes the kernel, where it refused
+        the product's read in the Scalar layout."""
+        args = (
+            torch.randn(16, 128),
+            torch.randn(64, 128),
+            torch.randn(64, 4).half().view(torch.int16),
+        )
+        for config, op in (
+            (helion.Config(block_sizes=[16, 16], metal_matmul="mpp"), "matmul2d"),
+            (
+                helion.Config(
+                    block_sizes=[8, 32], num_warps=1, metal_matmul="fragment"
+                ),
+                "simdgroup_multiply_accumulate",
+            ),
+        ):
+            with self.subTest(config=config):
+                code, msl = render_code_and_msl(bits_scaled_products, args, config)
+                self.assertEqual(code.count("fold=True"), 1)
+                self.assertIn(op, msl)
+                self.assertNotIn("_mpp_mat", msl)
+                self.assertIn("as_type<half>", msl)
+
+    def test_alias_of_the_carry_refused(self) -> None:
+        """An alias of a K loop's carry is no element-wise update of its
+        accumulator: the alias would name the cooperative tensor's storage
+        (``acc.detach()`` traces as one)."""
+        with self.assertRaisesRegex(exc.BackendUnsupported, "by alias"):
+            render_msl(
+                mm_of_an_alias,
+                (torch.randn(32, 64), torch.randn(64, 32)),
+                helion.Config(block_sizes=[16, 16, 16], metal_matmul="mpp"),
+            )
 
     def test_float_carry_of_int8_products_in_registers(self) -> None:
         """W4A8's float carry of int8 products is a fold held as int32 bits:
