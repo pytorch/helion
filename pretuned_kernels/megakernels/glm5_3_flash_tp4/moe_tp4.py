@@ -537,15 +537,16 @@ def mk_config(bound) -> helion.Config:
     """The dot operands of ``RING_LOADS`` through the TMA ring, every other
     access by pointer; one persistent CTA per SM claiming tasks root by root;
     the ring roots and their loops warp-specialized (``ring_config_fields``'
-    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (3 at 64
-    token lanes: the shared memory). Every positional list is derived from the
-    bound kernel."""
+    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep up to 16
+    token lanes, 3 above (at 64 the shared memory; at 32 measured: 4 requests
+    -2.5 / -1.2 / -1.0 us a launch, while one request is 0.6-1.0 us slower 3 deep).
+    Every positional list is derived from the bound kernel."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=4 if token_lanes(bound.fake_args[0].size(0)) <= 32 else 3,
+        num_stages=4 if token_lanes(bound.fake_args[0].size(0)) <= 16 else 3,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
