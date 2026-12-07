@@ -468,7 +468,7 @@ def _analyze_native_gemm_in(
         transposed_output_ring=transposed_output_ring,
         extra_chains=extra_chains,
         output_count=output_count,
-        max_output_itemsize=max_output_itemsize or output.dtype.itemsize,
+        max_output_itemsize=max(max_output_itemsize, output.dtype.itemsize),
     )
 
 

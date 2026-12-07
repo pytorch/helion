@@ -12798,6 +12798,14 @@ def _trace_mma_to_store_dtypes(
         fake = tensor_node.meta.get("val")
         if not isinstance(fake, torch.Tensor):
             return None
+        if fake.dtype is torch.bool:
+            val_node = store.args[2] if len(store.args) > 2 else None
+            if not (
+                isinstance(val_node, Node)
+                and val_node.op == "call_function"
+                and val_node.target is torch.ops.prims.convert_element_type.default
+            ):
+                return None
         discovered.add(fake.dtype)
     return frozenset(discovered)
 
@@ -13322,11 +13330,19 @@ def _analyze_mma_output_stores(
         # subscript form, a mask, several stores) is the planner's to judge.
         # A refused hierarchical layout or store major below is a fact about
         # the destination, which keeps the generic store lowering.
-        if (
-            not isinstance(tensor_fake, torch.Tensor)
-            or tensor_fake.dtype not in _MMA_SUPPORTED_DTYPES
+        if not isinstance(tensor_fake, torch.Tensor) or tensor_fake.dtype not in (
+            *_MMA_SUPPORTED_DTYPES,
+            torch.bool,
         ):
             return fragment_epilogue()
+        if tensor_fake.dtype is torch.bool:
+            val_node = store.args[2] if len(store.args) > 2 else None
+            if not (
+                isinstance(val_node, Node)
+                and val_node.op == "call_function"
+                and val_node.target is torch.ops.prims.convert_element_type.default
+            ):
+                return fragment_epilogue()
         subscripts = store.args[1] if len(store.args) > 1 else None
         if not isinstance(subscripts, (list, tuple)):
             return fragment_epilogue()
@@ -16414,14 +16430,17 @@ def plan_tcgen05_pipeline(
     # `BackendUnsupported` if the runtime D-tensor is wider than the matmul
     # plan's assumption.
     epi_elem_dtype: torch.dtype | None = None
+    _epi_dtype_map = {**_dtype_map, torch.bool: "cutlass.Uint8"}
     if fx_node is not None:
         epi_elem_dtype = _tcgen05_epilogue_tile_dtype(
             _trace_mma_to_store_dtypes(fx_node, cg.codegen_graphs),
             input_dtype,
-            _dtype_map,
+            _epi_dtype_map,
         )
     epi_elem_dtype_str = (
-        _dtype_map[epi_elem_dtype] if epi_elem_dtype is not None else input_dtype_str
+        _epi_dtype_map[epi_elem_dtype]
+        if epi_elem_dtype is not None
+        else input_dtype_str
     )
 
     _dtype_tma_ok = _tcgen05_tma_dtype(input_dtype)

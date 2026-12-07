@@ -9,7 +9,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test.test_cute_epilogue_fanout import _store_records
 from test.test_cute_epilogue_fanout import cuda_trace  # noqa: F401
 from test.test_cute_epilogue_fanout import original_bound
 
@@ -19,6 +18,7 @@ from helion._compiler.cute.epilogue_fanout import combine_stores
 from helion._compiler.cute.epilogue_fanout import prove_paired_fanout
 from helion._compiler.cute.tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENTS
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_epilogue_fanout import fanout_store_records as _store_records
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
@@ -384,7 +384,7 @@ def test_late_acquire_is_after_final_read_and_before_shared_publication() -> Non
     )
     combine_stores(first, second)
     source = ast.unparse(first.main)
-    assert source.count("late()") == 1
+    assert source.count("late()") == 2
     assert (
         source.index("auxiliary()") < source.index("wait()") < source.index("read0()")
     )
@@ -394,4 +394,10 @@ def test_late_acquire_is_after_final_read_and_before_shared_publication() -> Non
         < source.index("barrier0.arrive_and_wait()")
         < source.index("r2s0()")
     )
-    assert source.index("tma0()") < source.index("tma1()") < source.index("commit()")
+    assert (
+        source.index("r2s0()")
+        < source.index("tma0()")
+        < source.index("r2s1()")
+        < source.index("tma1()")
+        < source.rindex("commit()")
+    )

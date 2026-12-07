@@ -40,13 +40,17 @@ from ..emitters.memory_access import _cute_tile_begin_expr
 from ..emitters.memory_access import _cute_wrap_negative_index
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import FanoutIteration
+from ..epilogue_fanout import FanoutSharedRing
 from ..epilogue_fanout import FanoutStore
+from ..epilogue_fanout import RenderedChain
+from ..epilogue_fanout import fanout_output_itemsize
 from ..epilogue_fanout import prove_paired_fanout
 from ..epilogue_fanout import render_chain as render_fanout_chain
 from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..epilogue_fanout import (
     store_protocol_supported as fanout_store_protocol_supported,
 )
+from ..epilogue_fanout import suffix_used_load_nodes
 from ..pipeline_smem import tcgen05_priced_epilogue_tile
 from ..split_k_exchange import SPLIT_K_ADDEND_FRAGMENT
 from ..split_k_exchange import SPLIT_K_ADDEND_SUBTILE
@@ -116,7 +120,6 @@ if TYPE_CHECKING:
     from ..cute_epilogue import _AuxiliaryTensorLoadExpr
     from ..cute_epilogue import _LeafBindings
     from ..device_state import CuteTcgen05StoreValue
-    from ..epilogue_fanout import RenderedChain
     from ..fragment_epilogue import Tcgen05FragmentEpiloguePlan
 
 
@@ -1105,6 +1108,8 @@ def _codegen_cute_store_tcgen05_tile(
         is_final_store = True
     has_store_fanout = is_secondary_store or not is_final_store
     fanout_plan = None
+    fanout_store_index = 0
+    fanout_live_aux_load_nodes: frozenset[torch.fx.Node] | None = None
     fanout_chain: RenderedChain | None = None
     fanout_iteration: FanoutIteration | None = None
     fanout_advance: str | None = None
@@ -1117,16 +1122,32 @@ def _codegen_cute_store_tcgen05_tile(
             tcgen05_value.output_stores,
             df.cute_state.tcgen05.matmul_fx_nodes,
         )
-        if fanout_plan is not None and not (
-            fanout_schedule_supported(df.config.config, allow_extra_schedules=True)
-            and fanout_store_protocol_supported(tcgen05_value)
-            and fragment_epilogue is None
-            and grouped_tail_epilogue is None
-            and epilogue_chain is not None
-        ):
-            raise exc.BackendUnsupported(
-                "cute", "shared fanout requires the standard full-tile TMA protocol"
-            )
+        if fanout_plan is not None:
+            assert store_node is not None
+            fanout_store_index = fanout_plan.stores.index(store_node)
+            if (
+                epilogue_chain is None
+                and not fanout_plan.chains[fanout_store_index].steps
+            ):
+                epilogue_chain = fanout_plan.chains[fanout_store_index]
+            if not (
+                fanout_schedule_supported(df.config.config, allow_extra_schedules=True)
+                and fanout_store_protocol_supported(
+                    tcgen05_value,
+                    mixed_dtype=len(set(fanout_plan.output_dtypes)) > 1,
+                )
+                and fragment_epilogue is None
+                and grouped_tail_epilogue is None
+                and epilogue_chain is not None
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "shared fanout requires the standard full-tile TMA protocol",
+                )
+            if fanout_store_index > 0:
+                fanout_live_aux_load_nodes = suffix_used_load_nodes(
+                    fanout_plan, fanout_store_index
+                )
     if has_store_fanout and fragment_epilogue is not None:
         raise exc.BackendUnsupported(
             "cute", "tcgen05 fragment epilogues require one output store"
@@ -1172,7 +1193,33 @@ def _codegen_cute_store_tcgen05_tile(
         if tcgen05_value.transposed_output
         else tensor_name
     )
-    target_dtype = backend.dtype_str(tensor.dtype)
+    d_is_bool_storage = tensor.dtype is torch.bool
+    d_bool_source_is_boolean = False
+    if d_is_bool_storage and store_node is not None and len(store_node.args) >= 3:
+        raw_store_val = store_node.args[2]
+        if (
+            isinstance(raw_store_val, torch.fx.Node)
+            and raw_store_val.target is torch.ops.prims.convert_element_type.default
+        ):
+            raw_store_val = raw_store_val.args[0]
+        if isinstance(raw_store_val, torch.fx.Node):
+            raw_meta_val = raw_store_val.meta.get("val")
+            d_bool_source_is_boolean = (
+                isinstance(raw_meta_val, torch.Tensor)
+                and raw_meta_val.dtype is torch.bool
+            )
+    # PyTorch stores ``torch.bool`` as 1-byte values (0/1), whereas CuTe DSL
+    # treats ``cutlass.Boolean`` as 1-bit; stage and store bool outputs as
+    # ``cutlass.Uint8`` with a recast GMEM view.
+    target_dtype = (
+        "cutlass.Uint8" if d_is_bool_storage else backend.dtype_str(tensor.dtype)
+    )
+
+    def _cast_to_target(expr: str) -> str:
+        if d_is_bool_storage and not d_bool_source_is_boolean:
+            return f"(({expr}).to(cutlass.Float32) != 0.0).to({target_dtype})"
+        return f"({expr}).to({target_dtype})"
+
     # Every store of the accumulator walks the matmul plan's subtiles
     # (`epi_elem_dtype`, the widest output store's; the tile expression is
     # shown at ``cute_mma._tcgen05_epilogue_tile_dtype``) and stages and
@@ -1193,7 +1240,11 @@ def _codegen_cute_store_tcgen05_tile(
     # forward trace failed and the plan fell back to the input dtype) would
     # outgrow the C ring the SMEM model prices, so it is refused.
     epi_tile_torch_dtype = tcgen05_value.epi_elem_dtype or tensor.dtype
-    epi_tile_dtype = backend.dtype_str(epi_tile_torch_dtype)
+    epi_tile_dtype = (
+        "cutlass.Uint8"
+        if epi_tile_torch_dtype is torch.bool
+        else backend.dtype_str(epi_tile_torch_dtype)
+    )
     epi_tile_bits = epi_tile_torch_dtype.itemsize * 8
     if tensor.dtype.itemsize > epi_tile_torch_dtype.itemsize:
         raise exc.BackendUnsupported(
@@ -1508,7 +1559,16 @@ def _codegen_cute_store_tcgen05_tile(
         else "tcgen05_grouped_d_tensormap_real_d"
     )
     c_buffer = df.new_var("tcgen05_c_buffer")
-    epilog_sync_barrier = df.new_var("tcgen05_epilog_sync_barrier")
+    fanout_shared_ring: FanoutSharedRing | None = (
+        df.cute_state.tcgen05.fanout_shared_rings.get(fanout_plan.stores[0])
+        if fanout_plan is not None and fanout_store_index > 0
+        else None
+    )
+    epilog_sync_barrier = (
+        fanout_shared_ring.epilog_sync_barrier
+        if fanout_shared_ring is not None
+        else df.new_var("tcgen05_epilog_sync_barrier")
+    )
     c_pipeline_producer_group = df.new_var("tcgen05_c_pipeline_producer_group")
     c_pipeline = df.new_var("tcgen05_c_pipeline")
     subtile_count = df.new_var("tcgen05_subtile_count")
@@ -2549,15 +2609,6 @@ def _codegen_cute_store_tcgen05_tile(
     # local: ``..memory_ops`` imports this module
     from ..memory_ops import cute_tensor_base_is_aligned
 
-    fanout_secondary_live_aux: frozenset[torch.fx.Node] | None = (
-        frozenset(
-            leaf.load_node
-            for step in fanout_plan.chains[1].steps[fanout_plan.prefix_steps :]
-            for leaf in step.operands
-        )
-        if fanout_plan is not None and is_secondary_store
-        else None
-    )
     rowvec_aux_stage_records: list[_RowvecAuxStageRecord | None] = []
     for aux_idx, rec in enumerate(aux_step_records):
         if (
@@ -2565,8 +2616,8 @@ def _codegen_cute_store_tcgen05_tile(
             or swapped_colvec_bias_rec is not None
             or aux_idx in suppressed_aux_indices
             or (
-                fanout_secondary_live_aux is not None
-                and rec.expr.load_node not in fanout_secondary_live_aux
+                fanout_live_aux_load_nodes is not None
+                and rec.expr.load_node not in fanout_live_aux_load_nodes
             )
         ):
             rowvec_aux_stage_records.append(None)
@@ -2630,6 +2681,7 @@ def _codegen_cute_store_tcgen05_tile(
         prefetch_row = (
             tcgen05_value.partial_output_row_lookahead
             and stage_partial_tma_rowvec
+            and fanout_store_index == 0
             and copy_bits == 128
             and copy_elems is not None
             and _rowvec_copy_threads(tcgen05_aux_bn, copy_elems)
@@ -2744,6 +2796,10 @@ def _codegen_cute_store_tcgen05_tile(
                 rec.broadcast_axis is not None
                 or rec.has_leading_passthrough
                 or rowvec_aux_stage_records[aux_idx] is not None
+                or (
+                    fanout_live_aux_load_nodes is not None
+                    and rec.expr.load_node not in fanout_live_aux_load_nodes
+                )
             ):
                 continue
             aux_ring_records[aux_idx] = tuple(
@@ -3371,7 +3427,10 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{tiled_copy_t2r}.get_slice({tcgen05_aux_epi_tidx})"
             )
         for aux_idx, rec in enumerate(aux_step_records):
-            if aux_idx in suppressed_aux_indices and not force_gmem_aux:
+            if (aux_idx in suppressed_aux_indices and not force_gmem_aux) or (
+                fanout_live_aux_load_nodes is not None
+                and rec.expr.load_node not in fanout_live_aux_load_nodes
+            ):
                 continue
             staged_ring_name = aux_ring_smem_names[aux_idx]
             rowvec_stage = rowvec_aux_stage_records[aux_idx]
@@ -3856,6 +3915,11 @@ def _codegen_cute_store_tcgen05_tile(
                 )
             return "".join(lines)
         for aux_idx, rec in enumerate(aux_step_records):
+            if (
+                fanout_live_aux_load_nodes is not None
+                and rec.expr.load_node not in fanout_live_aux_load_nodes
+            ):
+                continue
             rowvec_stage = rowvec_aux_stage_records[aux_idx]
             if aux_idx in suppressed_aux_indices and not force_simt_edge_aux:
                 continue
@@ -4162,6 +4226,19 @@ def _codegen_cute_store_tcgen05_tile(
             )
             return "", coordinate_setup + fragment_prelude, fragment_expression
         if epilogue_chain is None or not epilogue_chain.steps:
+            if (
+                epilogue_chain is not None
+                and fanout_plan is not None
+                and coord_layout == "trs"
+            ):
+                loaded = df.new_var("tcgen05_acc_loaded")
+                fanout_chain = RenderedChain(
+                    epilogue_chain,
+                    f"{prelude_indent}{loaded} = {load_expr}\n",
+                    loaded,
+                    (),
+                )
+                return "", fanout_chain.source, _cast_to_target(loaded)
             rhs = load_expr
             late_prelude = ""
             if worklist_nm_segment_valid_m_bound:
@@ -4179,7 +4256,7 @@ def _codegen_cute_store_tcgen05_tile(
                 )
                 rhs = f"cute.where({worklist_valid_expr}, {rhs}, 0.0)"
                 late_prelude = coord_prelude + worklist_valid_prelude
-            return "", late_prelude, f"({rhs}).to({target_dtype})"
+            return "", late_prelude, _cast_to_target(rhs)
         loaded = df.new_var("tcgen05_acc_loaded")
         prelude_load = (
             f"{prelude_indent}{loaded} = {load_expr}\n"
@@ -4214,7 +4291,8 @@ def _codegen_cute_store_tcgen05_tile(
             else None
         )
         if (
-            len(epilogue_chain.steps) == 1
+            fanout_plan is None
+            and len(epilogue_chain.steps) == 1
             and epilogue_chain.steps[0].hoistable_aux_expr is not None
             and not hoisted_expr_locals
         ):
@@ -4234,7 +4312,7 @@ def _codegen_cute_store_tcgen05_tile(
             return (
                 early_aux_prelude + aux_expr_prelude,
                 prelude_load + f"{prelude_indent}{final_expr} = {rendered_step}\n",
-                f"({final_expr}).to({target_dtype})",
+                _cast_to_target(final_expr),
             )
         if fanout_plan is not None and coord_layout == "trs":
             fanout_chain = render_fanout_chain(
@@ -4252,7 +4330,7 @@ def _codegen_cute_store_tcgen05_tile(
         return (
             early_aux_prelude,
             prelude_load + chain_prelude,
-            f"({final_expr}).to({target_dtype})",
+            _cast_to_target(final_expr),
         )
 
     grouped_tma_plan = matmul_plan if grouped_tail_epilogue or segment_store else None
@@ -4425,6 +4503,8 @@ def _codegen_cute_store_tcgen05_tile(
             d_tma_plan["d_column_major"] = True
         if tcgen05_value.transposed_output:
             d_tma_plan["d_transposed"] = True
+        if d_is_bool_storage:
+            d_tma_plan["d_bool_storage"] = True
         if radix_layout is not None:
             d_tma_plan["d_hier_layout"] = list(radix_layout.cute_layout_args())
             # The wrapper's TensorMap is this layout whatever tensor a launch
@@ -4949,11 +5029,29 @@ def _codegen_cute_store_tcgen05_tile(
             and not tcgen05_value.output_column_major
         ):
             simt_static_strides = strides
+    simt_target_tensor_name = device_tensor_name
+    simt_bool_recast_setup: list[str] = []
+    if d_is_bool_storage:
+        simt_target_tensor_name = df.new_var("tcgen05_d_u8")
+        bool_layout_expr = (
+            f"cute.select({tensor_name}.layout, mode=[1, 0])"
+            if tcgen05_value.transposed_output
+            else f"{tensor_name}.layout"
+        )
+        simt_bool_recast_setup = [
+            (
+                f"{simt_target_tensor_name} = cute.make_tensor("
+                f"cute.recast_ptr({tensor_name}.iterator, dtype=cutlass.Uint8), "
+                f"layout={bool_layout_expr})"
+            )
+        ]
     simt_static_store_setup, simt_tile_store_setup = store_common_setup(
-        device_tensor_name,
+        simt_target_tensor_name,
         include_full_tile=not simt_edge_only and not direct_full_tile_store,
         static_strides=simt_static_strides,
     )
+    if simt_bool_recast_setup:
+        simt_static_store_setup = [*simt_bool_recast_setup, *simt_static_store_setup]
     # Vector width of the direct store.  The DSL only knows the kernel
     # argument's pointer alignment; the tile / thread offsets it adds are
     # dynamic, so it would fall back to element-wide stores.  With static
@@ -6104,24 +6202,33 @@ def _codegen_cute_store_tcgen05_tile(
         if has_store_warp
         else []
     )
-    tma_store_pipeline_setup = [
-        (
-            f"{epilog_sync_barrier} = cutlass.pipeline.NamedBarrier("
-            f"barrier_id=cutlass.Int32({tcgen05_value.epilog_sync_barrier_id})"
-            + (f" + {tcgen05_value.epi_group}" if grouped_epilogue else "")
-            + f", num_threads=cutlass.Int32({tcgen05_value.epi_warp_count * 32}))"
-        ),
-        *c_store_edge_setup,
-        (
-            f"{c_pipeline_producer_group} = cutlass.pipeline.CooperativeGroup("
-            f"cutlass.pipeline.Agent.Thread, cutlass.Int32({tcgen05_value.epi_warp_count * 32}))"
-        ),
-        (
-            f"{c_pipeline} = cutlass.pipeline.PipelineTmaStore.create("
-            f"num_stages={tcgen05_c_pipeline_stage_count}, "
-            f"producer_group={c_pipeline_producer_group})"
-        ),
-    ]
+    fanout_stage_stride_ratio = (
+        fanout_plan.max_output_itemsize // fanout_output_itemsize(tensor.dtype)
+        if fanout_plan is not None
+        else 1
+    )
+    tma_store_pipeline_setup = (
+        []
+        if fanout_shared_ring is not None
+        else [
+            (
+                f"{epilog_sync_barrier} = cutlass.pipeline.NamedBarrier("
+                f"barrier_id=cutlass.Int32({tcgen05_value.epilog_sync_barrier_id})"
+                + (f" + {tcgen05_value.epi_group}" if grouped_epilogue else "")
+                + f", num_threads=cutlass.Int32({tcgen05_value.epi_warp_count * 32}))"
+            ),
+            *c_store_edge_setup,
+            (
+                f"{c_pipeline_producer_group} = cutlass.pipeline.CooperativeGroup("
+                f"cutlass.pipeline.Agent.Thread, cutlass.Int32({tcgen05_value.epi_warp_count * 32}))"
+            ),
+            (
+                f"{c_pipeline} = cutlass.pipeline.PipelineTmaStore.create("
+                f"num_stages={tcgen05_c_pipeline_stage_count}, "
+                f"producer_group={c_pipeline_producer_group})"
+            ),
+        ]
+    )
     c_acquire_placement = state.device_function.config.get(
         TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY,
         TCGEN05_C_ACQUIRE_PLACEMENT_PRE_LOOP,
@@ -6646,7 +6753,7 @@ def _codegen_cute_store_tcgen05_tile(
                 f"        if {worklist_nm_segment_valid_m_bound} == "
                 f"cutlass.Int32({tcgen05_source_bm}):\n"
                 f"            {full_acc_vec} = "
-                f"({carrier}.load()).to({target_dtype})\n"
+                f"{_cast_to_target(f'{carrier}.load()')}\n"
                 f"{branch_acc_release}"
                 f"            {store_target}.store({full_acc_vec})\n"
                 f"        else:\n"
@@ -6688,6 +6795,7 @@ def _codegen_cute_store_tcgen05_tile(
                 auxiliary_names={rec.expr: rec.aux_loaded for rec in aux_step_records}
                 | runtime_scalar_locals,
                 pre_wait_aux=pre_wait_aux,
+                bool_source_is_boolean=d_bool_source_is_boolean,
             )
         tmem_read = (
             f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, {acc_subtile})]\n"
@@ -7556,33 +7664,91 @@ def _codegen_cute_store_tcgen05_tile(
                 f"    cute.nvgpu.cpasync.prefetch_descriptor({hybrid_tma_store_atom32})"
             ),
         ]
-    else:
+    elif fanout_shared_ring is not None:
+        # Secondary store of a proved shared fanout: reuse store 0's backing
+        # C-SMEM allocation without allocating a second ring. Same-dtype
+        # outputs share ``smem_d`` directly; narrower outputs (e.g. ``bool``
+        # stored as ``cutlass.Uint8`` beside ``cutlass.BFloat16``) recast the
+        # pointer with ``c_stage_count * ratio`` stages and index stage
+        # ``c_buffer * ratio`` so every ring slot stays byte-disjoint.
+        if target_dtype == fanout_shared_ring.storage_dtype:
+            smem_d = fanout_shared_ring.smem_d
+            tma_store_smem_setup = [*_rowvec_aux_smem_setup_lines()]
+        else:
+            tma_store_smem_setup = [
+                (
+                    f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                    f"{target_dtype}, {tcgen05_d_store_layout}, "
+                    f"{epi_tile}, {fanout_shared_ring.c_stage_count * fanout_stage_stride_ratio})"
+                ),
+                (
+                    f"{smem_d} = cute.make_tensor("
+                    f"cute.recast_ptr({fanout_shared_ring.smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
+                    f"{smem_d_layout}.outer)"
+                ),
+                *_rowvec_aux_smem_setup_lines(),
+            ]
+    elif fanout_plan is not None and fanout_stage_stride_ratio > 1:
+        # Store 0 itself is narrower than another output in the fanout (e.g.
+        # ``(bool, bf16)``): allocate the backing C-SMEM ring at the widest
+        # output's element size so every store's recast view fits inside it.
+        wide_smem_d_layout = df.new_var("tcgen05_sD_wide_layout")
         tma_store_smem_setup = [
-            *(
-                ()
-                if member_c_ring_shared
-                else (
-                    # Must match the wrapper-side `tcgen05_d_tma` TMA atom layout
-                    # in `helion/runtime/cute/host_wrappers/tcgen05.py`; both
-                    # describe one D SMEM stage.
-                    (
-                        f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
-                        f"{target_dtype}, {tcgen05_d_store_layout}, "
-                        f"{epi_tile}, {tcgen05_value.c_stage_count})"
-                    ),
-                    (
-                        f"{smem_d_ptr} = cute.arch.alloc_smem("
-                        f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
-                    ),
-                    (
-                        f"{smem_d} = cute.make_tensor("
-                        f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
-                        f"{smem_d_layout}.outer)"
-                    ),
-                )
+            (
+                f"{wide_smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                f"{fanout_plan.max_storage_dtype}, {tcgen05_d_store_layout}, "
+                f"{epi_tile}, {tcgen05_value.c_stage_count})"
+            ),
+            (
+                f"{smem_d_ptr} = cute.arch.alloc_smem("
+                f"{fanout_plan.max_storage_dtype}, cute.cosize({wide_smem_d_layout}.outer), alignment=1024)"
+            ),
+            (
+                f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                f"{target_dtype}, {tcgen05_d_store_layout}, "
+                f"{epi_tile}, {tcgen05_value.c_stage_count * fanout_stage_stride_ratio})"
+            ),
+            (
+                f"{smem_d} = cute.make_tensor("
+                f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
+                f"{smem_d_layout}.outer)"
             ),
             *_rowvec_aux_smem_setup_lines(),
         ]
+    elif member_c_ring_shared:
+        tma_store_smem_setup = [*_rowvec_aux_smem_setup_lines()]
+    else:
+        tma_store_smem_setup = [
+            # Must match the wrapper-side `tcgen05_d_tma` TMA atom layout in
+            # `helion/runtime/cute/host_wrappers/tcgen05.py`; both describe one D
+            # SMEM stage.
+            (
+                f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                f"{target_dtype}, {tcgen05_d_store_layout}, "
+                f"{epi_tile}, {tcgen05_value.c_stage_count})"
+            ),
+            (
+                f"{smem_d_ptr} = cute.arch.alloc_smem("
+                f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
+            ),
+            (
+                f"{smem_d} = cute.make_tensor("
+                f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
+                f"{smem_d_layout}.outer)"
+            ),
+            *_rowvec_aux_smem_setup_lines(),
+        ]
+    if fanout_plan is not None and fanout_store_index == 0:
+        df.cute_state.tcgen05.fanout_shared_rings[fanout_plan.stores[0]] = (
+            FanoutSharedRing(
+                c_pipeline=c_pipeline,
+                smem_d_ptr=smem_d_ptr,
+                smem_d=smem_d,
+                storage_dtype=target_dtype,
+                c_stage_count=tcgen05_value.c_stage_count,
+                epilog_sync_barrier=epilog_sync_barrier,
+            )
+        )
     tma_store_acc_layout_setup = [
         (
             f"{tacc} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout("
@@ -8552,6 +8718,16 @@ def _codegen_cute_store_tcgen05_tile(
         assert not tma_store_loop_first_subtile_acquire
         assert not tma_store_loop_late_later_subtile_acquire
         assert not tma_store_desc_arg and not tma_store_pipeline_tail_lines
+        shared_c_pipeline = (
+            fanout_shared_ring.c_pipeline
+            if fanout_shared_ring is not None
+            else c_pipeline
+        )
+        fanout_stage_expr = (
+            f"{c_buffer} * cutlass.Int32({fanout_stage_stride_ratio})"
+            if fanout_stage_stride_ratio > 1
+            else c_buffer
+        )
         store = FanoutStore(
             plan=fanout_plan,
             site=store_node,
@@ -8574,20 +8750,20 @@ def _codegen_cute_store_tcgen05_tile(
             buffer=c_buffer,
             buffer_expr=tma_c_buffer_expr,
             c_stages=tcgen05_c_stage_count,
-            r2s=f"        cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buffer})])\n",
+            r2s=f"        cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, {fanout_stage_expr})])\n",
             tma=(
                 (
                     f"        if {epi_leader_predicate}:\n"
                     if not is_secondary_store
                     else ""
                 )
-                + f"            cute.copy({tcgen05_tma_store_atom}, {bsg_sd}[(None, {c_buffer})], {bsg_gd}[(None, {tma_store_d_subtile_expr})])\n"
+                + f"            cute.copy({tcgen05_tma_store_atom}, {bsg_sd}[(None, {fanout_stage_expr})], {bsg_gd}[(None, {tma_store_d_subtile_expr})])\n"
             ),
-            commit=f"            {c_pipeline}.producer_commit()\n",
+            commit=f"            {shared_c_pipeline}.producer_commit()\n",
             advance=fanout_advance,
             late_acquire=(
                 f"        if {epi_leader_predicate}:\n"
-                f"            {c_pipeline}.producer_acquire()\n"
+                f"            {shared_c_pipeline}.producer_acquire()\n"
                 if fanout_late_c_acquire
                 else ""
             ),
@@ -8598,11 +8774,20 @@ def _codegen_cute_store_tcgen05_tile(
             body_indent=tma_store_subtile_body_extra_indent,
             post_loop=tma_store_grouped_post_loop_release,
             msub_count=tcgen05_m_subtile_count,
+            leader_acquire=(
+                f"        if {epi_leader_predicate}:\n"
+                f"            {shared_c_pipeline}.producer_acquire()\n"
+            ),
+            tma_commit_block=(
+                f"        if {epi_leader_predicate}:\n"
+                f"            cute.copy({tcgen05_tma_store_atom}, {bsg_sd}[(None, {fanout_stage_expr})], {bsg_gd}[(None, {tma_store_d_subtile_expr})])\n"
+                f"            {shared_c_pipeline}.producer_commit()\n"
+            ),
         )
         if df.cute_state.register_paired_fanout_store(store, post_loop_stmts):
             main_stmts.remove(main_stmt)
-            # The first pipeline now owns both copies in each commit group.
-            # Its existing wait.read0 precedes the original TMEM teardown.
+            # Store 0's single shared C pipeline now owns every output's TMA
+            # stores and drains them in its producer_tail().
             post_loop_stmts = []
     if tcgen05_value.split_k_last and not tcgen05_value.split_k_exchange:
         # ``tcgen05_split_k``: the pipeline's exchange reduced the other

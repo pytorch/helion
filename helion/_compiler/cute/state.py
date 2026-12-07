@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from .direct_affine_candidate import DirectAffineCandidate
     from .direct_affine_plan import DirectAffinePlan
     from .early_indexed_input import Prelude
+    from .epilogue_fanout import FanoutSharedRing
     from .epilogue_fanout import FanoutStore
     from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
     from .flex_bwd_match import FlexBwdMatch
@@ -417,7 +418,10 @@ class CuteTcgen05State:
     emitted_store_nodes: dict[int, set[Node | None]] = dataclasses.field(
         default_factory=dict
     )
-    pending_paired_stores: dict[Node, FanoutStore] = dataclasses.field(
+    pending_paired_stores: dict[Node, list[FanoutStore]] = dataclasses.field(
+        default_factory=dict
+    )
+    fanout_shared_rings: dict[Node, FanoutSharedRing] = dataclasses.field(
         default_factory=dict
     )
     # FX matmul / hl.dot / addmm nodes lowered through tcgen05. The store

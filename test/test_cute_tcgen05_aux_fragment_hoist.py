@@ -52,6 +52,7 @@ from helion._compiler.cute.tcgen05_constants import (
     tcgen05_aux_fragment_bytes_per_thread,
 )
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import epilogue_role as _epilogue_role
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -504,11 +505,6 @@ def test_hoist_at_a_narrow_epilogue_tile_relays_the_slice_onto_the_carrier() -> 
     ) in _epilogue_role(wide)
 
 
-def _epilogue_role(code: str) -> str:
-    start = code.index("tcgen05_c_pipeline.producer_acquire()")
-    return code[start:]
-
-
 def test_hoist_renders_the_fragment_read_before_the_accumulator_wait() -> None:
     bound = bind(gated_pair)
     plain = render(bound, base_config(PRE, SHARED))
@@ -572,21 +568,24 @@ def test_smem_model_charges_one_c_ring_per_output() -> None:
     sample = base_config(tcgen05_ab_stages=6, tcgen05_c_stages=4)
     repair._fix_c_ring_search_config(single, sample)
     assert (sample["tcgen05_ab_stages"], sample["tcgen05_c_stages"]) == (6, 4)
-    # An explicit config is refused where its two rings provably overflow
-    # (128x128x128: ab=3 is 192 KiB, two 4-stage C rings 64 KiB more -- the
-    # NVVM backend used to reject it after normalization accepted it); the
-    # shallow C ring fits, and the search repairs the same sample to it.
-    deep = base_config(
-        SHARED,
+    # An explicit config is refused where its two separate rings (fanout off)
+    # provably overflow (128x128x128: ab=3 is 192 KiB, two 4-stage C rings
+    # 64 KiB more); the shallow C ring fits, the search repairs the sample to
+    # it, and the shared single-ring fanout fits ab=3 with c=4 directly.
+    deep_off = base_config(
         block_sizes=[128, 128, 128],
         tcgen05_ab_stages=3,
         tcgen05_c_stages=4,
     )
     with pytest.raises(InvalidConfig, match="overflows the per-CTA SMEM budget"):
-        normalized(bound, deep)
-    assert normalized(bound, deep | {"tcgen05_c_stages": 2})["tcgen05_c_stages"] == 2
-    repaired = normalized(bound, deep, fix_invalid=True)
+        normalized(bound, deep_off)
+    assert (
+        normalized(bound, deep_off | {"tcgen05_c_stages": 2})["tcgen05_c_stages"] == 2
+    )
+    repaired = normalized(bound, deep_off, fix_invalid=True)
     assert (repaired["tcgen05_ab_stages"], repaired["tcgen05_c_stages"]) == (3, 2)
+    deep_shared = deep_off | SHARED
+    assert normalized(bound, deep_shared)["tcgen05_c_stages"] == 4
 
 
 def test_smem_model_charges_each_epilogue_groups_c_ring() -> None:
@@ -857,17 +856,19 @@ def test_pair_fanout_is_admitted_by_budget_at_every_pair_geometry() -> None:
                 "role_local_monolithic"
             )
         assert normalized(bound, repaired) == repaired
-    # The ring depth is the budget's: two (128, 64) fp16 C rings of the
-    # 256-wide pair tile take 64 KiB, so a 32 KiB-per-stage bk=64 AB ring
-    # holds five stages and a 64 KiB bk=128 ring two; the refusal names the
-    # overflow and the search shallows the sample to the deepest fit.
-    for bk, ab, deepest in ((64, 6, 5), (128, 3, 2)):
-        with pytest.raises(InvalidConfig, match="overflows the per-CTA SMEM budget"):
+    # The ring depth is the budget's: one shared (128, 64) fp16 C ring of the
+    # 256-wide pair tile takes 32 KiB, so a 32 KiB-per-stage bk=64 AB ring
+    # holds six stages (overflowing at seven, repaired to six) and a 64 KiB
+    # bk=128 ring holds three (overflowing at four).
+    for bk, ab in ((64, 7), (128, 4)):
+        with pytest.raises(InvalidConfig, match="SMEM budget"):
             normalized(bound, _pair(256, bk, ab))
-        repaired = normalized(bound, _pair(256, bk, ab), fix_invalid=True)
-        assert repaired["tcgen05_ab_stages"] == deepest
-        assert repaired["block_sizes"] == [256, 256, bk]
-        assert repaired[FANOUT_CONFIG_KEY] == "shared"
+    assert normalized(bound, _pair(256, 64, 6))["tcgen05_ab_stages"] == 6
+    assert normalized(bound, _pair(256, 128, 3))["tcgen05_ab_stages"] == 3
+    repaired = normalized(bound, _pair(256, 64, 7), fix_invalid=True)
+    assert repaired["tcgen05_ab_stages"] == 6
+    assert repaired["block_sizes"] == [256, 256, 64]
+    assert repaired[FANOUT_CONFIG_KEY] == "shared"
     # The hoist keeps its own budget: a 128x256 fp16 fragment is 512 bytes
     # per epilogue thread, so the 256-wide pair takes pre_acc_wait without it.
     hoisted = _pair(256, 64, 4, ON)
@@ -1023,10 +1024,30 @@ def test_codegen_and_the_arena_model_agree_on_the_pair_subtile() -> None:
         assert ("compute_epilogue_tile_shape(" in code) is not (fn is plain_single), (
             fn.__name__
         )
-        # One stage deeper overflows: the multi-output ring judge names the
-        # rings, the single-output kernels' arena check the budget.
+        # One stage deeper overflows: for gated_pair with fanout off, two
+        # separate C rings overflow at deepest + 1 (6), while the shared single
+        # C ring fits 6 and overflows at 7.
+        overflow_cfg = (
+            config
+            | {
+                FANOUT_CONFIG_KEY: "off",
+                PLACEMENT: "post_acc_wait",
+                "tcgen05_ab_stages": deepest + 1,
+            }
+            if fn is gated_pair
+            else config | {"tcgen05_ab_stages": deepest + 1}
+        )
         with pytest.raises(InvalidConfig, match="SMEM budget"):
-            normalized(bound, config | {"tcgen05_ab_stages": deepest + 1})
+            normalized(bound, overflow_cfg)
+        if fn is gated_pair:
+            assert (
+                normalized(bound, config | {"tcgen05_ab_stages": 6})[
+                    "tcgen05_ab_stages"
+                ]
+                == 6
+            )
+            with pytest.raises(InvalidConfig, match="SMEM budget"):
+                normalized(bound, config | {"tcgen05_ab_stages": 7})
     # The same AB ring and fixed allocations: the C rings alone differ.
     assert priced["residual_single"] - priced["plain_single"] == 2 * 128 * 32 * 2
     assert priced["gated_pair"] - priced["residual_single"] == 2 * 128 * 64 * 2
@@ -1043,8 +1064,8 @@ def test_pair_carriers_enumerate_the_budgeted_geometries() -> None:
     assert [
         (tuple(c.block_sizes), c.config["tcgen05_ab_stages"]) for c in carriers
     ] == [
-        ((256, 256, 128), 2),
-        ((256, 256, 64), 5),
+        ((256, 256, 128), 3),
+        ((256, 256, 64), 6),
         ((256, 128, 128), 4),
         ((256, 128, 64), 8),
         ((256, 64, 128), 4),

@@ -479,7 +479,7 @@ def _materialized_paired_stage_limits(
     if fanout == "shared":
         if not (
             state.epilogue_fanout_plans
-            and fanout_schedule_supported(config)
+            and fanout_schedule_supported(config, allow_extra_schedules=True)
             and repair.epilogue_fanout_config_supported(state, config)
         ):
             return None
@@ -547,7 +547,7 @@ def _materialized_paired_stage_limits(
         if pairs and fanout == "shared":
             if (
                 len(pairs) != 1
-                or pairs[0].output_dtype.itemsize != 2
+                or pairs[0].max_output_itemsize != 2
                 or c_count != 2
                 or pair_facts is None
             ):
@@ -852,6 +852,7 @@ def default_layout_smem_bytes(
     extra_stage_bytes: int = 0,
     sched_stage_count: int = 1,
     epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
+    shared_fanout: bool = False,
 ) -> int | None:
     """Modelled static SMEM arena of a DEFAULT-layout tile, in bytes.
 
@@ -965,21 +966,15 @@ def default_layout_smem_bytes(
         if c_stages
         else 0
     )
-    # One C ring per output store: two fresh outputs of one accumulator
-    # (``se_block_fwd``'s ``s`` and ``out``) allocate two rings, with or
-    # without the shared fanout epilogue.  The row-vector facts count the
-    # analyzed stores; without them the constraints' store count (the
-    # traced stores, all ``default_layout_smem_fits`` has) prices the
-    # rings.
-    # A members loop's stores share one C ring (``store_epilogue``).
-    c_bytes *= (
-        1
-        if state.member_count > 1
-        else max(
+    # Separate output stores allocate one C ring per output; a proved shared
+    # fanout (``tcgen05_epilogue_fanout='shared'``) or a members loop
+    # (``store_epilogue``: ``member_c_ring_shared``) shares one C ring across
+    # all outputs (recasting narrower outputs like ``bool`` inside it).
+    if not shared_fanout and state.member_count <= 1:
+        c_bytes *= max(
             1,
             facts.output_count if facts is not None else constraints.output_stores,
         )
-    )
     # The staged aux rings take the plan's with-source subtile whatever
     # the C ring's tile is (``cute_mma``: ``tcgen05_epi_tile``).
     aux_ring_bytes = 0
@@ -1034,6 +1029,7 @@ def default_layout_smem_fits(
     extra_stage_bytes: int = 0,
     sched_stage_count: int = 1,
     epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
+    shared_fanout: bool = False,
 ) -> bool:
     """Whether a DEFAULT-layout tile's SMEM plan fits the opt-in capacity.
 
@@ -1062,6 +1058,7 @@ def default_layout_smem_fits(
         extra_stage_bytes=extra_stage_bytes,
         sched_stage_count=sched_stage_count,
         epilogue_layout=epilogue_layout,
+        shared_fanout=shared_fanout,
     )
     if arena_bytes is None:
         return False
@@ -1122,6 +1119,7 @@ def c_stages_fits(
     ab_stages: int,
     c_stages: int,
     has_source_c: bool,
+    shared_fanout: bool = False,
 ) -> bool:
     bn = stacked_bn(state, bn)
     # Invariant: a deeper C-store ring (``tcgen05_c_stages=4``) is admitted
@@ -1195,7 +1193,8 @@ def c_stages_fits(
         dtype_bytes=output_bytes,
         c_stages=c_stages,
     )
-    c_bytes *= max(1, constraints.output_stores)
+    if not shared_fanout:
+        c_bytes *= max(1, constraints.output_stores)
     return ab_bytes + c_bytes <= constraints.per_cta_smem_budget_bytes
 
 
@@ -2015,6 +2014,8 @@ def _config_arena_fits(
             config, TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1
         ),
         epilogue_layout=epilogue_layout_knob(config),
+        shared_fanout=bool(state.epilogue_fanout_plans)
+        and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
     )
 
 
@@ -2724,6 +2725,8 @@ def epi_tma_ab_stage_limit(
             ab_stages=1,
             c_stages=cast("int", c_stages),
             stage_rows=_store_lowering_stages_rows(config),
+            shared_fanout=bool(state.epilogue_fanout_plans)
+            and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
         )
         is None
     ):
@@ -2745,6 +2748,8 @@ def epi_tma_ab_stage_limit(
             aux_stages=aux_stages_knob(config),
             epi_subtile_n=epi_subtile_n_knob(config),
             epi_warp_groups=epi_warp_groups_knob(config),
+            shared_fanout=bool(state.epilogue_fanout_plans)
+            and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
         ):
             return stages
     return 0

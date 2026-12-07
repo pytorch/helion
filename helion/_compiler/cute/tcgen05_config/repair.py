@@ -4319,7 +4319,7 @@ def epilogue_fanout_refusal(
     by budget rather than at one fixed geometry (``_pair_fanout_refusal``): it
     must store outputs of at most 16 bits on the 256- or 512-row pair tile
     (the codegen store protocol's fact) at one of the backend's pair N tiles
-    and leave room for one AB stage next to both outputs' C rings in the
+    and leave room for one AB stage next to the single shared C ring in the
     static arena; the ring depth itself is judged by ``_normalize_c_rings``.
     """
     if not state.epilogue_fanout_plans or not fanout_schedule_supported(
@@ -4359,6 +4359,15 @@ def epilogue_fanout_refusal(
                     f"the fanout stores whole tiles: {block!r} does not "
                     f"divide the output extent {extent}"
                 )
+        m_index = facts._config_block_index(state, plan.block_ids[0])
+        assert m_index is not None
+        bm = blocks[m_index]
+        assert type(bm) is int
+        if len(set(plan.output_dtypes)) > 1 and bm < 128:
+            return (
+                "mixed-dtype shared fanout requires at least 128 M rows per CTA "
+                f"(got bm={bm}; 64-row epilogues pick dtype-dependent 16dp T2R atoms)"
+            )
         if config.get("tcgen05_cluster_m", 1) == 2:
             reason = _pair_fanout_refusal(state, config, plan, blocks)
             if reason is not None:
@@ -4407,9 +4416,9 @@ def _pair_fanout_refusal(
     store; a 128-row tile under ``tcgen05_cluster_m=2`` -- the clustered
     one-CTA family, or the pair MMA under ``tcgen05_cta_group='two'`` /
     the fp8 small grid -- has no such epilogue), and one AB stage must
-    fit next to both outputs' C rings and the fixed allocations in the
-    per-CTA SMEM arena (``default_layout_smem_fits``, which charges one
-    ring per output).  The accumulator stages of a clustered fanout are
+    fit next to the single shared C ring and the fixed allocations in the
+    per-CTA SMEM arena (``default_layout_smem_fits(..., shared_fanout=True)``).
+    The accumulator stages of a clustered fanout are
     pinned to two by ``fanout_schedule_supported`` and ``bn <= 256`` by
     the pair N tiles, so the 512 TMEM columns always hold them.  Fails
     closed without a recorded SMEM budget.
@@ -4430,8 +4439,8 @@ def _pair_fanout_refusal(
             f"or the pair MMA under {TCGEN05_CTA_GROUP_CONFIG_KEY}='two') "
             "has no such epilogue"
         )
-    if plan.output_dtype.itemsize != 2:
-        return "the CTA-pair fanout stores 16-bit outputs"
+    if plan.max_output_itemsize != 2:
+        return "the CTA-pair fanout stores 16-bit (or 16-bit + bool) outputs"
     if bn not in TCGEN05_TWO_CTA_PAIR_BLOCK_NS:
         return (
             f"the CTA pair runs its MMA at N tiles "
@@ -4480,6 +4489,7 @@ def _pair_fanout_refusal(
         epi_subtile_n=epi_subtile_n_knob(config),
         epi_warp_groups=epi_warp_groups_knob(config),
         epilogue_layout=epilogue_layout_knob(config),
+        shared_fanout=True,
     ):
         return (
             f"a {bm}x{bn}x{bk} CTA-pair tile leaves no room for one AB "
@@ -5357,6 +5367,8 @@ def _normalize_dense_aligned_n(
             state, acc_stages=acc_stages, store_mode=cast("str", store_mode)
         )
         config.update(surface)
+        if config.get("cute_split_k_schedule") == "legacy":
+            config.pop("cute_split_k_schedule", None)
         if load_warps is not None:
             config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = load_warps
         facts._drop_inactive_direct_entry_controls(state, config)
@@ -5412,16 +5424,27 @@ def _normalize_dense_aligned_n(
                 is not None
             ):
                 config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = sampled_placement
-            if (
-                sampled_fanout == "shared"
-                or (dense is not None and dense.output_count > 1)
-            ) and (
-                facts._dense_aligned_n_plan(
-                    state, {**config, FANOUT_CONFIG_KEY: "shared"}
-                )
-                is not None
+            if sampled_fanout == "shared" or (
+                dense is not None and dense.output_count > 1
             ):
-                config[FANOUT_CONFIG_KEY] = "shared"
+                fanout_trial = {
+                    **config,
+                    FANOUT_CONFIG_KEY: "shared",
+                    TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY: 1,
+                }
+                if fanout_trial.get("tcgen05_cluster_m", 1) == 2:
+                    fanout_trial["tcgen05_acc_stages"] = 2
+                if fanout_trial.get("tcgen05_c_acquire_placement", "pre_loop") not in (
+                    "pre_loop",
+                    "before_store",
+                ):
+                    fanout_trial.pop("tcgen05_c_acquire_placement", None)
+                if (
+                    facts._dense_aligned_n_plan(state, fanout_trial) is not None
+                    and epilogue_fanout_refusal(state, fanout_trial) is None
+                ):
+                    config.clear()
+                    config.update(fanout_trial)
     plan = facts._dense_aligned_n_plan(state, config)
     if plan is None and fix_invalid:
         # Try relaxing optional epilogue/ring knobs before leaving the family
@@ -6167,6 +6190,8 @@ def _fix_c_stages_search_config(
         ab_stages=ab_stages,
         c_stages=TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES,
         has_source_c=state.aux_kernel_detected,
+        shared_fanout=bool(state.epilogue_fanout_plans)
+        and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
     ):
         config["tcgen05_c_stages"] = 2
 
@@ -6277,6 +6302,8 @@ def _fix_one_cta_c_stages_search_config(
         epi_warps=epi_warps_knob(config),
         acc_stages=acc_stages_knob(config),
         epilogue_layout=epilogue_layout_knob(config),
+        shared_fanout=bool(state.epilogue_fanout_plans)
+        and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
     ):
         config["tcgen05_c_stages"] = 2
 
@@ -7144,13 +7171,14 @@ def _normalize_c_rings(
     static arena.
 
     The single-output gates above calibrate AB + one C ring; a kernel
-    with several output stores allocates one C ring per output
-    (``Tcgen05RowvecAuxFacts.output_count``), and each epilogue warp group
+    with several output stores allocates one C ring per output when fanout is
+    off (``Tcgen05RowvecAuxFacts.output_count``) or one shared C ring when
+    ``tcgen05_epilogue_fanout='shared'``, and each epilogue warp group keeps
     its own ``c_stages`` stages, so a config they admit can still
-    overflow (128x128x64 fp16 with two outputs: ab=6 + c=4 is 192 KiB +
-    64 KiB; 128x128x128 ab=3 + c=4 is 192 KiB + 64 KiB too; the one-CTA
-    128x256x64 tile at ab=4 beside two groups' (128, 64) rings is 262 KB
-    of 232) and die in the NVVM backend. Judge the final rings with
+    overflow (128x128x64 fp16 with two unshared outputs: ab=6 + c=4 is
+    192 KiB + 64 KiB; 128x128x128 ab=3 + c=4 is 192 KiB + 64 KiB too; the
+    one-CTA 128x256x64 tile at ab=4 beside two groups' (128, 64) rings is
+    262 KB of 232) and die in the NVVM backend. Judge the final rings with
     ``default_layout_smem_fits`` (which charges every ring): a sample
     (``fix_invalid``) takes the deepest AB ring that fits, at the sampled
     C depth first and at the shallow C ring otherwise; an explicit config
@@ -7217,11 +7245,18 @@ def _normalize_c_rings(
     if fits(cast("int", ab_stages), cast("int", c_stages)):
         return
     if not fix_invalid:
+        shared_fanout = config.get(FANOUT_CONFIG_KEY) == "shared"
+        ring_outputs = 1 if shared_fanout else rowvec_facts.output_count
+        ring_desc = (
+            f"shared C ring across {groups} epilogue warp group(s)"
+            if shared_fanout
+            else f"one per output store and epilogue warp group: "
+            f"{rowvec_facts.output_count} x {groups}"
+        )
         raise InvalidConfig(
             f"tcgen05_ab_stages={ab_stages} with tcgen05_c_stages={c_stages} "
             f"overflows the per-CTA SMEM budget at a {bm}x{bn}x{bk} tile beside "
-            f"{rowvec_facts.output_count * groups} C rings (one per output store and "
-            f"epilogue warp group: {rowvec_facts.output_count} x {groups})"
+            f"{ring_outputs * groups} C rings ({ring_desc})"
         )
     for c in dict.fromkeys((cast("int", c_stages), 2)):
         for ab in range(cast("int", ab_stages), 0, -1):
