@@ -218,6 +218,7 @@ from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODES
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNTS
+from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
@@ -7193,6 +7194,42 @@ def _clamp_l2_swizzle_size_to_shape(
     config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = clamped
 
 
+def _normalize_swap_ab_clusters(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Keep a swapped GEMM (``CuteTcgen05Config.swap_ab_nodes``) off the
+    clusters whose CTAs share an operand tile. Its root grid walks the
+    program's (M, N), the MMA's (N, M), so the scheduler's cluster M peers
+    (PID axis 0) hold different tokens' tiles, the MMA's B, and its N peers
+    different weights' tiles, its A: the CtaGroup.ONE cluster's B multicast
+    across the M peers and an N cluster's A multicast across the N peers
+    would load another tile's operand. The CTA pair (CtaGroup.TWO), whose
+    two CTAs compute one tile, runs. Search samples are repaired; explicit
+    configs are told."""
+    if not state.swap_ab:
+        return
+    fixes: dict[str, object] = {}
+    if config.get("tcgen05_cluster_n", 1) != 1:
+        fixes["tcgen05_cluster_n"] = 1
+    view = facts._matmul_config_view(state, config)
+    mma_bm = view[0][view[1]] if view is not None else None
+    if config.get("tcgen05_cluster_m", 1) != 1 and not (
+        config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+        or mma_bm == TCGEN05_TWO_CTA_BLOCK_M
+    ):
+        fixes["tcgen05_cluster_m"] = 1
+    if not fixes:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(
+            "a swapped GEMM (its few rows of A on the MMA's N side) runs no "
+            "cluster whose CTAs share an operand tile: tcgen05_cluster_n=1, "
+            "and tcgen05_cluster_m=2 only on the CTA pair (a 256-row MMA "
+            f"tile); the config differs in {sorted(fixes)}"
+        )
+    config.update(fixes)
+
+
 def _normalize_member_group(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -7234,7 +7271,7 @@ def _normalize_member_group(
     view = facts._matmul_config_view(state, config)
     # (a members loop's block sizes are static ints)
     if view is not None and all(isinstance(size, int) for size in view[0]):
-        blocks, m_index, n_index, _k_index = view
+        blocks, m_index, n_index, k_index = view
         block_sizes = cast("list[int]", list(blocks))
         # member-major tiles are one member's (``CuteTcgen05Config.member_major``)
         cap = (
@@ -7334,6 +7371,22 @@ def _normalize_member_group(
                     and block_sizes[n_index] < 128 <= cap
                 ):
                     block_sizes[n_index] = 128
+        # CuTe refuses an 8-column K-major B stage of 32-byte K rows
+        # (``cute_mma``: "tcgen05 K-major B TMA with block_n=8 needs
+        # block_k * itemsize >= 64"): a narrow whole-tile repair (e.g. 24
+        # rows narrowed from 16 to 8) or a small-N default keeps bk >= 32
+        # for 16-bit operands.
+        if (
+            state.member_b_k_major
+            and block_sizes[n_index] == 8
+            and isinstance(state.matmul_input_dtype, torch.dtype)
+        ):
+            min_bk = TCGEN05_SMALL_N_MIN_K_BYTES // state.matmul_input_dtype.itemsize
+            k_bounds = facts._matmul_search_bounds(state)
+            if block_sizes[k_index] < min_bk and (
+                k_bounds is None or min_bk <= k_bounds[2][1]
+            ):
+                block_sizes[k_index] = min_bk
         if block_sizes != list(blocks):
             fixes["block_sizes"] = block_sizes
     # (a config without one takes the default, a persistent pid type: flat
@@ -7402,6 +7455,7 @@ def normalize_pre_pid_type(
     optional_search_fragments = surface.optional_fragments(state, for_search=True)
     if state.search_enabled:
         _normalize_member_group(state, config, fix_invalid=fix_invalid)
+        _normalize_swap_ab_clusters(state, config, fix_invalid=fix_invalid)
         for key, fragment in optional_fragments.items():
             if key in config:
                 if key == "tcgen05_ab_stages" and (
@@ -8675,5 +8729,7 @@ def normalize_strategy(
         # is re-judged here, after the split and the fallback it reads
         # (same fixed-point rule as the hoist above).
         _fix_persistent_grid_cap_search_config(state, config)
-    # the repairs above may move a members loop's config off its schedule
+    # the repairs above may move a members loop's or a swapped GEMM's
+    # config off its schedule
     _normalize_member_group(state, config, fix_invalid=fix_invalid)
+    _normalize_swap_ab_clusters(state, config, fix_invalid=fix_invalid)

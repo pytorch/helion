@@ -739,6 +739,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
+        from .cute_mma import tcgen05_swap_ab_preferred
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
 
@@ -774,7 +775,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     is not None
                 ):
                     continue
-                if candidate.operands.output_block_ids not in root_grid_block_ids:
+                if candidate.operands.grid_block_ids not in root_grid_block_ids:
                     if not candidate.operands.rhs.rhs_is_grouped:
                         continue
                     grouped_axes = _rank3_grouped_root_axes(
@@ -844,23 +845,35 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             ]
             cast_candidates = []
             gemm_body = one_gemm_body()
-        supports_small_n_role_local_tma = bool(mma_candidates) and all(
-            candidate.supports_small_n_role_local_tma
-            for candidate, _lhs, _rhs, _node in mma_candidates
-        )
-        supports_small_n_scalar_fallback = bool(mma_candidates) and all(
-            candidate.supports_small_n_scalar_fallback
-            for candidate, _lhs, _rhs, _node in mma_candidates
-        )
-        search_candidates = []
-        planning_results = []
-        for candidate, lhs, rhs, _node in mma_candidates:
-            planning_result = _plan_cute_tcgen05_search_candidate(
+
+        def small_n_flags(
+            candidates: list[tuple[_CuteMmaNode, torch.Tensor, torch.Tensor, object]],
+        ) -> tuple[bool, bool]:
+            return (
+                bool(candidates)
+                and all(
+                    candidate.supports_small_n_role_local_tma
+                    for candidate, _lhs, _rhs, _node in candidates
+                ),
+                bool(candidates)
+                and all(
+                    candidate.supports_small_n_scalar_fallback
+                    for candidate, _lhs, _rhs, _node in candidates
+                ),
+            )
+
+        def plan_candidate(
+            candidate: _CuteMmaNode,
+            lhs: torch.Tensor,
+            rhs: torch.Tensor,
+            flags: tuple[bool, bool],
+        ) -> _CuteTcgen05SearchPlanningResult:
+            return _plan_cute_tcgen05_search_candidate(
                 lhs,
                 rhs,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
-                supports_small_n_role_local_tma=(supports_small_n_role_local_tma),
-                supports_small_n_scalar_fallback=(supports_small_n_scalar_fallback),
+                supports_small_n_role_local_tma=flags[0],
+                supports_small_n_scalar_fallback=flags[1],
                 allow_dynamic_hints=(
                     candidate.operands.rhs.rhs_segment_group is not None
                     or candidate.operands.rhs.rhs_packed_group is not None
@@ -877,6 +890,51 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     and batched_ab_tma_provable(env, candidate.operands)
                 ),
             )
+
+        one_swap_group = (
+            bool(mma_candidates)
+            and not cast_candidates
+            and len(mma_candidates) == max(1, len(mma_candidates[0][0].member_chains))
+            and all(
+                item[0].member_chains == mma_candidates[0][0].member_chains
+                for item in mma_candidates
+            )
+        )
+        if one_swap_group and tcgen05_swap_ab_preferred(
+            mma_candidates[0][0], mma_candidates[0][3], device_ir.graphs
+        ):
+            plain_plan = (
+                plan_candidate(
+                    *mma_candidates[0][:3], small_n_flags(mma_candidates)
+                ).plan
+                if gemm_body
+                else None
+            )
+            # A plain GEMM the register-MMA family lowers keeps that family
+            # (whose detector takes the program's operands unpermuted, in
+            # the root's (M, N) order; ``enable_cute_tcgen05_search`` offers
+            # it for an admitted plan of one GEMM body): it stays plain.
+            if plain_plan is None or not (plain_plan.warp_mma_admitted and gemm_body):
+                # The kernel's one plain GEMM or members loop over few rows
+                # runs swapped (``CuteTcgen05Config.swap_ab_nodes``): from
+                # here on the analysis hands every caller its swapped view,
+                # whose operands are the program's B and A transposed.
+                config_spec.tcgen05.swap_ab_nodes = frozenset(
+                    swap_node.name for _plain, _lhs, _rhs, swap_node in mma_candidates
+                )
+                swapped_candidates = []
+                for _plain, lhs, rhs, swap_node in mma_candidates:
+                    swapped = analyze_cute_mma_node(
+                        swap_node, device_ir=device_ir, allow_integer_casts=True
+                    )
+                    assert swapped is not None and swapped.operands.swapped
+                    swapped_candidates.append((swapped, rhs.mT, lhs.mT, swap_node))
+                mma_candidates = swapped_candidates
+        flags = small_n_flags(mma_candidates)
+        search_candidates = []
+        planning_results = []
+        for candidate, lhs, rhs, _node in mma_candidates:
+            planning_result = plan_candidate(candidate, lhs, rhs, flags)
             planning_results.append(planning_result)
             search_plan = planning_result.plan
             if search_plan is None or not candidate.supports_tcgen05_search_plan(

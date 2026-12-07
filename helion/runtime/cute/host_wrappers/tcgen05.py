@@ -86,12 +86,22 @@ def append_epilogue_tma_wrapper(
     rank3_mnl_tensor: bool = False,
     orientation: str = "mn",
     column_major: bool = False,
+    transposed: bool = False,
     bounded_output_shift: bool = False,
     extents: tuple[int, int] | None = None,
 ) -> None:
     assert len(kernel_args) == 2
     assert orientation in ("mn", "nm")
     worklist_nm_store = orientation == "nm"
+    # The TensorMap addresses the destination's transposed (N, M) view: an
+    # N,M-oriented worklist's, or a swapped GEMM's (``transposed``, its
+    # accumulator the destination's tile transposed). A swapped [16, 4096]
+    # output takes ``(arg2_shape1, arg2_shape0, 1):(arg2_stride1,
+    # arg2_stride0, 0)``, its column-major D tile then landing row-major.
+    swap_view = worklist_nm_store or transposed
+    assert not transposed or (
+        rank3_mnl_tensor and not bounded_output_shift and extents is None
+    )
     d_store_layout = (
         "cutlass.utils.layout.LayoutEnum.COL_MAJOR"
         if worklist_nm_store or column_major
@@ -144,12 +154,12 @@ def append_epilogue_tma_wrapper(
     )
     rank3_gmem_shape = (
         f"(arg{tensor_idx}_shape1, arg{tensor_idx}_shape0, 1)"
-        if worklist_nm_store
+        if swap_view
         else f"(arg{tensor_idx}_shape0, arg{tensor_idx}_shape1, 1)"
     )
     rank3_gmem_stride = (
         f"(arg{tensor_idx}_stride1, arg{tensor_idx}_stride0, 0)"
-        if worklist_nm_store
+        if swap_view
         else f"(arg{tensor_idx}_stride0, arg{tensor_idx}_stride1, 0)"
     )
     gmem_pointer = f"arg{tensor_idx}.iterator"
@@ -180,7 +190,7 @@ def append_epilogue_tma_wrapper(
         rank3_gmem_shape = f"({rows}, {cols}, 1)"
     gmem_layout = (
         ctx.descriptors.layout(f"arg{tensor_idx}", output=True)
-        if ctx.descriptors is not None and extents is None
+        if ctx.descriptors is not None and extents is None and not transposed
         else f"{rank3_gmem_shape}, stride={rank3_gmem_stride}"
     )
     # Keep these layout arguments in sync with the device-side
@@ -282,6 +292,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         rank3_mnl_tensor=bool(plan.get("rank3_mnl_tensor")),
         orientation=tcgen05_plan_orientation(plan),
         column_major=bool(plan.get("d_column_major")),
+        transposed=bool(plan.get("d_transposed")),
         bounded_output_shift=bool(plan.get("bounded_output_shift")),
         extents=(
             None
@@ -910,7 +921,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         swizzle_override=smem_swizzle_b,
         k_major=b_k_major,
     )
-    if lhs_tma_order is not None:
+    if lhs_tma_order is not None and lhs_member_idxs is None:
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
     if rhs_tma_order is not None:
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)

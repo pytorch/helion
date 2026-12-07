@@ -285,6 +285,7 @@ from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_N
 from .tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
+from .tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from .tcgen05_constants import TCGEN05_SPLIT_K_BARRIER_ID
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
@@ -1280,10 +1281,14 @@ def _operand_infos_exclusive_for_mma(
         shared = _member_shared_operand(members) if members else None
         if shared is not None:
             # a members loop's chains share the A load (``_mma_member_chains``),
-            # or the B load (the transposed form, ``x[tile_m, tile_k].T``)
-            shared_info, own_info = (
-                (lhs_info, rhs_info) if shared == 1 else (rhs_info, lhs_info)
-            )
+            # or the B load (the transposed form or a swapped loop)
+            shared_node = fx_node.args[shared]
+            if lhs_info.terminal is shared_node:
+                shared_info, own_info = lhs_info, rhs_info
+            elif rhs_info.terminal is shared_node:
+                shared_info, own_info = rhs_info, lhs_info
+            else:
+                return False
             shared_path = (
                 set(shared_info.load.users) <= set(members)
                 if shared_info.terminal is shared_info.load
@@ -1487,8 +1492,10 @@ def _member_shared_operand(chains: Sequence[Node]) -> int | None:
 
 def tcgen05_member_varies_a(candidate: _CuteMmaNode) -> bool:
     """Whether a members loop's chains share B and run over their own A
-    operands (``_member_shared_operand``)."""
-    return _member_shared_operand(candidate.member_chains) == 2
+    operands (``_member_shared_operand``; a swapped shared-A loop puts the
+    shared tokens on B and each member's weights on A)."""
+    shared = _member_shared_operand(candidate.member_chains)
+    return shared == 1 if candidate.operands.swapped else shared == 2
 
 
 def _shared_rhs_region_is_exclusive(
@@ -2448,7 +2455,11 @@ def _tcgen05_tma_tensor_is_aligned(
 
 
 def _tcgen05_tma_destination_is_legal(
-    env: CompileEnvironment, store: Node, *, output_column_major: bool
+    env: CompileEnvironment,
+    store: Node,
+    *,
+    output_column_major: bool,
+    transposed: bool = False,
 ) -> bool:
     """Whether the TMA store may address ``store``'s destination.
 
@@ -2456,12 +2467,23 @@ def _tcgen05_tma_destination_is_legal(
     (row-major for the plain MN epilogue, column-major when the analysis
     saw a column-major destination); the destination's contiguous axis has
     to be that one, and its base and outer strides have to satisfy the
-    TensorMap proof above.
+    TensorMap proof above. A swapped GEMM (``transposed``) stores through
+    the destination's transposed view, which the check reads instead.
     """
     tensor_node = store.args[0] if store.args else None
     tensor = tensor_node.meta.get("val") if isinstance(tensor_node, Node) else None
     if not isinstance(tensor, torch.Tensor):
         return False
+    if transposed:
+        # (the view's base and strides are the destination's: the alignment
+        # proof reads the destination, which the environment knows)
+        return (
+            tensor.ndim == 2
+            and proven_radix_store_layout(store) is None
+            and _tcgen05_tma_matrix_major(tensor.mT)
+            == ("col" if output_column_major else "row")
+            and _tcgen05_tma_tensor_is_aligned(env, tensor)
+        )
     radix_layout = proven_radix_store_layout(store)
     if radix_layout is not None:
         # The hierarchical destination's TensorMap: its innermost column run
@@ -2546,9 +2568,13 @@ def _tcgen05_mma_output_tma_store_provable(
     output_column_major = (
         codegen_candidate is not None and codegen_candidate.output_column_major
     )
+    transposed = codegen_candidate is not None and codegen_candidate.operands.swapped
     return all(
         _tcgen05_tma_destination_is_legal(
-            env, store, output_column_major=output_column_major
+            env,
+            store,
+            output_column_major=output_column_major,
+            transposed=transposed,
         )
         for store in stores
     )
@@ -2572,6 +2598,11 @@ def host_function_matmul_output_matches_extents(
                 candidate = analyze_cute_mma_node(node, device_ir=device_ir)
                 if candidate is None:
                     continue
+                if candidate.operands.swapped:
+                    # the one-CTA N-edge tiles are unmeasured on a swapped
+                    # GEMM's transposed destination view (its N edge is the
+                    # tokens' edge, the destination's rows)
+                    return False
                 stores = _trace_mma_to_stores(node, device_ir.graphs)
                 if stores is None:
                     return False
@@ -4868,6 +4899,13 @@ def _has_mma_operands(
 class _MmaOperandAnalysis:
     lhs: _MmaOperandInfo
     rhs: _MmaOperandInfo
+    # The MMA computes the program's product transposed, C^T = B^T A^T
+    # (``swapped_view``, ``CuteTcgen05Config.swap_ab``): ``lhs`` is the
+    # program's B read transposed (``w[tile_n, tile_k]``: the weights' rows
+    # on the MMA's M side), ``rhs`` its A read transposed (the tokens on the
+    # MMA's N side), and the MMA's output tile is the program's transposed
+    # (``grid_block_ids``).
+    swapped: bool = False
 
     @property
     def lhs_tma_major_supported(self) -> bool:
@@ -4941,6 +4979,36 @@ class _MmaOperandAnalysis:
         if self.leading_passthrough_block_id is None:
             return matrix_block_ids
         return (self.leading_passthrough_block_id, *matrix_block_ids)
+
+    @property
+    def grid_block_ids(self) -> tuple[int, ...]:
+        """The program's output block ids (its root grid's order): the MMA's
+        output ids, transposed back for a swapped product."""
+        ids = self.output_block_ids
+        if not self.swapped:
+            return ids
+        return (*ids[:-2], ids[-1], ids[-2])
+
+    def swapped_view(self) -> _MmaOperandAnalysis:
+        """The same product computed transposed: C^T = B^T A^T."""
+        return _MmaOperandAnalysis(
+            lhs=_transposed_operand(self.rhs),
+            rhs=_transposed_operand(self.lhs),
+            swapped=not self.swapped,
+        )
+
+
+def _transposed_operand(info: _MmaOperandInfo) -> _MmaOperandInfo:
+    """A rank-2 MMA operand read transposed: its logical axes swapped."""
+    order = (1, 0) if info.source_to_logical_order is None else None
+    return replace(
+        info,
+        logical_fake=(
+            info.source_fake if order is None else info.source_fake.permute(order)
+        ),
+        block_ids=tuple(reversed(info.block_ids)),
+        source_to_logical_order=order,
+    )
 
 
 @dataclass(frozen=True)
@@ -6879,7 +6947,7 @@ def analyze_cute_mma_node(
                     _member_chains_store_plainly(
                         member_chains,
                         member_graphs,
-                        output_block_ids=operands.output_block_ids,
+                        output_block_ids=operands.grid_block_ids,
                     )
                     and _member_chains_have_tensor_maps(member_chains, member_graphs)
                     and all(
@@ -7014,7 +7082,7 @@ def analyze_cute_mma_node(
         cast("torch.dtype | None", target.out_dtype),
     ):
         return None
-    return _CuteMmaNode(
+    candidate = _CuteMmaNode(
         lhs=target.lhs,
         rhs=target.rhs,
         acc=target.acc,
@@ -7045,6 +7113,159 @@ def analyze_cute_mma_node(
         requires_accumulator_seed=target.requires_accumulator_seed,
         member_chains=member_chains,
         member_major_admissible=member_major_admissible,
+    )
+    swap_ab_nodes = CompileEnvironment.current().config_spec.tcgen05.swap_ab_nodes
+    if node.name in swap_ab_nodes and _tcgen05_swap_ab_admissible(
+        candidate,
+        node,
+        list(device_ir.graphs) if device_ir is not None else list(graphs or ()),
+    ):
+        return _tcgen05_swapped_candidate(candidate)
+    return candidate
+
+
+# The rows of A a plain GEMM runs swapped on (``tcgen05_swap_ab_preferred``):
+# at most 48, under the 64 rows of the plain orientation's narrowest MMA
+# tile, which more rows fill: the best searched config of each orientation
+# (GB300, bf16, cold) ran 1.26-1.27x faster swapped at 48 x 1024 x 1024 and
+# 48 x 14336 x 4096, and 1-9% slower at 64 rows. At least the 8 columns the
+# MMA's narrowest N tile holds: fewer would pad the tokens' tile past their
+# extent, which the swapped view's N does not do (one row keeps the plain
+# orientation's zero-filled 64-row tile, ``BlockSizeSpec.pads_unit_extent``).
+TCGEN05_SWAP_AB_MAX_M = 48
+# A swapped members loop runs member-major one-CTA whole tiles, so it only
+# swaps token counts that fit one whole MMA N tile (8, 16, or 32 rows; one
+# pass over the weights). Multi-pass or partial-token counts lose on wide
+# weights (GB300 cold, G=2, N=14336, K=4096: 24 rows -> bn=8, 3 passes,
+# 45.2 us vs plain 44.5; 48 rows -> bn=16, 3 passes, 45.8 vs 45.3; 20 rows
+# has no whole-tile seed), whereas 16 and 32 rows run 36.5 and 37.1 us vs
+# plain 45.0 and 45.1 us.
+TCGEN05_SWAP_AB_MEMBERS_MS: frozenset[int] = frozenset({8, 16, 32})
+TCGEN05_SWAP_AB_MIN_M = 8
+# The fewest columns of B it takes: one MMA M tile of the weights.
+TCGEN05_SWAP_AB_MIN_N = 128
+
+
+def _tcgen05_swap_ab_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped, C^T = B^T A^T: a plain
+    rank-2 16-bit GEMM, or a shared-A members loop that may run member-major
+    tiles (disjoint fresh unread outputs, MN grid; each member's weights
+    then land on the MMA's M side over the shared tokens on B), with no
+    batch or operand cast, whose output tiles are stored as is, through at
+    most a dtype conversion, into row-major destinations of exactly (M, N),
+    and whose swapped operands are both K-major: B's columns read along K as
+    the MMA's A (``w[tile_n, tile_k].T`` over a row-major [N, K] weight) and
+    A's rows read along K as its B. The swapped epilogue stores the
+    accumulator, the program's tile transposed, through each destination's
+    transposed view."""
+    operands = candidate.operands
+    if (
+        operands.swapped
+        or operands.has_leading_passthrough
+        or operands.lhs.logical_fake.ndim != 2
+        or operands.rhs.logical_fake.ndim != 2
+        or operands.lhs.cast_dtype is not None
+        or operands.rhs.cast_dtype is not None
+        or operands.lhs.mma_dtype not in (torch.float16, torch.bfloat16)
+        or candidate.output_store_analysis is None
+        or candidate.requires_fragment_epilogue
+        or candidate.output_column_major
+        or not candidate.with_acc
+        # (a seeded accumulator would stay in the program's frame)
+        or candidate.requires_accumulator_seed
+    ):
+        return False
+    if candidate.member_chains and (
+        _member_shared_operand(candidate.member_chains) != 1
+        or not candidate.member_major_admissible
+    ):
+        return False
+    swapped = operands.swapped_view()
+    if swapped.lhs.matrix_major != "row" or swapped.rhs.matrix_major != "col":
+        return False
+    # An 8-column K-major B stage needs block_k * itemsize >= 64 (``cute_mma``:
+    # "tcgen05 K-major B TMA with block_n=8 needs block_k * itemsize >= 64"):
+    # keep the plain orientation when K is pinned below that depth and the
+    # swapped loop may take an 8-column tile (M < 16, or a members loop whose
+    # seed narrowing can shrink bn to 8).
+    if isinstance(operands.lhs.matrix_rows, int) and (
+        operands.lhs.matrix_rows < 16 or bool(candidate.member_chains)
+    ):
+        from .tcgen05.search_plan import _k_block_reaches
+
+        lhs_val = candidate.lhs.meta.get("val")
+        min_k = TCGEN05_SMALL_N_MIN_K_BYTES // operands.lhs.mma_dtype.itemsize
+        if not isinstance(lhs_val, torch.Tensor) or not _k_block_reaches(
+            CompileEnvironment.current(), lhs_val.shape[-1], min_k
+        ):
+            return False
+    chains = candidate.member_chains or (node,)
+    graph_list = list(graphs)
+    if not graph_list or not _member_chains_store_plainly(chains, graph_list):
+        return False
+    # every destination is row-major and of exactly the GEMM's (M, N): its
+    # transposed view is the TensorMap's whole tensor
+    extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
+    for chain in chains:
+        stores = _trace_mma_to_stores(chain, graph_list)
+        assert stores is not None
+        destination = stores[0].args[0]
+        output = destination.meta.get("val") if isinstance(destination, Node) else None
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.ndim != 2
+            or tuple(output.shape) != extents
+            or _tcgen05_tma_matrix_major(output) != "row"
+        ):
+            return False
+    return True
+
+
+def _tcgen05_swapped_candidate(candidate: _CuteMmaNode) -> _CuteMmaNode:
+    """``candidate`` computed swapped (``_MmaOperandAnalysis.swapped_view``):
+    its accumulator is the program's output tile transposed, so the
+    epilogue stores it column-major in the MMA's frame."""
+    store_analysis = candidate.output_store_analysis
+    assert store_analysis is not None
+    return replace(
+        candidate,
+        operands=candidate.operands.swapped_view(),
+        output_column_major=not candidate.output_column_major,
+        output_store_analysis=replace(
+            store_analysis,
+            output_column_major=not store_analysis.output_column_major,
+        ),
+    )
+
+
+def tcgen05_swap_ab_preferred(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether the kernel's one plain GEMM or shared-A members loop runs
+    swapped (``CuteTcgen05Config.swap_ab``): ``TCGEN05_SWAP_AB_MIN_M`` to
+    ``TCGEN05_SWAP_AB_MAX_M`` rows of A (or a single-tile count in
+    ``TCGEN05_SWAP_AB_MEMBERS_MS`` for a members loop), known at bind, over
+    at least ``TCGEN05_SWAP_AB_MIN_N`` columns of B
+    (``_tcgen05_swap_ab_admissible``), unless the register-MMA family takes
+    the plain GEMM (the caller's check). The MMA's M side, 64 rows or more,
+    then holds the weights' columns instead of a few tokens zero-filled to a
+    whole tile: bf16 16 x 4096 x 4096 (GB300, cold, the best of each
+    orientation's seeds) ran 7.1 us swapped, 9.8 us plain and 10.9 us in
+    cuBLAS."""
+    m = candidate.operands.lhs.matrix_rows
+    n = candidate.operands.rhs.matrix_cols
+    m_ok = (
+        isinstance(m, int)
+        and TCGEN05_SWAP_AB_MIN_M <= m <= TCGEN05_SWAP_AB_MAX_M
+        and (not candidate.member_chains or m in TCGEN05_SWAP_AB_MEMBERS_MS)
+    )
+    return (
+        m_ok
+        and isinstance(n, int)
+        and n >= TCGEN05_SWAP_AB_MIN_N
+        and _tcgen05_swap_ab_admissible(candidate, node, graphs)
     )
 
 
@@ -9256,7 +9477,7 @@ def prepare_cute_collective_lane_loop_suppression(
             if candidate.requires_accumulator_seed:
                 continue
             analysis = candidate.operands
-            if tuple(grid_state.block_ids) != analysis.output_block_ids:
+            if tuple(grid_state.block_ids) != analysis.grid_block_ids:
                 continue
             leading_block_id = analysis.leading_passthrough_block_id
             if leading_block_id is not None and (
@@ -15132,15 +15353,17 @@ def _tcgen05_member_group_refusal(
             not state.member_major_tiles(fn.config)
             or state.matmul_block_ids is None
             or len(root_block_ids) != 1
-            or tuple(root_block_ids[0]) != tuple(state.matmul_block_ids[:2])
+            or tuple(candidate.operands.output_block_ids)
+            != tuple(state.matmul_block_ids[:2])
+            or tuple(root_block_ids[0]) != candidate.operands.grid_block_ids
         ):
             # The backend gives a launch the member axis
             # (``CuteBackend.leading_virtual_pid_axis``) where the search
-            # shaped the loop and its grid walks the MMA's (m, n): a loop
-            # written ``hl.tile([n, m])`` keeps its lowering.
+            # shaped the loop and its grid walks the MMA's expected grid order
+            # (``grid_block_ids``: (m, n), or (n, m) for a swapped loop).
             return Declined(
                 "member-major tiles run on a searched members loop whose grid "
-                "walks the MMA's (m, n)"
+                "matches the MMA's grid order"
             )
     if not member_major and count * bn > TCGEN05_TWO_CTA_BLOCK_N:
         return Declined(
@@ -15180,10 +15403,10 @@ def _tcgen05_member_group_refusal(
             return Declined("a members loop requires a floating-point output dtype")
         subscripts = stores[0].args[1] if len(stores[0].args) >= 2 else None
         if (
-            out_fake.ndim != len(candidate.operands.output_block_ids)
+            out_fake.ndim != len(candidate.operands.grid_block_ids)
             or not isinstance(subscripts, (list, tuple))
             or exact_tile_block_ids(CompileEnvironment.current(), subscripts)
-            != candidate.operands.output_block_ids
+            != candidate.operands.grid_block_ids
         ):
             return Declined(
                 "member store must index the exact zero-offset output tile axes"
@@ -15950,7 +16173,7 @@ def plan_tcgen05_pipeline(
     grid_state = cg.current_grid_state
     if analysis is not None:
         if grid_state is not None and (
-            tuple(grid_state.block_ids) == analysis.output_block_ids
+            tuple(grid_state.block_ids) == analysis.grid_block_ids
             or (
                 simt_mma_requested(df.config)
                 and input_dtype == torch.float32
@@ -17575,7 +17798,10 @@ def plan_tcgen05_pipeline(
         or tcgen05_traced_output_stores is None
         or all(
             _tcgen05_tma_destination_is_legal(
-                env, store, output_column_major=output_column_major
+                env,
+                store,
+                output_column_major=output_column_major,
+                transposed=analysis is not None and analysis.swapped,
             )
             for store in tcgen05_traced_output_stores
         )
@@ -28286,6 +28512,7 @@ def _emit_mma_pipeline(
                 member_count=plan.tcgen05_member_count,
                 member_bn=plan.tcgen05_source_bn,
                 member_halves=plan.tcgen05_is_two_cta and not plan.tcgen05_member_major,
+                transposed_output=plan.analysis is not None and plan.analysis.swapped,
                 member_major=plan.tcgen05_member_major,
                 member_index_var=(
                     _tcgen05_member_select(df, plan)

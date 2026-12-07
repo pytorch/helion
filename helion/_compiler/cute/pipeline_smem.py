@@ -363,7 +363,11 @@ def analyze_pipeline_smem_facts(
         # or the column-major one when its rows hold the contiguous run.
         output_major = "col" if radix_layout.column_major else "row"
     elif isinstance(output, torch.Tensor):
-        output_major = _tcgen05_tma_matrix_major(output)
+        # (a swapped GEMM stages its tile through the destination's
+        # transposed view, ``CuteTcgen05StoreValue.transposed_output``)
+        output_major = _tcgen05_tma_matrix_major(
+            output.mT if candidate.operands.swapped else output
+        )
     else:
         output_major = None
     if (

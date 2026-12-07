@@ -307,7 +307,7 @@ def test_small_launches_seed_narrow_member_tiles() -> None:
     with gb300_target(), forbid_cuda_work():
         for (m, n), expected, member_major_too in (
             ((64, 1024), [([64, 32, 64], 1)], True),
-            ((16, 14336), [([256, 128, 64], 2)], False),
+            ((56, 14336), [([256, 128, 64], 2)], False),
             ((256, 1024), [([256, 64, 64], 2), ([128, 32, 64], 1)], True),
         ):
             bound = members2._bind_isolated(_args(2, m=m, n=n, k=1024))

@@ -403,6 +403,11 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # (``if <member_index_var> == member_index``).
     member_major: bool = False
     member_index_var: str | None = None
+    # The accumulator is the program's output tile transposed (a swapped
+    # GEMM, ``cute_mma._MmaOperandAnalysis.swapped``): the epilogue stores
+    # it through the destination's transposed view, whose (rows, columns)
+    # are the MMA's (M, N), the program's (N, M).
+    transposed_output: bool = False
 
     @property
     def source_tile_n(self) -> int:

@@ -145,6 +145,15 @@ class CuteTcgen05Config:
         # tile caps stay the stacked form's, which bound a member-major
         # tile's (one member's B stage and epilogue tile are narrower).
         self.member_major_offered: bool = False
+        # The kernel's one plain GEMM (or the chains of its one members loop)
+        # runs swapped, C^T = B^T A^T: its few rows of A on the MMA's N side
+        # and B's columns on its M side (``cute_mma.tcgen05_swap_ab_preferred``,
+        # decided at bind from the static M). The analysis then hands every
+        # caller the swapped view of those nodes, named here
+        # (``_MmaOperandAnalysis.swapped_view``), and this spec's matmul facts
+        # (block ids, extents) are that view's.
+        self.swap_ab_nodes: frozenset[str] = frozenset()
+
         # Separate device launches may own independent native contractions.
         # They share pipeline knobs, but never a single matrix-axis projection.
         self.materialized_matmul_block_ids: tuple[tuple[int, int, int], ...] = ()
@@ -548,6 +557,12 @@ class CuteTcgen05Config:
             " (the thread-local epilogue planner declined this kernel: "
             f"{self.epilogue_decline})"
         )
+
+    @property
+    def swap_ab(self) -> bool:
+        """Whether the kernel's one plain GEMM or members loop runs swapped
+        (``swap_ab_nodes``)."""
+        return bool(self.swap_ab_nodes)
 
     def member_major_tiles(self, config: Mapping[str, object]) -> bool:
         """Whether ``config`` runs this members loop on member-major tiles:

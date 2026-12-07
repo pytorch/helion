@@ -588,6 +588,7 @@ def _check_tcgen05_tma_store_destination(
     output_column_major: bool,
     radix_store: bool = False,
     worklist_rows: bool = False,
+    transposed_view: bool = False,
 ) -> None:
     """Refuse a TMA store whose destination is known to break TensorMap rules.
 
@@ -598,7 +599,10 @@ def _check_tcgen05_tma_store_destination(
     bound base residue (its address modulo 32) is not a 16-byte multiple, or
     a plain MN destination whose contiguous axis is not the one the staged
     D layout assumes would be stored silently wrong, so fail loudly instead.
-    Unknown (symbolic) facts are not judged here.
+    Unknown (symbolic) facts are not judged here. A swapped GEMM's store
+    (``transposed_view``) addresses the destination's transposed view: its
+    staged layout is judged on that view, its strides and base on the
+    destination.
 
     ``worklist_rows``: the destination of a device worklist, which its
     descriptors address by rows of contiguous columns in either orientation:
@@ -624,7 +628,10 @@ def _check_tcgen05_tma_store_destination(
     # [M, N] view, whatever the tensor's own orientation.
     if not transposed_store and not radix_store and tensor.ndim in (2, 3):
         expected_major = "col" if output_column_major else "row"
-        if _tcgen05_tma_matrix_major(tensor) != expected_major:
+        if (
+            _tcgen05_tma_matrix_major(tensor.mT if transposed_view else tensor)
+            != expected_major
+        ):
             problems.append(
                 f"{'N' if expected_major == 'row' else 'M'}-contiguous storage expected"
             )
@@ -857,6 +864,14 @@ def _codegen_cute_store_tcgen05_tile(
             expected_block_ids = tcgen05_value.output_block_ids
     else:
         expected_block_ids = tcgen05_value.output_block_ids
+    if tcgen05_value.transposed_output:
+        # a swapped GEMM's MMA tile is the program's transposed: the store's
+        # subscripts (``y[tile_m, tile_n]``) name the MMA's (N, M)
+        expected_block_ids = (
+            *expected_block_ids[:-2],
+            expected_block_ids[-1],
+            expected_block_ids[-2],
+        )
     if (
         fragment_epilogue is not None
         and fragment_epilogue.store_node is store_node
@@ -1056,6 +1071,19 @@ def _codegen_cute_store_tcgen05_tile(
 
     backend = env.backend
     tensor_name = df.tensor_arg(tensor).name
+    # The device-side stores address the destination in the MMA's frame: a
+    # swapped GEMM's through its transposed view,
+    #     cute.local_tile(cute.make_tensor(y.iterator,
+    #         cute.select(y.layout, mode=[1, 0])), (128, 16), (n_tile, m_tile))
+    # where tiling ``y`` itself by the MMA's 128 x 16 tile would read its 16
+    # token rows as 128 weight rows. The kernel argument keeps its name for
+    # the host plumbing (placeholders, the D TensorMap's plan).
+    device_tensor_name = (
+        f"cute.make_tensor({tensor_name}.iterator, "
+        f"cute.select({tensor_name}.layout, mode=[1, 0]))"
+        if tcgen05_value.transposed_output
+        else tensor_name
+    )
     target_dtype = backend.dtype_str(tensor.dtype)
     # Every store of the accumulator walks the matmul plan's subtiles
     # (`epi_elem_dtype`, the widest output store's; the tile expression is
@@ -1173,7 +1201,7 @@ def _codegen_cute_store_tcgen05_tile(
     # as well (the flat edge store's predicate admitted columns 80-95 of
     # each 96-wide matrix written over N = 80).
     gemm_extents = (
-        _destination_gemm_extents(env, tensor, tcgen05_value.output_block_ids)
+        _destination_gemm_extents(env, tensor, expected_block_ids)
         if radix_layout is None
         and row_union is None
         and not segment_store
@@ -1184,6 +1212,10 @@ def _codegen_cute_store_tcgen05_tile(
     )
     if gemm_extents is not None:
         m_size, n_size = (str(extent) for extent in gemm_extents)
+    if tcgen05_value.transposed_output:
+        # the MMA frame's (M, N) is the destination's (N, M)
+        m_index, n_index = n_index, m_index
+        m_size, n_size = n_size, m_size
     segment_store_local_m = tcgen05_value.segment_store_m_offset
     segment_store_base_m = (
         f"cutlass.Int32({tcgen05_value.segment_store_start}) + {segment_store_local_m}"
@@ -3833,6 +3865,7 @@ def _codegen_cute_store_tcgen05_tile(
                 and segment_grouped.device_split_sizes
                 and radix_layout is None
             ),
+            transposed_view=tcgen05_value.transposed_output,
         )
         df.placeholder_args.add(tensor_name)
         df.wrapper_only_params.extend(
@@ -3916,6 +3949,8 @@ def _codegen_cute_store_tcgen05_tile(
             d_tma_plan["d_extents"] = list(gemm_extents)
         if tcgen05_value.output_column_major:
             d_tma_plan["d_column_major"] = True
+        if tcgen05_value.transposed_output:
+            d_tma_plan["d_transposed"] = True
         if radix_layout is not None:
             d_tma_plan["d_hier_layout"] = list(radix_layout.cute_layout_args())
             # The wrapper's TensorMap is this layout whatever tensor a launch
@@ -4343,6 +4378,8 @@ def _codegen_cute_store_tcgen05_tile(
         if gemm_extents is not None
         else tensor.shape[-2:]
     )
+    if tcgen05_value.transposed_output:
+        static_m_size, static_n_size = static_n_size, static_m_size
     simt_edge_only = simt_edge_only or (
         isinstance(static_m_size, int)
         and isinstance(static_n_size, int)
@@ -4408,7 +4445,7 @@ def _codegen_cute_store_tcgen05_tile(
         ):
             simt_static_strides = strides
     simt_static_store_setup, simt_tile_store_setup = store_common_setup(
-        tensor_name,
+        device_tensor_name,
         include_full_tile=not simt_edge_only and not direct_full_tile_store,
         static_strides=simt_static_strides,
     )
@@ -5353,7 +5390,7 @@ def _codegen_cute_store_tcgen05_tile(
                 *simt_static_store_setup,
                 _cute_leading_passthrough_view_2d(
                     compact_gmem_2d,
-                    tensor_name,
+                    device_tensor_name,
                     leading_index,
                 ),
                 (

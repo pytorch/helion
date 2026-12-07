@@ -151,7 +151,7 @@ def _inputs(m: int, n: int, k: int, members: int, *, kn: bool = False):
         (512, 512, 128, 128, 1),
         (500, 488, 256, 128, 2),  # output edges on the pair
         (64, 1024, 64, 32, 1),  # a decode's seed: whole 64-row one-CTA tiles
-        (16, 512, 256, 128, 2),  # a decode's pair seed: one CTA has no rows
+        (56, 512, 256, 128, 2),  # a decode's pair seed: one CTA has no rows
     ],
 )
 def test_stacked_members_match_their_gemms(m, n, bm, bn, cluster_m):

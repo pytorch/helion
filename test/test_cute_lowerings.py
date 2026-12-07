@@ -1850,6 +1850,7 @@ class TestCuteLowerings(unittest.TestCase):
                     requires_scalar_fallback=False,
                     operands=SimpleNamespace(
                         output_block_ids=(0, 1),
+                        grid_block_ids=(0, 1),
                         k_block_id=2,
                     ),
                 ),

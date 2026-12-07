@@ -1499,8 +1499,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             second_coord = f"(({pid}) % ({num_pid_in_group})) // ({group_size})"
             return first_coord, second_coord
 
-        # M and N are the trailing two PID axes (mirrors
-        # ``_specialized_mma_root_mn_block_ids``). The consumers' decode works
+        # M and N are the trailing two PID axes, the program's output axes
+        # (a swapped GEMM's PID order is the MMA's (N, M); the decode below
+        # works in PID order either way). The consumers' decode works
         # on PID order: ``L2GroupingProgramIDs.codegen`` groups the two
         # fastest axes, pid_0 and pid_1, and decomposes a slower one in order
         # (as the plain decomposition does). On a batched grid, PID order

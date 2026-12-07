@@ -681,7 +681,7 @@ def _detect_mma_loop(
             if (
                 candidate is not None
                 and not candidate.requires_scalar_fallback
-                and candidate.operands.output_block_ids == root_grid_block_ids
+                and candidate.operands.grid_block_ids == root_grid_block_ids
                 and candidate.operands.k_block_id in block_ids
                 and (candidate.with_acc or candidate.is_dot)
             ):
@@ -5012,10 +5012,16 @@ class CuteBackend(Backend):
             not state.member_major_tiles(device_function.config)
             or state.member_count <= 1
             or state.matmul_block_ids is None
-            or tuple(block_ids) != state.matmul_block_ids[:2]
             or device_function.config.get("pid_type")
             not in ("persistent_blocked", "persistent_interleaved")
         ):
+            return None
+        expected_grid = (
+            (state.matmul_block_ids[1], state.matmul_block_ids[0])
+            if state.swap_ab
+            else state.matmul_block_ids[:2]
+        )
+        if tuple(block_ids) != expected_grid:
             return None
         sizes = [
             env.block_sizes[block_id].from_config(device_function.config)
