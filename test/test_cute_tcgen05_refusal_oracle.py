@@ -659,7 +659,7 @@ LIVE: list[tuple[str, Callable[[], Any], dict[str, Any], type[Exception], str]] 
         ),
         clc_pair(),
         InvalidConfig,
-        "sched_stage_count=2 requires omitted shared-loop full role-local scheduler",
+        "sched_stage_count > 1 requires omitted shared-loop full role-local scheduler",
     ),
 ]
 

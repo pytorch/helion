@@ -31,8 +31,10 @@ import functools
 import re
 from typing import TYPE_CHECKING
 from typing import Iterator
+from typing import cast
 
 from ... import exc
+from . import mpp_lines
 from ._constants import SIMD_WIDTH
 from .coop_layout import DestinationOp
 from .coop_layout import same_destination_layout
@@ -42,6 +44,7 @@ from .fragment_lines import emit_line_loop
 from .fragment_lines import emit_line_reduce
 from .fragment_mma import BF16_BITS
 from .fragment_mma import EarlyLoad
+from .fragment_mma import SharePipe
 from .fragment_mma import emit_fragment_acc
 from .fragment_mma import emit_fragment_hoist
 from .fragment_mma import emit_fragment_run
@@ -58,9 +61,12 @@ from .lane_fold import BF16_CAST
 from .lane_fold import INSIDE_LOAD
 from .lane_fold import LANE_PUT
 from .lane_fold import MASKED_LOAD
+from .lane_fold import is_lane_loop
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .lane_vectors import VECTOR_ALIGNED
+from .lane_vectors import VECTOR_LOADS
 from .mpp_matmul import ACC_SEED
 from .mpp_matmul import FRAG_HOIST_LOOP
 from .mpp_matmul import FRAG_RUN
@@ -68,6 +74,7 @@ from .mpp_matmul import HOLD_LOOP
 from .mpp_matmul import LINE_ACC
 from .mpp_matmul import LINE_RED
 from .mpp_matmul import LINES
+from .mpp_matmul import NIBBLE_FORMATS
 from .mpp_matmul import REG_RUN
 from .mpp_registers import emit_register_combine
 from .mpp_registers import emit_register_run
@@ -77,6 +84,7 @@ from .mpp_registers import register_split_runs
 from .msl_expr import DEVICE_BARRIER
 from .msl_expr import GLOBAL_SCOPE
 from .msl_expr import TEMPLATE_CALLS
+from .msl_phases import PHASE_NAMESPACE
 from .msl_reduction import REDUCTION_NAMESPACE
 from .operand_elements import SIMDGROUP
 from .operand_elements import split_range
@@ -86,6 +94,8 @@ if TYPE_CHECKING:
 
     from .affine_fold import Fact
     from .coop_layout import Atom
+    from .coop_layout import RowElements
+    from .coop_layout import RowLayout
     from .mpp_registers import CoopLanes
     from .operand_elements import ElementBody
 
@@ -118,6 +128,12 @@ class EmitState:
     #: The folds' roots (``mpp_matmul._plan_fold``): their update loops read
     #: the product's tensor, of the same group, at the same index.
     coop_fold: set[str] = dataclasses.field(default_factory=set)
+    #: The roots whose elements hold another type's bits, to that type and
+    #: the tensor's own: a float32 fold of an int8 product, in an int32
+    #: tensor of the product's op (``mpp_matmul.MppGroup.bits_of``).  Their
+    #: element loops read each element as that type and write it back as its
+    #: bits.
+    coop_bits: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
     #: Each MPP root's op M and N, which bound its elements per thread.
     coop_dims: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     #: Each fragment group's accumulator root to its fragment grid ``(rows,
@@ -136,19 +152,30 @@ class EmitState:
     #: fragment (``fragment_mma``'s ``by_fragment``).
     by_fragment: set[str] = dataclasses.field(default_factory=set)
     #: Each fragment run's K offset, the loads its K loop issues a tile
-    #: early, to the registers holding them, and the elements built to find
-    #: them (``fragment_mma``'s ``prefetch_loads``), by the run's loop.
+    #: early, to the registers holding them, the elements built to find
+    #: them and the sides whose loads those are (``fragment_mma``'s
+    #: ``prefetch_loads``), by the run's loop.
     prefetch: dict[
         ast.For,
         tuple[
             str,
             dict[EarlyLoad, str],
             dict[tuple[int, int, int], ElementBody],
+            frozenset[int],
         ],
     ] = dataclasses.field(default_factory=dict)
     #: How many prefetch registers the kernel has named, which keeps their
     #: names unique.
     early_count: int = 0
+    #: A fragment run's view sides read a tile early four elements at a
+    #: time: each ``(side, step, first element)`` to the register holding
+    #: them (``fragment_mma.prefetch_loads``), by the run's loop.
+    vector_early: dict[ast.For, dict[tuple[int, int, int], str]] = dataclasses.field(
+        default_factory=dict
+    )
+    #: A fragment run's shared side built a tile ahead
+    #: (``fragment_mma.prefetch_loads``), by the run's loop.
+    share_pipes: dict[ast.For, SharePipe] = dataclasses.field(default_factory=dict)
     #: The SIMD groups that split each fragment or register run's K loop
     #: (``fragment_mma``, ``mpp_registers``),
     #: the offsets of the split loops being emitted, and the float slots
@@ -160,6 +187,9 @@ class EmitState:
     #: type it converts the value to first, if any.
     put: str = "*_it"
     put_type: str | None = None
+    #: The value and storage types of the element it writes as bits, if it
+    #: does (``coop_bits``).
+    put_bits: tuple[str, str] | None = None
     #: Each grid run's group to its tile's type, rows and K positions
     #: (``mpp_registers._emit_grid``).
     grid_runs: dict[int, tuple[str, int, int]] = dataclasses.field(default_factory=dict)
@@ -172,6 +202,10 @@ class EmitState:
     #: Each accumulator root of a grid run (``mpp_registers._grid_run``) to
     #: the names of its SIMD group's sub-tile's first row and column.
     coop_grid: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
+    #: Each fresh accumulator (``mpp_matmul._acc_expr``'s ``fresh``) of an op
+    #: in multiply mode, which its run writes, to the fill its elements take
+    #: where the run's views are empty (:func:`_emit_coop_run`).
+    coop_fresh: dict[str, str] = dataclasses.field(default_factory=dict)
     #: Whether the kernel runs on the GPU here, which the register operands'
     #: layouts are then probed on (``coop_layout``).
     on_gpu: bool = False
@@ -207,6 +241,30 @@ class EmitState:
     #: row slots, and a line reduction's partial and combine, which its
     #: ``_helion_mpp_line_acc`` folds an element into.
     lines: dict[str, int] = dataclasses.field(default_factory=dict)
+    #: An MPP plan's line layouts (``mpp_lines``): each M block's rows, and
+    #: each group's elements by row slot with its block, by gid.
+    mpp_lines: dict[int, RowLayout] = dataclasses.field(default_factory=dict)
+    mpp_rows: dict[int, tuple[int, RowElements]] = dataclasses.field(
+        default_factory=dict
+    )
+    #: Whether max and min lines fold with MSL's ``max`` and ``min``, with
+    #: no NaN tests (the lanes keeping their tie-break): a kernel compiled under
+    #: its ``fast_math`` setting (``_constants.FAST_MATH_GLOBAL``).
+    fast_folds: bool = False
+    #: The float slots the MPP line reductions' exchanges take so far
+    #: (``mpp_lines.LINE_EXCHANGE``).
+    line_exchange: int = 0
+    #: The threadgroup tiles a thread may have written since the last
+    #: barrier every thread passed on its way here, or None when that is
+    #: unknown (in and after a loop, after an ``if``).  An MPP op none of
+    #: whose staged tiles is among them needs no barrier before its run
+    #: (:func:`_emit_coop_run`): the last barrier made every write of them
+    #: visible.
+    tg_written: set[str] | None = dataclasses.field(default_factory=set)
+    #: The threadgroup tiles staging writes store four elements at a time
+    #: (:func:`_stage_runs`), which their declarations align to 16 bytes.
+    vector_tiles: set[str] = dataclasses.field(default_factory=set)
+
     #: Each register array's (a line's, a held value's) Metal element type,
     #: from its FX node's dtype (``fragment_lines.codegen_slot``); a line's
     #: copy takes its source's when declared.
@@ -231,6 +289,20 @@ class EmitState:
     #: Each pipelined tile (``fragment_mma.pipeline_tile_copies``) of the K
     #: loop being emitted, to the registers its copy writes it from.
     tile_regs: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    #: How many K loops have pipelined each tile's copies so far
+    #: (``fragment_mma.pipeline_tile_copies``): sibling loops that share a
+    #: tile (``fragment_mma.tile_buffer``) name their registers apart.
+    tile_pipes: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def barrier(self, parts: list[str], pad: str) -> None:
+        """Emit a threadgroup barrier at this point of the body."""
+        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        self.tg_written = set()
+
+    def wrote(self, tile: str) -> None:
+        """Record a write to the threadgroup tile ``tile``."""
+        if self.tg_written is not None:
+            self.tg_written.add(tile)
 
     def is_declared(self, name: str) -> bool:
         return name in self.declared or any(name in s for s in self._enclosing)
@@ -304,6 +376,119 @@ def _emit_tl_store(
         parts.append(f"{pad}{access} = {val_expr};")
 
 
+#: A staging write's call (``mpp_matmul.STAGE``).
+_STAGE_CALL = "_helion_mpp_stage"
+#: The tile element types a run of staging writes stores as one vector.
+_STAGE_VECTOR_TYPES = frozenset({"half", "float"})
+
+
+def _stage_runs(stmts: list[ast.stmt]) -> dict[int, list[ast.Call]]:
+    """Runs of four staging writes that store four consecutive elements of
+    one tile as one ``vec<T, 4>``, by their first statement's index: four
+    consecutive statements, each ``_helion_mpp_stage(tile, index, value,
+    pred, pinned)`` with one tile, predicate and pinned axes, a value cast to
+    the tile's ``half`` or ``float`` (``mpp_matmul._stage_writes``), and
+    indices ``base + c + r`` for ``r = 0 .. 3``, where ``c`` is a multiple of
+    four and every other term of ``base`` a product with a multiple of four
+    (the parts of a word, ``factor * k + r``, at a row of a tile of a
+    multiple of four columns): the first element is then 4-aligned in the
+    tile, which its declaration aligns to 16 bytes.  A thread's staging
+    writes of the parts of one value are such runs (an attention K or V tile
+    staged from packed 4-bit words, eight parts a word)."""
+    runs: dict[int, list[ast.Call]] = {}
+    i = 0
+    while i + 4 <= len(stmts):
+        calls = [_stage_call(stmts[i + r]) for r in range(4)]
+        if all(c is not None for c in calls) and _stage_run(
+            cast("list[ast.Call]", calls)
+        ):
+            runs[i] = cast("list[ast.Call]", calls)
+            i += 4
+        else:
+            i += 1
+    return runs
+
+
+def _stage_call(stmt: ast.stmt) -> ast.Call | None:
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and _is_call_to(stmt.value, _STAGE_CALL)
+        and len(stmt.value.args) == 5
+    ):
+        return stmt.value
+    return None
+
+
+def _stage_run(calls: list[ast.Call]) -> bool:
+    """Whether four staging writes form a run (:func:`_stage_runs`)."""
+    first = calls[0]
+    tile = first.args[0]
+    if not isinstance(tile, ast.Name):
+        return False
+    shared = [ast.dump(a) for a in (tile, first.args[3], first.args[4])]
+    types = {_cast_type(c.args[2]) for c in calls}
+    if len(types) != 1 or not types <= _STAGE_VECTOR_TYPES:
+        return False
+    offsets: list[int] = []
+    bases: set[tuple[str, ...]] = set()
+    for c in calls:
+        if [ast.dump(a) for a in (c.args[0], c.args[3], c.args[4])] != shared:
+            return False
+        terms = _sum_terms(c.args[1])
+        if terms is None:
+            return False
+        const = sum(cast("int", t.value) for t in terms if isinstance(t, ast.Constant))
+        rest = [t for t in terms if not isinstance(t, ast.Constant)]
+        if not all(_multiple_of(t, 4) for t in rest):
+            return False
+        offsets.append(const)
+        bases.add(tuple(sorted(ast.dump(t) for t in rest)))
+    return (
+        len(bases) == 1
+        and offsets[0] % 4 == 0
+        and offsets == [offsets[0] + r for r in range(4)]
+    )
+
+
+def _cast_type(value: ast.expr) -> str | None:
+    """``T`` of a value ``static_cast<T>(...)``."""
+    if (
+        isinstance(value, ast.Call)
+        and _is_call_to(value, "static_cast")
+        and len(value.args) == 2
+        and isinstance(value.args[0], ast.Name)
+    ):
+        return value.args[0].id
+    return None
+
+
+def _sum_terms(expr: ast.expr) -> list[ast.expr] | None:
+    """The terms of a sum (through ``+`` only), integer literals among them;
+    None for a sum with a non-integer literal."""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left, right = _sum_terms(expr.left), _sum_terms(expr.right)
+        return None if left is None or right is None else left + right
+    if isinstance(expr, ast.Constant) and type(expr.value) is not int:
+        return None
+    return [expr]
+
+
+def _multiple_of(term: ast.expr, n: int) -> bool:
+    """Whether *term* is evidently a multiple of *n*: a product with a
+    literal multiple of *n*, or such a literal."""
+    if isinstance(term, ast.Constant):
+        return type(term.value) is int and term.value % n == 0
+    return (
+        isinstance(term, ast.BinOp)
+        and isinstance(term.op, ast.Mult)
+        and any(
+            isinstance(x, ast.Constant) and type(x.value) is int and x.value % n == 0
+            for x in (term.left, term.right)
+        )
+    )
+
+
 def _emit_stmts(
     stmts: list[ast.stmt],
     parts: list[str],
@@ -323,7 +508,25 @@ def _emit_stmts(
     pad = " " * indent
     # The fragment runs' tile copies, each group's at its first run.
     copies = tile_copy_groups(stmts) if state.fragments else {}
+    runs = _stage_runs(stmts)
+    in_run: set[int] = {i + r for i in runs for r in range(1, 4)}
     for index, stmt in enumerate(stmts):
+        if index in in_run:
+            continue
+        if index in runs:
+            calls = runs[index]
+            tile, idx, _, pred = (
+                _ast_expr_to_msl(a, subs=subs) for a in calls[0].args[:4]
+            )
+            kind = _cast_type(calls[0].args[2])
+            values = ", ".join(_ast_expr_to_msl(c.args[2], subs=subs) for c in calls)
+            parts.append(
+                f"{pad}if ({pred}) {{ *((threadgroup vec<{kind}, 4>*)&{tile}[{idx}]) "
+                f"= vec<{kind}, 4>({values}); }}"
+            )
+            state.wrote(tile)
+            state.vector_tiles.add(tile)
+            continue
         if index in copies:
             parts.extend(
                 emit_tile_copies(
@@ -375,18 +578,26 @@ def _emit_stmts(
                 assert isinstance(call, ast.Call)
                 array, lane, value = (_ast_expr_to_msl(a, subs=subs) for a in call.args)
                 parts.append(f"{pad}{array}[{lane}] = {value};")
+            elif _is_call_to(call, mpp_lines.LINE_EXCHANGE_CALL):
+                assert isinstance(call, ast.Call)
+                mpp_lines.emit_line_exchange(call, parts, indent, state)
             elif _is_call_to(call, "_helion_mpp_stage"):
                 assert isinstance(call, ast.Call)
                 buf, index, value, pred = (
                     _ast_expr_to_msl(a, subs=subs) for a in call.args[:4]
                 )
                 parts.append(f"{pad}if ({pred}) {{ {buf}[{index}] = {value}; }}")
+                state.wrote(buf)
             elif _is_call_to(call, "_helion_mpp_put"):
                 # An element loop's write of the updated element (mpp_matmul's
                 # _helion_mpp_update).
                 assert isinstance(call, ast.Call)
                 value = _ast_expr_to_msl(call.args[0], subs=subs)
-                if state.put_type == "bfloat":
+                if state.put_bits is not None:
+                    # An element held as its bits (EmitState.coop_bits).
+                    kind, storage = state.put_bits
+                    value = f"as_type<{storage}>(static_cast<{kind}>({value}))"
+                elif state.put_type == "bfloat":
                     # MSL converts float to bfloat only explicitly, and its
                     # cast flushes bfloat subnormals, which the staged
                     # path's rounding keeps (mpp_matmul.ROUND).
@@ -414,8 +625,9 @@ def _emit_stmts(
                     f"{pad}threadgroup_barrier(mem_flags::mem_device | "
                     "mem_flags::mem_threadgroup);"
                 )
+                state.tg_written = set()
             elif _is_call_to(call, "_helion_mpp_barrier"):
-                parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+                state.barrier(parts, pad)
             elif _is_call_to(call, "_helion_mpp_materialize"):
                 assert isinstance(call, ast.Call)
                 _emit_coop_materialize(call, parts, pad, state)
@@ -429,15 +641,19 @@ def _emit_stmts(
         elif isinstance(stmt, ast.If):
             test_msl = _ast_expr_to_msl(stmt.test, subs=subs)
             parts.append(f"{pad}if ({test_msl}) {{")
+            # Each branch starts from the writes before the ``if``.
+            before = None if state.tg_written is None else set(state.tg_written)
             with state.block_scope():
                 _emit_stmts(stmt.body, parts, indent=indent + 4, state=state, subs=subs)
             if stmt.orelse:
                 parts.append(f"{pad}}} else {{")
+                state.tg_written = None if before is None else set(before)
                 with state.block_scope():
                     _emit_stmts(
                         stmt.orelse, parts, indent=indent + 4, state=state, subs=subs
                     )
             parts.append(f"{pad}}}")
+            state.tg_written = None
         elif isinstance(stmt, ast.For):
             _emit_for(stmt, parts, indent=indent, state=state, subs=subs)
         elif isinstance(stmt, ast.AugAssign):
@@ -468,7 +684,9 @@ def _emit_coop_acc(
     name: str, call: ast.Call, parts: list[str], pad: str, state: EmitState
 ) -> None:
     """Declare an MPP group's ``matmul2d`` op and its cooperative accumulator,
-    filled with the seed value (``mpp_matmul``'s ``_helion_mpp_acc``).
+    filled with the seed value (``mpp_matmul``'s ``_helion_mpp_acc``), or,
+    for a fresh accumulator, which its op's run writes, with no fill
+    (:func:`_emit_coop_run` fills it where the run's views are empty).
 
     The op's scope is every SIMD group the launch dispatches, built from the
     launch's own constants; ``check_mpp_launch`` rejects launches that are not
@@ -492,16 +710,26 @@ def _emit_coop_acc(
         state.coop_rounded.add(name)
     state.coop_tile[name] = (block_m, block_n)
     state.coop_dims[name] = (tm, tn)
-    lhs_extents = f"{tm}, {tk}" if lhs_t else f"{tk}, {tm}"
-    rhs_extents = f"{tk}, {tn}" if rhs_t else f"{tn}, {tk}"
     scope = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z) / 32"
     flags = f"{str(bool(lhs_t)).lower()}, {str(bool(rhs_t)).lower()}"
     desc = f"_mpp_desc_{gid}"
-    lhs_space = "threadgroup" if lhs_staged else "device"
-    rhs_space = "threadgroup" if rhs_staged else "device"
-    lhs_dtype, rhs_dtype, acc_dtype = dtypes
-    lhs = f"tensor<{lhs_space} {lhs_dtype}, extents<int32_t, {lhs_extents}>, tensor_inline>"
-    rhs = f"tensor<{rhs_space} {rhs_dtype}, extents<int32_t, {rhs_extents}>, tensor_inline>"
+    # The op's mode (``mpp_matmul._op_mode``), and whether its run writes
+    # this tensor, which then takes no fill.
+    mode = (
+        "multiply"
+        if any(k.arg == "multiply" for k in call.keywords)
+        else "multiply_accumulate"
+    )
+    fresh = any(k.arg == "fresh" for k in call.keywords)
+    assert not fresh or mode == "multiply"
+    dest_op = DestinationOp.of_acc(
+        (tm, tn, tk),
+        dtypes,
+        (bool(lhs_t), bool(rhs_t)),
+        (bool(lhs_staged), bool(rhs_staged)),
+        mode,
+    )
+    lhs, rhs, acc_dtype = dest_op.left, dest_op.right, dest_op.acc
     atom = register_atom(call)
     if atom is not None:
         # An op on register operands (``mpp_registers``): one SIMD group's,
@@ -518,15 +746,13 @@ def _emit_coop_acc(
             ]
         )
     else:
-        state.coop_ops[name] = DestinationOp(
-            tm, tn, tk, bool(lhs_t), bool(rhs_t), lhs, rhs, acc_dtype
-        )
+        state.coop_ops[name] = dest_op
         parts.extend(
             [
                 (
                     f"{pad}constexpr auto {desc} = matmul2d_descriptor({tm}, {tn}, "
                     f"{tk}, {flags}, false, "
-                    "matmul2d_descriptor::mode::multiply_accumulate);"
+                    f"matmul2d_descriptor::mode::{mode});"
                 ),
                 f"{pad}matmul2d<{desc}, execution_simdgroups<{scope}>> _mpp_op_{gid};",
                 (
@@ -535,29 +761,49 @@ def _emit_coop_acc(
                 ),
             ]
         )
+    bits = next(
+        (ast.literal_eval(k.value) for k in call.keywords if k.arg == "bits"), None
+    )
+    if bits is not None:
+        # A float32 carry held in an int32 tensor (``mpp_matmul._plan_fold``):
+        # a fold, seeded by a fill, of an op no SIMD groups split.
+        assert (bits, acc_dtype, seed, state.split) == ("float", "int", None, 1), (
+            bits,
+            acc_dtype,
+            seed,
+            state.split,
+        )
+        state.coop_bits[name] = (bits, acc_dtype)
     if seed is None:
         value = f"{float(fill)!r}f" if acc_dtype == "float" else repr(int(fill))
+        if bits is not None:
+            value = f"as_type<{acc_dtype}>({float(fill)!r}f)"
         if float(fill) and state.split > 1:
             # SIMD groups split its K loop (``mpp_registers.register_split``):
             # the others add their tiles to 0.
             value = f"({SIMDGROUP} == 0 ? {value} : 0.0f)"
-        # Indexed by constants only, as its element loops are
-        # (:func:`_unrolled_elements`): one loop over its iterator keeps the
-        # accumulator out of registers for the whole kernel.
-        parts += [
-            f"{pad}#pragma clang loop unroll(full)",
-            (
-                f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
-                f"{name}[_e] = {value};"
-            ),
-        ]
+        if fresh and atom is None:
+            # The run writes it, or the fill where its views are empty.
+            assert bits is None and not float(fill), (bits, fill)
+            state.coop_fresh[name] = value
+        else:
+            # Indexed by constants only, as its element loops are
+            # (:func:`_unrolled_elements`): one loop over its iterator keeps
+            # the accumulator out of registers for the whole kernel.
+            parts += [
+                f"{pad}#pragma clang loop unroll(full)",
+                (
+                    f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
+                    f"{name}[_e] = {value};"
+                ),
+            ]
     else:
         # The staged seed (``mpp_matmul``'s ``_mpp_coop``): every thread's
         # writes are visible before any element reads them, and every element
         # has read the tile before any thread writes it again, as the next
         # tile of an enclosing loop does.  Elements past a rounded block are
         # never read, so they keep no value.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
         parts.extend(
             _unrolled_elements(
                 name,
@@ -568,7 +814,7 @@ def _emit_coop_acc(
                 clip=True,
             )
         )
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     state.declare(name)
     state.coop[name] = name
     state.coop_group[name] = (gid, dtypes)
@@ -587,18 +833,20 @@ def _emit_coop_materialize(
     cols = ast.literal_eval(call.args[2])
     root = state.coop[coop]
     assert state.coop_tile[root][1] == cols
-    parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+    bits = state.coop_bits.get(root)
+    element = "*_it" if bits is None else f"as_type<{bits[0]}>(*_it)"
+    state.barrier(parts, pad)
     parts.extend(
         _unrolled_elements(
             coop,
             root,
             pad,
             state,
-            lambda ind: [f"{' ' * ind}{buf}[_e_m * {cols} + _e_n] = *_it;"],
+            lambda ind: [f"{' ' * ind}{buf}[_e_m * {cols} + _e_n] = {element};"],
             clip=True,
         )
     )
-    parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+    state.barrier(parts, pad)
 
 
 def _coop_view(
@@ -613,6 +861,7 @@ def _coop_view(
     k_tail: bool = True,
     *,
     views: set[str],
+    whole: tuple[bool, bool] = (False, False),
 ) -> tuple[list[str], list[str], str]:
     """A device view of one tile, from ``tensor, (origin, extent, size,
     stride)`` per dim, and ``(index, size, stride)`` per outer dim, each
@@ -637,6 +886,11 @@ def _coop_view(
     (``mpp_registers.emit_register_run``): ``k_dim``'s origin moves by
     ``k_shift`` and its block is the step's K, and a step past the dim's
     extent isn't live; with no K tail (``k_tail`` false) every step is.
+
+    A ``whole`` dim (``mpp_matmul.whole_dims``) spans its block at every
+    tile, so its extent is the block; with both dims whole the handle's
+    extents are static (``extents<int32_t, ...>``), which MPP's run
+    specializes on (1-3% of the MG1.5 int8 x int4b GEMM, M5 Max).
     """
     ptr = _ast_expr_to_msl(args[0])
     root = args[0]
@@ -659,7 +913,9 @@ def _coop_view(
         if tile_dims[d]:
             origins.append(f"(long)({o})")
             extents.append(
-                f"(int)metal::min((long)({size}) - (long)({o}), (long){blocks[d]})"
+                str(blocks[d])
+                if whole[d]
+                else f"(int)metal::min((long)({size}) - (long)({o}), (long){blocks[d]})"
             )
             continue
         ov, ev = f"{var}_o{d}", f"{var}_e{d}"
@@ -680,16 +936,26 @@ def _coop_view(
         decls.append(f"long {xv} = (long)({idx});")
         live.append(f"0 <= {xv} && {xv} < (long)({size})")
         terms.append(f"{xv} * {stride}")
-    base = _typed(f"{ptr} + ({' + '.join(terms)})", "device", dtype)
+    if dtype in NIBBLE_FORMATS:
+        # Two 4-bit elements to a byte (``mpp_matmul.View.nibbles``): the
+        # origin, an even element offset, halves to the byte it starts at.
+        base = f"(device uchar*)({ptr}) + (({' + '.join(terms)}) / 2)"
+    else:
+        base = _typed(f"{ptr} + ({' + '.join(terms)})", "device", dtype)
     # Handle dims are innermost first.
     if strides[1] == "1":
         dims, handle_strides = f"{extents[1]}, {extents[0]}", f"1, {strides[0]}"
     else:
         assert strides[0] == "1", "an MPP view without a unit stride"
         dims, handle_strides = f"{extents[0]}, {extents[1]}", f"1, {strides[1]}"
+    shape = (
+        f"extents<int32_t, {dims}>"
+        if all(whole) and k_shift == "0"
+        else "dextents<int32_t, 2>"
+    )
     handle = (
-        f"auto {var} = tensor<device {dtype}, dextents<int32_t, 2>, tensor_inline>("
-        f"{base}, dextents<int32_t, 2>({dims}), "
+        f"auto {var} = tensor<device {dtype}, {shape}, tensor_inline>("
+        f"{base}, {shape}({'' if shape.startswith('extents') else dims}), "
         f"metal::array<int32_t, 2>({{{handle_strides}}}));"
     )
     return decls, live, handle
@@ -707,9 +973,10 @@ def _staged_view(
     args: list[ast.expr], dtype: str, var: str, blocks: tuple[int, int]
 ) -> str:
     """The handle of a staged tile (``mpp_matmul._stage``), written row-major,
-    from ``tile, (0, extent, rows, cols), (0, extent, cols, 1)``: each extent
-    is a live length, capped at the tile, since a K extent runs from the
-    tile's offset to the loop's end."""
+    from ``tile, (0, extent, rows, cols), (0, extent, cols, 1)``, or K-major
+    (``mpp_matmul._Operand.k_major``), from ``tile, (0, extent, rows, 1),
+    (0, extent, cols, rows)``: each extent is a live length, capped at the
+    tile, since a K extent runs from the tile's offset to the loop's end."""
 
     def extent(e: ast.expr, block: int) -> str:
         msl = _ast_expr_to_msl(e)
@@ -720,12 +987,29 @@ def _staged_view(
         )
 
     rows, cols = blocks
+    if _ast_expr_to_msl(args[4]) == "1":
+        # K-major: the rows at unit stride, which the op's descriptor reads
+        # transposed.  A row-major tile's row stride is its column count,
+        # never 1: a staged operand's M or N of 1 is refused
+        # (``mpp_matmul._acc_expr``), and K is a multiple of 16.
+        return (
+            f"auto {var} = tensor<threadgroup {dtype}, dextents<int32_t, 2>, tensor_inline>("
+            f"{_typed(_ast_expr_to_msl(args[0]), 'threadgroup', dtype)}, "
+            f"dextents<int32_t, 2>({extent(args[2], rows)}, "
+            f"{extent(args[6], cols)}), metal::array<int32_t, 2>({{1, {rows}}}));"
+        )
     return (
         f"auto {var} = tensor<threadgroup {dtype}, dextents<int32_t, 2>, tensor_inline>("
         f"{_typed(_ast_expr_to_msl(args[0]), 'threadgroup', dtype)}, "
         f"dextents<int32_t, 2>({extent(args[6], cols)}, "
         f"{extent(args[2], rows)}), metal::array<int32_t, 2>({{1, {cols}}}));"
     )
+
+
+def _invariant_run(call: ast.Call) -> bool:
+    """Whether an MPP run's staged tiles are all staged before its loop
+    (``mpp_matmul._codegen_matmul``'s ``invariant``)."""
+    return any(k.arg == "invariant" for k in call.keywords)
 
 
 def _emit_coop_run(
@@ -741,6 +1025,12 @@ def _emit_coop_run(
     # tile-dim flags, four block sizes.
     tile_dims = [bool(ast.literal_eval(a)) for a in call.args[20:24]]
     blocks = [int(ast.literal_eval(a)) for a in call.args[24:28]]
+    wholes = [
+        bool(w)
+        for k in call.keywords
+        if k.arg == "whole"
+        for w in ast.literal_eval(k.value)
+    ] or [False] * 4
     (spaces,) = [ast.literal_eval(k.value) for k in call.keywords if k.arg == "spaces"]
     (outers,) = [k.value for k in call.keywords if k.arg == "outer"]
     assert isinstance(outers, ast.List)
@@ -757,19 +1047,33 @@ def _emit_coop_run(
             assert isinstance(outer, ast.List)
             handles.append(
                 _coop_view(
-                    args, dtype, var, tile, dims, outer.elts, views=state.device_views
+                    args,
+                    dtype,
+                    var,
+                    tile,
+                    dims,
+                    outer.elts,
+                    views=state.device_views,
+                    whole=(wholes[2 * i], wholes[2 * i + 1]),
                 )
             )
     (a_decls, a_live, a_handle), (b_decls, b_live, b_handle) = handles
     inner = pad + "    "
     body = [a_handle, b_handle, f"_mpp_op_{gid}.run(_mpp_a, _mpp_b, {src.id});"]
-    staged = any(spaces)
-    if staged:
-        # Every thread's staging writes are visible to every SIMD group's run.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+    # An op whose staged tiles are all staged before its loop
+    # (``mpp_matmul._hoist_invariant``) reads tiles nothing writes in the
+    # loop: the barriers around the loop (:func:`_emit_for`) order them.
+    staged = any(spaces) and not _invariant_run(call)
+    tiles = {_ast_expr_to_msl(call.args[2 + 9 * i]) for i in range(2) if spaces[i]}
+    if staged and (state.tg_written is None or state.tg_written & tiles):
+        # Every thread's staging writes are visible to every SIMD group's
+        # run; a barrier since the last write of the tiles already makes
+        # them so.
+        state.barrier(parts, pad)
     parts.append(f"{pad}{{")
     parts.extend(inner + line for line in a_decls + b_decls)
     live = a_live + b_live
+    fill = state.coop_fresh.get(root)
     if live:
         # An empty view adds nothing to the accumulator, and MPP reads real
         # rows for one at 64-row descriptors.  Every term is a tile offset, a
@@ -777,13 +1081,23 @@ def _emit_coop_run(
         # takes the same branch.
         parts.append(f"{inner}if ({' && '.join(live)}) {{")
         parts.extend(f"{inner}    {line}" for line in body)
+        if fill is not None:
+            # A fresh accumulator holds the product of empty views: its fill.
+            parts += [
+                f"{inner}}} else {{",
+                f"{inner}    #pragma clang loop unroll(full)",
+                (
+                    f"{inner}    for (ushort _e = 0; _e < {src.id}.get_capacity(); "
+                    f"_e++) {src.id}[_e] = {fill};"
+                ),
+            ]
         parts.append(f"{inner}}}")
     else:
         parts.extend(inner + line for line in body)
     parts.append(f"{pad}}}")
     if staged:
         # Every run has read the staged tiles before the next K tile's writes.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     if state.coop.get(name) != root:
         parts.append(f"{pad}thread auto& {name} = {src.id};")
         state.coop[name] = root
@@ -819,7 +1133,8 @@ def _emit_for(
     - ``_helion_mpp_elements(coop, ...)``
       → a loop over a cooperative tensor's elements unrolled over the
       thread's slots (:func:`_unrolled_elements`), with the tensor's names
-      substituted by ``(*_it)`` in the body, or a fragment group's unrolled
+      substituted by ``(*_it)`` in the body (``as_type<float>(*_it)`` for a
+      tensor holding a float's bits), or a fragment group's unrolled
       loop over the elements each lane holds
       (``fragment_mma.fragment_elements``).  A loop that ends in a tile
       store puts its values into a cooperative tensor, then stores that
@@ -905,25 +1220,29 @@ def _emit_for(
         root = state.coop[coop]
         # A fragment element is read once, as ``_fv``, and written through
         # ``state.put``.
-        element = "_fv" if root in state.fragments else "(*_it)"
+        element = "_fv" if root in state.fragments else _element_value(root, state)
         element_subs = {
             **(subs or {}),
             **{name: element for name, r in state.coop.items() if r == root},
         }
+        rows_loop = mpp_lines.reads_rows(state, root, stmt)
         if root in state.fragments:
             element_subs |= element_reads(state, root, stmt)
+        elif rows_loop:
+            # Lines and held values (``mpp_lines``), read at the element's
+            # row slot and element slot.
+            element_subs |= mpp_lines.element_reads(state, root, stmt)
         # Partners' tensors (``mpp_matmul._classify_partner_uses``) hold the
         # same element at each slot as this one: read at the loop's.
-        partners = {
-            r
-            for k in it.keywords
-            if k.arg == "partners"
-            for r in ast.literal_eval(k.value)
-        }
-        if partners:
-            assert root not in state.fragments, root
+        # A fragment loop's partners are among its element reads above.
+        partners = mpp_lines.partners_of(stmt)
+        if partners and root not in state.fragments:
             element_subs |= {
                 name: f"{r}[_ei]" for name, r in state.coop.items() if r in partners
+            }
+            # And their held values (``mpp_lines``), at the same slot.
+            element_subs |= {
+                name: f"{name}[_ei]" for name, r in state.held.items() if r in partners
             }
         if root in state.coop_fold:
             # A fold's update reads its product's element at its own slot: the
@@ -945,30 +1264,52 @@ def _emit_for(
         fenced = len(it.args) > 1 and ast.literal_eval(it.args[1])
         if fenced:
             # The loop reads a staged vector's tile: after its staging writes.
-            parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+            state.barrier(parts, pad)
 
         tile_store = _coop_tile_store(stmt, root, state)
         stmts = stmt.body if tile_store is None else stmt.body[:-1]
+        if tile_store is not None or rows_loop:
+            run_store = None
+        elif root in state.fragments:
+            run_store = _fragment_run_store(stmt, root, state)
+        else:
+            run_store = _run_store(stmt, root, state)
 
-        def body(ind: int) -> list[str]:
+        def body(ind: int, captured: bool = False) -> list[str]:
+            """The loop's statements at indent ``ind``; ``captured``, a run
+            store's slot, captures the closing store (:class:`_RunStore`)."""
             lines: list[str] = []
+            # The update's write puts the value back as its bits.
+            saved, state.put_bits = state.put_bits, state.coop_bits.get(root)
             with state.isolated_scope():
-                _emit_stmts(stmts, lines, indent=ind, state=state, subs=element_subs)
+                own = stmts[:-1] if captured else stmts
+                _emit_stmts(own, lines, indent=ind, state=state, subs=element_subs)
+                if captured:
+                    assert run_store is not None
+                    lines.extend(run_store.capture(" " * ind, element_subs))
                 if tile_store is not None:
                     lines.append(tile_store.put(" " * ind, element_subs))
+            state.put_bits = saved
             return lines
 
         if root in state.fragments:
-            parts.extend(fragment_elements(coop, root, pad, state, body))
+            parts.extend(
+                fragment_elements(coop, root, pad, state, body, runs=run_store)
+            )
         else:
             if tile_store is not None:
                 parts.append(f"{pad}{tile_store.declaration()}")
-            parts.extend(_unrolled_elements(coop, root, pad, state, body))
+            if rows_loop:
+                parts.extend(mpp_lines.element_loop(coop, root, pad, state, body))
+            else:
+                parts.extend(
+                    _unrolled_elements(coop, root, pad, state, body, runs=run_store)
+                )
             if tile_store is not None:
                 parts.extend(tile_store.store(pad))
         if fenced:
             # Every element has read the tile before its next writes.
-            parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+            state.barrier(parts, pad)
         return
 
     # --- Regular range / tl.range ---
@@ -1020,7 +1361,17 @@ def _emit_for(
     if runs or register_runs:
         start, step = split_range(start, step, state.split)
         state.split_loops.append(loop_var)
-    before, top = prefetch_loads(stmt.body, loop_var, end, pad, state)
+    before, top = prefetch_loads(
+        stmt.body,
+        loop_var,
+        end,
+        pad,
+        state,
+        lambda body, out, ind, st, extra: _emit_stmts(
+            body, out, indent=ind, state=st, subs={**(subs or {}), **extra}
+        ),
+        lambda e: _ast_expr_to_msl(e, subs=subs),
+    )
     piped = set(state.tile_regs)
     tile_before, tile_top = pipeline_tile_copies(
         stmt.body,
@@ -1033,15 +1384,30 @@ def _emit_for(
         lambda e: _ast_expr_to_msl(e, subs=subs),
     )
     parts += before + tile_before
+    # The tiles of the loop's ops that are staged before it are written
+    # before the first barrier, and read until the one after it.
+    invariant = any(
+        isinstance(node, ast.Call)
+        and _is_call_to(node, "_helion_mpp_run")
+        and _invariant_run(node)
+        for node in ast.walk(stmt)
+    )
+    if invariant:
+        state.barrier(parts, pad)
     cond = _range_condition(loop_var, end, args[2] if len(args) >= 3 else None)
     parts.append(
         f"{pad}for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
     )
     parts += top + tile_top
+    # The writes of the body's last iteration reach its start.
+    state.tg_written = None
     with state.block_scope():
         state.declare(loop_var)
         _emit_stmts(stmt.body, parts, indent=indent + 4, state=state, subs=subs)
     parts.append(f"{pad}}}")
+    state.tg_written = None
+    if invariant:
+        state.barrier(parts, pad)
     state.register_steps = saved_steps
     for buf in set(state.tile_regs) - piped:
         del state.tile_regs[buf]
@@ -1152,6 +1518,129 @@ def _coop_tile_store(stmt: ast.For, root: str, state: EmitState) -> _TileStore |
     )
 
 
+#: The elements an element loop's store writes as one vector
+#: (:func:`_run_store`): ``vec<T, 4>``, the widest vector of each MSL scalar.
+_STORE_RUN = 4
+
+
+@dataclasses.dataclass
+class _RunStore:
+    """An element loop's closing ``tl.store``, written a run of
+    :data:`_STORE_RUN` consecutive slots at a time: each slot's value, its
+    offset in the stored tensor and whether it stores are captured
+    (:meth:`capture`), then one vector store writes the run when its slots
+    all store, to consecutive, aligned elements, and each slot stores alone
+    otherwise (:meth:`store`).  MPP's destination layouts give each thread
+    runs of four adjacent columns at consecutive slots (M5 Max, every op
+    probed), where one 8-byte store replaces four 2-byte ones: up to 9% of an
+    int8 x int4b GEMM with a half epilogue at 512 x 39936 x 6656."""
+
+    base: str
+    #: The stored tensor's MSL element type.
+    dtype: str
+    offset: ast.expr
+    value: ast.expr
+    mask: ast.expr | None
+    split: int
+
+    def capture(self, pad: str, subs: dict[str, str]) -> list[str]:
+        mask = (
+            "true"
+            if self.mask is None
+            else f"({_ast_expr_to_msl(self.mask, subs=subs)})"
+        )
+        if self.split > 1:
+            mask = f"{SIMDGROUP} == 0 && {mask}"
+        return [
+            f"{pad}_rs_o[_er] = (long)({_ast_expr_to_msl(self.offset, subs=subs)});",
+            f"{pad}_rs_v[_er] = {_ast_expr_to_msl(self.value, subs=subs)};",
+            f"{pad}_rs_k[_er] = {mask};",
+        ]
+
+    def declarations(self, pad: str) -> list[str]:
+        return [
+            f"{pad}using _rs_t = {self.dtype};",
+            f"{pad}long _rs_o[{_STORE_RUN}];",
+            f"{pad}_rs_t _rs_v[{_STORE_RUN}];",
+            f"{pad}bool _rs_k[{_STORE_RUN}] = {{{', '.join(['false'] * _STORE_RUN)}}};",
+        ]
+
+    def store(self, pad: str) -> list[str]:
+        run = range(_STORE_RUN)
+        whole = " && ".join(
+            [f"_rs_k[{r}]" for r in run]
+            + [f"_rs_o[{r}] == _rs_o[0] + {r}" for r in run[1:]]
+            + [f"((ulong)({self.base} + _rs_o[0]) & (sizeof(_rs_v) - 1)) == 0"]
+        )
+        vec = f"vec<_rs_t, {_STORE_RUN}>"
+        values = ", ".join(f"_rs_v[{r}]" for r in run)
+        return [
+            f"{pad}if ({whole}) {{",
+            f"{pad}    *(device {vec}*)({self.base} + _rs_o[0]) = {vec}({values});",
+            f"{pad}}} else {{",
+            f"{pad}    #pragma clang loop unroll(full)",
+            (
+                f"{pad}    for (ushort _er = 0; _er < {_STORE_RUN}; _er++) "
+                f"if (_rs_k[_er]) {self.base}[_rs_o[_er]] = _rs_v[_er];"
+            ),
+            f"{pad}}}",
+        ]
+
+
+def _fragment_run_store(stmt: ast.For, root: str, state: EmitState) -> _RunStore | None:
+    """The store that ends a fragment group's element loop as runs of four
+    elements (:class:`_RunStore`, ``fragment_mma.fragment_elements``): on the
+    16x16 atom, whose lane holds four adjacent columns of one row at elements
+    ``4 q`` to ``4 q + 3`` of an untransposed grid; else None.  Writing them
+    as one vector made the 6-bit 6656 x 19968 GEMM at 508 rows (M5 Max) 0.9%
+    faster."""
+    rows, cols, flipped = state.fragments[root]
+    if not state.nax or flipped or (2 * rows * cols) % _STORE_RUN:
+        return None
+    return _run_store(stmt, root, state, fragment=True)
+
+
+def _run_store(
+    stmt: ast.For, root: str, state: EmitState, fragment: bool = False
+) -> _RunStore | None:
+    """The store that ends element loop ``stmt`` over ``root`` as runs of
+    slots (:class:`_RunStore`): a ``tl.store`` to ``base + offset``, ``base``
+    a tensor argument's ``device`` buffer, in a loop whose unrolled slots
+    (:func:`_unrolled_elements`) split into whole runs; else None, for one
+    store per slot.  A phase's ``coherent(device)`` alias of a buffer
+    (``msl_phases.coherent_param_prologue``) keeps its own stores, whose
+    coherence a vector store through a ``device`` pointer would drop."""
+    last = stmt.body[-1] if stmt.body else None
+    call = tl_store(last.value) if isinstance(last, ast.Expr) else None
+    if call is None or state.threads is None:
+        return None
+    ptr = call.args[0]
+    if not (
+        isinstance(ptr, ast.BinOp)
+        and isinstance(ptr.op, ast.Add)
+        and isinstance(ptr.left, ast.Name)
+        and ptr.left.id in state.tensor_types
+    ):
+        return None
+    if not fragment and _element_slots(root, state) % _STORE_RUN:
+        return None
+    mask = call.args[2] if len(call.args) >= 3 else None
+    if isinstance(mask, ast.Constant) and mask.value is None:
+        mask = None
+    base = ptr.left.id
+    return _RunStore(
+        base, state.tensor_types[base], ptr.right, call.args[1], mask, state.split
+    )
+
+
+def _element_value(root: str, state: EmitState) -> str:
+    """An element loop's current element of ``root``, as the value it holds:
+    ``(*_it)``, or for a tensor holding another type's bits, that type's
+    value of them."""
+    bits = state.coop_bits.get(root)
+    return "(*_it)" if bits is None else f"as_type<{bits[0]}>(*_it)"
+
+
 def _element_head(
     coop: str, root: str, pad: str, state: EmitState, skip: str, clip: bool = False
 ) -> list[str]:
@@ -1182,13 +1671,25 @@ def _element_head(
 _MIN_UNROLLED_ELEMENTS = 8
 
 
+def _element_slots(root: str, state: EmitState) -> int:
+    """The slots an element loop over ``root`` unrolls
+    (:func:`_unrolled_elements`' ``_mpp_slots``) at the launch's threads."""
+    assert state.threads is not None
+    tm, tn = state.coop_dims[root]
+    threads = state.threads
+    if root in state.register_atoms:
+        threads = SIMD_WIDTH
+    return max(-(-tm * tn // threads), _MIN_UNROLLED_ELEMENTS)
+
+
 def _unrolled_elements(
     coop: str,
     root: str,
     pad: str,
     state: EmitState,
-    body: Callable[[int], list[str]],
+    body: Callable[..., list[str]],
     clip: bool = False,
+    runs: _RunStore | None = None,
 ) -> list[str]:
     """A loop over the elements of a cooperative tensor (every element loop
     but a fragment group's), unrolled over a compile-time bound on the
@@ -1205,7 +1706,9 @@ def _unrolled_elements(
     (``mpp_matmul._classify_partner_uses``) and a fold's product
     (``mpp_matmul._plan_fold``) are read.  ``clip`` skips the elements past
     the block (:func:`_element_head`), as a copy to or from a block-sized
-    threadgroup tile does."""
+    threadgroup tile does.  With ``runs``, the store that ends ``body``
+    (``body(indent, True)`` captures it) writes the unrolled slots a run at a
+    time (:class:`_RunStore`)."""
     tm, tn = state.coop_dims[root]
     threads = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z)"
     if root in state.register_atoms:
@@ -1213,25 +1716,68 @@ def _unrolled_elements(
         threads = str(SIMD_WIDTH)
     share = f"(({tm * tn}u + {threads} - 1) / {threads})"
     least = f"{_MIN_UNROLLED_ELEMENTS}u"
-    lines = [
-        f"{pad}{{",
-        f"{pad}constexpr ushort _mpp_slots = {share} > {least} ? {share} : {least};",
-    ]
-    for head, skip in (
-        (
-            [
-                f"{pad}#pragma unroll",
-                f"{pad}for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {{",
-            ],
-            f"_ei >= {coop}.get_capacity() || !{coop}.is_valid_element(_it)",
-        ),
-        (
-            [
-                f"{pad}for (ushort _ei = _mpp_slots; _ei < {coop}.get_capacity(); _ei++) {{"
-            ],
-            f"!{coop}.is_valid_element(_it)",
-        ),
-    ):
+    slots = f"{share} > {least} ? {share} : {least}"
+    if runs is not None:
+        # The count the runs were planned on (:func:`_run_store`), so they
+        # cover the unrolled slots whole.
+        slots = str(_element_slots(root, state))
+    lines = [f"{pad}{{", f"{pad}constexpr ushort _mpp_slots = {slots};"]
+    if runs is not None:
+        # The unrolled slots a run at a time: each slot's statements in a
+        # block of their own, which its skip leaves, then the run's store;
+        # the remainder loop stores per slot.
+        inner = pad + "        "
+        # Fully unrolled, the run's arrays stay in registers: under a plain
+        # ``#pragma unroll`` they, and with them the accumulator, went to
+        # memory (13% of the int8 x int4b GEMM above).
+        lines += [
+            f"{pad}#pragma clang loop unroll(full)",
+            f"{pad}for (ushort _ej = 0; _ej < _mpp_slots; _ej += {_STORE_RUN}) {{",
+            *runs.declarations(pad + "    "),
+            f"{pad}    #pragma clang loop unroll(full)",
+            f"{pad}    for (ushort _er = 0; _er < {_STORE_RUN}; _er++) {{",
+            f"{pad}        const ushort _ei = _ej + _er;",
+            f"{pad}        do {{",
+            f"{inner}auto _it = {coop}.begin() + _ei;",
+            *_element_head(
+                coop,
+                root,
+                inner[:-4],
+                state,
+                f"_ei >= {coop}.get_capacity() || !{coop}.is_valid_element(_it)",
+                clip,
+            ),
+            *body(len(inner), True),
+            f"{pad}        }} while (false);",
+            f"{pad}    }}",
+            *runs.store(pad + "    "),
+            f"{pad}}}",
+        ]
+        loops = (
+            (
+                [
+                    f"{pad}for (ushort _ei = _mpp_slots; _ei < {coop}.get_capacity(); _ei++) {{"
+                ],
+                f"!{coop}.is_valid_element(_it)",
+            ),
+        )
+    else:
+        loops = (
+            (
+                [
+                    f"{pad}#pragma unroll",
+                    f"{pad}for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {{",
+                ],
+                f"_ei >= {coop}.get_capacity() || !{coop}.is_valid_element(_it)",
+            ),
+            (
+                [
+                    f"{pad}for (ushort _ei = _mpp_slots; _ei < {coop}.get_capacity(); _ei++) {{"
+                ],
+                f"!{coop}.is_valid_element(_it)",
+            ),
+        )
+    for head, skip in loops:
         lines.extend(head)
         lines.append(f"{pad}    auto _it = {coop}.begin() + _ei;")
         lines.extend(_element_head(coop, root, pad, state, skip, clip))
@@ -1471,8 +2017,13 @@ def _template_name(node: ast.AST) -> str | None:
     return None
 
 
-#: A cooperative tensor's element at an element loop's slot (``t[_ei]``).
-_ELEMENT_AT_SLOT = re.compile(r"\w+\[_ei\]")
+#: A cooperative tensor's element at an element loop's slot (``t[_ei]``), or at
+#: a fragment element loop's: a held value's or a 16x16-atom accumulator's
+#: (``t[_fi]``), an 8x8-atom accumulator's
+#: (``t[_fi >> 1].thread_elements()[_fi & 1]``, ``FragmentAtom.element``).
+_ELEMENT_AT_SLOT = re.compile(
+    r"\w+\[_ei\]|\w+\[_fi\]|\w+\[_fi >> 1\]\.thread_elements\(\)\[_fi & 1\]"
+)
 
 
 def _template_arg_to_msl(node: ast.AST, subs: dict[str, str] | None) -> str:
@@ -1501,6 +2052,116 @@ inline auto {MASKED_LOAD}(T v, bool m, O other) {{
 }}"""
 
 
+def read_only_buffers(
+    stmts: list[ast.stmt], candidates: frozenset[str]
+) -> frozenset[str]:
+    """The buffers in *candidates* that *stmts* only load: every mention of
+    one is the pointer of a ``tl.load``, or the buffer of a run's vector load
+    or of its alignment check (``lane_vectors``)."""
+    loaded = Counter(
+        ptr.left.id
+        for stmt in stmts
+        for node in ast.walk(stmt)
+        if (load := tl_load(node)) is not None
+        for ptr in (
+            load.args[0],
+            *(k.value for k in load.keywords if k.arg == INSIDE_LOAD),
+        )
+        if isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
+    )
+    # A run's vector load reads its buffer, and an alignment check names it
+    # without an access.
+    loaded.update(
+        arg.id
+        for stmt in stmts
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        for arg in (
+            node.args[1:2]
+            if node.func.id in VECTOR_LOADS
+            else node.args[:1]
+            if node.func.id == VECTOR_ALIGNED
+            else []
+        )
+        if isinstance(arg, ast.Name)
+    )
+    named = Counter(
+        node.id
+        for stmt in stmts
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    )
+    return frozenset(name for name in candidates if loaded[name] == named[name])
+
+
+def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
+    """The ids of the ``tl.load`` calls in *stmts* that stand alone, hoisted
+    ahead of a loop: each the only load of its run of simple statements (the
+    statements between two compound ones in a block; a vector load of
+    ``lane_vectors`` counts as a load), in no loop but lane loops, whose
+    value, through the run's statements after it, a loop later in its block
+    reads.  A load in a device loop's body issues with its other iterations'
+    loads, and a run of several loads issues them together, so those stay
+    unconditional; so does a load read only beside it or by a branch, where
+    the MSL compiler sinks it into the masked region itself
+    (:func:`select_masked_loads`)."""
+    alone: set[int] = set()
+
+    def names(tree: ast.AST, ctx: type[ast.expr_context]) -> set[str]:
+        return {
+            n.id
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ctx)
+        }
+
+    def walk(block: list[ast.stmt], in_loop: bool) -> None:
+        start = 0
+        while start <= len(block):
+            end = start
+            while end < len(block) and not isinstance(
+                block[end], (ast.For, ast.While, ast.If)
+            ):
+                end += 1
+            run = block[start:end]
+            loads = [
+                (k, load)
+                for k, stmt in enumerate(run)
+                for node in ast.walk(stmt)
+                if (load := tl_load(node)) is not None
+            ]
+            vectors = any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in VECTOR_LOADS
+                for stmt in run
+                for node in ast.walk(stmt)
+            )
+            if len(loads) == 1 and not vectors and not in_loop:
+                k, load = loads[0]
+                value = names(run[k], ast.Store)
+                for stmt in run[k + 1 :]:
+                    if names(stmt, ast.Load) & value:
+                        value |= names(stmt, ast.Store)
+                if any(
+                    isinstance(later, (ast.For, ast.While))
+                    and names(later, ast.Load) & value
+                    for later in block[end:]
+                ):
+                    alone.add(id(load))
+            if end < len(block):
+                stmt = block[end]
+                assert isinstance(stmt, (ast.For, ast.While, ast.If))
+                inner = in_loop or (
+                    isinstance(stmt, (ast.For, ast.While)) and not is_lane_loop(stmt)
+                )
+                walk(stmt.body, inner)
+                walk(stmt.orelse, inner)
+            start = end + 1
+
+    walk(stmts, False)
+    return alone
+
+
 def select_masked_loads(
     stmts: list[ast.stmt], candidates: frozenset[str]
 ) -> list[ast.stmt]:
@@ -1517,25 +2178,18 @@ def select_masked_loads(
     shares storage with.  A candidate's loads still stay conditional where
     the kernel uses it other than through ``tl.load`` (a store, an atomic, an
     MPP operand), since another thread may write element 0 while a
-    masked-off lane reads it."""
-    loaded = Counter(
-        ptr.left.id
-        for stmt in stmts
-        for node in ast.walk(stmt)
-        if (load := tl_load(node)) is not None
-        for ptr in (
-            load.args[0],
-            *(k.value for k in load.keywords if k.arg == INSIDE_LOAD),
-        )
-        if isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
-    )
-    named = Counter(
-        node.id
-        for stmt in stmts
-        for node in ast.walk(stmt)
-        if isinstance(node, ast.Name)
-    )
-    read_only = {name for name in candidates if loaded[name] == named[name]}
+    masked-off lane reads it.
+
+    A load that stands alone ahead of a loop stays conditional too
+    (:func:`standalone_loads`): the only load of its run of statements,
+    outside every device loop, whose value a later loop reads (a row scale
+    loaded beside a lane loop over columns that reads it under the mask).
+    It has no other load to issue with, and the branch runs once per lane,
+    while the unconditional load would cost every masked-off thread a load
+    the MSL compiler can't sink into the masked region past the loop, as it
+    does a load beside its masked use."""
+    read_only = read_only_buffers(stmts, candidates)
+    alone = standalone_loads(stmts)
 
     class Select(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -1543,6 +2197,8 @@ def select_masked_loads(
             if (load := tl_load(node)) is None or (
                 masked := load_mask_other(load)
             ) is None:
+                return node
+            if id(node) in alone:
                 return node
             mask, other = masked
             ptr = load.args[0]
@@ -1591,7 +2247,9 @@ _NON_FINITE_FLOATS = {
     "nan": "NAN",
 }
 
-_CPP_NAMESPACE_ROOTS = frozenset({"metal", "c10", REDUCTION_NAMESPACE, GLOBAL_SCOPE})
+_CPP_NAMESPACE_ROOTS = frozenset(
+    {"metal", "c10", REDUCTION_NAMESPACE, PHASE_NAMESPACE, GLOBAL_SCOPE}
+)
 
 
 def _is_cpp_namespace_root(node: ast.Attribute) -> bool:

@@ -35,6 +35,8 @@ from torch._inductor.codecache import PyCodeCache
 
 import helion
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.zero_fill_kernels import helper_kernel_names
+from helion._compiler.zero_fill_kernels import stage_copy_kernel_name
 from helion._compiler.zero_fill_kernels import zero_fill_kernel_name
 from helion._compiler.zero_fill_kernels import zero_fill_kernel_names
 from helion._testing.cute_capture_gate import STEP_TIMEOUT_S
@@ -509,12 +511,14 @@ def test_one_rule_finds_a_modules_zero_fill_kernels() -> None:
     """The backend, which annotates a module's kernels and reads their
     compile-cache keys, the record of the kernels that carried the module's
     hash in the parent, and the release of a job's kernels find a module's
-    zero-fill kernels by one rule, the name the code generator gives the
-    fill kernels of the kernel named after the function. A fill kernel is a
-    kernel of the module to all three. A kernel under another name, and the
-    fill kernel of another kernel, is one to none of them, although each
-    holds a compiled launcher and carries the module's hash as the fill
-    kernel does. The rule is the names its builder builds and no other: the
+    helper kernels -- its zero-fill and its staging-copy kernels -- by one
+    rule, the names the code generator gives the helper kernels of the
+    kernel named after the function (``helper_kernel_names``;
+    ``zero_fill_kernel_names`` names the fill kernels alone). A helper
+    kernel is a kernel of the module to all three. A kernel under another
+    name, and the helper kernel of another kernel, is one to none of them,
+    although each holds a compiled launcher and carries the module's hash as
+    the helper kernels do. The rule is the names its builder builds and no other: the
     fill kernel of a kernel whose name ends in this one's, and names with
     anything but one decimal number in the number's place, are not found.
     Nor is the device kernel of a kernel whose own name begins with
@@ -525,7 +529,10 @@ def test_one_rule_finds_a_modules_zero_fill_kernels() -> None:
     module_hash = "the module's source hash"
     fill_name = "_helion_zero_fill_0_helion_call"
     second_name = "_helion_zero_fill_10_helion_call"
+    copy_name = "_helion_stage_copy_0_helion_call"
     foreign_name = "_helion_zero_fill_0_helion_other"
+    foreign_copy_name = "_helion_stage_copy_0_helion_other"
+    assert stage_copy_kernel_name(0, "_helion_call") == copy_name
     assert zero_fill_kernel_name(0, "_helion_call") == fill_name
     assert zero_fill_kernel_name(10, "_helion_call") == second_name
     assert zero_fill_kernel_name(12, "_helion__private") == (
@@ -546,6 +553,9 @@ def test_one_rule_finds_a_modules_zero_fill_kernels() -> None:
         "_helion_zero_fill_0_1_helion_call",
         "_helion_zero_fill_0_helion_call_",
         "x_helion_zero_fill_0_helion_call",
+        "_helion_stage_copy_0_helion_helion_call",
+        "_helion_stage_copy_01_helion_call",
+        "_helion_stage_copy_helion_call",
     )
     source = (
         "class Kernel:\n"
@@ -557,6 +567,8 @@ def test_one_rule_finds_a_modules_zero_fill_kernels() -> None:
         f"{second_name} = Kernel()\n"
         "_helion_other = Kernel()\n"
         f"{foreign_name} = Kernel()\n"
+        f"{copy_name} = Kernel()\n"
+        f"{foreign_copy_name} = Kernel()\n"
         + "".join(f"{name} = Kernel()\n" for name in near_misses)
         + "def call():\n"
         "    pass\n"
@@ -565,29 +577,41 @@ def test_one_rule_finds_a_modules_zero_fill_kernels() -> None:
     fn = _load_compiled_fn(SerializedCompiledFunction("call", source, None, None))
     try:
         loaded = fn.__globals__
-        kernel, fill, second, other, foreign = (
+        kernel, fill, second, copy, other, foreign, foreign_copy = (
             loaded[name]
             for name in (
                 "_helion_call",
                 fill_name,
                 second_name,
+                copy_name,
                 "_helion_other",
                 foreign_name,
+                foreign_copy_name,
             )
         )
         assert all(name in loaded for name in near_misses)
         assert zero_fill_kernel_names(loaded, "call") == [fill_name, second_name]
         assert zero_fill_kernel_names(loaded, "other") == [foreign_name]
-        mine = [id(kernel), id(fill), id(second)]
+        assert helper_kernel_names(loaded, "call") == [
+            copy_name,
+            fill_name,
+            second_name,
+        ]
+        assert helper_kernel_names(loaded, "other") == [
+            foreign_copy_name,
+            foreign_name,
+        ]
+        mine = [id(kernel), id(copy), id(fill), id(second)]
         compiled = CuteBackend._compiled_kernels(fn, "call")
         assert [id(found) for found in compiled] == mine
         assert _source_hash_globals(fn, loaded, module_hash) == (
+            copy_name,
             fill_name,
             second_name,
         )
         released = _module_kernels(fn, sys.modules[fn.__module__])
         assert [id(found) for found in released] == mine
-        assert len({*mine, id(other), id(foreign)}) == 5
+        assert len({*mine, id(other), id(foreign), id(foreign_copy)}) == 7
     finally:
         _unload_compiled_fn(fn)
 

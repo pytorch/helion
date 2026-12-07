@@ -40,6 +40,7 @@ from benchmarks.cute.better_benchmark import inductor_pretuned
 from benchmarks.cute.better_benchmark import ncu_profile
 from benchmarks.cute.better_benchmark import plan_run
 from benchmarks.cute.better_benchmark import report
+from benchmarks.cute.better_benchmark import rng_check
 from benchmarks.cute.better_benchmark import select_kernels
 import pytest
 import torch
@@ -61,9 +62,31 @@ from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from typing_extensions import Self
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _bounded_threads() -> Iterator[None]:
+    # The gates' checks run here on CPU tensors of up to millions of elements
+    # (the RNG checks read their draws back in float64), and on a busy host
+    # their time grows with torch's intra-op thread count: on a 184-core host
+    # running other jobs, the three test_two_random_ops_must_draw_independently
+    # cases took 1.2, 1.1 and 0.8 s with 8 threads but 50, 47 and 25 s with
+    # torch's default of 184. conftest.py's share of the CPUs per xdist worker
+    # does not bound them on CI's MI350X runners, pods that share a node's
+    # CPUs, and there two of the cases ran past the 180 s per-test timeout
+    # (pytest-timeout ends the worker with os._exit(1), which xdist reports as
+    # a crashed worker with no traceback). The bound is this module's: other
+    # modules' timings depend on the thread count too, and bounding the whole
+    # suite is a separate decision.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(min(8, threads))
+    yield
+    torch.set_num_threads(threads)
+
 
 # Process trees, job markers and the owners of GPU processes come from /proc,
 # as on the Linux machines the harness runs on (campaign.py looks for what a
@@ -213,6 +236,1075 @@ def test_a_random_complex_output_is_judged_by_its_parts() -> None:
     # unresolved, is judged by its parts too.
     _, passed = common._stochastic_leaf(baseline.conj(), baseline.conj())
     assert passed
+
+
+class _Dropout(torch.nn.Module):
+    """Inductor's form of a training dropout that feeds a residual add and a
+    LayerNorm, with the seed table drawn in the graph (BERT's embeddings):
+    the outputs are the seeds, the keep mask, the residual sum, the mean,
+    the reciprocal standard deviation, the bf16 normalized values and one
+    output that depends on no draw. ``draw`` makes the uniform draws from
+    the shape and the seed; the other knobs inject the faults the RNG check
+    must catch."""
+
+    def __init__(
+        self,
+        draw: Callable[[list[int], torch.Tensor], torch.Tensor] | None = None,
+        *,
+        p: float = 0.1,
+        scale: float = 1 / 0.9,
+        invert: bool = False,
+        correction: int = 0,
+    ) -> None:
+        super().__init__()
+        self.draw = draw or (
+            lambda shape, seed: torch.ops.prims.inductor_random.default(
+                shape, seed, "rand"
+            )
+        )
+        self.p, self.scale, self.invert, self.correction = p, scale, invert, correction
+
+    def forward(
+        self, x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        aten, prims = torch.ops.aten, torch.ops.prims
+        seeds = prims.inductor_seeds.default(3, x.device)
+        draws = self.draw(list(x.shape), prims.inductor_lookup_seed.default(seeds, 0))
+        mask = aten.gt.Scalar(
+            prims.convert_element_type.default(draws, torch.bfloat16), self.p
+        )
+        if self.invert:
+            mask = aten.logical_not.default(mask)
+        h = aten.add.Tensor(aten.mul.Tensor(aten.mul.Tensor(mask, x), self.scale), res)
+        var, mean = aten.var_mean.correction(
+            h, [2], correction=self.correction, keepdim=True
+        )
+        rstd = aten.rsqrt.default(aten.add.Tensor(var, 1e-5))
+        out = aten.add.Tensor(
+            aten.mul.Tensor(aten.mul.Tensor(aten.sub.Tensor(h, mean), rstd), w), b
+        )
+        y = prims.convert_element_type.default(out, torch.bfloat16)
+        return seeds, mask, h, mean, rstd, y, aten.mul.Tensor(res, 2)
+
+
+def _own_stream(shape: list[int], seed: torch.Tensor) -> torch.Tensor:
+    """Uniform draws keyed by the seed, as Inductor's kernels draw theirs,
+    in another stream than eager's."""
+    generator = torch.Generator().manual_seed(int(seed) % 2**62)
+    return torch.rand(shape, generator=generator)
+
+
+def _dropout_inputs() -> list[torch.Tensor]:
+    common.seed_everything(0)
+    return [
+        torch.randn(8, 64, 256),
+        torch.randn(8, 64, 256),
+        torch.randn(256),
+        torch.randn(256),
+    ]
+
+
+def _flatten(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (tuple, list)) else [value]
+
+
+def _detect_stochastic(instance: torch.nn.Module, inputs: list[Any]) -> set[int]:
+    """better-benchmark's oracle_harness.detect_stochastic_outputs: the
+    outputs that differ between a seeded and an unseeded eager run."""
+    torch.manual_seed(42)
+    with torch.no_grad():
+        first = _flatten(instance(*inputs))
+        second = _flatten(instance(*inputs))
+    return {
+        index
+        for index, (a, b) in enumerate(zip(first, second, strict=True))
+        if not (
+            torch.allclose(a.float(), b.float(), atol=1e-6, rtol=0, equal_nan=True)
+            if a.is_floating_point()
+            else torch.equal(a, b)
+        )
+    }
+
+
+def _warm_replay(
+    call: Callable[[list[Any]], Any],
+    fresh: Callable[[], list[Any]] = _dropout_inputs,
+) -> Callable[[list[Any]], Any]:
+    """bench._replayed's handling of the generator on CPU: a warm-up call on
+    fresh inputs (which reseed), then the call from the state the caller
+    left."""
+
+    def run(inputs: list[Any]) -> Any:
+        state = rng_check.rng_state()
+        call(fresh())
+        rng_check.set_rng_state(state)
+        return call(inputs)
+
+    return run
+
+
+@pytest.fixture
+def dropout_gate(monkeypatch: pytest.MonkeyPatch) -> Callable[..., common.AnchoredGate]:
+    monkeypatch.setattr(common, "bb_path", lambda: None)
+    harness = types.SimpleNamespace(detect_stochastic_outputs=_detect_stochastic)
+    monkeypatch.setitem(sys.modules, "oracle_harness", harness)
+    monkeypatch.setattr(
+        common, "make_inputs", lambda *args, **kwargs: _dropout_inputs()
+    )
+    monkeypatch.setattr(common, "flatten_outputs", _flatten)
+
+    def gate(
+        instance: torch.nn.Module | None = None,
+        compiled: Callable[..., Any] | None = None,
+    ) -> common.AnchoredGate:
+        # `is None`, not truthiness: torch.compile's OptimizedModule defines
+        # __len__ on PyTorch 2.13 and 2.14, which raises for a module that
+        # is not Sized.
+        instance = _Dropout() if instance is None else instance
+        compiled = _Dropout(_own_stream) if compiled is None else compiled
+        return common.AnchoredGate("r", "s", instance, compiled, replay=_warm_replay)
+
+    return gate
+
+
+def test_the_draw_walk_finds_what_depends_on_draws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every output the random ops reach is drawn, through the seed table, the
+    # bf16 conversion before the threshold and the LayerNorm; the output that
+    # reads only an input is not. Eager's threshold keeps a draw with the
+    # probability bf16 rounding gives: bf16(0.1) is 0.10009765625, and every
+    # draw from 0.100341796875 up rounds above it.
+    monkeypatch.setattr(common, "flatten_outputs", _flatten)
+    inputs = _dropout_inputs()
+    common.seed_everything(1)
+    with torch.no_grad():
+        draws, outputs = rng_check.trace_draws(lambda: _Dropout()(*inputs))
+    assert draws.drawn == {0, 1, 2, 3, 4, 5} and len(outputs) == 7
+    assert [site.kind for site in draws.sites] == ["seeds", "mask"]
+    # Inductor without emulate_precision_casts compares the fp32 draw itself
+    # (q = 0.9), and with it the rounded draw in fp32: every draw from
+    # 0.0998535 up rounds to at least 0.10009765625, above fp32(0.1).
+    low, high = draws.sites[1].q
+    assert low == 1 - 0.100341796875 and abs(high - (1 - 0.099853515625)) < 1e-6
+    assert draws.sites[1].output == 1
+    assert draws.pure() == {0, 1}
+
+
+def test_the_draw_walk_follows_in_place_writes_into_views(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Taint follows storages: draws written into a buffer reach a view of it
+    # taken after the write. A view taken before holds them under a value id
+    # from before the write, which the sites follow and would call the draws
+    # unused: returning that view, or reading it, stops the walk (today's
+    # checks), whether a copy or the random op itself wrote the draws, and so
+    # does reading an input that views another input the draws went into.
+    monkeypatch.setattr(common, "flatten_outputs", _flatten)
+
+    class Repro(torch.nn.Module):
+        def __init__(self, before: str = "", in_place: bool = False) -> None:
+            super().__init__()
+            self.before, self.in_place = before, in_place
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            buffer = torch.zeros(4, 8)
+            before = buffer.view(32)
+            if self.in_place:
+                buffer.uniform_()
+            else:
+                buffer.copy_(torch.rand(4, 8))
+            outs = (buffer.t(), x + 1)
+            if self.before == "returned":
+                return before, *outs
+            return (before * 2, *outs) if self.before == "read" else outs
+
+    with torch.no_grad():
+        draws, _ = rng_check.trace_draws(lambda: Repro()(torch.ones(3)))
+        assert draws.drawn == {0}
+        for repro in (Repro("returned"), Repro("read", in_place=True)):
+            with pytest.raises(NotImplementedError, match="through another tensor"):
+                rng_check.trace_draws(lambda repro=repro: repro(torch.ones(3)))
+
+        class Inputs(torch.nn.Module):
+            def forward(self, x: torch.Tensor, alias: torch.Tensor) -> torch.Tensor:
+                x.uniform_()
+                return alias * 2
+
+        base = torch.zeros(4, 8)
+        inputs = (base, base.view(32))  # made before the walk, as the gate's are
+        with pytest.raises(NotImplementedError, match="through another tensor"):
+            rng_check.trace_draws(lambda: Inputs()(*inputs))
+
+
+def test_draws_written_through_an_alias_keep_the_checks_of_before(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # A random op that writes into a buffer in place, returned through a view
+    # taken before the write: the sites would call its draws unused, and with
+    # nothing read back, the float64 reference would draw its own numbers,
+    # the default compile's error against it would be near 1, and zeros
+    # would pass. The walk stops instead, and the output keeps today's
+    # comparison with the default compile.
+    class Aliased(torch.nn.Module):
+        def forward(self, x: torch.Tensor, *rest: torch.Tensor) -> torch.Tensor:
+            buffer = torch.empty_like(x)
+            view = buffer.view(-1)
+            buffer.uniform_()
+            return view
+
+    gate = dropout_gate(Aliased(), Aliased())
+    assert gate.draws is None and "through another tensor" in str(gate.walk_error)
+    assert gate.check(_warm_replay(lambda inputs: Aliased()(*inputs)))["pass"]
+    zeros = gate.check(
+        _warm_replay(lambda inputs: torch.zeros_like(inputs[0]).view(-1))
+    )
+    assert not zeros["pass"]
+
+
+def test_stock_draws_pass_tier_a_and_eager_draws_tier_b(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # The baseline draws its own stream keyed by the in-graph seed, as
+    # Inductor does. The same implementation matches it from seeds 1 and 2
+    # (tier A); eager, which draws another stream, passes on its own draws,
+    # read back from the mask it returns (tier B). The output that depends
+    # on no draw keeps the deterministic check.
+    gate = dropout_gate()
+    assert gate.drawn == {0, 1, 2, 3, 4, 5} and gate.random == gate.drawn
+    same = gate.check(_warm_replay(lambda inputs: _Dropout(_own_stream)(*inputs)))
+    assert (
+        same["pass"] and same["draws"]["tier"] == "A" and same["draws"]["same_stream"]
+    )
+    assert same["per_output"][6]["ref_dtype"] == "float64"
+    eager = gate.check(_warm_replay(lambda inputs: _Dropout()(*inputs)))
+    assert eager["pass"] and eager["draws"]["tier"] == "B", eager["draws"]
+    assert not eager["draws"]["same_stream"]
+    mask = next(s for s in eager["draws"]["read_back"] if s["kind"] == "mask")
+    assert all(c["kept"]["pass"] and len(c["neighbours"]) == 3 for c in mask["calls"])
+
+
+def _reused_seed(shape: list[int], seed: torch.Tensor) -> torch.Tensor:
+    return _own_stream(shape, torch.tensor(1234))
+
+
+def _per_slice(shape: list[int], seed: torch.Tensor) -> torch.Tensor:
+    # One draw per rdim slice instead of one per element.
+    return _own_stream([*shape[:-1], 1], seed).expand(shape).contiguous()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"p": 0.5},  # a wrong drop probability
+        {"scale": 1.0},  # x * keep without 1 / (1 - p)
+        {"invert": True},  # the inverted mask
+        {"draw": _reused_seed},  # the same draws in every call
+        {"draw": _per_slice},  # one draw per rdim slice
+        {"correction": 1},  # a wrong var_mean after a right dropout
+    ],
+    ids=["p", "scale", "inverted", "reused_seed", "per_slice", "var_mean"],
+)
+def test_injected_faults_fail_the_rng_check(
+    dropout_gate: Callable[..., common.AnchoredGate], fault: dict[str, Any]
+) -> None:
+    gate = dropout_gate()
+    verdict = gate.check(_warm_replay(lambda inputs: _Dropout(**fault)(*inputs)))
+    assert not verdict["pass"] and verdict["draws"]["tier"] == "B", verdict["draws"]
+
+
+def test_cpu_inductor_draws_pass_tier_a_and_eager_tier_b(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # Stock Inductor's CPU backend lowers inductor_seeds and inductor_random
+    # too: a second compile draws the first's stream from the same generator
+    # states, eager draws another and passes on its own. Where torch.compile's
+    # default backend runs the graph's ops eagerly (torch_tpu's, on the TPU
+    # lane), the compiles draw eager's stream, and eager passes tier A.
+    gate = dropout_gate(compiled=torch.compile(_Dropout()))
+    stock = torch.compile(_Dropout(), options={"coordinate_descent_tuning": True})
+    verdict = gate.check(_warm_replay(lambda inputs: stock(*inputs)))
+    assert verdict["pass"] and verdict["draws"]["tier"] == "A"
+    verdict = gate.check(_warm_replay(lambda inputs: _Dropout()(*inputs)))
+    tier = "A" if verdict["draws"]["same_stream"] else "B"
+    assert verdict["pass"] and verdict["draws"]["tier"] == tier
+
+
+class _Variant(torch.nn.Module):
+    """Draws that tier B reads back from a dropout output (the mask is no
+    output), the raw draws or random integers, or cannot read back (sorted
+    keys)."""
+
+    def __init__(
+        self, kind: str, draw: Callable[..., torch.Tensor] | None = None, p: float = 0.1
+    ) -> None:
+        super().__init__()
+        self.kind, self.p = kind, p
+        self.draw = draw or (
+            lambda shape, seed: torch.ops.prims.inductor_random.default(
+                shape, seed, "rand"
+            )
+        )
+
+    def forward(
+        self, x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        aten, prims = torch.ops.aten, torch.ops.prims
+        seeds = prims.inductor_seeds.default(2, x.device)
+        seed = prims.inductor_lookup_seed.default(seeds, 0)
+        if self.kind == "randint":
+            ints = prims.inductor_randint.default(0, 10, list(x.shape), seed)
+            return ints, aten.add.Tensor(x, ints)
+        draws = self.draw(list(x.shape), seed)
+        if self.kind == "dropout":
+            y = aten.mul.Tensor(
+                aten.mul.Tensor(aten.gt.Scalar(draws, self.p), x), 1 / 0.9
+            )
+            var, mean = aten.var_mean.correction(y, [2], correction=0, keepdim=True)
+            return y, mean, var
+        if self.kind == "raw":
+            return draws, aten.add.Tensor(draws, x)
+        assert self.kind == "sort"
+        return (aten.gather.default(x, 2, aten.sort.default(draws, 2)[1]),)
+
+
+@pytest.mark.parametrize("kind", ["dropout", "raw", "randint", "sort"])
+def test_tier_b_reads_draws_back_where_the_outputs_hold_them(
+    dropout_gate: Callable[..., common.AnchoredGate], kind: str
+) -> None:
+    # A dropout output gives its mask where its other factor is not zero;
+    # raw draws and integers give themselves. Draws that reach the outputs
+    # only through a sort cannot be read back: the baseline's own stream
+    # passes (tier A) and another is unmeasurable. (The integers' baseline is
+    # a stock compile, which draws eager's stream where torch.compile's
+    # default backend runs the ops eagerly: eager then passes tier A.)
+    def own(shape: list[int], seed: torch.Tensor) -> torch.Tensor:
+        return _own_stream(shape, seed)
+
+    baseline = _Variant(kind, own)
+    if kind == "randint":
+        baseline = torch.compile(_Variant(kind))
+    gate = dropout_gate(_Variant(kind), baseline)
+    same = gate.check(_warm_replay(lambda inputs: baseline(*inputs)))
+    assert same["pass"] and same["draws"]["tier"] == "A"
+    eager = gate.check(_warm_replay(lambda inputs: _Variant(kind)(*inputs)))
+    if kind == "sort":
+        assert not eager["pass"] and eager["draws"]["tier"] == "unmeasurable"
+        return
+    tier = "A" if eager["draws"]["same_stream"] else "B"
+    assert eager["pass"] and eager["draws"]["tier"] == tier, eager["draws"]
+    if kind == "dropout":
+        wrong = gate.check(_warm_replay(lambda inputs: _Variant(kind, p=0.5)(*inputs)))
+        assert not wrong["pass"]
+
+
+class _TwoDraws(torch.nn.Module):
+    """Two random ops of one graph, each keyed by its own seed: two dropout
+    masks and an output that reads both (``kind`` "masks"), two raw uniform
+    draws and their difference ("raw"), or raw draws beside a mask and an
+    output that reads both ("mixed"). ``same`` returns the first draws for
+    the second too, as an implementation that reuses one seed for both
+    does."""
+
+    def __init__(
+        self,
+        kind: str,
+        draw: Callable[[list[int], torch.Tensor], torch.Tensor] | None = None,
+        same: bool = False,
+    ) -> None:
+        super().__init__()
+        self.kind, self.same = kind, same
+        self.draw = draw or (
+            lambda shape, seed: torch.ops.prims.inductor_random.default(
+                shape, seed, "rand"
+            )
+        )
+
+    def forward(
+        self, x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        aten, prims = torch.ops.aten, torch.ops.prims
+        seeds = prims.inductor_seeds.default(2, x.device)
+        shape = list(x.shape)
+        first = self.draw(shape, prims.inductor_lookup_seed.default(seeds, 0))
+        second = (
+            first
+            if self.same
+            else self.draw(shape, prims.inductor_lookup_seed.default(seeds, 1))
+        )
+        if self.kind == "raw":
+            return first, second, aten.sub.Tensor(first, second)
+        kept = aten.gt.Scalar(second, 0.1)
+        if self.kind == "mixed":
+            return first, kept, _read_both(first, kept, x, res)
+        keep = aten.gt.Scalar(first, 0.1)
+        return (
+            keep,
+            kept,
+            aten.add.Tensor(aten.mul.Tensor(keep, x), aten.mul.Tensor(kept, res)),
+        )
+
+
+def _read_both(
+    draws: torch.Tensor, kept: torch.Tensor, x: torch.Tensor, res: torch.Tensor
+) -> torch.Tensor:
+    aten = torch.ops.aten
+    return aten.add.Tensor(aten.mul.Tensor(draws, x), aten.mul.Tensor(kept, res))
+
+
+@pytest.mark.parametrize("kind", ["masks", "raw", "mixed"])
+def test_two_random_ops_must_draw_independently(
+    dropout_gate: Callable[..., common.AnchoredGate], kind: str
+) -> None:
+    # Eager's two random ops draw independently, and their read-back sites
+    # agree as independent draws do. An implementation that draws both from
+    # one seed passes every test of one site (each mask, or each raw draw,
+    # is right on its own), and the float64 rerun with its draws gives the
+    # output that reads both its own value (u - u = 0); only the agreement
+    # of the two sites, everywhere, shows the reuse.
+    gate = dropout_gate(_TwoDraws(kind), _TwoDraws(kind, _own_stream))
+    eager = gate.check(_warm_replay(lambda inputs: _TwoDraws(kind)(*inputs)))
+    assert eager["pass"] and eager["draws"]["tier"] == "B", eager["draws"]
+    assert eager["draws"]["pairs"] and all(c["pass"] for c in eager["draws"]["pairs"])
+    reused = gate.check(
+        _warm_replay(lambda inputs: _TwoDraws(kind, _own_stream, same=True)(*inputs))
+    )
+    assert not reused["pass"] and reused["draws"]["tier"] == "B", reused["draws"]
+    assert all(
+        call["pass"]
+        for site in reused["draws"]["read_back"]
+        for call in site.get("calls", [])
+    )
+    pairs = reused["draws"]["pairs"]
+    assert pairs and not any(c["pass"] for c in pairs)
+    # One draw read as its median split and as a mask kept above 0.1 agrees
+    # on 0.6 of the elements, not everywhere.
+    agreement = 0.6 if kind == "mixed" else 1.0
+    assert all(
+        c["observed"] == pytest.approx(agreement, abs=0.01)
+        for c in pairs
+        if "observed" in c
+    )
+    if kind == "masks":
+        return
+    # Raw draws that share part of their value with the other op's draws,
+    # (r + b1) / 2 beside (r + b2) / 2 (or a mask of it): each site is right
+    # on its own, and the median half of the raw draws is the bit b1,
+    # independent of the other site; their correlation (0.25 for two raw
+    # draws, 0.23 against the mask) shows the sharing.
+
+    def shared(inputs: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        shape = list(inputs[0].shape)
+        generator = torch.Generator().manual_seed(int(torch.randint(2**62, ())))
+        r = torch.rand(shape, generator=generator)
+        bits = (torch.rand([2, *shape], generator=generator) > 0.5).float()
+        u, v = (r + bits[0]) / 2, (r + bits[1]) / 2
+        if kind == "mixed":
+            kept = v > 0.1
+            return u, kept, _read_both(u, kept, inputs[0], inputs[1])
+        return u, v, u - v
+
+    part = gate.check(_warm_replay(shared))
+    assert not part["pass"] and part["draws"]["tier"] == "B", part["draws"]
+    assert all(
+        call["pass"]
+        for site in part["draws"]["read_back"]
+        for call in site.get("calls", [])
+    )
+    checks = part["draws"]["pairs"]
+    assert all(c["pass"] for c in checks if "observed" in c)
+    assert not any(c["pass"] for c in checks if "z" in c)
+
+
+# Ranges where int64 arithmetic on the draws wraps: a product with the bin
+# count past 2**63 ([0, 2**62)), and offsets from low past it (the full
+# range); and one next to -2**63 that wraps nothing. (torch.randint itself
+# is not uniform over spans between 2**63 and 2**64 - 1: it takes a 64-bit
+# draw modulo the span.)
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [(0, 2**62), (-(2**63), 2**63 - 1), (-(2**63), -(2**63) + 1000)],
+    ids=["to_2_62", "full", "near_min"],
+)
+def test_wide_integer_ranges_bin_without_overflow(low: int, high: int) -> None:
+    # Right draws bin by comparison against exact edges and pass the
+    # chi-square test, and their uniformized values lie in (0, 1) and pass
+    # the lag test; draws of a wider range than the one declared fail.
+    generator = torch.Generator().manual_seed(0)
+    draws = torch.randint(low, high, (8192,), generator=generator)
+    stats = rng_check.raw_statistics(draws, ("int", low, high))
+    assert stats["in_range"] and stats["pass"], stats
+    uniform = rng_check._uniformized(draws, ("int", low, high))
+    assert bool(((uniform > 0) & (uniform < 1)).all())
+    assert rng_check.lag_statistics(uniform)["pass"]
+    if high - low > 2000:
+        assert not rng_check.raw_statistics(draws, ("int", low, low + 1000))["pass"]
+
+
+def test_a_random_output_the_walk_misses_keeps_the_default_compiles_check(
+    dropout_gate: Callable[..., common.AnchoredGate], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An output that repeats under one seed and differed in another run, but
+    # that no random op the walk knows reaches, keeps the comparison with
+    # the default compile's output that every random output had before, and
+    # is recorded: another stream fails, and so does an output that leaves
+    # the draws out (against the eager reference, the default compile's own
+    # error, the size of the draws, would have passed it). (Here the walk is
+    # made to miss inductor_random, which draws from a seed input.)
+    class Repro(torch.nn.Module):
+        def __init__(self, form: str = "drawn") -> None:
+            super().__init__()
+            self.form = form
+
+        def forward(
+            self, x: torch.Tensor, *rest: torch.Tensor
+        ) -> tuple[torch.Tensor, ...]:
+            seed = torch.tensor(7)
+            missed = torch.ops.prims.inductor_random.default(
+                list(x.shape), seed, "rand"
+            )
+            if self.form == "flipped":  # another stream for the missed draws
+                missed = missed.flip(-1)
+            if self.form == "left out":
+                missed = torch.zeros_like(missed)
+            return torch.rand(x.shape) > 0.5, missed + x
+
+    monkeypatch.setattr(rng_check, "RANDOM_PRIMS", frozenset({"inductor_seeds"}))
+    # The default compile draws its own stream, as Inductor's kernels do.
+    gate = dropout_gate(Repro(), Repro("flipped"))
+    for form in ("drawn", "left out"):
+        verdict = gate.check(_warm_replay(lambda inputs, f=form: Repro(f)(*inputs)))
+        assert not verdict["pass"] and verdict["draws"]["missed_by_walk"] == [1]
+        assert verdict["per_output"][1]["missed_by_walk"]
+    same = gate.check(_warm_replay(lambda inputs: Repro("flipped")(*inputs)))
+    assert same["pass"] and same["per_output"][1]["reference"] == "inductor"
+
+
+def test_an_unreached_output_that_repeated_by_chance_takes_the_reference(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # An output no random op reaches that the gate's two seed-1 runs happened
+    # to repeat (an atomic accumulation at low contention, here a
+    # perturbation of the first unseeded run alone) keeps the comparison with
+    # the default compile it had before: no chance fails it.
+    calls = iter([0.0, 1.0] + [0.0] * 50)
+
+    class Repro(torch.nn.Module):
+        def forward(
+            self, x: torch.Tensor, *rest: torch.Tensor
+        ) -> tuple[torch.Tensor, ...]:
+            noise = next(calls)
+            mask = torch.rand(x.shape) > 0.5
+            return mask, x * 2 + noise
+
+    gate = dropout_gate(Repro(), Repro())
+    assert gate.drawn == {0} and 1 in gate.random
+    verdict = gate.check(_warm_replay(lambda inputs: Repro()(*inputs)))
+    assert verdict["pass"] and verdict["draws"]["missed_by_walk"] == [1]
+    assert verdict["per_output"][1]["reference"] == "inductor"
+
+
+def test_a_walk_that_cannot_run_leaves_the_checks_of_before(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # The walk stops on an op its dispatch mode cannot run (a higher-order
+    # op) after the run drew and wrote into its input: the run it leaves
+    # starts from fresh inputs and seed 1 again, so its random outputs repeat
+    # in the second run and keep today's comparison with the default compile.
+    calls = itertools.count()
+
+    class Stops(_Dropout):
+        def forward(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            out = super().forward(*inputs)
+            if next(calls) == 2:  # the walk's run, after the two detection runs
+                inputs[0].mul_(3)
+                raise NotImplementedError("no rule for this higher-order op")
+            return out
+
+    gate = dropout_gate(Stops(), _Dropout())
+    assert gate.draws is None and gate.walk_error is not None
+    assert gate.random == {0, 1, 2, 3, 4, 5}
+    verdict = gate.check(_warm_replay(lambda inputs: _Dropout()(*inputs)))
+    assert verdict["pass"] and "walk_error" in verdict
+
+
+def test_a_graph_without_random_ops_keeps_its_check(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # No random op: no walk verdict and no second call, the per-output
+    # records of the deterministic check alone.
+    class Repro(torch.nn.Module):
+        def forward(
+            self, x: torch.Tensor, res: torch.Tensor, *rest: torch.Tensor
+        ) -> torch.Tensor:
+            return (x * res).sum(-1)
+
+    calls = []
+
+    def candidate(inputs: list[torch.Tensor]) -> torch.Tensor:
+        calls.append(1)
+        return (inputs[0] * inputs[1]).sum(-1)
+
+    gate = dropout_gate(Repro(), lambda x, res, *rest: (x * res).sum(-1))
+    verdict = gate.check(candidate)
+    assert gate.draws is None and "draws" not in verdict and len(calls) == 1
+    assert verdict["pass"] and verdict["per_output"][0]["ref_dtype"] == "float64"
+
+
+def test_the_mask_and_raw_statistics_hold_their_bounds() -> None:
+    generator = torch.Generator().manual_seed(0)
+    q = (0.9, 0.9)
+    mask = torch.rand(64, 512, generator=generator) < q[0]
+    everywhere = torch.ones_like(mask)
+    assert rng_check.mask_statistics(mask, everywhere, q)["pass"]
+    assert not rng_check.mask_statistics(mask, everywhere, (0.8, 0.8))["pass"]
+    assert rng_check.mask_statistics(mask, everywhere, (0.85, 0.9))["pass"]
+    per_row = (torch.rand(64, 1, generator=generator) < q[0]).expand(64, 512)
+    stats = rng_check.mask_statistics(per_row, everywhere, q)
+    assert not next(n for n in stats["neighbours"] if n["dim"] == 1)["pass"]
+    # Rare drops (q = 0.9995) and a constant mask (q = 1) pass the lag test;
+    # a short row stride in the offsets repeats draws at one lag and fails.
+    rare = torch.rand(64, 4096, generator=generator) < 0.9995
+    assert rng_check.mask_statistics(rare, torch.ones_like(rare), (0.9995, 0.9995))[
+        "pass"
+    ]
+    full = torch.ones(64, 512, dtype=torch.bool)
+    assert rng_check.mask_statistics(full, torch.ones_like(full), (1.0, 1.0))["pass"]
+    # Draws reused as their complements half the output on (1 - u): no
+    # coincidence of the rarer value at that lag, which independence makes
+    # likely, fails as an excess does.
+    half = torch.rand(32, 4096, generator=generator) < 0.5
+    antithetic = torch.cat((half, ~half))
+    everywhere2 = torch.ones_like(antithetic)
+    assert not rng_check.mask_statistics(antithetic, everywhere2, (0.5, 0.5))["pass"]
+    # The keep probability's whole interval holds, one that crosses 0.5 too.
+    low = torch.rand(64, 4096, generator=generator) < 0.85
+    assert rng_check.mask_statistics(low, torch.ones_like(low), (0.85, 0.9))["pass"]
+    across = torch.rand(64, 4096, generator=generator) < 0.51
+    assert rng_check.lag_statistics(across, None, (0.49, 0.51))["pass"]
+    # Integer draws far from 0 keep their offsets from low.
+    far = torch.randint(2**60, 2**60 + 10, (64, 4096), generator=generator)
+    assert rng_check.lag_statistics(
+        rng_check._uniformized(far, ("int", 2**60, 2**60 + 10))
+    )["pass"]
+    strided = torch.rand(64 * 3072 + 1024, generator=generator)
+    strided = strided.as_strided((64, 4096), (3072, 1)) < 0.99
+    lags = rng_check.lag_statistics(strided, None, (0.99, 0.99))
+    assert not lags["pass"] and lags["lag"] == 1024
+    assert "unmeasurable" in rng_check.mask_statistics(
+        mask[:2, :8], everywhere[:2, :8], q
+    )
+    uniform = torch.rand(100000, generator=generator)
+    assert rng_check.raw_statistics(uniform, ("uniform", 0.0, 1.0))["pass"]
+    assert not rng_check.raw_statistics(uniform**2, ("uniform", 0.0, 1.0))["pass"]
+    assert rng_check.raw_statistics(
+        torch.randn(100000, generator=generator), ("normal", 0.0, 1.0)
+    )["pass"]
+    ints = torch.randint(0, 44100, (100000,), generator=generator)
+    assert rng_check.raw_statistics(ints, ("int", 0, 44100))["pass"]
+    assert not rng_check.raw_statistics(ints // 2, ("int", 0, 44100))["pass"]
+    assert not rng_check.raw_statistics(ints + 44100, ("int", 0, 44100))["pass"]
+    assert rng_check.raw_statistics(
+        torch.randperm(50, generator=generator), ("perm", 50)
+    )["pass"]
+    assert not rng_check.raw_statistics(torch.arange(50) % 49, ("perm", 50))["pass"]
+
+
+class _RawDraws(torch.nn.Module):
+    """Draws the graph returns as they are: uniform draws (16-bit ones when
+    asked), random integers, or Bernoulli's float keep mask."""
+
+    def __init__(self, kind: str, fault: str | None = None) -> None:
+        super().__init__()
+        self.kind, self.fault = kind, fault
+
+    def forward(self, x: torch.Tensor, *rest: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        aten = torch.ops.aten
+        if self.kind in ("uniform", "mask"):
+            draws = aten.rand.default([64, 4096])
+            if self.fault == "broadcast":
+                # Evenly spread over [0, 1) (the marginals pass the KS test),
+                # shifted by a draw per call, one row repeated.
+                row = (torch.arange(4096) + aten.rand.default([])) / 4096
+                draws = row.expand(64, 4096).contiguous()
+            if self.fault == "halves":
+                # The same row's fraction in every row, an independent bit on
+                # top: uniform, and its median split is the independent bit.
+                row = (torch.arange(4096) + aten.rand.default([])) / 4096
+                draws = (row.expand(64, 4096) + aten.randint.low(0, 2, [64, 4096])) / 2
+            if self.fault == "stride":
+                # Offsets with a row stride of 3072 for rows of 4096: the
+                # last quarter of each row repeats the next row's first.
+                flat = aten.rand.default([64 * 3072 + 1024])
+                draws = flat.as_strided((64, 4096), (3072, 1)).contiguous()
+            if self.kind == "mask":
+                return (torch.ops.aten.gt.Scalar(draws, 0.1),)
+            return draws, draws * 2
+        if self.kind == "bf16":
+            draws = aten.rand.default([64, 4096], dtype=torch.bfloat16)
+            return draws, draws * 2
+        if self.kind == "int":
+            ints = aten.randint.low(0, 10, [64, 4096])
+            if self.fault == "mod5":
+                # Even counts and an independent median bit, but every row
+                # shares its value mod 5.
+                shared = (torch.arange(4096) % 5).expand(64, 4096)
+                ints = shared + 5 * aten.randint.low(0, 2, [64, 4096])
+            return (ints,)
+        assert self.kind == "bernoulli"
+        mask = aten.bernoulli.p(torch.ones(64, 4096), 0.9)
+        return (mask * 2 if self.fault == "doubled" else mask,)
+
+
+def _flipped(module: torch.nn.Module) -> Callable[..., Any]:
+    """The module's draws in another stream, which still moves with the
+    generator: each output reversed along its last dim."""
+
+    def call(*inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return tuple(out.flip(-1) for out in _flatten(module(*inputs)))
+
+    return call
+
+
+@pytest.mark.parametrize(
+    "kind,fault,verdict",
+    [
+        ("uniform", None, "B"),
+        # One row of draws repeated: the marginals pass, the halves'
+        # neighbours along the repeat agree every time.
+        ("uniform", "broadcast", "fail"),
+        # Draws that repeat a part along a dim inside each median half, and
+        # draws repeated a fixed flattened distance on (a short row stride
+        # in the offsets): the lag test sees both.
+        ("uniform", "halves", "fail"),
+        ("uniform", "stride", "fail"),
+        ("mask", None, "B"),
+        ("mask", "stride", "fail"),
+        ("int", None, "B"),
+        ("int", "mod5", "fail"),
+        ("bernoulli", None, "B"),
+        # A keep mask of 0 and 2 is no mask.
+        ("bernoulli", "doubled", "fail"),
+        # A 16-bit generator's grid is not modeled: tier B decides nothing.
+        ("bf16", None, "unmeasurable"),
+    ],
+)
+def test_tier_b_reads_raw_draws_and_masks_strictly(
+    dropout_gate: Callable[..., common.AnchoredGate],
+    kind: str,
+    fault: str | None,
+    verdict: str,
+) -> None:
+    gate = dropout_gate(_RawDraws(kind), _flipped(_RawDraws(kind)))
+    result = gate.check(_warm_replay(lambda inputs: _RawDraws(kind, fault)(*inputs)))
+    if verdict == "fail":
+        assert not result["pass"] and result["draws"]["tier"] == "B", result["draws"]
+    else:
+        assert result["pass"] == (verdict == "B"), result["draws"]
+        assert result["draws"]["tier"] == verdict
+
+
+def test_ks_sampling_cannot_skip_every_other_element(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Above KS_SAMPLES draws the test takes elements at random places: right
+    # draws at even places and zeros at odd ones fail, where a stride of 2
+    # would read only the even ones.
+    monkeypatch.setattr(rng_check, "KS_SAMPLES", 4096)
+    draws = torch.rand(8192, generator=torch.Generator().manual_seed(0))
+    draws[1::2] = 0.0
+    assert not rng_check.raw_statistics(draws, ("uniform", 0.0, 1.0))["pass"]
+
+
+def test_a_returned_seed_table_feeds_the_float64_rerun(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # An output computed from the seed table (a copy of it, or a seed looked
+    # up in it) holds each call's own seeds: tier B's rerun takes them from
+    # the returned table, and a table that reaches the outputs without being
+    # one leaves tier B undecided.
+    def returned(mask: torch.Tensor, seeds: torch.Tensor, form: str) -> tuple[Any, ...]:
+        if form == "seed":  # the looked-up seed itself
+            return mask, seeds[0].clone()
+        copy = seeds.clone() + 1
+        return (mask, copy, seeds) if form == "table" else (mask, copy)
+
+    class Repro(torch.nn.Module):
+        def __init__(self, form: str) -> None:
+            super().__init__()
+            self.form = form
+
+        def forward(
+            self, x: torch.Tensor, *rest: torch.Tensor
+        ) -> tuple[torch.Tensor, ...]:
+            prims = torch.ops.prims
+            seeds = prims.inductor_seeds.default(2, x.device)
+            seed = prims.inductor_lookup_seed.default(seeds, 0)
+            draws = prims.inductor_random.default(list(x.shape), seed, "rand")
+            mask = torch.ops.aten.gt.Scalar(draws, 0.1)
+            if self.form == "seed":
+                return mask, seed
+            return returned(mask, seeds, self.form)
+
+    class Stand(Repro):
+        def forward(
+            self, x: torch.Tensor, *rest: torch.Tensor
+        ) -> tuple[torch.Tensor, ...]:
+            seeds = torch.ops.prims.inductor_seeds.default(2, x.device)
+            return returned(
+                _own_stream(list(x.shape), seeds[0]) > 0.1, seeds, self.form
+            )
+
+    for form, verdict in (
+        ("table", "B"),
+        ("copy", "unmeasurable"),
+        ("seed", "unmeasurable"),
+    ):
+        gate = dropout_gate(Repro(form), Stand(form))
+        result = gate.check(_warm_replay(lambda inputs, f=form: Repro(f)(*inputs)))
+        assert result["draws"]["tier"] == verdict, (form, result["draws"])
+        assert result["pass"] == (verdict == "B")
+
+
+def test_random_integer_ranges_come_from_the_schema() -> None:
+    # randint's high comes first, randint.low's low; randint_like's tensor
+    # comes before both.
+    def distribution(func: Any, *args: Any) -> tuple[Any, ...] | None:
+        return rng_check._distribution(rng_check.Call(func, args, {}, ()))
+
+    aten = torch.ops.aten
+    assert distribution(aten.randint.default, 10, [4]) == ("int", 0, 10)
+    assert distribution(aten.randint.low, 3, 10, [4]) == ("int", 3, 10)
+    assert distribution(aten.randint_like.default, rng_check.Ref(0), 7) == ("int", 0, 7)
+    assert distribution(aten.uniform_.default, rng_check.Ref(0)) == (
+        "uniform",
+        0.0,
+        1.0,
+    )
+
+
+def test_draws_keyed_by_a_seed_input_take_tier_a_only(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # The seed table is an input: the default compile draws the same numbers
+    # from both generator states, and only matching them shows that an
+    # implementation reads that input. One that hard-codes its seed passes
+    # every statistic of tier B, so tier B is not offered: it fails, as it
+    # did before.
+    class Repro(torch.nn.Module):
+        def __init__(self, draw: Callable[..., torch.Tensor] | None = None) -> None:
+            super().__init__()
+            self.draw = draw
+
+        def forward(
+            self, x: torch.Tensor, *rest: torch.Tensor
+        ) -> tuple[torch.Tensor, ...]:
+            table = (rest[1] * 1000).to(torch.int64)  # the [256] weight as a seed table
+            seed = torch.ops.prims.inductor_lookup_seed.default(table, 0)
+            if self.draw is None:
+                draws = torch.ops.prims.inductor_random.default(
+                    list(x.shape), seed, "rand"
+                )
+            else:
+                draws = self.draw(list(x.shape), seed)
+            mask = torch.ops.aten.gt.Scalar(draws, 0.1)
+            return mask, mask * x
+
+    keyed = Repro(_own_stream)
+    gate = dropout_gate(Repro(), keyed)
+    assert (
+        gate.check(_warm_replay(lambda inputs: keyed(*inputs)))["draws"]["tier"] == "A"
+    )
+    fixed = gate.check(_warm_replay(lambda inputs: Repro(_reused_seed)(*inputs)))
+    assert not fixed["pass"] and fixed["draws"]["tier"] == "A"
+    assert "seed input" in fixed["draws"]["why"][0]
+
+
+def _softmax_inputs() -> list[torch.Tensor]:
+    common.seed_everything(0)
+    return [
+        (torch.randn(8, 64, 256) * 8).to(torch.bfloat16),
+        torch.randn(256).to(torch.bfloat16),
+        torch.tensor([77, 88, 99]),
+    ]
+
+
+class _SoftmaxDropout(torch.nn.Module):
+    """A softmax over the last dim of a bf16 sum, and a dropout of it, with
+    the seed table an input (attention probabilities in a training graph,
+    in Inductor's form). ``fp32_sum`` takes the softmax of the sum in fp32
+    where eager rounds the sum to bf16 first: another valid form of the
+    deterministic part, a few bf16 ulps from eager's. ``scale`` is the
+    dropout's 1 / (1 - p)."""
+
+    def __init__(
+        self,
+        draw: Callable[[list[int], torch.Tensor], torch.Tensor] | None = None,
+        *,
+        fp32_sum: bool = False,
+        scale: float = 1 / 0.9,
+    ) -> None:
+        super().__init__()
+        self.draw = draw or (
+            lambda shape, seed: torch.ops.prims.inductor_random.default(
+                shape, seed, "rand"
+            )
+        )
+        self.fp32_sum, self.scale = fp32_sum, scale
+
+    def forward(
+        self, x: torch.Tensor, bias: torch.Tensor, table: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        aten, prims = torch.ops.aten, torch.ops.prims
+        f32 = torch.float32
+        y = aten.add.Tensor(x, bias)
+        if self.fp32_sum:
+            z = aten.add.Tensor(
+                prims.convert_element_type.default(x, f32),
+                prims.convert_element_type.default(bias, f32),
+            )
+        else:
+            z = prims.convert_element_type.default(y, f32)
+        e = aten.exp.default(aten.sub.Tensor(z, aten.amax.default(z, [-1], True)))
+        softmax = aten.div.Tensor(e, aten.sum.dim_IntList(e, [-1], True))
+        seed = prims.inductor_lookup_seed.default(table, 0)
+        keep = aten.gt.Scalar(self.draw(list(x.shape), seed), 0.1)
+        out = aten.mul.Tensor(aten.mul.Tensor(keep, softmax), self.scale)
+        return y, keep, prims.convert_element_type.default(out, torch.bfloat16)
+
+
+def test_tier_a_judges_floats_on_the_default_compiles_draws_by_the_reference(
+    dropout_gate: Callable[..., common.AnchoredGate], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The seed table is an input, so tier A alone judges the drawn outputs.
+    # An implementation that draws the default compile's masks and takes the
+    # softmax of the fp32 sum misses the default compile's bf16 values by a
+    # few ulps (another valid form, as stock's looped and persistent softmax
+    # kernels are): against the reference with those draws it is within the
+    # default compile's own error, and passes. A wrong mask still fails, and
+    # so does a dropout without its rescale, though its masks are right.
+    # (dropout_gate's patches stand; its inputs give way to these.)
+    monkeypatch.setattr(
+        common, "make_inputs", lambda *args, **kwargs: _softmax_inputs()
+    )
+
+    def replay(call: Callable[[list[Any]], Any]) -> Callable[[list[Any]], Any]:
+        return _warm_replay(call, _softmax_inputs)
+
+    default = _SoftmaxDropout(_own_stream)
+    gate = common.AnchoredGate("r", "s", _SoftmaxDropout(), default, replay=replay)
+
+    def check(module: torch.nn.Module) -> dict[str, Any]:
+        return gate.check(replay(lambda inputs: module(*inputs)))
+
+    fp32 = check(_SoftmaxDropout(_own_stream, fp32_sum=True))
+    assert fp32["pass"] and fp32["draws"]["tier"] == "A", fp32["draws"]
+    assert fp32["draws"]["draws_match"]
+    calls = fp32["per_output"][2]["tier_a"]
+    assert all(c["pass"] and not c["inductor"]["pass"] for c in calls), calls
+    assert all(c["one_ulp_flips"] < c["inductor"]["one_ulp_flips"] for c in calls)
+    wrong = check(_SoftmaxDropout(_reused_seed, fp32_sum=True))
+    assert not wrong["pass"] and "seed input" in wrong["draws"]["why"][0]
+    unscaled = check(_SoftmaxDropout(_own_stream, fp32_sum=True, scale=1.0))
+    assert not unscaled["pass"] and unscaled["draws"]["draws_match"]
+
+
+def test_independence_reads_only_what_both_calls_determine(
+    dropout_gate: Callable[..., common.AnchoredGate], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A dropout output whose other factor holds 0.9% exact zeros: those
+    # elements tell nothing about the mask in either call, and counted as
+    # agreeing they biased the agreement of the two calls past its bound.
+    def big() -> list[torch.Tensor]:
+        common.seed_everything(0)
+        x = torch.randn(64, 65536)
+        x[:, ::111] = 0.0  # 0.9%: as agreements they add 0.18 * 0.009, past 5 sigma
+        return [x]
+
+    monkeypatch.setattr(common, "make_inputs", lambda *args, **kwargs: big())
+
+    class Repro(torch.nn.Module):
+        def __init__(self, flip: bool = False) -> None:
+            super().__init__()
+            self.flip = flip
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            draws = torch.ops.aten.rand.default(list(x.shape))
+            if self.flip:  # another stream of the same draws
+                draws = draws.flip(-1)
+            mask = torch.ops.aten.gt.Scalar(draws, 0.1)
+            return torch.ops.aten.mul.Tensor(
+                torch.ops.aten.mul.Tensor(mask, x), 1 / 0.9
+            )
+
+    def warm(call: Callable[[list[Any]], Any]) -> Callable[[list[Any]], Any]:
+        def run(inputs: list[Any]) -> Any:
+            state = rng_check.rng_state()
+            call(big())
+            rng_check.set_rng_state(state)
+            return call(inputs)
+
+        return run
+
+    stand = Repro(flip=True)
+    gate = common.AnchoredGate("r", "s", Repro(), lambda x: stand(x), replay=warm)
+    verdict = gate.check(warm(lambda inputs: Repro()(*inputs)))
+    assert verdict["pass"] and verdict["draws"]["tier"] == "B", verdict["draws"]
+
+
+@pytest.mark.slow
+def test_tier_b_fails_no_right_draws_in_a_hundred_seeds(
+    dropout_gate: Callable[..., common.AnchoredGate],
+) -> None:
+    # The five-standard-deviation bounds fail right draws about once in 3.5
+    # million tests: eager's draws from 100 pairs of generator states pass.
+    gate = dropout_gate()
+    assert gate.draws is not None
+    eager = _Dropout()
+    for k in range(100):
+        seeds = (1 + 7 * k, 1001 + 13 * k)
+        baseline = rng_check.Baseline(
+            [gate._seeded(lambda i: _Dropout(_own_stream)(*i), s) for s in seeds]
+        )
+        runs = [gate._seeded(lambda i: eager(*i), s) for s in seeds]
+        _, verdict = rng_check.judge(gate.draws, runs, baseline, gate._drawn_reference)
+        assert verdict["pass"] and verdict["tier"] == "B", (k, verdict)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_replay_draws_from_the_generator_state_its_caller_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A graph that draws its seed table from the generator: the replay's
+    # warm-up and fresh inputs move the generator, and the replay still draws
+    # what a direct call from the caller's state draws, anew from another.
+    # (The replay poisons the outputs it holds, which the better-benchmark
+    # checkout's oracle_harness flattens, here one tensor: no checkout.)
+    monkeypatch.setattr(common, "flatten_outputs", lambda value: [value])
+
+    def call(inputs: list[torch.Tensor]) -> torch.Tensor:
+        seeds = torch.ops.prims.inductor_seeds.default(4, inputs[0].device)
+        return torch.cat([seeds.float(), torch.rand(4096, device=inputs[0].device)])
+
+    def inputs() -> list[torch.Tensor]:
+        common.seed_everything(0)
+        return [torch.randn(8, device=DEVICE)]
+
+    def direct(seed: int) -> torch.Tensor:
+        given = inputs()
+        common.seed_everything(seed)
+        return call(given)
+
+    def replayed(seed: int) -> torch.Tensor:
+        given = inputs()
+        common.seed_everything(seed)
+        return bench._replayed(call, inputs)(given)
+
+    with common.gc_paused():
+        assert torch.equal(replayed(1), direct(1))
+        assert torch.equal(replayed(2), direct(2))
+        assert not torch.equal(replayed(1), replayed(2))
 
 
 @pytest.mark.parametrize("shape", [(), (7,), (5, 3), (2, 9), (3, 0), (2, 3, 4)])
@@ -8756,6 +9848,44 @@ def test_a_port_counts_only_while_its_autotune_record_holds_the_timed_kernels(
     assert all(row["helion_triton"] == 80.0 for row in rows)
     every = found["aggregates"]["cold_us"]["all kernels"]
     assert every["kernels"] == 7 and every["triton_vs_inductor_kernels"] == 2
+
+
+def test_a_forced_compile_policy_goes_over_every_points_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``bench.py --compile-policy inductor.emulate_precision_casts=true``
+    (or $BETTER_BENCHMARK_COMPILE_POLICY, which run.sh's --env can carry):
+    every Inductor compile of every point takes the forced options over the
+    point's own policy, as better-benchmark validates a policy."""
+    assert common.parse_compile_policy("") == {}
+    forced = common.parse_compile_policy(" inductor.emulate_precision_casts=true ")
+    assert forced == {"inductor": {"emulate_precision_casts": True}}
+    for bad in ("emulate_precision_casts=true", "inductor.x", "inductor.x=nope"):
+        with pytest.raises(ValueError):
+            common.parse_compile_policy(bad)
+
+    normalized: list[object] = []
+    harness = types.SimpleNamespace(
+        compile_policy_from_config=lambda config: config.get("compile_policy", {}),
+        normalize_compile_policy=lambda policy, source: (
+            normalized.append(policy) or policy
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "repro_harness", harness)
+    monkeypatch.setattr(common, "bb_path", lambda: None)
+    own = {"inductor": {"emulate_precision_casts": False, "other": 1}}
+    monkeypatch.setattr(
+        common,
+        "shape_configs",
+        lambda repro_id: {"s": {"compile_policy": own}, "t": {}},
+    )
+    assert common.compile_policy("r", "s") == own
+    monkeypatch.setattr(common, "FORCED_COMPILE_POLICY", forced)
+    assert common.compile_policy("r", "s") == {
+        "inductor": {"emulate_precision_casts": True, "other": 1}
+    }
+    assert common.compile_policy("r", "t") == forced
+    assert len(normalized) == 2
 
 
 def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrapper(

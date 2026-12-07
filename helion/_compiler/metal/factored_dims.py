@@ -14,15 +14,17 @@ Sources:
 - an iota widening a tile, ``iota(c * u, start=c * tile_begin(u))``
   (:func:`factored_iota`), CuTe's ``match_cute_affine_range_iota`` form;
 - a load at such an iota, one load per part (:func:`factored_load`);
-- ``stack(ts, dim=d + 1)`` merged by a view into dim ``d`` of block ``u``
-  (:func:`stacked`, :func:`merged_stack`), CuTe's
+- ``stack(ts, dim=d + 1)`` merged by a view into dim ``d`` of block ``u``,
+  a tile's or a ``:`` dim's (:func:`stacked`, :func:`merged_stack`), CuTe's
   ``match_cute_stack_reshape_rhs`` form.
 
 The consumers are a store at a factored iota over the same block and
-factor, one store per part (:func:`factored_store`), and a matmul over K
-held as parts: one the MPP planner lowers (``mpp_matmul``), which reads a
-widened slice as a device view or stages the parts, or the scalar
-contraction (``matmul_ops``), which sums each thread's parts' products.
+factor, one store per part (:func:`factored_store`); a matmul: one the MPP
+planner lowers (``mpp_matmul``), which reads a widened slice as a device
+view or stages the parts, over K or over a dim it takes whole, or the
+scalar contraction (``matmul_ops``), which sums each thread's parts'
+products over K; and a matmul operand's tile masks (``_mask_to``), which
+mask each part and hand the parts on to the masked value's own consumers.
 Every producer rejects any other consumer.
 """
 
@@ -112,8 +114,9 @@ def factored_size(size: object) -> tuple[int, int] | None:
 
 
 def _check_value_users(node: Node, what: str) -> None:
-    """Only a store that takes *node* as its value, or a matmul, may consume
-    parts."""
+    """Only a store that takes *node* as its value, a matmul, or a matmul
+    operand's tile masks (``_mask_to``) whose own users pass this check, may
+    consume parts."""
     from .mpp_matmul import planned
 
     for user in node.users:
@@ -128,11 +131,16 @@ def _check_value_users(node: Node, what: str) -> None:
             # A matmul the planner doesn't take sums the parts' products on
             # the scalar contraction (``matmul_ops.scalar_contraction``).
             continue
+        if user.target is _tracing_ops._mask_to and user.args[0] is node:
+            # A matmul operand's tile masks, the same for every part: its
+            # lowering masks each part, and its users are checked in turn.
+            _check_value_users(user, "the masked value")
+            continue
         shape = list(node.meta["val"].shape)
         raise _unsupported(
             f"{what} {node.name} of shape {shape}, which Metal holds as per-thread "
             f"parts, feeds {user.name}; only a store at a widened hl.arange() "
-            "index can consume it"
+            "index or a matmul can consume it"
         )
 
 
@@ -553,7 +561,9 @@ def merged_stack(node: Node, value: StackedValue) -> FactoredValue:
     out_shape = [*node.meta["val"].shape]
     d = value.dim
     c = len(value.parts)
-    block_id = env.get_block_id(in_shape[d - 1]) if d >= 1 else None
+    # The dim before the stacked one: a tile's block, or the reduction dim
+    # of a whole-dim ':' slice, whose index is a block's like any other.
+    block_id = env.resolve_block_id(in_shape[d - 1]) if d >= 1 else None
     merged = [*in_shape[: d - 1], c * in_shape[d - 1], *in_shape[d + 1 :]]
     if not (
         block_id is not None

@@ -9,12 +9,14 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.backend import _reject_launch_unfit_for_shared_reductions
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_collective import collective_config
 from helion._testing.cute_collective import collective_kernel
 from helion._testing.cute_collective import jagged_inputs
+from helion._testing.cute_sibling_roots import two_transposed_gemm_roots
 import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -624,3 +626,59 @@ def test_register_tile_reduction_lays_out_its_tiles() -> None:
     assert "_cute_grouped_reduce_shared_columns" in source
     # Only the vectorized tile's one-vector lane; the row tile walks none.
     assert "lane_1" not in source
+
+
+def test_mma_sibling_cannot_drop_a_k_split_dots_lanes() -> None:
+    # The first root splits K over 8 threads on z and folds its dot over the
+    # kernel's 16 x 16 x 16 lanes; the second root's 4 x 4 tile runs the
+    # universal MMA. 4096 threads exceed the block, and the launch fell back
+    # to block=(16, 16, 1): 256 threads for a fold over 4096 lanes, with the
+    # truncation check lifted by the sibling's cute.gemm.
+    kernel = helion.kernel(
+        two_transposed_gemm_roots,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    bound = kernel._bind_isolated(
+        (
+            torch.empty((64, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
+            torch.empty((64, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
+            torch.empty((16, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
+        )
+    )
+    config = helion.Config(
+        block_sizes=[16, 16, 16, 4, 4, 16], num_threads=[8, 0, 8, 0, 0, 16]
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match=r"groups of 4096 lanes but the launch block \(16, 16, 1\) runs 256",
+    ):
+        bound.to_code(config)
+
+
+@pytest.mark.parametrize(
+    ("helper", "keywords"),
+    [
+        ("_cute_grouped_reduce_shared_two_stage", ""),
+        ("_cute_grouped_reduce_shared_two_stage_fragment", "count=4, "),
+        ("_cute_grouped_reduce_shared_tree", "num_threads=128, "),
+        ("_cute_grouped_reduce_shared_columns", ""),
+    ],
+)
+def test_a_launch_must_run_whole_groups_of_a_shared_fold(
+    helper: str, keywords: str
+) -> None:
+    # Every shared fold of the flattened thread id needs whole groups, and no
+    # more of them than its scratch holds: the scalar two-stage form, the
+    # fragment form the vector-loop sink writes, the shared tree and the
+    # shared columns.
+    call = f"{helper}(v, 'sum', 0.0, lane, {keywords}group_span=128, group_count=2)"
+    statements = ast.parse(f"result = {call}").body
+    for whole_groups in ((128, 1, 1), (64, 4, 1)):
+        _reject_launch_unfit_for_shared_reductions(statements, whole_groups)
+    for short in ((64, 1, 1), (96, 2, 1)):
+        with pytest.raises(helion.exc.BackendUnsupported, match="groups of 128"):
+            _reject_launch_unfit_for_shared_reductions(statements, short)
+    with pytest.raises(helion.exc.BackendUnsupported, match="2 groups of 128"):
+        _reject_launch_unfit_for_shared_reductions(statements, (128, 4, 1))

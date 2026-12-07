@@ -15,6 +15,9 @@ import torch
 from torch._dynamo.convert_frame import compile_lock
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import get_scheduling_for_device
+from torch._inductor.codegen.common import init_backend_registration
 from torch._inductor.codegen.simd import SIMDKernelFeatures
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.triton import TritonKernel
@@ -52,7 +55,9 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .aten_lowering import Lowering
 from .aten_lowering import LoweringContext
+from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
+from .aten_lowering import is_full_slice
 from .aten_lowering import sort_lowering
 from .compile_environment import CompileEnvironment
 from .compile_environment import ConfigValueExpression
@@ -85,9 +90,10 @@ def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
     settings = CompileEnvironment.current().settings
     patch: dict[str, object] = {
         # Lower as for Inductor's Triton backend, whatever cuda_backend the
-        # caller set: with cuda_backend "helion" (helion.inductor), Inductor's
-        # upcast_compute_type() keeps bf16, and x * 0.1 multiplies by
-        # tl.full([], 0.1, tl.bfloat16) rather than tl.float32.
+        # caller set: with cuda_backend "helion" (helion.inductor) before
+        # PyTorch 2.17, Inductor's upcast_compute_type() keeps bf16, and
+        # x * 0.1 multiplies by tl.full([], 0.1, tl.bfloat16) rather than
+        # tl.float32.
         "cuda_backend": "triton",
         # Allow implicit upcasts to FP32 for elementwise math correctness
         "triton.codegen_upcast_to_fp32": True,
@@ -101,9 +107,36 @@ def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
     return inductor_config.patch(patch)
 
 
+class HelionGraphLowering(GraphLowering):
+    """The ``GraphLowering`` Helion lowers its device graphs under."""
+
+    def has_feature(
+        self,
+        device: ir.IRNode | torch.device | None,
+        feature: BackendFeature,
+    ) -> bool:
+        """A device that Inductor has no scheduling for has no backend
+        feature.  Inductor asks which features a device's scheduling has and
+        asserts that the device has a scheduling.  Helion also lowers ops of
+        tensors on a device Inductor generates no code for: a kernel bound
+        on ``meta`` tensors, which have a shape and no storage.  Since
+        https://github.com/pytorch/pytorch/pull/207500 the lowering of every
+        reduction asks for a feature of its input's device
+        (``LOGICAL_INDEX_ARGREDUCE``), where it asked by backend name
+        before, so a ``sum`` on ``meta`` failed with "no scheduling
+        registered for device meta".  No feature is the answer the name
+        checks gave such a device."""
+        device_type = ir.get_device_type(device)
+        if device_type is not None:
+            init_backend_registration()
+            if get_scheduling_for_device(device_type) is None:
+                return False
+        return super().has_feature(device, feature)
+
+
 def prepare_graph_lowerings(graph: torch.fx.Graph) -> None:
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = HelionGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )
@@ -131,7 +164,7 @@ def prepare_added_node_lowering(graph: torch.fx.Graph, node: Node) -> None:
     """``prepare_graph_lowerings`` for one node added to ``graph`` after the
     graph's lowerings were prepared (its inputs already carry ``meta["val"]``)."""
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = HelionGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )
@@ -299,6 +332,11 @@ def prepare_node_lowering(
         _refuse_a_0dim_selection(node)
     if backend_lowering is not None:
         node.meta["lowering"] = backend_lowering
+        return
+
+    if is_full_slice(node):
+        # A no-op view (``aten_lowering.is_full_slice``) passes its input through.
+        node.meta["lowering"] = alias_lowering
         return
 
     if node.target in aten_lowering_dispatch:
@@ -739,7 +777,7 @@ def dummy_gm() -> torch.fx.GraphModule:
     return torch.fx.symbolic_trace(lambda: None)
 
 
-class FakeGraphLowering(GraphLowering):
+class FakeGraphLowering(HelionGraphLowering):
     def __init__(self) -> None:
         env = CompileEnvironment.current()
         super().__init__(dummy_gm(), shape_env=env.shape_env)

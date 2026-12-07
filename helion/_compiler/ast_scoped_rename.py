@@ -25,20 +25,28 @@ EXPRESSION_SCOPES = (
 )
 
 
-def _lambda_locals(fn: ast.Lambda) -> set[str]:
-    names = {a.arg for a in ast.iter_child_nodes(fn.args) if isinstance(a, ast.arg)}
-    # Walrus assignments in comprehensions belong to the containing function.
-    # A nested lambda owns its body, but its defaults execute in this scope.
-    pending: list[ast.AST] = [fn.body]
+def enclosing_named_expr_targets(expr: ast.AST) -> set[str]:
+    """Walrus bindings in this expression that belong to its containing scope."""
+    names: set[str] = set()
+    pending = [expr]
     while pending:
         node = pending.pop()
         if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
             names.add(node.target.id)
+        # A comprehension binds walruses in its enclosing function.
+        # A lambda owns its body, but evaluates its defaults in this scope.
         if isinstance(node, ast.Lambda):
             pending.append(node.args)
         else:
             pending.extend(ast.iter_child_nodes(node))
     return names
+
+
+def _lambda_locals(fn: ast.Lambda) -> set[str]:
+    parameters = {
+        a.arg for a in ast.iter_child_nodes(fn.args) if isinstance(a, ast.arg)
+    }
+    return parameters | enclosing_named_expr_targets(fn.body)
 
 
 def _target_names(target: ast.expr) -> set[str]:

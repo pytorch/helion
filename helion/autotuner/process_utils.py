@@ -11,8 +11,14 @@ import threading
 
 def start_isolated_process_group() -> None:
     """Keep compiler grandchildren killable when their worker times out."""
-    with contextlib.suppress(OSError):
+    try:
         os.setsid()
+    except OSError:
+        # Try a separate group in the existing session when setsid fails.
+        # The parent uses the worker's group to cancel its descendants.
+        if os.getpgrp() != os.getpid():
+            with contextlib.suppress(OSError):
+                os.setpgid(0, 0)
 
 
 # Serializes start_without_collection: the collection setting is

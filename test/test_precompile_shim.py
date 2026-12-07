@@ -12,6 +12,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -326,21 +327,10 @@ def test_child_seen_exited_by_the_queue_keeps_its_compile_time() -> None:
     assert future.end_time == ended
 
 
-def _leave_a_sleeper(pid_path: str) -> None:
-    """Precompiler of a child that succeeds and leaves a process behind in
-    its process group."""
-    sleeper = subprocess.Popen(["sleep", "600"])
-    Path(pid_path).write_text(str(sleeper.pid))
-
-
-def _gone(pid: int) -> bool:
-    """Whether process ``pid`` has exited (a zombie counts)."""
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
-    except (FileNotFoundError, ProcessLookupError):
-        # Reaped; between the open and the read, the read raises ESRCH.
-        return True
-    return state == "Z"
+def _leave_a_grandchild(endpoint: int, group_path: str) -> None:
+    """Leave a process that echoes on a socket and exits if the test closes it."""
+    child = subprocess.Popen(["cat"], stdin=endpoint, stdout=endpoint)
+    Path(group_path).write_text(f"{child.pid} {os.getpgid(child.pid)}")
 
 
 def _release_then_interrupt(process: mp.process.BaseProcess) -> None:
@@ -348,52 +338,65 @@ def _release_then_interrupt(process: mp.process.BaseProcess) -> None:
     raise KeyboardInterrupt
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
-@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
+@pytest.mark.parametrize(
+    "interrupted,session_denied", [(False, False), (True, False), (False, True)]
+)
 def test_cancel_kills_what_a_child_the_queue_released_left_behind(
-    interrupted: bool,
+    interrupted: bool, session_denied: bool
 ) -> None:
-    """The queue releases a child it sees exited before it completes the
-    future. Cancelled in between (an earlier future's result raised), the
-    future's process group is still killed, as it was through the process
-    object; also when the release itself was interrupted (Ctrl-C), which
-    on Python 3.12 and later leaves a process object whose pid cannot be
-    read (before 3.12 the object is not closed, and the case passes with
-    either order of the release)."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pid_path = os.path.join(tmpdir, "sleeper.pid")
+    """The group remains cancellable after the queue releases the worker.
+
+    On Python 3.12+, the interrupted release can leave a closed process
+    object whose PID is no longer readable.
+    """
+    parent, endpoint = socket.socketpair()
+    with tempfile.TemporaryDirectory() as tmpdir, parent, endpoint:
+        parent.settimeout(30)
+        group_path = os.path.join(tmpdir, "group")
         futures, processes = _fork_futures(
-            tmpdir, functools.partial(_leave_a_sleeper, pid_path), 1, jobs=1
+            tmpdir,
+            functools.partial(_leave_a_grandchild, endpoint.fileno(), group_path),
+            1,
+            jobs=1,
         )
         (future,) = futures
-        future.start()
+        with (
+            patch.object(os, "setsid", side_effect=PermissionError)
+            if session_denied
+            else contextlib.nullcontext()
+        ):
+            future.start()
+        endpoint.close()
         _join_exited(processes[0])
-        sleeper = int(Path(pid_path).read_text())
-        try:
-            if interrupted:
-                with (
-                    patch.object(
-                        precompile_future_module,
-                        "release_exited_process",
-                        _release_then_interrupt,
-                    ),
-                    pytest.raises(KeyboardInterrupt),
-                ):
-                    future._reap_exited()
-            else:
+        worker_pid = processes[0].pid
+        grandchild, group = map(int, Path(group_path).read_text().split())
+        assert group == worker_pid, (worker_pid, grandchild, group)
+        if interrupted:
+            with (
+                patch.object(
+                    precompile_future_module,
+                    "release_exited_process",
+                    _release_then_interrupt,
+                ),
+                pytest.raises(KeyboardInterrupt),
+            ):
                 future._reap_exited()
-            # A child that succeeded: its group is left alone until then.
-            assert future.exitcode == 0 and future.phase == "released"
-            assert not _gone(sleeper)
-            PrecompileFuture._cancel_all(futures)
-            deadline = time.monotonic() + 30
-            while not _gone(sleeper) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert _gone(sleeper)
-        finally:
-            if not _gone(sleeper):
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(sleeper, signal.SIGKILL)
+        else:
+            future._reap_exited()
+        assert future.exitcode == 0 and future.phase == "released"
+        # The worker has exited. Its grandchild is the sole peer of this
+        # socket, and a reply proves it is still running before cancellation.
+        parent.sendall(b"r")
+        assert parent.recv(1) == b"r"
+        PrecompileFuture._cancel_all(futures)
+        try:
+            assert parent.recv(1) == b""
+        except TimeoutError:
+            pytest.fail(
+                f"grandchild {grandchild} in group {group} survived cancellation "
+                f"of worker {worker_pid} (phase={future.phase}, ok={future.ok})"
+            )
     assert future.ok is False
     assert_released(processes[0])
 

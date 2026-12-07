@@ -131,6 +131,7 @@ def compiler_promotion_specialization_key(
 def compiler_seed_specialization_facts(
     backend: str,
     fired_heuristics: tuple[str, ...] | list[str],
+    env: CompileEnvironment | None = None,
 ) -> frozenset[CompilerHeuristicSpecializationFact]:
     """Return device facts needed by compiler seeds that actually fired.
 
@@ -148,7 +149,13 @@ def compiler_seed_specialization_facts(
         fact
         for heuristic in heuristics
         if heuristic.name in fired
-        for fact in heuristic.CACHE_SPECIALIZATION_FACTS
+        # With the binding's environment, a heuristic may narrow its facts
+        # (``AutotunerHeuristic.seed_specialization_facts``).
+        for fact in (
+            heuristic.CACHE_SPECIALIZATION_FACTS
+            if env is None
+            else heuristic.seed_specialization_facts(env)
+        )
     )
 
 

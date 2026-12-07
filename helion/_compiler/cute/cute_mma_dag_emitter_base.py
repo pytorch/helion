@@ -1389,6 +1389,9 @@ class MmaDagEmitterBase:
     # whole rows); the warp emitter's packets and per-lane loads zero-fill
     # them as they are staged.
     masked_tile_windows = False
+    # The loop values of the iteration whose tiles a ring prologue or refill
+    # is issuing (the warp emitter sets it around ``emit_issue``).
+    issue_values: dict[int, str] | None = None
 
     # The state the subclasses' constructors set up (the warp emitter builds
     # its mma.sync warp grids and tile map on top; the tcgen05 emitters set
@@ -1593,21 +1596,26 @@ class MmaDagEmitterBase:
         *,
         readonly: bool = False,
         pred_hi: str | None = None,
+        hi_address: str | None = None,
     ) -> tuple[str, str]:
         """Two adjacent elements widened to fp32 or int32 scalars (zeros
         under a false Int32 ``pred``). ``pred_hi``: the second element's own
-        predicate where the two load singly (``pair_preds``)."""
+        predicate where the two load singly (``pair_preds``); ``hi_address``:
+        its address where it does not follow the first (``pair_hi_address``)."""
         lo, hi = self.df.new_var("md_lo"), self.df.new_var("md_hi")
         suffix = "" if pred is None else "_pred"
         args = _load_args(address, pred, readonly)
-        # A byte pair must read exactly two bytes, including at an odd base.
-        if not paired or dtype in (torch.int8, torch.uint8):
+        # A byte pair must read exactly two bytes, including at an odd base;
+        # an int32 pair loads as two integer words.
+        if not paired or dtype in (torch.int8, torch.uint8, torch.int32):
             self.emit(
                 f"{lo} = {self.scalar_load(address, dtype, pred, readonly=readonly)}"
             )
             hi_pred = pred if pred_hi is None else pred_hi
+            if hi_address is None:
+                hi_address = f"{address} + {dtype.itemsize}"
             self.emit(
-                f"{hi} = {self.scalar_load(f'{address} + {dtype.itemsize}', dtype, hi_pred, readonly=readonly)}"
+                f"{hi} = {self.scalar_load(hi_address, dtype, hi_pred, readonly=readonly)}"
             )
         elif dtype == torch.float32:
             self.emit(f"{lo}, {hi} = {_RUNTIME}.ldg_v2_f32{suffix}({args})")
@@ -1682,6 +1690,39 @@ class MmaDagEmitterBase:
                 )
                 self.set_tile_leaf(load, 4 * q + byte, value)
 
+    def pair_hi_address(self, access: Access, coords: Coords) -> str | None:
+        """The address of the second element of a per-lane pair whose first
+        sits at ``coords``: its next column's, where the columns are not
+        contiguous, ``None`` where they are (it follows the first element).
+
+        A register pair holds columns ``col`` and ``col + 1`` of the
+        fragment's row.  Over ``xt = x.t()`` ([K, M] with strides (1, K)),
+        the B fragment's columns are M's: ``col + 1`` sits K elements on,
+        while the element after the first is the next K row's::
+
+            md_lb = (
+                md_p_5
+                + cutlass.Int64(md_L1_rowl) * 2
+                + cutlass.Int64(md_L1_coll) * 1024
+            )
+            md_lo = _helion_mma_dag.ldg_bf16_as_f32(md_lb, nc=True)
+            md_hi = _helion_mma_dag.ldg_bf16_as_f32(md_lb + 1024, nc=True)
+
+        (``md_lb + 2``, row ``rowl + 1`` of column ``coll``, multiplied the
+        wrong products: bf16 ``w @ (x + y).t()`` over [512, 64] views was
+        off by up to 7.6.)"""
+        if access.tile_dim_strides[1] == 1:
+            return None
+        positions = access.tile_positions
+        second = list(coords)
+        # (the column's immediate bumped, so the address folds onto the first
+        # load's base: ``(md_L1_coll + 8)`` becomes ``(md_L1_coll + 9)``)
+        lane, offset = _split_coord(coords[positions[1]])
+        second[positions[1]] = (
+            str(offset + 1) if lane is None else f"({lane} + {offset + 1})"
+        )
+        return self.address(access, tuple(second))
+
     def pairs_aligned(self, access: Access, cols_pos: int) -> bool:
         """Whether adjacent elements along tile dim ``cols_pos`` may move as
         one aligned pair (contiguous columns, pair-aligned strides and base)."""
@@ -1690,7 +1731,9 @@ class MmaDagEmitterBase:
         es = access.dtype.itemsize
         if access.tile_dim_strides[cols_pos] != 1:
             return False
-        if not cute_tensor_base_is_aligned(self.env, access.fake, 2 * es):
+        if not cute_tensor_base_is_aligned(
+            self.env, access.fake, 2 * es, symbolic_sizes=True
+        ):
             return False
         return all(
             (stride * es) % (2 * es) == 0 for stride in access.strides if stride != 1
@@ -1852,10 +1895,29 @@ class MmaDagEmitterBase:
         terms = []
         if block < self.plan.size(axis):
             terms.append(f"{coord} < {block}")
-        if axis.extent % block:
-            terms.append(f"{self.axis_base(axis)} + {coord} < {axis.extent}")
+        if not axis.divides(block):
+            base = self.axis_base(axis)
+            issue_values = self.issue_values
+            if (
+                axis.kind == AXIS_LOOP
+                and issue_values is not None
+                and axis.loop in issue_values
+            ):
+                # A ragged loop axis checked for an iteration being issued
+                # (a ring prologue or refill): that iteration's base.
+                base = f"({self.axis_product(axis, self.axis_offset(axis, issue_values[axis.loop]))})"
+            terms.append(f"{base} + {coord} < {self.axis_extent(axis)}")
         assert terms, "in_bounds of an axis that is not ragged"
         return f"({' and '.join(terms)})"
+
+    def axis_extent(self, axis: Axis) -> str:
+        """The extent of ``axis`` in the kernel: its literal, or the runtime
+        size of a dynamic root axis (``Axis.dynamic``), a kernel argument."""
+        if not axis.dynamic:
+            return str(axis.extent)
+        size = self.env.block_sizes[axis.block_id].size
+        assert isinstance(size, torch.SymInt)
+        return f"({self.df.sympy_expr(cast('sympy.Expr', size._sympy_()))})"
 
     def bounds(self, access: Access, coords: Coords) -> str | None:
         """The Boolean saying the element of ``access`` at ``coords`` exists
@@ -2086,7 +2148,10 @@ class MmaDagEmitterBase:
         if hoist.loop < 0 or self.program.level(access) != hoist.loop:
             return None
         loop = self.program.loops[hoist.loop]
-        if not loop.innermost or len(loop.axes) > 1:
+        # An outer loop's own body (the epilogue of its nested loops, which
+        # ``emit_outer_iteration`` refills after) qualifies as well: the
+        # next iteration's loads land while its nested loops run.
+        if len(loop.axes) > 1:
             return None
         if self.fewest_trips(loop) < 2:
             # Nothing to run ahead of: the refill never executes, and the

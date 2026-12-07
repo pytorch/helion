@@ -102,8 +102,30 @@ def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return prefix, reused
 
 
+def _gathered_rows(table: torch.Tensor, rows: hl.Tile) -> torch.Tensor:
+    """``table[rows, :]`` read with an index written in a helper function: ``rows.index[:, None]`` traces through
+    dispatch, as a full ``aten.slice`` of the tile index and an ``unsqueeze``."""
+    r = rows.index[:, None]
+    c = hl.arange(table.size(1))[None, :]
+    return hl.load(table, [r, c])
+
+
 @onlyBackends(["triton", "cute"])
 class TestIndexing(RefEagerTestBase, TestCase):
+    def test_host_row_index_writes_the_selected_row_each_call(self) -> None:
+        @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[]))
+        def update(x: torch.Tensor, at: int) -> torch.Tensor:
+            row = x[at]
+            for tile in hl.tile(row.size(0), block_size=4):
+                row[tile] += 3
+            return x
+
+        for at in (0, 2, -1):
+            x = torch.arange(24, dtype=torch.int32, device=DEVICE).reshape(3, 8)
+            expected = x.clone()
+            expected[at] += 3
+            torch.testing.assert_close(update(x, at), expected)
+
     @skipIfRefEager(
         "Test is block size dependent which is not supported in ref eager mode"
     )
@@ -3908,6 +3930,20 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected = x_data * expanded_scale
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
+
+    def test_tile_index_subscript_in_a_helper_function(self):
+        # The full slice of ``_gathered_rows`` lowers as a no-op view; Inductor's slice lowering returned a view the
+        # Triton device code could not hold (InductorLoweringError).
+        @helion.kernel(static_shapes=True)
+        def gather(table: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(table)
+            for rows in hl.tile(table.size(0)):
+                out[rows, :] = _gathered_rows(table, rows)
+            return out
+
+        table = torch.randn((64, 16), device=DEVICE, dtype=torch.float32)
+        _, result = code_and_output(gather, (table,), block_size=[16])
+        torch.testing.assert_close(result, table, rtol=0, atol=0)
 
     def test_tile_index_floor_div_block_larger_than_dim(self):
         """Test tile.index // divisor when block_size > actual dimension.

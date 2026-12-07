@@ -76,6 +76,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 from ... import exc
 from ..compile_environment import _replay_tensor_input_source
 from .metal_launcher import DEFAULT_BLOCK_DIMS
+from .metal_launcher import MAX_GRID_X
 from .metal_launcher import check_launcher_kwargs
 
 if TYPE_CHECKING:
@@ -376,13 +377,15 @@ def _one_launch(
         )
     ]
     guards = (*divisors, *guards)
+    # metal_jit's launch limit (``metal_launcher.check_grid``).
+    grid_limit = sympy.Le(grid_exprs[0], MAX_GRID_X)
     # Under the guards that pin symbols, the others hold with the numbers.
     all_guards = _unique(
         [
             *(g for g in nonempty if not g.free_symbols <= pinned.keys()),
             *(
                 g if g in pins else pin(g)
-                for g in (*guards, *own)
+                for g in (*guards, *own, grid_limit)
                 if g in pins or not _always(pin(g))
             ),
         ]

@@ -138,12 +138,25 @@ def subscript_index_scale(
     here recovers both. Non-affine forms return ``(None, 1)`` -- assume coalesced
     rather than guess a penalty.
     """
+    block_id, scale, _ = subscript_index_chain(env, subscript)
+    return block_id, scale
+
+
+def subscript_index_chain(
+    env: CompileEnvironment, subscript: object
+) -> tuple[int | None, int, bool]:
+    """``subscript_index_scale``'s ``(block_id, index_scale)``, and whether its
+    walk met a multiplier written as an integer, 1 or less included: static
+    shapes trace a multiplier the host computes as its value, so a caller that
+    must answer the same at every shape asks whether one is written rather
+    than what it is."""
     info = subscript_tile_info(env, subscript)
     if info is not None:
-        return info.block_id, 1
+        return info.block_id, 1, False
     if not isinstance(subscript, torch.fx.Node):
-        return None, 1
+        return None, 1, False
     scale = 1
+    multiplied = False
     node: torch.fx.Node = subscript
     # Bounded walk down an affine chain; the idiomatic form is 1-2 links deep.
     for _ in range(8):
@@ -155,6 +168,7 @@ def subscript_index_scale(
             if not isinstance(factor, int):
                 # x * tile form: the int may be on either side.
                 factor, operand = operand, factor
+            multiplied = multiplied or isinstance(factor, int)
             if (
                 isinstance(factor, int)
                 and factor >= 1
@@ -163,7 +177,7 @@ def subscript_index_scale(
                 scale *= factor
                 node = operand
                 continue
-            return None, 1
+            return None, 1, multiplied
         if target is torch.ops.aten.add.Tensor and len(args) == 2:
             offset, operand = args[1], args[0]
             if not isinstance(offset, int):
@@ -171,21 +185,21 @@ def subscript_index_scale(
             if isinstance(offset, int) and isinstance(operand, torch.fx.Node):
                 node = operand
                 continue
-            return None, 1
+            return None, 1, multiplied
         # Reached the base of the chain: either a tile-provenance node or a
         # ``tile_index`` HOP whose own argument carries the provenance.
         base = subscript_tile_info(env, node)
         if base is not None:
-            return base.block_id, scale
+            return base.block_id, scale, multiplied
         inner = args[0] if args else None
         if isinstance(inner, torch.fx.Node):
             base = subscript_tile_info(env, inner)
             if base is not None:
-                return base.block_id, scale
+                return base.block_id, scale, multiplied
             node = inner
             continue
-        return None, 1
-    return None, 1
+        return None, 1, multiplied
+    return None, 1, multiplied
 
 
 def exact_tile_block_ids(
@@ -3227,12 +3241,13 @@ class SubscriptIndexing(NamedTuple):
         def _is_size_one(size: int | torch.SymInt) -> bool:
             return env.known_equal(size, 1)
 
-        # A size-1 dimension contributes offset 0, so its term is dropped. That
-        # also drops its shape, so track whether a block shaped term survives.
+        # A size-1 dimension, or one indexed by the literal 0, contributes offset
+        # 0, so its term is dropped and this offset requests no stride for it.
+        # That also drops its shape, so track whether a block shaped term survives.
         index_expr = []
         block_shaped = False
         for i, idx in enumerate(per_dim.dim_index_exprs):
-            if not _is_size_one(fake_value.size(i)):
+            if idx != "0" and not _is_size_one(fake_value.size(i)):
                 stride = state.device_function.tensor_stride(fake_value, i).name
                 if wide_offsets:
                     # Descriptor coordinates are Int32; the strided storage

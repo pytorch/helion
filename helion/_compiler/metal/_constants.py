@@ -11,6 +11,12 @@ from __future__ import annotations
 import torch
 from torch._inductor.codegen.mps import DTYPE_TO_METAL as _INDUCTOR_DTYPE_TO_METAL
 
+#: The module global that marks a kernel compiled under its ``fast_math``
+#: setting (``MetalBackend.launcher_keyword_args``), which MSL emission reads:
+#: the max and min helpers it takes (``c10_helpers.FAST_HELPERS``) and its
+#: row values' folds (``EmitState.fast_folds``).
+FAST_MATH_GLOBAL = "_METAL_FAST_MATH"
+
 # Metal SIMD-group width on all Apple GPUs.  ``c10/metal/reduction_utils.h``
 # hardcodes the same assumption (see its "simdgroup is 32" comment).
 SIMD_WIDTH = 32

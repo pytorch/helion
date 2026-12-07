@@ -28,6 +28,7 @@ import helion
 from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
     CuteTcgen05DefaultTileHeuristic,
 )
+from helion._compiler.cute.dense_aligned_n import carrier_n
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_defaults
 from helion._hardware import get_hardware_info
 from helion._testing import DEVICE
@@ -38,9 +39,11 @@ from helion._testing import skipIfNotCUDA
 from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
+from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import promoted_bias_mm_into
+from helion._testing.cute_dense_tcgen05 import relu_mm
 from helion._testing.cute_dense_tcgen05 import scale_bias_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
@@ -120,6 +123,11 @@ def _gemm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Ten
             acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc.to(out.dtype)
     return out
+
+
+# The direct (register-to-global) store of
+# ``test_batched_256_row_pairs_run_aligned_widths``.
+_DIRECT: dict[str, object] = {"tcgen05_c_store_mode": "direct"}
 
 
 def _flat_config(block_sizes: list[int], stages: int = 4) -> helion.Config:
@@ -220,11 +228,16 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
         self._check(_bias_gemm, (a, b, bias), a @ b + bias, [128, 256, 64])
 
     def test_rows_below_the_tile(self) -> None:
-        # Decode-shaped GEMMs: M below the 64-row tile is one zero-filled tile.
-        for rows in (16, 2):
+        # Decode-shaped GEMMs: M below the 64-row tile is one zero-filled tile,
+        # a single row included (its block overshoots the extent of one).
+        for rows in (16, 2, 1):
             a = torch.randn(rows, 4096, device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn(4096, 2048, device=DEVICE, dtype=torch.bfloat16)
             self._check(_gemm, (a, b), a @ b, [64, 64, 64])
+        # ... and a batch of single rows (a decode bmm as written).
+        a = torch.randn(4, 1, 1024, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(4, 1024, 256, device=DEVICE, dtype=torch.bfloat16)
+        self._check(_bmm, (a, b), torch.bmm(a, b), [1, 64, 128, 64])
 
     def test_ragged_batched(self) -> None:
         a = torch.randn(4, 256, 1000, device=DEVICE, dtype=torch.bfloat16)
@@ -512,6 +525,77 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             bound(a, b, out)
             torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
 
+    def _run_batched_aligned_pairs(
+        self,
+        cases: tuple[tuple[int, int, int, int, bool, int, int, int, str, dict], ...],
+    ) -> None:
+        """Run ``_bmm_into`` on the aligned-N CTA pairs over a batch
+        (``DenseGemmFacts.batch``) for each case (batch, m, n, k, transposed,
+        pair M, physical width, AB stages, batch raster, other knobs): a
+        physical width behind its power-of-two carrier block size, each
+        matrix's last N tile zero-filled by the loads and clipped at its own
+        edge by the 3-D TMA store (the batch is its own tensor-map dim), the
+        persistent walk crossing matrices (more tiles than CTA pairs). The
+        NaN-filled outputs show that every tile is written, none past its
+        matrix."""
+        for batch, m, n, k, transposed, block_m, width, stages, raster, extra in cases:
+            a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            args = (b.mT, a.mT, out.mT) if transposed else (a, b, out)
+            bound = _bmm_into.bind(args)
+            config = bound.config_spec.default_config()
+            config.config.update(
+                block_sizes=[1, block_m, carrier_n(width), 64],
+                tcgen05_tile_n=width,
+                pid_type="persistent_interleaved",
+                tcgen05_persistence_model="static_persistent",
+                tcgen05_cluster_m=2,
+                tcgen05_cta_group="two",
+                tcgen05_ab_stages=stages,
+                tcgen05_batch_raster=raster,
+                **extra,
+            )
+            code = bound.to_code(config)
+            self.assertIn(f"CtaGroup.TWO, ({block_m}, {width})", code)
+            if extra is not _DIRECT:
+                self.assertIn(
+                    f"tcgen05_tma_store_tensor, ({block_m}, {width}, 1)", code
+                )
+                # every tile on the TMA store, none on the element-wise SIMT one
+                self.assertNotIn("tcgen05_edge_pred", code)
+            bound.set_config(config)
+            bound(*args)
+            torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
+
+    def test_batched_128_row_pairs_run_transposed_aligned_widths(self) -> None:
+        # The transposed product (out[i].T = b[i].T @ a[i].T, a column-major
+        # output) on the 128-row pair at 160 columns (1000 = 6 x 160 + 40),
+        # under both batch rasters, and at 112 columns (1000 = 8 x 112 + 104;
+        # a CTA's last tile staged in its drained A ring).
+        self._run_batched_aligned_pairs(
+            (
+                (12, 1000, 128, 256, True, 128, 160, 6, "batch_slowest", {}),
+                (12, 1000, 128, 256, True, 128, 160, 6, "batch_fastest", {}),
+                (12, 1000, 128, 256, True, 128, 112, 8, "batch_slowest", {}),
+            )
+        )
+
+    def test_batched_256_row_pairs_run_aligned_widths(self) -> None:
+        # As written, the 256-row pair at 160 (480 = 3 x 160) and 224 columns
+        # (1000 = 4 x 224 + 104), on the D ring's TMA store and on the direct
+        # store (whole tiles; predicated past each matrix's N).
+        self._run_batched_aligned_pairs(
+            (
+                (16, 512, 480, 128, False, 256, 160, 6, "batch_slowest", {}),
+                (20, 256, 1000, 128, False, 256, 224, 5, "batch_fastest", {}),
+                (16, 512, 480, 128, False, 256, 160, 6, "batch_slowest", _DIRECT),
+                (20, 256, 1000, 128, False, 256, 224, 5, "batch_slowest", _DIRECT),
+            )
+        )
+
     def test_batched_128_row_pairs_over_an_m_edge(self) -> None:
         # The persistent 128-row CTA pairs over matrices 80 or 96 rows tall
         # (tcgen05_batched_pair128_m_edge): the second CTA's A rows past M are
@@ -551,6 +635,57 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             self.assertIn("CtaGroup.TWO", code)
             self.assertIn("tcgen05_gC3d", code)
             self.assertNotIn("tcgen05_edge_pred", code)
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
+
+    def test_batched_128_row_pairs_over_tall_ragged_matrices(self) -> None:
+        # The persistent 128-row CTA pairs over matrices taller than one pair
+        # tile whose M neither 64- nor 128-row tiles divide (the planner's
+        # batched_pair128_matrix): every matrix ends in a partial pair tile,
+        # whose A rows past M are zero-filled per matrix (the batch is its
+        # own tensor-map dim) and whose 3-D TMA store clips at M, so no tile
+        # writes into the next matrix. M = 1000 leaves 104 rows in the last
+        # tile (40 on its second CTA) over a K tail (K = 15 x 64 + 40, b
+        # N-major); M = 136 leaves none on the second CTA, whose box is
+        # zero-filled and its store clipped whole; M = 200 sits beside an N
+        # edge (N = 80 on a 128-wide tile) and a K tail (K = 2 x 64 + 8) over
+        # an M-major a. The NaN-filled outputs show that every tile is
+        # written.
+        for batch, m, n, k, a_m_major, b_k_major, block_n, pid_type in (
+            (8, 1000, 64, 1000, False, False, 64, "persistent_interleaved"),
+            (6, 136, 128, 128, False, True, 128, "persistent_blocked"),
+            (6, 200, 80, 136, True, False, 128, "persistent_blocked"),
+        ):
+            if a_m_major:
+                a = torch.randn(batch, k, m, device=DEVICE, dtype=torch.bfloat16)
+                a = a.transpose(1, 2)
+            else:
+                a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            if b_k_major:
+                b = torch.randn(batch, n, k, device=DEVICE, dtype=torch.bfloat16)
+                b = b.transpose(1, 2)
+            else:
+                b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            bound = _bmm_into.bind((a, b, out))
+            config = bound.config_spec.default_config()
+            config.config.update(
+                block_sizes=[1, 128, block_n, 64],
+                pid_type=pid_type,
+                tcgen05_persistence_model="static_persistent",
+                tcgen05_cluster_m=2,
+                tcgen05_cta_group="two",
+                tcgen05_ab_stages=8,
+                tcgen05_batch_raster="batch_slowest",
+            )
+            code = bound.to_code(config)
+            self.assertIn("CtaGroup.TWO", code)
+            self.assertIn("tcgen05_gC3d", code)
+            self.assertNotIn("tcgen05_edge_pred", code)
+            self.assertNotIn("_helion_tcgen05_persistent_total_tiles", code)
             bound.set_config(config)
             bound(a, b, out)
             torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
@@ -904,6 +1039,36 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             bound.set_config(config)
             torch.testing.assert_close(
                 bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
+            )
+
+    def test_partial_tiles_take_the_wide_subtile_rounds(self) -> None:
+        # A plain pair GEMM whose output rows straddle L2 lines (20488
+        # columns: 40976-byte rows) seeds 64-column epilogue subtiles, two to
+        # a round, which its partial-output TMA store clips at N (the last N
+        # tile holds 8 columns) and, over a ragged M, at M.
+        for m, n in ((4096, 20488), (4000, 20488)):
+            a = torch.randn(m, 768, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(n, 768, device=DEVICE, dtype=torch.bfloat16).T
+            out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
+            bound = plain_mm_into.bind((a, b, out))
+            config = helion.Config(
+                block_sizes=[256, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_ab_stages=6,
+                l2_groupings=[32],
+                tcgen05_epi_subtile_n=64,
+                tcgen05_epi_round_subtiles=2,
+            )
+            code = bound.to_code(config)
+            self.assertIn("cute.make_layout(64)", code)
+            self.assertIn("PipelineTmaStore.create(num_stages=1,", code)
+            self.assertIn("CtaGroup.TWO", code)
+            bound.set_config(config)
+            out.fill_(float("nan"))
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
     def test_one_wave_grid_runs_the_128_row_pair(self) -> None:
@@ -1562,19 +1727,15 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 atol=1e-1,
             )
 
-    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
-    def test_multi_wave_l2_warm_up_matches_torch(self) -> None:
-        # A persistent grid with more tiles than CTA pairs warms from the SMs
-        # its previous call's last wave leaves idle
-        # (``_tcgen05_last_wave_idle_sms``): bf16 2048x3072x768 on the 256x256
-        # pair (96 tiles over 74-76 pairs, so each CTA's release arrive
-        # stays at its first tile), two calls back to back in one CUDA graph
-        # over NaN-filled outputs.
-        a = torch.randn(2048, 768, device=DEVICE, dtype=torch.bfloat16)
-        b = torch.randn(3072, 768, device=DEVICE, dtype=torch.bfloat16).T
+    def _multi_wave_pair_graph_code(self, m: int, n: int, k: int) -> str:
+        # bf16 m x n x k on the 256x256 pair with 6 stages, more tiles than
+        # CTA pairs (each CTA's prologue work stays at its first tile), two
+        # calls back to back in one CUDA graph over NaN-filled outputs,
+        # checked against torch; returns the generated code.
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
         outs = [
-            torch.empty(2048, 3072, device=DEVICE, dtype=torch.bfloat16)
-            for _ in range(2)
+            torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16) for _ in range(2)
         ]
         bound = plain_mm_into.bind((a, b, outs[0]))
         config = helion.Config(
@@ -1590,7 +1751,6 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         )
         code = bound.to_code(config)
         self.assertIn("_BLOCK_SIZE_1 = 256", code)
-        self.assertIn("tcgen05_l2_warm_cta < cutlass.Int32(8)", code)
         self.assertIn("advance_to_next_work()", code)
         bound.set_config(config)
         bound(a, b, outs[0])
@@ -1607,6 +1767,27 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         expected = (a.float() @ b.float()).to(torch.bfloat16)
         for out in outs:
             torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        return code
+
+    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
+    def test_multi_wave_l2_warm_up_matches_torch(self) -> None:
+        # A persistent grid with more tiles than CTA pairs warms from the SMs
+        # its previous call's last wave leaves idle
+        # (``_tcgen05_last_wave_idle_sms``): 2000x3072x768, 96 tiles over
+        # 74-76 pairs (an M edge: a grid of whole tiles TMA-prefetches its
+        # own first tile instead, below).
+        code = self._multi_wave_pair_graph_code(2000, 3072, 768)
+        self.assertIn("tcgen05_l2_warm_cta < cutlass.Int32(8)", code)
+
+    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
+    def test_multi_wave_tma_l2_prefetch_matches_torch(self) -> None:
+        # Whole tiles, 2048x3072x768 (96 tiles as well): each CTA
+        # bulk-prefetches its first tile's leading k-blocks ahead of its
+        # dependent-launch wait (``tcgen05_tma_l2_prefetch_kblocks``), and no
+        # CTA warms every row.
+        code = self._multi_wave_pair_graph_code(2048, 3072, 768)
+        self.assertIn("cute.prefetch(tma_atom_a, tma_gA[None, ", code)
+        self.assertNotIn("tcgen05_l2_warm_", code)
 
     def test_one_tile_operand_l2_prefetch_matches_torch(self) -> None:
         # A one-tile CTA whose A and B rows hold at most 768 lines prefetches
@@ -1948,6 +2129,48 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
                 out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
+    def test_single_column_runs_one_zero_filled_tile(self) -> None:
+        # A transposed decode GEMV (N = 1): the 8-column tcgen05 tile,
+        # zero-filled past the single column, as written for N = 4 above.
+        m, n, k = 1, 4096, 1024
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+        out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
+        bound = plain_mm_into.bind((b.T, a.T, out.T))
+        default = bound.config_spec.default_config()
+        self.assertEqual(default.config["block_sizes"][1], 8)
+        bound.set_config(default)
+        out.fill_(float("nan"))
+        bound(b.T, a.T, out.T)
+        torch.testing.assert_close(
+            out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
+        )
+
+    def test_batched_single_column_default_matches_torch(self) -> None:
+        # A decode bmm computed transposed (out[i].T = b[i].T @ a[i].T, one row
+        # a[i], the product's buffer N-contiguous): its single column is one
+        # zero-filled 32-column tile, for a K-major and an N-major b.
+        for b_k_major in (True, False):
+            a = torch.randn(6, 1, 512, device=DEVICE, dtype=torch.bfloat16)
+            if b_k_major:
+                b = torch.randn(6, 384, 512, device=DEVICE, dtype=torch.bfloat16).mT
+            else:
+                b = torch.randn(6, 512, 384, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.empty(6, 1, 384, device=DEVICE, dtype=torch.bfloat16)
+            args = (b.mT, a.mT, out.mT)
+            bound = _bmm_into.bind(args)
+            default = bound.config_spec.default_config()
+            self.assertEqual(default.config["block_sizes"][2], 32)
+            bound.set_config(default)
+            out.fill_(float("nan"))
+            bound(*args)
+            torch.testing.assert_close(
+                out,
+                torch.bmm(a.float(), b.float()).to(out.dtype),
+                rtol=1e-2,
+                atol=1e-1,
+            )
+
     def test_persistent_one_cta_k_tail(self) -> None:
         # A K tail over whole output tiles (K = 1000) on persistent one-CTA
         # tiles: the role-local producer issues the partial last K tile,
@@ -2148,14 +2371,18 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
             )
 
     def test_small_grid_without_a_pair_splits_k(self) -> None:
-        # A 64-row M and a K tail over long K loops: the flat 64x64x64 tile
-        # splits K (four slices, eight) and the last arriving CTA adds the
-        # bias once; a K-major B into 65-column rows (no TensorMap) runs the
-        # tile unsplit over its eight k-blocks.
+        # A 32-row M and a K tail over long K loops: the flat 64x64x64 tile
+        # (zero-filled past the 32 rows) splits K (four slices, eight) and
+        # the last arriving CTA adds the bias once; a K-major B into
+        # 65-column rows (no TensorMap) runs the tile unsplit over its eight
+        # k-blocks. A 64-row M takes the persistent one-CTA tile instead
+        # (``_small_grid_one_cta_default``): 128 [64, 32, 128] tiles, K
+        # unsplit, the bias added by each tile's epilogue.
         for m, n, k, split in (
-            (64, 4096, 4096, 4),
+            (32, 4096, 4096, 4),
             (32, 1280, 4000, 8),
             (96, 65, 512, 1),
+            (64, 4096, 4096, 1),
         ):
             a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
             b = (
@@ -2220,6 +2447,38 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
                 torch.bmm(a.float(), b.float()).to(torch.bfloat16),
                 rtol=1e-2,
                 atol=1e-1,
+            )
+
+    def test_tall_ragged_batched_defaults_match_torch(self) -> None:
+        # Small grids of matrices taller than one 128-row tile whose M no
+        # one-CTA tile height divides (the planner's batched_pair128_matrix)
+        # default to the persistent 128-row pairs: 128x64 over 1000 rows (104
+        # in each matrix's last tile) and a K tail, 128x128 over 136 rows (8,
+        # none on the last tile's second CTA), and 128x64 over 200 rows beside
+        # an N edge (80 columns) and a K tail (136). Before, each took a flat
+        # 64x16 tile of the scalar fallback (GB300, CUDA graphs over cold
+        # inputs, of cuBLASLt: 0.006, 0.010 and 0.059; the pairs 0.98, 0.75
+        # and 0.82). NaN-filled outputs show that every tile is written.
+        for (batch, m, n, k), block_sizes in (
+            ((8, 1000, 64, 1000), [1, 128, 64, 64]),
+            ((40, 136, 128, 128), [1, 128, 128, 64]),
+            ((6, 200, 80, 136), [1, 128, 64, 64]),
+        ):
+            a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            bound = _bmm_into.bind((a, b, out))
+            config = bound.config_spec.default_config()
+            self.assertEqual(config.config["block_sizes"], block_sizes)
+            self.assertEqual(config.config["pid_type"], "persistent_blocked")
+            self.assertEqual(config.config["tcgen05_cluster_m"], 2)
+            self.assertEqual(config.config["tcgen05_cta_group"], "two")
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, torch.bmm(a.float(), b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
     def test_many_small_batched_matrices_match_torch(self) -> None:
@@ -2347,6 +2606,112 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
             rtol=1e-2,
             atol=1e-1,
         )
+
+
+@skipIfNotCUDA()
+class TestCuteTcgen05AlignedExtendedEpilogue(RefEagerTestDisabled, TestCase):
+    def test_elementwise_epilogues_run_aligned_width_pairs(self) -> None:
+        # A ReLU of the accumulator on the 256x224 pair, over N = 4096: 18
+        # whole tiles and a clipped one (64 wide).
+        torch.manual_seed(0)
+        m, k, n = 1024, 512, 4096
+        a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+        bound = relu_mm.bind((a, b))
+        config = helion.Config(
+            **dense_aligned_n_defaults(),
+            tcgen05_tile_n=224,
+            block_sizes=[256, 256, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_ab_stages=6,
+            tcgen05_c_stages=2,
+        )
+        self.assertIn("CtaGroup.TWO, (256, 224)", bound.to_code(config))
+        bound.set_config(config)
+        out = bound(a, b)
+        expected = torch.relu(a.float() @ b.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+    def test_additive_epilogues_run_aligned_width_pairs(self) -> None:
+        # A residual and (Inductor's addmm order) a bias row on the
+        # 256x224 pair. N = 4096 ends in a clipped tile (18 x 224 + 64),
+        # which the register reads and the epilogue-issued ring both run
+        # (the ring's loads zero-fill past N, the TMA store clips; at
+        # M = 2048 a pair runs two tiles, and on the pairs whose second
+        # tile is a clipped one the ring's state carries over from a whole
+        # tile into it); N = 4032 is 18 whole tiles, where the ring runs
+        # beside six AB stages.
+        torch.manual_seed(0)
+        base = {
+            **dense_aligned_n_defaults(),
+            "tcgen05_tile_n": 224,
+            "block_sizes": [256, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_ab_stages": 6,
+            "tcgen05_c_stages": 2,
+        }
+        m, k = 1024, 512
+        # (the ring's deepest: four aux stages beside five AB stages)
+        cases = (
+            (4096, {"tcgen05_aux_load_mode": "simt"}),
+            (4096, {"tcgen05_aux_load_mode": "epi_tma", "m": 2048}),
+            (4032, {"tcgen05_aux_load_mode": "simt"}),
+            (4032, {"tcgen05_aux_load_mode": "epi_tma"}),
+            (
+                4032,
+                {
+                    "tcgen05_aux_load_mode": "epi_tma",
+                    "tcgen05_aux_stages": 4,
+                    "tcgen05_ab_stages": 5,
+                },
+            ),
+        )
+        for n, changes in cases:
+            changes = dict(changes)
+            rows = changes.pop("m", m)
+            aux_mode = changes["tcgen05_aux_load_mode"]
+            a = torch.randn((rows, k), device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+            residual = torch.randn((rows, n), device=DEVICE, dtype=torch.bfloat16)
+            bound = rank_two_aux.bind((a, b, residual))
+            config = helion.Config(**{**base, **changes})
+            code = bound.to_code(config)
+            self.assertIn("CtaGroup.TWO, (256, 224)", code)
+            self.assertEqual(
+                "tcgen05_aux_smem_layout_0 = " in code, aux_mode == "epi_tma"
+            )
+            bound.set_config(config)
+            out = bound(a, b, residual)
+            expected = (a.float() @ b.float() + residual.float()).to(out.dtype)
+            torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        n = 4096
+        a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+        bias = torch.randn((n,), device=DEVICE, dtype=torch.bfloat16)
+        out = torch.empty((m, n), device=DEVICE, dtype=torch.bfloat16)
+        bound = bias_mm_into.bind((a, b, bias, out))
+        config = helion.Config(**base)
+        self.assertIn("CtaGroup.TWO, (256, 224)", bound.to_code(config))
+        bound.set_config(config)
+        bound(a, b, bias, out)
+        expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        # The residual on the ring beside the bias row: every tile, clipped
+        # ones included, runs the ring's body and stages its bias row
+        # through the partial-output row copy (priced by the aligned plan).
+        residual = torch.randn((m, n), device=DEVICE, dtype=torch.bfloat16)
+        bound = bias_residual_mm_into.bind((a, b, bias, residual, out))
+        config = helion.Config(**{**base, "tcgen05_aux_load_mode": "epi_tma"})
+        code = bound.to_code(config)
+        self.assertIn("tcgen05_aux_smem_layout_0 = ", code)
+        self.assertIn("tcgen05_aux_rowvec_smem_0 = ", code)
+        self.assertNotIn("tcgen05_full_tile = ", code)
+        bound.set_config(config)
+        bound(a, b, bias, residual, out)
+        expected = (a.float() @ b.float() + bias.float() + residual.float()).to(
+            out.dtype
+        )
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
 
 if __name__ == "__main__":

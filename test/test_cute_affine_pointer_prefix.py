@@ -307,8 +307,21 @@ def test_dynamic_prefix_guard_follows_original_masks() -> None:
         "indices_1 < cutlass.Int32(length)",
         "indices_1 < cutlass.Int32(length) and start != 0",
     )
+    # The fast arm's guard would check the prefix's alignment beside the
+    # mask, and the device computes every term of a dynamic ``and`` (this
+    # module's ``_execute`` runs the guard as Python, whose ``and`` stops at
+    # a false mask): the prefix would divide at a ``start`` of zero.  A
+    # masked access whose pointer divides by anything but a positive
+    # literal keeps the element loop, where the mask is in front of it.
     transformed, changed = _rewrite(source)
-    expected, _before = _execute(ast.parse(source), 0, 16)
+    assert changed == 0
+    assert ast.dump(transformed) == ast.dump(ast.parse(source))
+    # A literal divisor is defined for every value: the loop moves in
+    # packets, and the guard follows the masks.
+    literal = source.replace("8 // cutlass.Int32(start)", "8 // cutlass.Int32(2)")
+    assert literal != source
+    transformed, changed = _rewrite(literal)
+    expected, _before = _execute(ast.parse(literal), 0, 16)
     actual, after = _execute(transformed, 0, 16)
     assert changed == 1
     assert actual == expected

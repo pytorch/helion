@@ -29,13 +29,16 @@ the full device set without test sharding.
     scripts/run_tests.py --slow test/test_autotuner.py   # one module, slow tier included
     scripts/run_tests.py --backend cute -- -k softmax    # extra pytest arguments after --
 
-GPUs come from ``--gpus``, else from ``CUDA_VISIBLE_DEVICES``, else
-``scripts/gpu_board.py`` picks ``-n`` free ones; the run holds a claim on the
+GPUs come from ``--gpus``, else from the explicit visibility mask, else
+``scripts/gpu_board.py`` picks ``-n`` free ones. On ROCm the ROCr allocation
+limits the candidates. A HIP, CUDA or GPU_DEVICE_ORDINAL mask selects the
+whole list within it, in that order of precedence. With ``--no-board``,
+indices are relative to the inherited runtime allocation. The run holds a claim on the
 board while it lasts (on a positively identified single-GPU machine, which is not
-shared, the board is skipped and that GPU is used). GPU discovery requires
-nvidia-smi. Failed or empty discovery aborts an invocation requesting GPU lanes
+shared, the board is skipped and that GPU is used). Discovery uses nvidia-smi
+or the AMD KFD/DRM driver and rocminfo. Failed or empty discovery aborts GPU lanes
 before any CPU or GPU test job starts; use ``--lane cpu`` for checks that do not
-need NVIDIA discovery. GPUs named explicitly are refused when another
+need GPU discovery. GPUs named explicitly are refused when another
 account holds a live claim on them, they are busy, or another account's
 processes sit on them (``--shared`` allows idle ones, ``--force`` any). Test
 subprocesses get this tree and its pytest-plugin directory on PYTHONPATH, so a
@@ -112,6 +115,8 @@ RUNNER_ENV = (
     "HELION_PALLAS_INTERPRET",
     "ENABLE_TILE",
     "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
 )
 # The CuTe shards and the slow runners get this in CI; under local contention
 # every lane does.
@@ -245,6 +250,8 @@ def lane_env(
             env["HELION_TEST_SHARD"] = f"{shard[0]}/{shard[1]}"
     else:
         env["CUDA_VISIBLE_DEVICES"] = ""
+        env["HIP_VISIBLE_DEVICES"] = ""
+        env["ROCR_VISIBLE_DEVICES"] = ""
         if lane == "cpu":
             env["HELION_TEST_LANE"] = "cpu"
     return env
@@ -546,28 +553,43 @@ def select_modules(
 
 
 def explicit_gpus(args: argparse.Namespace) -> list[str]:
-    """``--gpus``, else ``CUDA_VISIBLE_DEVICES``, as sorted unique nvidia-smi
-    indices; empty when neither is set."""
+    """Take --gpus or the numeric CUDA mask. Boardless runs on AMD-only
+    hosts also accept a HIP mask in the inherited ROCr allocation."""
     if args.gpus:
         return args.gpus
-    text = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    key = "CUDA_VISIBLE_DEVICES"
+    if (
+        args.no_board
+        and os.environ.get("HIP_VISIBLE_DEVICES")
+        and gpu_board.KFD.is_dir()
+        and not Path("/dev/nvidiactl").exists()
+    ):
+        key = "HIP_VISIBLE_DEVICES"
+    text = os.environ.get(key, "")
     if not text.strip():
         return []
     try:
         return [str(g) for g in gpu_board.parse_gpu_list(text)]
     except argparse.ArgumentTypeError:
         raise SystemExit(
-            f"run_tests: CUDA_VISIBLE_DEVICES={text!r} is not a list of GPU indices "
+            f"run_tests: {key}={text!r} is not a list of GPU indices "
             "(UUIDs are not supported); pass --gpus"
         ) from None
 
 
-def _discovery_failure(error: gpu_board.NvidiaSmiError) -> str:
+def _discovery_failure(error: gpu_board.GpuDiscoveryError) -> str:
     return (
         f"run_tests: GPU discovery failed: {error}; no tests started. Use "
-        "--lane cpu for CPU-only checks; GPU lanes require working NVIDIA "
+        "--lane cpu for CPU-only checks; GPU lanes require working GPU "
         "discovery"
     )
+
+
+def _rocm_indices(gpus: list[gpu_board.Gpu], *, hip_mask: bool) -> list[int]:
+    try:
+        return gpu_board.visible_rocm_indices(gpus, hip_mask=hip_mask)
+    except gpu_board.GpuDiscoveryError as e:
+        raise SystemExit(_discovery_failure(e)) from None
 
 
 def acquire_gpus(
@@ -575,6 +597,7 @@ def acquire_gpus(
     purpose: str,
     stack: contextlib.ExitStack,
     alerts: list[gpu_board.SecurityAlert] | None = None,
+    rocr_uuids: dict[str, str] | None = None,
 ) -> list[str]:
     """The GPUs for the GPU lanes, with a claim on the board held until
     ``stack`` closes: the explicit GPUs (refused when another account claims
@@ -582,39 +605,72 @@ def acquire_gpus(
     ``--shared``, unless ``--force``), else ``-n`` free GPUs picked and
     claimed under the board lock."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not args.gpus and visible is not None and not visible.strip():
-        raise SystemExit(
-            "run_tests: CUDA_VISIBLE_DEVICES disables all GPUs; no tests started. "
-            "Use --lane cpu for CPU-only checks, or --gpus to select GPUs explicitly"
-        )
-    explicit = explicit_gpus(args)
-    if explicit and args.no_board:
+    cuda_disabled = not args.gpus and visible is not None and not visible.strip()
+    disabled_message = (
+        "run_tests: CUDA_VISIBLE_DEVICES disables all GPUs; no tests started. "
+        "Use --lane cpu for CPU-only checks, or --gpus to select GPUs explicitly"
+    )
+    if cuda_disabled and not os.environ.get("HIP_VISIBLE_DEVICES"):
+        raise SystemExit(disabled_message)
+    if args.no_board:
+        explicit = explicit_gpus(args)
+        if not explicit:
+            raise SystemExit("run_tests: --no-board needs an explicit visible GPU")
+        if args.multi_gpu and len(explicit) < 2:
+            raise SystemExit("run_tests: --multi-gpu needs at least two GPUs")
         return explicit
     try:
         gpus = gpu_board.sample_gpus()
-    except gpu_board.NvidiaSmiError as e:
+    except gpu_board.GpuDiscoveryError as e:
         # nvidia-smi is there and did not answer, after the board's retries:
         # the GPUs' state is unknown.
         raise SystemExit(_discovery_failure(e)) from None
     if gpus is None:
         raise SystemExit(
-            "run_tests: GPU discovery failed (nvidia-smi is missing, or reports "
-            "no devices or no driver); no tests started. Use --lane cpu for "
-            "CPU-only checks; GPU lanes require working NVIDIA discovery"
+            "run_tests: GPU discovery failed (no GPUs reported by nvidia-smi or AMD KFD); "
+            "no tests started. Use --lane cpu for CPU-only checks"
         )
     if not gpus:
         raise SystemExit(
-            "run_tests: nvidia-smi reported no GPUs; no tests started. "
+            "run_tests: nvidia-smi and AMD KFD reported no GPUs; no tests started. "
             "Use --lane cpu for CPU-only checks"
         )
     if args.multi_gpu and len(gpus) < 2:
         raise SystemExit("run_tests: --multi-gpu needs at least two GPUs")
+    if gpus[0].backend == "rocm":
+        explicit = args.gpus or []
+        if not args.gpus and any(
+            key in os.environ
+            for key in (
+                "HIP_VISIBLE_DEVICES",
+                "CUDA_VISIBLE_DEVICES",
+                "GPU_DEVICE_ORDINAL",
+            )
+        ):
+            explicit = [str(i) for i in _rocm_indices(gpus, hip_mask=True)]
+            if not explicit:
+                raise SystemExit(
+                    "run_tests: the ROCm visibility mask disables all GPUs; no tests started"
+                )
+    else:
+        if cuda_disabled:
+            raise SystemExit(disabled_message)
+        explicit = explicit_gpus(args)
+    if args.multi_gpu and (len(explicit) if explicit else args.count) < 2:
+        raise SystemExit("run_tests: --multi-gpu needs at least two GPUs")
     if len(gpus) == 1:
         # Only positive single-device discovery permits the unshared path.
         available = str(gpus[0].index)
+        if gpus[0].backend == "rocm":
+            if gpus[0].index not in _rocm_indices(gpus, hip_mask=not args.gpus):
+                raise SystemExit(
+                    "run_tests: the single GPU is outside the visible ROCm allocation"
+                )
+            if rocr_uuids is not None:
+                rocr_uuids[available] = gpus[0].uuid
         if explicit and explicit != [available]:
             raise SystemExit(
-                f"run_tests: nvidia-smi reported only GPU {available}; "
+                f"run_tests: the driver reported only GPU {available}; "
                 f"requested {', '.join(explicit)}"
             )
         return [available]
@@ -645,7 +701,7 @@ def acquire_gpus(
             file=sys.stderr,
         )
         raise SystemExit(gpu_board.SECURITY_EXIT) from None
-    except gpu_board.NvidiaSmiError as e:
+    except gpu_board.GpuDiscoveryError as e:
         # The board reads the GPUs again when it picks them.
         raise SystemExit(_discovery_failure(e)) from None
     except gpu_board.NoSuchGpu as e:
@@ -688,6 +744,10 @@ def acquire_gpus(
             board.dir, claim, CLAIM_TTL, alerts, retain_on_error=(CleanupError,)
         )
     )
+    if rocr_uuids is not None:
+        rocr_uuids.update(
+            (str(g.index), g.uuid) for g in board.gpus if g.backend == "rocm"
+        )
     return [str(g) for g in claim.gpus]
 
 
@@ -899,9 +959,9 @@ def rerun_failures(
     the outcome per failure: passed, failed, error, skipped, crashed (the
     process died) or missing (nothing collected), and whether the reruns were
     interrupted."""
-    first_gpu: dict[tuple[str, str], str | None] = {}
+    first_job: dict[tuple[str, str], Job] = {}
     for result in results:
-        first_gpu.setdefault((result.job.backend, result.job.lane), result.job.gpu)
+        first_job.setdefault((result.job.backend, result.job.lane), result.job)
     jobs = []
     keys = failure_keys(results)
     key_of_job: dict[str, FailureKey] = {}
@@ -921,7 +981,12 @@ def rerun_failures(
             nodeid,
             f"--basetemp={run_dir / (name + '-tmp')}",
         ]
-        gpu = first_gpu[(backend, lane)]
+        original = first_job[(backend, lane)]
+        env = {
+            key: value
+            for key, value in original.env.items()
+            if key != "HELION_TEST_SHARD"
+        }
         argv = pytest_argv(
             junit,
             "",
@@ -937,10 +1002,10 @@ def rerun_failures(
                 name,
                 backend,
                 lane,
-                gpu,
+                original.gpu,
                 None,
                 argv,
-                lane_env(backend, lane, gpu, None),
+                env,
                 run_dir / f"{name}.log",
                 junit,
                 group=f"{backend}-{lane}",
@@ -1072,8 +1137,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--count",
         type=int,
         default=None,
-        help="GPUs to pick from the board when --gpus and CUDA_VISIBLE_DEVICES are "
-        "unset (default 2 with --multi-gpu, otherwise 1)",
+        help="GPUs to pick without --gpus or an explicit visibility mask "
+        "(default 2 with --multi-gpu, otherwise 1)",
     )
     parser.add_argument(
         "--shared",
@@ -1105,7 +1170,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--no-rerun", action="store_true", help="do not rerun failures in isolation"
     )
     parser.add_argument(
-        "--no-board", action="store_true", help="do not claim the GPUs on the board"
+        "--no-board",
+        action="store_true",
+        help="use runtime-relative GPU indices without a board claim",
     )
     parser.add_argument(
         "--tag", help="name for the run directory (default: backend and lane)"
@@ -1160,8 +1227,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         del extra[index : index + 2]
     args.paths = paths
     args.extra = extra
-    if args.no_board and not args.gpus and not os.environ.get("CUDA_VISIBLE_DEVICES"):
-        parser.error("--no-board needs --gpus (or CUDA_VISIBLE_DEVICES)")
+    if args.no_board and not explicit_gpus(args):
+        parser.error("--no-board needs --gpus or an explicit HIP/CUDA visibility mask")
     return args
 
 
@@ -1318,7 +1385,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     needing = sum(b not in SERIAL_BACKENDS for b in args.backends) if need_gpu else 0
     # Validate multi-device requests before discovery or creating a claim.
-    if args.multi_gpu:
+    gpu_mask_needs_discovery = (
+        os.environ.get("HIP_VISIBLE_DEVICES")
+        or os.environ.get("GPU_DEVICE_ORDINAL")
+        or os.environ.get("CUDA_VISIBLE_DEVICES", "").startswith("GPU-")
+    )
+    if args.multi_gpu and (args.gpus or not gpu_mask_needs_discovery):
         selected = explicit_gpus(args)
         if (selected and len(selected) < 2) or (not selected and args.count < 2):
             raise SystemExit("run_tests: --multi-gpu needs at least two GPUs")
@@ -1328,12 +1400,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Security alerts raised while the run's claim was renewed.
     alerts: list[gpu_board.SecurityAlert] = []
     with contextlib.ExitStack() as stack:
+        rocr_uuids: dict[str, str] = {}
         if args.dry_run:
             # Placeholder GPUs: a preview never touches the board.
             gpus = args.gpus or [str(i) for i in range(args.count)]
         elif need_gpu:
             gpus = acquire_gpus(
-                args, f"pytest {','.join(args.backends)} ({tag})", stack, alerts
+                args,
+                f"pytest {','.join(args.backends)} ({tag})",
+                stack,
+                alerts,
+                rocr_uuids,
             )
         else:
             gpus = []
@@ -1349,6 +1426,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.marker,
             multi_gpu=args.multi_gpu,
         )
+        for job in jobs:
+            if job.gpu and rocr_uuids:
+                physical = job.gpu.split(",")
+                job.env.update(
+                    gpu_board.rocm_job_env(",".join(rocr_uuids[g] for g in physical))
+                )
         if args.dry_run:
             for job in jobs:
                 print(f"# {job.name}\n{shell_line(job)}")

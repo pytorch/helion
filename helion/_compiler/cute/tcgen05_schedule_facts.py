@@ -11,6 +11,7 @@ import torch
 
 from .pipeline_smem import has_other_store
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from .tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from .tcgen05_constants import tcgen05_role_local_schedule
 
@@ -221,6 +222,12 @@ class NativeGemm:
     # kernel argument the kernel never reads -- written by the plain
     # (non-fragment) epilogue.
     owns_output_ring: bool
+    # The row-reduction sinks' hand-off on the bm=128 CTA pair
+    # (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per sink).
+    exchange_bytes: int = 0
+    # Each row-reduction sink's partial columns
+    # (``tcgen05.row_reduction.row_reduction_sink_partials``).
+    row_reduction_partials: tuple[int | None, ...] = ()
 
 
 def _tensor_base(tensor: torch.Tensor) -> torch.Tensor:
@@ -255,6 +262,8 @@ def analyze_native_gemm(
     from .cute_mma import _tcgen05_tma_destination_is_legal
     from .cute_mma import analyze_cute_mma_node
     from .promote_output_axis import _fresh_tensors
+    from .tcgen05.row_reduction import row_reduction_sink_partials
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
     state = env.config_spec._cute_tcgen05_config
     host = device_ir.host_function
@@ -297,14 +306,14 @@ def analyze_native_gemm(
         store, chain = stores[0]
         output = _output_tensor_from_store_node(store)
         # Another output would add a store ring that no allocation proof prices.
-        if output is None or has_other_store(device_ir.graphs, store):
+        if output is None or has_other_store(device_ir.graphs, store, node):
             return None
         owns_output_ring = (
             cute_env_state(env).fission_plan is None
             and not device_ir.has_atomic_ops()
             and not candidate.requires_fragment_epilogue
             and (
-                output in _fresh_tensors(host)
+                output in _fresh_tensors(host, integer_metadata_calls=True)
                 or (
                     env.tensor_input_source(output) is not None
                     and not _tensor_is_loaded(device_ir.graphs, output)
@@ -320,6 +329,11 @@ def analyze_native_gemm(
                 owns_output_ring = _tcgen05_tma_destination_is_legal(
                     env, store, output_column_major=candidate.output_column_major
                 )
+        # The sinks as codegen finds them: inside the host function, whose
+        # storage proofs decide them, and the environment, whose recorded
+        # helper calls give their partial columns.
+        sinks = tcgen05_row_reduction_sinks(device_ir.graphs, node)
+        partials = row_reduction_sink_partials(sinks)
     return NativeGemm(
         axes,
         cast("tuple[int, int, int]", shape),
@@ -327,6 +341,8 @@ def analyze_native_gemm(
         chain,
         output,
         owns_output_ring,
+        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(sinks),
+        row_reduction_partials=partials,
     )
 
 
@@ -334,17 +350,28 @@ def prove_full_tile_schedule_facts(
     gemm: NativeGemm | None,
     *,
     output_dtypes: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16),
+    leading_batch: bool = False,
+    exact_shape_aux: bool = False,
 ) -> Tcgen05FullTileScheduleFacts | None:
     """Admit one aligned rank-two MMA with a supported single epilogue
-    storing one of ``output_dtypes``."""
+    storing one of ``output_dtypes``. ``leading_batch`` admits instead one
+    leading batch axis in front of each operand and of the output (the
+    split-K workspace producer's partition axis: its ``[P, M, chunk]`` and
+    ``[P, chunk, N]`` views into ``[P, M, N]`` partials), each matrix of the
+    batch the rank-two MMA the facts describe. ``exact_shape_aux`` also
+    admits auxiliary loads of the output's own shape (``broadcast_axis``
+    None: a residual), which the dense facts read
+    (``dense_gemm.prove_dense_gemm_facts``); the full-tile schedule families
+    take broadcast operands only."""
     if gemm is None:
         return None
     operands = gemm.candidate.operands
+    rank = 3 if leading_batch else 2
     if (
-        operands.has_leading_passthrough
+        operands.has_leading_passthrough is not leading_batch
         or (operands.m_block_id, operands.n_block_id, operands.k_block_id) != gemm.axes
-        or operands.lhs.source_fake.ndim != 2
-        or operands.rhs.source_fake.ndim != 2
+        or operands.lhs.source_fake.ndim != rank
+        or operands.rhs.source_fake.ndim != rank
         or operands.lhs.source_fake.dtype
         not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
         or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
@@ -354,10 +381,13 @@ def prove_full_tile_schedule_facts(
         or operands.rhs.source_to_logical_order is not None
         or operands.rhs.rhs_is_grouped
         or any(
-            leaf.broadcast_axis not in (0, 1, 2)
+            leaf.broadcast_axis
+            not in ((None, 0, 1, 2) if exact_shape_aux else (0, 1, 2))
             for leaf in gemm.chain.auxiliary_tensor_loads
         )
-        or gemm.output.ndim != 2
+        # (the batch's epilogue reads nothing beside its accumulator)
+        or (leading_batch and bool(gemm.chain.auxiliary_tensor_loads))
+        or gemm.output.ndim != rank
         or gemm.output.dtype not in output_dtypes
     ):
         return None

@@ -10,7 +10,10 @@ from torch._inductor.codegen.common import OpOverrides
 from torch._inductor.codegen.common import PythonPrinter
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.utils import TRITON_FLOAT8_DTYPES
+from torch._inductor.utils import upcast_compute_type as inductor_upcast_compute_type
 from torch._inductor.virtualized import V
+
+from ..support import UPCAST_TO_FP32
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,12 +25,16 @@ if TYPE_CHECKING:
 
 def upcast_compute_type(dtype: torch.dtype) -> torch.dtype:
     """float16 and bfloat16 values compute in float32, as in Triton kernels,
-    unless config.triton.codegen_upcast_to_fp32 is off. Inductor's own
-    upcast_compute_type() upcasts only for cuda_backend "triton"; with it, a
-    Helion kernel computes relu(a @ b + bias) with
+    unless config.triton.codegen_upcast_to_fp32 is off: Inductor's
+    upcast_compute_type(), which from PyTorch 2.17 on upcasts for
+    cuda_backend "helion" too, by the feature UPCAST_TO_FP32 that
+    HelionScheduling declares. Before 2.17 it upcasts only for cuda_backend
+    "triton"; with that, a Helion kernel computes relu(a @ b + bias) with
         tmp2 = in2[tile_x]
     and adds the bf16 bias to the fp32 accumulator in bf16, rather than with
         tmp2 = in2[tile_x].to(torch.float32)"""
+    if UPCAST_TO_FP32 is not None:
+        return inductor_upcast_compute_type(dtype)
     if (
         dtype in (torch.float16, torch.bfloat16)
         and config.triton.codegen_upcast_to_fp32

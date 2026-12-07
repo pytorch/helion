@@ -17,6 +17,8 @@ the core steps is part of the search-surface identity and must not move.
 
 from __future__ import annotations
 
+from collections import defaultdict
+import operator
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -31,6 +33,7 @@ from ...autotuner.config_spec import CuteVectorWidthSpec
 from ...autotuner.config_spec import NumThreadsSpec
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
+from ..fx_side_effects import is_impure_node
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
@@ -70,6 +73,162 @@ def _cute_tcgen05_output_store_facts(
     if not widths:
         return None, 1
     return max(widths), len(stores)
+
+
+def _side_effect_reads_a_tile(device_ir: DeviceIR, matmul: torch.fx.Node) -> bool:
+    """Whether a retained effect needs tile coordinates across branch choices.
+
+    A runtime branch can take either arm. For a configured branch, all its
+    joined operands need to agree on which side executes. Check the two
+    sides together when their independent per-value proof is insufficient.
+    """
+    # The language and DeviceIR finish registering their lowerings after
+    # this search module is imported.
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..device_ir import IfGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from ..node_masking import METADATA_TARGETS
+    from ..node_masking import LaneReads
+    from .cute_mma import _config_picks_the_side
+    from .memory_ops import _CUTE_MATMUL_TARGETS
+    from .row_reduction_carry import phase_region
+
+    def reaches_root(
+        root: int,
+        edges: dict[
+            object, tuple[set[object], torch.fx.Node | None, tuple[object, ...]]
+        ],
+        loads: list[object],
+        chosen: torch.fx.Node | None = None,
+        side: int = 0,
+    ) -> bool:
+        users: dict[object, list[object]] = defaultdict(list)
+        remaining: dict[object, int] = {}
+        for result, (sources, owner, arms) in edges.items():
+            if owner is not None and owner is chosen and arms:
+                sources = {arms[side]}
+            remaining[result] = len(sources) if owner is not None else 1
+            for source in sources:
+                users[source].append(result)
+        pending = loads.copy()
+        while pending:
+            source = pending.pop()
+            if source == root:
+                return True
+            for user in users[source]:
+                remaining[user] -= 1
+                if remaining[user] == 0:
+                    pending.append(user)
+        return False
+
+    for root in device_ir.root_ids:
+        region = phase_region(device_ir.graphs, root)
+        if not any(info.graph is matmul.graph for info in region):
+            continue
+        effects = [
+            n
+            for info in region
+            for n in info.graph.nodes
+            if n.op == "call_function"
+            and n.target
+            not in (
+                memory_ops.store,
+                memory_ops.prefetch,
+                _tracing_ops._phi,
+                *ATOMIC_OPS,
+            )
+            and not control_flow_child_graph_ids(n)
+            and is_impure_node(n, impure_random=False)
+        ]
+        if not effects:
+            continue
+        edges: dict[
+            object, tuple[set[object], torch.fx.Node | None, tuple[object, ...]]
+        ] = {}
+        choices: set[torch.fx.Node] = set()
+        reached: list[object] = []
+        for info in region:
+            actions: set[object] = set()
+            for node in info.graph.nodes:
+                if children := control_flow_child_graph_ids(node):
+                    selectable = (
+                        node.target is _tracing_ops._if and _config_picks_the_side(node)
+                    )
+                    if selectable:
+                        choices.add(node)
+                    edges[node] = set(children), node if selectable else None, children
+                    actions.add(node)
+                elif node in effects:
+                    edges[node] = set(node.all_input_nodes), None, ()
+                    actions.add(node)
+            edges[info.graph_id] = actions, None, ()
+
+        values = LaneReads(device_ir.graphs)
+        pending = [arg for effect in effects for arg in effect.all_input_nodes]
+        visited: set[torch.fx.Node] = set()
+        while pending:
+            arg = pending.pop()
+            if (
+                arg in visited
+                or arg.target in _CUTE_MATMUL_TARGETS
+                or arg.target in METADATA_TARGETS
+            ):
+                continue
+            visited.add(arg)
+            value = arg.meta.get("val")
+            if (
+                arg.target is memory_ops.load
+                and isinstance(value, torch.Tensor)
+                and value.ndim
+            ):
+                reached.append(arg)
+                continue
+            inputs = values.read_inputs(arg, while_condition_updates=True)
+            if arg not in edges:
+                owners = [
+                    (part, source, cast("int", part.args[1]))
+                    for part in inputs
+                    if arg.target is _tracing_ops._phi
+                    and part.target is operator.getitem
+                    and isinstance(source := part.args[0], torch.fx.Node)
+                    and source in choices
+                ]
+                owner = owners[0][1] if owners else None
+                arms: tuple[object, ...] = ()
+                if owner is not None:
+                    branch = device_ir.graphs[cast("int", owner.args[1])]
+                    assert isinstance(branch, IfGraphInfo) and branch.branches_outputs
+                    count = len(branch.branches_outputs)
+                    result = {
+                        index // count: part
+                        for part, source, index in owners
+                        if source is owner
+                    }
+                    if set(result) == {0, 1}:
+                        arms = result[0], result[1]
+                    elif len(inputs) == 2 and len(owners) == 1:
+                        part, _, index = owners[0]
+                        opposite = (index + count) % (2 * count)
+                        outer = branch.result_source(owner, opposite)
+                        other = next(p for p in inputs if p is not part)
+                        if outer is other:
+                            arms = (part, other) if index < count else (other, part)
+                edges[arg] = set(inputs), owner, arms
+            pending.extend(inputs)
+
+        if reaches_root(root, edges, reached):
+            return True
+        # Some effects always need a row even though the configured branch
+        # swaps which operand holds it. Evaluate all uses under the same arm
+        # of one branch at a time. Other branches keep their two-arm proof.
+        if any(
+            all(reaches_root(root, edges, reached, choice, side) for side in (0, 1))
+            for choice in choices
+        ):
+            return True
+    return False
 
 
 def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
@@ -213,6 +372,22 @@ def register_tile_vector_slots(env: CompileEnvironment) -> None:
         )
 
 
+def _roots_launch_separately(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether every root of the kernel can be a launch of its own: a fission
+    plan, dependent phases (``dependent_phase_plan``), or ordered
+    ``hl.barrier()`` phases, which ``pid_type="flat"`` launches one after
+    another."""
+    state = cute_env_state(env)
+    if state.fission_plan is not None or state.dependent_phase_plan is not None:
+        return True
+    if not env.has_barrier or len(device_ir.phases) < 2:
+        return False
+    from ..host_function import HostFunction
+    from .ordered_phases import ordered_phases_supported
+
+    return ordered_phases_supported(HostFunction.current(), device_ir)
+
+
 def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> None:
     """Enable the CuTe knob families this kernel can use (``CuteBackend.
     register_search_surface``, after ``register_rollable_reductions``):
@@ -235,13 +410,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     register_lane_vector_width_specs(config_spec)
     from .analysis.indexed_row_phases import indexed_row_phases
     from .analysis.routed_row_schema import register_row_schema
+    from .cached_gathers import has_loaded_index_gathers
+    from .early_sweep_loads import has_late_read_operands
     from .guarded_lanes import has_guarded_lane_sites
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_exps_or_divisions
+    from .pipeline_inner_loads import has_row_packet_pairs
     from .predicated_element_loads import has_masked_gather_sites
+    from .predicated_element_loads import has_window_taps
     from .share_row_invariant_operands import has_row_invariant_operands
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
@@ -281,6 +460,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # mask at every config, so their predicated form is tunable (on
     # pointwise kernels, ``predicated_element_loads_offered``).
     config_spec.cute_masked_gather_sites = has_masked_gather_sites(env, device_ir)
+    # One tensor loaded at subscripts a constant apart, the taps of a window:
+    # a thread's run of masked taps issues together in the predicated form,
+    # which is tunable at every extent of a reduction kernel
+    # (``predicated_element_loads_offered``).
+    config_spec.cute_window_tap_sites = has_window_taps(env, device_ir)
+    # A row reduction that loads an operand none of its reductions reads (a
+    # BatchNorm's residual): loading it in the first sweep, beside the
+    # reductions' loads, is tunable at every extent
+    # (``early_sweep_loads_offered``).
+    config_spec.cute_late_read_sites = has_late_read_operands(env, device_ir)
+    config_spec.cute_loaded_index_gather_sites = has_loaded_index_gathers(device_ir)
     # A row reduction that loads an operand indexed by the reduction dimension
     # alone (a LayerNorm's weight and bias, ``w[:]``) beside the rows it
     # tiles: staging it once per CTA of several row groups is tunable at
@@ -288,6 +478,12 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     config_spec.cute_share_invariant_operand_sites = bool(
         config_spec.reduction_loops
     ) and has_row_invariant_operands(device_ir)
+    # A looped sweep reading two or more tensors: its other row packets can
+    # ride the load pipeline beside the first (``cute_pipeline_row_packets``),
+    # under a register cap that keeps the CTAs an SM holds.
+    config_spec.cute_pipeline_row_packet_sites = bool(
+        config_spec.reduction_loops
+    ) and has_row_packet_pairs(device_ir)
     # Exps (sigmoids lower through one), exact divisions or fp32 products,
     # sums and differences to pair over vector lanes in Blackwell's packed
     # fp32 instructions, or half-precision maxima to fold as half2 words;
@@ -386,6 +582,54 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     )
     config_spec.cute_new_axis_stores = not config_spec.matmul_facts and new_axis_stores(
         device_ir
+    )
+    # A load or store through a stack tensor (an address read on the device):
+    # its lanes take packets under ``cute_pointer_packets``, which the search
+    # sets on the configs it decodes.  Only with static shapes and
+    # ``index_dtype=torch.int32`` (the index type the kernel is bound with,
+    # ``env.index_dtype``; a 64-bit one has no site, and neither has a
+    # narrower one, which the backend widens to 32 bits in generated code):
+    # elsewhere the knob is read as off (``_vectorize_affine_tile_lanes``),
+    # so the configs and the code of such a kernel are the ones it had
+    # before the knob.
+    from .pointer_packets import device_pointer_accesses
+
+    itemsize, masked = (
+        device_pointer_accesses(device_ir)
+        if env.settings.static_shapes and not config_spec.matmul_facts
+        else (0, False)
+    )
+    packets = env.index_dtype == torch.int32
+    config_spec.cute_pointer_packet_sites = packets and itemsize > 0
+    config_spec.cute_pointer_packet_itemsize = itemsize if packets else 0
+    # ... one of them under an ``extra_mask``: ``cute_masked_packets`` is then
+    # a field of the search, under every index type.  A kernel that leaves
+    # its index type automatic takes it from the shapes it is bound with, and
+    # the bindings of one ``autotune_multi`` call must have one flat layout
+    # (``ConfigSpec.structural_fingerprint``), so the field cannot follow
+    # the index type as the sites above do.  Where those are off the search
+    # leaves the field at its default (``close_masked_packets``).
+    config_spec.cute_masked_packet_sites = masked
+    # Inline assembly that is proven scalar arithmetic and that the lane
+    # passes take (not the stream of ``hl.rand``): a lane loop with it keeps
+    # its packets under ``cute_asm_packets``, which the search sets on the
+    # configs it decodes.
+    from .asm_packets import has_scalar_arithmetic_assembly
+
+    config_spec.cute_asm_packet_sites = (
+        not config_spec.matmul_facts and has_scalar_arithmetic_assembly(device_ir)
+    )
+    # A scan over a tile axis: how it carries between its warps is
+    # ``cute_scan_warp_totals``, which the search sets on the configs it
+    # decodes.  Not under dynamic shapes: there every scan folds its warp
+    # totals (``scan_ops.emit_cross_warp``), so the configs and the code of
+    # such a kernel are the ones it had before the knob.
+    from .scan_ops import has_associative_scan
+
+    config_spec.cute_scan_sites = (
+        env.settings.static_shapes
+        and not config_spec.matmul_facts
+        and has_associative_scan(device_ir)
     )
     # A device loop whose reductions over its own tile are all sums added to
     # a value it carries: combining the sums' threads once after the loop is
@@ -487,6 +731,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             row_seed_programs=gated_surface.row_programs,
         )
     else:
+        from .aux_tensor import analyze_tcgen05_matmul_store_chains
         from .cute_mma import _rank3_grouped_root_axes
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
@@ -514,6 +759,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     node, device_ir=device_ir, allow_integer_casts=True
                 )
                 if candidate is None or candidate.requires_accumulator_seed:
+                    continue
+                if (
+                    not candidate.operands.rhs.rhs_is_grouped
+                    and _side_effect_reads_a_tile(device_ir, node)
+                    # A fragment program outside the ordinary store chains
+                    # has its own ownership checks and diagnostics.
+                    and analyze_tcgen05_matmul_store_chains(
+                        device_ir.graphs, node, prove_aux_only_reorder=False
+                    )
+                    is not None
+                ):
                     continue
                 if candidate.operands.output_block_ids not in root_grid_block_ids:
                     if not candidate.operands.rhs.rhs_is_grouped:
@@ -561,11 +817,30 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         continue
                     cast_candidates.append(candidate)
                 mma_candidates.append((candidate, lhs, rhs, node))
-        if cast_candidates and len(mma_candidates) != 1:
+        from .cute_warp_mma_gemm import warp_mma_body_reason
+
+        def one_gemm_body() -> bool:
+            """Whether the kernel is one GEMM body the register-MMA family
+            may lower under some config."""
+            return (
+                len(mma_candidates) == 1
+                and warp_mma_body_reason(
+                    device_ir,
+                    mma_candidates[0][3],
+                    separate_launches=_roots_launch_separately(env, device_ir),
+                )
+                is None
+            )
+
+        gemm_body = one_gemm_body()
+        if cast_candidates and not gemm_body:
+            # Only the register-MMA family lowers a cast operand, and only
+            # for a kernel of one GEMM body.
             mma_candidates = [
                 item for item in mma_candidates if item[0] not in cast_candidates
             ]
             cast_candidates = []
+            gemm_body = one_gemm_body()
         supports_small_n_role_local_tma = bool(mma_candidates) and all(
             candidate.supports_small_n_role_local_tma
             for candidate, _lhs, _rhs, _node in mma_candidates
@@ -669,7 +944,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # The register-MMA family replaces the whole device
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
-                warp_mma_plain_kernel=len(mma_candidates) == 1,
+                warp_mma_plain_kernel=gemm_body,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),
@@ -735,6 +1010,15 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     for candidate, _lhs, _rhs, node in mma_candidates
                 },
             )
+        if (
+            env_state.pending_row_view_hold
+            and config_spec.tcgen05.search_enabled
+            and any(
+                item.operands.rhs.rhs_row_view is not None
+                for item, _, _ in search_candidates
+            )
+        ):
+            env_state.pending_row_view_hold = False
     # The tcgen05 search is planned (on, or off as under a flash surface):
     # from here on a batched fp32 dot the search did not take gets no operand
     # analysis (``cute_mma._batched_tf32_tma_operands``), so the lowering
@@ -1033,9 +1317,10 @@ def register_run_thread_slots(
     }
     for block_id in sorted((reduced & grid_ids) - num_thread_blocks):
         info = env.block_sizes[block_id]
-        source = info.block_size_source
-        if info.reduction or not isinstance(source, FixedBlockSizeSource):
-            continue
+        # A grid block is no reduction dim, and every one without a
+        # num_threads slot of its own (num_thread_blocks), registered block
+        # sizes included, has a fixed size.
+        source = cast("FixedBlockSizeSource", info.block_size_source)
         size = _static_int(env, source.value)
         begin = root_tile_begin(device_ir, block_id)
         runs = (
@@ -1057,15 +1342,13 @@ def register_run_thread_slots(
 
 
 def _static_int(env: CompileEnvironment, value: object) -> int | None:
-    """``value`` (an int, a SymInt or a sympy expression) as an int, when
-    the specialization fixes it."""
+    """``value`` (an int, a SymInt or a sympy expression: its callers pass
+    nothing else) as an int, when the specialization fixes it."""
     if isinstance(value, int):
         return value
     if isinstance(value, torch.SymInt):
         value = value._sympy_()
-    if not isinstance(value, sympy.Expr):
-        return None
-    value = env.specialize_expr(value)
+    value = env.specialize_expr(cast("sympy.Expr", value))
     return int(value) if isinstance(value, (int, sympy.Integer)) else None
 
 

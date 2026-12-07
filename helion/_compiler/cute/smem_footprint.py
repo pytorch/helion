@@ -268,7 +268,9 @@ class _Facts:
     (``related``: the walk keeps no relations), and whether a runtime test
     guards the code (``guarded``: it may tell the compiler anything)."""
 
-    intervals: Mapping[str, tuple[float, float]] = MappingProxyType({})
+    intervals: Mapping[str, tuple[float, float]] = dataclasses.field(
+        default_factory=lambda: MappingProxyType({})
+    )
     related: frozenset[str] = frozenset()
     guarded: bool = False
 

@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from ..autotuner.search_surface import BackendSearchSurface
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
+    from ..runtime.kernel import OutputCodeOptions
     from ..runtime.settings import DotPrecision
     from ..runtime.settings import PrecompileMode
     from ..runtime.settings import Settings
@@ -302,7 +303,9 @@ class Backend(abc.ABC):
     The printers, ``inductor_op_overrides`` and ``grid_barrier_stmt`` raise
     ``BackendUnsupported`` until overridden; the launcher / JAX export hooks
     (``dependency_free_launcher_info``, ``capture_jax_launch_metadata``,
-    ``build_jax_fn_code``) raise ``NotImplementedError``.  Every other method
+    ``build_jax_fn_code``) raise ``NotImplementedError``, and ``check_export``
+    refuses the exports they stand for before any code is generated (a
+    backend with a JAX launch path overrides it too).  Every other method
     has a default describing the Triton-style tile backend, so a new backend
     overrides only what differs.  Per-op codegen handlers live in the
     backend package's ``_codegen_modules`` (loaded by
@@ -460,6 +463,18 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def takes_stack_tensor_store_calls(self) -> bool:
+        """Whether ``hl.store`` on a stack tensor is traced for this backend.
+
+        Without it the call ends as it always has, in ``NotInsideKernel``
+        while the kernel's types are propagated, and
+        ``tensors[index] = value`` is the spelling of a store through a stack
+        tensor.  A backend that returns True lowers the call, its
+        ``extra_mask`` included, or refuses by name the forms it does not
+        take."""
+        return False
+
+    @property
     def lowers_mask_select(self) -> bool:
         """Whether the backend lowers ``_mask_select``, with which
         ``mask_loop_carries`` keeps a partial tile's padded lanes out of a
@@ -472,6 +487,15 @@ class Backend(abc.ABC):
     ) -> list[ast.AST]:
         """Specialize the compiler's root dispatch to one known PID interval."""
         return list(body)
+
+    @property
+    def kernels_sync_across_ranks(self) -> bool:
+        """Whether the backend's kernels can synchronize across the ranks of
+        a process group (symmetric memory, a cross-rank ``hl.barrier()``),
+        which needs persistent kernels
+        (``CompileEnvironment.restrict_pid_types_for_persistent``).  A backend
+        whose kernels can't keeps its pid types in a distributed process."""
+        return True
 
     def barrier_allows_pid_type(self, pid_type: str) -> bool:
         """Whether this PID schedule preserves a phase boundary between root loops.
@@ -566,6 +590,14 @@ class Backend(abc.ABC):
         ``fast_math`` setting is off (``exc.FastMathUnused``)."""
         return False
 
+    def fast_math_reaches_code(self) -> bool:
+        """Whether the ``fast_math`` setting can change the code generated for
+        the current kernel, asked after the ``BEFORE_GRAPH_LOWERINGS`` rewrites
+        (a backend reads what its rewrites proved from the compile environment):
+        False suppresses ``exc.FastMathUnused`` (a native plan proved for every
+        root, whose code ignores the setting on every config)."""
+        return True
+
     def fast_math_name(self, node: torch.fx.Node) -> str | None:
         """The name ``exc.FastMathUnused`` reports ``node``, a floating-point
         operation, under when the ``fast_math`` setting changes how it lowers,
@@ -586,6 +618,15 @@ class Backend(abc.ABC):
     @property
     def supports_autotune_multi(self) -> bool:
         """Whether ``Kernel.autotune_multi`` can run on this backend."""
+        return False
+
+    @property
+    def controls_fp_contraction(self) -> bool:
+        """Whether this backend can compile a kernel with
+        ``Settings.fp_contraction`` off, contracting no separately written
+        float multiply and add into an FMA (Triton's ``enable_fp_fusion=False``,
+        CuTe's libNVVM ``-fma=0``).  A backend without it refuses the setting
+        (``exc.BackendUnsupported``) rather than ignoring it."""
         return False
 
     @property
@@ -858,6 +899,24 @@ class Backend(abc.ABC):
         """Reject a new backend schedule the legacy AOT bundle cannot reproduce."""
         return None
 
+    def render_checked_static_aot(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        render: Callable[[Config], ast.Module],
+    ) -> ast.Module | None:
+        """Retry a refused static AOT config behind a guard on its host entry.
+        Return None when this backend has no checked variant for the call.
+        """
+        return None
+
+    @classmethod
+    def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
+        """The installed launcher and additional helpers allowed in an exact
+        static AOT variant of this backend, or None for a self-contained runtime.
+        """
+        return None
+
     @property
     def reads_aot_export_facts(self) -> bool:
         """Whether code generation reads what an AOT cache holds a binding
@@ -872,6 +931,21 @@ class Backend(abc.ABC):
     def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
         """Choose a usable program when an AOT winner needs an unavailable dependency."""
         return spec.default_config()
+
+    def config_is_left_to_the_caller(
+        self, config_spec: ConfigSpec, config: Config
+    ) -> bool:
+        """Whether only a config that the caller names may take what
+        ``config`` selects on this binding.
+
+        A backend answers True for a lowering that holds on this binding
+        under a precondition on the caller's data.  No search generates such
+        a config here, and tuning data collected on another shape of the
+        kernel is neither measured nor reused here
+        (``AOTAutotuneCache._tuner_may_apply``).  A config passed to the
+        kernel is not asked.
+        """
+        return False
 
     def autotune_config_is_viable(
         self, config_spec: ConfigSpec, config: Config
@@ -940,6 +1014,15 @@ class Backend(abc.ABC):
         """Expression reading the program id of grid axis ``dim`` as ``index_dtype``."""
         raise exc.BackendUnsupported(self.name, "program IDs")
 
+    def flat_tile_coordinate_expr(
+        self, expr: str, count: int | None, *, index_dtype: str
+    ) -> str:
+        """The tile coordinate a block runs, given ``expr``, its linear
+        coordinate along a grid axis of ``count`` tiles (``None`` when the
+        count is not static).  A backend may run a static axis in another
+        order (a bijection of the axis); the default is the linear one."""
+        return expr
+
     def cdiv_expr(self, numel: str, block_size: str, *, is_device: bool) -> str:
         """Ceil-division of ``numel`` by ``block_size`` as an expression;
         ``is_device`` says whether it renders in the kernel or the host wrapper."""
@@ -986,6 +1069,11 @@ class Backend(abc.ABC):
     def pid_extent_expr(self, expr: str, dtype: str) -> str:
         """Render a tile extent in its scheduling type before ceiling division."""
         return self.cast_expr(expr, dtype)
+
+    def flat_pid_count_expr(self, count: str) -> str:
+        """A flat launch's run-time tile count along one axis, which divides
+        and takes the remainder of the launch's program id."""
+        return count
 
     def wide_cumulative_program_ids(self, counts: list[str], *, blocked: bool) -> bool:
         """Whether these device scheduling offsets need independent Int64 arithmetic."""
@@ -1063,22 +1151,33 @@ class Backend(abc.ABC):
         return False
 
     def prefers_persistent_padded_reduction(
-        self, extent: int, *, masked: bool, late_reads: int = 0
+        self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:
-        """Whether a persistent reduction over ``extent`` static elements, no
-        power of two, runs faster as one padded block than as a loop on this
-        backend; ``masked`` says whether the kernel has masked parts (a cat's,
-        a pad's), and ``late_reads`` how many tensors it reads along the
-        reduction dim only after its reductions (a residual added to the
-        normalized output; ``HelionScheduling.late_reads``).  helion.inductor
-        emits such a reduction dim as one block only where this holds
+        """Whether a persistent reduction over ``extent`` static elements runs
+        faster as one block than as a loop on this backend: a tensor factory's
+        reduction dim, padded to a power of two (a reduction dim of its own,
+        which ``Config.reduction_loops`` can roll) or a power of two already
+        (its own dim, one block whatever the config).  ``masked`` says
+        whether the kernel has masked parts (a cat's, a pad's), ``late_reads``
+        how many tensors it reads along the reduction dim only after its
+        reductions (a residual added to the normalized output;
+        ``HelionScheduling.late_reads``), and ``run`` the length of the
+        reduction dim's contiguous runs in memory (the HW of an NCHW
+        BatchNorm's N runs; ``extent`` for a contiguous reduction dim; 0 where
+        it is unknown, as for a strided one).  helion.inductor emits such a
+        reduction dim as one block only where this holds
         (``HelionScheduling.rolls_factory_rdim``).
 
         The default, for a backend that has not measured a bound of its own:
-        one block of at most 2048 padded elements, and a loop for a kernel
-        with masked parts, whatever the kernel reads late.
+        one padded block of at most 2048 elements, and a loop for a kernel
+        with masked parts, whatever the kernel reads late and in what runs,
+        and for a power of two, which could not roll.
         """
-        return not masked and next_power_of_2(extent) <= 2048
+        return (
+            not masked
+            and extent & (extent - 1) != 0
+            and next_power_of_2(extent) <= 2048
+        )
 
     def default_reduction_loop(self, size_hint: int, max_threads: int) -> int:
         """Loop chunk for a reduction wider than ``max_threads`` that no
@@ -1435,6 +1534,22 @@ class Backend(abc.ABC):
         window by default rather than interleaved with its rivals."""
         return False
 
+    def final_selection_seed_spread(self) -> float | None:
+        """The factor (at least 1) of the search's best reading within which
+        a pinned compiler seed is shortlisted for the autotuner's final
+        selection, or ``None`` to shortlist every pinned seed.
+
+        A pinned seed reaches the final selection whatever the search read
+        for it, so that one noisy reading cannot drop a seed that is a few
+        percent ahead, and every shortlisted config costs a screen window of
+        about a second. A backend whose heuristics plant many seeds returns
+        a factor: the seeds the search read beyond it lose that place
+        (``PopulationBasedSearch._shortlisted_pinned``, which keeps the best
+        few seeds whatever they read and every config pinned for another
+        reason: the user's seed configs, a caller's best-available seeds,
+        the autotuning reference config)."""
+        return None
+
     def probe_long_autotune_kernels(self, config_spec: ConfigSpec) -> bool:
         """Whether candidate timing should first probe for a long-running kernel.
 
@@ -1462,12 +1577,19 @@ class Backend(abc.ABC):
         of those readings as a tie (``PatternSearch._reading_tolerance``), as
         the early stop of a differential-evolution search counts such a move
         of its best reading as no improvement
-        (``DifferentialEvolutionSearch._stop_tolerance``). A
-        search whose best initial reading is at or above it (unless it is
-        behind a benchmark prelude, ``helion.autotuner.benchmark_prelude``,
-        where it moves to the trace whatever that reading), and every
-        search with ``None``, keeps the event timer and the fixed
-        ``min_improvement_delta``. A backend answers ``None`` for a search
+        (``DifferentialEvolutionSearch._stop_tolerance``). A search
+        that times its candidates in its own process (no benchmark worker,
+        where alone the trace is read) moves to batched CUDA graph replays
+        in the same way and with the same ties, and its bound is the
+        returned number or one replay batch of kernel time
+        (``benchmarking.SEARCH_REPLAY_BATCH_US``), whichever is larger
+        (``PopulationBasedSearch._settle_on_graph_replays``). A
+        search whose best initial reading is at or above its bound (unless
+        it is behind a benchmark prelude,
+        ``helion.autotuner.benchmark_prelude``, where it moves to the trace
+        whatever that reading), and every search with ``None``, keeps the
+        event timer and the fixed ``min_improvement_delta``. A backend
+        answers ``None`` for a search
         that re-times its members with another timer than the benchmark
         worker's (CuTe: the flash search, whose terminal refinement compares
         members by mirrored wall-clock sweeps in this process).
@@ -1580,12 +1702,13 @@ class Backend(abc.ABC):
     def supports_parallel_render(self) -> bool:
         """Whether autotune candidates may be rendered in forked workers.
 
-        Code generation for such a backend is a pure function of the bound
-        kernel and the config whose only CUDA reads are the device facts
-        ``helion.autotuner.render_pool.CudaDeviceFacts`` captures, so a child
-        forked from the autotuning process renders byte-identical source
-        without touching the driver. Backends with a precompile pool do not
-        need it; see :mod:`helion.autotuner.render_pool`.
+        Code generation for such a backend is a function of the bound
+        kernel's state and the config whose only CUDA reads are the device
+        facts ``helion.autotuner.render_pool.CudaDeviceFacts`` captures, so a
+        child forked from the autotuning process renders the source the
+        parent would at that moment, without touching the driver. Backends
+        with a precompile pool do not need it; see
+        :mod:`helion.autotuner.render_pool`.
         """
         return False
 
@@ -2013,6 +2136,14 @@ class Backend(abc.ABC):
         threads), so lane-loop placement may move or repeat them freely."""
         return frozenset()
 
+    @property
+    def device_range_calls(self) -> frozenset[str]:
+        """Qualified names of the iterators this backend's device loops take
+        in device code beside ``range`` (``for i in tl.range(...)``): a loop
+        over one of them whose statements lane-loop placement may move is
+        movable whole, as a ``range`` loop is."""
+        return frozenset()
+
     def cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         """``x`` cast to ``target_dtype`` as an AST (``cast_expr`` over ``dtype_str``)."""
         return expr_from_string(
@@ -2161,8 +2292,43 @@ class Backend(abc.ABC):
         import_lines: list[str],
         body_root: ast.Module,
     ) -> ast.Module | None:
-        """Optionally specialize standalone launch code for the bound workload."""
+        """Optionally specialize standalone launch code for the bound workload.
+
+        A backend that returns a module here builds its dependency-free
+        export without :attr:`dependency_free_launcher_info`.  Where it has
+        no such launcher it overrides :meth:`check_export` as well: the
+        default check admits a dependency-free export by that launcher
+        alone, and refuses the export before this hook is asked.
+        """
         return None
+
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        """Refuse an export that this backend has for no config of ``bound``.
+
+        ``to_code`` calls this for its ``options`` before it generates any
+        code.  Code generation may specialize sizes on the bound kernel, and
+        an export refused after it would leave them to the configs generated
+        afterwards.  What an export refuses of the generated code it still
+        refuses where the module is built.  Default: ``jax_fn`` needs a JAX
+        launch path, which a backend that has one says by overriding this,
+        and a dependency-free module needs a launcher to embed
+        (:attr:`dependency_free_launcher_info`, which raises where there is
+        none).  The default knows no other export path: a backend without
+        that launcher whose :meth:`build_standalone_code` returns a module,
+        and a backend that implements the JAX hooks
+        (:meth:`capture_jax_launch_metadata` and
+        :meth:`build_jax_fn_code`), override this too, or the export they
+        build is refused here.
+        """
+        if options.jax_fn:
+            raise self._jax_fn_unsupported()
+        if not options.allow_helion_deps:
+            _ = self.dependency_free_launcher_info
+
+    def _jax_fn_unsupported(self) -> NotImplementedError:
+        return NotImplementedError(
+            f"the {self.name!r} backend does not support to_code(jax_fn=True)"
+        )
 
     def standalone_entry_args(
         self, bound: BoundKernel[Any], args: Sequence[object]
@@ -2178,9 +2344,7 @@ class Backend(abc.ABC):
         running a capturing launch on real tensors -- must run *outside* the
         fake-tensor env. Consumed by :meth:`build_jax_fn_code`; backends without a
         JAX launch path raise."""
-        raise NotImplementedError(
-            f"the {self.name!r} backend does not support to_code(jax_fn=True)"
-        )
+        raise self._jax_fn_unsupported()
 
     def build_jax_fn_code(
         self,
@@ -2196,9 +2360,7 @@ class Backend(abc.ABC):
         or imported from helion. ``meta`` is the value from
         :meth:`capture_jax_launch_metadata`. Backends without a JAX launch path raise.
         """
-        raise NotImplementedError(
-            f"the {self.name!r} backend does not support to_code(jax_fn=True)"
-        )
+        raise self._jax_fn_unsupported()
 
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
         """Keyword arguments appended to the generated launch call
@@ -3154,6 +3316,16 @@ class Backend(abc.ABC):
         """Runs in ``BoundKernel.compile_config`` whenever a compiled callable
         is handed out (fresh or from the in-memory cache)."""
         return None
+
+    def guard_launches(
+        self, bound: BoundKernel[Any], run: Callable[..., Any]
+    ) -> Callable[..., Any]:
+        """Runs in ``BoundKernel.set_config`` on the compiled callable that
+        the bound kernel is about to launch its calls by: the callable that
+        it launches them by instead. A backend returns ``run`` behind what it
+        asks of every call of this bind; the generated code is not its to
+        change here."""
+        return run
 
     def after_failed_search(
         self, bound: BoundKernel[Any], args: Sequence[object]

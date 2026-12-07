@@ -3,17 +3,24 @@ the launch-time validators.
 
 A wrapper plan is the ``dict[str, object]`` literal the compiler renders into
 ``_helion_cute_wrapper_plans``; these helpers assert or re-prove the field
-types the launcher relies on.  Leaf module: imports ``helion.exc`` and the
-scheduler-mode enum only.
+types the launcher relies on.  Leaf module: imports ``helion.exc``,
+``arg_signature`` and the scheduler-mode enum only.
 """
 
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from typing import cast
 
 from ... import exc
 from ..._compiler.cute.device_state import Tcgen05GroupedSchedulerMode
+from .arg_signature import tensor_map_describes
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Sequence
 
 
 def plan_int_value(plan: dict[str, object], key: str) -> int:
@@ -96,3 +103,276 @@ def tcgen05_grouped_scheduler_mode(
             "cute", "grouped runtime CLC requires fixed full-allocation TensorMaps"
         )
     return mode
+
+
+# The plan keys of a worklist's TensorMaps: made or re-pointed for each group
+# in the kernel (dynamic), or fixed over a whole allocation.
+_TCGEN05_WORKLIST_TENSORMAP_KEYS = (
+    "dynamic_ab_tensormaps",
+    "fixed_ab_tensormaps",
+    "dynamic_d_tensormap",
+    "fixed_tensormaps",
+    "fixed_tensormap",
+    "bounded_output_shift",
+)
+
+
+def tcgen05_has_worklist_tensormaps(plans: Iterable[dict[str, object]]) -> bool:
+    """Whether a kernel's TensorMaps are a worklist's: one of its plans (the
+    grouped plan carries the output's ``dynamic_d_tensormap``) names a dynamic
+    or fixed TensorMap.  Those are not static maps over the argument tensors
+    as a launch lays them out; the launcher validates the grouped worklists'
+    live tensors itself."""
+    return any(
+        plan.get(key) for plan in plans for key in _TCGEN05_WORKLIST_TENSORMAP_KEYS
+    )
+
+
+# ``cuTensorMapEncodeTiled`` takes 1 to 2**32 elements along each dimension
+# and, for every dimension but the innermost, a stride under 2**40 bytes.
+_TENSOR_MAP_MAX_EXTENT = 1 << 32
+_TENSOR_MAP_STRIDE_BYTES_END = 1 << 40
+
+
+@dataclass(frozen=True)
+class Tcgen05StaticTensorMap:
+    """A static TensorMap of a dense tcgen05 kernel, built over the whole
+    tensor argument ``index``.
+
+    The bind loads an operand or an auxiliary input, and stores the output,
+    through TMA only where it proves the map over the tensor
+    (``cute_mma._tcgen05_tma_tensor_is_aligned`` and the axis its callers
+    ask), and the plan records the axis that is staged contiguous.
+    ``contiguous`` is the tensor's dimension that the atom's view pairs with
+    that axis and ``rank`` the number of dimensions the view fixes.
+
+    A map takes its extents from the launch's tensor and clips at them, but
+    for two kinds whose extents are the plan's whatever tensor a launch
+    brings, so that the tensor has to hold them.  Over a destination larger
+    than the GEMM the map stops at the GEMM's rows and columns: ``extents``
+    are those, the fewest elements of the tensor's last two dimensions.  A
+    radix store's map is the hierarchical layout of the plan, which the bind
+    proved over its destination: ``radix_store`` gives each dimension of the
+    tensor the fewest elements that hold the store and, in bytes, the stride
+    that the layout was proved over (None for a dimension along which the
+    store never moves: the layout does not depend on that stride), and
+    ``contiguous`` is not read.  ``maps`` is the word of its refusals.
+    """
+
+    maps: str
+    index: int
+    contiguous: int
+    rank: int
+    extents: tuple[int, int] | None = None
+    radix_store: tuple[tuple[int, int | None], ...] | None = None
+
+    def refuse_unless_described(
+        self,
+        alignment: int,
+        layout: Sequence[tuple[int, bool, int]] | None,
+        *,
+        baked: bool,
+    ) -> None:
+        """Refuse a launch whose tensor the map cannot describe.
+
+        The proof is of the tensors the kernel was bound with, and ``Kernel``
+        binds each layout anew; but the bound host function can be handed a
+        tensor laid out otherwise, and the map would then be the bind's over
+        another layout: a base off a 16-byte boundary or an outer stride off
+        a 16-byte multiple addresses other memory than the tensor's, which a
+        store writes, a tensor contiguous along another dimension than the
+        staged one is not the SMEM layout's, and a map whose extents are the
+        plan's reaches past a tensor with fewer elements.  So the proof is
+        asked again of the launch: of the base's proved ``alignment`` and of
+        the layout as ``arg_signature.launch_layout_facts`` gives it (None
+        where the caller does not know it: the base alone is asked), with
+        the extents and strides that ``cuTensorMapEncodeTiled`` takes.
+
+        ``baked`` says whether the launch's key bakes the layout into its
+        wrapper.  The wrapper compiled for such a key is the same whatever
+        stride a dimension of one element has, so that stride is asked
+        nothing.  Where the layout stays a runtime value of the wrapper,
+        every stride is asked, as the bind's proof asks it.
+        """
+        if alignment % 16:
+            raise exc.BackendUnsupported(
+                "cute", f"tcgen05 {self.maps} TensorMaps require 16-byte-aligned bases"
+            )
+        if layout is None:
+            return
+        sizes = tuple(size for size, _unit, _stride_bytes in layout)
+        if self.radix_store is not None:
+            if len(layout) != self.rank or any(
+                size < fewest or (held is not None and stride_bytes != held)
+                for (size, _unit, stride_bytes), (fewest, held) in zip(
+                    layout, self.radix_store, strict=True
+                )
+            ):
+                fewest = tuple(fewest for fewest, _held in self.radix_store)
+                held = tuple(held for _fewest, held in self.radix_store)
+                strides = tuple(stride_bytes for _size, _unit, stride_bytes in layout)
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"tcgen05 {self.maps} TensorMaps over a hierarchical "
+                    "(view/permute) destination require the binding's layout: "
+                    f"this compiled function stores to {fewest} elements along "
+                    f"the destination's dimensions, at strides of {held} bytes "
+                    "(None: a dimension along which it never moves), not to "
+                    f"{sizes} elements at {strides}; a call of the kernel binds "
+                    "for the layout it is given",
+                )
+            return
+        if not self._takes(alignment, layout, baked):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"tcgen05 {self.maps} TensorMaps require the binding's contiguous "
+                "axis and 16-byte-aligned outer strides",
+            )
+        if self.extents is not None and any(
+            size < fewest for size, fewest in zip(sizes[-2:], self.extents, strict=True)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"tcgen05 {self.maps} TensorMaps over a destination larger than "
+                f"the GEMM require one that holds the GEMM's {self.extents} rows "
+                f"and columns, not {sizes[-2:]}",
+            )
+        if not self._encodes(layout, baked):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"tcgen05 {self.maps} TensorMaps take 1 to 2**32 elements along "
+                "each dimension and outer strides under 2**40 bytes",
+            )
+
+    def _takes(
+        self, alignment: int, layout: Sequence[tuple[int, bool, int]], baked: bool
+    ) -> bool:
+        """Whether the map over a tensor as the launch lays it out is the
+        bind's: the view's rank, the unit stride on the staged dimension and
+        what ``tensor_map_describes`` asks.  A dimension of one element of a
+        baked layout stands as the map has it: the unit stride where it is
+        the staged one, a repeated element elsewhere."""
+        if len(layout) != self.rank:
+            return False
+        staged = range(self.rank)[self.contiguous]
+        asked = [
+            (index == staged, 0) if baked and size == 1 else (unit, stride_bytes)
+            for index, (size, unit, stride_bytes) in enumerate(layout)
+        ]
+        return asked[staged][0] and tensor_map_describes(alignment, asked)
+
+    def _encodes(self, layout: Sequence[tuple[int, bool, int]], baked: bool) -> bool:
+        """Whether the driver's encoder takes what the map takes from the
+        launch's tensor: its extents (but the two that ``extents`` replace)
+        and its strides (the contiguous dimension's is one element), but
+        that of a baked dimension of one element, which is asked nothing."""
+        from_the_launch = layout if self.extents is None else layout[:-2]
+        return all(
+            0 < size <= _TENSOR_MAP_MAX_EXTENT
+            for size, _unit, _stride_bytes in from_the_launch
+        ) and all(
+            (baked and size == 1) or stride_bytes < _TENSOR_MAP_STRIDE_BYTES_END
+            for size, _unit, stride_bytes in layout
+        )
+
+
+def _plan_order(plan: dict[str, object], key: str) -> tuple[int, ...] | None:
+    value = plan.get(key)
+    return None if value is None else tuple(cast("Sequence[int]", value))
+
+
+def _plan_argument(plan: dict[str, object], key: str) -> int | None:
+    """The tensor argument that ``plan`` names under ``key``; None where it
+    names none.  The plan's emitter reads the same key, so no wrapper, and no
+    map, is built for a plan without it."""
+    value = plan.get(key)
+    return value if isinstance(value, int) else None
+
+
+def tcgen05_static_tensor_maps(
+    plan: dict[str, object],
+) -> tuple[Tcgen05StaticTensorMap, ...]:
+    """The static TensorMaps that the dense emitters build for ``plan`` in a
+    kernel without a worklist's (``tcgen05_has_worklist_tensormaps``): over
+    each operand that TMA loads (``tcgen05_ab_tma``), over the output
+    (``tcgen05_d_tma``) and over an auxiliary input (``tcgen05_aux_tma``);
+    none for another kind, none over a tensor argument that the plan does not
+    name, and none for a radix store whose plan does not record the store's
+    sizes and strides.  The flat grouped kinds that share the A/B emitter
+    always name a worklist's maps."""
+    kind = plan.get("kind")
+    if kind == "tcgen05_ab_tma":
+        # The views of ``emit_ab_tma``: the MMA's A as (M, K[, L]) and its B
+        # as (N, K[, L]), each staged along K or along the other axis of its
+        # matrix.  An A that the kernel copies with cp.async has no map.
+        lhs_view = _plan_order(plan, "lhs_tma_order") or (0, 1)
+        rhs_view = _plan_order(plan, "rhs_tma_order") or (
+            (1, 2, 0) if plan.get("rhs_rank3_grouped_nt") else (1, 0)
+        )
+        operands = (
+            *(
+                ()
+                if plan.get("a_cp_async")
+                else (("lhs_idx", lhs_view, bool(plan.get("a_k_major", True))),)
+            ),
+            ("rhs_idx", rhs_view, bool(plan.get("b_k_major"))),
+        )
+        maps: list[Tcgen05StaticTensorMap] = []
+        for key, view, k_major in operands:
+            index = _plan_argument(plan, key)
+            if index is not None:
+                staged = view[1 if k_major else 0]
+                maps.append(Tcgen05StaticTensorMap("A/B", index, staged, len(view)))
+        return tuple(maps)
+    if kind == "tcgen05_d_tma":
+        # The view of ``emit_d_tma``: (M, N[, L]) of the MMA's orientation,
+        # staged along M (the column-major D tile, which the N,M orientation
+        # stores) or along N.
+        d_idx = _plan_argument(plan, "d_idx")
+        if d_idx is None:
+            return ()
+        nm = tcgen05_plan_orientation(plan) == "nm"
+        if plan.get("rank3_mnl_tensor"):
+            view = (1, 0) if nm else (0, 1)
+        elif plan.get("d_hier_layout") is not None:
+            # A radix store's map is the hierarchical layout of the plan,
+            # which records with it what a tensor must have to hold the
+            # store: how far the store reaches along each dimension, and the
+            # strides of the dimensions along which it moves.  A program
+            # generated before the plan recorded them has nothing to hold a
+            # launch to: no map is asked for it, as before.
+            fewest = plan.get("d_hier_reach")
+            held = plan.get("d_hier_stride_bytes")
+            if fewest is None or held is None:
+                return ()
+            radix_store = tuple(
+                zip(
+                    cast("Sequence[int]", fewest),
+                    cast("Sequence[int | None]", held),
+                    strict=True,
+                )
+            )
+            return (
+                Tcgen05StaticTensorMap(
+                    "output", d_idx, 0, len(radix_store), radix_store=radix_store
+                ),
+            )
+        elif plan.get("d_leading_passthrough"):
+            view = (1, 2, 0)
+        else:
+            view = (0, 1)
+        along_m = nm or bool(plan.get("d_column_major"))
+        # A destination larger than the GEMM, which the plan records in the
+        # M,N orientation: the view stops at the GEMM's rows and columns.
+        extents = cast("tuple[int, int] | None", _plan_order(plan, "d_extents"))
+        return (
+            Tcgen05StaticTensorMap(
+                "output", d_idx, view[0 if along_m else 1], len(view), extents
+            ),
+        )
+    if kind == "tcgen05_aux_tma":
+        # ``emit_aux_tma`` takes the auxiliary input as laid out, a rank-2
+        # (M, N) tensor, and stages it row-major: along N.
+        c_idx = _plan_argument(plan, "c_idx")
+        return () if c_idx is None else (Tcgen05StaticTensorMap("aux", c_idx, 1, 2),)
+    return ()

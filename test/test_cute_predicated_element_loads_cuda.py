@@ -8,7 +8,9 @@ a store into the tensor the gather reads, gathers through loaded int32 and
 int64 indices with out-of-range entries, a mask over another lane than the
 gathered one, kernels compiled for symbolic sizes, and the predicated
 load's cache policy; and, for a fill near a rounding tie of bf16 and fp16,
-what the kernel without the knob stores."""
+what the kernel without the knob stores; and the taps of a 2 x 2
+average pool feeding a reduction (its masked runs predicated or not) store
+what eager PyTorch does."""
 
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ from helion._testing.predicated_load_kernels import interior_or_fill_reference
 from helion._testing.predicated_load_kernels import padded_window_max
 from helion._testing.predicated_load_kernels import padded_window_max_reference
 from helion._testing.predicated_load_kernels import padded_window_shape
+from helion._testing.predicated_load_kernels import pooled_channel_means
+from helion._testing.predicated_load_kernels import pooled_channel_means_reference
 from helion._testing.predicated_load_kernels import strided_pair_sum
 from helion._testing.predicated_load_kernels import strided_pair_sum_reference
 
@@ -381,3 +385,36 @@ def test_hinted_predicated_loads_match_eager() -> None:
         _assert_same_values(
             _pooled(kernel, x), padded_window_max_reference(x), (dtype, policy)
         )
+
+
+# One channel a CTA with 64 threads for its 49 positions (every tap masked),
+# and two channels a CTA with a lane loop over the positions.
+_POOLED_TILES: dict[str, dict[str, object]] = {
+    "persistent": {
+        "block_sizes": [1],
+        "num_threads": [0, 64],
+        "reduction_loops": [None],
+    },
+    "two_channels": {
+        "block_sizes": [2],
+        "num_threads": [2, 32],
+        "reduction_loops": [None],
+    },
+}
+
+
+@pytest.mark.parametrize("tiles", list(_POOLED_TILES))
+@pytest.mark.parametrize("knob", [False, True], ids=["off", "on"])
+def test_pooled_reduction_taps_match_eager(tiles: str, knob: bool) -> None:
+    """The eight masked taps of ``pooled_channel_means`` (a reduction kernel
+    offered the knob for them), loaded in a conditional or predicated, give
+    the channel means eager PyTorch computes, at an odd channel count."""
+    channels = 7
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(2 * channels * 196, generator=generator).to(torch.bfloat16)
+    x = x.to(DEVICE)
+    out = torch.full([channels], 123.0, device=DEVICE)
+    config = {**_POOLED_TILES[tiles], _KNOB: knob}
+    _kernel(pooled_channel_means, config)(x, out)  # type: ignore[operator]
+    expected = pooled_channel_means_reference(x, channels)
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)

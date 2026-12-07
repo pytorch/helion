@@ -50,6 +50,7 @@ from ....runtime.config import Config
 from ...autotuner_heuristics.registry import AutotunerHeuristic
 from ..fragment_dot_support import fragment_half_dot_supported
 from ..fragment_launch import fragment_option_fits_shared_block
+from ..state import cute_env_state
 from .config_keys import CUTE_FRAGMENT_KEYS
 from .heuristics import cute_fragment_bounded_gather
 from .heuristics import cute_fragment_threads
@@ -249,6 +250,12 @@ class FragmentKnobHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         knob = cls.knob
+        attention = cute_env_state(env).bf16_kv_attention_match
+        if attention is not None and attention.lq is None:
+            # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``), so no
+            # fragment knob applies, and its runtime-length launch keys only the source's specializations.  (A
+            # static-length match keeps the fact: its plan needs the exact input metadata.)
+            return frozenset()
         if knob.precheck is not None and not knob.precheck(env, device_ir):
             return frozenset()
         host = device_ir.host_function

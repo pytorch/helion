@@ -8,7 +8,8 @@ defines, so dead assignments computed from lane-loop definitions are deleted
 and the kernel launches (the heuristic tests only generate the code).  A side
 store of a worklist entry checks the residual statements of the grouped
 persistent schedule's shared loop; one of ``store_m``, which the schedule
-rewrites to a constant, is refused.
+rewrites to a constant, is refused under a config that names the worklist,
+and the bind plans no worklist for it.
 """
 
 from __future__ import annotations
@@ -114,10 +115,15 @@ def test_side_store_of_rewritten_worklist_scaffolding_is_refused() -> None:
     with _grouped_worklist_bind_patches(analysis_runtime_n_ptx=True):
         a, b, worklist = _grouped_worklist_args(row_extent=32, b_major="k")
         side = torch.zeros(worklist.size(0), device=a.device)
+        # The bind plans no worklist for a kernel whose scaffolding feeds a
+        # side store, so its own default names none. The worklist asked for
+        # is the promoted default of the same kernel with the other side
+        # store.
+        promoted = _worklist_matmul.bind((a, b, worklist, side, False))
+        config = promoted.config_spec.default_config()
+        assert config.config["tcgen05_grouped_mode"] == "worklist_nm"
         bound = _worklist_matmul.bind((a, b, worklist, side, True))
-        config = bound.config_spec.default_config()
-        config = helion.Config(
-            **{**config.config, "tcgen05_grouped_mode": "worklist_nm"}
-        )
+        default = bound.config_spec.default_config()
+        assert default.config.get("tcgen05_grouped_mode") is None
         with pytest.raises(helion.exc.BackendUnsupported, match="store_m"):
             bound.to_code(config)

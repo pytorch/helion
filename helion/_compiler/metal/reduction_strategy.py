@@ -55,7 +55,9 @@ from .msl_reduction import SUPPORTED_REDUCTIONS
 from .online_softmax import request_online_softmax
 from .padded_twin import cone_violation
 from .padded_twin import padded_twins
+from .reduction import carry_only_operand
 from .reduction import exited_block_thread_axis
+from .reduction import uses_recorded_axis
 
 if TYPE_CHECKING:
     import ast
@@ -416,6 +418,7 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
         fake_output: torch.Tensor,
     ) -> ast.AST:
         check_collective_reached(state, self.block_index)
+        self._check_exited_operand(state, reduction_type)
         split: LaneSplit | GridLaneSplit | None = lane_split_for(
             state, self.fn, self.block_index, reduction_type
         )
@@ -447,6 +450,53 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
             self.maybe_reshape(result, dim, fake_input, fake_output)
         )
 
+    def _check_exited_operand(self, state: CodegenState, reduction_type: str) -> None:
+        """Refuse what a reduction over a block after its loop cannot combine.
+
+        - An argmax or argmin: its positions count from the loop's index,
+          which ends with the loop.
+        - On the axis the block's loops recorded, an operand computed from
+          anything but those loops' carry, the enclosing tiles' values and
+          values a reduction combined away to the enclosing tiles
+          (``reduction.carry_only_operand``): a sibling block may share the
+          axis, which leaves each thread only the two blocks' diagonal.  A
+          node that is not a reduction (a scalar dot reducing its product
+          over K) is refused there too, as its product is not its first
+          argument.  The parent refused every such combine; this keeps the
+          carry's own.
+        """
+        from ..inductor_lowering import ReductionLowering
+
+        block_id = self.block_index
+        if self._codegen.active_device_loops.get(block_id):
+            return
+        if CompileEnvironment.current().backend.is_indexed_reduction(reduction_type):
+            raise exc.BackendUnsupported(
+                "metal",
+                f"{reduction_type} over tile dim {block_id} after its loop: its "
+                "positions count from the loop's index, which ends with the "
+                "loop; reduce inside the loop",
+            )
+        extent = self.fn.tile_strategy.thread_extent_for_block_id(block_id)
+        if extent is None or extent <= 1 or not uses_recorded_axis(self.fn, block_id):
+            return
+        node = state.fx_node
+        assert node is not None
+        reduction = isinstance(node.meta.get("lowering"), ReductionLowering)
+        if not reduction or not carry_only_operand(
+            self.fn,
+            block_id,
+            node.all_input_nodes,
+            Graphs(state.codegen.codegen_graphs),
+        ):
+            raise exc.BackendUnsupported(
+                "metal",
+                f"reduction over tile dim {block_id} after its loop: its operand "
+                "reads blocks besides its loop's carry and the tiles around the "
+                "loop, which may share the thread axis its loop recorded; reduce "
+                "the carry on its own, or reduce inside the loop",
+            )
+
     def _sums_count_in_int32(
         self, state: CodegenState, reduction_type: str, fake_output: torch.Tensor
     ) -> bool:
@@ -476,8 +526,9 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
           extent), so each thread's carried value is its own element.  With
           lanes, a thread's value already folded its lanes with the carry's op;
           with surplus threads, some threads hold no element;
-        - a grid execution plan fixes the block's axis, so the axis the body
-          used is the one :func:`exited_block_thread_axis` returns.
+        - the axis the body gave the block is known
+          (:func:`exited_block_thread_axis`): a grid execution plan fixes it,
+          or the loops over the block, once exited, recorded one axis for it.
 
         Every other exited block spread over more than one thread raises.  A
         block on at most one thread keeps the passthrough.
@@ -502,9 +553,8 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
             raise exc.BackendUnsupported(
                 "metal",
                 f"reduction over tile dim {block_id} after its loop: no layout "
-                "plan fixes the thread axis its loop used (threaded sibling "
-                "loops, a reduction dimension or a matmul prevent one); reduce "
-                "inside the loop, or run the other sibling loops on one thread",
+                "plan fixes the thread axis its loop used, and its loops did not "
+                "record one axis for it; reduce inside the loop",
             )
         return False
 

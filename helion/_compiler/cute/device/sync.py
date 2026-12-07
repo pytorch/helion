@@ -6,14 +6,15 @@ returning the flipped phase, an elected single-thread arrival, the
 division-free ring advance and the cluster-acquire and suspend-hinted
 ``try_wait`` spins -- are declared once here; the distributed
 shared-memory primitives of the cluster reductions (``mapa`` + ``st.async``
-/ ``ld.shared::cluster`` with ``mbarrier::complete_tx``) follow.  The
+/ ``ld.shared::cluster`` with ``mbarrier::complete_tx``) and the cluster-scope
+handoff of generic shared-memory stores to a peer CTA's reader follow.  The
 helpers keep the import paths generated code names (the ``cluster_helpers``
 re-exports, ``_helion_mma_dag_tc.st_async_remote_f32``, ...), so rendered
 kernels are unchanged and their disk-cache fingerprints follow this file
 through the helpers' ``__module__``.
 
-The asm strings, constraints and ``~{memory}`` clobbers are each site's
-original text: the cluster_helpers variants take ``cute.Pointer`` operands
+The asm strings, constraints and ``~{memory}`` clobbers of the vendored
+idioms are each site's original text: the cluster_helpers variants take ``cute.Pointer`` operands
 and map them with a separate ``mapa``; the mma_dag variants take integer
 shared addresses and fuse the ``mapa`` into the asm block.
 """
@@ -313,6 +314,121 @@ def mbar_wait_cluster(mbar, parity) -> None:
     addr = cutlass.Int32(mbar.toint())
     while _try_wait_cluster(addr, parity) == 0:
         pass
+
+
+# ------------------------------- cluster-scope handoff of shared memory
+#
+# A peer CTA's reader -- the leader's 2-CTA ``tcgen05.mma`` / ``tcgen05.cp``
+# reading both CTAs' shared memory, or a peer thread -- consumes shared memory
+# that this CTA's threads wrote with generic stores.  The PTX memory model
+# orders those stores before the reads only through a release and an acquire
+# that are morally strong, "each operation is strong and specifies a scope
+# that includes the thread executing the other operation" (PTX ISA, Memory
+# Consistency Model, "Morally strong operations").  The DSL's defaults,
+# ``mbarrier.arrive.release.cta`` (``cute.arch.mbarrier_arrive(mbar, rank)``,
+# the ``PipelineAsync*`` producers) and ``mbarrier.try_wait.acquire.cta``
+# (the pipelines' waits), are CTA-scoped, so a peer's arrival does not
+# synchronize with the leader's wait.  The cluster-scope forms below release
+# exactly this CTA's shared memory and acquire exactly ``shared::cluster``
+# accesses, and lower to the instructions of the CTA-scoped forms (ptxas 13.0,
+# sm_100a and sm_103a):
+#
+#     fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster
+#         MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S  (as fence.proxy.async.shared::cta)
+#     mbarrier.arrive.relaxed.cluster.shared::cluster
+#         SYNCS.ARRIVE.TRANS64.RED.A1T0  (or .ART0 with a count; as .release.cta)
+#     mbarrier.try_wait.parity.relaxed.cluster.shared::cta (+ suspend hint)
+#         SYNCS.PHASECHK.TRANS64.TRYWAIT  (as the .acquire.cta wait)
+#     fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster
+#         nothing
+#
+# whereas ``mbarrier.arrive.release.cluster`` and
+# ``fence.proxy.async.shared::cluster`` each add a ``MEMBAR.ALL.GPU`` and
+# ``mbarrier.try_wait.parity.acquire.cluster`` a ``CCTL.IVALL``.  A release
+# fence covers the stores that precede it in causality order, so a thread
+# releasing other threads' stores issues it after their barrier.  The DSL has
+# equivalents (``cute.arch.mbarrier_arrive(..., relaxed=True,
+# scope=CLUSTER)``, the experimental ``prims.fence_proxy_async_*_sync_restrict``
+# and ``prims.mbarrier_wait_parity(..., scope=, order=)``); the helpers spell
+# the PTX out so its text is pinned (``test_cute_device_helper_names``) and the
+# arrival fuses its ``mapa`` as the integer-address variants above do.  They
+# cover shared memory written with generic stores; a tensor-memory handoff
+# (``tcgen05.st`` in one CTA, the pair's MMA reading it) takes the tcgen05
+# fences around relaxed cluster-scope arrivals and waits instead (PTX ISA,
+# tcgen05 "Canonical synchronization patterns").
+
+
+@dsl_user_op
+def fence_release_shared_cluster(*, loc=None, ip=None) -> None:
+    """Release this thread's earlier accesses to its CTA's shared memory at
+    cluster scope, for the generic and the async proxy; a later
+    ``mbar_arrive_relaxed_cluster`` publishes them."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;",
+        "~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+        **ASM_KW,
+    )
+
+
+@dsl_user_op
+def mbar_arrive_relaxed_cluster(mbar, cta_rank, count=1, *, loc=None, ip=None) -> None:
+    """Relaxed cluster-scope arrival of ``count`` on the mbarrier at ``mbar``'s
+    offset in CTA ``cta_rank`` of the cluster."""
+    operands = [
+        cast("Any", mbar).toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        cutlass.Int32(cta_rank).ir_value(loc=loc, ip=ip),
+    ]
+    if type(count) is int and count == 1:
+        asm = (
+            "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+            "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra];\n\t}"
+        )
+        constraints = "r,r,~{memory}"
+    else:
+        operands.append(cutlass.Int32(count).ir_value(loc=loc, ip=ip))
+        asm = (
+            "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+            "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra], $2;\n\t}"
+        )
+        constraints = "r,r,r,~{memory}"
+    llvm.inline_asm(
+        None,
+        operands,
+        asm,
+        constraints,
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+        **ASM_KW,
+    )
+
+
+@dsl_user_op
+def mbar_wait_shared_cluster(mbar, parity, *, loc=None, ip=None) -> None:
+    """Wait for the mbarrier phase with ``parity`` (suspend-hinted cluster-scope
+    ``try_wait``, as ``cute.arch.mbarrier_wait``), then acquire, for the generic
+    and the async proxy, the shared-memory accesses its arrivals released."""
+    llvm.inline_asm(
+        None,
+        [
+            cast("Any", mbar).toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(parity).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 P1, [$0], $1, 10000000;"
+        "\n\t@!P1 bra LAB_WAIT;\n\t"
+        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;\n\t}",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+        **ASM_KW,
+    )
 
 
 @dsl_user_op

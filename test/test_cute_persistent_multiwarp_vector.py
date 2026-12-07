@@ -664,9 +664,10 @@ def test_capped_row_keeps_one_warp_vector_loads(
 
 
 def test_mismatched_vector_width_keeps_one_warp_of_chunked_packets() -> None:
-    # 64 threads would give each thread 16 elements, not one V=8 vector: the
-    # lane loop keeps one warp, and its 32 elements per thread are four V=8
-    # packets 256 elements apart.
+    # 64 threads would give each thread 16 elements, not one V=8 vector, and
+    # one warp holds the row as whole vectors: the lane loop keeps one warp,
+    # and its 32 elements per thread are four V=8 packets 256 elements apart,
+    # folded by the warp's shuffles alone.
     bound, _arguments = _bind_rms_norm(256, 1024, torch.bfloat16)
     code = bound.to_code(_row_config(bound, reduction_threads=64, vec=8))
     assert "block=(32, 1, 1)" in code

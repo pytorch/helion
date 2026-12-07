@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import gc
 from typing import NamedTuple
 from typing import cast
+import warnings
 import weakref
 
 import pytest
 import torch
+from torch._dynamo import utils as dynamo_utils
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 from torch.utils._pytree import register_pytree_node
 
 import helion
+from helion._dist_utils import _UNDETECTED_SYMM_MEM_WARNING
+from helion._dist_utils import is_symm_mem_tensor
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
 from helion._testing.binding_observation import assert_scalar_addition
@@ -72,6 +79,52 @@ def test_tensor_free_record_preserves_generated_host_identity(private_bank):
     ] == [[1], [1], [-1]]
     assert cloned[1] is _METADATA_ANCHOR
     assert cloned[0] is not original[0]
+
+
+def test_clone_args_without_a_group_where_torch_cannot_detect_symmetric_memory(
+    monkeypatch,
+):
+    # A PyTorch without ``is_symm_mem_tensor`` asks the process group whether
+    # a tensor is symmetric. A caller without a group (a user callable under
+    # the external autotuner, in a process that initialized torch.distributed)
+    # has none to ask: its tensors are cloned as ordinary ones instead of
+    # failing an assertion about the missing group, and since a symmetric
+    # tensor among them would be cloned that way too, the process is warned,
+    # once.
+    monkeypatch.delattr(symm_mem, "is_symm_mem_tensor", raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dynamo_utils, "warn_once_cache", set())
+    x = torch.arange(4.0)
+
+    with pytest.warns(UserWarning) as caught:
+        assert not is_symm_mem_tensor(x, None)
+        cloned, _other = _clone_args((x, x + 1), None)
+
+    assert cloned is not x
+    assert torch.equal(cloned, x)
+    assert [str(warning.message) for warning in caught] == [
+        _UNDETECTED_SYMM_MEM_WARNING
+    ]
+    assert "cannot tell a symmetric-memory tensor" in _UNDETECTED_SYMM_MEM_WARNING
+
+
+def test_no_symmetric_memory_warning_where_torch_detects_it(monkeypatch):
+    # With the API (every PyTorch build at hand) the question needs no group,
+    # and where torch.distributed is not initialized there is no symmetric
+    # memory: neither warns.
+    monkeypatch.setattr(dynamo_utils, "warn_once_cache", set())
+    x = torch.arange(4.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert not is_symm_mem_tensor(x, None)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        # (``raising=False``: a PyTorch without the attribute gets it here)
+        monkeypatch.setattr(
+            symm_mem, "is_symm_mem_tensor", lambda tensor: False, raising=False
+        )
+        assert not is_symm_mem_tensor(x, None)
+        (cloned,) = _clone_args((x,), None)
+    assert torch.equal(cloned, x)
 
 
 def test_clone_args_preserves_records_outside_selected_storage_paths():
@@ -584,6 +637,27 @@ def test_mutated_argument_keeps_callback_alias_in_baseline_and_banks(
             _callback_alias_reference(direct, first), captured + 3
         )
     torch.testing.assert_close(x, torch.arange(8, dtype=torch.float32))
+
+
+def test_clone_args_holds_neither_its_source_nor_its_clones():
+    # With automatic collection off, the clones die with the caller's last
+    # reference to them, and the source with its own: the helpers that walk
+    # the arguments leave no cycle behind that holds either.
+    collecting = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        source = torch.arange(4)
+        base = torch.arange(8)
+        cloned = _clone_args((source, base[:4], base[4:]), None)
+        references = [weakref.ref(source), *(weakref.ref(leaf) for leaf in cloned)]
+        del cloned
+        assert [ref() is not None for ref in references] == [True, False, False, False]
+        del source
+        assert references[0]() is None
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def test_selected_callback_preserves_record_cycle_and_ordinary_leaf_positions():

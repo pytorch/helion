@@ -153,8 +153,12 @@ intermediates to bf16 and its outputs reach 1e18). The coordinate-descent
 and max-autotune compiles, the oracle and the Helion ports also go through
 the anchored numerics gate (``common.AnchoredGate``, a loosened variant of
 better-benchmark's) with the default Inductor compile as the error
-baseline, which compares the outputs that depend on random numbers with
-that compile's. The default compile goes through it too: judged against itself,
+baseline, which judges the outputs that depend on random numbers by
+``rng_check``: against that compile's calls from the same generator states
+(tier A), or on the implementation's own draws, read back from its outputs
+and substituted into the float64 reference (tier B); the record's
+``anchored`` verdict says which (``draws``). The default compile goes
+through it too: judged against itself,
 it fails only where its output is not finite and the reference is, which
 fails every other implementation as well. The oracle's random outputs are
 recorded but not gated, as
@@ -189,6 +193,7 @@ import argparse
 import gc
 import itertools
 import math
+import os
 from pathlib import Path
 import random
 import secrets
@@ -206,6 +211,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.cute.better_benchmark import common
+from benchmarks.cute.better_benchmark import rng_check
 import torch
 from torch._inductor.graph import GraphLowering
 from torch.profiler import ProfilerActivity
@@ -345,15 +351,24 @@ def _replayed(
     replay the outputs that the call allocated are filled with the byte, and
     so is the memory the allocator holds free, the buffers that the captured
     call freed among it: what the replay does not write is then that byte,
-    not the zeros of fresh device memory or what an earlier call left."""
+    not the zeros of fresh device memory or what an earlier call left.
+
+    The replay draws its random numbers from the generator state the caller
+    left (the gate's seed, ``rng_check``): the warm-up and its fresh inputs
+    (``make_inputs`` reseeds) move the generator, and a graph that draws its
+    seed table from it (``prims.inductor_seeds``) otherwise drew from
+    wherever they left it, so even the default Inductor compile's masks
+    differed from its own direct call's."""
 
     def run(inputs: list[Any], poison: int = common.POISON_BYTE) -> Any:
+        state = rng_check.rng_state()
         call(fresh_inputs())
         torch.cuda.synchronize()
         held = common.allocated_blocks()
         graph, outputs = common.capture_graph(lambda: call(inputs))
         common.poison_free_memory(poison)
         common.poison_new_outputs(outputs, held, poison)
+        rng_check.set_rng_state(state)
         graph.replay()
         torch.cuda.synchronize()
         return outputs
@@ -1082,6 +1097,11 @@ def new_record(
         "gpu": common.gpu_info(),
         "versions": common.versions(backend),
         "triton_backend": backend,
+        **(
+            {"forced_compile_policy": common.FORCED_COMPILE_POLICY}
+            if common.FORCED_COMPILE_POLICY
+            else {}
+        ),
         "impls": {},
     }
 
@@ -1174,8 +1194,14 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
                     f"compile was refused ({refused_anchor})"
                 )
             if gate is None:
+                # The default compile's calls of a graph that draws random
+                # numbers are replayed like the candidates' (rng_check).
                 gate = common.AnchoredGate(
-                    args.repro_id, shape, instance, inductor_default()
+                    args.repro_id,
+                    shape,
+                    instance,
+                    inductor_default(),
+                    replay=lambda call: _replayed(call, inputs),
                 )
             return gate
 
@@ -1283,7 +1309,9 @@ def run(args: argparse.Namespace, backend: dict[str, Any] | None) -> dict[str, A
                         expected,
                         rtol=1e-1,
                         atol=1e-1,
-                        stochastic=numerics_gate().stochastic,
+                        # A drawn output is never eager's: eager draws
+                        # another stream (rng_check).
+                        stochastic=numerics_gate().stochastic | numerics_gate().drawn,
                         check_strides=port is not None,
                         inductor=lambda: numerics_gate().baseline,
                         vs_inductor=vs_inductor,
@@ -1440,7 +1468,24 @@ def main() -> None:
         help="--rotate-inputs leaves out ports whose inputs total more than X "
         "times the device's L2 size (default: %(default)s)",
     )
+    parser.add_argument(
+        "--compile-policy",
+        default=os.environ.get(common.COMPILE_POLICY_ENV, ""),
+        metavar="SECTION.OPTION=VALUE[,...]",
+        help="a compile policy every point takes over its own, each value a JSON "
+        "literal: inductor.emulate_precision_casts=true compiles every Inductor "
+        "implementation (stock and helion.inductor) as the points whose "
+        "shapes.json carries that policy (the record names it, "
+        "forced_compile_policy; default: $"
+        f"{common.COMPILE_POLICY_ENV}, else none)",
+    )
     args = parser.parse_args()
+    try:
+        common.FORCED_COMPILE_POLICY.update(
+            common.parse_compile_policy(args.compile_policy)
+        )
+    except ValueError as error:
+        parser.error(f"--compile-policy {args.compile_policy!r}: {error}")
     for flag, count in (("--rounds", args.rounds), ("--cold-rounds", args.cold_rounds)):
         if count <= 0 or count % 2:
             parser.error(f"{flag} {count}: a positive, even count is needed")

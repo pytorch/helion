@@ -155,10 +155,12 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
         pass_fragments = [blocks[b]._fragment(spec) for b in pass_block_ids]
         pass_high = min(f.high for f in pass_fragments)
         if _reduces_pass_after_loop(device_ir, pass_block_ids):
-            # Codegen combines the block after its loop only under a grid plan
-            # that fixes its thread axis (``exited_block_thread_axis``), which
-            # a reduction dimension or threaded passes of distinct block ids
-            # deny.
+            # Codegen combines the block after its loop on the axis its loop
+            # used (``exited_block_thread_axis``).  The one shape below is
+            # sized for a row whose pass is that block alone: a reduction
+            # dimension's threads or threaded passes of distinct block ids
+            # change the row's thread budget, and no shape is measured for
+            # them, so they get no seed.
             if reserved > 1 or len(pass_block_ids) > 1:
                 return []
             shapes = [(floor, min(budget // floor, pass_high), 1)]

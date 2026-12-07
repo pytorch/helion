@@ -333,8 +333,18 @@ def test_an_mn_tile_without_the_shift_stores_through_its_groups_descriptor() -> 
     output, over the group's rows: the descriptor every N,M seed has."""
     _, args = KERNELS["offsets"]
     rows = args[0].shape[0]
+    # The statements read below are spelled for int32 row indices, and a
+    # config that names the shift compiles over these int32 offsets under
+    # int32 row indices alone: the bind names them.
+    kernel = helion.kernel(
+        _grouped_offsets_k64.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=torch.int32,
+    )
     with forbid_cuda_work(), tcgen05_target(), mock_cuda_unavailable():
-        bound = _bind("offsets")
+        bound = cpu_bind(kernel, args)
         spec = bound.config_spec
         seeds = spec.compiler_seed_configs
         tiles = [seed for seed in seeds if seed.get(ORIENTATION) == "mn"]

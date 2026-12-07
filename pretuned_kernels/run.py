@@ -53,6 +53,16 @@ KERNELS = [
     "nvfp4_gemv_cute",
     "mxfp8_gemm",
     "mxfp8_gemm_cute",
+    # SM120 (RTX 50xx) CuTe native plans; their heuristics are for sm120 alone.
+    "mxfp8_gemm_sm120",
+    "nvfp4_gemm_sm120",
+    "w4a8_gemm_sm120",
+    "nvfp4_kv_attention_sm120",
+    # RTX 50-series (sm120) CuTe: int4 x int8 prefill linears.
+    "int4_int8_gemm_cute",
+    "int4_int8_gate_up_cute",
+    # RTX 50-series (sm120) CuTe: prefill attention over a BF16 KV pool.
+    "bf16_kv_prefill_attention_cute",
     # B200 tcgen05 register-fragment epilogues.
     "projection_rotary",
     "interleaved_swiglu",
@@ -85,11 +95,19 @@ KERNELS = [
     # External grouped references compile substantial CuTe/DeepGEMM code.
     "grouped_gemm",
     "grouped_gemm_deepgemm",
+    # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels, at the
+    # bindings its benchmark cells ran; eager PyTorch baselines.
+    "dist_moe",
 ]
 
 # Map a compute capability (heuristic file suffix) to a hardware alias (gfx950
 # also covers MI355X). Each benchmark job passes its alias with --hardware.
-_HARDWARE_BY_COMPUTE = {"sm90": "h100", "sm100": "b200", "gfx950": "mi350x"}
+_HARDWARE_BY_COMPUTE = {
+    "sm90": "h100",
+    "sm100": "b200",
+    "sm103": "gb300",
+    "gfx950": "mi350x",
+}
 
 
 def _kernel_directory(name: str) -> Path:

@@ -293,7 +293,8 @@ class TestRegisterCodegen(TestCase):
         self.assertIn(
             "for (ushort _e = 0; _e < acc.get_capacity(); _e++) acc[_e] = 0.0f;", msl
         )
-        self.assertIn("constexpr ushort _mpp_slots = ((512u + 32 - 1) / 32)", msl)
+        # 16 slots: the count the store's runs of four were planned on.
+        self.assertIn("constexpr ushort _mpp_slots = 16;", msl)
         self.assertNotIn(".begin(); _it != ", msl)
 
     def test_op_shapes(self) -> None:
@@ -699,7 +700,10 @@ class TestRegisterCodegen(TestCase):
                 ):
                     msl = render_msl(affine_mm, args, config)
                 loop = _k_loop(msl)
-                self.assertIn("_mr_ones[_e] = static_cast<half>(1.0f);", loop)
+                # Every element at a constant index, none in a loop
+                # (``fragment_mma._nax_mmas``).
+                self.assertIn("_mr_ones[0] = static_cast<half>(1.0f);", loop)
+                self.assertNotIn("_mr_ones[_e]", loop)
                 self.assertIn(
                     "get_right_input_cooperative_tensor<half, half, float>", loop
                 )
@@ -1181,6 +1185,27 @@ class TestCodeWindows(TestCase):
         # bit of a word: five words.
         m4 = {"_mrl0": Fact(1, 0, 7)}
         self.assertEqual(run(6, [0, 48], clamp=383, **m4), [])
+        # A lane's codes of both 16-wide halves of a 16x16 fragment row's K
+        # step, 96 bits apart: too wide for one window, a window per half.
+        first, second = run(6, [0, 6, 12, 18, 96, 102, 108, 114], clamp=383)
+        self.assertEqual((first.count, second.count), (2, 2))
+        self.assertEqual(
+            [[off for _, _, off in w.members] for w in (first, second)],
+            [[0, 6, 12, 18], [0, 6, 12, 18]],
+        )
+        self.assertEqual(second.first.bit.const, 96)
+        # A lane's run of 32 5-bit codes whose first bit the facts fix at bit
+        # 0 of a 32-bit word: an array window of the 5 words that hold it;
+        # none where the last code's bits may pass the row's end, or the
+        # offset isn't fixed.
+        lanes = {"_mrl0": Fact(32, 0, 96)}
+        (window,) = run(5, [5 * c for c in range(32)], **lanes)
+        self.assertEqual((window.words, window.residue, window.count), (5, 0, 0))
+        self.assertEqual(
+            run(5, [5 * c for c in range(32)], offset_2=Fact(128, 0, 1024), **lanes),
+            [],
+        )
+        self.assertEqual(run(5, [5 * c for c in range(32)]), [])
 
 
 class TestRolledSteps(TestCase):

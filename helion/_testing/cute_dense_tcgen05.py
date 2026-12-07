@@ -117,15 +117,20 @@ def gb300_target() -> Generator[None, None, None]:
         yield
 
 
+def _wrapper_plan_assignments(
+    source: str,
+) -> Generator[list[dict[str, object]], None, None]:
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Attribute) and t.attr == "_helion_cute_wrapper_plans"
+            for t in node.targets
+        ):
+            yield ast.literal_eval(node.value)
+
+
 def wrapper_plans(source: str) -> list[dict[str, object]]:
     """Return the host launcher descriptors recorded in generated source."""
-    return next(
-        ast.literal_eval(node.value)
-        for node in ast.parse(source).body
-        if isinstance(node, ast.Assign)
-        and isinstance(node.targets[0], ast.Attribute)
-        and node.targets[0].attr == "_helion_cute_wrapper_plans"
-    )
+    return next(_wrapper_plan_assignments(source))
 
 
 def scaled_args(
@@ -291,6 +296,38 @@ def vector_scaled_mm(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_padded_to_whole_tiles(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``x @ w`` into a destination padded to whole 128-column tiles, sized
+    with ``helion.cdiv`` in the host code; the padding stays unwritten."""
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, helion.cdiv(n, 128) * 128], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+def padded_mm_pair_config(bound: BoundKernel) -> helion.Config:
+    """``mm_padded_to_whole_tiles``'s default config on the 256x128 CTA pair,
+    which stores whole and edge tiles through TMA (the default at N = 1000
+    is a flat SIMT tile)."""
+    config = {
+        key: value
+        for key, value in bound.config_spec.default_config().config.items()
+        if key not in ("tcgen05_persistence_model", "tcgen05_cta_group")
+    }
+    config.update(
+        block_sizes=[256, 128, 64],
+        tcgen05_cluster_m=2,
+        pid_type="persistent_interleaved",
+    )
+    return helion.Config.from_dict(config)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def plain_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.shape
     n = b.shape[1]
@@ -327,6 +364,41 @@ def bias_mm_into(
         for inner in hl.tile(k):
             acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
         out[rows, cols] = (bias[cols].to(torch.float32) + acc).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bias_residual_mm_into(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor,
+    residual: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """A bias row and a residual of the output's shape added to the FP32
+    accumulator (the residual block's addmm)."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (
+            acc + bias[cols].to(torch.float32) + residual[rows, cols].to(torch.float32)
+        ).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def relu_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """An elementwise op of the FP32 accumulator: ``torch.relu(acc)``."""
+    m, k = a.shape
+    n = b.shape[1]
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.relu(acc).to(out.dtype)
+    return out
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -519,7 +591,9 @@ def user_bound_mm(a: torch.Tensor, b: torch.Tensor, maximum: int) -> torch.Tenso
 def unsupported_epilogue_mm(
     a: torch.Tensor, b: torch.Tensor, aux: torch.Tensor, kind: hl.constexpr
 ) -> torch.Tensor:
-    """Epilogues outside the proved sequential-scale chain."""
+    """Epilogues outside the proved chain of scales, additive auxiliary
+    operands and elementwise ops of the accumulator
+    (``dense_gemm.prove_dense_gemm_facts``)."""
     m, k = a.shape
     n = b.shape[1]
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
@@ -527,8 +601,8 @@ def unsupported_epilogue_mm(
         acc = hl.zeros((rows, cols), dtype=torch.float32)
         for inner in hl.tile(k):
             acc = hl.dot(a[rows, inner], b[inner, cols], acc=acc)
-        if kind == "add":
-            result = acc + aux[cols]
+        if kind == "sub":
+            result = acc - aux[cols]
         elif kind == "residual":
             result = acc * aux[rows, cols]
         else:
@@ -567,6 +641,38 @@ def bind_bmm(
     b = torch.empty((batch, n, k) if b_k_major else (batch, k, n), dtype=dtype)
     args = (a.transpose(1, 2) if a_m_major else a, b.mT if b_k_major else b)
     return helion.kernel(batched_gemm, backend="cute", static_shapes=True).bind(args)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def plain_bmm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``torch.bmm(a, b)`` into ``out``, in helion.inductor's bmm form (rank-3
+    tiles and ``torch.baddbmm``)."""
+    batch, m, k = a.shape
+    n = b.shape[2]
+    for tile_b, tile_m, tile_n in hl.tile((batch, m, n)):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc.to(out.dtype)
+
+
+def transposed_bmm_args(
+    batch: int, m: int, n: int, k: int, *, b_k_major: bool = False
+) -> tuple[torch.Tensor, ...]:
+    """``plain_bmm_into``'s operands for helion.inductor's transposed product
+    of a bf16 bmm over a row-major a and an N-major b (a K-major b with
+    ``b_k_major``), without values: out[i].T (n x m, column-major) = b[i].T @
+    a[i].T."""
+    a = torch.empty((batch, m, k), dtype=torch.bfloat16)
+    b = (
+        torch.empty((batch, n, k), dtype=torch.bfloat16).mT
+        if b_k_major
+        else torch.empty((batch, k, n), dtype=torch.bfloat16)
+    )
+    out = torch.empty((batch, m, n), dtype=torch.bfloat16)
+    return b.mT, a.mT, out.mT
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -643,3 +749,56 @@ def make_tcgen05_persistent_config(**overrides: object) -> helion.Config:
     }
     defaults.update(overrides)
     return helion.Config(**defaults)  # type: ignore[arg-type]
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def matmul_colvec_transposed(
+    x: torch.Tensor, wt: torch.Tensor, b_col: torch.Tensor
+) -> torch.Tensor:
+    """``x @ wt + b`` computed transposed: the product's buffer is ``out.t()``,
+    an M-major store in the kernel's frame, and the bias is that frame's
+    per-row (column-vector) operand, ``b_col = b.unsqueeze(1).expand(n, m)``."""
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_t = out.t()
+    w = wt.t()
+    x_t = x.t()
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, w[tile_n, tile_k], x_t[tile_k, tile_m])
+        out_t[tile_n, tile_m] = (acc + b_col[tile_n, tile_m].to(torch.float32)).to(
+            out_t.dtype
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def matmul_residual_transposed(
+    x: torch.Tensor, wt: torch.Tensor, res: torch.Tensor
+) -> torch.Tensor:
+    """``x @ wt + res`` computed transposed: an M-major store of ``out.t()``
+    and an exact-shape residual read as ``res.t()`` in the kernel's frame."""
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_t = out.t()
+    w = wt.t()
+    x_t = x.t()
+    res_t = res.t()
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, w[tile_n, tile_k], x_t[tile_k, tile_m])
+        out_t[tile_n, tile_m] = (acc + res_t[tile_n, tile_m].to(torch.float32)).to(
+            out_t.dtype
+        )
+    return out
+
+
+def sole_block_scaled_plan(source: str) -> dict[str, object]:
+    (plans,) = _wrapper_plan_assignments(source)
+    (plan,) = plans
+    assert plan["kind"] == "block_scaled_mma"
+    return plan

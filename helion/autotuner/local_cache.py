@@ -228,6 +228,11 @@ def _search_and_timing_policy_hash(
             cute_flash_search_enabled=cute_flash_search_enabled,
             behind_prelude=False,
         )
+        if autotuner.settings.autotune_prelude_regime == "cycle":
+            # (timed in back-to-back cycles of the work and the candidate,
+            # another regime with winners of its own; a search in the
+            # default regime keeps the key it had)
+            fingerprint = f"cycle:{fingerprint}"
         return _hash_search_policy(
             f"helion.benchmark_prelude.v1:{fingerprint}:{alone}".encode()
         )

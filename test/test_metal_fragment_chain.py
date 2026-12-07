@@ -9,12 +9,15 @@ registers (``fragment_lines.plan_holds``).  Renders on CPU tensors
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import mpp_matmul
 from helion._compiler.metal.search_surface import kernel_facts
 from helion._compiler.metal.search_surface import matmul_choices
 from helion._testing import TestCase
@@ -24,6 +27,9 @@ from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import chained_rhs
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import k_from_16
+from helion._testing.metal_fragment import mixed_computed_rhs
+from helion._testing.metal_fragment import mixed_dot
+from helion._testing.metal_fragment import mixed_pv_attention
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 
@@ -140,6 +146,55 @@ class TestFragmentChain(TestCase):
         self.assertIn("simdgroup_float8x8 _frag_b[2];", msl)
         self.assertNotIn("threadgroup_barrier", msl)
         self.assertIsNone(re.search(r"_held_", msl))
+
+    def test_two_float_dtypes(self) -> None:
+        """Operands of two float dtypes lower on fragments, in float fragments
+        (``fragment_mma.run_form``), which hold half and bfloat values exactly:
+        ``simdgroup_multiply_accumulate`` takes any floating-point operands
+        (metal_simdgroup_matrix's ``is_floating_point_v`` of each).  A half x
+        bfloat K loop, and attention's P rounded to half from its scores'
+        fragments against v's bfloat tile, chained in natural K order; neither
+        reaches MPP or threadgroup memory."""
+        x, y = torch.randn(48, 96).half(), torch.randn(96, 40).bfloat16()
+        msl = render_msl(mixed_dot, (x, y), fragment_config([16, 16, 32]))
+        self.assertIn("simdgroup_float8x8 _frag_a[2];", msl)
+        self.assertIn("simdgroup_float8x8 _frag_b[2];", msl)
+        self.assertIn("simdgroup_multiply_accumulate(", msl)
+        self.assertNotIn("mpp::", msl)
+        self.assertNotIn("threadgroup_barrier", msl)
+        q, k, v = (torch.randn(s, 128).bfloat16() for s in (64, 256, 256))
+        msl = render_msl(mixed_pv_attention, (q, k, v), fragment_config([32, 32]))
+        self.assertIn("simdgroup_float8x8 _frag_a[4];", msl)
+        self.assertNotRegex(msl, r"simdgroup_matrix<(half|bfloat), 8, 8>")
+        # The P x v run in natural K order: P's A fragments from the scores'
+        # fragments of each K step, v's B elements at K rows 8 * step + m.
+        self.assertIn("int _e_k = 8 * _fs + _fn + (_fi & 1);", msl)
+        self.assertIn("int _e_k = 8 * _fs + _fm;", msl)
+        self.assertRegex(msl, r"_held_\d+")
+        self.assertNotIn("mpp::", msl)
+        self.assertNotIn("threadgroup_barrier", msl)
+        # A computed operand of another float dtype than its view partner,
+        # converted into the float fragments as it is computed.
+        x, y = torch.randn(48, 96).half(), torch.randn(96, 40)
+        msl = render_msl(mixed_computed_rhs, (x, y), fragment_config([16, 16, 32]))
+        self.assertIn("simdgroup_float8x8 _frag_b[2];", msl)
+        self.assertNotIn("mpp::", msl)
+
+    def test_two_dtypes_refused(self) -> None:
+        """Operands of two dtypes that are not both half, bfloat or float stay
+        refused, with the Metal rule in the message.  A half x int8 hl.dot
+        reaches the check only in ``_takes_dots``'s trial plan, which catches
+        the refusal and leaves the dot on the scalar contraction, whose own
+        dtype check (``metal/matmul_ops.py``) raises; so the check's message is
+        tested directly."""
+        group = SimpleNamespace(
+            lhs=SimpleNamespace(dtype=torch.float16),
+            rhs=SimpleNamespace(dtype=torch.int8),
+        )
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, r"only when both are half, bfloat or float"
+        ):
+            mpp_matmul._check_dtypes(cast("mpp_matmul.MppGroup", group))
 
     def test_early_chain_refused(self) -> None:
         """A chain that reads its source's carry before the source's op runs

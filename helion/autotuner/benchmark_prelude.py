@@ -1,7 +1,8 @@
 """Time a search's candidates behind the kernels that run before them.
 
-Internal to the autotuner and its harnesses: not a setting, a decorator
-argument or an environment variable, and free to change.
+Internal to the autotuner and its harnesses, and free to change; how a
+search behind a prelude times its candidates is the setting
+``autotune_prelude_regime`` (below).
 
 The per-call flushed regimes (``call`` and ``kernel``, see
 ``benchmarking._l2_flush_mode``) time a candidate alone: L2 is flushed, then
@@ -51,8 +52,22 @@ scale. It therefore needs what the worker needs (subprocess benchmarking of
 a single kernel on CUDA event or trace timers, one input bank, an NVIDIA
 device) and a regime that flushes per call;
 ``benchmarking.check_prelude_regime`` and ``LocalBenchmarkProvider`` refuse
-the rest, CUDA graph replays among it (a replay runs the candidate on the
-arguments of its capture, not on the ones the work has just made).
+the rest, CUDA graph replays of the candidate alone among it (a replay runs
+the candidate on the arguments of its capture, not on the ones the work has
+just made).
+
+The default ``flush`` regime (``autotune_prelude_regime``) times each call
+of a candidate after an L2 flush and the work, as above. The ``cycle``
+regime times every window of the search, its final selection's too, in the
+regime of a sequence that repeats (``time_sequence_cycles``): CUDA graphs
+of back-to-back cycles of the work alone and of the work and the
+candidate, over rotating copies of the prelude's tensors (aiming at three
+times the L2 per round, within 2 to 16 copies and a 20 ms rotation),
+without a flush; the reading is the time the candidate adds to a cycle. That counts what the flush regime cannot see:
+the L2 lines a candidate leaves the next cycle's work, and the early launch
+of that work when the candidate releases its dependents. The capture holds
+the work and the candidate together, so the candidate reads what the
+captured work made. Its winners get autotune cache keys of their own.
 
 What a prelude's work must be, and what it does to a search:
 
@@ -62,7 +77,9 @@ What a prelude's work must be, and what it does to a search:
   work behind it for a sequence's, ``benchmarking.KernelSequenceWork``),
   learned from two runs. Work whose two runs differ has no trace reading
   (``benchmarking.prelude_trace_unready_reason``).
-- The worker holds one copy of the prelude's tensors for the whole search.
+- The worker holds one copy of the prelude's tensors for the whole search
+  (the cycle regime's timer makes its rotating copies of them in each
+  window).
   Every run makes the steps' outputs anew, but a tensor the caller gave
   that a step or the candidate writes in place stays written for the next
   run and the next candidate, as when a sequence is replayed on the same
@@ -96,6 +113,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import math
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -106,6 +124,10 @@ from torch.utils._pytree import tree_unflatten
 
 from .. import exc
 from .benchmarking import KernelSequenceWork
+from .benchmarking import _capture_stream
+from .benchmarking import _positive_median
+from .benchmarking import release_l2_pins
+from .kernel_args import _clone_tensor_leaves
 from .kernel_args import _input_tree_leaves
 from .kernel_args import _make_portable_args
 from .kernel_args import resolve_portable_args
@@ -247,6 +269,229 @@ class LoadedPrelude(KernelSequenceWork):
             return fn(*self.args)
 
         return call
+
+    def caller_tensors(self) -> list[torch.Tensor]:
+        """The caller's tensors among the steps' and the timed call's
+        arguments (the ones no step produces), those a callback captures
+        included (``kernel_args._input_tree_leaves``)."""
+        trees = [self._args, *(args for _fn, args in self._steps)]
+        return [
+            leaf for leaf in _input_tree_leaves(trees) if isinstance(leaf, torch.Tensor)
+        ]
+
+    def copy(self) -> LoadedPrelude:
+        """The same steps on a copy of every caller tensor, those a callback
+        captures included: tensors that share storage here share one copy of
+        it there (``kernel_args._clone_tensor_leaves``), so a step that
+        writes a buffer the timed call reads still hands it over."""
+        args, *steps = _clone_tensor_leaves(
+            [self._args, *(args for _fn, args in self._steps)]
+        )
+        return LoadedPrelude(
+            [
+                (fn, list(cast("Sequence[object]", step_args)))
+                for (fn, _args), step_args in zip(self._steps, steps, strict=True)
+            ],
+            list(cast("Sequence[object]", args)),
+        )
+
+
+# A cycle timer's copies of a sequence's arguments read at least this many
+# times the L2 per round, so every cycle meets its operands in HBM as a
+# repeating sequence does across its rotating inputs, between these bounds;
+# fewer where one rotation through them would outlast _CYCLE_ROTATION_MS.
+_CYCLE_L2_MULTIPLE = 3
+_CYCLE_COPIES = (2, 16)
+_CYCLE_ROTATION_MS = 20.0
+# Cycles per graph replay (the first cycle of a replay starts on an idle
+# GPU), fewer where a replay of that many would outlast the batch.
+_CYCLES_PER_REPLAY = 16
+# Device time of one timed batch of replays, ms.
+_CYCLE_BATCH_MS = 2.0
+# Timed pairs of batches per window at most: a window asked for seconds (the
+# single-pass final verification's 5 s per finalist) stops at about 0.4 s
+# of short cycles, where the trace timer stops at 1000 calls
+# (``benchmarking._KERNEL_TIMER_MAX_CALLS``).
+_CYCLE_MAX_PAIRS = 100
+
+
+def _accessed_bytes(tensors: Sequence[torch.Tensor]) -> int:
+    """The bytes the views ``tensors`` span, each storage counted once (the
+    widest view of it, at most the storage)."""
+    spans: dict[int, int] = {}
+    for tensor in tensors:
+        if tensor.numel() == 0:
+            continue
+        storage = tensor.untyped_storage()
+        span = 1 + sum(
+            (size - 1) * abs(stride)
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        )
+        key = storage.data_ptr()
+        spans[key] = min(
+            storage.nbytes(), max(spans.get(key, 0), span * tensor.element_size())
+        )
+    return sum(spans.values())
+
+
+def _prelude_part(action: str, run: Callable[[], object]) -> object:
+    """``run()``, a part of the cycle timer that only the prelude's tensors
+    and work take: its failure is the prelude's (``PreludeFailed``)."""
+    try:
+        return run()
+    except PreludeFailed:
+        raise
+    except Exception as error:
+        raise PreludeFailed(
+            f"the benchmark prelude's {action} failed in the cycle timer: "
+            f"{type(error).__name__}: {error}"
+        ) from error
+
+
+def time_sequence_cycles(
+    fn: Callable[..., object],
+    prelude: LoadedPrelude,
+    *,
+    rep: float,
+    warmup: float = 1.0,
+    fixed_repetitions: int | None = None,
+) -> float:
+    """Milliseconds the call of ``fn`` adds to a cycle of ``prelude``'s
+    work when the two run back to back, the regime of a sequence that
+    repeats (``autotune_prelude_regime="cycle"``).
+
+    Two CUDA graphs replay cycles over rotating copies of the prelude's
+    caller tensors (``LoadedPrelude.copy``) without an L2 flush: one of the
+    work alone, one of the work and the call, each ending with one more run
+    of the work, so that every call of a replay has the next cycle's work
+    behind it, the last one included. The copies aim at a round
+    that reads three times the L2 (of the bytes the views span), within 2
+    to 16 copies and fewer where one rotation through them would outlast
+    20 ms: for so long a cycle, warm against cold operands is a small share
+    of it. Pairs of timed batches of
+    their replays, alternating, give the time per cycle of each; the
+    reading is the median of the pairs' differences, the time the call
+    adds to a cycle. It holds the call's own time and what the call does
+    to the next cycle's work: the work meets the L2 the call left, and a
+    call that releases its dependents early lets the next cycle's first
+    kernel launch under its tail. The flush regime sees neither: its next
+    call starts after a flush.
+
+    The window starts by displacing the L2 lines earlier windows pinned
+    (``benchmarking.release_l2_pins``). Pairs of batches warm the graphs
+    for about ``warmup`` ms of device time, then the timed pairs run for
+    about ``rep`` ms, at least five (two when a replay outlasts a fifth of
+    ``rep``) and at most a hundred; ``fixed_repetitions`` (a retry of a
+    window that timed out) skips the warm pairs and times at most that
+    many. A failure of the prelude's part (copying its tensors, any run of
+    its work, eager or captured, and the capture of its work alone) is the
+    prelude's (``PreludeFailed``); a non-positive median of the
+    differences falls back to the positive ones, and to ``inf`` without
+    any, so interference never makes a candidate best
+    (``benchmarking._positive_median``).
+    """
+    from ..runtime import cute_cuda_graph
+
+    assert prelude.args is not None, "the prelude has not run"
+    produced = [
+        tensor for outputs in prelude._outputs for tensor in outputs
+    ] + _tensor_leaves(fn(*prelude.args))
+    # (a fault of the candidate's call reports here, not at the next run of
+    # the prelude's work, which would charge it to the prelude)
+    torch.cuda.synchronize()
+    per_cycle_bytes = max(_accessed_bytes([*prelude.caller_tensors(), *produced]), 1)
+    l2 = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
+    low, high = _CYCLE_COPIES
+    count = min(max(-(-_CYCLE_L2_MULTIPLE * l2 // per_cycle_bytes), low), high)
+    copies = [cast("LoadedPrelude", _prelude_part("copy", prelude.copy))]
+    # (each copy keeps its call's output until its next cycle, as the
+    # sequence keeps the buffers it hands on)
+    kept: list[object] = [None] * high
+
+    def cycle(index: int, with_call: bool) -> None:
+        copy = copies[index]
+        _prelude_part("work", copy.run)
+        if with_call:
+            assert copy.args is not None
+            kept[index] = fn(*copy.args)
+
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    cycle(0, True)
+    end.record()
+    end.synchronize()
+    per_cycle_ms = max(start.elapsed_time(end), 1e-6)
+    count = min(count, max(low, int(_CYCLE_ROTATION_MS / per_cycle_ms)))
+    copies += [
+        cast("LoadedPrelude", _prelude_part("copy", prelude.copy))
+        for _ in range(count - 1)
+    ]
+    rounds = max(
+        1,
+        min(
+            -(-_CYCLES_PER_REPLAY // count),
+            int(_CYCLE_BATCH_MS / (per_cycle_ms * count)),
+        ),
+    )
+
+    def cycles(with_call: bool, repeats: int) -> None:
+        for _ in range(repeats):
+            for index in range(count):
+                cycle(index, with_call)
+        # The work once more: the last call then has the next cycle's work
+        # behind it, as every other call has. What a call does to that
+        # work (the L2 it leaves, the early launch of the work under the
+        # call's tail when the call releases its dependents) shows only in
+        # the work's time, and a replay of a long cycle holds as few as two
+        # cycles (``rounds``), so without it half of a replay's calls would
+        # show none of it. The graph of the work alone runs it as well,
+        # and the difference still counts only the calls.
+        cycle(0, False)
+
+    def capture(with_call: bool) -> torch.cuda.CUDAGraph:
+        stream = _capture_stream()
+        with torch.cuda.stream(stream):
+            cycles(with_call, 1)
+        torch.cuda.current_stream().wait_stream(stream)
+        with cute_cuda_graph(stream=stream) as graph:
+            cycles(with_call, rounds)
+        return graph
+
+    graphs = (
+        cast("torch.cuda.CUDAGraph", _prelude_part("capture", lambda: capture(False))),
+        capture(True),
+    )
+    calls = rounds * count
+
+    def batch(graph: torch.cuda.CUDAGraph, replays: int) -> float:
+        start.record()
+        for _ in range(replays):
+            graph.replay()
+        end.record()
+        end.synchronize()
+        return start.elapsed_time(end) / (replays * calls)
+
+    release_l2_pins()
+    work_replay, per_replay = (max(batch(graph, 1) * calls, 1e-6) for graph in graphs)
+    replays = max(1, round(_CYCLE_BATCH_MS / per_replay))
+    pair_ms = (work_replay + per_replay) * replays
+    pairs = 5 if per_replay * replays <= rep / 5 else 2
+    if fixed_repetitions is not None:
+        pairs = max(1, min(fixed_repetitions, pairs))
+    else:
+        for _ in range(max(1, math.ceil(warmup / pair_ms))):
+            for graph in graphs:
+                batch(graph, replays)
+    added: list[float] = []
+    spent = 0.0
+    while len(added) < pairs or (
+        fixed_repetitions is None and spent < rep and len(added) < _CYCLE_MAX_PAIRS
+    ):
+        work, both = (batch(graph, replays) for graph in graphs)
+        added.append(both - work)
+        spent += (work + both) * replays * calls
+    return _positive_median(added)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

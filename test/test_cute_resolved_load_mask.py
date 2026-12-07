@@ -19,6 +19,7 @@ from test.test_cute_collective_native_seeded import _mamba_sizes
 
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute.device_state import CuteDeviceFunctionState
 from helion._compiler.cute.memory_ops import _cute_resolved_load_mask
 from helion._compiler.host_function import HostFunction
 from helion._testing.cute_codegen import cpu_bind
@@ -79,14 +80,7 @@ def test_full_slice_preserves_resolved_axis_mask(
         "CodegenState",
         SimpleNamespace(
             codegen=codegen,
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         ),
     )
     predicate = ast.Name(id="predicate", ctx=ast.Load()) if extra else None

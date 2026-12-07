@@ -575,7 +575,12 @@ def test_actual_producer_all_ranks_and_ring_wrap(k):
         )
         scope: dict[str, Any] = {
             "cutlass": SimpleNamespace(
-                Int32=int, Boolean=bool, range=lambda *args, **kwargs: range(*args)
+                # (the producer's statements count in the row indices' type:
+                # ``Int64`` where the kernel has 64-bit ones)
+                Int32=int,
+                Int64=int,
+                Boolean=bool,
+                range=lambda *args, **kwargs: range(*args),
             ),
             "cute": SimpleNamespace(
                 arch=SimpleNamespace(

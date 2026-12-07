@@ -17,6 +17,7 @@ from typing import Any
 from typing import cast
 
 from .. import target_facts
+from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..grouped_ab_k import physical_grouped_ab_k
@@ -44,6 +45,7 @@ from ..tcgen05.knobs import aux_stages_knob
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05.knobs import epi_warp_groups_knob
 from ..tcgen05.knobs import epi_warps_knob
+from ..tcgen05.knobs import positive_int_knob
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -60,9 +62,13 @@ from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
 from ..tcgen05_constants import TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES
+from ..tcgen05_constants import TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES
 from ..tcgen05_constants import TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
@@ -92,8 +98,12 @@ if TYPE_CHECKING:
 
 from .knobs import TCGEN05_GROUPED_DYNAMIC_RESERVED_SMEM_BYTES
 from .knobs import TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
 from .knobs import TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
 from .knobs import TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
+from .knobs import TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
 from .knobs import Tcgen05AbStagesThreeSearchConstraints
 
 if TYPE_CHECKING:
@@ -543,6 +553,7 @@ def default_layout_smem_bytes(
     epi_subtile_n: int | None = None,
     epi_warp_groups: int = 1,
     extra_stage_bytes: int = 0,
+    sched_stage_count: int = 1,
 ) -> int | None:
     """Modelled static SMEM arena of a DEFAULT-layout tile, in bytes.
 
@@ -574,6 +585,9 @@ def default_layout_smem_bytes(
     ring, ``tcgen05_epi_warp_groups``). ``extra_stage_bytes`` adds row
     stages taken outside ``pre_acc_wait`` (the partial-output store's,
     ``partial_output_row_stage_fits``) to the leading stage chunk.
+    ``sched_stage_count`` charges the scheduler warp's work-tile mailbox
+    stages past the ones the small-allocation allowance covers
+    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``).
     """
     constraints = state.ab_stages_three_search_constraints
     facts = state.rowvec_aux_facts
@@ -653,11 +667,22 @@ def default_layout_smem_bytes(
             aux_stages=aux_stages,
             ring_itemsizes=facts.ring_aux_itemsizes,
         )
+    mailbox_bytes = (
+        max(0, sched_stage_count - TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES)
+        * TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES
+    )
     return (
         ab_bytes
         + c_bytes
         + stage_bytes
         + aux_ring_bytes
+        + mailbox_bytes
+        # the bm=128 pair's row-reduction hand-off
+        + (
+            state.pipeline_smem_facts.exchange_bytes
+            if state.pipeline_smem_facts is not None and cluster_m == 2 and bm == 128
+            else 0
+        )
         + tcgen05_fixed_smem_overhead_bytes(
             ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
         )
@@ -681,6 +706,7 @@ def default_layout_smem_fits(
     epi_subtile_n: int | None = None,
     epi_warp_groups: int = 1,
     extra_stage_bytes: int = 0,
+    sched_stage_count: int = 1,
 ) -> bool:
     """Whether a DEFAULT-layout tile's SMEM plan fits the opt-in capacity.
 
@@ -707,6 +733,7 @@ def default_layout_smem_fits(
         epi_subtile_n=epi_subtile_n,
         epi_warp_groups=epi_warp_groups,
         extra_stage_bytes=extra_stage_bytes,
+        sched_stage_count=sched_stage_count,
     )
     if arena_bytes is None:
         return False
@@ -726,6 +753,34 @@ def _arena_capacity_bytes(state: CuteTcgen05Config) -> int:
     return (
         constraints.per_cta_smem_budget_bytes
         + TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
+    )
+
+
+def batched_clc_c_ring_priced(state: CuteTcgen05Config, *, bk: int) -> bool:
+    """Whether the arena model (``default_layout_smem_fits``) prices a batched
+    CLC pair's C ring at the subtile codegen renders.
+
+    The model takes the plain narrow (128, 32) subtile from the store facts
+    alone (``facts._plain_narrow_subtile_facts``); ``cute_mma``'s
+    ``tcgen05_plain_pair_store`` also asks for a row-major output and static
+    full tiles. A batched GEMM over whole pair tiles
+    (``surface._batched_whole_pair_tiles``) has whole M and N tiles, so a
+    row-major output over whole K tiles qualifies. A column-major output (an
+    ``out.mT`` view) keeps CuTe's with-source subtile,
+
+        tcgen05_store_epi_tile = compute_epilogue_tile_shape((256, 256), True,
+            LayoutEnum.COL_MAJOR, cutlass.BFloat16, ...)  # (128, 64)
+
+    twice the bytes of the priced ring (``c_stages_fits`` charges it).
+    """
+    pipeline_facts = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    return (
+        pipeline_facts is not None
+        and not pipeline_facts.output_column_major
+        and extents is not None
+        and isinstance(extents[2], int)
+        and extents[2] % bk == 0
     )
 
 
@@ -1054,6 +1109,9 @@ def _fix_one_cta_n_edge_rings_search_config(
         and config.get("pid_type") in ("persistent_blocked", "persistent_interleaved")
         and isinstance(ab_stages, int)
         and isinstance(c_stages, int)
+        # (the single-CTA aligned-N tile owns its geometry and rings:
+        # ``dense_aligned_n.one_cta_aligned_n_plan``)
+        and not config.get("tcgen05_tile_n")
     ):
         return False
     view = facts._matmul_config_view(state, config)
@@ -1200,6 +1258,9 @@ def _config_arena_fits(
         epi_subtile_n=epi_subtile_n,
         epi_warp_groups=epi_warp_groups_knob(config),
         extra_stage_bytes=extra_stage_bytes,
+        sched_stage_count=positive_int_knob(
+            config, TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1
+        ),
     )
 
 
@@ -1260,17 +1321,79 @@ def _grouped_worklist_nm_ab_config_matches(
     return _grouped_worklist_nm_ab_config_mismatch(state, config, ab_stages) is None
 
 
+def grouped_worklist_nm_ring_exceeds_footprint(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether the N,M worklist ring of ``config`` takes more than its
+    per-CTA footprint, the one judgment of a ring that depends on the
+    device's shared memory and on the bind: the footprint counts the
+    output's dtype and the device group tables
+    (``grouped_worklist_smem_facts``), so an FP32 output of 16-bit operands
+    holds a shallower ring than the operands alone suggest, and a bind of
+    many groups may hold none.
+
+    Normalization refuses such a ring of four stages or more by name
+    (``TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH``). A ring of three
+    stages is the one it gives a config none of whose deeper rings it admits
+    (``grouped_worklist_nm_repaired_ring``), and it does not judge that
+    ring: the same footprint refuses it where its code is generated. Both
+    are answered here, and the worklist heuristic ranks no candidate for
+    which this holds (``_grouped_worklist_families_within_footprint``)."""
+    return (
+        _grouped_worklist_nm_ab_config_mismatch(
+            state, config, config.get("tcgen05_ab_stages"), shallowest=3
+        )
+        == TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH
+    )
+
+
+def grouped_worklist_nm_repaired_ring(
+    state: CuteTcgen05Config, config: dict[str, object], ab_stages: int
+) -> int:
+    """The ring that normalization gives an N,M worklist ``config`` whose
+    ring of ``ab_stages`` it does not admit, where it repairs one
+    (``normalize_pre_pid_type``): the deepest ring it admits for the config,
+    or three stages where it admits none."""
+    return next(
+        (
+            depth
+            for depth in range(ab_stages, 3, -1)
+            if _grouped_worklist_nm_ab_config_matches(state, config, depth)
+        ),
+        3,
+    )
+
+
 def _grouped_worklist_nm_ab_config_mismatch(
-    state: CuteTcgen05Config, config: dict[str, object], ab_stages: object
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    ab_stages: object,
+    *,
+    shallowest: int = 4,
 ) -> str | None:
     """Why ``config`` at ``ab_stages`` is not an admitted N,M worklist ring.
 
     ``None`` when it is: the worklist shape (a 256x128 logical tile with a
     resolvable MMA profile, ``tcgen05_cluster_n=1``, two accumulator and
-    C stages, four to seven AB stages) whose exact per-CTA footprint
+    C stages, at least four AB stages) whose exact per-CTA footprint
     (``tcgen05_grouped_worklist_smem_bytes``) fits the target capacity.
-    The shape and the footprint are reported apart, so a rejected explicit
-    config learns which one it missed.
+    The footprint bounds the ring's depth in both orientations, except that
+    an N,M ring beside a statement of the kernel's own
+    (``grouped_worklist_owns_every_write``), in a kernel without static
+    shapes (``grouped_worklist_traced_strides_hold``) or in a kernel one of
+    whose tensors is not proven to lie within the reach of its row indices,
+    or that is not held (``cute_mma._held_bind_proven``)
+    (``grouped_worklist_index_reach_proven``), or over a table of records
+    whose store has the mask of its loads
+    (``grouped_worklist_stores_unloaded_rows``), stops at
+    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, the depth it had.
+    The shape, those four and the footprint are reported apart, so a
+    rejected explicit config learns which one it missed.
+
+    ``shallowest`` is the ring from which the shape is a worklist's: four in
+    the envelope that normalization admits, and three for the footprint of
+    the ring that normalization gives a config it admits no ring of
+    (``grouped_worklist_nm_ring_exceeds_footprint``).
     """
     config_view = facts._matmul_config_view(state, config)
     if config_view is None:
@@ -1298,13 +1421,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
     )
     if not (
         type(ab_stages) is int
-        and 4
-        <= ab_stages
-        <= (
-            32
-            if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
-            else 7
-        )
+        and shallowest <= ab_stages <= TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
         and profile is not None
         and config.get("tcgen05_cluster_n", 1)
         in (
@@ -1323,6 +1440,18 @@ def _grouped_worklist_nm_ab_config_mismatch(
         and block_sizes[n_index] == 128
     ):
         return TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
+    if (
+        ab_stages > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
+    ):
+        if not state.grouped_worklist_owns_every_write:
+            return TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
+        if not state.grouped_worklist_traced_strides_hold:
+            return TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
+        if not state.grouped_worklist_index_reach_proven:
+            return TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+        if state.grouped_worklist_stores_unloaded_rows:
+            return TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
     constraints = state.ab_stages_three_search_constraints
     if constraints is None:
         # Fixed configs can be normalized before their input device is known.
@@ -1386,6 +1515,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
         epi_tile_shape=epi_tile_shape,
         immutable_ab_tensormaps=immutable_tensormaps,
         immutable_d_tensormap=immutable_tensormaps,
+        output_staging=smem_facts.output_staging,
     )
     if required_bytes <= target_capacity_bytes:
         return None
@@ -1749,8 +1879,10 @@ def epi_tma_ab_stage_limit(
 ) -> int | None:
     """Deepest AB ring that fits beside the epilogue-issued aux rings.
 
-    The paired pipeline's complete allocation proof where it applies
-    (``_paired_pipeline_stage_limit``), otherwise the DEFAULT-layout arena
+    An aligned-N config's plan, which prices its physical width
+    (``dense_aligned_n_plan``); the paired pipeline's complete allocation
+    proof where it applies (``_paired_pipeline_stage_limit``), otherwise the
+    DEFAULT-layout arena
     model with the staged rings charged (``default_layout_smem_fits``).
     ``None`` where no SMEM budget is recorded (nothing is proved and the
     config is left alone, as for the other budget gates), and on a
@@ -1760,6 +1892,15 @@ def epi_tma_ab_stage_limit(
     """
     if state.materialized_matmul_block_ids:
         return None
+    if config.get(TILE_N_KEY):
+        # An aligned-N tile allocates its physical width, not the carrier
+        # its block size names, and its plan prices the aux rings beside
+        # the AB and C rings (``dense_aligned_n_plan``): bf16
+        # 4096x4032x4096 with a bf16 residual on the 256x224 pair fits six
+        # AB stages beside two aux stages, where the carrier's 256-wide
+        # ring would fit five.
+        plan = facts._dense_aligned_n_plan(state, config)
+        return None if plan is None else plan.max_ab_stages
     limit = _paired_pipeline_stage_limit(state, config)
     if limit is not None:
         return limit

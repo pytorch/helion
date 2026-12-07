@@ -4,7 +4,8 @@
 registered (``CuteCodegenState.wrapper_plans``) against the launcher's argument
 order, records them on the compile (``CuteEnvState.resolved_wrapper_plans``, the
 runtime hooks' copy) and renders the module statements that follow the kernel
-(``<kernel>._helion_cute_wrapper_plans``, ``<kernel>._helion_cute_cluster_shape``);
+(``<kernel>._helion_cute_wrapper_plans``, ``<kernel>._helion_cute_index_bits``,
+``<kernel>._helion_cute_cluster_shape``);
 ``can_bake_tensor_shapes`` decides the ``_helion_cute_disable_bake_tensor_shapes``
 exemption at the head of the host wrapper.  Both run from
 ``CuteBackend.finalize_host_statements``, before its host passes.
@@ -15,9 +16,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from typing import cast
 
+import torch
+
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import ConstExprArg
+from ..device_function import TensorArg
 from .state import cute_codegen_state
 from .state import cute_env_state
 
@@ -82,18 +86,54 @@ _BAKING_PLAN_KINDS = frozenset(
         "helion_flash_bwd_row_mma",
         "gathered_mma_tma",
         "block_scaled_mma",
+        "block_scaled_warp_mma_sm120",
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
+        # a whole-root plan whose wrapper passes addresses to a standalone launch compiled for the exact input
+        # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
+        # which takes the query's length and the query's and output's strides as arguments, never bakes:
+        # ``can_bake_tensor_shapes``)
+        "bf16_kv_attention_sm120",
     }
 )
 
 # The wrapper-plan entries naming a tensor argument; each is rewritten to the
 # ``_idx`` position of that argument in the launcher's argument order.
 _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
+    "attn_q_name",
+    "attn_kq_name",
+    "attn_ks_name",
+    "attn_kg_name",
+    "attn_vq_name",
+    "attn_vs_name",
+    "attn_vg_name",
+    "attn_out_name",
+    "attn_pos_name",
+    "attn_gate_name",
+    "attn_mx_codes_name",
+    "attn_mx_scales_name",
+    "attn_k_name",
+    "attn_v_name",
+    "attn_info_name",
+    "attn_scale_name",
     "lhs_name",
     "rhs_name",
     "lhs_scale_name",
+    "row_prefix_name",
+    "k_prefix_name",
+    "row_base_name",
+    "route_index_name",
+    "inverse_owner_name",
+    "other_out_name",
+    "window_codes_name",
     "rhs_scale_name",
+    "row_scale_name",
+    "pts_name",
+    "rhs_up_scale_name",
+    "pts_up_name",
+    "col_scale_name",
+    "row_multiplier_name",
+    "post_multiplier_name",
     "workspace_name",
     "c_name",
     "d_name",
@@ -152,6 +192,13 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
     schema: no matmul lowering, wrapper plans that all bake, a completely
     lowered collective register chain, or complete static collectives."""
     state = cute_codegen_state(cg)
+    if any(
+        plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("lq") is None
+        for plan in state.wrapper_plans
+    ):
+        # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
+        # strides from the wrapper's runtime layout parameters
+        return False
     if not state.uses_matmul:
         return True
     if state.wrapper_plans:
@@ -184,20 +231,81 @@ def has_complete_static_collectives(cg: GenerateAST) -> bool:
     )
 
 
+def index_width(env: CompileEnvironment) -> int:
+    """The width in bits of the type that the bind's kernels compute their
+    indices in (``CompileEnvironment.index_type``): the bind's index type as
+    the backend widens it for tile indices, at least 32 bits."""
+    return torch.iinfo(env.backend.tile_index_dtype(env.index_dtype)).bits
+
+
 def post_kernel_metadata_statements(
     cg: GenerateAST, host: HostFunction
 ) -> list[ast.AST]:
     """Resolve the wrapper plans against the launcher's argument order, record
-    them on the compile and return the module statements after the kernel."""
+    them on the compile and return the module statements after the kernel.
+
+    A kernel with a plan whose D TensorMap the device builds, or with a
+    grouped plan whose A and B maps the device rewrites, also states the
+    width of its index type (``<kernel>._helion_cute_index_bits``): the
+    device forms the base of each group's map as a product in that type,
+    and the launcher holds the row offsets of such a destination
+    (``launcher._tcgen05_grouped_row_span_fits_index_type``) and the row and
+    group offsets of such operands
+    (``launcher._validate_tcgen05_grouped_dynamic_ab_base_offsets``) to it,
+    for a launch with other tensors than the bind's. No product is formed,
+    and nothing is stated, under tables of direct pointers and for the
+    immutable maps of the bounded output shift. The bind chose the type from
+    its own tensors, and the text names it wherever the kernel computes in
+    it; here it is stated once for the launcher, in every render of the
+    kernel, so a module that its caller executes and one that Inductor loads
+    are judged as one that the bound kernel compiles."""
     fn = cg.device_function
     plans = cute_codegen_state(cg).wrapper_plans
     resolved_plans = _resolve_plan_arg_positions(cg, host, plans) if plans else []
-    cute_env_state(CompileEnvironment.current()).resolved_wrapper_plans = resolved_plans
+    env = CompileEnvironment.current()
+    cute_env_state(env).resolved_wrapper_plans = resolved_plans
     statements: list[ast.AST] = []
     if plans:
         statements.append(
             statement_from_string(
                 f"{fn.name}._helion_cute_wrapper_plans = {resolved_plans!r}"
+            )
+        )
+    if any(
+        not plan.get("direct_pointer_metadata")
+        and (
+            plan.get("dynamic_d_tensormap")
+            or (
+                plan.get("kind") == "tcgen05_grouped_static_persistent"
+                and plan.get("dynamic_ab_tensormaps")
+                and plan.get("bounded_output_shift") is not True
+            )
+        )
+        for plan in resolved_plans
+    ):
+        statements.append(
+            statement_from_string(
+                f"{fn.name}._helion_cute_index_bits = {index_width(env)}"
+            )
+        )
+    from .cute_mma import launch_index_reach
+
+    if (reach := launch_index_reach(env)) is not None:
+        # The furthest element offset that the kernel's index type
+        # addresses, and the positions of its tensors among the launcher's
+        # arguments (``launcher._validate_index_reach``).
+        tensors = [
+            position
+            for position, arg in enumerate(
+                arg
+                for arg in fn.sorted_args()
+                if not (isinstance(arg, ConstExprArg) and arg.host_str() != arg.name)
+            )
+            if isinstance(arg, TensorArg)
+        ]
+        statements.append(
+            statement_from_string(
+                f"{fn.name}._helion_cute_index_reach = {(reach, tensors)!r}"
             )
         )
     if fn.cute_state.tcgen05.cluster_shape is not None:
@@ -286,6 +394,27 @@ def _resolve_plan_arg_positions(
         if isinstance(tensor_names, list):
             resolved["tensor_idx"] = [
                 launcher_arg_positions[str(name)] for name in tensor_names
+            ]
+        # The register-MMA GEMM names the arguments that its body moves as
+        # pairs, in the same way.
+        pair_names = resolved.get("pair_names")
+        if isinstance(pair_names, list):
+            resolved["pair_idx"] = [
+                launcher_arg_positions[str(name)] for name in pair_names
+            ]
+        # And the tensors that its body addresses by the strides of its bind
+        # (``held_strides``).
+        stride_names = resolved.get("stride_names")
+        if isinstance(stride_names, list):
+            resolved["stride_idx"] = [
+                launcher_arg_positions[str(name)] for name in stride_names
+            ]
+        # ... and so does the plan of a worklist whose lanes store a program,
+        # for the tensors they address.
+        program_names = resolved.get("program_tensor_names")
+        if isinstance(program_names, list):
+            resolved["program_tensor_idx"] = [
+                launcher_arg_positions[str(name)] for name in program_names
             ]
         resolved_plans.append(resolved)
     return resolved_plans

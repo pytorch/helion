@@ -57,6 +57,31 @@ include the Helion sources and the configurations selected by the separate
 GB300 projection searches. The notes distinguish the original experimental
 compiler from the schedules this checkout supports.
 
+[`epilogue_fusion.py`](cute/dist_moe/epilogue_fusion.py) times the BF16 W13
+gate (scale, round to BF16, pair interleaved groups of eight columns, SwiGLU)
+computed in the epilogue of a batched tcgen05 GEMM against the same GEMM with
+an identity store followed by a separate gate kernel, and against Dist-MoE's
+grouped-worklist GEMM, at `K = 3584`, `N = 6144` with 1 or 4 experts of 128 or
+512 rows. Each arm is one CUDA graph and the arms replay in alternating order;
+`--sweep` adds the dense tile width, accumulator stages and output store, and
+`--json` records every cell. Every cell first compares what one replay of each
+arm stores with torch; `--check-only` does that with every configuration the
+separate gate kernel may be timed at, and times nothing. `--form dist` times
+the fused arm in the form of Dist-MoE's epilogue instead (the expert as a
+scalar, the caller's output, a store bounded by `--live R` rows per expert),
+which needs the register-direct store:
+
+```bash
+PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --check-only
+PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --sweep --json out.json
+PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --form dist --live 96
+```
+
+[`kernels/`](cute/dist_moe/kernels/README.md) holds the Helion kernels that
+Dist-MoE's benchmark cells ran, copied from its kernel modules; its README
+says what they are, where their measurement is described and how the test
+binds them.
+
 ### TPU / Pallas Benchmarking
 
 `benchmarks/run_tpu.py` runs registered Helion examples on TPU with the Pallas

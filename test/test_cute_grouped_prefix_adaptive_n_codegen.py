@@ -16,6 +16,7 @@ import torch
 from test.cute_population_contracts import _target
 
 import helion
+from helion._compiler.cute.grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from helion._compiler.cute.grouped_prefix_adaptive_n_codegen import _is_role
 from helion._compiler.cute.grouped_prefix_adaptive_n_codegen import _role_payload
 from helion._compiler.cute.tcgen05_config import facts
@@ -24,6 +25,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import require_cute_codegen
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_grouped_configs import prefix_recipe_args as _args
 from helion._testing.cute_grouped_configs import prefix_recipes as _recipes
@@ -696,10 +698,20 @@ def test_general_prefix_recipe_live_branch_changes_and_graph_input_preservation(
         graph.replay()
         expected = torch.full((rows, columns), float("nan"), dtype=torch.bfloat16)
         covered = torch.zeros(rows, dtype=torch.bool)
-        logical = torch.arange(rows, dtype=offset_dtype)
+        # The schedule reads its layout as the kernel's row indices do
+        # (``bound.env.index_dtype``): under 32-bit row indices the wide
+        # routing's starts of -2**35 and -2**35 + 128 are rows 0 and 128, and
+        # its second extent, 2**35 + 128, is 128 rows. Under 64-bit row
+        # indices (``HELION_INDEX_DTYPE=int64``) they are the values they
+        # hold: the two groups lie in front of row 0 and store nothing.
+        index_dtype = bound.env.index_dtype
+        logical = torch.arange(rows, dtype=index_dtype)
         for group, (raw_start, raw_end) in enumerate(pairwise(routing)):
-            start = torch.tensor(raw_start, dtype=offset_dtype)
-            length = torch.tensor(raw_end, dtype=offset_dtype) - start
+            wide_start = torch.tensor(raw_start, dtype=offset_dtype)
+            start = wide_start.to(index_dtype)
+            length = (torch.tensor(raw_end, dtype=offset_dtype) - wide_start).to(
+                index_dtype
+            )
             indices = start + logical
             valid = (logical < length) & (indices >= 0) & (indices < rows)
             selected = indices[valid].long()
@@ -714,3 +726,22 @@ def test_general_prefix_recipe_live_branch_changes_and_graph_input_preservation(
         torch.testing.assert_close(a.cpu(), left, rtol=0, atol=0)
         torch.testing.assert_close(weights.cpu(), right, rtol=0, atol=0)
         assert offsets.cpu().tolist() == routing
+
+
+def test_recipe_does_not_take_the_mixed_row_order() -> None:
+    """The recipe's decoder walks a group's row tiles in the panel's own
+    order and does not apply ``tcgen05_grouped_mixed_rows``.  A recipe that
+    names the key is refused by name, and a repair keeps the recipe and
+    drops the order.  (A B200 bind: the rule reads no fact of a device.)"""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        # (32-bit row indices: the mixed order is a held bind's, and no
+        # bind is held under 64-bit ones)
+        spec = cpu_bind(with_index_type(_kernel()), _args()).config_spec
+        recipe = _recipe(spec)
+        assert spec.normalized_config(deepcopy(recipe))[KEY] is True
+        recipe.config[GROUPED_MIXED_ROWS_KEY] = True
+        with pytest.raises(InvalidConfig, match="is not taken beside"):
+            spec.normalized_config(deepcopy(recipe))
+        spec.normalize(recipe, _fix_invalid=True)
+        assert recipe.config.get(KEY) is True
+        assert GROUPED_MIXED_ROWS_KEY not in recipe.config

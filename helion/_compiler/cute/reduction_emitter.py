@@ -455,6 +455,27 @@ def _block_is_scanned(fn: DeviceFunction, block_index: int) -> bool:
     )
 
 
+def _block_loads_under_a_mask(fn: DeviceFunction, block_index: int) -> bool:
+    """Whether a load whose value spans ``block_index`` carries an
+    ``extra_mask``: a part of a cat loaded under its channel range."""
+    env = CompileEnvironment.current()
+    canonical = env.canonical_block_id(block_index)
+    for node in _kernel_calls(fn, (memory_ops.load,)):
+        extra_mask = (
+            node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask")
+        )
+        value = node.meta.get("val")
+        if extra_mask is None or not isinstance(value, torch.Tensor):
+            continue
+        for size in value.shape:
+            # A power-of-two rdim is a plain int (``padded_extent_dim``),
+            # which ``resolve_block_id`` matches to its reduction block.
+            block_id = None if env.known_equal(size, 1) else env.resolve_block_id(size)
+            if block_id is not None and env.canonical_block_id(block_id) == canonical:
+                return True
+    return False
+
+
 class CuteReductionEmitter(ReductionEmitter[S]):
     """The lane-loop reduction machinery every CuTe reduction strategy shares.
 
@@ -1312,6 +1333,45 @@ class CutePersistentReductionEmitter(
             strategy._cute_register_tile_predicted
             and strategy._thread_count % _CUTE_WARP_REDUCTION_THREADS == 0
         )
+        # A row of several whole vectors per thread (``whole_vector_lanes``:
+        # the chunked rows below, ``threads * V`` elements apart) keeps its
+        # whole warps too where one warp would not hold it as whole
+        # vectors: its finalize is the vector row's, the per-thread folds
+        # of all its chunks combined by the cross-warp two-stage shared
+        # reduce.  Capped to one warp, 256 threads of two 16-wide chunks
+        # over a bf16 rdim of 8192 became 32 threads of 256 cyclic scalar
+        # lanes (46 us where the requested layout runs 4 us).  A row that
+        # one warp holds as whole vectors (at most ``32 *
+        # MAX_VECTOR_ROW_LANES`` elements) keeps the cap: that warp's
+        # chunks fold with shuffles alone, with no shared round trip, and
+        # ran a bf16 LayerNorm of 25088 x 512 in 14.3 us where its two
+        # warps of chunks ran 17.0.  A padded row's chunks are
+        # ``_plan_unrolled_masked_row``'s.
+        multiwarp_chunked_row = (
+            not vector_row
+            and mask_var is None
+            and not shared_axis
+            and requested_vec > 1
+            and strategy._thread_count % _CUTE_WARP_REDUCTION_THREADS == 0
+            and not strategy._unpadded_extent
+            and not strategy._cute_resident_reduction
+            and not strategy._cute_register_tile_predicted
+            and whole_vector_lanes(lane_extent, requested_vec)
+            and not whole_vector_lanes(
+                env.backend.create_synthetic_reduction_lanes(
+                    _CUTE_WARP_REDUCTION_THREADS, size_hint
+                ),
+                requested_vec,
+            )
+            and fits_row_packets(
+                env.config_spec.cute_row_itemsizes.get(
+                    env.canonical_block_id(block_index)
+                ),
+                requested_vec,
+                env.config_spec.target_device_capability,
+            )
+            and not _block_is_scanned(fn, block_index)
+        )
         if (
             lane_extent is not None
             and not shared_axis
@@ -1319,6 +1379,7 @@ class CutePersistentReductionEmitter(
             and not strategy._cute_resident_reduction
             and not multiwarp_vector_row
             and not multiwarp_register_tile
+            and not multiwarp_chunked_row
         ):
             strategy._thread_count = _CUTE_WARP_REDUCTION_THREADS
             lane_extent = env.backend.create_synthetic_reduction_lanes(
@@ -1389,6 +1450,18 @@ class CutePersistentReductionEmitter(
                 # elements per warp instruction instead of the whole row.
                 strategy._cute_reduction_vec_width = requested_vec
                 strategy._cute_reduction_vec_chunks = lane_extent // requested_vec
+            if (
+                strategy._cute_reduction_vec_width > 1
+                and mask_var is None
+                and _block_loads_under_a_mask(fn, block_index)
+            ):
+                # A row of packets that pads nothing and loads a part of a
+                # cat under its channel range: its flat accesses take the
+                # packets of an unrolled masked row's chunks, its guarded
+                # packets predicated (``memory_ops._masked_vector_row``).
+                fn.cute_state.lanes.vector_row_lanes[
+                    strategy._synthetic_cute_lane_var
+                ] = strategy.index_var(block_index)
         if (
             strategy._unpadded_extent
             # A resident row's lanes are its registers' (``_unpadded_lanes``).

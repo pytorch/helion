@@ -15,18 +15,16 @@ after the dependent-launch release.  These helpers render the cheaper forms:
 
 from __future__ import annotations
 
-import ast
 from typing import TYPE_CHECKING
-
-from ..ast_extension import statement_from_string
 
 if TYPE_CHECKING:
     from ..device_function import DeviceFunction
 
 PROLOGUE_RUNTIME = "_helion_tc_pro"
-_PREAMBLE = (
-    f"import helion._compiler.cute._tcgen05_prologue_runtime as {PROLOGUE_RUNTIME}"
-)
+_ALTERNATE_RUNTIME = "_cute_tcgen05_prologue"
+PROLOGUE_RUNTIME_MODULE = "helion._compiler.cute._tcgen05_prologue_runtime"
+PROLOGUE_RUNTIME_IMPORT = f"import {PROLOGUE_RUNTIME_MODULE} as {PROLOGUE_RUNTIME}"
+ALTERNATE_PROLOGUE_IMPORT = f"import {PROLOGUE_RUNTIME_MODULE} as {_ALTERNATE_RUNTIME}"
 
 
 def split_barrier_init_supported() -> bool:
@@ -43,10 +41,11 @@ def split_barrier_init_supported() -> bool:
 
 def prologue_runtime(device_function: DeviceFunction) -> str:
     """Return the module alias of the prologue runtime, importing it once."""
-    statements = device_function.codegen.module_statements
-    if not any(ast.unparse(stmt) == _PREAMBLE for stmt in statements):
-        statements.append(statement_from_string(_PREAMBLE))
-    return PROLOGUE_RUNTIME
+    name = device_function.module_helper_name(PROLOGUE_RUNTIME, _ALTERNATE_RUNTIME)
+    device_function.codegen.ensure_module_statements(
+        f"import {PROLOGUE_RUNTIME_MODULE} as {name}"
+    )
+    return name
 
 
 def floordiv_nonneg_expr(

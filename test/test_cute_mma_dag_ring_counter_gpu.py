@@ -15,17 +15,26 @@ from helion._testing.cute_mma_dag_ring import ring_matmul
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((8, 0))
 @pytest.mark.parametrize(
-    ("mode", "loads", "stages", "dtype", "pass_warps"),
+    ("mode", "loads", "stages", "dtype", "pass_warps", "release"),
     [
-        ("warp", "lane", 3, torch.float32, False),
-        ("warp", "lane", 4, torch.float32, False),
-        ("warp", "tma", 3, torch.float32, False),
-        ("tcgen05", "tma", 3, torch.bfloat16, False),
-        ("tcgen05", "tma", 3, torch.float32, True),
+        ("warp", "lane", 3, torch.float32, False, "barrier"),
+        ("warp", "lane", 4, torch.float32, False, "barrier"),
+        ("warp", "tma", 3, torch.float32, False, "barrier"),
+        # The slots released through mbarriers: the running count wraps
+        # modulo 2 * stages and the loop index may be negative.
+        ("warp", "tma", 3, torch.bfloat16, False, "mbarrier"),
+        ("warp", "tma", 2, torch.bfloat16, False, "mbarrier"),
+        ("tcgen05", "tma", 3, torch.bfloat16, False, "barrier"),
+        ("tcgen05", "tma", 3, torch.float32, True, "barrier"),
     ],
 )
 def test_ring_wrap_and_wide_bound_graph_replay(
-    mode: str, loads: str, stages: int, dtype: torch.dtype, pass_warps: bool
+    mode: str,
+    loads: str,
+    stages: int,
+    dtype: torch.dtype,
+    pass_warps: bool,
+    release: str,
 ) -> None:
     major = torch.cuda.get_device_capability()[0]
     if mode == "tcgen05" and major != 10:
@@ -45,14 +54,19 @@ def test_ring_wrap_and_wide_bound_graph_replay(
     with bound.env:
         config = bound.config_spec.normalized_config(
             helion.Config(
-                block_sizes=[64],
+                # Four stages of 64-row fp32 tiles need 112 KB of shared
+                # memory, past an sm_120 CTA's 99 KB: half the rows there.
+                block_sizes=[32 if stages == 4 else 64],
                 cute_mma_dag=mode,
                 cute_mma_dag_loads=loads,
                 cute_mma_dag_stages=stages,
                 cute_mma_dag_warps=8 if pass_warps else 4,
                 cute_mma_dag_pass_warps="on" if pass_warps else "off",
+                cute_mma_dag_slot_release=release,
             )
         )
+    # (A bf16 operand loads as it is: the ring holds TMA tiles alone.)
+    assert ("md_empty" in bound.to_code(config)) == (release == "mbarrier")
     compiled = bound.compile_config(config)
     compiled(*args)
     graph = torch.cuda.CUDAGraph()

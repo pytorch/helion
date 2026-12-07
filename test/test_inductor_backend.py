@@ -39,6 +39,7 @@ from helion._compat import requires_torch_version
 from helion._testing import DEVICE
 from helion._testing import _has_cute_dsl
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import skipIfFbTriton
 from helion._testing import skipIfFn
@@ -46,6 +47,7 @@ from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessPackageMetadata
+from helion._testing.inductor_cpu import restored_triton_libdevice
 from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
@@ -97,8 +99,11 @@ from helion.inductor.choices import _UNFUSED_REINDEX
 from helion.inductor.choices import HelionChoices
 from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
+from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.kernel import stock_persistent_variant
+from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
+from helion.inductor.support import MIX_ORDER_REDUCTION
 import helion.language as hl
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
@@ -291,6 +296,35 @@ def conv_inplace(x, w):
     return y, y.pow(2).mean(-1)
 
 
+# The kernel helion.inductor writes for a conv's output y [8, 16, 32, 513],
+# updated in place with y[:, :, :8] * 2, and the amax of each rdim of it
+# (TestPersistentLoad.test_masked_load_of_an_in_place_buffer_reads_its_parameter,
+# rendered on CPU): the masked load reads y through the in-place parameter.
+IN_PLACE_MASKED_UPDATE_KERNEL = """\
+import torch
+import helion
+import helion.language as hl
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def kernel(in_out0: torch.Tensor, out0: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile([128, 32]):
+        tmp9 = in_out0[tile_y, tile_x, :].to(torch.float32)
+        tmp0 = (tile_x.index).to(torch.int64)
+        tmp1 = hl.full([], 8, dtype=torch.int64)
+        tmp2 = tmp0 < tmp1
+        tmp3 = hl.load(in_out0, [tile_y, tile_x, slice(None)], extra_mask=tmp2.reshape([tile_x, 1])).to(torch.float32)
+        tmp4 = 2.0
+        tmp5 = tmp3 * tmp4
+        tmp6 = 0.0
+        tmp7 = tmp2.reshape([tile_x, 1])
+        tmp8 = torch.where(tmp7, tmp5, tmp6)
+        tmp10 = torch.where(tmp7, tmp8, tmp9)
+        in_out0[tile_y, tile_x, :] = tmp10.to(torch.bfloat16)
+        tmp11 = torch.amax(tmp10, -1)
+        out0[tile_y, tile_x] = tmp11
+"""
+
+
 def pin_blocks(r_block: int):
     """A patch of helion.kernel that pins each kernel's blocks: 1 for its outer
     tiles and r_block for the tile of its inner loop (tile_r, or a mix-order
@@ -402,7 +436,15 @@ class InductorBackendTestCase(TestCase):
         return torch.compile(fn, backend="helion", options=options, **kwargs)
 
     def compile(
-        self, fn, *args, expected=None, tol=None, backend="triton", expect_helion=True
+        self,
+        fn,
+        *args,
+        expected=None,
+        tol=None,
+        atol=None,
+        rtol=None,
+        backend="triton",
+        expect_helion=True,
     ):
         """Run compiled `fn`, check it against FP32 eager, and return the Helion
         kernel sources. Every kernel is Helion's: no Triton kernel."""
@@ -419,7 +461,12 @@ class InductorBackendTestCase(TestCase):
             low = (torch.float16, torch.bfloat16)
             expected = fn(*(a.float() if a.dtype in low else a for a in args))
             expected = pytree.tree_map(lambda e, r: e.to(r.dtype), expected, result)
-        self.assertEqual(result, expected, atol=tol, rtol=tol)
+        self.assertEqual(
+            result,
+            expected,
+            atol=tol if atol is None else atol,
+            rtol=tol if rtol is None else rtol,
+        )
         self.result = result
         self.code = "\n".join(codes)
         self.assertNotIn("async_compile.triton(", self.code)
@@ -462,6 +509,179 @@ class InductorBackendTestCase(TestCase):
             result = torch.compile(fn, fullgraph=True)(*args)
         torch._dynamo.reset()
         return result
+
+    def check_partials_sum(self, backend):
+        """The Helion kernel that sums a mix-order reduction's partials over
+        its splits (partials_sum_source(), HelionKernel.
+        mix_order_partial_finishes()) matches torch.sum on a float32 [97, 512]
+        workspace (splits % 8 == 1, testing the unrolled float64 tail) and a
+        [12, 256] workspace (splits < 16 plain float64 fallback). Because each
+        group of 8 splits is pre-summed in a balanced float32 tree and every
+        tile_r reduction runs in float64, 1.0 followed by 4095 values of
+        2**-30 (so each group sums to 2**-27 and each 2-group tile sums to
+        2**-26, below half of 1.0's ulp 2**-23, which a float32 accumulator
+        leaves at 1.0, ~32 ulp off) and 4096 values of 0.1 in one tile of 512
+        groups (4096 splits) both sum to the float64 sum within an ulp."""
+        with helion_config.patch(backend=backend, autotune_effort="none"):
+            source = partials_sum_source(97, 512)
+            small_source = partials_sum_source(12, 256)
+            long_source = partials_sum_source(4096, 512)
+        for src, shape in ((source, (97, 512)), (small_source, (12, 256))):
+            kernel = PyCodeCache.load(src).kernel
+            ws = torch.randn(shape, device=DEVICE)
+            torch.testing.assert_close(kernel(ws), ws.sum(0), rtol=1e-5, atol=1e-4)
+        tiny = torch.full((4096, 512), 2.0**-30, device=DEVICE)
+        tiny[0] = 1.0
+        tenths = torch.full((4096, 512), 0.1, device=DEVICE)
+        for values, block_sizes in ((tiny, [32, 2]), (tenths, [8, 512])):
+            run = (
+                PyCodeCache.load(long_source)
+                .kernel.bind((values,))
+                .compile_config(helion.Config(block_sizes=block_sizes))
+            )
+            expected = values.double().sum(0)
+            torch.testing.assert_close(
+                run(values).double(),
+                expected,
+                rtol=0,
+                atol=float(torch.finfo(torch.float32).eps * expected.abs().max()),
+            )
+
+    def check_fused_comparison_rounding(self, backend):
+        """HelionKernel.round_fused_reads(): y = 2x + 1, stored as bf16 by the
+        kernel that sums the gradient where 0 < y < 6 (a hardtanh's backward),
+        is compared as bf16 holds it. An x of 2.495 gives a float32 y of 5.99,
+        which bf16 rounds to 6.0 and eager masks; compared unrounded, those
+        gradients stayed in the sums (each channel off by about one gradient
+        per such element), as in MobileNetV2's BatchNorm backward."""
+        x = torch.rand(97, 61, device=DEVICE) * 8 - 1
+        x[::3, ::2] = 2.495
+        g = torch.randn(97, 61, device=DEVICE, dtype=torch.bfloat16)
+
+        def fn(x, g):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.where((y <= 0) | (y >= 6), 0.0, g.float()).sum(0)
+
+        # tol: sums of up to 97 terms of magnitude 1 in another order than
+        # eager's, where one masked gradient kept would be off by about 1.
+        self.compile(fn, x, g, expected=fn(x, g), tol=1e-3, backend=backend)
+        # Other readers whose result jumps where the rounding moves y: the
+        # finiteness of an fp16 y, which overflows to inf only as stored
+        # (x = 40000: y = 80001), and the argmax of a bf16 y whose largest
+        # values round to one (2 and 2 + 2**-7 give a y of 5 and 5.015625,
+        # the midpoint of bf16's 5.0 and 5.03125, which ties to even, 5.0),
+        # where eager takes the first.
+        x = torch.rand(64, 33, device=DEVICE)
+        x[::5, 7] = 40000.0
+
+        def finite(x):
+            y = (x * 2.0 + 1.0).to(torch.float16)
+            return y, torch.isinf(y)
+
+        self.compile(finite, x, expected=finite(x), backend=backend)
+        x = torch.rand(64, 33, device=DEVICE)
+        x[:, 3] = 2.0
+        x[:, 20] = 2.0 + 2**-7
+
+        def first_max(x):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.argmax(y, -1)
+
+        self.compile(first_max, x, expected=first_max(x), backend=backend)
+        # A reduction's result, stored after its loop over tile_r and compared
+        # in the same kernel, rounded after the loop: 35 values of 170/1024
+        # and one of 186/1024 (all bf16 values) sum exactly, in any order, to
+        # 6136/1024 = 5.9921875, which bf16 rounds to 6.0.
+        x = torch.full((3, 16, 12), 170 / 1024, device=DEVICE, dtype=torch.bfloat16)
+        x[0, 1::2, 0] = 186 / 1024
+        x[:, ::2] = torch.rand(3, 8, 12, device=DEVICE, dtype=torch.bfloat16)
+
+        def sum_at_threshold(x):
+            y = x.sum((0, 2))
+            return y, y >= 6
+
+        self.compile(sum_at_threshold, x, expected=sum_at_threshold(x), backend=backend)
+        # A bf16 matmul's result read by leaky_relu's comparison, rounded after
+        # the loop over k.
+        a = torch.randn(40, 72, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(72, 136, device=DEVICE, dtype=torch.bfloat16)
+
+        def mm_leaky(a, b):
+            return F.leaky_relu(a @ b)
+
+        self.compile(mm_leaky, a, b, expected=mm_leaky(a, b), tol=1e-2, backend=backend)
+
+    def check_padded_softmax(self, backend):
+        """Swin's windowed attention pads the softmax of its scores, a bias
+        and a mask over rdims of 49 to the 56 x 56 tiles of its batched
+        matmul: the softmax of the scores padded with -inf
+        (helion.inductor.lowering.padded_softmax) is one kernel over rdims of
+        56 that writes the pad's zeros too, where the reductions and the pad
+        took two. An rdim of -inf is NaN in eager's softmax, and stays NaN
+        padded."""
+        scores = torch.randn(16, 4, 56, 56, device=DEVICE, dtype=torch.bfloat16)
+        bias = torch.randn(4, 49, 49, device=DEVICE, dtype=torch.bfloat16)
+        mask = torch.randn(16, 49, 49, device=DEVICE, dtype=torch.bfloat16)
+
+        def fn(scores, bias, mask):
+            x = scores[:, :, :49, :49] + bias + mask[:, None]
+            p = torch.softmax(x.float(), -1).to(torch.bfloat16)
+            return F.pad(p.reshape(-1, 49, 49), [0, 7, 0, 7])
+
+        (source,) = self.compile(fn, scores, bias, mask, tol=1e-2, backend=backend)
+        self.assertIn("torch.amax(", source)
+        x = torch.randn(4, 8, device=DEVICE)
+        x[1] = float("-inf")
+        (source,) = self.compile(
+            lambda x: F.pad(torch.softmax(x, -1), [0, 2, 0, 1]),
+            x,
+            tol=1e-5,
+            backend=backend,
+        )
+        self.assertIn("torch.amax(", source)
+
+    def check_softmax_reciprocal(self, backend):
+        """A softmax divides its exps by their sum, which lies in [1, rdim]
+        or is NaN, so helion.inductor.lowering.softmax_division multiplies
+        them by the sum's reciprocal: the same values bit for bit. Ref eager
+        mode keeps the division: its kernels run in eager PyTorch, whose
+        float32 division rounds the quotient once. Over an rdim of 1000 (one
+        block) with an x of only -inf, one with +inf and one with NaN, the
+        same with an add in the softmax's kernel, and over an rdim of 40000
+        (a loop): the outputs match eager, and equal those of the division
+        (the lowering declined) bit for bit."""
+        x = torch.randn(32, 1000, device=DEVICE)
+        x[0] = float("-inf")
+        x[1, 3] = float("inf")
+        x[2, 5] = float("nan")
+        y = torch.randn(32, 1000, device=DEVICE)
+        cases = [
+            (lambda x: torch.softmax(x, -1), (x,)),
+            (lambda x, y: torch.softmax(x, -1) * 3.0 + y, (x, y)),
+            (lambda x: torch.softmax(x, -1), (torch.randn(4, 40000, device=DEVICE),)),
+        ]
+        for i, (fn, args) in enumerate(cases):
+            with self.subTest(i):
+                sources = self.compile(fn, *args, tol=1e-5, backend=backend)
+                if in_ref_eager_mode():
+                    self.assertNotIn("torch.reciprocal(", "\n".join(sources))
+                else:
+                    self.assertIn("torch.reciprocal(", "\n".join(sources))
+                product = self.result
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    patch.object(
+                        softmax_division, "reciprocal_applies", return_value=False
+                    ),
+                ):
+                    self.compile(fn, *args, tol=1e-5, backend=backend)
+                self.assertNotIn("torch.reciprocal(", self.code)
+                self.assertTrue(
+                    torch.equal(
+                        product.view(torch.int32), self.result.view(torch.int32)
+                    )
+                )
 
     def check_transposed_pads(self, case, backend):
         """A pad and its transpose of a pointwise value Inductor stores for
@@ -577,6 +797,147 @@ class InductorBackendTestCase(TestCase):
         self.assertRegex(source, r"part(\d) = part\1 \* torch\.prod\(")
         self.assertRegex(source, r"ws\[2, tile_y, :\] = part2")
         self.assertIn(".sum(dim=0)", self.code)
+
+    def under_emulation(self, fn, *args, backend):
+        """`fn`'s output with Inductor's emulate_precision_casts on: from
+        helion.inductor on Helion's `backend`, or from stock Inductor for
+        backend None, with its Helion kernel sources."""
+        if backend == "cute" and not _has_cute_dsl():
+            self.skipTest("requires CuTeDSL")
+        torch._dynamo.reset()
+        if backend is None:
+            with (
+                config.patch(cuda_backend="triton", emulate_precision_casts=True),
+                restored_triton_libdevice(),
+            ):
+                result = torch.compile(fn, fullgraph=True)(*args)
+            torch._dynamo.reset()
+            return result, []
+        with (
+            config.patch(emulate_precision_casts=True),
+            helion_config.patch(backend=backend),
+            restored_triton_libdevice(),
+        ):
+            result, codes = run_and_get_code(
+                self.torch_compile(fn, fullgraph=True), *args
+            )
+        torch._dynamo.reset()
+        sources = SOURCE_RE.findall("\n".join(codes))
+        self.assertTrue(sources)
+        for source in sources:
+            self.assertIn("fp_contraction=False", source)
+        return result, sources
+
+    @staticmethod
+    def ulps(result, expected):
+        """The distance in units in the last place of each element of
+        `result` from `expected` (equal dtypes), by the ranks of their bit
+        patterns in float order: 0 for equal values and for two NaNs, an
+        infinite distance for one NaN."""
+        bits = torch.finfo(result.dtype).bits
+        ints = {16: torch.int16, 32: torch.int32}[bits]
+
+        def rank(t):
+            i = t.contiguous().view(ints).to(torch.int64)
+            return torch.where(i < 0, -(i + (1 << (bits - 1))), i)
+
+        distance = (rank(result) - rank(expected)).abs().double()
+        nan_r, nan_e = result.isnan(), expected.isnan()
+        distance = torch.where(nan_r & nan_e, 0.0, distance)
+        return torch.where(nan_r ^ nan_e, math.inf, distance)
+
+    def check_emulated_pointwise(self, backend):
+        """Under emulate_precision_casts each element of a bf16 or fp16
+        pointwise chain is eager's bit for bit wherever stock Inductor's is,
+        and otherwise no farther from eager (in ulps) than stock's: each op
+        rounds its result to the dtype (the IR's round trips) and no product
+        contracts into an add (fp_contraction=False). The chains multiply into
+        adds, divide and call exp, tanh, erf (gelu), rsqrt and sigmoid, over
+        normal numbers, zeros of both signs, infinities and NaN."""
+        chains = {
+            "mul_add_sigmoid": lambda x, y: ((x * 2.0 + y) * y).sigmoid() * x,
+            "tanh_exp": lambda x, y: torch.tanh(x) * y + torch.exp(-x * x),
+            "gelu_div": lambda x, y: F.gelu(x) * y - x / (y.abs() + 1),
+            "rsqrt_fma": lambda x, y: torch.rsqrt(x.abs() + 1) * y + x * y,
+        }
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(256, 256, device=DEVICE).to(dtype)
+            y = torch.randn(256, 256, device=DEVICE).to(dtype)
+            x.view(-1)[:6] = torch.tensor(
+                [0.0, -0.0, math.inf, -math.inf, math.nan, 1e-3], dtype=dtype
+            )
+            for name, fn in chains.items():
+                with self.subTest(dtype=dtype, chain=name):
+                    eager = fn(x, y)
+                    stock, _ = self.under_emulation(fn, x, y, backend=None)
+                    helion, _ = self.under_emulation(fn, x, y, backend=backend)
+                    stock_ulps = self.ulps(stock, eager)
+                    helion_ulps = self.ulps(helion, eager)
+                    worse = (helion_ulps > stock_ulps).sum().item()
+                    self.assertEqual(worse, 0, name)
+
+    def check_emulated_batch_invariance(self, backend):
+        """A pointwise graph under the mode computes each element alone: the
+        first 100 of 512 sets of inputs give the same bits on their own."""
+        fn = lambda x, y: torch.tanh(x * y + x) * y  # noqa: E731
+        x = torch.randn(512, 256, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(512, 256, device=DEVICE, dtype=torch.bfloat16)
+        full, _ = self.under_emulation(fn, x, y, backend=backend)
+        part, _ = self.under_emulation(fn, x[:100], y[:100], backend=backend)
+        self.assertEqual(part, full[:100], atol=0, rtol=0)
+
+    def check_emulated_unary_ops(self, backend):
+        """Under the mode, every bf16 and fp16 bit pattern (NaN, infinities
+        and denormals included) through a handful of unary ops: each element
+        is no farther from eager, in ulps, than stock Inductor's with the
+        mode. On H100 CuTe matched eager bit for bit on all of them, where
+        stock's libdevice flushes denormal inputs of tanh, erf and log1p, and
+        Triton matched stock bit for bit; sigmoid computes Triton's form on
+        every backend (fp16: 2 elements 1 ulp off eager)."""
+        ops = {
+            "exp": torch.exp,
+            "tanh": torch.tanh,
+            "erf": torch.erf,
+            "log1p": torch.log1p,
+            "rsqrt": torch.rsqrt,
+            "sigmoid": torch.sigmoid,
+        }
+        bits = torch.arange(-(1 << 15), 1 << 15, dtype=torch.int32, device=DEVICE)
+        for dtype in (torch.bfloat16, torch.float16):
+            x = bits.to(torch.int16).view(dtype)
+            for name, fn in ops.items():
+                with self.subTest(dtype=dtype, op=name):
+                    eager = fn(x)
+                    stock, _ = self.under_emulation(fn, x, backend=None)
+                    helion, _ = self.under_emulation(fn, x, backend=backend)
+                    stock_ulps = self.ulps(stock, eager)
+                    helion_ulps = self.ulps(helion, eager)
+                    worse = (helion_ulps > stock_ulps).sum().item()
+                    self.assertEqual(worse, 0, name)
+
+    def check_emulated_reductions(self, backend):
+        """Reductions under the mode: their sums run in another order than
+        eager's and stock's, so neither is matched bit for bit; their error
+        against a float64 reference is no larger than stock's (by its mean,
+        within an eighth for the order) and within bf16's tolerance of eager.
+        A LayerNorm (var_mean), a softmax (max, sum, division) and a
+        sum of scaled values over r, over bf16."""
+        x = torch.randn(64, 4096, device=DEVICE, dtype=torch.bfloat16) * 4 + 1
+        w = torch.randn(4096, device=DEVICE, dtype=torch.bfloat16)
+        cases = {
+            "layer_norm": lambda x, w: F.layer_norm(x, (4096,), w, None),
+            "softmax": lambda x, w: torch.softmax(x * w, -1),
+            "scaled_sum": lambda x, w: (x * w + x).sum(-1),
+        }
+        for name, fn in cases.items():
+            with self.subTest(case=name):
+                reference = fn(x.double(), w.double())
+                stock, _ = self.under_emulation(fn, x, w, backend=None)
+                helion, _ = self.under_emulation(fn, x, w, backend=backend)
+                self.assertEqual(helion, fn(x, w), atol=2e-2, rtol=2e-2)
+                stock_err = (stock.double() - reference).abs().mean().item()
+                helion_err = (helion.double() - reference).abs().mean().item()
+                self.assertLessEqual(helion_err, stock_err * 1.125, name)
 
 
 @skipIfNotCUDA()
@@ -760,10 +1121,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
                 ((False, True), "accumulator"),
                 ((False, False), "none"),
             ):
-                if (
-                    flags == (False, False)
-                    and os.environ.get("HELION_INTERPRET") == "1"
-                ):
+                if flags == (False, False) and in_ref_eager_mode():
                     # Ref mode runs the kernel's 16-bit mm eagerly, which torch
                     # refuses with allow_splitk=False outside its cuBLASLt backend.
                     continue
@@ -1282,9 +1640,10 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
     parts trimmed to 36 and copied to [16, 16, 3, 4, 36], beside a float sum
     over its first dim. The copy's y of 64 = 16 * k + s, which the stores
     divide by 16 and take modulo 16, is tiled as tile_w of 4 by tile_y of 16
-    (HelionKernel.split_axis()): every load and store of it is a view. With
+    (HelionKernel.split_axes()): every load and store of it is a view. With
     float32 parts transposed in their last two dims, the stores divide x of
-    576 = 16 * d + s instead, which stays whole as the innermost axis."""
+    576 = 16 * d + s instead, the innermost axis, whose runs of 16 float32
+    values the split keeps whole 16-byte packets."""
     for dtype, transposed in ((torch.bfloat16, False), (torch.float32, True)):
         parts = [
             torch.randn(16, 4, 40, 16, device=DEVICE, dtype=dtype).transpose(2, 3)
@@ -1300,15 +1659,51 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
 
         tol = 1e-2 if dtype == torch.bfloat16 else 1e-4
         sources = test.compile(unfold, *parts, tol=tol, backend=backend)
-        split = [source for source in sources if "tile_w" in source]
+        (copy,) = [source for source in sources if "tile_w" in source]
         if transposed:
-            test.assertEqual(split, [])
-            continue
-        (copy,) = split
-        test.assertIn(
-            "for tile_z, tile_w, tile_y, tile_x in hl.tile([16, 4, 16, 36]):", copy
-        )
+            # The innermost x of 576 splits too: each part's runs of 16
+            # float32 values along it stay whole 16-byte packets.
+            test.assertIn(
+                "for tile_z, tile_y, tile_w, tile_x in hl.tile([16, 4, 36, 16]):",
+                copy,
+            )
+        else:
+            test.assertIn(
+                "for tile_z, tile_w, tile_y, tile_x in hl.tile([16, 4, 16, 36]):",
+                copy,
+            )
         test.assertNotIn("//", copy)
+
+
+def check_split_axes(test: InductorBackendTestCase, backend: str) -> None:
+    """MobileViT's fold after a LayerNorm at a small shape: a LayerNorm over 48
+    channels of [128, 16, 48], whose result goes back to patches as
+    view(32, 4, 16, 48).permute(0, 3, 2, 1) and view(-1, 4, 2, 2).permute(0, 2,
+    1, 3). The normalize's store divides z of 128 by 32 and 64 and x of 16 by
+    4, and its per-(z, x) statistics are read in runs of 16 along x: z is tiled
+    as three tiles and x as two (HelionKernel.split_axes()), the runs of four
+    float32 statistics a 16-byte packet each, and every load and store is a
+    view."""
+    x, a = (
+        torch.randn(128, 16, 48, device=DEVICE, dtype=torch.bfloat16) for _ in range(2)
+    )
+    w, b = (torch.randn(48, device=DEVICE, dtype=torch.bfloat16) for _ in range(2))
+
+    def fold(x, a, w, b):
+        h = F.layer_norm((x + a).float(), (48,), w.float(), b.float())
+        h = h.to(torch.bfloat16).view(32, 4, 16, 48)
+        h = h.permute(0, 3, 2, 1).contiguous().view(-1, 4, 2, 2)
+        return h.permute(0, 2, 1, 3).contiguous().view(32, 48, 8, 8)
+
+    sources = test.compile(fold, x, a, w, b, tol=2e-2, backend=backend)
+    (normalize,) = [source for source in sources if "tile_w" in source]
+    test.assertIn(
+        "for tile_v, tile_w, tile_z, tile_y, tile_u, tile_x in "
+        "hl.tile([2, 2, 32, 48, 4, 4]):",
+        normalize,
+    )
+    test.assertNotIn("//", normalize)
+    test.assertNotIn("%", normalize)
 
 
 def max_pool_offsets(x, kernel_size, stride, padding):
@@ -1853,11 +2248,19 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         previous = torch.backends.cuda.matmul.fp32_precision
         try:
             torch.backends.cuda.matmul.fp32_precision = "tf32"
+            a = randn(8192, 256, dtype=torch.float32)
+            b = randn(9216, 256, dtype=torch.float32).t()
+            # Compare against an fp64 reference with atol=5e-2, rtol=1e-2:
+            # on SM90, CuTe's full-fp32 fallback is within 1e-4 of fp64 while
+            # eager cuBLAS TF32 differs from fp64 by ~0.028 over 75M elements;
+            # 5e-2 also bounds TF32's own rounding error at K=256 on SM100.
             (source,) = self.compile(
                 torch.mm,
-                randn(8192, 256, dtype=torch.float32),
-                randn(9216, 256, dtype=torch.float32).t(),
-                tol=1e-2,
+                a,
+                b,
+                expected=torch.mm(a.double(), b.double()).float(),
+                atol=5e-2,
+                rtol=1e-2,
                 backend="cute",
             )
             self.assertIn('dot_precision="tf32"', source)
@@ -1869,11 +2272,15 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
                 )
             else:
                 self.assertIn("for tile_y, tile_x in hl.tile([8192, 9216]):", source)
+            a_tall = randn(8192, 256, dtype=torch.float32)
+            b_tall = randn(1024, 256, dtype=torch.float32).t()
             (source,) = self.compile(
                 torch.mm,
-                randn(8192, 256, dtype=torch.float32),
-                randn(1024, 256, dtype=torch.float32).t(),
-                tol=1e-2,
+                a_tall,
+                b_tall,
+                expected=torch.mm(a_tall.double(), b_tall.double()).float(),
+                atol=5e-2,
+                rtol=1e-2,
                 backend="cute",
             )
             self.assertIn("for tile_y, tile_x in hl.tile([8192, 1024]):", source)
@@ -2255,6 +2662,35 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # the pad's transposed copy, compiled and run by the CuTe backend.
         self.check_transposed_pads("bf16", "cute")
 
+    def test_padded_softmax(self):
+        # Swin's padded softmax as one kernel, compiled and run by the CuTe
+        # backend.
+        self.check_padded_softmax("cute")
+
+    def test_emulated_pointwise(self):
+        self.check_emulated_pointwise("cute")
+
+    def test_emulated_batch_invariance(self):
+        self.check_emulated_batch_invariance("cute")
+
+    def test_emulated_reductions(self):
+        self.check_emulated_reductions("cute")
+
+    def test_emulated_unary_ops(self):
+        self.check_emulated_unary_ops("cute")
+
+    def test_fused_comparison_rounding(self):
+        self.check_fused_comparison_rounding("cute")
+
+    @skipIfRefEager("compile_config not supported in ref eager mode")
+    def test_partials_sum(self):
+        self.check_partials_sum("cute")
+
+    def test_softmax_reciprocal(self):
+        # A softmax normalized by its sum's reciprocal, compiled and run by
+        # the CuTe backend.
+        self.check_softmax_reciprocal("cute")
+
     def test_unsupported_op(self):
         # Helion's CuTe backend compiles no lgamma.
         x = torch.rand(64, 100, device=DEVICE) + 0.5
@@ -2460,6 +2896,48 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         expected = (conv + 1).pow(2).mean(-1)
         torch.testing.assert_close(mean, expected, rtol=1e-4, atol=1e-4)
 
+    def test_masked_load_of_an_in_place_buffer(self):
+        # The kernel of TestPersistentLoad.test_masked_load_of_an_in_place_buffer_reads_its_parameter
+        # (a CPU render: a GPU's conv layout keeps y from being reused in
+        # place there) on a GPU: reading the in-place buffer under the mask
+        # through its one parameter, it runs the config whose lanes loop over
+        # the rdim (256 threads over 513), which CuTe refused with two
+        # parameters of the buffer, and matches eager.
+        if not _has_cute_dsl():
+            self.skipTest("requires CuTeDSL")
+        kernel = PyCodeCache.load(IN_PLACE_MASKED_UPDATE_KERNEL).kernel
+        # Stands in for the conv's output; the kernel updates its clone z in
+        # place.
+        y = torch.randn(8, 16, 32, 513, device=DEVICE, dtype=torch.bfloat16)
+        z, amax = y.clone(), torch.empty(8, 16, 32, device=DEVICE)
+        args = (z.view(128, 32, 513), amax.view(128, 32))
+        bound = kernel.bind(args)
+        lanes = {
+            **bound.config_spec.default_config(),
+            "num_threads": [0, 0, 256],
+            "cute_vector_widths": [1, 1, 1],
+            "cute_reduction_reloads": ["register"],
+        }
+        bound.compile_config(helion.Config(**lanes))(*args)
+        expected = y.clone()
+        expected[:, :, :8] = y[:, :, :8] * 2
+        torch.testing.assert_close(z, expected)
+        torch.testing.assert_close(amax, expected.float().amax(-1))
+
+    def test_short_rdim_softmax(self):
+        # TestPersistentLoad.test_short_rdim_is_named_by_an_input on a GPU: the
+        # softmax over rdims of 9, its bias read at (r + 9*x) % 54, is one
+        # persistent kernel named by the input's full rdim, and matches eager.
+        def softmax(x, b):
+            y = (x + b.to(torch.bfloat16)).view(-1, 9).float()
+            return torch.softmax(y, -1).to(torch.bfloat16)
+
+        x = torch.randn(512, 54, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(54, device=DEVICE)
+        (source,) = self.compile(softmax, x, b, tol=1e-2, backend="cute")
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+        self.assertNotIn("tile_r", source)
+
     def test_masked_view(self):
         # TestInductorBackend.test_masked_view's pad: CuTe reads x through its
         # [64, 250] view too, masked past 250 along an x of 256.
@@ -2607,9 +3085,48 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         sources = self.compile(input_and_statistics, x, tol=2e-2, backend="cute")
         self.assertGreater(len(sources), 1)
 
+    def test_a_complex_output_is_stored_by_its_producer(self):
+        # A residual LayerNorm returned as it is and converted to complex64
+        # (GoogleFnet's), float32 and bfloat16: one kernel writes both, the
+        # complex output through its real view, whose parts are the output
+        # and +0.0 as eager's conversion gives them (lowering.complex_outputs).
+        def fnet(x, res, w, b):
+            y = F.layer_norm(x + res, (x.shape[-1],), w, b, 1e-12)
+            return y, y.to(torch.complex64)
+
+        for dtype, shape in ((torch.float32, (64, 768)), (torch.bfloat16, (37, 512))):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(*shape, device=DEVICE, dtype=dtype)
+                res = torch.randn(*shape, device=DEVICE, dtype=dtype)
+                w = torch.randn(shape[-1], device=DEVICE, dtype=dtype)
+                b = torch.randn(shape[-1], device=DEVICE, dtype=dtype)
+                (source,) = self.compile(fnet, x, res, w, b, tol=2e-2, backend="cute")
+                self.assertIn(":, 1] = torch.zeros_like(", source)
+                y, c = self.result
+                self.assertTrue(torch.equal(c.real, y.to(torch.float32)))
+                self.assertTrue(torch.equal(c.imag, torch.zeros_like(c.imag)))
+                self.assertNotIn(".copy_(", self.code)
+        # A permuted float16 value of rank 3, 33 x 96 per image: the complex
+        # output takes the conversion's permuted strides, and the kernel
+        # writes it through its real view all the same, without a copy.
+        x = torch.randn(4, 96, 33, device=DEVICE, dtype=torch.float16)
+        self.compile(
+            lambda x: (x.permute(0, 2, 1) * 2).to(torch.complex64),
+            x,
+            tol=1e-3,
+            backend="cute",
+        )
+        c = self.result
+        self.assertTrue(torch.equal(c, (x.permute(0, 2, 1) * 2).to(torch.complex64)))
+        self.assertEqual(c.stride(), (3168, 1, 33))
+        self.assertNotIn(".copy_(", self.code)
+
     def test_batch_norm_over_a_cat_takes_the_split(self):
         # A BatchNorm in training over a cat reads its masked parts
-        # (reads_masked_parts()): it takes the layout split.
+        # (reads_masked_parts()); past the rdim stock compiles persistent
+        # (32 images of 32 x 32, 32768: HelionChoices.parts_stay_persistent())
+        # its one kernel would loop over every part behind its mask, so it
+        # takes the layout split.
         parts = [
             torch.randn(32, 32, 32, 32, device=DEVICE, dtype=torch.bfloat16)
             for _ in range(2)
@@ -2821,8 +3338,10 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # (HelionScheduling.rolls_factory_rdim()): its factory's dim is no
         # power of two, which Helion rolls, and stock Inductor compiles the
         # kernel persistent too. So is one over a channel slice of a wider
-        # float16 tensor (32 of 48 channels). An rdim of 32 runs of 64 (2048),
-        # a power of two that Helion cannot roll, keeps the loop.
+        # float16 tensor (32 of 48 channels), and one over 32 runs of 64
+        # (2048), a power of two that Helion cannot roll, which one block holds
+        # whole (Backend.prefers_persistent_padded_reduction()), as stock's
+        # persistent kernel does.
         x = torch.randn(32, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
         w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
         (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
@@ -2833,7 +3352,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertNotIn("for tile_r", source)
         x = torch.randn(32, 64, 8, 8, device=DEVICE, dtype=torch.bfloat16)
         (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
-        self.assertIn("for tile_r in hl.tile(2048):", source)
+        self.assertIn("rdim = hl.zeros([tile_x, 2048]).size(1)", source)
+        self.assertNotIn("for tile_r", source)
         # Past a padded block of 2048 too, up to stock's persistent bound: 96
         # runs of 49 (4704) and 4 runs of 784 (3136, whole 16-byte packets of
         # bf16) are one block each; 16 runs of 784 (12544), past the one
@@ -2852,33 +3372,37 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
         self.assertIn("for tile_r in hl.tile(12544):", source)
 
-    def test_late_read_keeps_a_padded_rdim_looped(self):
+    def test_late_read_loops_a_padded_rdim_over_even_runs(self):
         # A residual the normalized output adds, which the kernel reads along
-        # r only after its reductions (HelionScheduling.late_reads()): one
-        # block loads it after the reductions, where a loop's first trip
-        # loads it first, so past the default's padded block of 2048 the
-        # kernel keeps the loop on CuTe
-        # (Backend.prefers_persistent_padded_reduction()). Over 96 runs of 49
-        # (4704), where the same BatchNorm without the residual is one block
-        # (test_batch_norm_rolls_a_padded_rdim), each pass loops; over 32
-        # runs of 49 (1568) it keeps the one block the default holds.
+        # r only after its reductions (HelionScheduling.late_reads()), in
+        # runs of an even length: one block loads it after the reductions,
+        # where a loop's first trip reads it in packets, so past the
+        # default's padded block of 2048 the kernel keeps the loop on CuTe
+        # (Backend.prefers_persistent_padded_reduction()). Over 96 runs of 64
+        # (6144) each pass loops. Over runs of an odd length, 96 runs of 49
+        # (4704), which the loop reads an element at a time, the kernel is one
+        # block, as the same BatchNorm without the residual is
+        # (test_batch_norm_rolls_a_padded_rdim); over 32 runs of 49 (1568) it
+        # keeps the one block the default holds.
         w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
-        x = torch.randn(96, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+        x = torch.randn(96, 64, 8, 8, device=DEVICE, dtype=torch.bfloat16)
         res = torch.randn_like(x)
         (source,) = self.compile(
             bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
         )
-        self.assertEqual(source.count("for tile_r in hl.tile(4704):"), 2)
-        x = torch.randn(32, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
-        res = torch.randn_like(x)
-        (source,) = self.compile(
-            bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
-        )
-        self.assertIn("rdim = hl.zeros([tile_x, 1568]).size(1)", source)
-        self.assertNotIn("for tile_r", source)
+        self.assertEqual(source.count("for tile_r in hl.tile(6144):"), 2)
+        for n in (96, 32):
+            x = torch.randn(n, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+            res = torch.randn_like(x)
+            (source,) = self.compile(
+                bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
+            )
+            self.assertIn(f"rdim = hl.zeros([tile_x, {49 * n}]).size(1)", source)
+            self.assertNotIn("for tile_r", source)
         # Not only a BatchNorm's: a flipped rdim of 3000 plus a tensor read
         # after the reduction loops, and is one block where that tensor moves
-        # with x alone (a per-x value).
+        # with x alone (a per-x value); a contiguous rdim of 3001, one odd run,
+        # is one block with the late read.
         x = torch.randn(64, 3000, device=DEVICE)
         for z, one_block in ((torch.randn_like(x), False), (x[:, :1].clone(), True)):
             with config.patch(split_reductions=False):
@@ -2887,6 +3411,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
                 self.assertIn("rdim = hl.zeros([tile_x, 3000]).size(1)", source)
             else:
                 self.assertEqual(source.count("for tile_r in hl.tile(3000):"), 2)
+        x = torch.randn(64, 3001, device=DEVICE)
+        with config.patch(split_reductions=False):
+            (source,) = self.compile(
+                flip_centered, x, torch.randn_like(x), tol=1e-2, backend="cute"
+            )
+        self.assertIn("rdim = hl.zeros([tile_x, 3001]).size(1)", source)
 
     def test_batch_norm_unrolls_runs_a_buffer_splits(self):
         # packet_runs() asks every buffer the kernel moves: runs of 196
@@ -3102,6 +3632,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_split_axis(self):
         check_split_axis(self, "cute")
+
+    def test_split_axes(self):
+        check_split_axes(self, "cute")
 
     @looped
     def test_welford(self):
@@ -3340,7 +3873,7 @@ class TestInductorBackend(InductorBackendTestCase):
         # prepare_softmax_online would sum in an int64 accumulator), the max and
         # the sum are two reductions.
         # The sum's value derives from the max: exp(x - max), whose dtype and
-        # shape HelionCSEProxy propagates.
+        # shape CSEProxy propagates (HelionCSEProxy before PyTorch 2.17).
         x = torch.randn(64, 1000, device=DEVICE)
         fn = lambda x: torch.softmax(x, -1)  # noqa: E731
         if case == "integer":
@@ -3357,11 +3890,17 @@ class TestInductorBackend(InductorBackendTestCase):
             (source,) = self.compile(fn, x, tol=1e-4)
         self.assertIn("acc1 = acc1 + torch.sum(", source)
 
+    @skipIfRefEager(
+        "ref eager mode keeps the softmax's division (softmax_division."
+        "ieee_division()), where this source multiplies by the reciprocal; "
+        "check_softmax_reciprocal covers that mode"
+    )
     @looped
     def test_online_softmax(self):
-        # helion.inductor's post-grad pass rewrites softmax to
-        # prepare_softmax_online, as Inductor's does for Triton only: one pass
-        # over each row for its max and its sum of exps, then one for the output.
+        # Softmax is rewritten to prepare_softmax_online, by Inductor's pattern
+        # pass from PyTorch 2.17 on (HelionScheduling declares ONLINE_SOFTMAX),
+        # before that by helion.inductor's post-grad pass: one pass over each
+        # row for its max and its sum of exps, then one for the output.
         (source,) = self.compile(
             lambda x: torch.softmax(x, -1), torch.randn(64, 100, device=DEVICE)
         )
@@ -3414,9 +3953,10 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             tmp30 = acc.reshape([tile_x, 1])
             tmp31 = tmp29 - tmp30
             tmp32 = torch.exp(tmp31)
-            tmp33 = acc1.reshape([tile_x, 1])
-            tmp34 = tmp32 / tmp33
-            out0[tile_x, tile_r] = tmp34
+            tmp33 = torch.reciprocal(acc1)
+            tmp34 = tmp33.reshape([tile_x, 1])
+            tmp35 = tmp32 * tmp34
+            out0[tile_x, tile_r] = tmp35
 """,
         )
 
@@ -3548,9 +4088,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         # a factory's dim, hl.zeros([tile_x, 300]), as an rdim of up to 1024
         # stays one block (HelionKernel.codegen_rdim()); a NaN, ties and an rdim
         # of -inf as in test_arg_reduction. pow2: an rdim of 128 is named rdim
-        # too, not 128. few: an rdim of 12, not a power of two, keeps a loop of one
-        # block, even under choices that make every reduction persistent
-        # (names_rdim()). welford: rdims in one block each, whose weight is R:
+        # too, not 128. few: an rdim of 12, not a power of two, which no
+        # factory's dim names, is one block named by the input's full rdim,
+        # in0[tile_x, :].size(1), under choices that make every reduction
+        # persistent (HelionKernel.codegen_rdim()). welford: rdims in one
+        # block each, whose weight is R:
         # test_welford_extremes' rdims of inf and its rdim of 1e38 and 0 in turn,
         # whose sum overflows, so that its mean is inf, as from Inductor's
         # persistent reductions (sum(x) / weight), where eager's Welford keeps
@@ -3590,12 +4132,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             fn = lambda x: torch.softmax(F.pad(x, (0, 4), value=-1.0), -1)  # noqa: E731
         (source,) = self.compile(fn, x, expected=expected, tol=1e-4)
         # One block per row: no loop, and no accumulators across blocks.
-        self.assertEqual("for tile_r" in source, case == "few")
-        self.assertEqual("acc" in source, case == "few")
+        self.assertNotIn("for tile_r", source)
+        self.assertNotIn("acc", source)
         line = {
             "argmax": "rdim = hl.zeros([tile_x, 300]).size(1)",
             "pow2": "hl.arange(rdim)",
-            "few": "for tile_r in hl.tile(12):",
+            "few": "rdim = in0[tile_x, :].size(1)",
             "welford": " = 963.0\n",
             "neg_inf_row": "tmp0 = in0[tile_x, :]",
             "broadcast": ".expand(tile_x, rdim)",
@@ -3603,7 +4145,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         }[case]
         self.assertIn(line, source)
         self.assertEqual(
-            "rdim" in source, case in ("argmax", "pow2", "broadcast", "pad")
+            "rdim" in source, case in ("argmax", "pow2", "few", "broadcast", "pad")
         )
 
     def test_long_rdim_reduction(self):
@@ -4017,6 +4559,35 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("torch.maximum(", source)
         self.assertNotIn("extra_mask", source)
 
+    def test_padded_softmax(self):
+        # Swin's padded softmax as one kernel, compiled and run by the
+        # Triton backend.
+        self.check_padded_softmax("triton")
+
+    def test_emulated_pointwise(self):
+        self.check_emulated_pointwise("triton")
+
+    def test_emulated_batch_invariance(self):
+        self.check_emulated_batch_invariance("triton")
+
+    def test_emulated_reductions(self):
+        self.check_emulated_reductions("triton")
+
+    def test_emulated_unary_ops(self):
+        self.check_emulated_unary_ops("triton")
+
+    def test_fused_comparison_rounding(self):
+        self.check_fused_comparison_rounding("triton")
+
+    @skipIfRefEager("compile_config not supported in ref eager mode")
+    def test_partials_sum(self):
+        self.check_partials_sum("triton")
+
+    def test_softmax_reciprocal(self):
+        # A softmax normalized by its sum's reciprocal, compiled and run by
+        # the Triton backend.
+        self.check_softmax_reciprocal("triton")
+
     def test_proven_mask(self):
         # (cat([x, y], -1) * 2)[:, :50] reads only x, inside its part, which
         # split_cat_reductions() leaves to the kernel: the value ranges prove
@@ -4262,6 +4833,15 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             return re.findall(r"def (triton_\w+)\(", "\n".join(codes))
 
         registered = triton_kernels()
+        # Registering composes HelionChoices with
+        # config.inductor_choices_class, which fbtriton sets to its
+        # TLXInductorChoices: the handler this process had comes back when the
+        # test ends, or later tests compile under
+        # _ComposedInductorChoices([TLXInductorChoices, HelionChoices]), which
+        # loops reductions that HelionChoices reads whole (for tile_r in
+        # hl.tile(256): in0[tile_x, tile_q, tile_r] in place of
+        # in0[tile_x, tile_q, :]).
+        self.enterContext(V.set_choices_handler(V.choices))
         unregister_inductor_choices("helion")
         try:
             stock = triton_kernels()
@@ -4519,25 +5099,32 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A sum over N and W of [4, 512, 640], 1.3M values, which Inductor
         # does not split (512 channels fill the GPU): its runs a tile, one
         # kernel (HelionChoices.reads_runs()), where layout_split() cut it into
-        # a kernel per run and one over the partials. A value that does not
-        # vary by run (x[0] broadcast over N, which shares no read with x's
-        # own sum and gets a kernel of its own) counts each of the 3 copies
-        # (over_tile_r() broadcasts it over tile_q), and an outer reduction,
+        # a kernel per run and one over the partials. An outer reduction,
         # whose rdim is no run of memory, keeps its flat rdim in the kernels
         # of the split Inductor takes.
         x = torch.randn(4, 512, 640, device=DEVICE)
         (source,) = self.compile(lambda x: x.sum([0, 2]), x, tol=1e-3)
         self.assertIn("hl.tile([512, 4], block_size=[None, 4])", source)
+        sources = self.compile(
+            lambda x: x.sum([0, 2]), torch.randn(3, 32, 64, 2, device=DEVICE), tol=1e-4
+        )
+        self.assertFalse(any("tile_q" in source for source in sources))
+
+    @skipIfRefEager(
+        "ref mode sizes the broadcast over tile_q's partial tile by its block "
+        "(KNOWN_GAPS.md, ref-eager-partial-tile-size-sums-padding)"
+    )
+    def test_reduction_runs_count_a_broadcast_value(self):
+        # A value that does not vary by run (x[0] broadcast over N, which
+        # shares no read with x's own sum and gets a kernel of its own) counts
+        # each of the 3 copies: over_tile_r() broadcasts it over tile_q, and
+        # tile_q's block of 4 masks its fourth lane.
         x = torch.randn(3, 16, 128, device=DEVICE)
         fn = lambda x: (x.sum([0, 2]), x[0].expand_as(x).sum([0, 2]))  # noqa: E731
         sources = self.compile(fn, x, tol=1e-4)
         self.assertEqual(len(sources), 2)
         self.assertTrue(all("tile_q" in source for source in sources))
         self.assertIn(".expand(tile_x, tile_q, rdim)", sources[1])
-        sources = self.compile(
-            lambda x: x.sum([0, 2]), torch.randn(3, 32, 64, 2, device=DEVICE), tol=1e-4
-        )
-        self.assertFalse(any("tile_q" in source for source in sources))
 
     def test_split_reduction_takes_its_producer(self):
         # A pointwise output that a split reduction sums (an activation's
@@ -5742,6 +6329,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     def test_split_axis(self):
         check_split_axis(self, "triton")
 
+    def test_split_axes(self):
+        check_split_axes(self, "triton")
+
     def test_long_rdims_join_dims_split_by_r_invariant_reads(self):
         # An rdim of 2048 over (y, x) = [4, 16], with an r-invariant value of
         # a [4, 17] tensor sliced [:, 1:], whose dims do not join: y and x are
@@ -5917,7 +6507,16 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             "combo_kernels": ("combo_kernels", {"combo_kernels": True}),
         }[case]
         with config.patch(patches):
-            self.assertUnsupported(names, fn, *args)
+            if case == "combo_kernels" and MIX_ORDER_REDUCTION is not None:
+                # From PyTorch 2.17 on Inductor groups no node of a backend
+                # without foreach kernels into a combo kernel
+                # (https://github.com/pytorch/pytorch/pull/207501, which
+                # landed with the mix-order feature): each output is a Helion
+                # kernel of its own.
+                sources = self.compile(fn, *args)
+                self.assertEqual(len(sources), 2)
+            else:
+                self.assertUnsupported(names, fn, *args)
 
     @looped
     def test_broadcast_reduction(self):

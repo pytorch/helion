@@ -11,7 +11,8 @@ where ``X % W + b > W`` (a 5-bit code 4 times in 16, a 6-bit code 2 in 8)::
 
 ``(zext(lo) | (zext(hi) << W)) >> (X % W)`` holds the row's bits from ``X`` on,
 so ``q`` is the row's bits ``[X, X + b)``.  The elements a lane holds of a
-register operand (``mpp_registers``) read codes at adjacent K positions, at
+register operand (``mpp_registers``) or of a computed operand on the 16x16
+fragment atom (``fragment_mma``) read codes at adjacent K positions, at
 bits ``X_0 + c_j`` for constants ``c_j``.  Where the fold can't reduce ``X_0 //
 W`` and ``X_0 % W`` (an M5 lane's 4 adjacent K positions start at a multiple
 of 4, 20 or 24 bits apart for 5- or 6-bit codes), every element pays a
@@ -25,7 +26,11 @@ c_j) & (2**b - 1)`` (:func:`window_code`).
 The window loads no word before the first code's ``lo`` or past the last
 code's ``hi``, and those two as the codes load them: its first is the first
 code's ``lo``; a word past the last code's ``lo`` (one at most, or the run
-keeps its loads) is that code's ``hi``, clamped as it is.  A word between
+keeps its loads) is that code's ``hi``, clamped as it is.  A run too wide
+for a ``ulong`` whose first bit's offset in a 32-bit word the facts fix (a
+lane's run in a 16x16 fragment run's lane order) loads instead the 32-bit
+words that hold its bits, once each, which its codes read at constant
+words and shifts (:func:`_array_window`).  A word between
 codes that aren't adjacent, which no code reads, lies between words they
 read, inside the row.  Where
 the codes clamp ``hi``, a word may be one code's ``hi`` and another lane's
@@ -38,6 +43,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from fractions import Fraction
+import itertools
 import math
 from typing import TYPE_CHECKING
 from typing import cast
@@ -60,6 +66,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from .affine_fold import Fact
+    from .msl_ast_walker import EmitState
+    from .operand_elements import ElementBody
 
 #: A word type's bits, whether its integer conversion is signed, and its
 #: unsigned type, by the MSL type of the tensor's elements.
@@ -136,9 +144,21 @@ class _Pair:
 @dataclasses.dataclass(frozen=True)
 class _Stream:
     """A pair shifted right by its first word's bit: the row's bits from
-    ``bit`` on."""
+    ``bit`` on; or, folded, by the constant ``shift`` from a word that
+    starts at ``bit``."""
 
     pair: _Pair
+    shift: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Clamped:
+    """A folded next word's index ``base + min(value, clamp)``: the word
+    after the one at ``base + value - 1``."""
+
+    value: Affine
+    clamp: Affine
+    base: Affine
 
 
 @dataclasses.dataclass(frozen=True)
@@ -195,7 +215,9 @@ class _Finder:
         env: Mapping[str, object],
         facts: dict[str, Fact],
         types: Mapping[str, str],
+        folded: bool = False,
     ) -> None:
+        self.folded = folded
         # The fold's affine values, and those of the names the fold leaves
         # but the finder resolves (a select on a mask that always holds).
         self.env = dict(env)
@@ -208,6 +230,9 @@ class _Finder:
         return evaluate(node, self.env, self.facts)
 
     def __call__(self, node: ast.expr) -> object:
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            # A mask that holds at every element (``fragment_mma.whole_masks``).
+            return node.value
         value = self.affine(node)
         if value is not None:
             return value
@@ -278,6 +303,11 @@ class _Finder:
                     and isinstance(clamp, Affine)
                 ):
                     return _Next(Affine.of(0), index.bit, index.width, clamp)
+            if self.folded and isinstance(a, Affine) and isinstance(b, Affine):
+                if b.constant is not None:
+                    return _Clamped(a, b, Affine.of(0))
+                if a.constant is not None:
+                    return _Clamped(b, a, Affine.of(0))
             return None
         if callee == MASKED_LOAD and len(node.args) == 3:
             # A load made unconditional, then selected: its own value where
@@ -288,7 +318,7 @@ class _Finder:
             value = self(node.args[1])
             if isinstance(value, _Load) and target == "int":
                 return _Word(value, not _WORDS[self.types[value.tensor]][1])
-            if isinstance(value, (_Floor, _Next, _Rem)) and target == "int":
+            if isinstance(value, (_Floor, _Next, _Rem, _Clamped)) and target == "int":
                 return value
             return None
         if (load := tl_load(node)) is not None and (
@@ -303,11 +333,20 @@ class _Finder:
             ):
                 return None
             index = self(ptr.right)
+            tensor = ptr.left.id
+            width = _WORDS[self.types[tensor]][0]
             if isinstance(index, (_Floor, _Next)):
-                tensor = ptr.left.id
-                if index.width != _WORDS[self.types[tensor]][0]:
+                if index.width != width:
                     return None
                 return _Load(tensor, index)
+            if self.folded and isinstance(index, Affine):
+                # A word at a folded index, from the tensor's start.
+                return _Load(
+                    tensor, _Floor(Affine.of(0), index.scale(Fraction(width)), width)
+                )
+            if self.folded and isinstance(index, _Clamped):
+                bit = (index.value + Affine.of(-1)).scale(Fraction(width))
+                return _Load(tensor, _Next(index.base, bit, width, index.clamp))
         return None
 
     def _binop(self, node: ast.BinOp) -> object:
@@ -315,15 +354,17 @@ class _Finder:
         op = node.op
         if isinstance(op, ast.Add):
             for index, offset in ((left, right), (right, left)):
-                if isinstance(offset, Affine) and isinstance(index, _Floor):
-                    return dataclasses.replace(index, base=index.base + offset)
-                if isinstance(offset, Affine) and isinstance(index, _Next):
+                if isinstance(offset, Affine) and isinstance(
+                    index, (_Floor, _Next, _Clamped)
+                ):
                     return dataclasses.replace(index, base=index.base + offset)
             return None
         if isinstance(op, ast.Mult):
             for index, factor in ((left, right), (right, left)):
                 if isinstance(factor, Affine) and factor.constant == 1:
-                    return index if isinstance(index, (_Floor, _Next)) else None
+                    if isinstance(index, (_Floor, _Next, _Clamped)):
+                        return index
+                    return None
             return None
         if isinstance(op, ast.BitAnd):
             for value, mask in ((left, right), (right, left)):
@@ -361,6 +402,16 @@ class _Finder:
                 and right.width == left.lo.index.width
             ):
                 return _Stream(left)
+            if (
+                self.folded
+                and isinstance(left, _Pair)
+                and isinstance(right, Affine)
+                and right.constant is not None
+                and isinstance(left.lo.index, _Floor)
+                and 0 <= right.constant < left.lo.index.width
+                and _residues(left.lo.index.bit, left.lo.index.width, self.facts) == [0]
+            ):
+                return _Stream(left, right.constant)
             return None
         return None
 
@@ -371,13 +422,16 @@ class _Finder:
         # The pair holds at least W + 1 bits from the code's first bit on.
         if bits > width + 1:
             return None
+        bit = lo.index.bit
+        if stream.shift is not None:
+            bit = bit + Affine.of(stream.shift)
         return Code(
             "",
             lo.tensor,
             word,
             width,
             _normal(lo.index.base),
-            _normal(lo.index.bit),
+            _normal(bit),
             bits,
             None if hi.index.clamp is None else _normal(hi.index.clamp),
         )
@@ -408,6 +462,17 @@ def _pair(lo: _Load, hi: _Load) -> _Pair | None:
         # Unclamped: base + bit // W + 1.
         index = _Next(index.base + Affine.of(-1), index.bit, index.width, None)
     if (
+        isinstance(hi.index, _Next)
+        and hi.index.clamp is not None
+        and lo.index.base == Affine.of(0)
+        and index.base != Affine.of(0)
+        and _normal(lo.index.bit)
+        == _normal(index.bit + index.base.scale(Fraction(index.width)))
+    ):
+        # A folded word from the tensor's start: the one the next word's
+        # row and bit name.
+        lo = dataclasses.replace(lo, index=_Floor(index.base, index.bit, index.width))
+    if (
         index.base != lo.index.base
         or index.bit != lo.index.bit
         or index.width != lo.index.width
@@ -421,14 +486,19 @@ def find_codes(
     env: Mapping[str, object],
     facts: dict[str, Fact],
     types: Mapping[str, str],
+    folded: bool = False,
 ) -> list[Code]:
     """The packed codes an element's folded statements ``body`` compute:
     ``env`` holds their names' affine values and ``facts`` the facts those
     fold over (``operand_elements.element_body``), which gains the facts of
     the floor terms in the codes; ``types`` holds the tensors' MSL element
     types.  A code whose bit position the fold reduced to a constant shift
-    isn't one: its loads are already shared."""
-    finder = _Finder(env, facts, types)
+    isn't one, its loads already shared, unless ``folded``: a lane's run in
+    lane order (``fragment_mma._lane_order``), which an array window reads
+    (:func:`_array_window`); its words' indices are then affine, its next
+    word's clamped (``base + min(word + 1, clamp)``), and its shift a
+    constant."""
+    finder = _Finder(env, facts, types, folded)
     codes: list[Code] = []
     for stmt in body:
         if not (
@@ -454,13 +524,18 @@ class Window:
     words from the word holding bit ``first.bit`` of ``first``'s row, each
     clamped as the codes' next word is (``clamped``), held in ``name`` shifted
     right by that bit's offset in its word; each member, ``(element, code
-    name, offset)``, is its code's bits ``[offset, offset + bits)`` of it."""
+    name, offset)``, is its code's bits ``[offset, offset + bits)`` of it.
+    An array window (``words``, :func:`_array_window`) holds instead the
+    ``words`` 32-bit words from the one holding ``first.bit``, in ``name_0``
+    on, that bit at ``residue`` of the first."""
 
     name: str
     first: Code
     count: int
     clamped: tuple[bool, ...]
     members: tuple[tuple[int, str, int], ...]
+    words: int = 0
+    residue: int = 0
 
 
 def _residues(bit: Affine, width: int, facts: Mapping[str, Fact]) -> list[int] | None:
@@ -485,10 +560,12 @@ def plan_windows(
     """The windows of a step's elements, ``codes[e]`` element ``e``'s codes
     (:func:`find_codes`), over ``facts``: one for each run of codes in one
     row of one tensor whose bits differ by constants, ``name()`` naming
-    each.  A run is left to its elements where its window wouldn't load
-    fewer words than they do (two a code) or fit a ``ulong``, or would load
-    a word past the last code's ``hi``, or clamp a word a code reads
-    unclamped."""
+    each, or where that one would be too wide, one for each chunk of it
+    (:func:`_chunks`).  A run or chunk is left to its elements where its
+    window wouldn't load fewer words than they do (two a code) or fit a
+    ``ulong`` (or, as an array window of 32-bit words, have a fixed offset
+    in its first, :func:`_array_window`), or would load a word past the
+    last code's ``hi``, or clamp a word a code reads unclamped."""
     runs: dict[tuple[object, ...], list[tuple[int, Code]]] = {}
     for e, element in enumerate(codes):
         for code in element:
@@ -502,53 +579,150 @@ def plan_windows(
             )
             runs.setdefault(key, []).append((e, code))
     windows: list[Window] = []
-    for run in runs.values():
-        if any(c.bit.const.denominator != 1 for _, c in run):
+    for whole in runs.values():
+        if any(c.bit.const.denominator != 1 for _, c in whole):
             continue
-        first = min((c for _, c in run), key=lambda c: c.bit.const)
-        offsets = [int(c.bit.const - first.bit.const) for _, c in run]
-        width, last = first.width, max(offsets)
-        lo, hi = value_range(first.bit, facts)
-        residues = _residues(first.bit, width, facts)
-        if lo is None or lo < 0 or not residues:
+        window = _window(whole, facts, name)
+        if window is not None:
+            windows.append(window)
             continue
-        count = math.ceil((max(residues) + last + first.bits) / width)
-        # Fewer loads than the codes' own two each, in a ulong at most.
-        if count * width > _WINDOW_BITS or count >= 2 * len(run):
-            continue
-        # Each residue's last code's lo is word (s + last) // W of the window;
-        # its hi the next.  Words past every lane's last lo are some lane's
-        # last hi, which the window reads as that code does.
-        if any(count - 1 > (s + last) // width + 1 for s in residues):
-            continue
-        within = min((s + last) // width for s in residues)
-        clamped = tuple(first.clamp is not None and i > within for i in range(count))
-        if first.clamp is not None and count > 1:
-            # A word the window reads unclamped may be some code's next word,
-            # and one it clamps another lane's code's first word, which the
-            # codes read clamped and unclamped: both read the same word where
-            # no code's first word lies past the clamp.
-            least = value_range(first.clamp, facts)[0]
-            if hi is None or least is None or (hi + last) // width > least:
-                continue
-        windows.append(
-            Window(
-                name(),
-                first,
-                count,
-                clamped,
-                tuple(
-                    (e, c.name, off) for (e, c), off in zip(run, offsets, strict=True)
-                ),
-            )
-        )
+        # Too wide for one window: a window per chunk of adjacent codes.
+        for run in _chunks(whole):
+            if len(run) < len(whole) and (window := _window(run, facts, name)):
+                windows.append(window)
     return windows
+
+
+def _chunks(run: list[tuple[int, Code]]) -> list[list[tuple[int, Code]]]:
+    """A run's codes split, in bit order, where two codes' first bits lie
+    more than a word apart: a lane's codes of the two 16-wide halves of a
+    16x16 fragment row's K step, 80 or 96 bits apart, which one window
+    would hold in more than a ``ulong``.  Two chunks may share a word that
+    a code of each reads; each window reads only its own codes' words."""
+    ordered = sorted(run, key=lambda ec: ec[1].bit.const)
+    chunks = [[ordered[0]]]
+    for prev, cur in itertools.pairwise(ordered):
+        if cur[1].bit.const - prev[1].bit.const > prev[1].width:
+            chunks.append([])
+        chunks[-1].append(cur)
+    return chunks
+
+
+def _window(
+    run: list[tuple[int, Code]], facts: Mapping[str, Fact], name: Callable[[], str]
+) -> Window | None:
+    """The window of one run of codes (:func:`plan_windows`), or None where
+    it would not pay or not be safe."""
+    first = min((c for _, c in run), key=lambda c: c.bit.const)
+    offsets = [int(c.bit.const - first.bit.const) for _, c in run]
+    width, last = first.width, max(offsets)
+    lo, hi = value_range(first.bit, facts)
+    residues = _residues(first.bit, width, facts)
+    if lo is None or lo < 0 or not residues:
+        return None
+    count = math.ceil((max(residues) + last + first.bits) / width)
+    if count * width > _WINDOW_BITS:
+        return _array_window(run, facts, name, first, offsets, hi)
+    # Fewer loads than the codes' own two each, in a ulong at most.
+    if count >= 2 * len(run):
+        return None
+    # Each residue's last code's lo is word (s + last) // W of the window;
+    # its hi the next.  Words past every lane's last lo are some lane's
+    # last hi, which the window reads as that code does.
+    if any(count - 1 > (s + last) // width + 1 for s in residues):
+        return None
+    within = min((s + last) // width for s in residues)
+    clamped = tuple(first.clamp is not None and i > within for i in range(count))
+    if first.clamp is not None and count > 1:
+        # A word the window reads unclamped may be some code's next word,
+        # and one it clamps another lane's code's first word, which the
+        # codes read clamped and unclamped: both read the same word where
+        # no code's first word lies past the clamp.
+        least = value_range(first.clamp, facts)[0]
+        if hi is None or least is None or (hi + last) // width > least:
+            return None
+    return Window(
+        name(),
+        first,
+        count,
+        clamped,
+        tuple((e, c.name, off) for (e, c), off in zip(run, offsets, strict=True)),
+    )
+
+
+def _array_window(
+    run: list[tuple[int, Code]],
+    facts: Mapping[str, Fact],
+    name: Callable[[], str],
+    first: Code,
+    offsets: list[int],
+    hi: Fraction | None,
+) -> Window | None:
+    """The array window of a run too wide for a ``ulong``: the 32-bit words
+    that hold its bits, read once each, where the facts fix the run's first
+    bit's offset in a 32-bit word, so that each code's word and shift are
+    constants (a lane's run of 32 adjacent K positions of a 16x16 fragment
+    run in lane order, ``fragment_mma``, as MLX's ``affine_qmv_nax`` reads a
+    thread's 32 codes); ``hi`` bounds the run's first bit, which
+    :func:`_window` proved at least 0.  The window reads the row's narrow
+    words from the one that starts the 32-bit word (of the row's) holding
+    the first code's first bit to the one that ends the 32-bit word
+    holding the last code's last bit, all inside the row: the facts prove
+    that last bit inside it, and the row holds whole 32-bit words (the
+    codes' clamp, the row's last word, ends one).  None where the offset
+    isn't fixed, the codes read their next word unclamped or may pass the
+    row's end, or the window wouldn't load fewer words than the codes do
+    (two each)."""
+    per = 32 // first.width
+    residues = _residues(first.bit, 32, facts)
+    if residues is None or len(residues) != 1 or first.clamp is None:
+        return None
+    clamp = first.clamp.constant
+    if clamp is None or (clamp + 1) % per:
+        return None
+    last = max(offsets)
+    if hi is None or (hi + last + first.bits - 1) // first.width > clamp:
+        return None
+    (residue,) = residues
+    words = math.ceil((residue + last + first.bits) / 32)
+    if words >= 2 * len(run):
+        return None
+    return Window(
+        name(),
+        first,
+        0,
+        (),
+        tuple((e, c.name, off) for (e, c), off in zip(run, offsets, strict=True)),
+        words,
+        residue,
+    )
 
 
 def window_lines(window: Window, to_msl: Callable[[ast.expr], str]) -> list[str]:
     """The MSL that loads ``window``'s words into its name, shifted right by
-    its first code's bit offset in its first word."""
+    its first code's bit offset in its first word, or an array window's
+    32-bit words into ``name_0`` on."""
     first, name = window.first, window.name
+    if window.words:
+        # Each 32-bit word from its narrow words, which any view's base is
+        # aligned for: on an M5 Max as fast as 32-bit loads (the 5-bit 202048
+        # x 6656 projection at 8 rows: 1572 against 1584 us).
+        x, r, w = f"{name}_x", f"{name}_r", f"{name}_w"
+        per = 32 // first.width
+        row = to_msl(render(first.row))
+        pointer = f"const device {first.word}*"
+        lines = [
+            f"const int {x} = {to_msl(render(first.bit))};",
+            f"{pointer} {r} = ({pointer})({first.tensor}) + ({row});",
+            f"const int {w} = ({x} >> 5) * {per};",
+        ]
+        for i in range(window.words):
+            parts = [
+                f"(uint({r}[{w} + {per * i + j}]) << {j * first.width})"
+                for j in range(per)
+            ]
+            lines.append(f"const uint {name}_{i} = {' | '.join(parts)};")
+        return lines
     width = first.width
     utype = "uint" if window.count * width <= 32 else "ulong"
     x, w, p = f"{name}_x", f"{name}_w", f"{name}_p"
@@ -572,8 +746,17 @@ def window_lines(window: Window, to_msl: Callable[[ast.expr], str]) -> list[str]
 
 
 def window_code(window: Window, offset: int) -> ast.expr:
-    """A member's code at ``offset`` bits of its window, as an ``int``."""
-    mask = (1 << window.first.bits) - 1
+    """A member's code at ``offset`` bits of its window, as an ``int``: of
+    an array window, from the word or two its bits lie in, at constant
+    shifts."""
+    bits = window.first.bits
+    mask = (1 << bits) - 1
+    if window.words:
+        word, shift = divmod(window.residue + offset, 32)
+        value = f"({window.name}_{word} >> {shift})"
+        if shift + bits > 32:
+            value = f"({value} | ({window.name}_{word + 1} << {32 - shift}))"
+        return ast.parse(f"static_cast(int, {value} & {mask})", mode="eval").body
     return ast.parse(
         f"static_cast(int, ({window.name} >> {offset}) & {mask})", mode="eval"
     ).body
@@ -618,3 +801,48 @@ def _target(stmt: ast.stmt) -> str | None:
     ):
         return cast("str", ast.literal_eval(stmt.value.args[0]))
     return None
+
+
+def code_windows(
+    elements: list[ElementBody],
+    state: EmitState,
+    to_msl: Callable[[ast.expr], str],
+    folded: bool = False,
+) -> tuple[list[list[ast.stmt]], list[str]]:
+    """Each of the elements' statements with the packed codes it reads
+    from a window of words instead, and the MSL that loads the windows,
+    which goes before the elements: a lane's elements of a step of an MPP
+    register run (``mpp_registers``) or of a 16x16-atom fragment run
+    (``fragment_mma``), whose layouts on an M5 give a lane adjacent K
+    positions, or of every step of a fragment run in lane order
+    (``folded``, :func:`find_codes`).  On an M5 Max the 6-bit 6656 x 19968
+    projection (half dequant) took 281 us so at 32 rows on MPP registers
+    ([32, 32, 128] over 8 SIMD groups), 465 us with each element's two
+    loads, division and remainder; 220 us so at 8 rows on fragments ([16,
+    16, 128] over 8), 369 us without."""
+    codes = [
+        find_codes(body, env, facts, state.tensor_types, folded)
+        for body, env, facts in elements
+    ]
+    bodies = [body for body, _, _ in elements]
+    if not any(codes):
+        return bodies, []
+    facts: dict[str, Fact] = {}
+    for _, _, element_facts in elements:
+        facts.update(element_facts)
+
+    def name() -> str:
+        state.window_count += 1
+        return f"_mbw{state.window_count - 1}"
+
+    lines: list[str] = []
+    replaced: list[dict[str, ast.expr]] = [{} for _ in elements]
+    for window in plan_windows(codes, facts, name):
+        state.device_views.add(window.first.tensor)
+        lines += window_lines(window, to_msl)
+        for e, code, offset in window.members:
+            replaced[e][code] = window_code(window, offset)
+    return [
+        rewrite(body, codes) if codes else body
+        for body, codes in zip(bodies, replaced, strict=True)
+    ], lines

@@ -47,7 +47,9 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
+from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
 from helion._testing.cute_mma_dag import normalized_source as _source
 from helion.exc import BackendUnsupported
@@ -386,6 +388,133 @@ def test_small_grid_seeds_twin_narrow_tiles_with_the_direct_store() -> None:
         (128, 16),
         (128, 32),
     ]
+
+
+def test_small_grid_seeds_take_8_wide_tiles_on_a_skinny_n() -> None:
+    # 4096x16x4096 (the transposed product of a 16-row decode GEMM): the
+    # 8-wide tiles double the grid of the 16-wide ones (128 CTAs of 64x8).
+    bound = _bind_gemm((4096, 16, 4096), torch.bfloat16)
+    with bound.env:
+        seed_configs = seeds._small_grid_seed_configs(
+            bound.config_spec._cute_tcgen05_config
+        )
+    tiles = {
+        (
+            tuple(seed.config["block_sizes"]),
+            seed.config.get(
+                TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
+            ),
+        )
+        for seed in seed_configs
+    }
+    assert ((64, 8, 128), TCGEN05_C_STORE_MODE_DIRECT) in tiles, tiles
+    assert ((64, 16, 128), TCGEN05_C_STORE_MODE_NORMAL) in tiles, tiles
+
+
+def _default_tile(shape: tuple[int, int, int]) -> dict[str, object]:
+    bound = _bind_gemm(shape, torch.bfloat16)
+    with bound.env:
+        config = bound.config_spec.default_config().config
+    return {
+        key: config.get(key)
+        for key in (
+            "block_sizes",
+            "pid_type",
+            TCGEN05_C_STORE_MODE_CONFIG_KEY,
+            "tcgen05_split_k",
+            "l2_groupings",
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("shape", "block_sizes", "store"),
+    [
+        # 64-row decode as written: 128 CTAs of 64x32
+        ((64, 4096, 4096), [64, 32, 128], TCGEN05_C_STORE_MODE_NORMAL),
+        # 16-row decode transposed: 128 CTAs of 64x8, stored from registers
+        ((4096, 16, 4096), [64, 8, 128], TCGEN05_C_STORE_MODE_DIRECT),
+        # equal grids (96 CTAs): the 16-wide tile reads each weight row once
+        ((6144, 16, 4096), [64, 16, 128], TCGEN05_C_STORE_MODE_DIRECT),
+    ],
+)
+def test_small_grid_default_runs_the_persistent_one_cta_tile_on_a_skinny_gemm(
+    shape: tuple[int, int, int], block_sizes: list[int], store: str
+) -> None:
+    tile = _default_tile(shape)
+    assert tile["block_sizes"] == block_sizes, tile
+    assert tile["pid_type"] == "persistent_interleaved", tile
+    assert tile[TCGEN05_C_STORE_MODE_CONFIG_KEY] == store, tile
+    assert tile["tcgen05_split_k"] in (None, 1), tile
+    # the two 8-wide N tiles of each weight row slab walk side by side
+    shared_rows = shape[1] > block_sizes[1]
+    assert tile["l2_groupings"] == ([4] if shared_rows and shape[0] > 64 else [1]), tile
+
+
+def _transposed_gemv_default(shape: tuple[int, int, int]) -> dict[str, object]:
+    # A decode GEMV computed transposed, out.T = b.T @ a.T (helion.inductor's
+    # skinny product for two to seven rows of a, or a Helion kernel written
+    # that way): the weight b K-major, out.T N-contiguous.
+    m, n, k = shape
+    a = torch.empty((n, k), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((m, k), dtype=torch.bfloat16, device=CPU_DEVICE).T
+    out = torch.empty((n, m), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = plain_mm_into._bind_isolated((b.T, a.T, out.T))
+    with bound.env:
+        return bound.config_spec.default_config().config
+
+
+@pytest.mark.parametrize(
+    ("shape", "block_sizes"),
+    [
+        # one row of a (4096x1x4096: the single column in one zero-filled
+        # 8-column tile): 64 CTAs of 64x8, under half the SMs, where no
+        # one-CTA tile adds CTAs; a long K keeps the tile
+        ((4096, 1, 4096), [64, 8, 128]),
+        ((4096, 1, 14336), [64, 8, 128]),
+        # four rows of a in the same zero-filled tile
+        ((4096, 4, 4096), [64, 8, 128]),
+        # a taller product fills half the SMs with 128-row tiles
+        ((14336, 1, 4096), [128, 8, 128]),
+    ],
+)
+def test_small_grid_default_runs_the_narrowest_tile_on_a_small_n(
+    shape: tuple[int, int, int], block_sizes: list[int]
+) -> None:
+    config = _transposed_gemv_default(shape)
+    assert config["block_sizes"] == block_sizes, config
+    assert config["pid_type"] == "persistent_interleaved", config
+    assert config[TCGEN05_C_STORE_MODE_CONFIG_KEY] == TCGEN05_C_STORE_MODE_DIRECT
+    assert config.get("tcgen05_split_k") in (None, 1), config
+
+
+def test_small_grid_default_splits_k_over_a_few_narrowest_tiles() -> None:
+    # 1024x1x4096 (a 4096 -> 1024 projection of one row, transposed): 16 CTAs
+    # of the narrowest tile, under the floor where the split's slices fill the
+    # SMs; it keeps the split-K default.
+    config = _transposed_gemv_default((1024, 1, 4096))
+    assert config["pid_type"] == "flat", config
+    assert config["tcgen05_split_k"] > 1, config
+
+
+def test_small_grid_default_splits_k_without_a_skinny_side() -> None:
+    # 256x512x196608 (a K whole in 128-deep packets, past the 128-row pairs'
+    # envelope): no side within 64, so narrow tiles would multiply the
+    # operand traffic; the split-K default keeps its flat 64x64 tile.
+    tile = _default_tile((256, 512, 196608))
+    assert tile["block_sizes"][:2] == [64, 64], tile
+    assert tile["pid_type"] == "flat", tile
+    assert tile["tcgen05_split_k"] > 1, tile
+
+
+def test_small_grid_default_keeps_batched_gemms() -> None:
+    # A batched skinny grid (16 x 64x256x4096) is off the split-K surface and
+    # was not measured with the persistent one-CTA tile: it keeps the flat
+    # base default.
+    bound = bind_bmm((16, 64, 256, 4096), torch.bfloat16)
+    with bound.env:
+        config = bound.config_spec.default_config().config
+    assert config["pid_type"] == "flat", config
 
 
 # --------------------------------------------------------------------------
@@ -1129,6 +1258,67 @@ def test_direct_store_batched_output() -> None:
 
 @_sm100_gpu
 @pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("m", "n", "k", "b_k_major"),
+    [
+        (64, 4096, 4096, False),
+        # the transposed product of a 16-row decode: 64x8 tiles, the
+        # register-direct store, the grouped walk; b K-major as
+        # helion.inductor passes x.T, and N-major
+        (4096, 16, 4096, True),
+        (4096, 16, 4096, False),
+    ],
+    ids=["m64", "t16-b-k-major", "t16-b-n-major"],
+)
+def test_small_grid_one_cta_default_matches_torch(
+    m: int, n: int, k: int, b_k_major: bool
+) -> None:
+    torch.manual_seed(0)
+    a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+    if b_k_major:
+        b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+    else:
+        b = torch.randn(k, n, device=DEVICE, dtype=torch.bfloat16)
+    bound = helion.kernel(
+        _ordinary_gemm, backend="cute", static_shapes=True, autotune_effort="none"
+    ).bind((a, b))
+    config = bound.config_spec.default_config()
+    assert config.config["pid_type"] == "persistent_interleaved", config
+    outputs = [bound(a, b) for _ in range(LAUNCHES)]
+    torch.cuda.synchronize()
+    expected = a @ b
+    for out in outputs:
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
+
+
+@_sm100_gpu
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("rows", "cols"), [(1, 4096), (4, 4096), (1, 14336)], ids=["t1", "t4", "t1-wide"]
+)
+def test_small_n_gemv_default_matches_torch(rows: int, cols: int) -> None:
+    # A decode GEMV computed transposed, out.T = b.T @ a.T over one or four
+    # rows of a: the persistent default, its N one zero-filled 8-column tile,
+    # on 64-row tiles ([64, 8, 128]) or, past one wave of them, 128-row ones
+    # ([128, 8, 128])
+    torch.manual_seed(0)
+    a = torch.randn(rows, 4096, device=DEVICE, dtype=torch.bfloat16)
+    b = torch.randn(cols, 4096, device=DEVICE, dtype=torch.bfloat16).T
+    out = torch.empty(rows, cols, device=DEVICE, dtype=torch.bfloat16)
+    args = (b.T, a.T, out.T)
+    bound = plain_mm_into._bind_isolated(args)
+    config = bound.config_spec.default_config()
+    assert config.config["pid_type"] == "persistent_interleaved", config
+    bound.set_config(config)
+    expected = a @ b
+    for _ in range(LAUNCHES):
+        out.fill_(float("nan"))
+        bound(*args)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
+
+
+@_sm100_gpu
+@pytest.mark.cuda
 def test_direct_store_64_row_tile() -> None:
     # bm=64 uses a different TMEM load atom (and so a different per-thread
     # chunk layout); the alignment claim must hold for it too.
@@ -1413,6 +1603,7 @@ def _launch_batched_gemm_in_subprocess(
 
 @_sm100_gpu
 @pytest.mark.cuda
+@pytest.mark.slow
 @pytest.mark.parametrize("ab_stages", [1, 2], ids=["ab1", "ab2"])
 def test_narrow_n8_one_shot_chain_completes_with_more_k_tiles_than_stages(
     tmp_path: Path, ab_stages: int
@@ -1443,6 +1634,7 @@ def test_narrow_n8_one_shot_chain_completes_with_more_k_tiles_than_stages(
 
 @_sm100_gpu
 @pytest.mark.cuda
+@pytest.mark.slow
 def test_narrow_n8_one_shot_chain_completes_with_four_k_tiles_over_two_stages(
     tmp_path: Path,
 ) -> None:

@@ -916,7 +916,9 @@ class TestRenderPool(TestCase):
         self.assertEqual(autotune_precompile_mode(fake, "spawn"), "spawn")  # pyrefly: ignore[bad-argument-type]
         search = PatternSearch(bound, args, initial_population=2)
         self.assertEqual(bound.settings.autotune_precompile, "fork")  # pyrefly: ignore[missing-attribute]
-        # Rendering in workers changes no result: the cache key ignores it.
+        # The cache key ignores whether candidates render in workers, so the
+        # entries stored under either mode keep loading (``cache_policy``
+        # says what the mode can change).
         policy = search.cache_policy()
         assert policy is not None
         self.assertIsNone(policy["settings"]["autotune_precompile"])  # pyrefly: ignore[index-error]

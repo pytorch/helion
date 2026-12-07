@@ -19,6 +19,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.search_harness import LogLines
@@ -47,6 +48,18 @@ if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
 
 examples_dir = Path(__file__).parent.parent / "examples"
+
+# A test that patches os.environ crashed the TPU job (pallas-tpu): on its
+# exit, patch.dict restores the environment by clearing it and setting every
+# variable again (mock._unpatch_dict, os.environ.update), hundreds of unsetenv
+# and putenv calls, while libtpu's threads call getenv, and the process
+# segfaulted there (test_profile_kwargs_and_env_overrides, on main and on
+# every pull request). These tests wire the LLM autotuner, the same code under
+# every backend; the TPU job skips them.
+skipIfEnvironPatchOnTpu = skipIfPallasTpu(
+    "patch.dict(os.environ) restores the environment by unsetenv and putenv, "
+    "which races libtpu's getenv threads: segfault"
+)
 
 
 def _get_examples_matmul():
@@ -863,6 +876,7 @@ class TestLLMTransport(TestCase):
             return {"output": [{"content": [{"type": "text", "text": text}]}]}
         return {"content": [{"type": "text", "text": text}]}
 
+    @skipIfEnvironPatchOnTpu
     def test_vertex_provider_request_shape(self):
         """The vertex provider posts a model-less Anthropic body to the Vertex
         publisher rawPredict URL, and extra headers parse from JSON / lines."""
@@ -877,7 +891,6 @@ class TestLLMTransport(TestCase):
         captured = {}
 
         def fake_post_json(url, payload, headers, *, request_timeout_s):
-            del request_timeout_s
             captured.update(url=url, payload=payload, headers=headers)
             return self._response_payload("anthropic")
 
@@ -920,6 +933,7 @@ class TestLLMTransport(TestCase):
         ):
             self.assertEqual(_extra_headers(), {"X-One": "1", "X-Two": "two"})
 
+    @skipIfEnvironPatchOnTpu
     def test_vertex_provider_standard_env_fallback(self):
         """With the helion-specific knobs unset, the vertex provider resolves the
         endpoint/project/location from the standard Anthropic-on-Vertex SDK env
@@ -963,6 +977,7 @@ class TestLLMTransport(TestCase):
                 "/publishers/anthropic/models/claude-sonnet-4-5:rawPredict",
             )
 
+    @skipIfEnvironPatchOnTpu
     def test_transport_helpers_and_http_request_shapes(self):
         """Provider helpers build the expected request/response shapes for each backend."""
         from helion.autotuner.llm.transport import _resolve_api_base
@@ -1201,7 +1216,6 @@ class TestLLMTransport(TestCase):
         messages = [{"role": "user", "content": "suggest configs"}]
 
         def fake_post_json(url, payload, headers, *, request_timeout_s):
-            del url, headers, request_timeout_s
             captured["payload"] = payload
             if "input" in payload:
                 return self._response_payload("openai_responses")
@@ -1339,7 +1353,6 @@ class TestLLMTransport(TestCase):
         messages = [{"role": "user", "content": "suggest configs"}]
 
         def fake_post_json(url, payload, headers, *, request_timeout_s):
-            del url, request_timeout_s
             captured["payload"] = payload
             captured["headers"] = headers
             if "input" in payload:
@@ -1493,6 +1506,7 @@ class TestBedrockTransport(TestCase):
             with self.subTest(model=model):
                 self.assertEqual(_temperature_deprecated(model), expected)
 
+    @skipIfEnvironPatchOnTpu
     def test_resolve_bedrock_region_precedence(self):
         """Region comes from api_base override first, then AWS_REGION,
         then AWS_DEFAULT_REGION."""
@@ -1508,6 +1522,7 @@ class TestBedrockTransport(TestCase):
         with patch.dict(os.environ, {"AWS_DEFAULT_REGION": "ap-south-1"}, clear=True):
             self.assertEqual(_resolve_bedrock_region(None), "ap-south-1")
 
+    @skipIfEnvironPatchOnTpu
     def test_call_provider_bedrock_invokes_boto3_and_extracts_text(self):
         """call_provider('bedrock', ...) builds the Anthropic body, moves the
         model to modelId, adds anthropic_version, and parses the response."""
@@ -1607,6 +1622,7 @@ class TestBedrockTransport(TestCase):
 class TestLLMSeededLFBOTreeSearch(TestCase):
     """Tests for the two-stage LLM-seeded hybrid autotuner."""
 
+    @skipIfEnvironPatchOnTpu
     def test_profile_kwargs_and_env_overrides(self):
         """Hybrid profile wiring forwards shared LLM settings and hybrid env overrides."""
         from helion.autotuner import LLMSeededLFBOTreeSearch
@@ -1662,6 +1678,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
         self.assertEqual(search.llm_effort_level, "max")
         self.assertTrue(search.llm_fast_mode)
 
+    @skipIfEnvironPatchOnTpu
     def test_selected_by_env(self):
         """HELION_AUTOTUNER selects the hybrid autotuner and applies profile defaults."""
         from helion.autotuner import LLMSeededLFBOTreeSearch
@@ -1850,14 +1867,19 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
     @pytest.mark.cpu_only
     def test_hybrid_best_is_the_second_stages_once_it_reads_the_trace(self):
         """The LLM stage reads with CUDA events, and a second stage that
-        moved to the CUDA activity trace reads every config (the seed
-        again) without the launch latency those carry.  The hybrid's best
-        is then the second stage's, not the lower of two numbers on
-        different scales, and the stage summary says which timer the second
-        stage's objective is on.  With both stages on the events the lower
-        reading is the best, as before."""
-        for traced, best in ((True, 0.0080), (False, 0.0076)):
-            with self.subTest(traced=traced):
+        moved to the CUDA activity trace, or in its own process to batched
+        graph replays, reads every config (the seed again) without what an
+        event pair adds to a launch.  The hybrid's best is then the second
+        stage's, not the lower of two numbers on different scales, and the
+        stage summary says which timer the second stage's objective is on.
+        With both stages on the events the lower reading is the best, as
+        before."""
+        for traced, replayed, best in (
+            (True, False, 0.0080),
+            (False, True, 0.0080),
+            (False, False, 0.0076),
+        ):
+            with self.subTest(traced=traced, replayed=replayed):
                 llm_stage = SimpleNamespace(
                     best_perf_so_far=0.0076, _autotune_metrics=AutotuneMetrics()
                 )
@@ -1865,6 +1887,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 second_stage.best_perf_so_far = 0.0080
                 second_stage._autotune_metrics = AutotuneMetrics()
                 second_stage.traces_candidates = traced
+                second_stage.replays_candidates = replayed
                 hybrid = LLMSeededSearch.__new__(LLMSeededSearch)
                 hybrid._autotune_metrics = AutotuneMetrics()
                 hybrid.second_stage_algorithm = "LFBOTreeSearch"
@@ -1874,6 +1897,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 self.assertEqual(hybrid.best_perf_so_far, best)
                 breakdown = hybrid.hybrid_stage_breakdown
                 self.assertIs(breakdown["second_stage_traced"], traced)
+                self.assertIs(breakdown["second_stage_replayed"], replayed)
                 self.assertEqual(breakdown["llm_seed_objective"], 0.0076)
                 self.assertEqual(breakdown["second_stage_objective"], 0.0080)
 

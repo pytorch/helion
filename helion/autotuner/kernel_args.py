@@ -461,6 +461,11 @@ class _InputCloneGraph:
         ] = {}
         self.cells: dict[int, tuple[types.CellType, object]] = {}
 
+    def clear(self) -> None:
+        """Let go of every value the graph read."""
+        for read in (self.nodes, self.records, self.functions, self.cells):
+            read.clear()
+
     def flatten(self, value: object) -> tuple[list[object], TreeSpec]:
         if id(value) not in self.nodes:
             children, spec = _flatten_input_node(value)
@@ -878,4 +883,14 @@ def _clone_args(
             value, replace_leaf, tree_copies, graph.flatten, copy_ids
         )
 
-    return cast("Sequence[object]", replace_tree(args))
+    try:
+        return cast("Sequence[object]", replace_tree(args))
+    finally:
+        # collect calls itself, and replace_leaf and replace_tree each other:
+        # cycles through their closure cells that only the collector frees.
+        # Empty what those cells hold of the source and of the clones, so
+        # that both die with the caller's references to them.
+        graph.clear()
+        args_flat.clear()
+        for copies in (tensor_replacements, object_copies, cell_copies, tree_copies):
+            copies.clear()

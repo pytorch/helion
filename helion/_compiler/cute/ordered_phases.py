@@ -282,8 +282,12 @@ def _constant_prelude(
     return result
 
 
-def _capturable_host_view(node: ast.AST, tensor_names: set[str]) -> bool:
-    """Prove a host view whose exact object can be captured once.
+def _capturable_host_view(
+    node: ast.AST, tensor_names: set[str], *, dtype_views: bool = False
+) -> bool:
+    """Prove a host view whose exact object can be captured once: a dense
+    tensor under another shape or, where ``dtype_views`` admits
+    ``view(dtype)``, another element size.
 
     This does not make an input fresh or read-only. Both a writable parameter
     and a fresh output retain their original storage owner, and the existing
@@ -330,7 +334,7 @@ def _capturable_host_view(node: ast.AST, tensor_names: set[str]) -> bool:
     view = node._type_info.proxy()
     env = CompileEnvironment.current()
     if not (
-        base.dtype == view.dtype
+        (dtype_views or base.dtype == view.dtype)
         and base.device == view.device
         and base.untyped_storage()._cdata == view.untyped_storage()._cdata
     ):
@@ -340,10 +344,17 @@ def _capturable_host_view(node: ast.AST, tensor_names: set[str]) -> bool:
         # and offset differ from the input. Torch checks the storage bounds
         # when the outer host creates this very object, which is then passed
         # unchanged to every stage. Never classify it as a fresh allocation.
-        return True
+        return base.dtype == view.dtype
+    # ``view(dtype)`` names the same bytes as elements of another size: the
+    # span is compared in bytes, and both sides must be dense below.
     if not (
-        env.known_equal(base.storage_offset(), view.storage_offset())
-        and env.known_equal(base.numel(), view.numel())
+        env.known_equal(
+            base.storage_offset() * base.element_size(),
+            view.storage_offset() * view.element_size(),
+        )
+        and env.known_equal(
+            base.numel() * base.element_size(), view.numel() * view.element_size()
+        )
     ):
         return False
     for tensor in (base, view):
@@ -416,9 +427,13 @@ def _ordered_phase_bundle(
 
 
 def _capture_phase_bundle(
-    host: HostFunction, ir: DeviceIR, roots: list[ast.For]
+    host: HostFunction, ir: DeviceIR, roots: list[ast.For], *, dtype_views: bool = False
 ) -> tuple[HostFunction, MaterializedFissionPlan]:
-    """Capture once after a caller has proved its root/phase ordering."""
+    """Capture once after a caller has proved its root/phase ordering.
+
+    ``dtype_views``: the caller's stages bind as kernels of their own, each
+    with the prelude it uses, so a ``view(dtype)`` of a dense tensor is the
+    host view it is in any kernel."""
     _require(
         len(roots) == len(ir.root_ids)
         and all(
@@ -511,7 +526,9 @@ def _capture_phase_bundle(
                 and isinstance(statement.targets[0], ast.Name)
                 and (
                     value_type.proxy() in fresh
-                    or _capturable_host_view(statement.value, tensor_names)
+                    or _capturable_host_view(
+                        statement.value, tensor_names, dtype_views=dtype_views
+                    )
                 ),
                 "host tensor prelude must allocate fresh storage or a proved contiguous view or explicit storage view",
             )

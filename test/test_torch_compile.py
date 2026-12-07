@@ -47,7 +47,6 @@ from helion._testing import _get_backend
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfFn
-from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 import helion.language as hl
@@ -2082,7 +2081,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfRocm("ROCm Triton worker crashes on graph-input view torch.compile coverage")
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_graph_input_is_view_with_kernel(self, allow_torch_compile_fusion):
         """Test: graph input is a view, kernel operates on derived view."""

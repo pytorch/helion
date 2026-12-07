@@ -653,9 +653,27 @@ class ListOf(ConfigSpecFragment):
 
     def encode(self, value: object) -> list[float]:
         assert isinstance(value, list)
-        encoded = []
+        encoded: list[float] = []
+        if not _encodes_by_value_key(self.inner):
+            # Another fragment may encode two values of one key apart: it
+            # encodes every element, as before.
+            for v in value:
+                encoded.extend(self.inner.encode(v))
+            return encoded
+        # Two plain values of one key are one value in all that can be read
+        # of them (``_key_holds_value``), and a fragment of this module gives
+        # them one encoding: it encodes each distinct plain value of the list
+        # once.  Any other element is encoded where it stands, as before.
+        parts: dict[Hashable, tuple[float, ...]] = {}
         for v in value:
-            encoded.extend(self.inner.encode(v))
+            if not _key_holds_value(v):
+                encoded.extend(self.inner.encode(v))
+                continue
+            key = _config_value_key(v)
+            part = parts.get(key)
+            if part is None:
+                part = parts[key] = tuple(self.inner.encode(v))
+            encoded.extend(part)
         return encoded
 
 
@@ -669,6 +687,41 @@ _BUILTIN_TUNABLE_FRAGMENTS = (
     NumThreadsFragment,
     EnumFragment,
 )
+
+
+def _encodes_by_value_key(fragment: ConfigSpecFragment) -> bool:
+    """Whether ``fragment`` is known to encode by the class of this module
+    that it is an instance of: a tunable fragment of this module itself that
+    holds its fields and nothing else (``_plain_builtin_fragment_fields``),
+    or such a list of one.  A subclass, a fragment from elsewhere, or an
+    instance with a state of its own (an ``encode`` set on it) may encode
+    another way."""
+    if type(fragment) is ListOf:
+        return set(vars(fragment)) == {"inner", "length"} and _encodes_by_value_key(
+            fragment.inner
+        )
+    # (the class itself, not one that compares equal to it)
+    return (
+        any(type(fragment) is kind for kind in _BUILTIN_TUNABLE_FRAGMENTS)
+        and _plain_builtin_fragment_fields(fragment) is not None
+    )
+
+
+def _key_holds_value(value: object) -> bool:
+    """Whether the key of ``value`` (``_config_value_key``) holds all that
+    can be read of it: ``value`` is exactly a bool, an int, a float, a str
+    or None, or exactly a list or a tuple of such values.  The key of
+    another value may follow that value's own equality, which can be coarser
+    than what an encoding reads."""
+    kind = type(value)
+    # (each class itself: ``in`` would take a class that compares equal to one)
+    if kind is list or kind is tuple:
+        return all(
+            _key_holds_value(item)
+            for item in cast("list[object] | tuple[object, ...]", value)
+        )
+    return kind is str or kind is int or kind is bool or kind is float or value is None
+
 
 _FRAGMENT_CHANGED_MESSAGE = (
     "Config fragment changed during compilation; keep registered domains immutable."

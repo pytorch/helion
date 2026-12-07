@@ -141,6 +141,31 @@ def test_residual_epilogue_codegen(
         assert "out.layout.stride[0] == 80" in source
 
 
+@pytest.mark.cpu_only
+def test_alignment_guard_of_the_output_is_one_flat_conjunction() -> None:
+    # The guard of an output without an input specialization is written as
+    # one conjunction: the address check, then one comparison per stride.
+    # The guard pass leaves it so: the address of a tensor's iterator is no
+    # pure scalar to it (only the guards of device pointers count an address
+    # as one), under a config that names no pointer packets as under any.
+    arguments = _residual_inputs(torch.bfloat16, torch.float32, True)
+    bound = cpu_bind(_residual_matmul, arguments)
+    source = bound.to_code(_residual_config("vector", "warp", False))
+    guards = [
+        node.test
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.If) and ".toint()" in ast.unparse(node.test)
+    ]
+    assert len(guards) == 1
+    (guard,) = guards
+    assert isinstance(guard, ast.BoolOp)
+    assert [ast.unparse(term) for term in guard.values] == [
+        "out.iterator.toint() % 16 == 0",
+        "out.layout.stride[0] == 80",
+        "out.layout.stride[1] == 1",
+    ]
+
+
 def test_residual_epilogue_rejects_aliased_output() -> None:
     a, b, residual, _out = _residual_inputs(torch.float16, torch.float16, False)
     arguments = (a, b, residual, a[:, :70])

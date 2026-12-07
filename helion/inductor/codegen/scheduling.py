@@ -32,7 +32,12 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
+from ..support import DTYPE_SHAPE_PROPAGATION
+from ..support import MIX_ORDER_REDUCTION
+from ..support import ONLINE_SOFTMAX
+from ..support import UPCAST_TO_FP32
 from ..support import dot_rows_on_x
+from ..support import factory_names_rdim
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
@@ -40,6 +45,7 @@ from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
 from .kernel import HelionKernel
 from .kernel import masked_parts
+from .kernel import partials_sum_source
 from .overrides import HelionOverrides
 from .sequence import module_key
 from .sequence import predecessor
@@ -47,6 +53,7 @@ from .tiling import UNROLLED_RDIM_MAX
 from .tiling import natural_tiling
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Sequence
 
@@ -166,7 +173,9 @@ def unsupported(node: SchedulerNode) -> list[str]:
     # ranges, which loop reordering permutes: for torch.argmax(x) of a
     # transposed x, tile_r runs over x's storage, so its index is the storage
     # index of the max, not x's. Inductor passes the logical index along with
-    # the value to Triton, MPS and C++ only.
+    # the value to Triton, MPS and C++, and to a backend with
+    # BackendFeature.LOGICAL_INDEX_ARGREDUCE, which HelionScheduling does not
+    # declare: HelionKernel.arg_reduce() reduces over tile_r's index.
     if isinstance(buffer.data, Reduction) and reduction_type in ARG_REDUCTIONS:
         dims = [size for size in buffer.data.reduction_ranges if size != 1]
         if len(dims) > 1:
@@ -206,6 +215,32 @@ def check_supported(nodes: Iterable[BaseSchedulerNode]) -> None:
         raise Unsupported(", ".join(missing))
 
 
+def define_partials_sum(splits: int, rnumel: int) -> str:
+    """The name of the wrapper's Helion kernel that sums a mix-order
+    reduction's float32 [splits, rnumel] partials over the splits
+    (HelionKernel.mix_order_partial_finishes()), defined once per shape and
+    tuned on its first call alone."""
+    source = partials_sum_source(splits, rnumel)
+    wrapper = V.graph.wrapper_code
+    if source in wrapper.src_to_kernel:
+        return wrapper.src_to_kernel[source]
+    name = f"helion_partials_sum_{wrapper.next_kernel_suffix()}"
+    wrapper.src_to_kernel[source] = name
+    wrapper.add_import_once("from torch._inductor.codecache import PyCodeCache")
+    if helion_config.tune_in_sequence:
+        wrapper.add_import_once(
+            "from helion.inductor.kernel_sequence import "
+            "in_sequence as helion_in_sequence"
+        )
+    wrapper.define_kernel(
+        name,
+        HelionScheduling.format_kernel_definition(name, source),
+        gpu=False,
+        standalone=True,
+    )
+    return name
+
+
 class HelionScheduling(SIMDScheduling):
     """Inductor's CUDA scheduling for cuda_backend "helion", as HalideScheduling
     is for "halide": every kernel is a Helion kernel, and a kernel HelionKernel
@@ -222,8 +257,28 @@ class HelionScheduling(SIMDScheduling):
         # Only what HelionKernel emits: in-place buffers, where an output takes
         # over the storage of an input of the kernel (kernel_params()). Without
         # the others, Inductor lowers scan, sort, bucketize and the like to
-        # aten kernels rather than to ops Helion lacks.
-        return OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        # aten kernels rather than to ops Helion lacks. And, where Inductor
+        # gates its mix-order check on a feature (PyTorch 2.17:
+        # https://github.com/pytorch/pytorch/pull/207497; before that it
+        # asked for the Triton backend by name, which
+        # HelionChoices.mix_order_reductions() answers), the mix-order pairs
+        # of codegen_mix_order_reduction(), which can_fuse_mix_order() picks;
+        # where it gates them on features (#207499), the dtypes and shapes
+        # CSEProxy propagates and the fp32 compute of fp16 and bf16
+        # (HelionCSEProxy._default(), upcast_compute_type()); and where it
+        # gates its online softmax rewrite on one (#207498), that rewrite,
+        # whose online_softmax_reduce HelionKernel emits (HelionPostGradPass
+        # applies a copy of the rewrite before 2.17).
+        features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        for feature in (
+            MIX_ORDER_REDUCTION,
+            DTYPE_SHAPE_PROPAGATION,
+            UPCAST_TO_FP32,
+            ONLINE_SOFTMAX,
+        ):
+            if feature is not None:
+                features.add(feature)
+        return features
 
     @classmethod
     def get_tiling_and_scores(
@@ -353,10 +408,23 @@ class HelionScheduling(SIMDScheduling):
         # Helion kernels of their own.
         return False
 
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Helion's conditions on a pair that passes Inductor's mix-order
+        check (MixOrderReduction.can_fuse(), which asks this last, from
+        PyTorch 2.17 on), so that every caller of that check gets the answer
+        that HelionChoices.mix_order_reductions() gives before 2.17:
+        mix_order_candidates() and takes_mix_order_pair()."""
+        return HelionChoices.mix_order_candidates(
+            node1, node2
+        ) and HelionChoices.takes_mix_order_pair(node1, node2)
+
     def can_fuse_horizontal(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        # SIMDScheduling asks MixOrderReduction, which takes Triton kernels only.
+        # SIMDScheduling asks MixOrderReduction, which before PyTorch 2.17
+        # takes Triton kernels only.
         return HelionChoices.mix_order_reductions(node1, node2) or self.can_fuse(
             node1, node2
         )
@@ -380,7 +448,8 @@ class HelionScheduling(SIMDScheduling):
 
     def codegen_mix_order_reduction(self, node: FusedMixOrderReductions) -> None:
         """One Helion kernel for a mix-order pair, reductions over r and over x
-        of one [x, r] array (HelionChoices.mix_order_reductions()):
+        of one [x, r] array (can_fuse_mix_order(), or
+        HelionChoices.mix_order_reductions() before PyTorch 2.17):
         SIMDScheduling's codegen, with Helion's split of x (mix_order_split(),
         a divisor of x, whose view [splits, split, r] the kernel indexes) in
         place of its search over powers of two. The kernel tiles the splits
@@ -398,7 +467,11 @@ class HelionScheduling(SIMDScheduling):
                     out0[tile_y, tile_x, :] = tmp20.to(torch.bfloat16)
                     part0 = part0 + torch.sum(tmp25, 1)
                 ws[0, tile_y, :] = part0
-        and then
+        and then (see ``HelionKernel.mix_order_partial_finishes()``)
+            buf3 = helion_partials_sum_1(
+                workspace_0[0 : 4608000].view(9000, 512)
+            ).view([512])
+        or, at ``autotune_effort="none"`` or with dynamic extents,
             buf3 = workspace_0[0 : 4608000].view(9000, 512).sum(dim=0).view([512])"""
         check_supported(node.get_nodes())
         numel, _ = MixOrderReduction.get_numel_rnumel(node.node1)
@@ -434,7 +507,8 @@ class HelionScheduling(SIMDScheduling):
 
     def codegen_combo_kernel(self, combo_kernel_node: Any) -> None:  # noqa: ANN401
         # SIMDScheduling's combo kernels are Triton's: "expected self.kernel_type
-        # to subclass TritonKernel".
+        # to subclass TritonKernel". Only PyTorch before 2.17 hands one to a
+        # backend without BackendFeature.FOREACH (test_unsupported).
         raise Unsupported("combo_kernels")
 
     def codegen_node_schedule_with_kernel(
@@ -553,20 +627,20 @@ class HelionScheduling(SIMDScheduling):
         # ops.masked() compares so, and so may any member (a where over an
         # iota). The probe that finds the cuts runs for a kernel with a
         # masked part, and for a pointwise kernel of three tile axes, which it
-        # probes for axis_split() anyway.
+        # probes for axis_splits() anyway.
         masked = masked_parts(kernel_features.node_schedule)
         if not kernel.persistent_reduction:
             # A pointwise kernel of three tile axes, all natural_tiling() tiles,
             # may have joined two dims into one that an index no view reads
-            # divides again (HelionKernel.axis_split()); the probe tells.
+            # divides again (HelionKernel.axis_splits()); the probe tells.
             pointwise = not kernel_features.is_reduction()
             wide = pointwise and len(kernel.outer_axes) >= 3
             if not (masked or wide):
                 return [kernel]
             self.probe(kernel_features, kernel)
             final = self.with_pointwise_segments(kernel, kernel_args, kernel_kwargs)
-            if pointwise and (split := kernel.axis_split()) is not None:
-                final.split_axis(*split)
+            if pointwise and (splits := kernel.axis_splits()):
+                final.split_axes(splits)
             return [final]
         # One block holds one run where the runs are a tile (HelionKernel.runs).
         long_rdim = "override_persistent_reduction" not in kernel_kwargs and (
@@ -574,26 +648,50 @@ class HelionScheduling(SIMDScheduling):
                 kernel.extents["r0_"], UNROLLED_RDIM_MAX
             )
         )
+        # An rdim of under 16 that is no power of two, which no factory names
+        # (factory_names_rdim()): a kernel that names it needs an input's full
+        # rdim to (HelionKernel.codegen_rdim()), ConvBert's softmax over
+        # rdims of 9,
+        #     rdim = in0[tile_x, :].size(1)
+        #     tmp1 = in1[((hl.arange(rdim) + 9*tile_x.index.reshape([tile_x, 1])) % 54)]
+        # and loops over tile_r without one.
+        short_rdim = (
+            "override_persistent_reduction" not in kernel_kwargs
+            and kernel.runs is None
+            and not factory_names_rdim(int(kernel.extents["r0_"]))
+        )
         group, earlier = self.trailing_nodes(kernel_features.node_schedule)
         cuttable = any(node._body.subblocks for node in group)
-        if not long_rdim and not masked:
+        if not long_rdim and not short_rdim and not masked:
             return [kernel]
         self.probe(kernel_features, kernel)
         if (
-            long_rdim
-            and kernel.uses_rdim
+            kernel.uses_rdim
             and kernel.rdim_anchor is None
-            and not self.rolls_factory_rdim(
-                kernel, masked, self.late_reads(group, earlier, kernel)
+            and (
+                short_rdim
+                or (
+                    long_rdim
+                    and not self.rolls_factory_rdim(
+                        kernel,
+                        masked,
+                        lambda: self.late_read_runs(
+                            group, earlier, kernel, kernel_features
+                        ),
+                    )
+                )
             )
         ):
-            # An rdim past UNROLLED_RDIM_MAX that the kernel names (rdim) but no
-            # input's full rdim does (HelionKernel.rdim_anchor) has a factory's
-            # dim, which Helion cannot roll where it is a power of two:
+            # A short rdim that the kernel names (rdim) but no input's full
+            # rdim does (HelionKernel.rdim_anchor) has no name at all (no
+            # factory's dim names it, factory_names_rdim()), and loops. An rdim
+            # past UNROLLED_RDIM_MAX that the kernel names but no input's full
+            # rdim does has a factory's dim, which Helion cannot roll where it
+            # is a power of two:
             # x.flip(-1).sum(-1) over rdims of 131072 would read each rdim as
             # one block of 131072 lanes. Such a kernel loops over the rdim, as
-            # Triton's rule has it, unless rolls_factory_rdim() says Helion
-            # rolls it. A gather's rdim, in1[tmp1, :], needs no rdim name and
+            # Triton's rule has it, unless rolls_factory_rdim() says one block
+            # holds it. A gather's rdim, in1[tmp1, :], needs no rdim name and
             # stays one block. The loop probes for the segments of a pointwise
             # axis as any loop does (HelionKernel.pointwise_segments()).
             looped_kwargs = {**kernel_kwargs, "override_persistent_reduction": False}
@@ -618,21 +716,41 @@ class HelionScheduling(SIMDScheduling):
         return [kernel]
 
     @staticmethod
-    def rolls_factory_rdim(kernel: HelionKernel, masked: bool, late_reads: int) -> bool:
+    def rolls_factory_rdim(
+        kernel: HelionKernel, masked: bool, late: Callable[[], tuple[int, int]]
+    ) -> bool:
         """Whether the persistent `kernel`, whose rdim past UNROLLED_RDIM_MAX
         no input names, stays one block: it loads a tensor along the rdim
-        (HelionKernel.rdim_reads), its factory's dim is no power of two,
-        which Helion names by a reduction dim of its own
+        (HelionKernel.rdim_reads), stock Inductor compiles the kernel
+        persistent as well (HelionKernel.stock_persistent(): its multi_kernel
+        bound, inner rdims of up to 16384), and the backend runs that block
+        faster than the loop (Backend.prefers_persistent_padded_reduction(),
+        given whether the kernel has `masked` parts, how many tensors it reads
+        along the rdim only after its reductions and the length of the rdim's
+        contiguous runs, which `late` computes (late_read_runs()) once the
+        cheaper tests pass: CuTe measured its own bound, with masked parts
+        too, but keeps the default for a kernel with a late read over a power
+        of two, whatever its runs, or in runs of an even or an unknown length;
+        the default, which the other backends keep, is a padded block of at
+        most 2048 and a loop for masked parts and for a power of two). A factory's
+        dim of no power of two is a reduction dim of its own
         (CompileEnvironment.padded_extent_dim()) that Config.reduction_loops
-        rolls, stock Inductor compiles the kernel persistent as well
-        (HelionKernel.stock_persistent(): its multi_kernel bound, inner rdims
-        of up to 16384), and the backend runs that block faster than the loop
-        (Backend.prefers_persistent_padded_reduction(), given whether the
-        kernel has `masked` parts and how many tensors it reads along the
-        rdim only after its reductions, `late_reads` (late_reads()): CuTe
-        measured its own bound, with masked parts too, but keeps the default
-        for a kernel with a late read; the default, which the other backends
-        keep, is a padded block of at most 2048 and a loop for masked parts).
+        rolls; a power of two is its own dim, one block whatever the config,
+        as stock's persistent kernel is: DenseNet's BatchNorm over a cat of 16 +
+        160 bf16 channels of 128 images of 8 x 8 (rdim 8192, read through
+        r // 64 and r % 64), the form cdmk's persistent kernel takes, ran 4.29
+        us as one block against 6.91 us looped (GB300, cold full searches).
+        Such a block holds every config's rdim, also one that leaves a thread
+        hundreds of lanes, which the CuTe backend sums in one chain where
+        stock's Triton kernel sums in a tree (KNOWN_GAPS.md's
+        cute-persistent-lane-sums-chain). So a power of two is one block only
+        where the tensors read along it sum exactly within a binade in any
+        order (HelionKernel.rdim_reads_sum_exactly(): bf16 and fp16 inputs);
+        a float32 input keeps the loop, whose block sums and merges are at
+        least as accurate as stock's. The float32 BatchNorm over a cat of the
+        same shape, one block, summed a constant channel 13 float32 spacings
+        off at the default config (32 threads, 256 lanes each), where stock's
+        is exact.
         The BatchNorm in training of an NCHW bf16 [32, 1152, 7, 7], whose rdim
         of 32 runs of 49 the kernel reads through r // 49 and r % 49:
             for tile_x in hl.tile(1152):
@@ -648,19 +766,58 @@ class HelionScheduling(SIMDScheduling):
         this rule."""
         # A HelionKernel's extents are constants (supports_tiling()).
         extent = int(kernel.extents["r0_"])
-        return (
-            extent & (extent - 1) != 0
+        if kernel.parts_kept_whole():
+            # A BatchNorm over a cat that HelionChoices.parts_stay_persistent()
+            # kept as one kernel while lowering, judging the block from stock's
+            # bound for the split's hint, the cat's dtype and no late read: its
+            # rdim stays that one block. Asked again here with this kernel's
+            # tiling scores, stock's bound may differ, and the kernel would
+            # then loop over every part behind its mask, 25.4 us where the
+            # block took 4.27 and the layout split it replaced 7.12. Its sums
+            # still add only the cat's 16-bit values (rdim_sums_exact): a
+            # reduction of other values fused beside it keeps the loop.
+            return bool(kernel.rdim_reads) and kernel.rdim_sums_exact
+        if not (
             # A reduction of a value broadcast over the rdim, which no load
             # indexes (x.expand(64, 3000).sum(-1)), keeps its loop: one block
             # of it is the Helion form of KNOWN_GAPS.md's
             # reduction-over-a-broadcast-rdim, and none of the kernels this
             # rule was measured on had one.
-            and bool(kernel.rdim_reads)
+            bool(kernel.rdim_reads)
+            and (extent & (extent - 1) != 0 or kernel.rdim_reads_sum_exactly())
             and kernel.stock_persistent()
-            and get_backend(helion_config.backend).prefers_persistent_padded_reduction(
-                extent, masked=masked, late_reads=late_reads
-            )
+        ):
+            return False
+        late_reads, run = late()
+        return get_backend(helion_config.backend).prefers_persistent_padded_reduction(
+            extent, masked=masked, late_reads=late_reads, run=run
         )
+
+    @classmethod
+    def late_read_runs(
+        cls,
+        group: list[SchedulerNode],
+        earlier: list[BaseSchedulerNode],
+        kernel: HelionKernel,
+        features: SIMDKernelFeatures,
+    ) -> tuple[int, int]:
+        """How many buffers `kernel` reads along its rdim only after its
+        reductions (late_reads()), and, where it reads one, the length of the
+        contiguous runs it reads the rdim in: natural_tiling()'s innermost
+        reduction dim, the HW of an NCHW BatchNorm's runs over N (49 for a
+        [96, 160, 7, 7] input). 0 for no late read, an rdim read strided (an
+        outer reduction, HelionKernel.reads_strided_rdim()) or of sizes that
+        are not constants."""
+        late = cls.late_reads(group, earlier, kernel)
+        if not late or HelionKernel.reads_strided_rdim(features):
+            return late, 0
+        dims = natural_tiling(
+            features.node_schedule,
+            features.numel,
+            features.reduction_numel,
+            max_reduction_dims=2,
+        )
+        return late, 0 if dims is None else int(dims[1][-1])
 
     @staticmethod
     def late_reads(

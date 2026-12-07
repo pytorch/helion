@@ -214,9 +214,11 @@ def _tile_name(node: ast.AST) -> str | None:
 
 
 def _fenced(stmts: list[ast.stmt]) -> bool:
-    """Whether the walker already puts a threadgroup barrier in ``stmts``
-    itself, around a materialization or an op with a staged operand, so a
-    barrier there is reached by every thread alike."""
+    """Whether ``stmts`` holds a materialization or an op with a staged
+    operand, which every SIMD group of the threadgroup reaches (an MPP op
+    runs on all of them), so a barrier there is reached by every thread
+    alike.  The walker puts its own barriers around them, or, for an op
+    whose staged tiles are all staged before its loop, around the loop."""
     for stmt in stmts:
         value = stmt.value if isinstance(stmt, (ast.Expr, ast.Assign)) else None
         if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)):

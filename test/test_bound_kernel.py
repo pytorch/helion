@@ -10,13 +10,16 @@ import sys
 import tempfile
 from typing import Any
 import unittest
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.backend import Backend
 from helion._testing import DEVICE
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
@@ -121,6 +124,74 @@ def _import_code(code: str, name: str, tmp: str) -> Any:
         sys.modules.pop(name, None)
         raise
     return mod
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def metal_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+# An export that a backend has for no config is refused before any code is
+# generated (``Backend.check_export``): code generation may specialize sizes on
+# the bound kernel, and a call that failed afterwards would leave them to the
+# configs generated next.  Both classes bind CPU tensors and generate nothing.
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("to_code is asked for generated code; not meaningful in ref-eager")
+class TestExportRefusedBeforeCodeGeneration(TestCase):
+    def test_backend_without_export_paths(self) -> None:
+        """The stand-in is the bound kernel's own backend with the base
+        class's export hooks: a backend with neither a dependency-free
+        launcher nor a JAX launch path.  Each export is refused with the
+        base class's error and ``generate_ast`` is not reached."""
+        kernel = helion.kernel(add.fn, config=helion.Config(block_sizes=[32, 32]))
+        x = torch.zeros([64, 64], dtype=torch.bfloat16)
+        with cpu_render_target():
+            bound = kernel.bind((x, x))
+            backend = type(bound.env.backend)
+            with (
+                patch.object(backend, "check_export", Backend.check_export),
+                patch.object(
+                    backend,
+                    "dependency_free_launcher_info",
+                    Backend.dependency_free_launcher_info,
+                ),
+                patch("helion.runtime.kernel.generate_ast") as generate_ast,
+            ):
+                for options, refusal in (
+                    (_FREE, r"does not support to_code\(allow_helion_deps=False\)"),
+                    (_JAX, r"does not support to_code\(jax_fn=True\)"),
+                    (
+                        helion.OutputCodeOptions(jax_fn=True),
+                        r"does not support to_code\(jax_fn=True\)",
+                    ),
+                ):
+                    with self.assertRaisesRegex(NotImplementedError, refusal):
+                        bound.to_code(options=options)
+                # (options that ask for no export refuse nothing)
+                bound.env.backend.check_export(bound, helion.OutputCodeOptions())
+            generate_ast.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["metal"])
+class TestExportRefusedBeforeCodeGenerationMetal(TestCase):
+    def test_metal_has_neither_export(self) -> None:
+        """Metal has no dependency-free launcher and no JAX launch path."""
+        x = torch.zeros([64, 64])
+        bound = metal_add.bind((x, x))
+        config = bound.config_spec.default_config()
+        with patch("helion.runtime.kernel.generate_ast") as generate_ast:
+            for options, refusal in (
+                (_FREE, r"'metal' backend does not support to_code\(allow_helion"),
+                (_JAX, r"'metal' backend does not support to_code\(jax_fn=True\)"),
+            ):
+                with self.assertRaisesRegex(NotImplementedError, refusal):
+                    bound.to_code(config, options=options)
+        generate_ast.assert_not_called()
 
 
 @onlyBackends(["triton", "cute"])

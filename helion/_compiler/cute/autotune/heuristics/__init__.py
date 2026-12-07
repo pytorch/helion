@@ -25,6 +25,7 @@ from .....autotuner.compiler_coverage import CompilerCoverageGroup
 from .....autotuner.compiler_coverage import CoverageDependency
 from .....autotuner.compiler_coverage import CoverageWitness
 from .....autotuner.compiler_coverage import same_value
+from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.common import dedupe_configs
@@ -168,6 +169,7 @@ from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
+from .cute_companion_pipeline import CuteCompanionPipelineHeuristic
 from .cute_dot_row_reduction import CuteDotRowReductionHeuristic
 from .cute_epilogue_fanout import register_aux_fragment_hoist_coverage
 from .cute_epilogue_fanout import register_epi_warp_groups_coverage
@@ -200,10 +202,13 @@ from .cute_materialized_operand import CuteMaterializedOperandHeuristic
 from .cute_materialized_pdl import register_materialized_pdl_coverage
 from .cute_mma_dag import CuteMmaDagHeuristic
 from .cute_mxfp8_epilogue_coverage import register_mxfp8_epilogue_coverage
+from .cute_nvfp4_attention import CuteNvfp4AttentionHeuristic
 from .cute_packed_operand import register_packed_operand_coverage
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
+from .cute_ragged_k_gemm import CuteRaggedKGemmHeuristic
+from .cute_ragged_k_gemm import register_ragged_k_coverage
 from .cute_register_chain import CuteRegisterChainHeuristic
 from .cute_register_runs import CuteRegisterRunsHeuristic
 from .cute_register_runs import register_run_seed_configs
@@ -229,6 +234,7 @@ from .cute_split_k_cluster import register_cluster_coverage
 from .cute_split_k_workspace import CuteSplitKWorkspaceHeuristic
 from .cute_tcgen05_default import CuteTcgen05DefaultTileHeuristic
 from .cute_tcgen05_schedule import CuteTcgen05ScheduleHeuristic
+from .cute_thread_tiles import CuteThreadTileHeuristic
 from .cute_tile_packing import CuteTilePackWarpPerRowHeuristic
 from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
@@ -271,6 +277,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteSimtMmaHeuristic,
     CuteGroupedRnaHeuristic,
     CuteBlockScaledMmaHeuristic,
+    CuteNvfp4AttentionHeuristic,
     CuteMaterializedMmaHeuristic,
     CuteMaterializedOperandHeuristic,
     CuteTcgen05ClusterM2FfiHeuristic,
@@ -363,6 +370,8 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteLaneCarryRowHeuristic,
     CuteSegmentRootRowHeuristic,
     CuteRowRunsHeuristic,
+    CuteRaggedKGemmHeuristic,
+    CuteCompanionPipelineHeuristic,
 )
 
 
@@ -470,7 +479,13 @@ def register_seed_facts(
                     pair.producer,
                     pair.consumer,
                 )
-    env.config_spec.cute_packed_publication_pattern = possible_row_rms(device_ir)
+    # The paired square sum contracts the scalar path's
+    # acc + cutlass.Float32(load * load) into
+    # cute.arch.fma_packed_f32x2((lo, hi), (lo, hi), (sq0, sq1)): not offered
+    # without Settings.fp_contraction.
+    env.config_spec.cute_packed_publication_pattern = (
+        possible_row_rms(device_ir) and env.settings.fp_contraction
+    )
     env.config_spec.cute_single_row_publication_roots = publication_roots(
         env, device_ir
     )
@@ -799,6 +814,21 @@ def postprocess_seed_configs(
     if runs:
         configs.extend(runs)
         env.config_spec.autotuner_heuristics.append(CuteRegisterRunsHeuristic.name)
+    # A bounded population may fill up with the earlier collective seeds.
+    # Add this alternative after those seeds, retaining their priority.
+    gated = CuteBlockScaledMmaHeuristic.gated_accumulator_seed(env, device_ir, configs)
+    if gated is not None:
+        configs.append(gated)
+    # One element per thread for a kernel whose lanes cannot be ordered,
+    # after every other family: the seeds a kernel had keep their positions.
+    thread_tiles = [
+        seed
+        for seed in CuteThreadTileHeuristic.get_seed_configs(env, device_ir)
+        if seed not in configs
+    ]
+    if thread_tiles:
+        configs.extend(thread_tiles)
+        env.config_spec.autotuner_heuristics.append(CuteThreadTileHeuristic.name)
     return configs
 
 
@@ -991,9 +1021,9 @@ def register_predicated_element_loads_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_predicated_element_loads``: by the compiler seeds that
     set it, or else on the first seeds that do not.
 
-    The knob is off by default, so every seed renders as before.  It is
-    offered where a load under an ``extra_mask`` gathers single elements
-    along its tensor's last dim at every config
+    The knob is off by default, so every seed renders as before.  On a
+    pointwise kernel it is offered where a load under an ``extra_mask``
+    gathers single elements along its tensor's last dim at every config
     (``predicated_element_loads_offered``), so whatever a seed's tiles, the
     knob loads those elements predicated and changes its code (but for a
     seed whose masked loads all carry a cache policy and take no fill, and
@@ -1001,6 +1031,12 @@ def register_predicated_element_loads_coverage(env: CompileEnvironment) -> None:
     predicates those with or without the knob.  Where such a load's mask
     states its gather's bound and ``cute_guarded_lanes`` has not left that
     term out already, the knob does, so the witness is code of its own).
+    On a reduction kernel it is offered for the taps of a window
+    (``cute_window_tap_sites``), which are masked where their tile pads, and
+    where ``cute_early_sweep_loads`` is offered for loads through a gathered
+    or computed coordinate (``cute_guarded_lane_sites``): a witness at a
+    seed whose tiles divide every extent renders the seed's code, an extra
+    candidate that the search times once.
 
     The N-D gather tile seeds set the knob themselves
     (``CutePointwiseVecHeuristic._gather_tile_seed_configs``), at tiles
@@ -1049,6 +1085,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_epi_warp_groups_coverage(env, device_ir)
     register_l2_row_swizzle_coverage(env, device_ir)
     register_materialized_pdl_coverage(env, device_ir)
+    register_ragged_k_coverage(env, device_ir)
     configs = grouped_full_coverage_configs(env, device_ir)
     deep_configs = grouped_full_coverage_configs(env, device_ir, block_k=128)
     if not configs:
@@ -1348,8 +1385,132 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_tail_peel_coverage(env)
     register_guarded_lanes_coverage(env)
     register_predicated_element_loads_coverage(env)
+    register_early_sweep_loads_coverage(env)
+    register_cached_gathers_coverage(env)
     register_store_packet_tiers_coverage(env)
     register_accumulate_stores_coverage(env)
+
+
+def register_early_sweep_loads_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_early_sweep_loads`` with a knob-on witness on the
+    compiler seeds whose rows the register cache holds.
+
+    The knob is off by default, so every seed renders as before.  It is
+    offered where a reduction kernel loads an operand none of its
+    reductions reads (``early_sweep_loads_offered``).  The copies it puts in
+    the first sweep are cached only where that sweep's values stay in
+    registers (a persistent row, ``reduction_loops`` None, with
+    ``"register"`` or ``"register_prefetch"`` reloads), and they overlap the
+    reductions' loads only where the lane loop's loads issue ahead of their
+    uses (``cute_lane_unroll``), predicated where the row pads
+    (``cute_predicated_element_loads``, where offered).  So a witness rides
+    on such a seed with those two knobs set as well: a residual BatchNorm
+    over [96, 160, 7, 7] bf16 rows on H100 took 6.77 us looped, 10.6 us at a
+    256-thread register row with or without the copies, 8.22 us at that row
+    with its lanes unrolled, 4.86 us with the copies too and 4.72 us with
+    the predicated loads as well (4.82 and 4.22 us on GB300 against stock
+    Inductor's 4.54).  The other seeds follow as they are, where a witness
+    renders the seed's code if the cache does not take the copy, an extra
+    candidate the search times once.  Where
+    ``register_predicated_element_loads_coverage`` owns the predicated loads,
+    the group declares them on as a dependency and every carrier sets them.
+    Not offered to a kernel without such a load (``cute_flat_fields``),
+    where nothing is registered.
+    """
+    key = "cute_early_sweep_loads"
+    spec = env.config_spec
+    flat = spec._flat_fields()
+    if key not in flat:
+        return
+    seeds = [
+        seed for _flat, seed in spec.create_config_generation().seed_flat_config_pairs()
+    ]
+
+    def holds_row(seed: Config) -> bool:
+        loops = seed.config.get("reduction_loops") or []
+        reloads = seed.config.get("cute_reduction_reloads") or []
+        assert isinstance(loops, list) and isinstance(reloads, list)
+        return all(loop is None for loop in loops) and any(
+            mode in ("register", "register_prefetch") for mode in reloads
+        )
+
+    # Where register_predicated_element_loads_coverage() owns the predicated
+    # loads, a carrier holds another mode of them only as a declared
+    # dependency, which every carrier of the group then matches.
+    predicated = "cute_predicated_element_loads"
+    owned = any(group.key == predicated for group in spec.compiler_coverage_groups)
+    dependencies = (
+        (CoverageDependency("cute.predicated_element_loads", predicated, True),)
+        if owned
+        else ()
+    )
+
+    def carrier(seed: Config) -> Config:
+        extra: dict[str, object] = {}
+        row = holds_row(seed)
+        if (
+            row
+            and "cute_lane_unroll" in flat
+            and seed.config.get("cute_lane_unroll", 1) == 1
+        ):
+            extra["cute_lane_unroll"] = max(_CUTE_LANE_UNROLL_CHOICES)
+        if predicated in flat and (row or owned):
+            extra[predicated] = True
+        return Config.from_dict(deepcopy(seed.config) | extra)
+
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.early_sweep_loads",
+        carries=lambda seed: seed.config.get(key) is not True,
+        candidates=[carrier(seed) for seed in seeds if holds_row(seed)]
+        + [carrier(seed) for seed in seeds if not holds_row(seed)],
+        dependencies=dependencies,
+    )
+
+
+def register_cached_gathers_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_cached_gathers`` with a knob-on witness on the compiler
+    seeds, rolled register rows first.
+
+    The knob is off by default, so every seed renders as before.  It is
+    offered where a reduction kernel loads through a value it loads
+    (``cached_gathers_offered``).  The fuser caches a gather where a sweep's
+    loads are held in registers for the later sweeps (``"register"``,
+    ``"register_prefetch"`` or ``"auto"`` reloads), rolled or persistent.
+    The witnesses ride on rolled register rows first, where Swin's measured
+    pick is: its softmax with the relative-position bias, a loop over rows
+    of 56 in chunks of 8 with register reloads, ran 230.3 us on GB300 with
+    the gather reloaded in each sweep and 174.6 us with it cached.  The other
+    seeds follow as they are, persistent register rows among them; a witness
+    renders the seed's code where the cache does not take the gather, an
+    extra candidate the search times once.  Not offered to a kernel without
+    such a gather (``cute_flat_fields``), where nothing is registered.
+    """
+    key = "cute_cached_gathers"
+    spec = env.config_spec
+    if key not in spec._flat_fields():
+        return
+    seeds = [
+        seed for _flat, seed in spec.create_config_generation().seed_flat_config_pairs()
+    ]
+
+    def rolls_into_registers(seed: Config) -> bool:
+        loops = seed.config.get("reduction_loops") or []
+        reloads = seed.config.get("cute_reduction_reloads") or []
+        assert isinstance(loops, list) and isinstance(reloads, list)
+        return any(loop is not None for loop in loops) and any(
+            mode in ("register", "register_prefetch", "auto") for mode in reloads
+        )
+
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.cached_gathers",
+        carries=lambda seed: seed.config.get(key) is not True,
+        candidates=[seed for seed in seeds if rolls_into_registers(seed)]
+        + [seed for seed in seeds if not rolls_into_registers(seed)],
+    )
 
 
 def register_accumulate_stores_coverage(env: CompileEnvironment) -> None:

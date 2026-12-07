@@ -1841,19 +1841,51 @@ class TestMultiShapeSearchOrchestration(unittest.TestCase):
         return search
 
     def test_finite_search_rejects_all_nonfinite_configs(self) -> None:
-        configs = [Config(num_warps=2), Config(num_warps=4)]
+        # None of the given configs has a timing: a failure reads inf or NaN,
+        # and -inf is no timing either, although the comparison alone would
+        # take it for the fastest.
+        configs = [Config(num_warps=2), Config(num_warps=4), Config(num_warps=8)]
         results = [
             BenchmarkResult(config, lambda: None, perf, "error", None)
-            for config, perf in zip(configs, (math.inf, math.nan), strict=True)
+            for config, perf in zip(
+                configs, (math.inf, math.nan, -math.inf), strict=True
+            )
+        ]
+        for name, args in (
+            ("multi-shape", _make_carrier(((object(), ()),))),
+            ("one shape", (object(),)),
+        ):
+            with self.subTest(args=name):
+                search = SimpleNamespace(
+                    args=args,
+                    configs=configs,
+                    benchmark_batch=lambda configs, *, desc: results,
+                )
+                with self.assertRaises(exc.NoConfigFound):
+                    FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+
+    def test_finite_search_returns_the_fastest_finite_reading(self) -> None:
+        configs = [
+            Config(num_warps=1),
+            Config(num_warps=2),
+            Config(num_warps=4),
+            Config(num_warps=8),
+        ]
+        results = [
+            BenchmarkResult(config, lambda: None, perf, "ok", None)
+            for config, perf in zip(
+                configs, (-math.inf, 2.0, math.nan, 1.0), strict=True
+            )
         ]
         search = SimpleNamespace(
-            args=_make_carrier(((object(), ()),)),
+            args=(object(),),
             configs=configs,
             benchmark_batch=lambda configs, *, desc: results,
         )
 
-        with self.assertRaises(exc.NoConfigFound):
-            FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+        best = FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+
+        self.assertEqual(best, configs[3])
 
     def test_base_search_propagates_no_config_and_cleans_up(self) -> None:
         search = self._make_base_search(_make_carrier(((object(), ()),)))

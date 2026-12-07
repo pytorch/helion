@@ -16,11 +16,14 @@ import sys
 from typing import TYPE_CHECKING
 from typing import cast
 import unittest
+from unittest import mock
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.metal import bit_windows
+from helion._compiler.metal import fragment_mma
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.fragment_matmul_heuristic import (
     MetalFragmentMatmulHeuristic,
@@ -28,31 +31,50 @@ from helion._compiler.metal.fragment_matmul_heuristic import (
 from helion._testing import import_example
 from helion._testing import pairwise
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import held_partner_relu
+from helion._testing.metal import held_partner_sum
 from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import run_with_msl
+from helion._testing.metal_fragment import GROUPED_KINDS
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm
+from helion._testing.metal_fragment import affine_mm_f16
 from helion._testing.metal_fragment import affine_reference
+from helion._testing.metal_fragment import affine_swiglu_f16
 from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
+from helion._testing.metal_fragment import chained_half
 from helion._testing.metal_fragment import chained_rhs
+from helion._testing.metal_fragment import combine_chunks
 from helion._testing.metal_fragment import e4m3
 from helion._testing.metal_fragment import filled
 from helion._testing.metal_fragment import fp8_rows
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import grouped_scale_args
+from helion._testing.metal_fragment import grouped_scale_attention
+from helion._testing.metal_fragment import grouped_scale_attention_2d
 from helion._testing.metal_fragment import held_bfloat
 from helion._testing.metal_fragment import jagged_args
 from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import k_from_16
+from helion._testing.metal_fragment import matmul2d_copy_repro
 from helion._testing.metal_fragment import matmul_softmax
+from helion._testing.metal_fragment import matmul_softmax_fast
+from helion._testing.metal_fragment import mixed_computed_rhs
+from helion._testing.metal_fragment import mixed_dot
+from helion._testing.metal_fragment import mixed_pv_attention
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import online_rescale_ref
 from helion._testing.metal_fragment import row_lse
 from helion._testing.metal_fragment import seeded_rhs
+from helion._testing.metal_fragment import swiglu_reference
 from helion._testing.metal_fragment import two_groups
+from helion._testing.metal_fragment import two_range_attention
+from helion._testing.metal_fragment import two_range_reference
+from helion._testing.metal_fragment import two_shared_rhs
 from helion._testing.metal_fragment import views_epilogue
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.finite_search import FiniteSearch
@@ -108,6 +130,176 @@ def _run(
     """Compile and run ``kernel`` at ``config``; its output and its MSL."""
     out, _, msl = run_with_msl(kernel, args, config)
     return cast("torch.Tensor", out), msl
+
+
+def _whole_masks(test: unittest.TestCase) -> None:
+    """A dequantized weight whose N and K tiles are whole, which builds its
+    masks true (``fragment_mma.whole_masks``), and with a tail along N or
+    K, which keeps them, on the GPU against float64 with the weight
+    rounded to half: 4-bit codes at N = 128 and K = 512 in tiles of 64 and
+    32 and at N = 96, and 6-bit codes, which straddle words, at K = 576 in
+    tiles of 128; and over whole tiles at ``range_num_stages=2``, whose K
+    loop loads the weight's words a tile early, 4- and 6-bit."""
+    for bits, group, rows, n, k, blocks, stages in (
+        (4, 32, 40, 128, 512, [32, 64, 32], 0),
+        (4, 32, 40, 96, 512, [32, 64, 32], 0),
+        (6, 64, 40, 128, 576, [32, 64, 128], 0),
+        (4, 32, 40, 128, 512, [32, 64, 32], 2),
+        (6, 128, 40, 128, 512, [32, 64, 64], 2),
+    ):
+        with test.subTest(bits=bits, n=n, k=k, stages=stages):
+            args = affine_args(bits, group, rows, n, k, DEVICE)
+            config = fragment_config(blocks, range_num_stages=[stages])
+            out, msl = _run(affine_mm_f16, args, config)
+            if stages and bits == 4:
+                # The weight's words load a tile early (whole tiles); a code
+                # that straddles words reads its next word clamped, which no
+                # load issued early holds.
+                test.assertRegex(msl, r"auto _early_\d+_next = w\[")
+            torch.testing.assert_close(
+                out.cpu().double(),
+                affine_reference(args, torch.float16),
+                atol=2e-3,
+                rtol=2e-3,
+            )
+
+
+def _partner_held_values(test: unittest.TestCase) -> None:
+    """``held_partner_sum`` and ``held_partner_relu`` on the GPU, on the atom
+    the test class sets, against float64: values held over one accumulator
+    that read its partner, and a loop that reads a partner's held value."""
+    gen = torch.Generator().manual_seed(4)
+    x, y, z = (
+        torch.randn(*shape, generator=gen).to(DEVICE, torch.float16)
+        for shape in ((32, 64), (64, 128), (64, 128))
+    )
+    a, b = (x.cpu().double() @ w.cpu().double() for w in (y, z))
+    cases = (
+        (held_partner_sum, (a + b, 2 * (a + b), a.sum(-1))),
+        (held_partner_relu, (torch.relu(b), a + 2 * torch.relu(b), a.sum(-1))),
+    )
+    for kernel, refs in cases:
+        with test.subTest(kernel=kernel.name):
+            outs, _, msl = run_with_msl(kernel, (x, y, z), fragment_config([32, 32]))
+            test.assertNotIn("_mpp_mat", msl)
+            for out, ref in zip(
+                cast("tuple[torch.Tensor, ...]", outs), refs, strict=True
+            ):
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-3, rtol=1e-3
+                )
+
+
+def _partner_epilogue(test: unittest.TestCase) -> None:
+    """``affine_swiglu_f16`` on the GPU against its float64 reference, on the
+    atom the test class sets, its MSL free of Scalar-layout materializations:
+    4-bit codes over 8 rows, 5-bit over 16 with SIMD groups splitting the K
+    loop, 6-bit over 8 at a K tile of 64 split over 8 SIMD groups, and 4-bit
+    over 40 rows (an M tail)."""
+    cases = (
+        (4, 32, 8, [16, 16, 128], 4),
+        (5, 32, 16, [16, 32, 128], 8),
+        (6, 128, 8, [16, 16, 64], 8),
+        (4, 32, 40, [32, 32, 128], 4),
+    )
+    for bits, group, rows, blocks, warps in cases:
+        args = affine_args(bits, group, rows, 128, 512, DEVICE)
+        ref = swiglu_reference(args)
+        config = fragment_config(blocks, num_threads=[1, 1, 32], num_warps=warps)
+        with test.subTest(bits=bits, rows=rows, blocks=blocks, warps=warps):
+            out, msl = _run(affine_swiglu_f16, args, config)
+            test.assertNotIn("_mpp_mat", msl)
+            err = (out.cpu().double() - ref).abs().max() / ref.abs().max()
+            test.assertLess(err.item(), 2e-3)
+
+
+#: ``two_range_attention``'s configs on the GPU: over 1 and 2 SIMD groups,
+#: and staged, loaded a tile ahead or not.
+_TWO_RANGE_KNOBS: tuple[dict[str, object], ...] = (
+    {},
+    {"metal_fragment_row_split": 2},
+    {"metal_fragment_stage": True},
+    {"metal_fragment_stage": True, "range_num_stages": [2, 2]},
+)
+
+
+def _two_ranges(test: unittest.TestCase, knobs: tuple[dict[str, object], ...]) -> None:
+    """``two_range_attention`` on the GPU at tiles of 32 under each of
+    ``knobs``, half inputs, against its float64 reference: the second
+    loop's accumulator copied from the first's in registers."""
+    args = tuple(
+        torch.randn(*shape, device=DEVICE, dtype=torch.float16)
+        for shape in ((2, 32, 64), (2, 80, 64), (2, 80, 64), (2, 48, 64), (2, 48, 64))
+    )
+    ref = two_range_reference(*args)
+    for extra in knobs:
+        with test.subTest(**extra):
+            config = fragment_config([32, 32, 32], **extra)
+            out, msl = _run(two_range_attention, args, config)
+            torch.testing.assert_close(out.cpu().double(), ref, atol=1e-2, rtol=1e-2)
+            test.assertRegex(msl, r"\n\s*(\w+)\[0\] = acc\[0\];")
+
+
+#: The grouped-scale attention cases Metal's compiler got wrong without
+#: each workaround (``fragment_mma.MMA_FENCE``), and a half one
+#: (:func:`_grouped_scales`): (2-D, key tile, codes of ``GROUPED_KINDS``, V
+#: the same tensors as K, keys, dtype).
+_GROUPED = [
+    # The reported kernel: the 16x16 atom's copies at constant indices.
+    (False, 64, "bytes", False, 4096, torch.bfloat16),
+    # The 8x8 atom's MMA fences.
+    (False, 64, "pairs", False, 4096, torch.bfloat16),
+    # The 16x16 atom's selects in float.
+    (True, 128, "nibbles", False, 4096, torch.bfloat16),
+    (True, 64, "nibbles", False, 4000, torch.float16),
+]
+
+#: More grouped-scale attention cases, all pairs of: the 2-D (``addmm``) or
+#: 3-D (``baddbmm``) form; a key tile of one, two or four 32-deep steps of
+#: P @ V; each of ``GROUPED_KINDS``; V the same tensors as K (whose loads
+#: then stay conditional, ``msl_ast_walker.select_masked_loads``) or not;
+#: and keys a whole number of key tiles per chunk (4096) or not (4000, a K
+#: tail whose selects mask some keys).
+_GROUPED_PAIRS = [
+    (two_d, tile, kind, same, keys, torch.bfloat16)
+    for two_d, tile, kind, same, keys in pairwise(
+        two_d=(False, True),
+        tile=(32, 64, 128),
+        kind=GROUPED_KINDS,
+        same=(False, True),
+        keys=(4096, 4000),
+    )
+]
+
+
+def _grouped_scales(
+    test: unittest.TestCase,
+    cases: list[tuple[bool, int, str, bool, int, torch.dtype]],
+) -> list[tuple[torch.dtype, str]]:
+    """Flash-decoding partials over K and V dequantized per head-dim
+    element, each element's scale gathered through a loaded index row
+    (``grouped_scale_attention``), against float64; each case's dtype and
+    MSL.  Metal's compiler computed some bfloat ones wrong from right MSL
+    until fragment runs made their bfloat selects in float and runs of
+    bfloat fragments over a computed operand copied their elements at
+    constant indices and fenced their MMAs (``fragment_mma.MMA_FENCE``)."""
+    msls = []
+    for two_d, tile, kind, same, keys, dtype in cases:
+        with test.subTest(
+            two_d=two_d, tile=tile, kind=kind, same=same, keys=keys, dtype=dtype
+        ):
+            args, ref = grouped_scale_args(keys, kind, same, dtype, DEVICE)
+            kernel = grouped_scale_attention_2d if two_d else grouped_scale_attention
+            blocks = [16, tile] if two_d else [1, 16, tile]
+            code = GROUPED_KINDS.index(kind)
+            (o, lse), _, msl = run_with_msl(
+                kernel, (*args, 8, code), fragment_config(blocks)
+            )
+            out = combine_chunks(cast("torch.Tensor", o), cast("torch.Tensor", lse))
+            err = ((out - ref).abs().max() / ref.abs().max()).item()
+            test.assertLess(err, 2e-2)
+            msls.append((dtype, msl))
+    return msls
 
 
 @helion.kernel(backend="metal", static_shapes=False)
@@ -345,6 +537,11 @@ def signed_zero_rows(
     return hi, lo
 
 
+#: :func:`signed_zero_rows` under ``fast_math``, whose lanes' folds keep
+#: the tie-break of +0 and -0 (``fragment_lines.FAST_LANE_COMBINE``).
+signed_zero_rows_fast = helion.kernel(signed_zero_rows.fn, **S, fast_math=True)
+
+
 @_requires_mps
 class TestFragmentMma(unittest.TestCase):
     def setUp(self) -> None:
@@ -367,6 +564,31 @@ class TestFragmentMma(unittest.TestCase):
 
     def _close(self, out: torch.Tensor, ref: torch.Tensor, tol: float = 1e-2) -> None:
         torch.testing.assert_close(out.cpu().double(), ref.double(), atol=tol, rtol=tol)
+
+    def test_two_ranges(self) -> None:
+        """Attention over two key ranges in turn (``two_range_attention``):
+        the second range's loop starts from the first's accumulator, row
+        max and sum, both ranges with a tail (80 and 48 keys in tiles of
+        32), over 1 and 2 SIMD groups, and with k and v from threadgroup
+        tiles that the two loops share, loaded a tile ahead or not."""
+        _two_ranges(self, _TWO_RANGE_KNOBS)
+
+    def test_grouped_scales(self) -> None:
+        """:func:`_grouped_scales` on the 8x8 atom: an MMA fence before
+        each step's MMAs of bfloat fragments over a computed operand, which
+        the 3-D kernel over nibbles with a scale and bias per group, at
+        tile 64, needs."""
+        for dtype, msl in _grouped_scales(self, _GROUPED):
+            self._assert_fragments(msl)
+            self.assertEqual(
+                "simdgroup_barrier(mem_flags::mem_none);" in msl,
+                dtype == torch.bfloat16,
+            )
+
+    @pytest.mark.slow
+    def test_grouped_scales_pairs(self) -> None:
+        """:func:`_grouped_scales` over ``_GROUPED_PAIRS`` on the 8x8 atom."""
+        _grouped_scales(self, _GROUPED_PAIRS)
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``): groups of 37, 0, 64 and
@@ -658,9 +880,11 @@ class TestFragmentMma(unittest.TestCase):
         running row max before each N tile's op."""
         x = torch.randn(13, 32, device=DEVICE, dtype=torch.float16)
         y = torch.randn(32, 32, device=DEVICE, dtype=torch.float16)
-        out, msl = _run(matmul_softmax, (x, y), fragment_config([16, 16]))
-        self._close(out, torch.softmax(x.cpu().double() @ y.cpu().double(), 1))
-        self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
+        ref = torch.softmax(x.cpu().double() @ y.cpu().double(), 1)
+        for kernel in (matmul_softmax, matmul_softmax_fast):
+            out, msl = _run(kernel, (x, y), fragment_config([16, 16]))
+            self._close(out, ref)
+            self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
         xf = torch.randn(13, 32, device=DEVICE) * 0.3
         yf = torch.randn(32, 40, device=DEVICE) * 0.3
         out, msl = _run(row_lse, (xf, yf), fragment_config([16, 16]))
@@ -916,6 +1140,21 @@ class TestFragmentMma(unittest.TestCase):
         self._close(b, xd @ z.cpu().double())
         self._assert_fragments(msl, transposed=False)
 
+    def test_partner_epilogue(self) -> None:
+        """silu(g) * u of an MLP's fused gate and up projection (4-, 5- and
+        6-bit codes), the two results read together in the epilogue
+        (partners): over 8 to 40 rows and SIMD groups splitting the K loop."""
+        _partner_epilogue(self)
+
+    def test_whole_masks(self) -> None:
+        """A computed weight's masks over whole N and K tiles built true, and
+        kept over a tail along N or K (:func:`_whole_masks`)."""
+        _whole_masks(self)
+
+    def test_partner_held_values(self) -> None:
+        """Values held over one partner's elements that read the other."""
+        _partner_held_values(self)
+
     def test_split(self) -> None:
         """SIMD groups splitting the K loop (``num_warps`` > 1) give one SIMD
         group's results up to the order of the fp32 additions, the same bits
@@ -1131,20 +1370,88 @@ class TestFragmentMma(unittest.TestCase):
         accumulator with its column 0 negated) give every element of the
         row one value: the reciprocal of the row value is the same infinity
         across the row, +inf for the max and -inf for the min, the zeros of
-        IEEE's maximum and minimum.  ``num_threads=[16, 2]`` gives the 16 x
-        16 tile its SIMD group."""
+        IEEE's maximum and minimum.  Under ``fast_math``, whose element
+        folds may take either zero, every element of a row still gets one
+        value, the lanes' folds keeping the tie-break (on the M4 Pro the
+        rows agree without it too, so the MSL check is what pins it).
+        ``num_threads=[16, 2]`` gives the 16 x 16 tile its SIMD group."""
         z = torch.zeros(16, 16, device=DEVICE)
         config = fragment_config([16, 16, 16], num_threads=[16, 2])
         (hi, lo), msl = _run(signed_zero_rows, (z, z), config)
         for out, inf in ((hi, math.inf), (lo, -math.inf)):
             torch.testing.assert_close(out.cpu(), torch.full((16, 16), inf))
         self.assertIn("as_type<uint>(_lr) & as_type<uint>(_lx)", msl)
+        (hi, lo), msl = _run(signed_zero_rows_fast, (z, z), config)
+        for out in (hi, lo):
+            out = out.cpu()
+            torch.testing.assert_close(out, out[:, :1].expand_as(out))
+        self.assertIn("as_type<uint>(_lr) & as_type<uint>(_lx)", msl)
+        self.assertIn("as_type<uint>(_lr) | as_type<uint>(_lx)", msl)
 
 
 def _seeds(spec: ConfigSpec) -> list[helion.Config]:
     """The spec's compiler seeds completed from the defaults, as the
     search benchmarks them."""
     return [config for _, config in ConfigGeneration(spec).seed_flat_config_pairs()]
+
+
+@_requires_mps
+class TestFragmentMixedFloats(unittest.TestCase):
+    """Operands of two float dtypes on simdgroup fragments (float fragments,
+    ``fragment_mma.run_form``), on the GPU against float64."""
+
+    def test_two_float_dtypes(self) -> None:
+        """Every pair of half, bfloat and float at float32 precision, as MPP
+        computes them (``TestMppMixedFloats``): the float fragments hold each
+        operand exactly, so each product and the float accumulation are a
+        mixed MMA's."""
+        torch.manual_seed(0)
+        for a, b in (
+            (torch.float16, torch.bfloat16),
+            (torch.bfloat16, torch.float16),
+            (torch.float32, torch.float16),
+            (torch.float16, torch.float32),
+            (torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+        ):
+            with self.subTest(a=a, b=b):
+                x = torch.randn(48, 96, device=DEVICE).to(a)
+                y = torch.randn(96, 40, device=DEVICE).to(b)
+                out, msl = _run(mixed_dot, (x, y), fragment_config([16, 16, 32]))
+                self.assertIn("simdgroup_float8x8 _frag_a[2];", msl)
+                ref = x.cpu().double() @ y.cpu().double()
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-5 * ref.abs().max().item(), rtol=0
+                )
+
+    def test_computed_operand(self) -> None:
+        """A half view times a computed float32 ``exp(y)``, converted into the
+        float fragments as it is computed, at float32 precision."""
+        torch.manual_seed(0)
+        x = torch.randn(48, 96, device=DEVICE).half()
+        y = torch.randn(96, 40, device=DEVICE) * 0.5
+        out, _ = _run(mixed_computed_rhs, (x, y), fragment_config([16, 16, 32]))
+        ref = x.cpu().double() @ torch.exp(y.cpu().double())
+        torch.testing.assert_close(
+            out.cpu().double(), ref, atol=1e-5 * ref.abs().max().item(), rtol=0
+        )
+
+    def test_attention_mix(self) -> None:
+        """One head of the 8da4w build's "mix" attention, P rounded to half
+        against v's bfloat tile, at its head dim (128) over 256 keys: within
+        P's half rounding of the exact attention (the largest error, 7e-5 of
+        the largest output on an M4 Max, is P's 2^-11)."""
+        torch.manual_seed(0)
+        q, k, v = (
+            torch.randn(s, 128, device=DEVICE).bfloat16() for s in (64, 256, 256)
+        )
+        out, msl = _run(mixed_pv_attention, (q, k, v), fragment_config([32, 32]))
+        self.assertNotIn("mpp::", msl)
+        qd, kd, vd = (t.cpu().double() for t in (q, k, v))
+        ref = torch.softmax(qd @ kd.T, -1) @ vd
+        torch.testing.assert_close(
+            out.cpu().double(), ref, atol=1e-3 * ref.abs().max().item(), rtol=0
+        )
 
 
 @_requires_mps
@@ -1169,6 +1476,18 @@ class TestFragmentNax(unittest.TestCase):
     def _assert_nax(self, msl: str) -> None:
         self.assertIn("_nax_op.run(_nax_a, _nax_b, _nax_c);", msl)
         self.assertNotIn("simdgroup_multiply_accumulate", msl)
+
+    def test_partner_epilogue(self) -> None:
+        """:meth:`TestFragmentMma.test_partner_epilogue` on the 16x16 atom."""
+        _partner_epilogue(self)
+
+    def test_whole_masks(self) -> None:
+        """:meth:`TestFragmentMma.test_whole_masks` on the 16x16 atom."""
+        _whole_masks(self)
+
+    def test_partner_held_values(self) -> None:
+        """:meth:`TestFragmentMma.test_partner_held_values` on the 16x16 atom."""
+        _partner_held_values(self)
 
     def test_views(self) -> None:
         """Views with tails along M, N and K (M = 45, N = 40, K = 96 in
@@ -1229,6 +1548,225 @@ class TestFragmentNax(unittest.TestCase):
         out, msl = _run(filled, (x, y), fragment_config([32, 32, 64]))
         self._close(out, xd @ yd + 0.5)
         self._assert_nax(msl)
+
+    def test_padded(self) -> None:
+        """Op dims their loops' extents cut below a multiple of 16, padded to
+        the atom's 16 (``fragment_mma.nax_refusal``): 8 and 24 rows of half
+        and bfloat views; a decode step's 4 and 8 rows beside a 4-bit
+        weight dequantized to half at each element (``affine_mm_f16``, MLX's
+        few-row kernel's form, the accumulator transposed) under a K split;
+        and a chain over 24 columns, which keeps the 8x8 atom."""
+        for dtype in (torch.float16, torch.bfloat16):
+            for rows in (8, 24):
+                with self.subTest(dtype=dtype, rows=rows):
+                    x = torch.randn(rows, 96, device=DEVICE, dtype=dtype)
+                    y = torch.randn(96, 40, device=DEVICE, dtype=dtype)
+                    bias = torch.randn(40, device=DEVICE)
+                    out, msl = _run(
+                        views_epilogue, (x, y, bias), fragment_config([32, 32, 64])
+                    )
+                    ref = torch.relu(
+                        x.cpu().double() @ y.cpu().double() + bias.cpu().double()
+                    )
+                    self._close(out, ref)
+                    self._assert_nax(msl)
+        for rows in (4, 8):
+            with self.subTest(rows=rows):
+                args = affine_args(4, 32, rows, 96, 1024, DEVICE)
+                config = fragment_config([16, 32, 128], [1, 1, 32], num_warps=4)
+                out, msl = _run(affine_mm_f16, args, config)
+                self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+                self._assert_nax(msl)
+                self.assertTrue(fragment_transposed(msl))
+        x, y, w = (
+            torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16)
+            for shape in ((32, 32), (32, 24), (32, 32))
+        )
+        out, msl = _run(chained_half, (x, y, w), fragment_config([32, 32]))
+        xd, yd, wd = (t.cpu().double() for t in (x, y, w))
+        self._close(out, wd @ (xd @ yd).to(torch.bfloat16).double(), tol=3e-2)
+        self.assertIn("simdgroup_multiply_accumulate(", msl)
+        self.assertNotIn("matmul2d", msl)
+
+    def test_shared_rhs(self) -> None:
+        """A dequantized weight shared through threadgroup tiles
+        (``metal_fragment_share``): 4-bit codes at group 32, 5- and 6-bit
+        ones, which straddle words, at groups 64 and 128, M tails (100, 77
+        and 300 rows), 2 and 4 SIMD groups splitting the rows, 32- and
+        64-deep K tiles (one and two steps) and a bfloat x, against float64
+        with the weight rounded to x's dtype, and against the same tiles
+        unshared (the group transposed, each SIMD group building its own
+        weight elements), whose K order the 32-deep tiles keep: equal
+        outputs; a K loop loading a tile ahead; and a persistent launch over
+        an odd count of K tiles.  The tiles are written eight elements
+        at a time and read four at a time (vector stores and loads)."""
+        cases = [
+            (4, 32, 100, 256, 512, [64, 64, 32], 4, torch.float16, True),
+            (6, 128, 77, 192, 512, [64, 64, 32], 4, torch.float16, True),
+            (5, 64, 64, 128, 256, [32, 64, 32], 2, torch.float16, False),
+            (6, 128, 300, 256, 1024, [128, 64, 64], 4, torch.float16, False),
+            (4, 32, 96, 128, 512, [64, 64, 32], 4, torch.bfloat16, False),
+        ]
+        for bits, group, rows, n, k, blocks, split, dtype, unshared in cases:
+            with self.subTest(bits=bits, group=group, rows=rows, blocks=blocks):
+                x, *weight = affine_args(bits, group, rows, n, k, DEVICE)
+                args = (x.to(dtype), *weight)
+                config = fragment_config(
+                    blocks, metal_fragment_row_split=split, metal_fragment_share=True
+                )
+                out, msl = _run(affine_mm_f16, args, config)
+                # The output rounds to x's dtype: bfloat keeps 8 bits.
+                tol = 2e-3 if dtype == torch.float16 else 1e-2
+                self._close(out, affine_reference(args, dtype), tol=tol)
+                self._assert_nax(msl)
+                self.assertFalse(fragment_transposed(msl))
+                self.assertIn("_frag_share[", msl)
+                self.assertIn("_sv = ", msl)
+                if unshared:
+                    plain, plain_msl = _run(
+                        affine_mm_f16,
+                        args,
+                        fragment_config(blocks, metal_fragment_row_split=split),
+                    )
+                    self.assertTrue(fragment_transposed(plain_msl))
+                    self.assertTrue(torch.equal(out, plain))
+        # A K loop loading a tile ahead (``SharePipe``): x's loads issue a
+        # tile early, the next K tile's shared tile is built from its
+        # prefetched words during this tile's MMAs, and a SIMD group whose
+        # rows all lie past M skips its MMAs.  M tails (100 and 77 rows: the
+        # last tile's fourth, and second to fourth, SIMD groups past the
+        # end), an N tail
+        # (100 columns), a K tail (480), 4-, 5- and 6-bit codes, one- and
+        # two-step K tiles, and a bfloat x (``MMA_FENCE``'s workarounds):
+        # against float64, and equal to the same shared tiles built at their
+        # own K tile.  x loads early where it is read four elements at a
+        # time: a half x, over whole K tiles.
+        pipelined = [
+            (4, 32, 128, 256, 512, [64, 64, 32], torch.float16),
+            (6, 128, 100, 128, 512, [64, 64, 64], torch.float16),
+            (5, 64, 77, 192, 384, [64, 64, 64], torch.float16),
+            (4, 32, 128, 100, 512, [64, 64, 64], torch.float16),
+            (4, 32, 128, 256, 480, [64, 64, 64], torch.float16),
+            (4, 32, 100, 256, 512, [64, 64, 64], torch.bfloat16),
+            (6, 128, 77, 128, 512, [64, 64, 32], torch.bfloat16),
+        ]
+        for bits, group, rows, n, k, blocks, dtype in pipelined:
+            with self.subTest(stages=2, bits=bits, rows=rows, n=n, k=k, dtype=dtype):
+                x, *weight = affine_args(bits, group, rows, n, k, DEVICE)
+                args = (x.to(dtype), *weight)
+                knobs = {"metal_fragment_row_split": 4, "metal_fragment_share": True}
+                config = fragment_config(blocks, range_num_stages=[2], **knobs)
+                out, msl = _run(affine_mm_f16, args, config)
+                tol = 2e-3 if dtype == torch.float16 else 1e-2
+                self._close(out, affine_reference(args, dtype), tol=tol)
+                vectors = dtype == torch.float16 and k % blocks[2] == 0
+                self.assertEqual("_early_v" in msl, vectors)
+                self.assertIn("(_frag_phase ^ 1) * ", msl)
+                self.assertIn("if (offset_0 + _frag_sg * 16 < ", msl)
+                plain, _ = _run(affine_mm_f16, args, fragment_config(blocks, **knobs))
+                self.assertTrue(torch.equal(out, plain))
+        with self.subTest(two_runs=True):
+            # Two shared runs a K tile, each built at its own K tile.
+            x = torch.randn(128, 256, device=DEVICE, dtype=torch.float16)
+            y, z = (
+                torch.randn(256, 64, device=DEVICE, dtype=torch.float16)
+                for _ in range(2)
+            )
+            config = fragment_config(
+                [64, 64, 32],
+                metal_fragment_row_split=4,
+                metal_fragment_share=True,
+                range_num_stages=[2],
+            )
+            out, _, _ = run_with_msl(two_shared_rhs, (x, y, z), config)
+            out_y, out_z = cast("tuple[torch.Tensor, torch.Tensor]", out)
+            xd = x.cpu().double()
+            self._close(out_y, xd @ (y.cpu().double() * 2), tol=2e-3)
+            self._close(out_z, xd @ (z.cpu().double() * 4), tol=2e-3)
+        with self.subTest(persistent=True):
+            # Threadgroups that run the K loop once per output tile, over 3
+            # K tiles: the runs' phase, not the K tile, alternates the tiles.
+            args = affine_args(4, 32, 1024, 1024, 96, DEVICE)
+            config = fragment_config(
+                [64, 64, 32],
+                metal_fragment_row_split=4,
+                metal_fragment_share=True,
+                pid_type="persistent_blocked",
+                num_sm_multiplier=1,
+            )
+            out, _ = _run(affine_mm_f16, args, config)
+            self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+
+    def test_code_windows(self) -> None:
+        """3-, 5- and 6-bit codes, which straddle words, on the 16x16 atom:
+        in lane order (``fragment_mma._lane_order``) a lane's run of codes
+        read from an array window (``bit_windows``) at 8 and 16 rows under
+        a K split, at K tiles of 128 and 64, and from a weight view one
+        16-bit word into its buffer;
+        natural order where no array window applies, over a K tail and
+        from 16-bit words a row holds one more of (the next word
+        unclamped); and natural order's windows of a step: the elements'
+        own reads' outputs exactly, and float64's with the weight rounded
+        to half."""
+        cases = [
+            (5, 128, 8, 1024, [16, 32, 128], True),
+            (5, 128, 16, 1024, [16, 32, 128], True),
+            (6, 64, 8, 1024, [16, 32, 128], True),
+            (6, 128, 16, 1024, [16, 16, 64], True),
+            (3, 64, 8, 1024, [16, 32, 128], True),
+            (6, 64, 16, 1088, [16, 32, 128], False),
+        ]
+        for bits, group, rows, k, block, windowed in cases:
+            with self.subTest(bits=bits, group=group, rows=rows, k=k, block=block):
+                args = affine_args(bits, group, rows, 96, k, DEVICE)
+                config = fragment_config(block, [1, 1, 32], num_warps=4)
+                self._lane_run(args, config, windowed)
+        config = fragment_config([16, 32, 128], [1, 1, 32], num_warps=4)
+        with self.subTest(padded=True):
+            args = affine_args(5, 64, 8, 96, 1024, DEVICE, padded=True)
+            self._lane_run(args, config, False)
+        with self.subTest(misaligned=True):
+            # The weight a view one 16-bit word into its buffer, whose 32-bit
+            # words the array window reads as their 16-bit halves.
+            x, w, scales, biases = affine_args(5, 128, 8, 96, 1024, DEVICE)
+            backing = torch.empty(w.numel() + 1, dtype=w.dtype, device=DEVICE)
+            moved = backing[1:].view_as(w)
+            moved.copy_(w)
+            self._lane_run((x, moved, scales, biases), config, True)
+        with self.subTest(natural=True):
+            # Natural order's windows of a step (lane order off).
+            args = affine_args(5, 128, 8, 96, 1024, DEVICE)
+            with mock.patch.object(fragment_mma, "_lane_order", return_value=False):
+                out, _, msl = run_with_msl(
+                    affine_mm_f16, args, config, module_key="natural"
+                )
+                with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
+                    plain, _, _ = run_with_msl(
+                        affine_mm_f16, args, config, module_key="natural plain"
+                    )
+            self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
+            self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+            self.assertIn("const uint _mbw0 = (", msl)
+
+    def _lane_run(
+        self, args: tuple[torch.Tensor, ...], config: helion.Config, windowed: bool
+    ) -> None:
+        out, msl = _run(affine_mm_f16, args, config)
+        with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
+            plain, _, plain_msl = run_with_msl(
+                affine_mm_f16, args, config, module_key=f"plain {config!r}"
+            )
+        # The elements' own reads give the same output, bit for bit.
+        self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
+        self.assertNotIn("_mbw", plain_msl)
+        self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+        self._assert_nax(msl)
+        # Lane order where a lane's run takes an array window, else natural.
+        lanes = "8 * _fs + 4 * ((_fi >> 3) & 1) + (_fi & 3)" in msl
+        self.assertEqual(lanes, windowed)
+        self.assertEqual(
+            "const uint _mbw0_0 = (uint(_mbw0_r[_mbw0_w + 0])" in msl, windowed
+        )
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat:
@@ -1295,6 +1833,50 @@ class TestFragmentNax(unittest.TestCase):
                 self._close(cast("torch.Tensor", out), ref, tol=2e-2)
                 self._close(cast("torch.Tensor", lse), ref_lse, tol=2e-2)
                 self._assert_nax(msl)
+
+    def test_two_ranges(self) -> None:
+        """Attention over two key ranges in turn (``two_range_attention``)
+        on the 16x16 atom, as on the 8x8 one."""
+        _two_ranges(self, _TWO_RANGE_KNOBS)
+
+    def test_grouped_scales(self) -> None:
+        """:func:`_grouped_scales` on the 16x16 atom: in runs of bfloat
+        fragments over a computed operand, every copy into an op's
+        cooperative tensors at a constant index and an MMA fence before each
+        B fragment's ops; in half ones, the copies in loops and no fence."""
+        for dtype, msl in _grouped_scales(self, _GROUPED):
+            self._assert_nax(msl)
+            bf16 = dtype == torch.bfloat16
+            self.assertEqual("for (short _e" in msl, not bf16)
+            self.assertEqual("_nax_b[15] = " in msl, bf16)
+            self.assertEqual("simdgroup_barrier(mem_flags::mem_none);" in msl, bf16)
+
+    @pytest.mark.slow
+    def test_grouped_scales_pairs(self) -> None:
+        """:func:`_grouped_scales` over ``_GROUPED_PAIRS`` on the 16x16
+        atom."""
+        _grouped_scales(self, _GROUPED_PAIRS)
+
+    def test_matmul2d_copy_repro(self) -> None:
+        """The standalone MSL of ``matmul2d_copy_repro`` with the copies at
+        constant indices, as the 16x16 atom's runs make them, against
+        float64 (the copies in loops are wrong there; see its docstring)."""
+        lib = torch.mps.compile_shader(matmul2d_copy_repro("constant"))  # type: ignore[attr-defined]
+        p = torch.rand(16, 64).to(torch.bfloat16)
+        codes = torch.randint(0, 16, (64, 128), dtype=torch.uint8)
+        scales = (torch.rand(64, 4) * 0.2 + 0.05).half()
+        didx = torch.arange(128, dtype=torch.int32)
+        v = codes.double() * scales.double().repeat_interleave(32, 1)
+        ref = p.double() @ v.to(torch.bfloat16).double()
+        out = torch.zeros(16, 128, device=DEVICE)
+        lib.pv_repro(
+            *(t.to(DEVICE) for t in (p, codes, scales, didx)),
+            out,
+            64,
+            threads=32,
+            group_size=32,
+        )
+        self._close(out, ref, tol=1e-4)
 
     def test_causal_attention(self) -> None:
         """``examples/attention.py``'s causal_attention (bfloat), whose mask

@@ -63,6 +63,7 @@ def mock_kernel(settings: Settings, **attrs: object) -> SimpleNamespace:
             collapses_generated_source_aliases=lambda config_spec: False,
             generated_source_hash=lambda compiled_fn: None,
             get_do_bench=lambda: None,
+            get_interleaved_bench=lambda: None,
             default_final_selection_regime=lambda: None,
             default_defends_final_selection=lambda: False,
             classify_autotune_exception=lambda error: None,

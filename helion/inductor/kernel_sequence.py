@@ -34,12 +34,26 @@ replays its prelude before each timed call, so a longer one would make the
 searches of a long graph's last kernels slower without changing the state
 they find much. A search behind a prelude caches its winner under the
 prelude's fingerprint (``local_cache._search_policy_hash``).
+
+A kernel timed behind the call before searches in the cycle regime
+(``autotune_prelude_regime="cycle"``): back-to-back cycles of that call and
+the candidate over rotating copies of their arguments, without a flush
+before every timed call. A flushed call starts its successor after a
+flush, so its reading cannot count what the candidate does to the call
+after it in the graph: the L2 lines it leaves, and the early launch of that
+call when the candidate releases its dependents. In a cycle the next run of
+the call before stands in for that call (the call after it in a graph of
+two kernels, and the next run of the graph's first kernel). The kernel's
+setting stays as it is where the user chose: ``HELION_AUTOTUNE_PRELUDE_REGIME``
+set, or ``HELION_BENCHMARK_CUDAGRAPH`` off (the cycle timer captures CUDA
+graphs).
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -50,7 +64,9 @@ from ..autotuner.benchmark_prelude import PreludeUnsupported
 from ..autotuner.benchmark_prelude import followed_in_sequence
 from ..autotuner.benchmark_prelude import timed_behind
 from ..autotuner.benchmark_provider import benchmark_prelude_unsupported
+from ..autotuner.benchmarking import _BENCHMARK_CUDAGRAPH_ENV
 from ..runtime.ref_mode import is_ref_mode_enabled
+from ..runtime.settings import _env_get_bool
 from ..runtime.settings import runs_default_search
 
 if TYPE_CHECKING:
@@ -62,6 +78,17 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _times_in_cycles() -> bool:
+    """Whether a kernel timed behind the call before searches in the cycle
+    regime: unless the user chose its regime (``HELION_AUTOTUNE_PRELUDE_REGIME``
+    set; empty is unset, as for ``Settings``) or opted out of timing CUDA
+    graphs (``HELION_BENCHMARK_CUDAGRAPH`` off), which the cycle timer
+    captures."""
+    if os.environ.get("HELION_AUTOTUNE_PRELUDE_REGIME", "").strip():
+        return False
+    return _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, True)
+
+
 def times_short_kernels(bound: BoundKernel[Any]) -> bool:
     """Whether ``bound``'s backend has its searches read a short kernel's
     candidates from the CUDA activity trace
@@ -70,7 +97,10 @@ def times_short_kernels(bound: BoundKernel[Any]) -> bool:
     kernel behind a prelude in the event clock's steps of about 2 us, the
     host launch included: better-benchmark's harness read a 6 us max pool at
     18 to 19 us that way, uncorrelated with how it runs, and tunes such a
-    backend's kernels alone (``default_regime``). This asks the backend, not
+    backend's kernels alone (``default_regime``). (The cycle regime, which
+    such a kernel would now search in, times batches of CUDA graph replays
+    instead; the gate stays because no Triton chain was measured in it.)
+    This asks the backend, not
     the search: on CuTe, a search that reads no initial population (the
     LLM-guided one) keeps the event timer and is still timed behind a
     prelude."""
@@ -141,9 +171,12 @@ class GraphKernels:
         ):
             sequence = KernelSequence()
             sequence.record(*last[1:])
-            # helion.inductor's kernels return None, so no call before has an
-            # output a later argument could stand for; should one, a call it
-            # cannot replay leaves this kernel tuned alone.
+            # Kernels recorded by note_call() (which can be a prelude) return
+            # None: the kernel partials_sum_source() renders
+            # (helion_partials_sum_N) returns its output, but its wrapper call
+            # is never recorded by note_call() or held as self.last. So no
+            # prelude call has an output a later argument could stand for;
+            # should one, a call it cannot replay leaves this kernel tuned alone.
             with contextlib.suppress(PreludeUnsupported):
                 prelude = sequence.prelude(call_args)
         # The prelude holds what it needs of the call before.
@@ -221,6 +254,10 @@ def in_sequence(
     """``kernel``, defined as ``name`` in the generated module whose globals
     are ``module_globals``, wrapped for its first call, which is timed behind
     the first call of kernel ``after`` or, None, alone (module docstring)."""
+    if after is not None and _times_in_cycles():
+        # (before any binding: the setting enters the search's key, which the
+        # tuner process recomputes from the settings this one sends it)
+        kernel.settings.autotune_prelude_regime = "cycle"
     graph = module_globals.setdefault("_helion_graph_kernels", GraphKernels())
     assert isinstance(graph, GraphKernels)
     return SequencedKernel(kernel, graph, module_globals, name, after)

@@ -242,6 +242,29 @@ def test_batched_head_merge_stores_through_the_l_mode():
     assert "0.125" in source
 
 
+def test_the_proof_records_how_far_the_store_reaches():
+    """``reach`` is one more than the largest index that the store writes
+    along each dimension of its destination: the destination's sizes where
+    the store fills it, and fewer where it does not (one batch of the head
+    split stored to the first of two, a head merge of two batches stored to
+    the first two of three). The layouts of such a pair are the same."""
+    assert _layout(head_split_mm, head_split_args(2, 4)).reach == (2, 4, SEQ, HEAD)
+    a, b, one_batch = head_split_args(1, 4)
+    two_batches = torch.empty((2, 4, SEQ, HEAD), dtype=torch.bfloat16)
+    filled = _layout(head_split_mm, (a, b, one_batch))
+    first_of_two = _layout(head_split_mm, (a, b, two_batches))
+    assert filled == first_of_two
+    assert filled == RadixStoreLayout(
+        rows=((SEQ, HEAD),), cols=((HEAD, 1), (4, SEQ * HEAD))
+    )
+    assert filled.reach == first_of_two.reach == (1, 4, SEQ, HEAD)
+    a, b, merged = head_merge_args()
+    assert merged.shape == (2, 256, 256)
+    assert _layout(head_merge_bmm, (a, b, merged)).reach == (2, 256, 256)
+    three_batches = torch.empty((3, 256, 256), dtype=torch.bfloat16)
+    assert _layout(head_merge_bmm, (a, b, three_batches)).reach == (2, 256, 256)
+
+
 def test_transposed_head_merge_stages_a_column_major_tile():
     """``out[z // 4, x, (z % 4) * 64 + y]`` puts each 64-row head's rows on
     the contiguous axis: the column-major D tile, through 64-row tiles and

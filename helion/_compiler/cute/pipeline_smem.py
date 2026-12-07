@@ -18,6 +18,7 @@ import torch
 
 from .tcgen05_constants import TCGEN05_AUX_LOAD_MODES_STAGED
 from .tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
+from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 from .tcgen05_constants import tcgen05_aux_ring_smem_bytes_per_cta
@@ -120,6 +121,10 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     read, which the register mechanisms still prefetch and hoist).
     ``epilogue_transcendental_ops`` counts the distinct transcendental unary
     ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``).
+    ``exchange_bytes`` are the row-reduction sinks' hand-off between the
+    warps that share a row (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per
+    sink), which only the bm=128 CTA pair allocates (``"warp_pair"``
+    ownership in ``tcgen05.row_reduction_epilogue``).
     """
 
     input_dtype_bytes: int
@@ -131,6 +136,7 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     exact_aux_itemsizes: tuple[int, ...] = ()
     ring_aux_itemsizes: tuple[int, ...] = ()
     epilogue_transcendental_ops: int = 0
+    exchange_bytes: int = 0
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -161,14 +167,50 @@ def pipeline_region_graphs(
     return tuple(info for info in device_ir.graphs if info.graph_id in owners[0])
 
 
-def has_other_store(graphs: Sequence[GraphInfo], store: torch.fx.Node) -> bool:
-    """Whether any graph stores to memory other than through ``store``."""
-    from ...language import memory_ops
+def row_reduction_exchange_bytes(
+    graphs: Sequence[GraphInfo], matmul: torch.fx.Node
+) -> int:
+    """The shared memory ``matmul``'s row-reduction sinks hand rows off
+    through on the bm=128 CTA pair (``Tcgen05PipelineSmemFacts``)."""
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
+    return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(
+        tcgen05_row_reduction_sinks(graphs, matmul)
+    )
+
+
+def row_reduction_partials_take(
+    partials: tuple[int | None, ...], n: int, width: int
+) -> bool:
+    """Whether every sink's partial buffer
+    (``tcgen05.row_reduction.row_reduction_sink_partials``) holds one column
+    per N tile when the N tile runs ``width`` columns wide over ``n``. A sink
+    stores each row's partial at its N tile's index
+    (``part[tile_m, tile_n.id]``), and an aligned-N tile (``tcgen05_tile_n``)
+    runs a physical width narrower than the N block the config names: a
+    buffer sized from that block (four columns of 256 at N = 1024) would take
+    six 192-wide tiles' partials, the last two past its columns. A buffer the
+    kernel allocates from its block sizes takes any width; a fixed count
+    must equal the tile count."""
+    tiles = -(-n // width)
+    return all(columns is None or columns == tiles for columns in partials)
+
+
+def has_other_store(
+    graphs: Sequence[GraphInfo], store: torch.fx.Node, matmul: torch.fx.Node
+) -> bool:
+    """Whether any graph stores to memory other than through ``store`` or the
+    row-reduction sinks of ``matmul`` (``tcgen05.row_reduction``), which own
+    no C ring; their hand-off is the facts' ``exchange_bytes``."""
+    from ...language import memory_ops
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+
+    sinks = {sink.store for sink in tcgen05_row_reduction_sinks(graphs, matmul)}
     return any(
         other.op == "call_function"
         and other.target is memory_ops.store
         and other is not store
+        and other not in sinks
         for graph in graphs
         for other in graph.graph.nodes
     )
@@ -197,6 +239,7 @@ def analyze_pipeline_smem_facts(
     from .cute_epilogue import tcgen05_rowvec_aux_row
     from .cute_mma import _tcgen05_tma_matrix_major
     from .radix_store import proven_radix_store_layout
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
     operands = candidate.operands
     rank = 3 if operands.has_leading_passthrough else 2
@@ -215,7 +258,25 @@ def analyze_pipeline_smem_facts(
     ):
         return None
     stores = analyze_tcgen05_matmul_store_chains(graphs, node)
-    if stores is None or len(stores) != 1:
+    if stores is None:
+        # Row-reduction sinks alone store no tile; price the FP32 store ring
+        # of one anyway (``tcgen05.row_reduction``).
+        sinks = tcgen05_row_reduction_sinks(graphs, node)
+        if (
+            sinks
+            and not any(sink.chain.auxiliary_tensor_loads for sink in sinks)
+            and not has_other_store(graphs, sinks[0].store, node)
+            and not operands.has_leading_passthrough
+            and operands.lhs.source_fake.dtype != torch.float8_e4m3fn
+        ):
+            return Tcgen05PipelineSmemFacts(
+                operands.lhs.source_fake.dtype.itemsize,
+                4,
+                capacity_bytes,
+                exchange_bytes=row_reduction_exchange_bytes(graphs, node),
+            )
+        return None
+    if len(stores) != 1:
         return None
     store, chain = stores[0]
     rows: list[Tcgen05RowvecAuxRow] = []
@@ -275,7 +336,7 @@ def analyze_pipeline_smem_facts(
                 return None
     # A second output can introduce another store ring, even when it does not
     # consume this MMA. Do not borrow its memory for the AB pipeline.
-    if has_other_store(graphs, store):
+    if has_other_store(graphs, store, node):
         return None
     output_node = store.args[0]
     if not isinstance(output_node, torch.fx.Node):
@@ -322,7 +383,73 @@ def analyze_pipeline_smem_facts(
         exact_aux_itemsizes=tuple(exact_aux_itemsizes),
         ring_aux_itemsizes=tuple(ring_aux_itemsizes),
         epilogue_transcendental_ops=chain.transcendental_op_count,
+        exchange_bytes=row_reduction_exchange_bytes(graphs, node),
     )
+
+
+def tcgen05_priced_epilogue_tile(
+    *, bm: int, bn: int, output_dtype_bytes: int, output_column_major: bool
+) -> tuple[int, int]:
+    """The epilogue subtile ``pipeline_smem_bytes`` prices a staged aux ring
+    stage at: CuTe's with-source tile of the paired pipeline (the 128-row
+    instruction's 64-row, N-permuted per-CTA tile, else the 256-row pair's
+    128 rows), in the destination's own row- or column-major layout. The
+    epilogue-issued ring (``cute_mma``) splits each priced stage into the
+    plan's narrower subtile (``tcgen05_epi_tma_ring_split``)."""
+    from cutlass.utils.blackwell_helpers import compute_epilogue_tile_size
+
+    two_cta_m128 = bm == 128
+    output_width = output_dtype_bytes * 8
+    epi_m, epi_n = compute_epilogue_tile_size(
+        bm // 2 if two_cta_m128 else min(bm, 256),
+        bn,
+        two_cta_m128,
+        output_width,
+        None if two_cta_m128 else output_width,
+        d_is_m_major=output_column_major,
+        c_is_m_major=output_column_major,
+    )
+    return epi_m, epi_n
+
+
+def tcgen05_epi_tma_ring_split(
+    priced_tile: tuple[int, int], plan_tile: tuple[int, int] | None
+) -> int:
+    """Stages of the plan's epilogue subtile per priced aux ring stage.
+
+    ``pipeline_smem_bytes`` prices a staged ring of ``tcgen05_aux_stages``
+    stages at the with-source tile (``tcgen05_priced_epilogue_tile``). A plan
+    that takes a narrower explicit subtile of the same rows (the
+    ``(128, 32)`` subtile of a 16-bit epilogue with two or more auxiliary
+    operands, ``cute_mma``'s ``tcgen05_multi_aux_subtile``) keeps those bytes
+    in flight by splitting each priced stage into ``priced_n // plan_n``
+    stages of its own subtile: bf16 16384x768x768 + bias + residual on the
+    256x256 pair, two priced (128, 64) stages, a four-stage (128, 32) ring::
+
+        tcgen05_aux_smem_layout_0 = (
+            cutlass.utils.blackwell_helpers.make_smem_layout_epi(
+                cutlass.BFloat16,
+                cutlass.utils.layout.LayoutEnum.ROW_MAJOR,
+                tcgen05_epi_tile,
+                4,
+            )
+        )
+
+    Its two-stage ring holds half the bytes, and each of the tile's eight
+    subtiles then waits for its own refill (22.80 against 22.19 us burst on
+    a GB300). The split adds one full/empty barrier pair (16 B) per extra
+    stage beyond the priced ones; the same plan's C ring, priced at the
+    with-source tile too, is at least one narrow subtile per C stage
+    (8 KiB at bf16) larger than what it allocates, which covers them. One
+    where the plan keeps the priced tile, or a tile of other rows.
+    """
+    if plan_tile is None:
+        return 1
+    priced_m, priced_n = priced_tile
+    plan_m, plan_n = plan_tile
+    if plan_m != priced_m or plan_n >= priced_n or priced_n % plan_n:
+        return 1
+    return priced_n // plan_n
 
 
 def pipeline_smem_bytes(
@@ -373,8 +500,6 @@ def pipeline_smem_bytes(
 
         tcgen05_msub_smem_a = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(sA_layout.outer), alignment=128)
     """
-    from cutlass.utils.blackwell_helpers import compute_epilogue_tile_size
-
     # Non-power-of-two N widths are the aligned-N family's physical tiles.
     assert bn in (64, 128, 256) or (bn % 16 == 0 and 64 < bn < 256)
     assert bm in (128, 256, 512) and bk in (64, 128, 256)
@@ -383,15 +508,11 @@ def pipeline_smem_bytes(
     assert ab_stages > 0 and c_stages in (2, 4) and acc_stages in (1, 2)
     assert epi_warp_groups >= 1
     two_cta_m128 = bm == 128
-    output_width = facts.output_dtype_bytes * 8
-    epi_m, epi_n = compute_epilogue_tile_size(
-        bm // 2 if two_cta_m128 else min(bm, 256),
-        bn,
-        two_cta_m128,
-        output_width,
-        None if two_cta_m128 else output_width,
-        d_is_m_major=facts.output_column_major,
-        c_is_m_major=facts.output_column_major,
+    epi_m, epi_n = tcgen05_priced_epilogue_tile(
+        bm=bm,
+        bn=bn,
+        output_dtype_bytes=facts.output_dtype_bytes,
+        output_column_major=facts.output_column_major,
     )
     c_tile_m, c_tile_n = epi_m, epi_n
     if epi_subtile_n is not None and not two_cta_m128:
@@ -432,6 +553,8 @@ def pipeline_smem_bytes(
         if aux_load_mode in TCGEN05_AUX_LOAD_MODES_STAGED
         else 0
     )
+    # the bm=128 pair's row-reduction hand-off (``exchange_bytes``)
+    exchange_bytes = facts.exchange_bytes if bm == 128 else 0
     if plain_layout:
         # bf16 256x224x64 pair, seven AB stages, two (128, 32) C stages:
         # 16 384 (C ring) + 128 (AB barriers) + 215 040 (AB ring) + 44
@@ -440,6 +563,7 @@ def pipeline_smem_bytes(
         return (
             ab_bytes
             + c_bytes
+            + exchange_bytes
             + tcgen05_fixed_smem_overhead_bytes(
                 ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=2
             )
@@ -449,6 +573,7 @@ def pipeline_smem_bytes(
         + c_bytes
         + row_bytes
         + aux_ring_bytes
+        + exchange_bytes
         + tcgen05_bookkeeping_smem_bytes(ab_stages=ab_stages, acc_stages=acc_stages)
     )
 
@@ -511,8 +636,17 @@ def one_cta_pipeline_smem_bytes(
     (``tcgen05_epi_subtile_n``), as the paired model does.  This function
     does not change any legacy one- or two-CTA allocation model.
     """
+    # Non-power-of-two N widths are the single-CTA aligned-N family's
+    # physical tiles (``dense_aligned_n.one_cta_aligned_n_plan``).
     assert one_cta_pipeline_tile_modeled(
         bm=bm, bn=bn, bk=bk, c_stages=c_stages, acc_stages=acc_stages
+    ) or (
+        bm in (64, 128)
+        and bn % 16 == 0
+        and 64 < bn < 256
+        and bk in (64, 128)
+        and c_stages in (2, 4)
+        and acc_stages in (1, 2)
     )
     assert facts.input_dtype_bytes in (1, 2) and facts.output_dtype_bytes in (2, 4)
     assert ab_stages > 0 and epi_warp_groups >= 1

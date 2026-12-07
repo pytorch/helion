@@ -69,8 +69,10 @@ from .device.ptx import lds_s32  # noqa: F401
 from .device.ptx import lds_v2_f32  # noqa: F401
 from .device.ptx import lds_v4_b32  # noqa: F401
 from .device.ptx import lds_v4_f32  # noqa: F401
+from .device.ptx import mma_s8  # noqa: F401
 from .device.ptx import mma_tf32  # noqa: F401
 from .device.ptx import movmatrix_trans  # noqa: F401
+from .device.ptx import pack_s8x4  # noqa: F401
 from .device.ptx import round_bf16_f32  # noqa: F401
 from .device.ptx import shfl_down_add_f32  # noqa: F401
 from .device.ptx import shfl_up_add_f32  # noqa: F401
@@ -80,12 +82,14 @@ from .device.ptx import stg_f16  # noqa: F401
 from .device.ptx import stg_f32  # noqa: F401
 from .device.ptx import stg_v2_f32  # noqa: F401
 from .device.ptx import stg_v4_b32  # noqa: F401
+from .device.ptx import sts_b16  # noqa: F401
 from .device.ptx import sts_b32  # noqa: F401
 from .device.ptx import sts_f32  # noqa: F401
 from .device.ptx import sts_v2_b32  # noqa: F401
 from .device.ptx import sts_v2_f32  # noqa: F401
 from .device.ptx import sts_v4_b32  # noqa: F401
 from .device.ptx import sts_v4_f32  # noqa: F401
+from .device.ptx import tf32_split  # noqa: F401
 from .device.ptx import unpack_f16x2  # noqa: F401
 from .device.ptx import words
 
@@ -159,3 +163,28 @@ def ldg_v4_b32(
         **ASM_KW,
     )
     return words(result, 4, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def alloc_smem(
+    element_type: type,
+    size_in_elems: int,
+    alignment: int | None = None,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> object:
+    """``cute.arch.alloc_smem`` out of the kernel's dynamic shared memory:
+    the launch reserves it (the DSL sizes it from the kernel's allocations
+    and opts every kernel in to the per-block maximum), so it may exceed the
+    48 KB static array a CUDA 13.2 driver's PTX JIT admits (``uses too much
+    shared data (..., 0xc000 max)``; newer drivers take the larger static
+    array as well)."""
+    import cutlass.cute as cute
+    import cutlass.utils
+
+    width = element_type.width // 8  # pyrefly: ignore[missing-attribute]
+    pointer = cutlass.utils.SmemAllocator().allocate(
+        size_in_elems * width, alignment or width, loc=loc, ip=ip
+    )
+    return cute.recast_ptr(pointer, dtype=element_type, loc=loc, ip=ip)

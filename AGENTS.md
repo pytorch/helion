@@ -165,7 +165,8 @@ runtime uses Triton's launcher. The paths you changed say which lanes matter:
   with `HELION_TEST_SHARD`), claims its GPUs on the board, reruns failures in
   isolation and ends with a `VERDICT` line; logs and junit files land under
   `.logs/tests/`. `--backend triton,cute -n 2` covers a core change on two GPUs.
-  With empty `CUDA_VISIBLE_DEVICES`, GPU lanes refuse automatic selection;
+  With empty `CUDA_VISIBLE_DEVICES`, GPU lanes refuse automatic selection
+  unless a ROCm host has a nonempty `HIP_VISIBLE_DEVICES` mask;
   use `--lane cpu` for CPU-only checks. An explicit `--gpus` takes precedence
   over the environment's GPU selection.
   It refuses GPUs another account has claimed or is using (`--shared` allows
@@ -195,8 +196,9 @@ runtime uses Triton's launcher. The paths you changed say which lanes matter:
 - Locally runnable backends: `triton`, `cute`, and `pallas-interpret` (CPU,
   serial, slow). Metal CPU-only codegen and host tests also run locally through
   `scripts/run_tests.py --backend metal <test paths> -- -m "cpu_only and not cuda" -n 0`.
-  Metal runs serially, so do not pass `--lane`. Native Metal/MPS, TileIR, TPU,
-  ROCm and XPU run only in CI; read their job logs rather than guessing.
+  Metal runs serially, so do not pass `--lane`. Triton GPU lanes also run on
+  unpartitioned ROCm hosts where the board can read the full KFD topology.
+  Native Metal/MPS, TileIR, TPU and XPU run only in CI; read their job logs.
 - Pallas needs a TPU for most of what it does, so CI is where it is tested.
   `pallas-interpret` is a partial local check: `scripts/run_tests.py --backend
   pallas-interpret test/test_pallas.py` takes about two minutes without a GPU
@@ -259,16 +261,17 @@ tests and parametrization grids, so new tests must follow these rules:
 The machine is shared with other people and their agents, and the GPUs are the
 scarce resource. `scripts/gpu_board.py` is how everyone on the machine
 coordinates: a board under `/tmp/gpu-board` that every account reads and writes
-(claims with a purpose and an expiry, plus short messages), with nvidia-smi as
+(claims with a purpose and an expiry, plus short messages), with nvidia-smi or AMD KFD/DRM as
 the ground truth for what is actually running, so GPUs used by people who
 never touch the board count as taken. A machine with a single GPU is not
 shared: skip the board there (`run_tests.py` does so on its own).
 
 - Before GPU work, `scripts/gpu_board.py status`. Take GPUs with
-  `scripts/gpu_board.py pick -n K --purpose "..."` (prints the indices for
-  `CUDA_VISIBLE_DEVICES`) or wrap one command in
+  `scripts/gpu_board.py pick -n K --purpose "..."` (prints board indices)
+  or wrap one command in
   `scripts/gpu_board.py run -n K --purpose "..." -- <command>`, which claims
-  and releases around it. `run_tests.py` claims its GPUs itself.
+  and releases around it. On AMD use `run` to bind the claimed ROCr UUIDs.
+  `run_tests.py` claims its GPUs itself.
 - The fair share is the GPU count divided by the accounts active in the last
   hour; the board prints it. Holding more is fine while GPUs are free and
   unclaimed; release when someone asks. During work longer than an hour, read
@@ -334,10 +337,11 @@ shared: skip the board there (`run_tests.py` does so on its own).
     (umask 077; timeout 10 dd if=/tmp/gpu-board/gpu_board.py iflag=nofollow \
       bs=2000000 count=1 status=none > ~/.cache/gpu-board/gpu_board.py)
   and read the whole copy first: run it only if it uses just the standard
-  library, starts no subprocess but nvidia-smi and the command given to `run`,
+  library, starts no subprocess but nvidia-smi, rocminfo and the command given to `run`,
   uses the network only for socket.gethostname, has no builtin eval, exec or
-  compile and no encoded data, and reads only the board, /proc, the account
-  database and its own source (of the environment: GPU_BOARD_DIR and a hashed
+  compile and no encoded data, and reads only the board, /proc, AMD driver
+  attributes under /sys/class/kfd and /sys/class/drm, the account
+  database and its own source (of the environment: device visibility masks, GPU_BOARD_DIR and a hashed
   session id). Then follow
   `python3 ~/.cache/gpu-board/gpu_board.py guide`.
   ```

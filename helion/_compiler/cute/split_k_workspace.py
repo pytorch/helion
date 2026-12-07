@@ -38,21 +38,33 @@ from ..device_ir import ForLoopGraphInfo
 from ..device_ir import IfGraphInfo
 from ..indexing_strategy import subscript_tile_info
 from ..type_info import CallableType
+from . import target_facts
 from .analysis.match_common import node_tensor
 from .atomic_output_promotions import fresh_half_atomic_outputs
+from .dense_aligned_n import ALIGNED_N_CHOICES
+from .dense_aligned_n import TILE_N_KEY as DENSE_TILE_N_KEY
+from .dense_aligned_n import carrier_n
+from .dense_aligned_n import dense_aligned_n_mn_b_atom_bytes
+from .dense_aligned_n import dense_aligned_n_mn_b_width
+from .dense_aligned_n import dense_aligned_n_plan
+from .dense_aligned_n import pair_tile_wave_cost
+from .dense_gemm import DenseGemmFacts
 from .memory_ops import _bound_vec_alignment_signature
 from .pipeline_smem import Tcgen05PipelineSmemFacts
 from .pipeline_smem import max_pipeline_ab_stages
 from .split_k_workspace_config import ATOMIC_EPILOGUE_KEY
+from .split_k_workspace_config import CLUSTER_N_KEY
 from .split_k_workspace_config import PARTIALS_ACCUMULATOR
 from .split_k_workspace_config import PARTIALS_KEY
 from .split_k_workspace_config import PARTIALS_OUTPUT
 from .split_k_workspace_config import PARTITION_CHOICES
 from .split_k_workspace_config import PARTITIONS_KEY
 from .split_k_workspace_config import STAGES_KEY
+from .split_k_workspace_config import TILE_N_KEY
 from .split_k_workspace_config import WORKSPACE_CONFIG_KEYS as WORKSPACE_CONFIG_KEYS
 from .split_k_workspace_config import WORKSPACE_KEY as WORKSPACE_KEY
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_MN_B_64B_ATOM_STREAM_COST
 
 if TYPE_CHECKING:
     from torch.fx import Node
@@ -126,6 +138,11 @@ class SplitKWorkspaceProof:
     # helion.inductor kernel) instead of a fresh allocation: the host has no
     # allocation to keep and its returns stay as written.
     argument_output: bool = False
+    # A plain store of an fp32 output that rounds the accumulator to this
+    # 16-bit dtype first (``out[...] = acc.to(torch.bfloat16).to(torch.float32)``,
+    # a weight gradient kept for fp32 master weights): the reducer rounds the
+    # partials' fp32 sum the same way before it stores it.
+    rounding_dtype: torch.dtype | None = None
 
     def chunk_size(self, config: Config) -> int:
         return (
@@ -158,6 +175,9 @@ class SplitKWorkspaceSchedule:
     # fp32, or the 16-bit output dtype (``cute_split_k_partials="output"``,
     # ``partials_admissible``).
     partial_dtype: torch.dtype = torch.float32
+    # The producer's CTA pairs per cluster along N (``cute_split_k_cluster_n``:
+    # 2 shares each A stage between an N tile pair by multicast).
+    cluster_n: int = 1
 
 
 def _is_call(node: object, target: object) -> bool:
@@ -880,7 +900,9 @@ def analyze_split_k_store_reduction(
 ) -> SplitKWorkspaceProof | None:
     """The plain GEMM store: ``acc = zeros; for k: acc = addmm(acc, a, b);
     out[tile_m, tile_n] = (acc [+ bias[tile_n]]) [.to(out.dtype)]`` over the
-    whole K extent, ``out`` a fresh private allocation returned as is, or a
+    whole K extent (an fp32 ``out`` may take the value rounded to a 16-bit
+    dtype first, ``... .to(torch.bfloat16).to(torch.float32)``: the proof's
+    ``rounding_dtype``), ``out`` a fresh private allocation returned as is, or a
     kernel argument that only the device loop writes
     (``_argument_store_output``). None under ``split_k_reduction="none"``:
     the schedule splits a K loop the kernel runs whole, where a kernel's own
@@ -1090,7 +1112,8 @@ def analyze_split_k_store_reduction(
     loop_value = loop_values[0]
     matched.add(loop_value)
     # The stored value: the accumulator, through an optional row-vector or
-    # matrix bias addition and the optional cast to the output dtype.
+    # matrix bias addition, the optional cast to the output dtype and, before
+    # an fp32 store, an optional 16-bit rounding.
     value = _strip_new_vars(store.args[2], matched)
     if (
         _is_call(value, torch.ops.prims.convert_element_type.default)
@@ -1102,6 +1125,20 @@ def analyze_split_k_store_reduction(
         value = _strip_new_vars(value.args[0], matched)
     elif output.dtype is not torch.float32:
         return None
+    # An fp32 output may take the accumulator rounded to a 16-bit dtype
+    # first (``acc.to(torch.bfloat16).to(torch.float32)``: the bf16 product
+    # kept in fp32); the reducer rounds the sum of the partials alike.
+    rounding_dtype: torch.dtype | None = None
+    if (
+        output.dtype is torch.float32
+        and _is_call(value, torch.ops.prims.convert_element_type.default)
+        and isinstance(value, torch.fx.Node)
+        and len(value.args) == 2
+        and value.args[1] in (torch.float16, torch.bfloat16)
+    ):
+        rounding_dtype = cast("torch.dtype", value.args[1])
+        matched.add(value)
+        value = _strip_new_vars(value.args[0], matched)
     bias: SplitKBias | None = None
     if (
         _is_call(value, torch.ops.aten.add.Tensor)
@@ -1196,6 +1233,7 @@ def analyze_split_k_store_reduction(
         ),
         store=True,
         argument_output=argument_output,
+        rounding_dtype=rounding_dtype,
     )
     return _swap_output_major(proof) if output_column_major else proof
 
@@ -1487,6 +1525,87 @@ def partials_admissible(proof: SplitKWorkspaceProof, env: CompileEnvironment) ->
     )
 
 
+def workspace_tile_n_choices(proof: SplitKWorkspaceProof) -> tuple[int, ...]:
+    """The aligned widths (``dense_aligned_n.ALIGNED_N_CHOICES``) the
+    partition producer's 16-bit CTA pair runs over a proof's output
+    (``cute_split_k_tile_n``): whole N tiles on whole 256-row M tiles; over
+    an N-major B the widths whose half rows of B hold whole 64-byte swizzle
+    atoms, the ones the plain pair seeds there
+    (``dense_aligned_n_mn_b_width``: 192 of the aligned bf16 widths; 96
+    columns stage 32-byte atoms). bf16 2304 x 768 x 25344: 192 with b stored
+    [K, N], 96 and 192 with b stored [N, K]."""
+    dtype = proof.lhs.dtype
+    if dtype not in (torch.float16, torch.bfloat16) or proof.m % 256:
+        return ()
+    rhs_k_major = proof.rhs_strides[0] == 1
+    return tuple(
+        width
+        for width in ALIGNED_N_CHOICES
+        if proof.n % width == 0
+        and (rhs_k_major or dense_aligned_n_mn_b_width(width, dtype.itemsize))
+    )
+
+
+# The partials' bytes per unit of ``pair_tile_wave_cost``, whose unit is one
+# output column of a 256-row CTA pair over a 64-deep K block (2 x 256 x 64
+# FLOP at a pair's ~30 TFLOP/s, ~1.1 ns on GB300; a 256x256 tile's K block
+# costs 256): the producer's epilogues store the partials after the last
+# wave's K loop and the reducer reads them back, at about the HBM rate (~8
+# TB/s, ~8.7 KB per 1.1 ns). Measured on GB300: bf16 2304 x 768 x 25344 on
+# 256x192 tiles in four partitions (two waves of 99 K blocks) against two
+# (one wave of 198), 28 MB more fp32 partials, 59.78 against 55.54 us.
+WORKSPACE_PARTIAL_BYTES_PER_UNIT = 8700
+
+
+def workspace_modeled_cost(
+    proof: SplitKWorkspaceProof,
+    *,
+    bm: int,
+    bn: int,
+    partitions: int,
+    sm_pairs: int,
+    partial_bytes: int = 4,
+) -> float:
+    """The modeled time of a plain store's workspace schedule in
+    ``pair_tile_wave_cost``'s units (one output column of a 256-row CTA
+    pair over a 64-deep K block, ~1.1 ns on GB300): the producer's
+    wave-quantized grid of ``partitions`` x tiles units, each a
+    ``plain_store_chunk``-deep K loop on its ``bm`` x ``bn`` pair, plus the
+    partials' traffic, which the producer stores and the reducer reads back
+    (``2 x partitions x M x N`` elements of ``partial_bytes``:
+    ``WORKSPACE_PARTIAL_BYTES_PER_UNIT``).
+
+    Wave quantization ranks the partition counts of one tile as the wave
+    fill does, and ranks the tiles against each other: bf16 2304 x 768 x
+    25344 (b stored [K, N]) on 76 SM pairs models 256x256 in two partitions
+    (54 units, one wave of 198 K blocks at 256 each) at 55.1k, three (81
+    units: two waves) at 74.8k, and 256x192 in two (72 units, one wave of
+    198 K blocks at 201 each, the N-major B's 64-byte atoms included) at
+    44.2k, four (144 units: two waves) at 48.6k; measured (GB300, us): 61.4,
+    -, 55.5 and 59.8."""
+    chunk = plain_store_chunk(proof.k, partitions, 64)
+    if chunk is None:
+        chunk = -(-proof.k // partitions)
+    rhs_k_major = proof.rhs_strides[0] == 1
+    stream_cost = (
+        TCGEN05_MN_B_64B_ATOM_STREAM_COST
+        if not rhs_k_major
+        and dense_aligned_n_mn_b_atom_bytes(bn, proof.lhs.dtype.itemsize) == 64
+        else 1.0
+    )
+    mainloop = pair_tile_wave_cost(
+        proof.m * partitions,
+        proof.n,
+        chunk,
+        width=bn,
+        block_m=bm,
+        sm_pairs=sm_pairs,
+        stream_cost=stream_cost,
+    )
+    traffic = 2 * partitions * proof.m * proof.n * partial_bytes
+    return mainloop + traffic / WORKSPACE_PARTIAL_BYTES_PER_UNIT
+
+
 def workspace_tile_max_stages(
     *,
     m: int,
@@ -1496,16 +1615,28 @@ def workspace_tile_max_stages(
     tile: tuple[int, int, int],
     capacity_bytes: int,
     k_offset: bool = False,
+    input_dtype: torch.dtype = torch.bfloat16,
+    rhs_k_major: bool = True,
+    partial_dtype: torch.dtype = torch.float32,
+    num_sm: int | None = None,
 ) -> int | None:
     """The deepest AB ring the partition producer fits for a ``(bm, bn, bk)``
     tile of an ``m x n x k`` GEMM cut into ``chunk``-deep partitions, ``None``
     when the producer does not take the tile: a full batch view cannot
     include padding or cross a partition boundary; with ``k_offset`` the
-    last partition may run past K (the producer's loads zero-fill it)."""
+    last partition may run past K (the producer's loads zero-fill it).
+
+    A ``bn`` of ``ALIGNED_N_CHOICES`` is the 256-row 16-bit pair's physical
+    width (``cute_split_k_tile_n``): the producer runs the aligned-N family
+    over its partition views, whose plan (``dense_aligned_n_plan``, here of
+    one partition's ``m x n x chunk`` GEMM storing ``partial_dtype``
+    partials over an ``input_dtype`` B that is ``rhs_k_major`` or N-major)
+    prices the ring the producer's own normalization admits."""
     bm, bn, bk = tile
+    aligned = bn in ALIGNED_N_CHOICES and bm == 256
     if (
         bm not in (128, 256)
-        or bn not in (64, 128, 256)
+        or (bn not in (64, 128, 256) and not aligned)
         or bk not in (64, 128, 256)
         or chunk <= 0
         or (k % chunk if not k_offset else chunk >= k)
@@ -1515,6 +1646,23 @@ def workspace_tile_max_stages(
         or -(-k // chunk) * m * n >= 1 << 31
     ):
         return None
+    if aligned:
+        plan = dense_aligned_n_plan(
+            DenseGemmFacts(
+                (0, 1, 2),
+                (m, n, chunk),
+                input_dtype,
+                capacity_bytes,
+                output_dtype=partial_dtype,
+                rhs_k_major=rhs_k_major,
+                plain_epilogue=True,
+            ),
+            {DENSE_TILE_N_KEY: bn, "pid_type": "persistent_blocked"},
+            (bm, carrier_n(bn), bk),
+            bounds=((bm, bm), (bn, carrier_n(bn)), (bk, bk)),
+            sm_pairs=max(1, (num_sm or 0) // 2),
+        )
+        return None if plan is None else min(plan.max_ab_stages, 16)
     facts = Tcgen05PipelineSmemFacts(2, 4, capacity_bytes)
     maximum = max_pipeline_ab_stages(
         facts, bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
@@ -1544,6 +1692,19 @@ def workspace_schedule(
     if any(type(block) is not int for block in blocks) or type(chunk) is not int:
         return None
     bm, bn, bk = cast("tuple[int, int, int]", blocks)
+    width = config.get(TILE_N_KEY, 0)
+    if type(width) is not int:
+        return None
+    if width:
+        # The aligned width runs behind its power-of-two carrier ``block_n``
+        # (``tcgen05_tile_n``'s convention), on the reducer form only.
+        if (
+            width not in workspace_tile_n_choices(proof)
+            or bn != carrier_n(width)
+            or atomic_epilogue
+        ):
+            return None
+        bn = width
     partitions = proof.k // chunk if chunk > 0 else 0
     k_offset = False
     if proof.store:
@@ -1554,6 +1715,32 @@ def workspace_schedule(
         if chunk is None:
             return None
         k_offset = partitions * chunk != proof.k
+    partials = config.get(PARTIALS_KEY, PARTIALS_ACCUMULATOR)
+    if partials == PARTIALS_OUTPUT and partials_admissible(proof, env):
+        partial_dtype = proof.output_dtype
+    elif partials == PARTIALS_ACCUMULATOR:
+        partial_dtype = torch.float32
+    else:
+        return None
+    cluster_n = config.get(CLUSTER_N_KEY)
+    pairs = not atomic_epilogue and workspace_n_tiles_pair(proof.n, bn)
+    if cluster_n is None:
+        # A plain store's producer on 256-row pairs pairs its N tiles in 2x2
+        # clusters where they pair (``CLUSTER_N_KEY``) and the device
+        # co-schedules a cluster per N tile pair (one wave); a multi-wave
+        # one keeps the 2x1 pair and its output-major unit order
+        # (``_order_partition_units_output_major``).
+        units = partitions * -(-proof.m // bm) * -(-proof.n // bn)
+        cluster_n = (
+            2
+            if pairs
+            and proof.store
+            and bm == 256
+            and units <= 2 * resident_four_cta_clusters(env)
+            else 1
+        )
+    elif cluster_n not in (1, 2) or (cluster_n == 2 and not pairs):
+        return None
     stages = config.get(STAGES_KEY, 2)
     maximum = workspace_tile_max_stages(
         m=proof.m,
@@ -1563,15 +1750,12 @@ def workspace_schedule(
         tile=(bm, bn, bk),
         capacity_bytes=capacity_bytes,
         k_offset=k_offset,
+        input_dtype=proof.lhs.dtype,
+        rhs_k_major=proof.rhs_strides[0] == 1,
+        partial_dtype=partial_dtype,
+        num_sm=env.config_spec.num_sm,
     )
     if maximum is None or type(stages) is not int or not 1 <= stages <= maximum:
-        return None
-    partials = config.get(PARTIALS_KEY, PARTIALS_ACCUMULATOR)
-    if partials == PARTIALS_OUTPUT and partials_admissible(proof, env):
-        partial_dtype = proof.output_dtype
-    elif partials == PARTIALS_ACCUMULATOR:
-        partial_dtype = torch.float32
-    else:
         return None
     return SplitKWorkspaceSchedule(
         partitions,
@@ -1583,7 +1767,29 @@ def workspace_schedule(
         atomic_epilogue=atomic_epilogue,
         k_offset=k_offset,
         partial_dtype=partial_dtype,
+        cluster_n=cast("int", cluster_n),
     )
+
+
+def resident_four_cta_clusters(env: CompileEnvironment) -> int:
+    """The 4-CTA clusters the compile's device co-schedules for a persistent
+    producer (``target_facts.resident_four_cta_clusters``: the modelled
+    count less the reserved SMs, ``Settings.persistent_reserved_sms``).
+    GB300 36, B200 33."""
+    return target_facts.resident_four_cta_clusters(
+        env.config_spec.target_device_capability,
+        env.config_spec.num_sm or 0,
+        env.settings.persistent_reserved_sms,
+    )
+
+
+def workspace_n_tiles_pair(n: int, bn: int) -> bool:
+    """Whether a 2x2 producer cluster (``cute_split_k_cluster_n=2``) pairs
+    the ``bn``-wide N tiles of an ``n``-column output evenly, as the plain
+    kernel's N pairing requires (``tcgen05_cluster_n=2``: an even count of
+    whole N tiles). bf16 2304 x 768: 192-wide tiles pair (4), 256-wide do
+    not (3)."""
+    return n % bn == 0 and (n // bn) % 2 == 0
 
 
 def plain_store_chunk(k: int, partitions: int, bk: int) -> int | None:
@@ -1617,9 +1823,22 @@ class WorkspaceGeometry:
     capacity_bytes: int
     # A plain store proof: its partitions run ``plain_store_chunk`` deep.
     store: bool = False
+    # What an aligned width's plan reads (``workspace_tile_max_stages``):
+    # the widths the proof admits, the operands' dtype, B's major, the
+    # output's dtype (16-bit partials), the SMs.
+    tile_n_choices: tuple[int, ...] = ()
+    input_dtype: torch.dtype = torch.bfloat16
+    rhs_k_major: bool = True
+    output_dtype: torch.dtype = torch.float32
+    num_sm: int | None = None
 
     @classmethod
-    def of(cls, proof: SplitKWorkspaceProof, capacity_bytes: int) -> WorkspaceGeometry:
+    def of(
+        cls,
+        proof: SplitKWorkspaceProof,
+        capacity_bytes: int,
+        num_sm: int | None = None,
+    ) -> WorkspaceGeometry:
         return cls(
             proof.m,
             proof.n,
@@ -1628,6 +1847,11 @@ class WorkspaceGeometry:
             proof.chunk,
             capacity_bytes,
             proof.store,
+            workspace_tile_n_choices(proof) if proof.store else (),
+            proof.lhs.dtype,
+            proof.rhs_strides[0] == 1,
+            proof.output_dtype,
+            num_sm,
         )
 
     def max_stages(
@@ -1646,12 +1870,30 @@ class WorkspaceGeometry:
         )
         if type(chunk) is not int or any(type(block) is not int for block in tile):
             return None
+        bm, bn, bk = cast("tuple[int, int, int]", tile)
+        width = config.get(TILE_N_KEY, 0)
+        cluster_n = config.get(CLUSTER_N_KEY)
+        if cluster_n == 2 and config.get(ATOMIC_EPILOGUE_KEY):
+            return None
+        if width:
+            # (``workspace_schedule``: the width behind its carrier)
+            if (
+                width not in self.tile_n_choices
+                or bn != carrier_n(cast("int", width))
+                or config.get(ATOMIC_EPILOGUE_KEY)
+            ):
+                return None
+            bn = cast("int", width)
+        if cluster_n not in (None, 1, 2) or (
+            cluster_n == 2 and not workspace_n_tiles_pair(self.n, bn)
+        ):
+            return None
         k_offset = False
         if self.store:
             partitions = config.get(PARTITIONS_KEY, 1)
             if type(partitions) is not int or partitions < 2:
                 return None
-            aligned = plain_store_chunk(self.k, partitions, cast("int", tile[2]))
+            aligned = plain_store_chunk(self.k, partitions, bk)
             if aligned is None:
                 return None
             chunk, k_offset = aligned, partitions * aligned != self.k
@@ -1660,7 +1902,13 @@ class WorkspaceGeometry:
             n=self.n,
             k=self.k,
             chunk=chunk,
-            tile=cast("tuple[int, int, int]", tile),
+            tile=(bm, bn, bk),
             capacity_bytes=self.capacity_bytes,
             k_offset=k_offset,
+            input_dtype=self.input_dtype,
+            rhs_k_major=self.rhs_k_major,
+            partial_dtype=self.output_dtype
+            if config.get(PARTIALS_KEY) == PARTIALS_OUTPUT
+            else torch.float32,
+            num_sm=self.num_sm,
         )

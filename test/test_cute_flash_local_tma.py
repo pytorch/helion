@@ -11,10 +11,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import helion
 from helion._compiler.cute import cute_flash
 from helion._compiler.cute.attention_plan import dense_score_plan
 from helion._testing import cpu_render_target
+from helion._testing import default_cute_mma_support
+from helion._testing import import_example
 from helion._testing import skipUnlessCuteAvailable
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_flash import local_tma_kv160_config
 
 pytestmark = pytest.mark.cpu_only
 
@@ -27,6 +32,8 @@ cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
 ir = pytest.importorskip("cutlass._mlir.ir")
 sm100 = pytest.importorskip("cutlass.utils.blackwell_helpers")
+
+_attention = import_example("attention").attention
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +49,24 @@ def _cpu_only() -> Iterator[None]:
         with ir.InsertionPoint(module.body):
             yield
     assert torch.cuda.is_initialized() == initialized
+
+
+def test_local_tma_partition_tiles_kv_with_the_configured_width() -> None:
+    q, k, v = (torch.empty(1, 4, 256, 64, dtype=torch.float16) for _ in range(3))
+    with cpu_render_target(
+        fake_device_sm_count=148, mma_support=default_cute_mma_support()
+    ):
+        kernel = helion.kernel(
+            _attention.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+        )
+        code = cpu_bind(kernel, (q, k, v)).to_code(
+            helion.Config(**local_tma_kv160_config())
+        )
+    assert "cute.local_tile(flash_mK_cur, (160, 64), (None, 0))" in code
+    assert "cute.local_tile(flash_mV_cur, (64, 160), (0, None))" in code
 
 
 def _local_tile_call(

@@ -231,6 +231,12 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def controls_fp_contraction(self) -> bool:
+        # Triton's ``enable_fp_fusion`` compile option (launcher_keyword_args());
+        # TileIR's front end feeds another compiler, which does not read it.
+        return self.uses_triton_compiler
+
+    @property
     def supports_eager_prepared_call(self) -> bool:
         return True
 
@@ -873,6 +879,26 @@ class TritonBackend(Backend):
         if advanced_controls_file:
             ptx_option = f"--apply-controls {advanced_controls_file}"
             args.append(f"ptx_options={ptx_option!r}")
+
+        # Settings.fp_contraction=False: Triton compiles the kernel without
+        # contracting a multiply and an add into an FMA (no LLVM contract
+        # flags, ptxas --fmad=false), so for out = x * y + z the PTX keeps
+        #     mul.rn.f32  %r15, %r1, %r3;
+        #     add.rn.f32  %r7, %r15, %r5;
+        # where by default it has fma.rn.f32 %r7, %r1, %r3, %r5. tl.fma stays
+        # an FMA. The launch passes it to triton.compile with num_warps.
+        if not CompileEnvironment.current().settings.fp_contraction:
+            if supported is not None and "enable_fp_fusion" not in supported:
+                raise exc.BackendUnsupported(
+                    self.name,
+                    "fp_contraction=False: this Triton build has no "
+                    "enable_fp_fusion compile option",
+                )
+            # The setting's, over a config's own _triton_config_enable_fp_fusion
+            # (passed on above): the launch takes the keyword once, where a
+            # second would fail it with "keyword argument repeated".
+            args = [arg for arg in args if not arg.startswith("enable_fp_fusion=")]
+            args.append("enable_fp_fusion=False")
 
         return args
 

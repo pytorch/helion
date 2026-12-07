@@ -16,10 +16,20 @@ from typing import TypeVar
 from typing import cast
 
 from ..ast_extension import ExtendedAST
+from ..ast_read_writes import binding_targets
 from .affine_vector_io import _pure_boolean_guard
 
 _AST = TypeVar("_AST", bound=ast.AST)
 _ANALYSIS_BUDGET = 32768
+# These leaf nodes carry neither a binding nor control flow.
+_SYNTAX_LEAVES = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
 _OPAQUE_BINDINGS = (
     ast.FunctionDef,
     ast.AsyncFunctionDef,
@@ -60,20 +70,26 @@ def _copy_node(node: _AST) -> _AST:
 def _single_write_bindings(body: list[ast.stmt]) -> frozenset[str] | None:
     writes: Counter[str] = Counter()
     has_flat_conjunction = False
-    for index, node in enumerate(ast.walk(ast.Module(body=body, type_ignores=[]))):
-        if index >= _ANALYSIS_BUDGET or isinstance(node, _OPAQUE_BINDINGS):
+    remaining = _ANALYSIS_BUDGET
+    for visited, node in enumerate(ast.walk(ast.Module(body=body, type_ignores=[]))):
+        # Count all visits here, including the leaves in a large literal tuple.
+        # Its leaves do not consume the budget for expressions and names
+        # that can affect the proof of a single assignment.
+        if visited >= 2 * _ANALYSIS_BUDGET:
             return None
+        if isinstance(node, _SYNTAX_LEAVES):
+            continue
+        if remaining == 0 or isinstance(node, _OPAQUE_BINDINGS):
+            return None
+        remaining -= 1
         has_flat_conjunction |= isinstance(node, ast.BoolOp) and len(node.values) > 2
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            writes[node.id] += 1
-        elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(
-            node.ctx, (ast.Store, ast.Del)
-        ):
-            root = node.value
-            while isinstance(root, (ast.Attribute, ast.Subscript)):
-                root = root.value
-            if isinstance(root, ast.Name):
-                writes[root.id] += 1
+        # Generated lvalues can carry Load context. A subscript or attribute
+        # write also invalidates facts about the root object.
+        for target in binding_targets(node):
+            while isinstance(target, (ast.Attribute, ast.Subscript)):
+                target = target.value
+            if isinstance(target, ast.Name):
+                writes[target.id] += 1
     if not has_flat_conjunction:
         return None
     return frozenset(name for name, count in writes.items() if count == 1)

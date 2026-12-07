@@ -167,14 +167,15 @@ through).  Emitters that return a body return it through `EmittedBody`.
 
 The `pre_codegen` cascade stops at the first planner that claims the kernel:
 radix selection -> top-k -> register region -> direct affine scan (when
-`cute_affine_scan_schedule` asks for it) -> register sub-blocks -> block scaled
+`cute_affine_scan_schedule` asks for it) -> register sub-blocks -> SM120 NVFP4-KV
+attention -> SM120 BF16-KV attention -> block scaled
 -> chunk prepare -> chunk recurrence -> gdn recurrence -> mma_dag -> single-token
 rank-1 -> split rank-1 -> fixed-token rank-1; a kernel nobody claims gets
 `annotate_view_subtiles`, `annotate_literal_dims` and `execution_plans.plan_execution`
 (the thread-axis plans).  `ROOT_EMITTERS` is tried in this order:
 `required_computed_fragment` (a full uint8 chain with no scalar fallback),
 `register_subblocks`, `radix_selection`, the gated `computed_fragment` (when the
-root asks for fragments), `block_scaled`, `topk`, `register_region`,
+root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention_sm120`, `block_scaled`, `topk`, `register_region`,
 `chunk_prepare`, `chunk_recurrence`, `gdn_recurrence`, `mma_dag`,
 `single_token_rank1`, `split_single_token_rank1`, `fixed_token_rank1`,
 `warp_mma_gemm`, `attention_flash`, `computed_fragment`.  The order is pinned by
@@ -192,6 +193,9 @@ root asks for fragments), `block_scaled`, `topk`, `register_region`,
 | recurrences | `chunk_prepare.py`, `chunk_recurrence.py`, `gdn_recurrence.py`, `single_token_rank1_recurrence.py`, `split_single_token_rank1_recurrence.py`, `fixed_token_rank1_recurrence.py` (`analysis/rank1_recurrence.py`), `direct_affine_candidate.py` / `direct_affine_plan.py` | the same modules plus `chunk_recurrence_sm100.py`, `chunk_recurrence_dv4_sm100.py`, `gdn_recurrence_sm100.py`; `passes/hoist_chunk_recurrence.py` | `host_wrappers/recurrences.py` |
 | selection | `selection/topk.py`, `row_topk.py`, `radix_selection.py`, `ordered_selection.py` | `selection/topk_codegen.py`, `row_topk_codegen.py`, `radix_selection_codegen.py`, `selection_lowering.py` (the `RegisterProgramEmitter` bridge) | -- |
 | computed fragments, register sub-blocks / region / program, block scaled | `computed_fragment.prefer_computed_fragment_root`, `cute_register_subblocks.py`, `register_region.py`, `block_scaled_mma.py` | `computed_fragment.codegen_computed_fragment_root` + `fragment_*.py`; `register_program.py`; `block_scaled_*.py`, `mxfp8_*.py` | `host_wrappers/block_scaled.py` |
+| SM120 block scaled (warp `mma.sync ... block_scale`; the `block_scaled` root, kind `block_scaled_warp_mma_sm120`) | `sm120_block_scaled_plan.py` (what every format shares) and the formats' planners: `mxfp8_sm120.py`, `nvfp4_sm120.py`, `w4a8_sm120.py` | `sm120_block_scaled_entry.py` (the host entry per format: scale preparation, then the GEMM), `sm120_block_scaled_runtime.py` (the warp-MMA GEMM and its epilogue modes) | `host_wrappers/block_scaled_sm120.py` |
+| SM120 NVFP4-KV prefill attention (root `nvfp4_attention_sm120`) | `nvfp4_attention_sm120.py` (a structural FX matcher of the source: the KV-cache attention form of `kv_attention_proof.py`, with `fx_matcher`'s helpers, and the NVFP4 decodes) | `sm120_nvfp4_attention_runtime.py` | `host_wrappers/nvfp4_attention_sm120.py` |
+| SM120 BF16-KV pool prefill attention (root `bf16_kv_attention_sm120`) | `bf16_kv_attention_sm120.py` (the same form, with the pool's BF16 rows) | `sm120_bf16_kv_attention_runtime.py` | `host_wrappers/bf16_kv_attention_sm120.py` |
 | host-sum tails | `host_sums.py` | `host_single_sum.py`, `host_paired_sum.py`, `host_full_sum.py`, `host_remainder_fills.py` | `runtime/cute/single_sum.py`, `paired_sum.py`, `full_sum.py` |
 
 A kernel with one CTA-local fragment root can check a scalar Boolean it computed,
@@ -2093,10 +2097,11 @@ Classify a module by grep before moving it.
 
 One helper edits a structure the driver owns:
 `tensormap_alloc_class.select_small_alloc_class` (and its
-`_every_lane` form, which the flat grouped kernel uses) clears the
-allocation-class selector of a TensorMap template a kernel rewrites per
-group, so that no group keeps the large class of the operand it is cut
-from.  NVIDIA's documentation does not say which bit that is; the code of
+`_every_lane` form, which the flat grouped kernel uses at a template's
+copy) clears the allocation-class selector of a TensorMap template a kernel
+rewrites per group, so that no group keeps the large class of the operand it
+is cut from, unless its map holds that class's fetch window (the next
+paragraph).  NVIDIA's documentation does not say which bit that is; the code of
 CuTe DSL 4.8.1 does: its experimental `tensormap_replace` clears it on every
 device, without asking the driver, when it replaces an extent or a stride.
 That is not the rewrite the kernels use (`update_tensormap`, which leaves
@@ -2106,6 +2111,27 @@ does on every device: `ALLOC_CLASS_QWORD` and `ALLOC_CLASS_LARGE`, which
 a cleared bit is the small class on the hardware was measured on a B200;
 the page-touch tests (`helion._testing.cuda_page_touch`) check it on the
 device they run on.
+
+A rewritten template keeps the large class where the kernel can show that
+every map cut from it holds the class's fetch window
+(`tensormap_fetch_window`): the rows of a grouped worklist under a rank-2
+map and the row operand of the flat grouped kernel, where the map of a group
+shorter than the window starts in front of the group, inside the operand.
+The class is kept because a small-class box that sticks out of its map costs
+time, which a group that does not fill its row tile pays in every tile
+(measured on a GB300).  The proof rests on the window's size, the 128 KiB
+that the large class asks for: where it cannot be made, the template takes
+the small class.  The weights' template of such a worklist takes the small
+class too: its class was measured beside the rows' and is worth no such
+time.  A template that kept its class may still take the clear later: the
+flat grouped kernel clears its row template, with the elected form, before
+the map of a group behind whose base the window would leave the operand,
+and again at every later such group (the helper's module says why a later or
+repeated clear is sound).  The window is counted for the operand the kernel
+is compiled for.  A compiled worklist kernel that is handed fewer rows than
+the window has an operand smaller than the window, whose template the
+host's encoder gives the small class, and the kernel leaves that class as
+it was encoded.
 
 The helper covers the descriptors a kernel rewrites.  One static descriptor
 is outside it and outside what PTX ISA 9.5 defines: the store descriptor of
@@ -2169,7 +2195,8 @@ default.
 `thread_index_expr`, `reduction_expr`, `argreduce_result_expr`,
 `argreduce_loop_update_statements`, `inductor_op_overrides`), plus three
 `NotImplementedError` hooks (`dependency_free_launcher_info`,
-`capture_jax_launch_metadata`, `build_jax_fn_code`).  Every other method has a
+`capture_jax_launch_metadata`, `build_jax_fn_code`), whose exports
+`check_export` refuses before any code is generated.  Every other method has a
 default describing the Triton-style tile backend; the class docstring lists
 the facets the section comments mark.  A new backend registers through
 `backend_registry.register_compiler_backend`, lists its op handlers in its own
