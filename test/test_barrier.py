@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -596,16 +597,23 @@ class TestCuteOrderedPhases(RefEagerTestBase, TestCase):
         )
         self.assertEqual(spec.default_config().pid_type, "persistent_blocked")
         generation = spec.create_config_generation()
-        configs = [
-            generation.unflatten(flat) for flat in generation.random_population_flat(32)
-        ]
+        # Sample the search space (not the initial population) until every
+        # pid type has shown up: which draws reach one depends on Python's
+        # global RNG, which earlier tests advance, not on the space. Seeded
+        # for a reproducible run and restored after.
+        self.addCleanup(random.setstate, random.getstate())
+        random.seed(0)
+        configs: dict[str, helion.Config] = {}
+        for _ in range(256):
+            config = generation.unflatten(generation.random_flat())
+            configs.setdefault(config.pid_type, config)
+            if len(configs) == 3:
+                break
         self.assertEqual(
-            {config.pid_type for config in configs},
-            {"persistent_blocked", "persistent_interleaved", "flat"},
+            set(configs), {"persistent_blocked", "persistent_interleaved", "flat"}
         )
         bound = barrier_multiple.bind((x,))
-        for pid_type in ("persistent_blocked", "persistent_interleaved", "flat"):
-            config = next(config for config in configs if config.pid_type == pid_type)
+        for config in configs.values():
             torch.testing.assert_close(bound.compile_config(config)(x), (x + 3) * 2 - 5)
         # Phases that share a launch cannot be split into ordered launches.
         grouped = barrier_groups.bind((x, x)).config_spec

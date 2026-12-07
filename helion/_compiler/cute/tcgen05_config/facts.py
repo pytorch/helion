@@ -85,10 +85,12 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KE
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_REGION_CLC_LAUNCH_PROJECTION
+from ..tcgen05_constants import TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
-from ..tcgen05_constants import TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -380,11 +382,11 @@ def _shared_ring_flat_launches(
 
     A launch left flat (``inherit``) keeps the kernel's ring unless its
     ``tcgen05_region_ab_stages`` entry replaces it (``_stage_config``);
-    the entries bind only with the complete two-CTA region schedule
-    (``_normalize_epilogue_fanout`` drops them otherwise), and a
+    the entries bind only with a complete region schedule, two-CTA or
+    one-CTA (``_normalize_epilogue_fanout`` drops them otherwise), and a
     persistent launch's ring is validated per region
-    (``_validate_cta_group_config``).  Empty where no launch reads the
-    kernel's knob.
+    (``_validate_cta_group_config``, ``_normalize_region_launches``).  Empty
+    where no launch reads the kernel's knob.
     """
     if config.get("pid_type") != "flat":
         return []
@@ -393,7 +395,10 @@ def _shared_ring_flat_launches(
     if (
         not isinstance(counts, list)
         or len(counts) != len(pid_types)
-        or smem._materialized_paired_stage_limits(state, config) is None
+        or (
+            smem._materialized_paired_stage_limits(state, config) is None
+            and smem._materialized_one_cta_stage_limits(state, config) is None
+        )
     ):
         counts = [0] * len(pid_types)
     return [
@@ -413,7 +418,7 @@ def _region_two_cta_schedule_supported(
     of a fission plan.  An ordered barrier chain's whole-kernel config
     keeps the flat recipe of its ``inherit`` launches; its persistent
     launches receive the paired recipe by projection
-    (``TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION``), so only the
+    (``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``), so only the
     launch-independent coordinates are judged there.
     """
     if state.region_pid_type_search_enabled:
@@ -743,8 +748,11 @@ def region_launch_config(
     ``materialized_fission_codegen._stage_config`` renders exactly this
     (the normalizer judges what the renderer sees): under a flat ordered
     chain's ``tcgen05_region_pid_types`` a persistent launch takes its
-    pid type and the paired pipeline's fixed coordinates
-    (``TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION``) while an ``inherit``
+    pid type and the persistent pipeline's fixed coordinates
+    (``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``; its CTA group and
+    cluster stay the config's, two-CTA or one-CTA), a ``persistent_clc``
+    launch the CLC pipeline's over them
+    (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), while an ``inherit``
     launch sheds the cluster; a non-zero ``tcgen05_region_ab_stages`` /
     ``tcgen05_region_c_stages`` entry replaces the shared ring depth; a
     launch that does not own a shared-fanout pair drops the fanout and
@@ -761,7 +769,9 @@ def region_launch_config(
         pid_type = pid_types[region]
         if pid_type != TCGEN05_REGION_PID_TYPE_INHERIT:
             launch["pid_type"] = pid_type
-            launch.update(TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION)
+            launch.update(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
+            if pid_type == TCGEN05_REGION_PID_TYPE_CLC:
+                launch.update(TCGEN05_REGION_CLC_LAUNCH_PROJECTION)
         else:
             launch["tcgen05_cluster_m"] = 1
             launch["tcgen05_cluster_n"] = 1
@@ -1524,6 +1534,22 @@ def _dense_aligned_n_proved_plans(
             plan = _dense_aligned_n_plan(state, values)
             if plan is not None:
                 yield values, plan
+
+
+def merged_root_edges_uniform(
+    shapes: Sequence[tuple[int, int, int]], bm: int, bn: int
+) -> bool:
+    """Whether the roots of a merged launch (``tcgen05_merge_roots``) all end
+    their M axis, and all end their N axis, the same way on a ``bm x bn``
+    tile: each axis in a partial tile in every root, or in none.
+
+    A launch whose last M or N tile is partial stores through predicated
+    copies, or through the output-edge TMA store where its arena holds it
+    (``smem.region_output_edge_store_fits``), so its kernel differs from a
+    whole-tile root's in setup statements (the store atom and its descriptor
+    prefetch, the edge store's rings), which ``merged_roots`` cannot share.
+    """
+    return len({(m % bm != 0, n % bn != 0) for m, n, _k in shapes}) <= 1
 
 
 def _sm_pairs(state: CuteTcgen05Config) -> int:

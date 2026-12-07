@@ -170,12 +170,39 @@ class CuteTcgen05Config:
         self.materialized_pair_budget_facts: tuple[
             Tcgen05PipelineSmemFacts | None, ...
         ] = ()
+        # Whether each GEMM launch's accumulator stores may take the TMA store
+        # (a TensorMap over every row-major destination), beside
+        # ``materialized_matmul_shapes``: the roots of a merged launch take
+        # the region edge store together or not at all
+        # (``smem.merged_region_routes_agree``).
+        self.materialized_output_tma_legal: tuple[bool, ...] = ()
+        # The dtype and extent of each N-broadcast row (a bias row) each GEMM
+        # launch's store chains load, in chain order: its partial-output body
+        # stages a row in shared memory, typed, only where the extent is
+        # whole 128-bit copies, which a merged launch's roots have to share.
+        self.materialized_row_operands: tuple[
+            tuple[tuple[torch.dtype, int | None], ...], ...
+        ] = ()
         # An ordered ``hl.barrier()`` chain of GEMM launches: its whole-kernel
         # ``pid_type`` is ``flat`` (the ordered launches), and
         # ``tcgen05_region_pid_types`` may run GEMM launches as static
-        # persistent two-CTA pipelines (``_stage_config`` projects each
-        # launch's pid type, persistence model and cluster shape).
+        # persistent pipelines, two-CTA or, on the narrow tiles no CTA pair
+        # runs, one-CTA (``_stage_config`` projects each launch's pid type,
+        # persistence model and cluster shape).
         self.region_pid_type_search_enabled: bool = False
+        # The chain's GEMM launches are independent roots (no barrier, no
+        # dependency between them) and every root is a GEMM launch:
+        # ``tcgen05_merge_roots`` may run them as one persistent launch
+        # (``merged_roots``).
+        self.region_merge_search_enabled: bool = False
+        # The batch of each GEMM launch of a materialized chain (1 for a
+        # matrix, 0 when it is not static), beside
+        # ``materialized_matmul_shapes``.
+        self.materialized_matmul_batches: tuple[int, ...] = ()
+        # The planner's ceiling of each M / N block of independent GEMM roots
+        # that ``enable_phase_mma_search`` let overshoot its extent for the
+        # persistent region pipeline; a flat launch keeps it.
+        self.region_overshoot_ceilings: dict[int, int] = {}
         # DeviceIR may later replace missing MatmulFact extents with runtime
         # hints. Keep the preflight plan's compile-time provenance for CuTe.
         self.matmul_compile_time_static_extents: (

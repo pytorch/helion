@@ -83,8 +83,21 @@ class CuteMaterializedMmaHeuristic(AutotunerHeuristic):
         # all-persistent recipe and one launch left flat, each launch on its
         # geometry-chosen CTA-pair tile.  Appended after the flat seeds, so
         # the promoted default stays the flat one.
+        two_cta = seeds.region_two_cta_seed_configs(spec._cute_tcgen05_config)
+        configurations.extend(two_cta)
+        # Independent GEMM roots: the same pipeline as one persistent launch
+        # over the tiles of every root (``tcgen05_merge_roots``).
+        merged = seeds.region_merge_seed_configs(spec._cute_tcgen05_config)
+        configurations.extend(merged)
+        # Chains whose tiles no CTA pair runs (a skinny M computed
+        # transposed) on the one-CTA persistent pipeline, per launch and
+        # merged, where the two-CTA seeds above leave either out.
         configurations.extend(
-            seeds.region_two_cta_seed_configs(spec._cute_tcgen05_config)
+            seeds.region_one_cta_seed_configs(
+                spec._cute_tcgen05_config,
+                per_root_seeded=bool(two_cta),
+                merge_seeded=bool(merged),
+            )
         )
         for config in configurations:
             # Apply the same tail/pipeline projections used by search before

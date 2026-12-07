@@ -11,6 +11,8 @@ normalized like any other config.
 
 from __future__ import annotations
 
+import heapq
+from itertools import starmap
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -85,12 +87,18 @@ from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGED_CLC_MIN_GAIN
+from ..tcgen05_constants import TCGEN05_MERGED_SEED_PADDING_TOLERANCE
+from ..tcgen05_constants import TCGEN05_MERGED_TILE_FIXED_BLOCKS
 from ..tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN
@@ -629,6 +637,415 @@ def region_two_cta_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                             pairs_per_wave=pairs_per_wave,
                         )
                     )
+    return seeds
+
+
+def region_merge_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """One persistent launch over the tiles of independent GEMM roots.
+
+    ``tcgen05_merge_roots`` runs every root on one CTA-pair tile, so the
+    tile is chosen from the roots' tiles together: per K tile (64 and
+    128), the tile whose last wave of CTA pairs over all roots is fullest
+    (three quarters full counts as full), scaled by the share of the
+    computed tiles inside the outputs (partial edge tiles, which a matrix
+    root without exact-shape auxiliary operands runs, compute padding;
+    padding under ``TCGEN05_MERGED_SEED_PADDING_TOLERANCE`` counts as none,
+    the exact share ordering tiles of equal area), the widest
+    such tile winning as ``_region_two_cta_tile`` picks for one root; the
+    AB ring is the deepest every root's budget fits, up to the longest
+    root's K blocks.  Where the roots' tiles cost unequal K blocks enough
+    for greedy dealing to pay (``_merged_dealing_gain``), a twin on the CLC
+    region schedule (``persistent_clc``) joins, on the tile where dealing
+    gains most.
+    """
+    if (
+        not state.region_merge_search_enabled
+        or len(state.materialized_matmul_block_ids) < 2
+        or surface.region_pid_type_choices(state) is None
+    ):
+        return []
+    spec = state.config_spec
+    fragments = [
+        cast("BlockSizeFragment", item._fragment(spec)) for item in spec.block_sizes
+    ]
+    pairs_per_wave = facts._sm_pairs(state)
+    # As ``region_two_cta_seed_configs``: auxiliary epilogue operands load
+    # ahead of the accumulator wait where every store admits it.
+    placement = (
+        TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        if state.aux_loads_on_every_store
+        else TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+    )
+    aux_regions = any(
+        pipeline_facts is not None and pipeline_facts.has_auxiliary_loads
+        for pipeline_facts in state.materialized_pipeline_facts
+    )
+    roots = list(
+        zip(
+            state.materialized_matmul_block_ids,
+            state.materialized_matmul_shapes,
+            state.materialized_pipeline_facts,
+            strict=True,
+        )
+    )
+    batches = state.materialized_matmul_batches or (1,) * len(roots)
+    indices = [
+        [spec.block_sizes.block_id_to_index(axis) for axis in axes]
+        for axes, _shape, _facts in roots
+    ]
+    seeds: list[Config] = []
+    for bk in (64, 128):
+        best: tuple[tuple[float, int, float, int], tuple[int, int, int]] | None = None
+        # Every admitted tile, for the CLC twin (``_merged_dealing_gain``).
+        admitted: list[tuple[int, int, int]] = []
+        for bm, bn in (
+            (128, 256),
+            (256, 128),
+            (128, 128),
+            (128, 64),
+            (256, 64),
+            (256, 256),
+        ):
+            if not facts.merged_root_edges_uniform(
+                state.materialized_matmul_shapes, bm, bn
+            ):
+                continue
+            pairs = 0
+            useful = 0
+            depth = 16
+            k_blocks = 0
+            for (_axes, (m, n, k), pipeline_facts), (mi, ni, ki), batch in zip(
+                roots, indices, batches, strict=True
+            ):
+                if (
+                    pipeline_facts is None
+                    or (
+                        (m % bm or n % bn)
+                        and (pipeline_facts.exact_aux_itemsizes or batch != 1)
+                    )
+                    or k % bk
+                    or not fragments[mi].low <= bm <= fragments[mi].high
+                    or not fragments[ni].low <= bn <= fragments[ni].high
+                    or not fragments[ki].low <= bk <= fragments[ki].high
+                ):
+                    break
+                pairs += -(-m // bm) * -(-n // bn) * max(batch, 1)
+                useful += m * n * max(batch, 1)
+                k_blocks = max(k_blocks, k // bk)
+                depth = min(
+                    depth,
+                    max_pipeline_ab_stages(
+                        pipeline_facts,
+                        bm=bm,
+                        bn=bn,
+                        bk=bk,
+                        c_stages=2,
+                        acc_stages=2,
+                        aux_load_placement=placement,
+                    ),
+                )
+            else:
+                # The roots share one ring: a root of few K blocks (dP = dO V^T
+                # beside dV = P^T dO) refills it from its next tiles, so only
+                # the longest root's K bounds the depth that pays.
+                depth = min(depth, k_blocks)
+                if depth <= 0:
+                    continue
+                waves = -(-pairs // pairs_per_wave)
+                fill = pairs / (waves * pairs_per_wave)
+                inside = useful / (pairs * bm * bn)
+                # Padding under the tolerance is credited as none, so a
+                # wider tile ties a narrower one on fill and wins on area;
+                # the exact share then orders tiles of equal area (an
+                # unpadded 256 x 128 pair before a padded 128 x 256 one).
+                credited = (
+                    1.0
+                    if 1 - inside < TCGEN05_MERGED_SEED_PADDING_TOLERANCE
+                    else inside
+                )
+                score = (
+                    min(fill, 0.75) * credited,
+                    bm * bn,
+                    inside,
+                    int(bm == 128),
+                )
+                admitted.append((bm, bn, depth))
+                if best is None or score > best[0]:
+                    best = (score, (bm, bn, depth))
+        if best is None:
+            continue
+        bm, bn, depth = best[1]
+        seeds.append(
+            _region_merge_seed(
+                fragments,
+                indices,
+                (bm, bn, bk),
+                depth,
+                len(roots),
+                placement if aux_regions else None,
+                TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED,
+            )
+        )
+        if aux_regions or not surface.region_clc_plain(state):
+            continue
+        # The CLC twin (``persistent_clc``) takes the tile on which greedy
+        # dealing gains most over the static sweep (``_merged_dealing_gain``,
+        # the larger tile among equals), where it gains enough to pay.
+        clc_gain, clc_area, clc_tile = max(
+            (
+                _merged_dealing_gain(state, tile_m, tile_n, bk, pairs_per_wave),
+                tile_m * tile_n,
+                (tile_m, tile_n, tile_depth),
+            )
+            for tile_m, tile_n, tile_depth in admitted
+        )
+        if clc_gain >= TCGEN05_MERGED_CLC_MIN_GAIN:
+            seeds.append(
+                _region_merge_seed(
+                    fragments,
+                    indices,
+                    (*clc_tile[:2], bk),
+                    clc_tile[2],
+                    len(roots),
+                    None,
+                    TCGEN05_REGION_PID_TYPE_CLC,
+                )
+            )
+    return seeds
+
+
+def _region_merge_seed(
+    fragments: Sequence[BlockSizeFragment],
+    indices: Sequence[Sequence[int]],
+    tile: tuple[int, int, int],
+    depth: int,
+    count: int,
+    placement: str | None,
+    pid_type: str,
+) -> Config:
+    """The merged seed on ``tile`` (every root's M, N and K blocks) and AB
+    ring ``depth``, each region launch on ``pid_type``."""
+    blocks = [fragment.default() for fragment in fragments]
+    for root_indices in indices:
+        for index, value in zip(root_indices, tile, strict=True):
+            blocks[index] = value
+    values: dict[str, Any] = {
+        "block_sizes": blocks,
+        "pid_type": "flat",
+        TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+        TCGEN05_REGION_PID_TYPES_CONFIG_KEY: [pid_type] * count,
+        TCGEN05_CTA_GROUP_CONFIG_KEY: "two",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 2,
+        "tcgen05_region_ab_stages": [depth] * count,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        "tcgen05_num_epi_warps": 4,
+        TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+            Tcgen05PersistenceModel.NON_PERSISTENT.value
+        ),
+        TCGEN05_STRATEGY_CONFIG_KEY: (Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value),
+        TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: (Tcgen05LayoutStrategy.DEFAULT.value),
+    }
+    if placement is not None:
+        values[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = placement
+    return Config(**values)
+
+
+def _merged_dealing_gain(
+    state: CuteTcgen05Config, bm: int, bn: int, bk: int, pairs: int
+) -> float:
+    """How much sooner the CLC schedule's greedy dealing finishes the merged
+    launch on ``bm x bn x bk`` pairs than the static sweep, by a tile-cost
+    model.
+
+    The merged tile list puts the roots longest K first
+    (``merged_roots.merge_stage_launches``); the static schedulers deal it
+    round-robin (tile ``i`` to CTA pair ``i % pairs``) while the hardware
+    scheduler hands each pair the next tile as it frees up. A tile costs its
+    K blocks plus ``TCGEN05_MERGED_TILE_FIXED_BLOCKS`` (prologue and
+    epilogue). Independent roots 384x512x4096 twice beside 4096x512x384
+    twice on 128x128x64 pairs: 24 tiles of 64 K blocks, then
+    256 of 6; round-robin gives the first 24 pairs a long tile and their
+    share of the short ones, 1.40x the greedy finish (1.13x on 128x256
+    pairs, 1.20x on 128x64). Roots of one K deal alike either way (1.0x).
+    The model leaves out the epilogue overlapping the next tile's mainloop
+    and the bandwidth the pairs share, so it overstates the gain
+    (``TCGEN05_MERGED_CLC_MIN_GAIN``); imbalanced roots measured 1.05x.
+    """
+    costs: list[int] = []
+    for (m, n, k), batch in zip(
+        state.materialized_matmul_shapes,
+        state.materialized_matmul_batches
+        or (1,) * len(state.materialized_matmul_shapes),
+        strict=True,
+    ):
+        tiles = -(-m // bm) * -(-n // bn) * max(batch, 1)
+        costs.extend([-(-k // bk) + TCGEN05_MERGED_TILE_FIXED_BLOCKS] * tiles)
+    if len(set(costs)) <= 1:
+        return 1.0
+    ordered = sorted(costs, reverse=True)
+    static = [0] * pairs
+    for index, cost in enumerate(ordered):
+        static[index % pairs] += cost
+    greedy = [0] * pairs
+    for cost in ordered:
+        heapq.heappush(greedy, heapq.heappop(greedy) + cost)
+    return max(static) / max(greedy)
+
+
+def region_one_cta_seed_configs(
+    state: CuteTcgen05Config, *, per_root_seeded: bool, merge_seeded: bool
+) -> list[Config]:
+    """One-CTA persistent GEMM launches of an ordered chain.
+
+    The two-CTA region seeds take only the CTA-pair tiles, 64 to 256 wide
+    and whole for a batched launch.  A chain whose outputs fit none of them
+    -- a skinny M computed transposed, its 16 rows on the MMA's N side --
+    runs the static persistent one-CTA pipeline instead
+    (``smem._materialized_one_cta_stage_limits``).  Where the two-CTA seeds
+    leave the per-launch recipe out (``region_two_cta_seed_configs``,
+    ``per_root_seeded`` false), per
+    K tile (64 and 128) every launch persistent on the one-CTA tile that
+    fills the machine best over the launch's batches (the fullest last wave
+    of CTAs, three quarters counting as full; then the widest tile, the
+    128-row instruction among equals); where they leave the merged launch
+    out (``region_merge_seed_configs``, ``merge_seeded`` false), independent
+    roots as one merged
+    launch (``tcgen05_merge_roots``) on the tile the roots fill best
+    together.  Each runs the deepest ring the launches' budgets fit, up to
+    the longest root's K blocks.
+    """
+    if surface.region_pid_type_choices(state) is None or (
+        per_root_seeded and merge_seeded
+    ):
+        return []
+    spec = state.config_spec
+    fragments = [
+        cast("BlockSizeFragment", item._fragment(spec)) for item in spec.block_sizes
+    ]
+    ctas_per_wave = max(1, state.device_sm_count or 148)
+    roots = list(
+        zip(
+            state.materialized_matmul_block_ids,
+            state.materialized_matmul_shapes,
+            strict=True,
+        )
+    )
+    batches = state.materialized_matmul_batches or (1,) * len(roots)
+    indices = [
+        [spec.block_sizes.block_id_to_index(axis) for axis in axes]
+        for axes, _shape in roots
+    ]
+    count = len(roots)
+    tiles = [(bm, bn) for bm in (128, 64) for bn in (256, 128, 64, 32, 16)]
+
+    def score(chosen: list[tuple[int, int]]) -> tuple[float, int, int]:
+        """The fullest last wave of the chosen tiles' CTAs (three quarters
+        counting as full), then the widest tile, then the 128-row
+        instruction."""
+        ctas = sum(
+            (m // bm) * (n // bn) * max(batch, 1)
+            for ((_axes, (m, n, _k)), batch, (bm, bn)) in zip(
+                roots, batches, chosen, strict=True
+            )
+        )
+        waves = -(-ctas // ctas_per_wave)
+        fill = ctas / (waves * ctas_per_wave)
+        bm, bn = chosen[0]
+        return (min(fill, 0.75), bm * bn, int(bm == 128))
+
+    def score_root(root: int, bm: int, bn: int) -> tuple[float, int, int]:
+        """``score`` of one root's launch on its own."""
+        (_axes, (m, n, _k)), batch = roots[root], batches[root]
+        ctas = (m // bm) * (n // bn) * max(batch, 1)
+        waves = -(-ctas // ctas_per_wave)
+        return (min(ctas / (waves * ctas_per_wave), 0.75), bm * bn, int(bm == 128))
+
+    def fits(root: int, bm: int, bn: int, bk: int) -> bool:
+        m, n, k = roots[root][1]
+        mi, ni, ki = indices[root]
+        return (
+            m % bm == 0
+            and n % bn == 0
+            and k % bk == 0
+            and fragments[mi].low <= bm <= fragments[mi].high
+            and fragments[ni].low <= bn <= fragments[ni].high
+            and fragments[ki].low <= bk <= fragments[ki].high
+        )
+
+    def seed(chosen: list[tuple[int, int]], bk: int, merge: bool) -> Config | None:
+        blocks = [fragment.default() for fragment in fragments]
+        for root_indices, (bm, bn) in zip(indices, chosen, strict=True):
+            for index, value in zip(root_indices, (bm, bn, bk), strict=True):
+                blocks[index] = value
+        values: dict[str, Any] = {
+            "block_sizes": blocks,
+            "pid_type": "flat",
+            TCGEN05_REGION_PID_TYPES_CONFIG_KEY: ["persistent_blocked"] * count,
+            TCGEN05_CTA_GROUP_CONFIG_KEY: "auto",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 2,
+            "tcgen05_region_ab_stages": [1] * count,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "tcgen05_num_epi_warps": 4,
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                Tcgen05PersistenceModel.NON_PERSISTENT.value
+            ),
+            TCGEN05_STRATEGY_CONFIG_KEY: (Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value),
+            TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: (Tcgen05LayoutStrategy.DEFAULT.value),
+        }
+        if merge:
+            values[TCGEN05_MERGE_ROOTS_CONFIG_KEY] = True
+        limits = smem._materialized_one_cta_stage_limits(state, values)
+        if limits is None:
+            return None
+        k_blocks = [k // bk for _axes, (_m, _n, k) in roots]
+        if merge:
+            # One ring for every root: a root of few K blocks refills it
+            # from its next tiles, so the longest root's K bounds the depth.
+            depth = min(*limits, max(k_blocks))
+            values["tcgen05_region_ab_stages"] = [depth] * count
+        else:
+            values["tcgen05_region_ab_stages"] = list(
+                starmap(min, zip(limits, k_blocks, strict=True))
+            )
+        return Config(**values)
+
+    seeds: list[Config] = []
+    for bk in (64, 128):
+        chosen: list[tuple[int, int]] = []
+        for root in range(count):
+            best: tuple[tuple[float, int, int], tuple[int, int]] | None = None
+            for bm, bn in tiles:
+                if not fits(root, bm, bn, bk):
+                    continue
+                key = score_root(root, bm, bn)
+                if best is None or key > best[0]:
+                    best = (key, (bm, bn))
+            if best is None:
+                break
+            chosen.append(best[1])
+        else:
+            per_root = None if per_root_seeded else seed(chosen, bk, merge=False)
+            if per_root is not None:
+                seeds.append(per_root)
+        if merge_seeded or count < 2 or not state.region_merge_search_enabled:
+            continue
+        merged: tuple[tuple[float, int, int], tuple[int, int]] | None = None
+        for bm, bn in tiles:
+            if not all(fits(root, bm, bn, bk) for root in range(count)):
+                continue
+            key = score([(bm, bn)] * count)
+            if merged is None or key > merged[0]:
+                merged = (key, (bm, bn))
+        if merged is not None:
+            merged_seed = seed([merged[1]] * count, bk, merge=True)
+            if merged_seed is not None:
+                seeds.append(merged_seed)
     return seeds
 
 

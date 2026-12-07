@@ -2474,7 +2474,7 @@ def _codegen_cute_store_tcgen05_tile(
             rowvec_aux_stage_records.append(None)
             continue
         # Decide partial-output rowvec staging eligibility at 128 bits so the
-        # emitter's staging gate stays aligned with SMEM modeling regardless of
+        # emitter agrees with ``smem.merged_region_routes_agree`` regardless of
         # base pointer alignment; only after staging is admitted do we narrow
         # ``copy_bits`` to the base's proven alignment.
         copy_bits = 128

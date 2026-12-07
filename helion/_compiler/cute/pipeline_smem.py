@@ -237,9 +237,9 @@ def analyze_pipeline_smem_facts(
     ``allow_broadcasts`` admits broadcast epilogue operands (FP8 scale rows
     and columns, 16-bit bias rows), and with them the whole FP8 family, where
     the caller's launch charges their stages: the single-root, unfissioned
-    kernel, whose ``pre_acc_wait`` row stage the stage limit prices. A
-    materialized region's limits price no placement, so its launches keep
-    refusing them.
+    kernel, whose ``pre_acc_wait`` row stage the stage limit prices, and the
+    16-bit GEMM launches of a materialized chain, whose stage limits price
+    each launch's placement (``smem._materialized_paired_stage_limits``).
     """
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
     from .aux_tensor import stages_through_smem_ring

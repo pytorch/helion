@@ -275,6 +275,7 @@ from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PID_TYPE
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PROBLEM_SHAPE
 from .tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_MIXED_MAJOR_PAIR_L2_PREFETCH_MAX_BN
 from .tcgen05_constants import TCGEN05_ODD_WIDTH_SUBTILE_N
 from .tcgen05_constants import TCGEN05_ONE_CTA_L2_PREFETCH_EARLY_GRID_MAX_LINES
@@ -15403,6 +15404,10 @@ class Tcgen05PipelinePlan:
     tcgen05_runtime_mma_n: str | None
     tcgen05_runtime_instr_desc: str | None
     tcgen05_simt_aux_partial_output: bool
+    # The materialized GEMM launch whose arena the edge stores were judged
+    # against (``smem.materialized_region``), or None (a single GEMM, or a
+    # merged launch whose roots disagree on the region route).
+    tcgen05_materialized_region: int | None
     tcgen05_cp_async_a: bool
     tcgen05_cp_async_a_layout: Tcgen05CpAsyncALayout | None
 
@@ -18052,6 +18057,58 @@ def plan_tcgen05_pipeline(
             c_stages=tcgen05_c_stage_count_value,
         )
     )
+    # A materialized GEMM launch (an ordered chain's, independent roots')
+    # has none of the single-GEMM store facts the checks above read, which
+    # fail closed without them, so every partial tile of a multi-root kernel
+    # stored through predicated SIMT copies and its full tiles through
+    # unpredicated ones; it judges its own arena instead
+    # (``smem.region_output_edge_store_fits``). Two bias roots 91 and 364
+    # wide over 8192x1024 on 256x128 pairs (91- and 364-wide bias roots) issued per
+    # launch, without the TMA store:
+    #
+    #     LDG.E.U16 55040    (the bias, one element per thread and load)
+    #     STG.E.NA.U16 25344, STG.E.NA.128 13056
+    #
+    # against 1024 UTMASTG.2D for the hand kernel on the same tile.
+    tcgen05_materialized_region = smem.materialized_region(
+        env.config_spec._cute_tcgen05_config, m_block_id, n_block_id
+    )
+    # A merged launch (``tcgen05_merge_roots``) shares its setup statements
+    # between its roots, so they take this route together or not at all
+    # (``smem.merged_region_routes_agree``). Two roots 96 and 91 wide on
+    # 256x128 pairs (the 91-wide rows are no 16-byte multiple: no TensorMap)
+    # merged on the SIMT store; the 96-wide root alone on the TMA store would
+    # leave them unmergeable:
+    #
+    #     InvalidConfig: tcgen05_merge_roots: the roots differ in kernel structure
+    if (
+        tcgen05_materialized_region is not None
+        and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        and not smem.merged_region_routes_agree(
+            env.config_spec._cute_tcgen05_config,
+            df.config.config,
+            bm=tcgen05_source_bm,
+            bn=tcgen05_source_bn,
+            bk=bk,
+            ab_stages=tcgen05_ab_stage_count_value,
+            c_stages=tcgen05_c_stage_count_value,
+        )
+    ):
+        tcgen05_materialized_region = None
+    if tcgen05_materialized_region is not None:
+        tcgen05_output_edge_tma_store_fits_smem = (
+            tcgen05_output_edge_tma_store_fits_smem
+            or smem.region_output_edge_store_fits(
+                env.config_spec._cute_tcgen05_config,
+                df.config.config,
+                tcgen05_materialized_region,
+                bm=tcgen05_source_bm,
+                bn=tcgen05_source_bn,
+                bk=bk,
+                ab_stages=tcgen05_ab_stage_count_value,
+                c_stages=tcgen05_c_stage_count_value,
+            )
+        )
     # ``tcgen05_is_two_cta`` below gates only the hybrid output-store protocol,
     # not role-local edge-TMA input loading. The mixed full-tile TMA-store plus
     # edge SIMT-store epilogue is validated for CtaGroup.TWO; enabling its
@@ -18083,6 +18140,18 @@ def plan_tcgen05_pipeline(
         ab_stages=tcgen05_ab_stage_count_value,
         c_stages=tcgen05_c_stage_count_value,
         output_column_major=output_column_major,
+    ) or (
+        tcgen05_materialized_region is not None
+        and smem.region_simt_aux_partial_output_fits(
+            env.config_spec._cute_tcgen05_config,
+            df.config.config,
+            tcgen05_materialized_region,
+            bm=tcgen05_source_bm,
+            bn=tcgen05_source_bn,
+            bk=bk,
+            ab_stages=tcgen05_ab_stage_count_value,
+            c_stages=tcgen05_c_stage_count_value,
+        )
     )
     tcgen05_one_cta_n_edge_tma_store = (
         not tcgen05_is_two_cta
@@ -18110,8 +18179,12 @@ def plan_tcgen05_pipeline(
     #     cute.copy(tcgen05_simt_atom, tcgen05_edge_src, tcgen05_edge_dst, pred=tcgen05_edge_pred)
     # GB300, CUDA graphs over cold inputs, that pair at five AB stages: 7.59
     # us through TMA (1.04 of cuBLAS), 56.9 us through the SIMT store. An
-    # auxiliary epilogue keeps that store below one full tile: its full-tile
-    # TMA store with SIMT fringe tiles is validated with full tiles present.
+    # auxiliary epilogue keeps that store below one full tile (its full-tile
+    # TMA store with SIMT fringe tiles is validated with full tiles present),
+    # except on a materialized launch whose register loads take the
+    # partial-output body, which puts every tile on the TMA store, full tiles
+    # or not: the 91-wide bias root on 256x128 pairs,
+    # whose merged sibling (364 wide) stores through TMA as well.
     tcgen05_use_output_edge_tma_store_for_full_tiles = (
         tcgen05_role_local_m_edge_tma
         or (
@@ -18121,6 +18194,10 @@ def plan_tcgen05_pipeline(
                 n_size >= bn
                 or not env.config_spec.tcgen05.aux_kernel_detected
                 or tcgen05_swapped_colvec_bias
+                or (
+                    tcgen05_materialized_region is not None
+                    and tcgen05_simt_aux_partial_output
+                )
             )
         )
         or tcgen05_one_cta_n_edge_tma_store
@@ -20165,6 +20242,7 @@ def plan_tcgen05_pipeline(
         tcgen05_cp_async_a_layout=tcgen05_cp_async_a_layout,
         tcgen05_cp_async_a=tcgen05_cp_async_a,
         tcgen05_simt_aux_partial_output=tcgen05_simt_aux_partial_output,
+        tcgen05_materialized_region=tcgen05_materialized_region,
         candidate=candidate,
         output_column_major=output_column_major,
         knobs=knobs,
@@ -23167,6 +23245,11 @@ def _emit_mma_pipeline(
             if one_shot_l_slots is not None
             else None
         )
+        if df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True:
+            # A root of a merged launch (``merged_roots``) shares its grid
+            # with the other roots' tiles: its own tile count does not bound
+            # the tiles a CTA runs, so the persistent loop stays.
+            one_shot_work_ctas = None
         tcgen05_one_shot_role_scheduler = (
             plan.tcgen05_pid_is_persistent
             and plan.row_union_plan is None
@@ -23357,6 +23440,7 @@ def _emit_mma_pipeline(
             and not plan.knobs.materialized_pdl
             and plan.tcgen05_subtile_count == 1
             and not plan.tcgen05_cp_async_a
+            and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
             and df.config.get(
                 TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY,
                 TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL,
@@ -25429,6 +25513,7 @@ def _emit_mma_pipeline(
         and not plan.knobs.materialized_pdl
         and tcgen05_epi_warp_groups_value == 1
         and plan.tcgen05_use_tma_store_epilogue
+        and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
         # a grid of co-resident CTAs: a reducer waits on producers dealt to
         # other CTAs, which a second hardware wave would not start
         and plan.knobs.num_sm_multiplier == 1
@@ -29169,9 +29254,12 @@ def _emit_mma_pipeline(
         # The partial-output store's staged rows load one tile ahead on the
         # plain static role-local walk (``scheduler_pids``'
         # ``_tcgen05_row_lookahead_stmts``), where the arena holds a second
-        # slot of each row; elsewhere each tile copies its rows itself.
+        # slot of each row; elsewhere each tile copies its rows itself, a
+        # merged launch (``tcgen05_merge_roots``) included: its next tile may
+        # be another root's, whose rows are other operands.
         tcgen05_partial_output_row_lookahead = (
             tcgen05_partial_output_tma_store
+            and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
             and plan.tcgen05_use_role_local_epi
             and bool(tma_store_role_tile_counter)
             and plan.tcgen05_pid_is_persistent
@@ -29188,16 +29276,30 @@ def _emit_mma_pipeline(
                 TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
             )
             == TCGEN05_C_STORE_MODE_NORMAL
-            and smem.partial_output_row_stage_fits(
-                env.config_spec._cute_tcgen05_config,
-                df.config.config,
-                bm=plan.tcgen05_source_bm,
-                bn=plan.tcgen05_source_bn,
-                bk=plan.bk,
-                cluster_m=plan.tcgen05_cluster_m,
-                ab_stages=plan.tcgen05_ab_stage_count_value,
-                c_stages=plan.tcgen05_c_stage_count_value,
-                slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+            and (
+                smem.partial_output_row_stage_fits(
+                    env.config_spec._cute_tcgen05_config,
+                    df.config.config,
+                    bm=plan.tcgen05_source_bm,
+                    bn=plan.tcgen05_source_bn,
+                    bk=plan.bk,
+                    cluster_m=plan.tcgen05_cluster_m,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    c_stages=plan.tcgen05_c_stage_count_value,
+                    slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+                )
+                if plan.tcgen05_materialized_region is None
+                else smem.region_output_edge_store_fits(
+                    env.config_spec._cute_tcgen05_config,
+                    df.config.config,
+                    plan.tcgen05_materialized_region,
+                    bm=plan.tcgen05_source_bm,
+                    bn=plan.tcgen05_source_bn,
+                    bk=plan.bk,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    c_stages=plan.tcgen05_c_stage_count_value,
+                    row_slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+                )
             )
         )
         # The epilogue-issued aux ring (``epi_tma``) runs one ring across

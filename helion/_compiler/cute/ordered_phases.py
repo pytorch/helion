@@ -282,6 +282,14 @@ def _constant_prelude(
     return result
 
 
+# Tensor methods whose result permutes the dimensions of their input's
+# storage and never copies it.
+_PERMUTED_VIEW_METHODS = ("transpose", "permute", "t", "swapaxes", "swapdims")
+# Views that add a size-1 or a stride-0 (broadcast) dimension: a column-vector
+# operand such as ``b.unsqueeze(1).expand(n, m)``.
+_BROADCAST_VIEW_METHODS = ("unsqueeze", "expand")
+
+
 def _capturable_host_view(
     node: ast.AST, tensor_names: set[str], *, dtype_views: bool = False
 ) -> bool:
@@ -294,6 +302,15 @@ def _capturable_host_view(
     explicit phase barriers still order every device access. The stage wrapper
     receives the same view object created by the outer host, not a new buffer.
     """
+    if (
+        isinstance(node, ast.Name)
+        and node.id in tensor_names
+        and isinstance(node, ExtendedAST)
+        and isinstance(node._type_info, TensorType)
+    ):
+        # A plain alias (``w0a = w0``, as helion.inductor emits for a
+        # reinterpreted argument) is the very object, captured like a view.
+        return True
     if not (
         isinstance(node, ast.Call)
         and isinstance(node, ExtendedAST)
@@ -304,24 +321,43 @@ def _capturable_host_view(
     callee = node.func._type_info
     if (
         isinstance(callee, TensorAttributeType)
-        and callee.attr() in ("reshape", "view", "flatten", "as_strided")
+        and callee.attr()
+        in (
+            "reshape",
+            "view",
+            "flatten",
+            "as_strided",
+            *_PERMUTED_VIEW_METHODS,
+            *_BROADCAST_VIEW_METHODS,
+        )
         and isinstance(node.func, ast.Attribute)
     ):
         owner = node.func.value
         arguments = node.args
+        method = callee.attr()
     elif (
         isinstance(callee, CallableType)
-        and any(callee.value is fn for fn in (torch.reshape, torch.flatten))
+        and any(
+            callee.value is fn
+            for fn in (torch.reshape, torch.flatten, torch.transpose, torch.permute)
+        )
         and node.args
     ):
         owner, *arguments = node.args
+        method = callee.value.__name__
     else:
         return False
     if not (
-        isinstance(owner, ast.Name)
-        and owner.id in tensor_names
-        and isinstance(owner, ExtendedAST)
+        isinstance(owner, ExtendedAST)
         and isinstance(owner._type_info, TensorType)
+        and (
+            (isinstance(owner, ast.Name) and owner.id in tensor_names)
+            # a broadcast of a captured view (``b.unsqueeze(1).expand(...)``)
+            or (
+                method in _BROADCAST_VIEW_METHODS
+                and _capturable_host_view(owner, tensor_names)
+            )
+        )
     ):
         return False
 
@@ -339,12 +375,24 @@ def _capturable_host_view(
         and base.untyped_storage()._cdata == view.untyped_storage()._cdata
     ):
         return False
-    if isinstance(callee, TensorAttributeType) and callee.attr() == "as_strided":
+    if method == "as_strided":
         # as_strided has an exact alias contract even when its extent, strides
         # and offset differ from the input. Torch checks the storage bounds
         # when the outer host creates this very object, which is then passed
         # unchanged to every stage. Never classify it as a fresh allocation.
         return base.dtype == view.dtype
+    if method in _BROADCAST_VIEW_METHODS:
+        # Adding a size-1 or a stride-0 dimension never copies either: the
+        # same storage at the same offset, passed unchanged to every stage.
+        return env.known_equal(base.storage_offset(), view.storage_offset())
+    if method in _PERMUTED_VIEW_METHODS:
+        # A permutation of the dimensions never copies: the view is the same
+        # storage with its strides permuted (a transposed operand read
+        # MN-major by a stage), passed unchanged to every stage like any
+        # other captured view.
+        return env.known_equal(
+            base.storage_offset(), view.storage_offset()
+        ) and env.known_equal(base.numel(), view.numel())
     # ``view(dtype)`` names the same bytes as elements of another size: the
     # span is compared in bytes, and both sides must be dense below.
     if not (
@@ -424,6 +472,88 @@ def _ordered_phase_bundle(
     )
     roots = [phase.root_nodes[0] for phase in ir.phases]
     return _capture_phase_bundle(host, ir, roots)
+
+
+def independent_roots(ir: DeviceIR) -> bool:
+    """Several top-level grid loops in one phase with no tile dependency
+    between them (no ``hl.barrier()``, no implicit dependency stage, and no
+    root reading or writing the storage another root writes): like barrier
+    phases, they may run as ordered launches of single roots.
+
+    The storage check stands on its own: the search surface asks before the
+    tile dependency graph installs the implicit stages, and a producer and
+    its consumer then still share one phase."""
+    if not (
+        len(ir.root_ids) > 1
+        and len(ir.phases) == 1
+        and not ir.implicit_dependency_starts
+    ):
+        return False
+    accesses = [_root_storage_accesses(ir, root) for root in ir.root_ids]
+    for index, (_reads, writes) in enumerate(accesses):
+        for other, (other_reads, other_writes) in enumerate(accesses):
+            if other == index or not writes:
+                continue
+            touched = other_reads | other_writes
+            if _UNKNOWN_STORAGE in writes and touched:
+                return False
+            if _UNKNOWN_STORAGE in touched or writes & touched:
+                return False
+    return True
+
+
+# The storage of a memory op whose buffer has no fake tensor: it conflicts
+# with every access of another root.
+_UNKNOWN_STORAGE = object()
+
+
+def _root_storage_accesses(
+    ir: DeviceIR, root_id: int
+) -> tuple[set[object], set[object]]:
+    """The storages one root's loads read and its stores and atomics write:
+    those of the buffers they address (``_accessed_tensor_fake``: a view and
+    its base share one)."""
+    from ...language import atomic_ops
+    from ...language import memory_ops
+    from ..device_ir_analysis import _accessed_tensor_fake
+    from .materialized_fission_codegen import _region_graph_ids
+
+    reads: set[object] = set()
+    writes: set[object] = set()
+    for graph_id in _region_graph_ids(ir.graphs, root_id, allow_conditionals=True):
+        for node in ir.graphs[graph_id].graph.nodes:
+            if node.op != "call_function":
+                continue
+            atomic = node.target in atomic_ops.ATOMIC_OPS
+            if not (atomic or node.target in (memory_ops.load, memory_ops.store)):
+                continue
+            value = _accessed_tensor_fake(node)
+            storage = (
+                value.untyped_storage()._cdata
+                if value is not None
+                else _UNKNOWN_STORAGE
+            )
+            if node.target is memory_ops.load or atomic:
+                reads.add(storage)
+            if node.target is memory_ops.store or atomic:
+                writes.add(storage)
+    return reads, writes
+
+
+def _independent_roots_bundle(
+    host: HostFunction, ir: DeviceIR
+) -> tuple[HostFunction, MaterializedFissionPlan]:
+    """Prove independent roots can launch as ordered single roots."""
+    _require(independent_roots(ir), "roots are not independent")
+    _require(
+        all(
+            node.target not in (_tracing_ops._if, _tracing_ops._while_loop)
+            for graph in ir.graphs
+            for node in graph.graph.nodes
+        ),
+        "runtime control flow inside independent roots",
+    )
+    return _capture_phase_bundle(host, ir, list(ir.phases[0].root_nodes))
 
 
 def _capture_phase_bundle(
@@ -530,7 +660,9 @@ def _capture_phase_bundle(
                         statement.value, tensor_names, dtype_views=dtype_views
                     )
                 ),
-                "host tensor prelude must allocate fresh storage or a proved contiguous view or explicit storage view",
+                "host tensor prelude must allocate fresh storage, alias an argument, "
+                "or take a proved contiguous view, a permutation, a broadcast or an "
+                "explicit storage view, captured whole",
             )
             captures.extend(targets)
             tensor_names.update(targets)
@@ -568,6 +700,15 @@ def ordered_phases_supported(host: HostFunction, ir: DeviceIR) -> bool:
     return True
 
 
+def independent_roots_supported(host: HostFunction, ir: DeviceIR) -> bool:
+    """Whether independent roots can lower as ordered single-root launches."""
+    try:
+        _independent_roots_bundle(host, ir)
+    except exc.BackendUnsupported:
+        return False
+    return True
+
+
 def generate_ordered_phases(
     host: HostFunction,
     config: Config,
@@ -577,13 +718,17 @@ def generate_ordered_phases(
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
 ) -> ast.Module:
-    """Bundle one complete root per explicit barrier phase.
+    """Bundle one complete root per explicit barrier phase, or per root of a
+    kernel whose roots are independent (``independent_roots``).
 
     Separate launches implement the existing grid-wide ordering contract.
     The ordinary compiler has already checked each phase's memory dependencies;
     this path does not infer additional synchronization for unmarked loops.
     """
-    bundle, plan = _ordered_phase_bundle(host, host.device_ir)
+    if independent_roots(host.device_ir):
+        bundle, plan = _independent_roots_bundle(host, host.device_ir)
+    else:
+        bundle, plan = _ordered_phase_bundle(host, host.device_ir)
     return generate_materialized_fission(
         bundle,
         config,
