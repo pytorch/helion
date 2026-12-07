@@ -151,6 +151,7 @@ from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
@@ -742,6 +743,22 @@ def split_k_search_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     return split_k_admissible_choices(state)
 
 
+def region_split_k_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The ``tcgen05_region_split_k`` entries the GEMM launches of
+    independent roots offer (``TCGEN05_SPLIT_K_SEARCH_CHOICES``, 1 first):
+    none under ``split_k_reduction="none"``, which keeps every K loop
+    unsplit, nor for a chain of dependent phases, whose launches read one
+    another's outputs.  ``repair._region_split_k_refusal`` judges each
+    launch's entry."""
+    if (
+        state.split_k_reduction == "none"
+        or not state.region_merge_search_enabled
+        or len(state.materialized_matmul_block_ids) < 2
+    ):
+        return ()
+    return TCGEN05_SPLIT_K_SEARCH_CHOICES
+
+
 def split_k_exchange_admitted(state: CuteTcgen05Config) -> bool:
     """Whether a K-split cluster (``tcgen05_cluster_split_k``) may exchange
     its partials rounded to the output dtype
@@ -930,7 +947,10 @@ def prepare_normalization(
         and config.get("tcgen05_cluster_n", 1) == 2
     ):
         config["tcgen05_cluster_n"] = 1
-    repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
+    if not state.materialized_matmul_block_ids:
+        # (independent GEMM roots: ``repair._normalize_region_aligned_n``,
+        # once their merged launch has tied the roots' tiles)
+        repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
     repair._normalize_warp_mma_family(state, config, fix_invalid=fix_invalid)
     repair._normalize_batch_raster(state, config, fix_invalid=fix_invalid)
     repair._normalize_persistent_grid_cap(state, config, fix_invalid=fix_invalid)
@@ -1943,7 +1963,11 @@ def optional_fragments(
     if not for_search:
         fragments[TILE_N_KEY] = EnumFragment((0, *ALL_ALIGNED_N_CHOICES))
         fragments[SWAP_AB_KEY] = EnumFragment((False, True))
-    elif all_aligned_widths:
+    elif all_aligned_widths or (
+        all_aligned_widths := facts.region_all_aligned_n_widths(state)
+    ):
+        # (a merged launch of independent roots reads its ring depth from
+        # ``tcgen05_region_ab_stages``, which its widths leave alone)
         fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
     if for_search and swapped_aligned_widths:
         fragments[SWAP_AB_KEY] = EnumFragment((False, True))
@@ -2008,6 +2032,11 @@ def optional_fragments(
         fragments["tcgen05_region_c_stages"] = ListOf(
             EnumFragment((0, 2, 4)), len(state.materialized_matmul_block_ids)
         )
+        if region_split_k_choices(state):
+            fragments[TCGEN05_REGION_SPLIT_K_CONFIG_KEY] = ListOf(
+                EnumFragment(region_split_k_choices(state)),
+                len(state.materialized_matmul_block_ids),
+            )
     if region_chain:
         fragments[TCGEN05_REGION_PID_TYPES_CONFIG_KEY] = ListOf(
             EnumFragment(cast("tuple[str, ...]", region_pid_type_choices(state))),

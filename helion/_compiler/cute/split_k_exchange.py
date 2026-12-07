@@ -394,7 +394,13 @@ def render_split_k_exchange_persistent(
     ``num_sm_multiplier``), and the SMs free of other work at launch, as
     every persistent kernel assumes for its throughput (another kernel
     holding SMs delays the units it displaces, and with them their tiles'
-    reducers, until it ends).
+    reducers, until it ends).  On a CLC launch (``clc_persistent``),
+    progress assumes Blackwell's in-order hardware cluster hand-out (all
+    producer splits precede all reducer splits in unit order, so a cluster's
+    scheduler warp never claims an unstarted producer behind its own waiting
+    reducer) and additionally bounds the split root's output tiles (one
+    waiting reducer each) strictly below the launch's resident clusters
+    (``num_sm // cluster_m``) so reducers cannot fill every SM.
 
     The alternative, the flat pipeline's (``render_split_k_exchange``):
     every split writes its slab, fences, takes a ticket and the last to

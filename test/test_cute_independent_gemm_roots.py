@@ -36,9 +36,9 @@ Roots that read their operands through transposed host views (``v.transpose(
 1, 2)``) launch and merge too: the ordered launches capture each view. So do
 roots reading host aliases of the arguments (``w0a = w0``). Roots reading a
 transposed frame's column bias through a broadcast view
-(``b.unsqueeze(1).expand(n, m)``) launch per root only: a 16-bit epilogue's
-broadcast columns have no pipeline SMEM model, so neither the region
-pipelines nor the merge is offered.
+(``b.unsqueeze(1).expand(n, m)``) are captured without copying and also take
+the region pipelines and merged launches once column-vector bias SMEM facts
+are modeled.
 """
 
 from __future__ import annotations
@@ -658,13 +658,16 @@ def test_host_aliases_of_arguments_keep_the_per_root_launches() -> None:
     assert stage.count("_launcher(") == 1
 
 
-def test_a_broadcast_column_bias_keeps_the_per_root_launches() -> None:
+def test_a_broadcast_column_bias_captures_per_root_default_and_offers_regions() -> None:
     # A per-row bias in the transposed frame, read through a host view that
     # adds a size-1 and then a stride-0 dimension: no copy, captured like
-    # any other view, and each root's tcgen05 epilogue adds its column.
+    # any other view, each root's tcgen05 epilogue adds its column, and both
+    # region pipelines and merged launches are offered.
     bound = _bound("column_biased", 64, 512, (1024, 512))
     state = bound.config_spec._cute_tcgen05_config
     assert len(state.materialized_matmul_block_ids) == 2
+    assert surface.region_pid_type_choices(state) is not None
+    assert any(s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) for s in _seeds(bound))
     code = _render(bound, bound.config_spec.default_config())
     stages = stage_sources(code)
     assert len(stages) == 2
@@ -801,29 +804,135 @@ def test_repair_ties_the_launches_to_the_first_root() -> None:
     assert (config["tcgen05_cluster_m"], config["tcgen05_cta_group"]) == (2, "two")
 
 
-def test_roots_with_unlike_edge_tiles_launch_per_root() -> None:
-    # On every merged tile one root's N ends in a partial tile and the
-    # other's does not: the partial root stores its edge tiles through the
-    # output-edge store (TMA or predicated copies), whose setup the
-    # whole-tile root's kernel lacks, so no merged seed is made and repair
-    # runs the roots per launch.
+def test_roots_with_unlike_edge_tiles_merge_under_combined_edges() -> None:
+    # One root ends N whole (1024) and the other ends in a partial tile
+    # (520): every root of the merged launch lowers under the launch's
+    # combined edge flags, so whole- and partial-tile roots render the same
+    # setup and TMA store statements and merge into one launch.
     bound = _bound("two", 1024, 512, (1024, 520))
-    spec = bound.config_spec
-    assert not any(
-        seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) for seed in _seeds(bound)
+    merged = [
+        seed
+        for seed in _seeds(bound)
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    ]
+    assert merged
+    code = _render(bound, merged[0])
+    assert "_helion__two_projections__merged" in code
+    # An aligned root beside an odd-row root (85 columns, 170-byte rows, no
+    # TMA store) also agrees on the SIMT store even at ab=2, where the
+    # aligned root alone would fit the output-edge TMA store.
+    odd = _bound("two", 1024, 512, (128, 85))
+    odd_merged = next(
+        dict(seed.config)
+        for seed in _seeds(odd)
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
     )
-    config = dict(spec.default_config().config)
-    config.update(
-        block_sizes=[128, 128, 64] * 2,
-        tcgen05_region_pid_types=["persistent_blocked"] * 2,
-        tcgen05_region_ab_stages=[4, 4],
-        **{TCGEN05_MERGE_ROOTS_CONFIG_KEY: True},
+    odd_merged["tcgen05_region_ab_stages"] = [2, 2]
+    odd.config_spec.normalize(odd_merged)
+    assert "_helion__two_projections__merged" in _render(
+        odd, helion.Config(**odd_merged)
     )
-    strict = dict(config)
-    spec.normalize(config, _fix_invalid=True)
-    assert config[TCGEN05_MERGE_ROOTS_CONFIG_KEY] is False
-    with pytest.raises(exc.InvalidConfig, match="partial tile"):
-        spec.normalize(strict)
+    # Whole-N beside partial-N on a 256-wide pair at ab=2: both roots agree
+    # on ``tcgen05_plain_narrow_subtile`` instead of splitting on ``covers_n``.
+    wide = _bound("two", 256, 512, (512, 520))
+    wide_cfg = dict(wide.config_spec.default_config().config) | {
+        "block_sizes": [256, 256, 64] * 2,
+        "tcgen05_cta_group": "two",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_region_pid_types": ["persistent_blocked"] * 2,
+        "tcgen05_region_ab_stages": [2, 2],
+        TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+    }
+    wide.config_spec.normalize(wide_cfg)
+    assert "_helion__two_projections__merged" in _render(
+        wide, helion.Config(**wide_cfg)
+    )
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _two_col_major_projections(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    y0 = torch.empty([w0.size(0), m], dtype=x.dtype, device=x.device).t()
+    y1 = torch.empty([w1.size(0), m], dtype=x.dtype, device=x.device).t()
+    for tile_m, tile_n in hl.tile([m, w0.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w0[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc.to(x.dtype)
+    for tile_m, tile_n in hl.tile([m, w1.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w1[tile_n, tile_k].T)
+        y1[tile_m, tile_n] = acc.to(x.dtype)
+    return y0, y1
+
+
+def test_column_major_merged_roots_keep_tma_store() -> None:
+    # Column-major destinations (``materialized_output_tma_legal`` checked
+    # with ``candidate.output_column_major``) keep the TMA store when merged.
+    with cpu_target():
+        bound = _two_col_major_projections._bind_isolated(
+            (
+                torch.empty(256, 256, dtype=torch.bfloat16),
+                torch.empty(256, 256, dtype=torch.bfloat16),
+                torch.empty(256, 256, dtype=torch.bfloat16),
+            )
+        )
+        assert all(bound.config_spec._cute_tcgen05_config.materialized_output_tma_legal)
+        merged = next(
+            seed
+            for seed in _seeds(bound)
+            if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        )
+        code = _render(bound, merged)
+    assert "_helion__two_col_major_projections__merged" in code
+    assert "tma_store" in code and "CopyR2GOp" not in code
+
+
+def test_skinny_64_row_roots_merge_with_a_partial_n_root_on_one_cta() -> None:
+    # bf16 64x4096 into N = (8192, 8): the 64-row one-CTA merged seed takes
+    # 64x64x64 at 12 AB stages (129 CTAs, one wave) across the whole 8192
+    # root and the partial 8-column root.
+    bound = _bound("two", 64, 4096, (8192, 8))
+    one_cta = [
+        seed
+        for seed in _seeds(bound)
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        and seed.config.get("tcgen05_cluster_m") == 1
+    ]
+    assert {
+        (
+            tuple(seed.config["block_sizes"][:3]),
+            seed.config["tcgen05_region_ab_stages"][0],
+        )
+        for seed in one_cta
+    } == {((64, 64, 64), 12), ((64, 64, 128), 6)}
+    assert "_helion__two_projections__merged" in _render(bound, one_cta[0])
+
+
+def test_mixed_n_edge_tall_roots_seed_the_narrow_pair_with_deep_ring() -> None:
+    # bf16 39200x192 into N = (64, 48, 64): only the middle root ends N
+    # partially on 64-wide tiles, and K=192 has 3 k-blocks across 462 pair
+    # tiles (multi-wave). The merged seed takes 256x64x64 (not 128x64 or
+    # 256x128) with a ring past the 3-step K loop.
+    bound = _bound("three", 39200, 192, (64, 48, 64))
+    merged = [
+        seed
+        for seed in _seeds(bound)
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+    ]
+    assert len(merged) == 1
+    assert merged[0].config["block_sizes"][:3] == [256, 64, 64]
+    assert merged[0].config["tcgen05_region_ab_stages"][0] > 3
+    assert "_helion__three_projections__merged" in _render(bound, merged[0])
 
 
 def test_merged_launch_walks_the_concatenated_tiles() -> None:
@@ -1980,3 +2089,204 @@ def test_region_launches_keep_the_simt_store_for_unaligned_rows() -> None:
     for stage in stage_sources(_render(bound, helion.Config.from_dict(config))):
         assert "tcgen05_tma_store_atom" not in stage
         assert "cute.nvgpu.CopyR2GOp()" in stage
+
+
+def test_merged_m_pair_seed_and_render() -> None:
+    # 4096x7168 into N=(1536, 576): 72 M-paired 512x256 pairs fill 0.95 of a
+    # 76-pair wave (0.97 on the 74-pair CPU target), so the merged 512x256x64
+    # seed is offered alongside 256x256x64 and renders with the _tcgen05_msub
+    # two-subtile epilogue loop over both roots (root 0 whole N, root 1 N edge).
+    bound = _bound("two", 4096, 7168, (1536, 576))
+    m_pair_seeds = [
+        seed
+        for seed in _seeds(bound)
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        and seed.config["block_sizes"][:3] == [512, 256, 64]
+    ]
+    assert len(m_pair_seeds) == 1
+    seed = m_pair_seeds[0]
+    assert seed.config["block_sizes"] == [512, 256, 64, 512, 256, 64]
+    assert seed.config["tcgen05_region_ab_stages"] == [4, 4]
+    assert seed.config["tcgen05_c_stages"] == 2
+    assert seed.config["tcgen05_region_pid_types"] == ["persistent_blocked"] * 2
+    (stage,) = stage_sources(_render(bound, seed))
+    assert "_tcgen05_msub" in stage
+    assert "min(72," in stage
+
+    # Small grid (512x256 into N=(512, 256) = 3 pairs) does not seed 512x256,
+    # while an explicit 512x256x64 merged config still normalizes and renders.
+    small = _bound("two", 512, 256, (512, 256))
+    assert not [
+        s
+        for s in _seeds(small)
+        if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        and s.config["block_sizes"][0] == 512
+    ]
+    explicit = dict(
+        _merged_seed(small).config,
+        block_sizes=[512, 256, 64, 512, 256, 64],
+        tcgen05_region_ab_stages=[4, 4],
+    )
+    small.config_spec.normalize(explicit, _fix_invalid=False)
+    (small_stage,) = stage_sources(_render(small, helion.Config.from_dict(explicit)))
+    assert "_tcgen05_msub" in small_stage
+
+    # Biased roots and unaligned-row roots keep M capped at 256 (M-paired
+    # requires plain epilogues and TMA-legal stores).
+    biased = _bound("biased", 4096, 7168, (1536, 576))
+    assert all(b.max_size <= 256 for b in biased.config_spec.block_sizes)
+    unaligned = _bound("two", 4096, 1024, (91, 364))
+    assert all(b.max_size <= 256 for b in unaligned.config_spec.block_sizes)
+
+
+def test_region_m_pair_validation_and_repair() -> None:
+    bound = _bound("two", 4096, 7168, (1536, 576))
+    base_512 = dict(
+        _merged_seed(bound).config,
+        block_sizes=[512, 256, 64, 512, 256, 64],
+        tcgen05_region_ab_stages=[4, 4],
+        tcgen05_region_c_stages=[2, 2],
+    )
+
+    # 1. Flat (unmerged) launch refuses bm=512 strictly and clamps to 256 on repair.
+    flat = dict(
+        base_512,
+        tcgen05_cta_group="auto",
+        tcgen05_cluster_m=1,
+        tcgen05_region_pid_types=["inherit", "inherit"],
+        **{TCGEN05_MERGE_ROOTS_CONFIG_KEY: False},
+    )
+    with pytest.raises(exc.InvalidConfig, match="block_m=512"):
+        bound.config_spec.normalize(dict(flat), _fix_invalid=False)
+    repaired_flat = dict(flat)
+    bound.config_spec.normalize(repaired_flat, _fix_invalid=True)
+    assert repaired_flat["block_sizes"] == [256, 256, 64, 256, 256, 64]
+
+    # 2. Non-256 N tile (512x128) refuses strictly and repairs to 256x128 while
+    # keeping the two-CTA persistent schedule.
+    narrow_n = dict(base_512, block_sizes=[512, 128, 64, 512, 128, 64])
+    with pytest.raises(exc.InvalidConfig, match="block_m=512"):
+        bound.config_spec.normalize(dict(narrow_n), _fix_invalid=False)
+    repaired_n = dict(narrow_n)
+    bound.config_spec.normalize(repaired_n, _fix_invalid=True)
+    assert repaired_n["block_sizes"] == [256, 128, 64, 256, 128, 64]
+    assert repaired_n["tcgen05_cta_group"] == "two"
+    assert repaired_n["tcgen05_cluster_m"] == 2
+
+    # 3. SMEM budget: c_stages=4 at ab=4 overflows 512x256, while ab=3 fits.
+    overflow = dict(base_512, tcgen05_region_c_stages=[4, 4])
+    with pytest.raises(exc.InvalidConfig, match="SMEM"):
+        bound.config_spec.normalize(dict(overflow), _fix_invalid=False)
+    c4_ab3 = dict(
+        base_512,
+        tcgen05_region_c_stages=[4, 4],
+        tcgen05_region_ab_stages=[3, 3],
+    )
+    bound.config_spec.normalize(c4_ab3, _fix_invalid=False)
+
+    # 4. Split-K refuses bm=512 (M-paired uses both accumulator stages).
+    split = dict(base_512, tcgen05_region_split_k=[2, 1])
+    with pytest.raises(exc.InvalidConfig, match="one accumulator|whole tiles"):
+        bound.config_spec.normalize(dict(split), _fix_invalid=False)
+
+    # 5. Per-root mixed 512x256 (root 0) + 256x256 (root 1) renders cleanly.
+    per_root = dict(
+        base_512,
+        block_sizes=[512, 256, 64, 256, 256, 64],
+        tcgen05_region_ab_stages=[4, 6],
+        **{TCGEN05_MERGE_ROOTS_CONFIG_KEY: False},
+    )
+    bound.config_spec.normalize(per_root, _fix_invalid=False)
+    s0, s1 = stage_sources(_render(bound, helion.Config.from_dict(per_root)))
+    assert "_tcgen05_msub" in s0
+    assert "_tcgen05_msub" not in s1
+
+    # 6. Merged launch where root 1 has an M edge (1000 % 512 != 0): root 1's
+    # ceiling stays 256 so merge clamps M to 256 under repair and refuses strictly.
+    m_edge = _bound_independent(((4096, 1536, 7168), (1000, 576, 7168)))
+    m_edge_cfg = dict(
+        _merged_seed(m_edge).config,
+        block_sizes=[512, 256, 64, 256, 256, 64],
+        tcgen05_region_ab_stages=[4, 4],
+        **{TCGEN05_MERGE_ROOTS_CONFIG_KEY: True},
+    )
+    with pytest.raises(exc.InvalidConfig):
+        m_edge.config_spec.normalize(dict(m_edge_cfg), _fix_invalid=False)
+    repaired_me = dict(m_edge_cfg)
+    m_edge.config_spec.normalize(repaired_me, _fix_invalid=True)
+    assert repaired_me["block_sizes"][0] == 256
+    assert repaired_me["block_sizes"][3] == 256
+
+    # 7. Persistent 512-row root beside a flat (inherit) sibling: strict
+    # normalization and rendering succeed; reversing which root is flat is
+    # refused strictly and repaired to 256.
+    mixed_flat = dict(
+        base_512,
+        block_sizes=[512, 256, 64, 128, 128, 64],
+        tcgen05_region_pid_types=["persistent_blocked", "inherit"],
+        tcgen05_region_ab_stages=[4, 2],
+        **{TCGEN05_MERGE_ROOTS_CONFIG_KEY: False},
+    )
+    bound.config_spec.normalize(mixed_flat, _fix_invalid=False)
+    ms0, ms1 = stage_sources(_render(bound, helion.Config.from_dict(mixed_flat)))
+    assert "_tcgen05_msub" in ms0
+    assert "_tcgen05_msub" not in ms1
+    flat_512_sibling = dict(
+        mixed_flat,
+        tcgen05_region_pid_types=["inherit", "persistent_blocked"],
+    )
+    with pytest.raises(exc.InvalidConfig, match="block_m=512"):
+        bound.config_spec.normalize(dict(flat_512_sibling), _fix_invalid=False)
+    repaired_sib = dict(flat_512_sibling)
+    bound.config_spec.normalize(repaired_sib, _fix_invalid=True)
+    assert repaired_sib["block_sizes"][0] == 256
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _plain_and_biased_projections(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor, b1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    y0 = torch.empty([m, w0.size(0)], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, w1.size(0)], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, w0.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w0[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc.to(x.dtype)
+    for tile_m, tile_n in hl.tile([m, w1.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w1[tile_n, tile_k].T)
+        y1[tile_m, tile_n] = (acc + b1[tile_n].to(torch.float32)).to(x.dtype)
+    return y0, y1
+
+
+def test_region_m_pair_excludes_mixed_aux_and_batch_one_rank3() -> None:
+    # A plain root beside a biased root keeps M capped at 256 because codegen
+    # gates M-paired tiles on the host-wide aux_kernel_detected flag.
+    with cpu_target():
+        mixed_aux = _plain_and_biased_projections._bind_isolated(
+            (
+                torch.empty(4096, 7168, dtype=torch.bfloat16),
+                torch.empty(1536, 7168, dtype=torch.bfloat16),
+                torch.empty(576, 7168, dtype=torch.bfloat16),
+                torch.empty(576, dtype=torch.bfloat16),
+            )
+        )
+    assert all(b.max_size <= 256 for b in mixed_aux.config_spec.block_sizes)
+    assert not [s for s in _seeds(mixed_aux) if 512 in s.config["block_sizes"]]
+
+    # A rank-3 batched root with batch=1 still carries a leading passthrough
+    # axis (which codegen's M-paired gate refuses), so M stays capped at 256
+    # and no 512x256 seed is emitted.
+    with cpu_target():
+        batch1 = _two_rank3_batched_projections._bind_isolated(
+            (
+                torch.empty(1, 4096, 7168, dtype=torch.bfloat16),
+                torch.empty(1, 7168, 1536, dtype=torch.bfloat16),
+                torch.empty(1, 7168, 768, dtype=torch.bfloat16),
+            )
+        )
+    assert all(b.max_size <= 256 for b in batch1.config_spec.block_sizes)
+    assert not [s for s in _seeds(batch1) if 512 in s.config["block_sizes"]]

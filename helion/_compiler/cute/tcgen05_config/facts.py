@@ -29,6 +29,7 @@ from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_CHOICES
 from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import DenseAlignedNPlan
@@ -41,6 +42,7 @@ from ..dense_aligned_n import dense_aligned_n_defaults
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import dense_aligned_n_plan
 from ..dense_aligned_n import dense_aligned_n_sixteen_bit
+from ..dense_aligned_n import merged_one_cta_aligned_n_widths
 from ..dense_aligned_n import one_cta_aligned_n_config
 from ..dense_aligned_n import one_cta_aligned_n_defaults
 from ..dense_aligned_n import one_cta_aligned_n_widths
@@ -76,12 +78,14 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODES_STAGED
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
@@ -90,7 +94,10 @@ from ..tcgen05_constants import TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -755,6 +762,8 @@ def region_launch_config(
     (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), while an ``inherit``
     launch sheds the cluster; a non-zero ``tcgen05_region_ab_stages`` /
     ``tcgen05_region_c_stages`` entry replaces the shared ring depth; a
+    ``tcgen05_region_split_k`` entry above 1 becomes the launch's
+    ``tcgen05_split_k`` (its persistent split units); a
     launch that does not own a shared-fanout pair drops the fanout and
     its placement; a launch with no operand a staged ring carries (none,
     or only a boolean mask) takes the register aux reads, and one without
@@ -782,6 +791,13 @@ def region_launch_config(
             count = stages[region]
             if type(count) is int and count:
                 launch[f"tcgen05_{kind}_stages"] = count
+    splits = launch.pop(TCGEN05_REGION_SPLIT_K_CONFIG_KEY, None)
+    if isinstance(splits, list) and region < len(splits):
+        split = splits[region]
+        if type(split) is int and split > 1:
+            # the launch's (tile, split) units (``CuteTcgen05MatmulPlan
+            # .persistent_split_k``)
+            launch[TCGEN05_SPLIT_K_CONFIG_KEY] = split
     if launch.get(FANOUT_CONFIG_KEY) == "shared":
         if owns_fanout_pair is None:
             axes = set(state.materialized_matmul_block_ids[region])
@@ -984,9 +1000,23 @@ def _dense_aligned_n_plan(
     config: dict[str, object],
     *,
     partial_output_row_slots: int = 0,
+    region: int | None = None,
 ) -> DenseAlignedNPlan | None:
+    """The aligned-N plan of the GEMM ``config`` tiles: the standalone GEMM,
+    or -- with ``region``, by default the launch being rendered
+    (``CuteTcgen05Config.render_region``) -- that GEMM launch of independent
+    roots (``_region_dense_aligned_n_plan``)."""
     if config.get(TILE_N_KEY, 0) == 0:
         return None
+    if region is None:
+        region = state.render_region
+    if region is not None:
+        return _region_dense_aligned_n_plan(
+            state,
+            config,
+            region,
+            partial_output_row_slots=partial_output_row_slots,
+        )
     view = _matmul_config_view(state, config)
     bounds = _dense_aligned_n_bounds(state)
     swapped = config.get(SWAP_AB_KEY) is True
@@ -1079,6 +1109,333 @@ def _dense_aligned_n_plan(
         ),
         partial_output_row_slots=0 if swapped else partial_output_row_slots,
     )
+
+
+def _region_dense_aligned_n_plan(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    region: int,
+    *,
+    partial_output_row_slots: int = 0,
+) -> DenseAlignedNPlan | None:
+    """``_dense_aligned_n_plan`` for GEMM launch ``region`` of independent
+    roots: the launch's own dense facts
+    (``CuteTcgen05Config.materialized_dense_gemm_facts``), tile bounds,
+    pipeline SMEM facts and bias rows (``materialized_row_operands``), on
+    the CTA pair's 256-row tile (no M-paired tile) or the single-CTA
+    aligned-N tile (64 or 128 rows).  ``config`` is the
+    launch's config (``region_launch_config``)."""
+    if region >= len(state.materialized_dense_gemm_facts):
+        return None
+    dense = state.materialized_dense_gemm_facts[region]
+    view = _matmul_config_view(state, config, region=region)
+    if (
+        dense is None
+        or view is None
+        or dense.block_ids != state.materialized_matmul_block_ids[region]
+        or dense.shape != state.materialized_matmul_shapes[region]
+        # The merged launch runs the family's 256-row CTA pair or its
+        # one-CTA tile (64 or 128 rows); the 128-row pair prices whole
+        # carrier tiles.
+        or not (
+            (
+                config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+                and config.get("tcgen05_cluster_m") == 2
+                and view[0][view[1]] == TCGEN05_TWO_CTA_BLOCK_M
+            )
+            or (
+                config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") != "two"
+                and config.get("tcgen05_cluster_m", 1) == 1
+                and view[0][view[1]] in ONE_CTA_ALIGNED_N_BLOCK_MS
+            )
+        )
+    ):
+        return None
+    bounds = []
+    for axis in dense.block_ids:
+        spec = state.config_spec.block_sizes.block_id_lookup(axis)
+        if spec.bounded_by_block_id is not None:
+            return None
+        fragment = cast("BlockSizeFragment", spec._fragment(state.config_spec))
+        bounds.append(
+            (max(spec.min_size, fragment.low), min(spec.max_size, fragment.high))
+        )
+    # A pinned N block is an exact tile, not a carrier that may shrink.
+    if bounds[1][0] == bounds[1][1]:
+        return None
+    blocks, mi, ni, ki = view
+    # The launch's own entries of the per-grid keys (one per root's grid),
+    # which the family pins as a standalone GEMM's (``loop_orders``).
+    spec = state.config_spec
+    region_config = dict(config)
+    for key, keyed in (
+        ("loop_orders", spec.loop_orders),
+        ("l2_groupings", spec.l2_groupings),
+    ):
+        values = config.get(key)
+        if isinstance(values, list) and dense.block_ids[0] in keyed.valid_block_ids():
+            index = keyed.block_id_to_index(dense.block_ids[0])
+            if index < len(values):
+                region_config[key] = [values[index]]
+    return dense_aligned_n_plan(
+        dense,
+        region_config,
+        cast("tuple[int, int, int]", (blocks[mi], blocks[ni], blocks[ki])),
+        bounds=cast(
+            "tuple[tuple[int, int], tuple[int, int], tuple[int, int]]", tuple(bounds)
+        ),
+        sm_pairs=_sm_pairs(state),
+        sm_count=state.device_sm_count,
+        batched_partial_tiles=state.flat_edge_tma,
+        smem_facts=state.materialized_pipeline_facts[region],
+        row_stage_itemsizes=tuple(
+            dtype.itemsize for dtype, _extent in state.materialized_row_operands[region]
+        ),
+        partial_output_row_slots=partial_output_row_slots,
+    )
+
+
+def merged_aligned_n_config(
+    state: CuteTcgen05Config, config: dict[str, object], width: int
+) -> dict[str, object]:
+    """``config``, a merged launch of independent roots
+    (``tcgen05_merge_roots``), on the aligned-N family's tile at physical
+    width ``width``: every root's 256-row CTA pair behind the power-of-two
+    carrier ``carrier_n(width)`` with 64-deep K blocks (the 16-bit pair of
+    ``dense_aligned_n_plan``), its auxiliary loads after the accumulator
+    wait (the placement the family pins).  bf16 1000x2880 into N = 4096,
+    512, 512 at width 144: 116 + 16 + 16 = 148 tiles of 256x144, 1.95
+    waves of 76 pairs (the 256x256 pair: 80 tiles, 1.05 waves)."""
+    values = dict(config)
+    blocks = list(cast("list[object]", values["block_sizes"]))
+    for axes in state.materialized_matmul_block_ids:
+        for axis, size in zip(
+            axes,
+            (
+                TCGEN05_TWO_CTA_BLOCK_M,
+                carrier_n(width),
+                DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+            ),
+            strict=True,
+        ):
+            index = _config_block_index(state, axis)
+            if index is not None and index < len(blocks):
+                blocks[index] = size
+    values["block_sizes"] = blocks
+    values[TILE_N_KEY] = width
+    values["tcgen05_cluster_m"] = 2
+    values["tcgen05_cluster_n"] = 1
+    values[TCGEN05_CTA_GROUP_CONFIG_KEY] = "two"
+    # The values the family pins (``dense_aligned_n_defaults``) where the
+    # config gives others: each root's grid order, the swizzle, the grid
+    # multiplier, the layout overrides, the aux placement.
+    orders = values.get("loop_orders")
+    if isinstance(orders, list):
+        orders = list(orders)
+        keyed = state.config_spec.loop_orders
+        for axes in state.materialized_matmul_block_ids:
+            if axes[0] in keyed.valid_block_ids():
+                index = keyed.block_id_to_index(axes[0])
+                if index < len(orders) and isinstance(orders[index], list):
+                    # the identity of the root's own grid (a batched root's
+                    # leads with its batch axis)
+                    orders[index] = list(range(len(orders[index])))
+        values["loop_orders"] = orders
+    for key, pinned in (
+        ("tcgen05_l2_swizzle_size", 1),
+        ("num_sm_multiplier", 1),
+        (
+            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
+            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+        ),
+        *((key, None) for key in TCGEN05_LAYOUT_OVERRIDES_KEYS),
+    ):
+        if key in values:
+            values[key] = pinned
+    return values
+
+
+def merged_aligned_n_plans(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> list[DenseAlignedNPlan] | None:
+    """Every root's aligned-N plan on its launch config
+    (``region_launch_config``), or None when one root has none."""
+    plans = []
+    for region in range(len(state.materialized_matmul_block_ids)):
+        plan = _dense_aligned_n_plan(
+            state, region_launch_config(state, config, region), region=region
+        )
+        if plan is None:
+            return None
+        plans.append(plan)
+    return plans
+
+
+def merged_one_cta_aligned_n_config(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    width: int,
+    *,
+    block_m: int = 64,
+    block_k: int = DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+) -> dict[str, object]:
+    """``config``, a merged launch of independent roots, on the single-CTA
+    aligned-N tile at physical width ``width`` behind ``carrier_n(width)``."""
+    values = dict(config)
+    blocks = list(cast("list[object]", values["block_sizes"]))
+    for axes in state.materialized_matmul_block_ids:
+        for axis, size in zip(axes, (block_m, carrier_n(width), block_k), strict=True):
+            index = _config_block_index(state, axis)
+            if index is not None and index < len(blocks):
+                blocks[index] = size
+    values["block_sizes"] = blocks
+    values[TILE_N_KEY] = width
+    values["tcgen05_cluster_m"] = 1
+    values["tcgen05_cluster_n"] = 1
+    values[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+    orders = values.get("loop_orders")
+    if isinstance(orders, list):
+        orders = list(orders)
+        keyed = state.config_spec.loop_orders
+        for axes in state.materialized_matmul_block_ids:
+            if axes[0] in keyed.valid_block_ids():
+                index = keyed.block_id_to_index(axes[0])
+                if index < len(orders) and isinstance(orders[index], list):
+                    orders[index] = list(range(len(orders[index])))
+        values["loop_orders"] = orders
+    for key, pinned in (
+        ("tcgen05_l2_swizzle_size", 1),
+        ("num_sm_multiplier", 1),
+        *((key, None) for key in TCGEN05_LAYOUT_OVERRIDES_KEYS),
+    ):
+        if key in values:
+            values[key] = pinned
+    return values
+
+
+def region_one_cta_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The single-CTA aligned widths a merged launch of 64-row plain K-major
+    16-bit roots may take, ranked best first
+    (``merged_one_cta_aligned_n_widths``): those whose roots end N uniformly
+    and whose every root proves a single-CTA aligned-N plan at a K packet in
+    ``ONE_CTA_ALIGNED_N_BLOCK_KS``."""
+    cached = state.region_one_cta_aligned_n_widths_cache
+    if cached is not None:
+        return cached
+    widths: tuple[int, ...] = ()
+    count = len(state.materialized_matmul_block_ids)
+    shapes = state.materialized_matmul_shapes
+    if (
+        state.region_merge_search_enabled
+        and count >= 2
+        and state.device_sm_count > 0
+        and len(state.materialized_dense_gemm_facts) == count
+        and all(
+            dense is not None
+            and dense.batch is None
+            and dense.plain_epilogue
+            and dense.rhs_k_major
+            and dense.shape[0] == 64
+            for dense in state.materialized_dense_gemm_facts
+        )
+        and all(
+            batch == 1 for batch in (state.materialized_matmul_batches or (1,) * count)
+        )
+    ):
+        base: dict[str, object] = {
+            "block_sizes": [
+                cast("BlockSizeFragment", item._fragment(state.config_spec)).default()
+                for item in state.config_spec.block_sizes
+            ],
+            "pid_type": "flat",
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+            TCGEN05_REGION_PID_TYPES_CONFIG_KEY: [
+                TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
+            ]
+            * count,
+            "tcgen05_region_ab_stages": [2] * count,
+            "tcgen05_c_stages": 2,
+        }
+        widths = tuple(
+            width
+            for width in merged_one_cta_aligned_n_widths(
+                shapes, block_m=64, sm_count=state.device_sm_count
+            )
+            if merged_root_edges_uniform(shapes, 64, width)
+            and any(
+                merged_aligned_n_plans(
+                    state,
+                    merged_one_cta_aligned_n_config(
+                        state, base, width, block_m=64, block_k=bk
+                    ),
+                )
+                is not None
+                for bk in ONE_CTA_ALIGNED_N_BLOCK_KS
+            )
+        )
+    state.region_one_cta_aligned_n_widths_cache = widths
+    return widths
+
+
+def region_all_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """Every aligned physical width searchable on a merged launch: the CTA
+    pair's (``region_aligned_n_widths``) and the single-CTA tile's
+    (``region_one_cta_aligned_n_widths``)."""
+    combined = set(region_aligned_n_widths(state)) | set(
+        region_one_cta_aligned_n_widths(state)
+    )
+    return tuple(width for width in ONE_CTA_ALIGNED_N_CHOICES if width in combined)
+
+
+def region_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The physical widths a merged launch of independent roots may take:
+    those every root's aligned-N plan proves on the family's tile
+    (``merged_aligned_n_config``) over the two-CTA region schedule.
+    Computed once per problem."""
+    cached = state.region_aligned_n_widths_cache
+    if cached is not None:
+        return cached
+    widths: tuple[int, ...] = ()
+    count = len(state.materialized_matmul_block_ids)
+    if (
+        state.region_merge_search_enabled
+        and count >= 2
+        and len(state.materialized_dense_gemm_facts) == count
+        and all(
+            dense is not None and dense_aligned_n_sixteen_bit(dense.input_dtype)
+            for dense in state.materialized_dense_gemm_facts
+        )
+    ):
+        spec = state.config_spec
+        base: dict[str, object] = {
+            "block_sizes": [
+                cast("BlockSizeFragment", item._fragment(spec)).default()
+                for item in spec.block_sizes
+            ],
+            "pid_type": "flat",
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+            TCGEN05_REGION_PID_TYPES_CONFIG_KEY: [
+                TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
+            ]
+            * count,
+            "tcgen05_region_ab_stages": [2] * count,
+            "tcgen05_c_stages": 2,
+        }
+        widths = tuple(
+            width
+            for width in ALIGNED_N_CHOICES
+            # every root's last N tile partial on the width, or none's
+            # (``merged_roots``' one kernel for every root)
+            if merged_root_edges_uniform(
+                state.materialized_matmul_shapes, TCGEN05_TWO_CTA_BLOCK_M, width
+            )
+            and smem._materialized_paired_stage_limits(
+                state, merged_aligned_n_config(state, base, width)
+            )
+            is not None
+        )
+    state.region_aligned_n_widths_cache = widths
+    return widths
 
 
 def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
@@ -1543,11 +1900,10 @@ def merged_root_edges_uniform(
     their M axis, and all end their N axis, the same way on a ``bm x bn``
     tile: each axis in a partial tile in every root, or in none.
 
-    A launch whose last M or N tile is partial stores through predicated
-    copies, or through the output-edge TMA store where its arena holds it
-    (``smem.region_output_edge_store_fits``), so its kernel differs from a
-    whole-tile root's in setup statements (the store atom and its descriptor
-    prefetch, the edge store's rings), which ``merged_roots`` cannot share.
+    Power-of-two merged launches lower every root under the launch's
+    combined edge flags so unlike roots still merge; aligned-N widths
+    (``tcgen05_tile_n``) still require uniform edges so every root's
+    ``dense_aligned_n_plan`` prices the same partial-output row stages.
     """
     return len({(m % bm != 0, n % bn != 0) for m, n, _k in shapes}) <= 1
 
@@ -1795,11 +2151,16 @@ def _dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     one_cta = _one_cta_aligned_n_widths(state)
     return tuple(
         width
-        for width in ALIGNED_N_CHOICES
+        for width in ONE_CTA_ALIGNED_N_CHOICES
         if width in one_cta
-        or next(_dense_aligned_n_width_plans(state, width, search=True), None)
-        is not None
-        or next(_dense_aligned_n_width_plans(state, width), None) is not None
+        or (
+            width in ALIGNED_N_CHOICES
+            and (
+                next(_dense_aligned_n_width_plans(state, width, search=True), None)
+                is not None
+                or next(_dense_aligned_n_width_plans(state, width), None) is not None
+            )
+        )
     )
 
 
@@ -2147,13 +2508,22 @@ def _swapped_dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]
 def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) -> Config:
     if config.get(TILE_N_KEY, 0) == 0:
         return config
+    if state.render_region is None and state.materialized_matmul_block_ids:
+        # Independent roots: each GEMM launch projects its own tile when
+        # ``materialized_fission_codegen`` renders it (``render_region``).
+        return config
     plan = _dense_aligned_n_plan(state, config.config)
     if plan is None:
         raise InvalidConfig("physical N projection lacks its typed dense plan")
-    indices = _matmul_block_indices(state)
-    if indices is not None and config.get(SWAP_AB_KEY) is True:
-        mi, ni, ki = indices
-        indices = (ni, mi, ki)
+    if state.render_region is None:
+        indices = _matmul_block_indices(state)
+        if indices is not None and config.get(SWAP_AB_KEY) is True:
+            mi, ni, ki = indices
+            indices = (ni, mi, ki)
+    else:
+        # (a GEMM launch of independent roots: its own block indices)
+        view = _matmul_config_view(state, config.config, region=state.render_region)
+        indices = None if view is None else view[1:]
     assert indices is not None
     blocks = list(config.block_sizes)
     for index, value in zip(indices, plan.physical_tile, strict=True):

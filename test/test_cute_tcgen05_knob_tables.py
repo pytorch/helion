@@ -112,6 +112,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_persistent_grid_cap",
         "tcgen05_region_ab_stages",
         "tcgen05_region_c_stages",
+        "tcgen05_region_split_k",
         "tcgen05_region_pid_types",
         "tcgen05_sched_consumer_wait_mode",
         "tcgen05_sched_stage_count",

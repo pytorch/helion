@@ -232,7 +232,8 @@ _BASE_VALID_KEYS = """
     tcgen05_num_epi_warps
     tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
-    tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
+    tcgen05_region_pid_types tcgen05_region_split_k
+    tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
     tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
@@ -443,7 +444,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_num_epi_warps
     tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
-    tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
+    tcgen05_region_pid_types tcgen05_region_split_k
+    tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
     tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n
@@ -729,7 +731,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_num_epi_warps
     tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
-    tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
+    tcgen05_region_pid_types tcgen05_region_split_k
+    tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
     tcgen05_split_k_exchange
     tcgen05_strategy tcgen05_swap_ab tcgen05_tile_n

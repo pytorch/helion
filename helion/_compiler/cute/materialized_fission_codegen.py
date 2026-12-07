@@ -179,7 +179,11 @@ def _stage_config(
     project_ffi = pointwise and config.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is True
     has_region_stages = any(
         key in config.config
-        for key in ("tcgen05_region_ab_stages", "tcgen05_region_c_stages")
+        for key in (
+            "tcgen05_region_ab_stages",
+            "tcgen05_region_c_stages",
+            "tcgen05_region_split_k",
+        )
     )
     fanout = config.get("tcgen05_epilogue_fanout") == "shared"
     # The stage that releases its dependents at entry (the materialized-PDL
@@ -270,6 +274,7 @@ def _stage_config(
         for kind in ("ab", "c"):
             # Launches without an entry keep the shared knobs.
             result.config.pop(f"tcgen05_region_{kind}_stages", None)
+        result.config.pop("tcgen05_region_split_k", None)
         if fanout and not owns_pair:
             result.config.pop("tcgen05_epilogue_fanout")
             result.config.pop("tcgen05_aux_load_placement", None)
@@ -450,6 +455,8 @@ def generate_materialized_fission(
     if not config.get("tcgen05_materialized_pdl", False):
         pdl_roots = None
 
+    tcgen05_state = env.config_spec._cute_tcgen05_config
+
     def generate_stage(
         stage: HostFunction,
         stage_config: Config,
@@ -457,23 +464,33 @@ def generate_materialized_fission(
         *,
         releases_dependents_at_entry: bool,
     ) -> ast.Module:
-        return generate_ast(
-            stage,
-            _stage_config(
-                stage_config,
-                plan,
-                stage_index,
-                stage,
-                releases_dependents_at_entry=releases_dependents_at_entry,
-            ),
-            False,
-            store_transform=store_transform,
-            load_transform=load_transform,
-            extra_params=extra_params,
-            _codegen_graphs=stage.device_ir.graphs,
-            _memory_counters=memory_counters,
-            _host_prefix=prefix if stage_index == 0 else None,
+        # A GEMM launch's codegen reads that launch's facts where it asks for
+        # "the" GEMM's (``CuteTcgen05Config.render_region``).
+        positions = tcgen05_state.materialized_matmul_region_indices
+        previous = tcgen05_state.render_region
+        tcgen05_state.render_region = (
+            positions.index(stage_index) if stage_index in positions else None
         )
+        try:
+            return generate_ast(
+                stage,
+                _stage_config(
+                    stage_config,
+                    plan,
+                    stage_index,
+                    stage,
+                    releases_dependents_at_entry=releases_dependents_at_entry,
+                ),
+                False,
+                store_transform=store_transform,
+                load_transform=load_transform,
+                extra_params=extra_params,
+                _codegen_graphs=stage.device_ir.graphs,
+                _memory_counters=memory_counters,
+                _host_prefix=prefix if stage_index == 0 else None,
+            )
+        finally:
+            tcgen05_state.render_region = previous
 
     for stage_index, root in enumerate(roots):
         assert isinstance(root, ast.For)

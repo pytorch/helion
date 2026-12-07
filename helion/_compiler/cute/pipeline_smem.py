@@ -231,6 +231,7 @@ def analyze_pipeline_smem_facts(
     capacity_bytes: int,
     allow_leading_passthrough: bool = False,
     allow_broadcasts: bool = False,
+    allow_columns: bool = False,
 ) -> Tcgen05PipelineSmemFacts | None:
     """The allocation facts of ``candidate``'s paired pipeline, or ``None``.
 
@@ -240,6 +241,11 @@ def analyze_pipeline_smem_facts(
     kernel, whose ``pre_acc_wait`` row stage the stage limit prices, and the
     16-bit GEMM launches of a materialized chain, whose stage limits price
     each launch's placement (``smem._materialized_paired_stage_limits``).
+    ``allow_columns`` also admits the 16- and 32-bit broadcast columns of a
+    16-bit epilogue, which take no shared memory: the GEMM launches of an
+    ordered chain (barrier phases, independent roots), whose region
+    schedules need these facts (the single-root kernel keeps the defaults
+    it was measured with, which these facts would deepen).
     """
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
     from .aux_tensor import stages_through_smem_ring
@@ -302,11 +308,17 @@ def analyze_pipeline_smem_facts(
     # no shared memory, plus 16- or 32-bit bias rows: ``bias[tile_n]`` (axis
     # 1) stages through shared memory under ``pre_acc_wait``, a row stage the
     # model charges, and the explicit (1, N) row (axis 0) is read in place.
-    # Broadcast columns of a 16-bit epilogue are not modeled.
+    # With ``allow_columns``, 16- or 32-bit columns too (axis 2:
+    # ``b[tile_m][:, None]``, the swap-AB linear's bias), which the colvec
+    # epilogue reads one scalar per row from global memory
+    # (``tcgen05/store_epilogue``): no shared memory either.
     axes, dtypes = (
         ((0, 1, 2), (torch.float32,))
         if fp8
-        else ((0, 1), (torch.float16, torch.bfloat16, torch.float32))
+        else (
+            (0, 1, 2) if allow_columns else (0, 1),
+            (torch.float16, torch.bfloat16, torch.float32),
+        )
     )
     for leaf in chain.auxiliary_tensor_loads:
         if leaf.broadcast_axis is None and not fp8:
@@ -675,7 +687,7 @@ def one_cta_pipeline_smem_bytes(
     ) or (
         bm in (64, 128)
         and bn % 16 == 0
-        and 64 < bn < 256
+        and 32 < bn < 256
         and bk in (64, 128)
         and c_stages in (0, 2, 4)
         and acc_stages in (1, 2)
