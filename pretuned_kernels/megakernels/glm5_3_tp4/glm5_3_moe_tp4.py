@@ -486,6 +486,10 @@ def glm5_3_moe_tp4(
                     extra_mask=q_used[:, None],
                 )
 
+    # The next kernel may launch once the weight stream is done: its CTAs take
+    # the SMs this kernel's workers leave and fetch their constant weights
+    # during the combine and the all-reduce (which read no weights).
+    hl.pdl_launch_dependents()
     # Each token's top-k rows, weighted in pick order, plus the shared output.
     for partial_tile_t, partial_tile_n in hl.tile([rows, hidden], block_size=[1, None]):
         partial_token = partial_tile_t.begin
@@ -503,7 +507,6 @@ def glm5_3_moe_tp4(
             partial_routed + partial_shared
         ).to(torch.bfloat16)
 
-    hl.pdl_launch_dependents()
     # Each token's sum over ranks (in rank order), then the residual.
     for comm_tile_t, comm_tile_n in hl.tile(
         [rows, hidden], block_size=[1, communication_n]
