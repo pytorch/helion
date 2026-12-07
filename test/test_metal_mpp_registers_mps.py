@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.metal import bit_windows
 from helion._compiler.metal import coop_layout
 from helion._compiler.metal import mpp_registers
 from helion._testing import pairwise
@@ -181,7 +182,7 @@ class TestMppRegisters(unittest.TestCase):
                 args = affine_args(bits, 64, rows, 96, k, DEVICE)
                 config = register_config(block, num_warps=warps)
                 out, msl = _run(affine_mm_f16, args, config)
-                with mock.patch.object(mpp_registers, "plan_windows", return_value=[]):
+                with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
                     plain, _, plain_msl = run_with_msl(
                         affine_mm_f16, args, config, module_key=f"plain {config!r}"
                     )
@@ -211,7 +212,7 @@ class TestMppRegisters(unittest.TestCase):
             with self.subTest(bits=bits, words=words):
                 args = affine_args(bits, 64, 32, 96, 1024, DEVICE, words, padded)
                 out, msl = _run(affine_mm_f16, args, config)
-                with mock.patch.object(mpp_registers, "plan_windows", return_value=[]):
+                with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
                     plain, _, plain_msl = run_with_msl(
                         affine_mm_f16, args, config, module_key=f"plain {bits} {words}"
                     )

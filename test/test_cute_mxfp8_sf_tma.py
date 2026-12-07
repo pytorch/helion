@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -277,3 +279,37 @@ def test_aligned_replacement_of_sf_words_preserves_padding_stride_and_values() -
     assert values[2].stride() == words.stride()
     assert torch.equal(values[2], words) and torch.equal(words, snapshots)
     assert values[0] is inputs[0] and values[1] is inputs[1] and values[3] is inputs[3]
+
+
+def test_two_cta_scale_handoff_is_cluster_scoped() -> None:
+    """On a CTA pair every lane of each CTA's scale warp releases its stage's
+    scales at cluster scope and arrives on the leader's barrier, which the
+    leader's MMA warp acquires at cluster scope before its 2-CTA tcgen05.cp
+    reads both CTAs' scales; the pipelines' own arrival and waits are
+    CTA-scoped and do not order the peer's stores for the leader."""
+    # Imported here: the module needs the CuTe DSL.
+    from helion._compiler.cute.block_scaled_runtime import Sm100BlockScaledGemm
+
+    source = inspect.getsource(Sm100BlockScaledGemm._tile_loop)
+    start = source.index("if warp == 6:")
+    scale_warp = source[start : source.index(" sf_pipe.producer_tail(", start)]
+    assert re.findall(
+        r"if cutlass\.const_expr\(sf_leader is not None\):|else:"
+        r"|fence_release_shared_cluster\(\)|cute\.arch\.fence_view_async_shared\(\)"
+        r"|mbar_arrive_relaxed_cluster\(|sf_pipe\.producer_commit\(",
+        scale_warp[scale_warp.rindex("] = value") :],
+    ) == [
+        "if cutlass.const_expr(sf_leader is not None):",
+        "fence_release_shared_cluster()",
+        "else:",
+        "cute.arch.fence_view_async_shared()",
+        "if cutlass.const_expr(sf_leader is not None):",
+        "mbar_arrive_relaxed_cluster(",
+        "else:",
+        "sf_pipe.producer_commit(",
+    ]
+    start = source.index("if warp == 4:")
+    mma_warp = source[start : source.index("c_pipe.producer_tail(", start)]
+    assert re.findall(
+        r"mbar_wait_shared_cluster\(\s*(\w+)\.producer_get_barrier\(state\)", mma_warp
+    ) == ["ab_pipe", "sf_pipe"]

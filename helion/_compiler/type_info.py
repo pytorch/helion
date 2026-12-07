@@ -1023,8 +1023,12 @@ class TensorType(TypeInfo):
         super().__init__(origin)
         if origin.is_host() and CompileEnvironment.has_current():
             env = CompileEnvironment.current()
+            # The host code holds the tensor it was given and, in its place
+            # from here on, the one of the runtime layout.
+            env.register_host_tensor(fake_value)
             if env.tensor_has_runtime_layout(fake_value):
                 fake_value = env.runtime_layout_tensor(fake_value)
+                env.register_host_tensor(fake_value)
         self.fake_value = fake_value
         if origin.is_device():
             CompileEnvironment.current().add_kernel_tensor_size(
@@ -1221,7 +1225,9 @@ class TensorType(TypeInfo):
                 raise exc.RequiresTensorInAssignment(value)
         return self
 
-    def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
+    def propagate_getitem(
+        self, key: TypeInfo, origin: Origin, *, sample_integer_row: bool = False
+    ) -> TypeInfo:
         if origin.is_host():
             try:
                 # Suppress shape guards to prevent symbolic variables from
@@ -1239,6 +1245,11 @@ class TensorType(TypeInfo):
                             )
 
                         def example_index(item: object) -> object:
+                            if sample_integer_row and isinstance(item, torch.SymInt):
+                                # A proven native integer selects one row. Zero
+                                # is in bounds on any nonempty leading axis;
+                                # the actual offset is derived from index below.
+                                return 0
                             if isinstance(item, slice) and isinstance(
                                 item.step, torch.SymInt
                             ):
@@ -1345,7 +1356,9 @@ class TensorType(TypeInfo):
                 merged = self.fake_value.new_empty(shape)
             if host:
                 env.register_tensor_storage_join(
-                    merged, (self.fake_value, other.fake_value)
+                    merged,
+                    (self.fake_value, other.fake_value),
+                    same_origin=self.origin == other.origin,
                 )
                 if not common_strides:
                     # A host branch may select different layouts even when
@@ -2095,7 +2108,10 @@ class CallableType(LiteralType):
                             ),
                         )
                 if origin.is_host():
-                    return SymIntType.new_unbacked(origin)
+                    result = SymIntType.new_unbacked(origin)
+                    if operation is not None and not proxy_kwargs:
+                        env.record_host_helper_call(result.value, operation, proxy_args)
+                    return result
                 # In device code ``next_power_of_2`` would run on the tunables'
                 # hints (``next_power_of_2(foo + n)`` beside a dynamic ``n``),
                 # or on the hint of a value a helper computes from them;

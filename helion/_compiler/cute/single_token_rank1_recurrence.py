@@ -1030,7 +1030,13 @@ def _plan_single_token_rank1_recurrence(
 
     env = CompileEnvironment.current()
     df = DeviceFunction.current()
-    if not env.settings.fast_math or df.config.pid_type != "flat":
+    # Its BF16x2 and packed FP32 FMAs contract the recurrence's separately
+    # written products and sums: not under Settings.fp_contraction=False.
+    if (
+        not env.settings.fast_math
+        or not env.settings.fp_contraction
+        or df.config.pid_type != "flat"
+    ):
         return None
     capability = env.config_spec.target_device_capability
     # The packed FP32 Horner path uses Blackwell's ``fma_packed_f32x2``.

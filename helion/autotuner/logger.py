@@ -938,6 +938,7 @@ _EXPECTED_TRITON_ERRORS_RE: re.Pattern[str] = re.compile(
                 "failed to translate module to LLVM IR",  # Triton LLVM lowering failure
                 "Resource temporarily unavailable",  # LLVM Error
                 "too many blocks in cooperative launch",  # CUDA cooperative launch limit
+                "more threads than a HIP dispatch counts",  # launcher HIP_DISPATCH_REFUSED
                 "too many resources requested for launch",  # Triton resource error
                 "CUDA error: out of memory",  # CUDA runtime OOM during kernel execution
                 "CUDA out of memory",  # PyTorch torch.cuda.OutOfMemoryError

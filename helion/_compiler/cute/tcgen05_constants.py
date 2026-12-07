@@ -223,6 +223,24 @@ TCGEN05_PAIR_TILE_STREAM_RATIO = 0.44
 TCGEN05_PAIR_TILE_FIXED_KBLOCKS = 4.5
 TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN = 0.15
 TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN = 0.0
+# The operand rows a pair tile reads from HBM per K block, relative to the
+# MMA time per column (``dense_aligned_n.batched_pair_tile_wave_cost``): a
+# CTA pair's share of the HBM stream, ~89 GB/s (6.8 TB/s over GB300's 76
+# pairs, the rate bf16 32 x 4096x128x4096 runs at), against the ~290 GB/s of
+# its L2 stream (``TCGEN05_PAIR_TILE_STREAM_RATIO``). The model's units are
+# then ~1 ns of a pair: its 704 K blocks a pair on 128x160 tiles priced
+# 167.2k and ran 166.7 us (CUTLASS's 2-CTA tile, one process, GB300).
+TCGEN05_PAIR_TILE_HBM_RATIO = 1.44
+# The lead in ``batched_pair_tile_wave_cost`` from which a batched 16-bit
+# GEMM's autotune-off default takes the clipped aligned width that model
+# ranks first (``CuteTcgen05DefaultTileHeuristic._batched_aligned_n_default``)
+# and helion.inductor lowers a batched product as its transposed product
+# (``search_plan.tcgen05_transposes_wave_quantized_batched_product``). The
+# model prices HBM-bound tiles within 0.6% of their measured time where
+# the last wave is half full or more (above): bf16 32 x 4096x128x4096 models
+# a 1.019 lead for 128x160 transposed and ran 1.012 / 1.021 (sustained /
+# burst) ahead of 256x128 as written.
+TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN = 1.01
 
 
 def tcgen05_plain_narrow_subtile_covers_n(
@@ -276,9 +294,11 @@ TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN = 1.03
 # both orientations autotuned on GB300); it takes K loops up to twice that,
 # and longer ones, which nothing measured, stay as written.
 TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS = 32
-# The 128-byte lines of A and B rows a one-tile CTA prefetches into L2 ahead
-# of its dependent-launch wait (``cute_mma._tcgen05_operand_l2_prefetch_lines``):
-# 96 KB, what one SM pulls in the ~400 ns its CTA waits for the release.
+# The most 128-byte lines a one-tile CTA's A and B rows may hold for the L2
+# prefetch ahead of its dependent-launch wait
+# (``cute_mma._tcgen05_operand_l2_prefetch_lines``): 96 KB, what one SM pulls
+# in the ~400 ns its CTA waits for the release (a CTA whose K-major rows other
+# tiles share pulls only its turns of them: ``cute_mma._build_operand_l2_prefetch``).
 TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES = 768
 # The warps of a flat one-CTA kernel that prefetch its CTA's operand footprint
 # ahead of the dependent-launch wait (``cute_mma._build_flat_operand_l2_prefetch``):
@@ -311,6 +331,67 @@ TCGEN05_ONE_CTA_L2_PREFETCH_EARLY_GRID_MAX_LINES = 2048
 # and on 70 pairs of 128x80 (1680 lines) 0.910 and 0.809 (GB300, CUDA graphs
 # over cold inputs, the same config back to back).
 TCGEN05_MIXED_MAJOR_PAIR_L2_PREFETCH_MAX_BN = 64
+# How deep into its first tile's K loop the bulk L2 prefetch of a CTA that
+# cannot share its SM with another CTA of its grid reaches, in the CTA's A
+# and B bytes (``tcgen05_tma_l2_prefetch_kblocks``): the tiles reading the
+# same boxes take turns over those k-blocks, so a CTA itself prefetches a
+# share of them.
+TCGEN05_TMA_L2_PREFETCH_MAX_BYTES = 96 * 1024
+
+
+def tcgen05_tma_l2_prefetch_kblocks(
+    *,
+    k_tiles: int,
+    stage_bytes: int,
+    ab_ring_bytes: int,
+    smem_capacity: int,
+    work_ctas: int,
+    num_sm: int,
+) -> int:
+    """The leading k-blocks of its first tile a CTA TMA-prefetches into L2
+    ahead of its dependent-launch wait (``cute_mma._build_tma_l2_prefetch``),
+    0 for none: as many ``stage_bytes`` (the CTA's A and B bytes of one
+    k-block) as ``TCGEN05_TMA_L2_PREFETCH_MAX_BYTES`` holds, at most half of
+    the ``k_tiles`` and at least one, on a grid of at most two tiles per CTA
+    (``work_ctas`` over ``num_sm`` SMs) whose CTAs each fill more than half
+    an SM's shared memory (``ab_ring_bytes``, its A/B ring alone, over
+    ``smem_capacity``), most of whose CTAs start late (``3 * work_ctas > 2 *
+    num_sm``).
+
+    Under a dependent launch, a CTA that cannot share its SM starts only once
+    the previous call's CTA there has exited, a few hundred nanoseconds
+    before the dependency releases, with that CTA's loads done: the lines it
+    prefetches then arrive while little else reads, and its first stages
+    after the release hit L2.  A CTA that fits twice on an SM starts ~1 us
+    earlier, beside the previous call's CTA, and a prefetch issued there runs
+    into that call's own tail instead (see
+    ``cute_mma._build_operand_l2_prefetch``).  The depth is the head of the
+    K loop, not the footprint: the prefetched stages hit L2 while the rest
+    streams behind them, and a deeper burst competes with the very loads it
+    precedes.  GB300, bf16, CUDA graphs over cold inputs, of the best
+    library, 1024x256x1024 on 128 one-CTA [64, 32, 128] tiles with 8 stages
+    (24 KB a k-block, 8 k-blocks), every CTA all of its boxes' first 0, 2,
+    3, 4, 5, 6 and 8 k-blocks: 0.990, 1.023, 1.030, 1.026, 1.003, 0.992,
+    0.953 (burst; sustained 0.986 -> 1.035 at 3); the tiles' turns over the
+    first 3 and 4 (``cute_mma._build_tma_l2_prefetch``): 1.041 and 1.049
+    (1.043 and 1.055).  256x512x512 on 128 one-CTA [64, 16, 128] tiles (4
+    k-blocks of 20 KB), no prefetch 0.983, turns over 2 and 3 1.001 and
+    0.995.  8192x512x512 on persistent [256, 128, 64] pairs (8 stages, one
+    or two tiles per CTA), every CTA its first tile's 2 or 4 k-blocks in
+    place of the PDL warm-up: 0.922 -> 0.949 / 0.952 (0.920 -> 0.949 /
+    0.953); beside the warm-up it gains nothing (0.919)."""
+    if (
+        smem_capacity <= 0
+        or 2 * ab_ring_bytes <= smem_capacity
+        or work_ctas > 2 * num_sm
+        # Most of an early grid starts on the SMs the previous call leaves
+        # idle, a whole kernel ahead of the release, and prefetches its
+        # footprint line by line (``tcgen05_one_cta_l2_prefetch_max_lines``).
+        or 3 * work_ctas <= 2 * num_sm
+        or stage_bytes <= 0
+    ):
+        return 0
+    return max(1, min(k_tiles // 2, TCGEN05_TMA_L2_PREFETCH_MAX_BYTES // stage_bytes))
 
 
 def tcgen05_transposed_pair_prefetch_fits(
@@ -428,12 +509,13 @@ def tcgen05_operand_l2_prefetch_lines(
     cta_rows: int,
     max_lines: int = TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES,
 ) -> int:
-    """The 128-byte lines per row a one-tile CTA whose ``cta_rows`` A and B
-    rows are K-major L2-prefetches ahead of its dependent-launch wait
-    (``cute_mma._tcgen05_operand_l2_prefetch_lines``, which has the study):
-    every line of its K extent where its rows hold at most ``max_lines``
-    lines in all (``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES``, or a one-CTA
-    tile's ``tcgen05_one_cta_l2_prefetch_max_lines``), else none."""
+    """The 128-byte lines per row of a one-tile CTA's ``cta_rows`` K-major A
+    and B rows that are L2-prefetched ahead of its dependent-launch wait
+    (``cute_mma._tcgen05_operand_l2_prefetch_lines``, which has the study),
+    by the CTA and the other tiles sharing the rows in turn: every line of
+    its K extent where its rows hold at most ``max_lines`` lines in all
+    (``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES``, or a one-CTA tile's
+    ``tcgen05_one_cta_l2_prefetch_max_lines``), else none."""
     lines = -(-k * itemsize // 128)
     return lines if cta_rows * lines <= max_lines else 0
 
@@ -463,7 +545,7 @@ def tcgen05_pdl_l2_warmup_kblocks(
 
     - fewer than ``TCGEN05_PDL_L2_WARMUP_CTAS`` work CTAs (each warming CTA
       takes its own block of ``tcgen05_pdl_l2_warmup_cta_rows`` rows);
-    - a one-tile CTA that prefetches its whole operand footprint itself
+    - a one-tile CTA whose operand footprint the one-tile prefetch covers
       (``tcgen05_operand_l2_prefetch_lines``);
     - fewer idle SMs than warming CTAs in the previous call's last wave
       (``tcgen05_last_wave_idle_sms``), or a ``block_m`` under 256 (the
@@ -549,6 +631,40 @@ TCGEN05_BATCHED_ONE_K_TILE_SEED_AB_STAGES = 6
 # 64-deep k-blocks: one 16 KB stage per k-block), 192 KB of operands in flight
 # a CTA beside the tile's four-deep C ring.
 TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES = 12
+# AB stages of a batched single column's seed (``seeds.batched_unit_n_seed_configs``:
+# a decode bmm computed transposed, out[i].T = b[i].T @ a[i].T over a one-row
+# a[i], whose column is one zero-filled 128 x 32 flat tile over 64-deep
+# k-blocks of 20 KB), at most the K loop: two CTAs share an SM at four, and
+# more where the K loop is shorter. GB300, CUDA graphs over cold inputs, us
+# burst / sustained: bf16 2048 x 1x128x4096 with an N-major b (QuACK 290.8 /
+# 287.3) on four stages 290.9 / 289.3, five 290.9 / 289.3, six 296.3 / 294.6
+# (one CTA an SM); 2048 x 1x4096x128 with a K-major b (cuBLASLt 298.8 /
+# 296.4) on its K loop's two 298.4 / 296.0, on four 451.2 / 448.9.
+TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES = 4
+# The epilogue of the CTA-pair seed twins of a plain GEMM whose output rows
+# straddle L2 lines (``seeds.straddled_row_store_seed_configs``): 64-column
+# subtiles, two to a round.
+TCGEN05_STRADDLED_ROW_SUBTILE_N = 64
+TCGEN05_STRADDLED_ROW_ROUND_SUBTILES = 2
+# Bytes per L2 line, the granule a row of whole lines fills: a row off it
+# splits lines between the TMA store rows of neighbouring output rows
+# (``tcgen05_rows_straddle_l2_lines``).
+TCGEN05_L2_LINE_BYTES = 128
+# The row alignment a TMA descriptor needs (global strides in 16-byte units).
+TCGEN05_TMA_ROW_ALIGN_BYTES = 16
+
+
+def tcgen05_rows_straddle_l2_lines(row_bytes: int) -> bool:
+    """Whether output rows of ``row_bytes`` bytes are rows the TMA store
+    addresses (a ``TCGEN05_TMA_ROW_ALIGN_BYTES`` multiple) that are not a
+    whole number of L2 lines, so most rows start inside a line (bf16 N =
+    50264: 100528-byte rows, 48 bytes past a line)."""
+    return (
+        row_bytes % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+        and row_bytes % TCGEN05_L2_LINE_BYTES != 0
+    )
+
+
 # N tile ceiling of a batched 16-bit GEMM one 64-row tile tall over a short K
 # loop (``search_plan.tcgen05_one_row_tile_batched_narrow_n``).
 TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N = 64
@@ -652,12 +768,23 @@ TCGEN05_ROW_LOOKAHEAD_SLOTS = 2
 TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES = 4
 TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES = 8
 # Small allocations the model does not enumerate, all 8/16 B aligned and
-# placed after the A ring: the scheduler-warp mailbox barriers (16 B per
-# stage, at most two stages), the CLC response buffer and mbarrier (24 B at
-# 16 B alignment) and the DSL's own bookkeeping; measured at +40 B on a
-# scheduler-warp kernel and +68 B on a CLC kernel. One 128 B chunk covers
-# them.
+# placed after the A ring: the scheduler-warp mailbox
+# (``TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES`` per stage), the CLC response
+# buffer and mbarrier (24 B at 16 B alignment) and the DSL's own
+# bookkeeping; measured at +40 B on a scheduler-warp kernel and +68 B on a
+# CLC kernel with a one-stage mailbox. One 128 B chunk covers them with up
+# to ``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES`` mailbox stages; the model
+# charges the stages past those (``smem.default_layout_smem_bytes``).
 TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES = 128
+# One stage of the scheduler warp's work-tile mailbox: its full and empty
+# mbarriers and its four-field record,
+#
+#     tcgen05_sched_pipeline_mbars = cute.arch.alloc_smem(
+#         cutlass.Int64, cutlass.Int32(2 * S))
+#     tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem(
+#         cutlass.Int32, cutlass.Int32(4 * S), alignment=16)
+TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES = 2 * 8 + 4 * 4
+TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES = 2
 # Hard floor on the per-CTA SMEM optin cap required to admit
 # ``tcgen05_ab_stages=3`` into autotune search. B200's optin reports
 # 232 448 bytes (= 227 * 1024). Devices below this threshold sit
@@ -1334,6 +1461,12 @@ TCGEN05_C_STORE_MODE_DIRECT = "direct"
 # Small-grid seeds up to this N tile get a register-direct twin: at 16-bit
 # output widths a thread's chunk is at most two 16-byte stores per tile.
 TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN = 32
+# The K tile depth, in bytes, an 8-column tile's K-major B stage needs: CuTe
+# refuses an 8-row TMA box of 32-byte K rows (``cute_mma``: "tcgen05 K-major
+# B TMA with block_n=8 needs block_k * itemsize >= 64"); the zero-filled
+# 8-column tile of a small N searches from it (``search_plan``), and the
+# small-grid seeds take 8-wide tiles only at it (``seeds``).
+TCGEN05_SMALL_N_MIN_K_BYTES = 64
 TCGEN05_C_STORE_MODES = (
     TCGEN05_C_STORE_MODE_NORMAL,
     TCGEN05_C_STORE_MODE_DIRECT,
@@ -1385,7 +1518,40 @@ TCGEN05_SCHED_CONSUMER_WAIT_MODES = (
     TCGEN05_SCHED_CONSUMER_WAIT_MODE_WARP_LEADER,
 )
 TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY = "tcgen05_sched_stage_count"
-TCGEN05_SCHED_STAGE_COUNTS = (1, 2)
+# Depth S of the scheduler warp's work-tile mailbox.  The scheduler warp
+# writes the record of its k-th tile into stage k % S and every role
+# (TMA-load, MMA, epilogue) reads the stage its own pipeline state names:
+#
+#     tcgen05_work_tile_smem_tensor = cute.make_tensor(
+#         tcgen05_work_tile_smem_ptr, cute.make_layout((4, S), stride=(1, 4)))
+#     # scheduler warp, after its CLC query named the next tile
+#     tcgen05_sched_pipeline.producer_acquire(tcgen05_sched_pipeline_producer_state)
+#     tcgen05_work_tile_smem[cutlass.Int32(0),
+#         tcgen05_sched_pipeline_producer_state.index] = tcgen05_clc_cluster_bidx
+#     # each role, at the top of its next tile
+#     tcgen05_sched_pipeline.consumer_wait(tcgen05_sched_pipeline_consumer_state)
+#     virtual_pid = tcgen05_work_tile_smem[cutlass.Int32(2),
+#         tcgen05_sched_pipeline_consumer_state.index] + ...
+#     tcgen05_sched_pipeline.consumer_release(tcgen05_sched_pipeline_consumer_state)
+#
+# With one stage, ``producer_acquire`` for tile k+1 waits until the epilogue
+# has read tile k's record, i.e. until the epilogue starts tile k; the
+# TMA-load warp, which wants tile k+1's record as soon as it has issued tile
+# k's loads, waits with it, and the AB ring prefetches about one tile.  A
+# short K loop then exposes the load latency of every tile: bf16 384 x
+# 512x512x64 (one 64-deep k-block a tile) on 128x64 one-CTA CLC tiles over a
+# seven-deep AB ring, GB300, 53.9 / 44.8 / 39.8 us at S = 2 / 4 / 8 against
+# 39.2 for the static schedule in the same process (66.0 at S = 1).
+TCGEN05_SCHED_STAGE_COUNTS = (1, 2, 4, 8)
+# The mailbox depth of the batched CLC search candidates
+# (``repair._fix_clc_persistence_search_config``) and seeds
+# (``seeds._batched_clc_seed_config``): bf16 384 x 512x512x64 on 256x256 CTA
+# pairs over a four-deep AB ring, GB300, of QuACK in one process: S = 1 0.877,
+# S = 4 0.984-0.988, S = 8 0.973; 32 x 4096x4096x128 on the same pair over a
+# six-deep AB and a four-deep C ring: S = 4 1.006 / 0.994 (burst / sustained),
+# S = 8 1.003 / 0.995, the static schedule (two C stages, its search's pick)
+# 0.993 / 0.975.
+TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT = 4
 # Pacing of the scheduler warp's CLC (``clusterlaunchcontrol.try_cancel``)
 # queries.  ``"tile"`` issues the query for the next tile only once the
 # leader CTA's TMA-load warp has started the current one: a named barrier the
@@ -1458,6 +1624,7 @@ TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES = tuple(
 # matches the default-without-knob emission byte-for-byte.
 TCGEN05_CONSUMER_REGS_CONFIG_KEY = "tcgen05_consumer_regs"
 TCGEN05_CONSUMER_REGS_DEFAULT = 256
+TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT = 240
 TCGEN05_CONSUMER_REGS_CHOICES = (224, 232, 240, 256)
 
 # Independent single-CTA grouped worklists can use ptxas's static register
@@ -1594,6 +1761,26 @@ TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE = 128
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT = 224
 TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE = 256
 TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES = (64, 128)
+# An M,N worklist issues the packed rows as the physical MMA M tile and its
+# own N width; the N,M tiles above (32, 224) are not M,N row tiles.
+TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
+    TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+    TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+)
+TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256)
+
+
+# The schema bound of a worklist's AB ring in either orientation. The ring a
+# device runs is bounded by the worklist's exact per-CTA footprint
+# (``tcgen05_grouped_worklist_smem_bytes``), checked at normalization when
+# the target is known and again at codegen.
+TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES = 32
+# The deepest N,M ring of a worklist whose root loop holds a statement of the
+# kernel's own beside the contraction: the depth every N,M ring was bounded
+# by before the footprint bounded it. The collective path runs such a
+# statement once a thread, and no proof of the worklist looks at it, so the
+# worklist beside one keeps the rings it had.
+TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES = 7
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
@@ -1606,6 +1793,9 @@ TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
 # additionally admit source128 on ONE and TWO; source64 remains admitted only
 # by the dense-local proof.
 TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE = 64
+# The compute capabilities that the grouped worklist heuristic seeds
+# (``CuteTcgen05GroupedWorklistHeuristic``): both Blackwell datacenter ones.
+TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = frozenset({"sm100", "sm103"})
 TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES = (
     8,
     16,
@@ -1688,6 +1878,16 @@ TCGEN05_ONE_CTA_MIN_BLOCK_M = 64
 TCGEN05_ONE_CTA_MAX_BLOCK_M = 128
 
 
+def tcgen05_grouped_worklist_block_sizes(block_k: int) -> list[int]:
+    """The block sizes of a grouped N,M worklist config: the DSL tile of 256
+    by 128 that every such config keeps
+    (:func:`resolve_tcgen05_grouped_worklist_mma_shape`), and its K block.
+
+    The seed heuristics build each worklist config from it, and the grouped
+    worklist's plan reads a branch that block sizes decide under it."""
+    return [256, 128, block_k]
+
+
 def resolve_tcgen05_grouped_worklist_mma_shape(
     *,
     cluster_m: object,
@@ -1758,9 +1958,9 @@ def resolve_tcgen05_grouped_worklist_mma_profile(
         mma_n = config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY, 256)
         if (
             type(source_m) is int
-            and source_m in (128, 256)
+            and source_m in TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES
             and type(mma_n) is int
-            and mma_n in (128, 192, 224, 256)
+            and mma_n in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
             and config.get("tcgen05_cluster_m", 1) == 2
             and config.get("tcgen05_cluster_n", 1) in (1, 2)
             and block_k in (64, 128)
@@ -1836,6 +2036,425 @@ def tcgen05_grouped_worklist_epilogue_shape(
     )
 
 
+# What the store of a grouped worklist keeps in shared memory
+# (``tcgen05_grouped_worklist_smem_bytes``): the TMA store's output ring and
+# mutable output TensorMap; the one staged epilogue subtile of placed rows
+# (``grouped_row_placement``); nothing, where the epilogue lanes store a
+# program of the accumulator from their registers (``worklist_program``);
+# or, of such a program that stores into rows of a flat buffer, the source's
+# first row of every group, eight bytes a group beside the schedule's own
+# start (``worklist_program_store``).
+TCGEN05_GROUPED_OUTPUT_RING = "ring"
+TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE = "subtile"
+TCGEN05_GROUPED_OUTPUT_REGISTERS = "registers"
+TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS = "source_rows"
+TCGEN05_GROUPED_OUTPUT_STAGINGS = (
+    TCGEN05_GROUPED_OUTPUT_RING,
+    TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE,
+    TCGEN05_GROUPED_OUTPUT_REGISTERS,
+    TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS,
+)
+# A placed worklist is seeded panels with mixed rows
+# (``grouped_panel_raster.GROUPED_MIXED_ROWS_KEY``) where its groups average
+# this many 256-row tiles or more: below that a launch's window of tiles
+# spans the rows of both destinations in any order.
+TCGEN05_GROUPED_MIXED_ROWS_SEED_ROW_TILES = 8
+# A worklist program of this many math library calls an output
+# (``program_library_calls``) is expensive: one pass of four epilogue warps
+# over a tile then outlasts the tile's matmul, which the role-local protocol
+# lets run one tile ahead of them at most, and the worklist's seeds offer a
+# second group of epilogue warps (``tcgen05_epi_warp_groups``). A lane runs
+# an output's chain one instruction behind the other, so the calls set the
+# pass. On a GB300, over a 256x224 tile of a BF16 contraction 3,072 deep (15
+# us of matmul), a gate of one ``exp`` and a reciprocal takes four warps
+# about 3 us, and a gate of two ``tanh`` and a division about 18. Two groups
+# took a two-rank call of 24,576 rows around that worklist from 1,042 to 940
+# us under the second gate (9.8%) and from 957 to 948 under the first (0.9%).
+TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS = 2
+
+# How the epilogue lanes of a worklist program walk the subtiles of a tile
+# (``tcgen05_worklist_program_subtiles``).  ``"unrolled"`` writes the program
+# out once for every subtile a lane walks (for every round, where several
+# warp groups share them): no loop index and no branch, and code that grows
+# with the tile.  ``"looped"`` writes it once, inside a loop over the
+# subtiles.  A kernel keeps the code of its warps near them while it is
+# small; on a GB300 that ends at about 8,000 instructions (128 KB), and past
+# it the lanes of every tile wait for their own instructions.  Kernels alone
+# on a device at 24,576 rows of 3,072 columns (kernel microseconds, unrolled
+# and looped; the instructions of the whole unrolled kernel): a gate of one
+# exponential over 224 columns, 5,617, 596 and 594; a gate of two ``tanh``,
+# 8,353, 677 to 713 and 631.  Two longer and one shorter lane program of
+# the same walk, measured the same way (programs that also read a saved
+# tile, which these worklists do not take): 4,060 instructions, 520 and
+# 550; 10,484, 1,207 and 626; 12,980, 1,505 and 822.
+# A config names either form; one that names none takes the loop where
+# the lanes' unrolled code is estimated above
+# ``TCGEN05_WORKLIST_PROGRAM_UNROLLED_INSTRUCTIONS``
+# (``tcgen05_worklist_program_looped``).
+TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY = "tcgen05_worklist_program_subtiles"
+TCGEN05_WORKLIST_PROGRAM_SUBTILES_UNROLLED = "unrolled"
+TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED = "looped"
+TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES = (
+    None,
+    TCGEN05_WORKLIST_PROGRAM_SUBTILES_UNROLLED,
+    TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED,
+)
+# What the estimate charges an output of a program
+# (``worklist_program.program_instructions``): a math library call (its range
+# reduction, polynomial and fixups: an exponential is 9 instructions, a
+# ``tanh`` about 20), a division (the reciprocal's refinement and its
+# slow-path test) and any other node with a floating-point value (a
+# multiply, a clamp, a cast, and equally a view or a literal, which emit
+# nothing of their own).  It runs about half again above the assembler's
+# count.
+#
+# The programs measured below are the gates of a caller of these worklists,
+# kernels outside this repository: a gate of one exponential (SwiGLU,
+# estimated at 57 an output), its clamped form (65), a gate of two ``tanh``
+# (SiTU, 92).  The
+# test module writes the same activations with other operators
+# (``helion._testing.cute_epilogue.gate``), which the estimate counts: its
+# SwiGLU is 57 too, its clamped form 73 and its SiTU 100
+# (``test_cute_worklist_program``).
+TCGEN05_WORKLIST_PROGRAM_LIBRARY_CALL_INSTRUCTIONS = 15
+TCGEN05_WORKLIST_PROGRAM_DIVISION_INSTRUCTIONS = 12
+TCGEN05_WORKLIST_PROGRAM_OPERATOR_INSTRUCTIONS = 2
+# The estimated instructions of a lane's unrolled program over one tile past
+# which a config that names no form loops.  Over the 112 outputs a lane has
+# of a 256x224 tile of paired columns, saving both operands beside the gate:
+# the gate of one exponential is estimated at 6,384 (measured level in both
+# forms), its clamped form at 7,280, the gate of two ``tanh`` at 10,304 (7
+# to 12% faster looped).  Over the 256 outputs of a 256x256 tile, the
+# programs of the note above that read a saved tile: 6,144 (5% faster
+# unrolled) and 26,624 (twice as fast looped).  Two warp groups walk four of
+# the seven subtiles a round, which takes the second gate back below the
+# threshold.
+TCGEN05_WORKLIST_PROGRAM_UNROLLED_INSTRUCTIONS = 8000
+# A program whose output is estimated to pay this many instructions has its
+# forms seeded (``_tcgen05_grouped_program_seeds``): its lanes pass the
+# threshold on some tiles and warp groups and not on others, and the search
+# then measures the forms instead of trusting the estimate.  SiTU's gate
+# (92) is; SwiGLU's gate (57) and its clamped form (65) keep their seeds.
+# The seeds on two warp groups name both forms;
+# a seed on one group names the loop alone, because one group walks every
+# subtile of its tile and its unrolled form won nowhere it was measured from
+# this size on (the kernels above).  The gate of two ``tanh`` at 256x224 as a
+# kernel alone on a GB300, microseconds a launch at 24,576 and at 2,048 rows:
+# one group unrolled 640.6 and 75.0, one group looped 607.0 and 70.3, two
+# groups unrolled 605.9 and 70.0, two groups looped 603.4 and 69.1.
+TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS = 80
+
+
+def tcgen05_worklist_program_looped(
+    form: object, *, instructions: int, outputs: int, copies: int
+) -> bool:
+    """Whether the lanes of a worklist program loop over their subtiles.
+
+    ``form`` is the config's ``tcgen05_worklist_program_subtiles``; where it
+    names none, the lanes loop when their unrolled code is estimated above
+    ``TCGEN05_WORKLIST_PROGRAM_UNROLLED_INSTRUCTIONS``: ``instructions`` an
+    output (``program_instructions``), ``outputs`` of a lane a subtile and
+    ``copies`` of a subtile's code (the subtiles a lane walks: all of a CTA's
+    with one warp group, a round's share with several).
+    """
+    if form is not None:
+        return form == TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED
+    return (
+        instructions * outputs * copies > TCGEN05_WORKLIST_PROGRAM_UNROLLED_INSTRUCTIONS
+    )
+
+
+def tcgen05_grouped_mn_seed_smem_bytes(
+    *,
+    groups: int,
+    row_tile: int,
+    column_tile: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    ab_stages: int = 2,
+    c_stages: int = 2,
+    immutable: bool = False,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+) -> int:
+    """The shared memory a CTA of an M,N worklist seed allocates: a device
+    worklist of ``groups`` on the CTA pair, K tiles of 64.  The worklist
+    heuristic prices its M,N seeds with it, and so does a proof that asks
+    ahead of the heuristic whether a tile gets one
+    (``tcgen05_grouped_mn_tile_unseeded``)."""
+    return tcgen05_grouped_worklist_smem_bytes(
+        group_count=groups,
+        device_split_sizes=True,
+        sched_stage_count=1,
+        bm=row_tile,
+        bn=column_tile,
+        bk=64,
+        dtype_bytes=dtype_bytes,
+        output_dtype_bytes=output_dtype_bytes,
+        ab_stages=ab_stages,
+        acc_stages=2,
+        c_stages=c_stages,
+        cluster_m=2,
+        orientation="mn",
+        immutable_ab_tensormaps=immutable,
+        immutable_d_tensormap=immutable,
+        output_staging=output_staging,
+    )
+
+
+def tcgen05_grouped_mn_bind_unseeded(
+    *,
+    groups: int,
+    n: int,
+    k: int,
+    b_major: str,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    mn_major_b_offered: bool = False,
+) -> str | None:
+    """What of a bind keeps the worklist heuristic from seeding any M,N
+    worklist, as a phrase about that orientation, or None: the facts
+    ``_tcgen05_grouped_mn_device_tile_seeds`` asks before it prices a
+    tile.  ``mn_major_b_offered`` says the bind is offered the M,N worklist
+    on weights stored along N (``cute_mma._mn_major_b_worklist_offered``)."""
+    if b_major != "k" and not (b_major == "n" and mn_major_b_offered):
+        return (
+            "has no worklist for weights stored along N but at a bind with "
+            "static shapes, compact operands, every tensor within the reach of "
+            "its row indices, a destination whose base is proved and whose "
+            "last row is known to fit the index type, and no statement of the "
+            "kernel's own beside the worklist"
+        )
+    if dtype_bytes != 2 or output_dtype_bytes not in (2, 4):
+        return (
+            "has no worklist for operands of other than 2 bytes or an output "
+            "element of other than 2 or 4"
+        )
+    if min(groups, n, k, capacity_bytes) <= 0 or n % 32 or k % 64:
+        return "has no worklist but for columns in whole 32s and K in whole 64s"
+    if groups * n > (1 << 31) - 1:
+        return "has no worklist where the columns of all groups pass 2**31 - 1"
+    return None
+
+
+def tcgen05_grouped_mn_tile_unseeded(
+    *,
+    groups: int,
+    n: int,
+    k: int,
+    b_major: str,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    row_tile: int = 128,
+    column_tile: int = 128,
+    immutable: bool = False,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+    mn_major_b_offered: bool = False,
+) -> str | None:
+    """What keeps the worklist heuristic from seeding an M,N worklist of
+    this tile, as a phrase about the orientation, or None.
+
+    A tile is seeded where the bind has the facts of every M,N seed
+    (``tcgen05_grouped_mn_bind_unseeded``), where its columns are whole
+    128-byte swizzle units if the weights are stored along N, and where two
+    operand stages of the tile fit in a CTA's shared memory beside the
+    layout of the groups, which several thousand groups exceed, and beside
+    each of two stagings: an output ring and what the bind's own store
+    keeps there
+    (``output_staging``; the table of a program that stores into rows of a
+    flat buffer, eight bytes a group, is the larger of the two from a few
+    thousand groups on).  The first seed of a tile takes the shallower of
+    the two rings (``tcgen05_grouped_mn_seed_smem_bytes`` prices them; the
+    smallest tile is 128 rows by 128 columns).  The heuristic's seeds are
+    these conditions, and a proof that gives a kernel a worklist ahead of
+    the heuristic asks them of the tiles it needs: a bind without a seed
+    would be left a worklist kernel that no seed renders.
+    """
+    fact = tcgen05_grouped_mn_bind_unseeded(
+        groups=groups,
+        n=n,
+        k=k,
+        b_major=b_major,
+        dtype_bytes=dtype_bytes,
+        output_dtype_bytes=output_dtype_bytes,
+        capacity_bytes=capacity_bytes,
+        mn_major_b_offered=mn_major_b_offered,
+    )
+    if fact is not None:
+        return fact
+    # A stage of weights stored along N is a column tile to a row of shared
+    # memory, and such weights are seeded the column tiles that are whole
+    # 128-byte swizzle units alone: 224 columns of 2-byte elements are none.
+    if b_major == "n" and (column_tile * dtype_bytes) % 128:
+        return (
+            "has no seed on a column tile that is no whole 128-byte swizzle "
+            "unit of weights stored along N"
+        )
+    if any(
+        tcgen05_grouped_mn_seed_smem_bytes(
+            groups=groups,
+            row_tile=row_tile,
+            column_tile=column_tile,
+            dtype_bytes=dtype_bytes,
+            output_dtype_bytes=output_dtype_bytes,
+            immutable=immutable,
+            output_staging=staging,
+        )
+        > capacity_bytes
+        for staging in (TCGEN05_GROUPED_OUTPUT_RING, output_staging)
+    ):
+        return (
+            f"has no seed where two operand stages of a tile and the layout of "
+            f"{groups} groups pass the shared memory of a CTA"
+        )
+    return None
+
+
+# What the heuristic's N,M device-tile seeds leave of a CTA's shared memory
+# for CuTe's pipeline bookkeeping beyond the explicit shared arena. The code
+# generator's resource validation still decides what is admitted.
+TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM = 1024
+# The source tiles those seeds are listed for, the K tile of the config's
+# block (``_tcgen05_grouped_source128_seeds`` and the two device tiles of
+# ``CuteTcgen05GroupedWorklistHeuristic._seed_configs``).
+TCGEN05_GROUPED_NM_SEED_SOURCE_M_TILES = (
+    TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+    TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
+    TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+)
+
+
+def tcgen05_grouped_nm_seed_smem_bytes(
+    *,
+    groups: int,
+    source_m_tile: int,
+    block_k: int,
+    cluster_m: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    ab_stages: int = 1,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+) -> int:
+    """The shared memory an N,M device-tile seed is priced at: a device
+    worklist of ``groups`` on the physical tile of ``source_m_tile`` for a
+    row cluster of ``cluster_m`` CTAs, K tiles of ``block_k``, beside an
+    output ring of two stages or beside what the bind's own store keeps
+    there (``output_staging``), whichever takes more: the table of a program
+    that stores into rows of a flat buffer, eight bytes a group, is the
+    larger from a few thousand groups on, and a seed that fits beside the
+    ring alone asks more than a CTA holds.  The worklist heuristic prices
+    those seeds with it
+    (``_tcgen05_grouped_device_tile_seeds``), and so does a proof that asks
+    ahead of the heuristic whether a row cluster gets one
+    (``tcgen05_grouped_nm_tile_unseeded``).  The source tile has a physical
+    tile for the cluster (``resolve_tcgen05_grouped_worklist_mma_shape``)."""
+    shape = resolve_tcgen05_grouped_worklist_mma_shape(
+        cluster_m=cluster_m, block_k=block_k, source_m_tile=source_m_tile
+    )
+    assert shape is not None
+    mma_m, mma_n = shape
+    return max(
+        tcgen05_grouped_worklist_smem_bytes(
+            group_count=groups,
+            device_split_sizes=True,
+            sched_stage_count=1,
+            bm=mma_m,
+            bn=mma_n,
+            bk=block_k,
+            dtype_bytes=dtype_bytes,
+            output_dtype_bytes=output_dtype_bytes,
+            ab_stages=ab_stages,
+            acc_stages=2,
+            c_stages=2,
+            cluster_m=cluster_m,
+            output_staging=staging,
+        )
+        for staging in {TCGEN05_GROUPED_OUTPUT_RING, output_staging}
+    )
+
+
+def tcgen05_grouped_nm_tile_unseeded(
+    *,
+    groups: int,
+    n: int,
+    k: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    cluster_m: int = 2,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+) -> str | None:
+    """What keeps the worklist heuristic from seeding an N,M device worklist
+    on row clusters of ``cluster_m`` CTAs, as a phrase about the orientation,
+    or None.
+
+    The heuristic lists an N,M device tile for a source tile, a K tile and
+    a row cluster (``_tcgen05_grouped_device_tile_seeds``) on the deepest
+    operand ring that fits a CTA's shared memory, less the seeds' headroom,
+    beside the layout of the groups and beside each of two stagings, an
+    output ring and what the bind's own store keeps there
+    (``output_staging``): a row cluster is seeded where one of its device
+    tiles has one operand stage.  The smallest is the 128-row source tile on
+    a K tile of 64, on either cluster, and several thousand groups exceed
+    it.  The heuristic's other N,M seeds take more where the output element
+    is no wider than the operands', as that of a program's stores is: a
+    family's candidates hold four operand stages or more and the seed that
+    leads their ranking three
+    (``_grouped_worklist_families_within_footprint``), and the output-ring
+    witnesses hold four output stages on a 224-row or a 256-row source tile
+    (``_tcgen05_grouped_output_ring_seeds``).  They go first as the groups
+    grow, so the device tiles' condition is the cluster's.  (A family's
+    candidates are judged beside what the bind's own store keeps, a device
+    tile beside an output ring as well: beside the ring of a wider output
+    element, three stages of the 32-row source tile can take less than a
+    device tile's one.)  The seeds price with
+    ``tcgen05_grouped_nm_seed_smem_bytes``, and a proof that gives a kernel
+    a worklist ahead of the heuristic asks this function of the clusters it
+    needs: a bind without a seed would be left a worklist kernel that no
+    seed renders.  (Asked of a bind whose K block of 64 the search holds, as
+    every worklist seed's is.)
+    """
+    if min(groups, n, k, dtype_bytes, output_dtype_bytes) <= 0 or n % 32:
+        return "has no worklist but for columns in whole 32s"
+    budget = capacity_bytes - TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
+    for source_m_tile in TCGEN05_GROUPED_NM_SEED_SOURCE_M_TILES:
+        for block_k in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES:
+            if (
+                k % block_k == 0
+                and resolve_tcgen05_grouped_worklist_mma_shape(
+                    cluster_m=cluster_m, block_k=block_k, source_m_tile=source_m_tile
+                )
+                is not None
+                and tcgen05_grouped_nm_seed_smem_bytes(
+                    groups=groups,
+                    source_m_tile=source_m_tile,
+                    block_k=block_k,
+                    cluster_m=cluster_m,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    output_staging=output_staging,
+                )
+                <= budget
+            ):
+                return None
+    return (
+        f"has no seed where one operand stage of a tile and the layout of "
+        f"{groups} groups pass the shared memory of a CTA"
+    )
+
+
+def tcgen05_worklist_program_tile(config: Mapping[str, object]) -> tuple[bool, object]:
+    """The physical tile of a worklist config, as a program's lanes are
+    planned for it (``worklist_program_tiles``): whether the worklist is N,M,
+    and its column tile, which is 128 columns a CTA of the row cluster in N,M
+    and the MMA's width in M,N."""
+    if config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn":
+        cluster_m = config.get("tcgen05_cluster_m", 1)
+        return True, 128 * cluster_m if type(cluster_m) is int else None
+    return False, config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY, 256)
+
+
 def tcgen05_grouped_worklist_smem_bytes(
     *,
     group_count: int,
@@ -1854,6 +2473,7 @@ def tcgen05_grouped_worklist_smem_bytes(
     epi_tile_shape: tuple[int, int] | None = None,
     immutable_ab_tensormaps: bool = False,
     immutable_d_tensormap: bool = False,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> int:
     """Return the worklist allocation bound for the resolved physical modes.
 
@@ -1862,7 +2482,17 @@ def tcgen05_grouped_worklist_smem_bytes(
     proofs, and must match descriptors actually omitted by codegen.
     Keep allocation ordering synchronized with codegen because alignment padding
     makes reordering observable at the admission boundary.
+
+    ``output_staging`` is what the worklist's store keeps in shared memory
+    (``TCGEN05_GROUPED_OUTPUT_STAGINGS``): the TMA store's mutable output
+    TensorMap and ring of ``c_stages`` epilogue subtiles, the one staged
+    subtile of placed rows, or nothing where the epilogue lanes store a
+    program of the accumulator from their registers, but for the table of
+    the groups' source rows that a program keeps beside a device layout when
+    it stores into rows of a flat buffer. The last three have no output
+    descriptor and ignore ``c_stages``.
     """
+    assert output_staging in TCGEN05_GROUPED_OUTPUT_STAGINGS
     assert group_count > 0 and sched_stage_count > 0 and cluster_m in (1, 2)
     assert bm > 0 and bn > 0 and bk > 0 and dtype_bytes > 0
     assert ab_stages > 0 and acc_stages > 0 and c_stages > 0
@@ -1886,6 +2516,8 @@ def tcgen05_grouped_worklist_smem_bytes(
     if device_split_sizes:
         offset = _append_aligned_tcgen05_smem(offset, group_count * 4 * 4, 16)
         offset = _append_aligned_tcgen05_smem(offset, group_count * 4, 16)
+        if output_staging == TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS:
+            offset = _append_aligned_tcgen05_smem(offset, group_count * 8, 16)
     # TMEM allocator state and accumulator/scheduler pipeline mbarriers.
     offset = _append_aligned_tcgen05_smem(offset, 4, 4)
     offset = _append_aligned_tcgen05_smem(offset, 8, 8)
@@ -1902,9 +2534,11 @@ def tcgen05_grouped_worklist_smem_bytes(
         offset = _append_aligned_tcgen05_smem(offset, 2 * 128, 128)
     # PipelineTmaUmma owns a full and an empty barrier for every AB stage.
     offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
-    # Mutable output TensorMap and the aligned TMA-store ring.
-    if not immutable_d_tensormap:
-        offset = _append_aligned_tcgen05_smem(offset, 128, 128)
+    if output_staging in (
+        TCGEN05_GROUPED_OUTPUT_REGISTERS,
+        TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS,
+    ):
+        return offset
     epi_tile_m, epi_tile_n = tcgen05_grouped_worklist_epilogue_shape(
         bm=bm,
         bn=bn,
@@ -1913,6 +2547,13 @@ def tcgen05_grouped_worklist_smem_bytes(
         orientation=orientation,
         explicit_shape=epi_tile_shape,
     )
+    if output_staging == TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE:
+        return _append_aligned_tcgen05_smem(
+            offset, epi_tile_m * epi_tile_n * output_dtype_bytes, 128
+        )
+    # Mutable output TensorMap and the aligned TMA-store ring.
+    if not immutable_d_tensormap:
+        offset = _append_aligned_tcgen05_smem(offset, 128, 128)
     c_smem_bytes = tcgen05_c_smem_bytes_per_cta(
         epi_tile_m=epi_tile_m,
         epi_tile_n=epi_tile_n,
@@ -1920,3 +2561,10 @@ def tcgen05_grouped_worklist_smem_bytes(
         c_stages=c_stages,
     )
     return _append_aligned_tcgen05_smem(offset, c_smem_bytes, 1024)
+
+
+# Shared memory a row-reduction sink's walk hands a half row through on the
+# bm=128 CTA pair, whose warps w and w + 2 hold the two column halves of each
+# of the CTA's 64 rows: one FP32 value per row
+# (``tcgen05.row_reduction_epilogue``).
+TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES = 64 * 4

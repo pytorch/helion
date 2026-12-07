@@ -811,3 +811,66 @@ def test_stores_chaining_in_two_dimensions_keep_the_fill() -> None:
 def test_chained_ranges_triton_host_code_is_unchanged() -> None:
     code = _host_code(_chained_ranges, *_jagged_args(), backend="triton")
     assert "out = torch.zeros_like(y)" in code
+
+
+def _store_not_indexing_a_grid_axis(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile0, tile1 in hl.tile([x.size(0), x.size(1)]):
+        out[tile1] = x[tile0, tile1].to(torch.float32).sum(0)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("rows", "static_shapes", "factory"),
+    [
+        (4, True, "torch.empty("),
+        # No row, no program: nothing stores, and the zeros are the result.
+        (0, True, "torch.zeros("),
+        # A binding with dynamic shapes serves an input without rows too.
+        (4, False, "torch.zeros("),
+    ],
+)
+def test_a_store_not_indexing_a_grid_axis_needs_the_axis_to_have_a_tile(
+    rows: int, static_shapes: bool, factory: str
+) -> None:
+    kernel = helion.kernel(
+        _store_not_indexing_a_grid_axis,
+        backend="cute",
+        static_shapes=static_shapes,
+        autotune_effort="full",
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    bound = cpu_bind(kernel, (torch.empty((rows, 64), dtype=torch.bfloat16),))
+    code = bound.to_code(bound.config_spec.default_config())
+    host = [line for line in code.splitlines() if line.lstrip().startswith("out = ")]
+    assert len(host) == 1
+    assert factory in host[0]
+
+
+def _inner_store_under_a_grid_without_programs(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(1)], dtype=x.dtype, device=x.device)
+    for _g in hl.grid(0, 1, -1):
+        for tile in hl.tile(x.size(1)):
+            out[tile] = x[0, tile]
+    return out
+
+
+def _inner_store_under_a_begin_at_its_end(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(1)], dtype=x.dtype, device=x.device)
+    for _tile in hl.tile(1, x.size(0)):
+        for tile in hl.tile(x.size(1)):
+            out[tile] = x[0, tile]
+    return out
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [_inner_store_under_a_grid_without_programs, _inner_store_under_a_begin_at_its_end],
+)
+def test_a_store_under_a_root_that_may_run_no_program_keeps_the_fill(
+    fn: Callable[..., object],
+) -> None:
+    # A step of -1 from 0 to 1, a begin of 1 for one row: neither root
+    # launches a program, and the zeros are the result.
+    code = _host_code(fn, torch.empty((1, 64), dtype=torch.bfloat16))
+    assert "out = torch.zeros(" in code

@@ -393,32 +393,28 @@ def _find_dma_scratch_loop(
     Returns ``(loop, scratch_ref_name)`` for the first matching active loop, or
     ``(None, name)`` when the tensor is not scratch-routed.
 
-    TODO: this returns the *first* matching active loop, which is wrong
-    when nested fori_loops scratch-route the *same* tensor at multiple levels --
-    a body access should resolve to the innermost (current) loop's scratch, not
-    the first.  It silently miscompiles e.g.::
+    Known gap (``KNOWN_GAPS.md``, ``pallas-nested-dma-scratch-binds-outer``):
+    when nested loops scratch-route the *same* tensor at multiple levels, e.g.::
 
         for tile_m in hl.tile(m):
             out[tile_m, :] = x[tile_m, :] + 1.0
             for tile_n in hl.tile(n):
                 out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0
 
-    where the inner RMW's load/store bind to the outer loop's scratch while its
-    DMA uses the inner loop's scratch, producing wrong results with no error.
-    This can be fixed by resolving against the current loop instead of first-match.
+    the inner body binds to the first (outer) scratch while its DMA transfers
+    the inner scratch, producing wrong results with no error.  Resolving it
+    requires coordinating scratch ownership, loop-scoped ``pl.ds`` indexing,
+    and nested-loop writeback classification across Pallas DMA scheduling.
     """
     return next(_iter_dma_scratch_loops(state, name), (None, name))
 
 
-def _tensor_routed_to_fori_scratch(state: CodegenState, tensor: torch.Tensor) -> bool:
-    """True if ``tensor``'s store destination ref is a fori_loop DMA scratch."""
-    from helion._compiler.tile_strategy import ForiLoopState
-
+def _tensor_routed_to_dma_scratch(state: CodegenState, tensor: torch.Tensor) -> bool:
+    """True if ``tensor``'s store destination ref is a pipeline/fori DMA scratch."""
     name = _host_tensor_arg_name(state, tensor)
     if name is None:
         return False
-    loop, _ref = _find_dma_scratch_loop(state, name)
-    return isinstance(loop, ForiLoopState)
+    return _find_dma_scratch_loop(state, name)[0] is not None
 
 
 def _clamped_dims(
@@ -532,14 +528,15 @@ def sliced_value_for_store(
     generated Pallas index.  Dimensions indexed via ``pl.ds()`` are padded
     instead of clamped, so they must keep their full block-size value.
 
-    fori_loop-scratch stores are exempt: their destination is a block-sized
-    VMEM scratch (not a clamped ref), so the value stays block-shaped and the
-    writeback DMA clamps the extent instead (see ``_build_dma_slices``).
+    Pipeline and fori_loop DMA scratch stores are exempt: their destination is
+    a block-sized VMEM scratch (not a clamped ref), so the value stays
+    block-shaped and the writeback/host unpad clamps the extent instead (see
+    ``_build_dma_slices`` and ``_record_loop_pad``).
 
     Normal stores pass their resolved ref name so symbolic dimensions use
     the indexed ref's static JAX shape without loading its contents.
     """
-    if _tensor_routed_to_fori_scratch(state, tensor):
+    if _tensor_routed_to_dma_scratch(state, tensor):
         return value
 
     clamps = _clamped_dims(state, tensor, subscript, index_parts)

@@ -13,6 +13,8 @@ from helion._compiler.cute.tcgen05_grouped_descriptors import ELEMENT_BYTES
 from helion._compiler.cute.tcgen05_grouped_descriptors import LARGE_ALLOC_MIN_BYTES
 from helion._compiler.cute.tcgen05_grouped_descriptors import WRAPPED
 from helion._testing import import_example
+from helion._testing.cuda_page_touch import PAGE_BYTES
+from helion._testing.cuda_page_touch import UVM_BLOCK_BYTES
 from helion._testing.cuda_page_touch import PageTouches
 from helion._testing.cuda_page_touch import tensor_at_block_end
 from helion._testing.cute_flat_grouped import native_kernel_source
@@ -97,6 +99,9 @@ def _bind(
     """Bind and select ``selection``; a binding may normalize the
     ``optional`` keys away. Returns the kernel and the source of its native
     grouped module."""
+    # The flat grouped template is planned for row indices of the default
+    # 32-bit index type: the kernel names that type, whatever
+    # HELION_INDEX_DTYPE says.
     kernel = helion.kernel(
         jagged_dense_bmm.fn,
         backend="cute",
@@ -108,6 +113,7 @@ def _bind(
         cute_segmented_matmul_tiling=True,
         cute_flatten_nested_reductions=True,
         cute_materialize_transformed_operands=True,
+        index_dtype=torch.int32,
     )
     bound = kernel.bind(inputs)
     config = bound.config_spec.normalized_config(
@@ -139,6 +145,10 @@ _HELPER_IMPORT = (
 _OPERAND_CLEAR = (
     "select_small_alloc_class_every_lane(tcgen05_grouped_tensormap_b_smem_ptr, 5)"
 )
+# Where the row-packed operand holds the large class's fetch window, the
+# kernel keeps the class and starts a short group's map this far in front of
+# the group instead (``tensormap_fetch_window``).
+_ROW_SHIFT = "tcgen05_grouped_tensormap_row_shift = "
 
 
 def _require_grouped_native_device() -> None:
@@ -191,7 +201,14 @@ def _check_output(
 @pytest.mark.parametrize("mode", _MODES)
 def test_grouped_fp32_modes_numerics_and_graph_replay(mode: str) -> None:
     _require_grouped_native_device()
-    _selection, reduction, columns, groups, offset_dtype = _MODES[mode]
+    selection, reduction, columns, groups, offset_dtype = _MODES[mode]
+    raw_warp = selection.get("cute_mma_f32_conversion") == "warp_raw"
+    if raw_warp and torch.cuda.get_device_capability() != (10, 0):
+        # The raw warp TF32 plan is admitted on sm_100 only
+        # (grouped_warp_tf32_plan); elsewhere the config is refused with
+        # "raw warp TF32 requires a proved aligned direct FP32 TF32
+        # contraction".
+        pytest.skip("raw warp TF32 grouped GEMMs require an sm_100 device")
     lengths = _lengths(groups)
     rows = sum(lengths)
     generator = torch.Generator().manual_seed(7123)
@@ -244,7 +261,7 @@ def test_grouped_fp32_modes_numerics_and_graph_replay(mode: str) -> None:
         _check_output(captured, expected, magnitude, rounded=rounded)
 
 
-def _touches_past_the_row_packed_operand(
+def _touches_around_the_row_packed_operand(
     selection: dict[str, object],
     lengths: list[int],
     reduction: int,
@@ -255,8 +272,11 @@ def _touches_past_the_row_packed_operand(
     mode: str | None = None,
 ) -> tuple[PageTouches, str]:
     """Launch with the row-packed operand at the end of a UVM block: what the
-    kernel touched behind it (its results are checked) and the source of its
-    native grouped module. ``mode`` shares that mode's compiled kernel."""
+    kernel touched around it (its results are checked) and the source of its
+    native grouped module. ``mode`` shares that mode's compiled kernel. The
+    caller judges the touches: a page seen behind the operand or in front of
+    its first block first, and whether the observation shows touches at all
+    after that."""
     groups, rows = len(lengths), sum(lengths)
     generator = torch.Generator().manual_seed(7123)
 
@@ -281,8 +301,6 @@ def _touches_past_the_row_packed_operand(
         actual = bound(offsets, jagged.tensor, dense, bias)
         touches = jagged.touches()
         _check_output(actual, expected, magnitude, rounded=False)
-    if not touches.observable:
-        pytest.skip("the kernel's page touches are not observable here")
     return touches, native
 
 
@@ -297,43 +315,54 @@ def test_grouped_fp32_loads_stay_inside_the_row_packed_operand(mode: str) -> Non
     The dynamic policy published that group's TensorMap with the large
     allocation class of the whole operand, and the out-of-bounds requests of
     its loads went up to 128 KiB past the operand: an illegal memory access
-    when the allocator had unmapped what follows. Its kernel now clears the
-    class in the template it rewrites. The wrapped policy is admitted
-    because its operand spans that window.
+    when the allocator had unmapped what follows. Where the operand holds
+    that window, as here, its kernel now starts the map of a short group far
+    enough in front of the group that the window lies inside the operand,
+    and the template keeps its class; a smaller operand's template takes the
+    small class. The wrapped policy is admitted because its operand spans
+    that window.
     """
     _require_grouped_native_device()
     selection, reduction, columns, groups, offset_dtype = _MODES[mode]
     lengths = list(reversed(_lengths(groups)))
     assert [length for length in lengths if length][-1] == 1
     assert sum(lengths) * reduction * ELEMENT_BYTES >= LARGE_ALLOC_MIN_BYTES
-    touches, native = _touches_past_the_row_packed_operand(
+    touches, native = _touches_around_the_row_packed_operand(
         selection, lengths, reduction, columns, offset_dtype, mode=mode
     )
-    assert touches.past_end_pages == 0, (
-        f"read up to {touches.past_end_reach} bytes past the row-packed operand"
-    )
-    # The kernel under test clears the operand's template.
-    assert (_OPERAND_CLEAR in native) is (selection.get(DESCRIPTOR_KEY) != WRAPPED)
+    # The dynamic policy's kernel under test shifts its row maps and leaves
+    # the operand's template as encoded.
+    dynamic = selection.get(DESCRIPTOR_KEY) != WRAPPED
+    assert (_ROW_SHIFT in native) is dynamic
+    assert _OPERAND_CLEAR not in native
+    touches.require_inside("the row-packed operand")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_rewritten_template_keeps_the_large_class_without_the_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Why the kernels clear the selector themselves, and the positive
-    control of the observation above: the rewrite (``update_tensormap``)
-    leaves the class as the template was encoded, under CuTe DSL 4.8.1 too.
-    The same kernel, rendered with a helper that emits nothing in place of
-    the clear, loads the one-row group at the end of the operand through a
-    large-class TensorMap, and its out-of-bounds requests are seen behind
-    the operand. A driver whose encoder does not select the large class for
-    this operand leaves nothing to observe, and the test skips there.
+    """Why the kernels shift a short group's map or clear the selector
+    themselves, and the positive control of the observation above: the
+    rewrite (``update_tensormap``) leaves the class as the template was
+    encoded, under CuTe DSL 4.8.1 too. The same kernel, rendered without
+    the shift and with a helper that emits nothing in place of the clear,
+    loads the one-row group at the end of the operand through a large-class
+    TensorMap at the group's own rows, and its out-of-bounds requests are
+    seen behind the operand. A driver whose encoder does not select the
+    large class for this operand leaves nothing to observe, and the test
+    skips there.
     """
     _require_grouped_native_device()
     mode = "rna-dynamic-tail-ring-wrap"
     selection, reduction, columns, groups, offset_dtype = _MODES[mode]
     template = tcgen05_flat_grouped_kernel._KERNEL
     assert template.count(_HELPER_IMPORT) == 1
+    # No row holds the window: the kernel takes the clear, as it does for
+    # an operand below the window, and the clear is the helper replaced below.
+    monkeypatch.setattr(
+        tcgen05_flat_grouped_kernel, "fetch_window_rows", lambda *sizes: None
+    )
     # Another source than the mode's own, so nothing compiled for one
     # serves the other.
     monkeypatch.setattr(
@@ -344,7 +373,7 @@ def test_rewritten_template_keeps_the_large_class_without_the_clear(
             "select_small_alloc_class_every_lane = lambda template, warp: None",
         ),
     )
-    touches, native = _touches_past_the_row_packed_operand(
+    touches, native = _touches_around_the_row_packed_operand(
         selection,
         list(reversed(_lengths(groups))),
         reduction,
@@ -353,11 +382,42 @@ def test_rewritten_template_keeps_the_large_class_without_the_clear(
     )
     assert _OPERAND_CLEAR in native and _HELPER_IMPORT not in native
     if touches.past_end_reach == 0:
+        # (a count of zero behind the operand says nothing where the kernel's
+        # reads or the device read behind it were not seen)
+        if not (touches.tensor_pages and touches.behind_seen):
+            pytest.skip("the kernel's page touches are not observable here")
         pytest.skip(
             "the driver did not encode this operand's TensorMap in the large "
             "allocation class: no over-read to observe without the clear"
         )
+    # The window is as far as the kernel's requests go. The reach is how far
+    # pages were seen to leave, and UVM's read-ahead inside the block behind
+    # the operand could carry it past a request: a reach past the window is
+    # a longer over-read or such a read-ahead, and fails here as either.
     assert touches.past_end_reach <= LARGE_ALLOC_MIN_BYTES
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_device_read_in_front_of_a_tensor_shows_on_the_front_side() -> None:
+    """The positive control of the other side, which the bounds tests of this
+    module and of test_cute_grouped_full_allocation_a.py require clean: a
+    kernel of the device reads one byte in front of a tensor of one whole UVM
+    block, and the read is seen in front of the tensor, within the margin's
+    block. Such a tensor begins on a block's edge, so the page in front of
+    its first byte is watched. The byte lies in the probe's own allocation,
+    in its margin, which is mapped managed memory: the read moves a page and
+    faults nothing. It is the read that ``touches`` makes in each margin for
+    ``observable``, so a device that does not show such a read fails here,
+    where the bounds tests skip.
+    """
+    with tensor_at_block_end((UVM_BLOCK_BYTES,), torch.uint8) as probe:
+        assert probe.base % UVM_BLOCK_BYTES == 0
+        probe.read_on_device(probe.base - 1)
+        touches = probe.touches()
+    assert touches.front_pages >= 1, "a device read in front of the tensor is not seen"
+    assert PAGE_BYTES <= touches.front_reach <= UVM_BLOCK_BYTES
+    assert touches.past_end_pages == 0
+    assert touches.front_seen and touches.behind_seen
 
 
 # 128 fp32 per row: 256 rows are the 131072 bytes a large-class descriptor
@@ -385,7 +445,7 @@ def test_wrapped_policy_needs_buffers_that_span_the_large_class_window(
     operand_bytes = sum(lengths) * reduction * ELEMENT_BYTES
     assert (operand_bytes >= LARGE_ALLOC_MIN_BYTES) is admitted
     assert (operand_bytes == LARGE_ALLOC_MIN_BYTES) is admitted
-    touches, native = _touches_past_the_row_packed_operand(
+    touches, native = _touches_around_the_row_packed_operand(
         selection,
         lengths,
         reduction,
@@ -393,7 +453,5 @@ def test_wrapped_policy_needs_buffers_that_span_the_large_class_window(
         offset_dtype,
         optional=(DESCRIPTOR_KEY,),
     )
-    assert touches.past_end_pages == 0, (
-        f"read up to {touches.past_end_reach} bytes past the row-packed operand"
-    )
     assert ("TensorMapManager" not in native) is admitted
+    touches.require_inside("the row-packed operand")

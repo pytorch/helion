@@ -10,7 +10,6 @@ from ..runtime.config_cache import ConfigSet
 from .base_search import PopulationBasedSearch
 from .base_search import PopulationMember
 from .base_search import performance
-from .benchmarking import KERNEL_TRACE_TICK_US
 from .compiler_coverage import coverage_policy
 from .effort_profile import PATTERN_SEARCH_DEFAULTS
 
@@ -38,8 +37,11 @@ _TIE_REREADING_SPREADS = 3.0
 # ... and never for less than this fraction: two steady windows of one config
 # read 0.3-0.5% apart (``base_search``'s final-selection tolerance) ...
 _TIE_FLOOR = 0.005
-# ... or than this many steps of the trace's clock (``KERNEL_TRACE_TICK_US``).
-# A window's median sits on a tick or half-way between two, and a config that
+# ... or than this many steps of the search's timer
+# (``PopulationBasedSearch.candidate_timer_tick``): of the trace's clock
+# (``KERNEL_TRACE_TICK_US``), or of a batched replay sample
+# (``benchmarking.replay_batch_tick``). On the trace
+# a window's median sits on a tick or half-way between two, and a config that
 # sits near a tick's edge reads one tick or the next from window to window
 # (1.6% of a 2 us kernel): of 24 re-readings of an unchanged 1.98 us kernel,
 # 3 read one tick below the other 21. A step of one tick is therefore a tie
@@ -79,11 +81,12 @@ def rereading_spread(members: Iterable[PopulationMember]) -> float:
     Only two readings the member took itself count
     (``PopulationMember.timer_readings_from``). A config settled with a copy
     of an earlier candidate's reading holds that copy first, which pairs
-    with nothing; and no member holds readings of two timers: a search that
+    with nothing; and no member pairs readings of two timers: a search that
     moves to the trace timer replaces its members' CUDA-event readings
     (``PopulationBasedSearch._read_on_settled_timer``), which sit 4-5 us
     above the trace readings of one kernel and, left in, put the spread at
-    tens of percent.
+    tens of percent. (A member it leaves with them, out of the trace's
+    reach, pairs none of them with a reading it takes later.)
     """
     steps = [
         member.perfs[-1] / member.perfs[-2] - 1.0
@@ -109,17 +112,18 @@ def rereading_spread(members: Iterable[PopulationMember]) -> float:
 def trace_tie_tolerance(search: PopulationBasedSearch, perf: float) -> float:
     """The relative step from a reading of ``perf`` that the readings of a
     search timed from the CUDA activity trace
-    (``PopulationBasedSearch.traces_candidates``) repeat to: the largest of
+    (``PopulationBasedSearch.traces_candidates``) or from batched graph
+    replays (``replays_candidates``) repeat to: the largest of
     ``_TIE_REREADING_SPREADS`` spreads of the current population's
     re-readings (``rereading_spread``, over its kernels: a source alias
     repeats its kernel's re-reading), ``_TIE_FLOOR`` and ``_TIE_TICKS`` steps
-    of the trace's clock at ``perf``. A step within it is a tie for the
-    pattern paths and the polish descent (``PatternSearch._reading_tolerance``)
-    and no improvement for the early stop of the differential-evolution
-    searches (``DifferentialEvolutionSearch._stop_tolerance``)."""
-    ticks = 0.0
-    if math.isfinite(perf) and perf > 0.0:
-        ticks = _TIE_TICKS * KERNEL_TRACE_TICK_US / (perf * 1000.0)
+    of that timer at ``perf``
+    (``PopulationBasedSearch.candidate_timer_tick``). A step within it is a
+    tie for the pattern paths and the polish descent
+    (``PatternSearch._reading_tolerance``) and no improvement for the early
+    stop of the differential-evolution searches
+    (``DifferentialEvolutionSearch._stop_tolerance``)."""
+    ticks = _TIE_TICKS * search.candidate_timer_tick(perf)
     kernels = [
         member
         for member in search.population
@@ -310,7 +314,7 @@ class PatternSearch(PopulationBasedSearch):
         # The existing transfer path owns normalization, scalar overrides and
         # invalid-seed handling. It performs no sampling or cache lookup.
         pairs = self.config_gen.seed_flat_config_pairs(log_func=self.log)
-        self.pin_finalist_configs([config for _, config in pairs])
+        self.pin_finalist_configs([config for _, config in pairs], compiler_seed=True)
         seen: MutableSet[Config] = ConfigSet()
         for flat in population:
             try:
@@ -447,15 +451,26 @@ class PatternSearch(PopulationBasedSearch):
         # FROM_BEST_AVAILABLE path): a seed's single in-search reading is often
         # burst-inflated, and without the pin a 2-6% real winner dies to a
         # noisy rival before the steady final rebenchmark can arbitrate.
-        pinned_seed_configs = [
+        # (the user's seeds and the autotuning reference config are asked for
+        # by name; the compiler's seeds are pinned as such, which lets a
+        # backend cut the final selection's shortlist of them)
+        user_seed_configs = [
             config
-            for _flat, config in (
-                *config_gen.user_seed_flat_config_pairs(self._autotune_seed_configs()),
-                *config_gen.seed_flat_config_pairs(),
+            for _flat, config in config_gen.user_seed_flat_config_pairs(
+                self._autotune_seed_configs()
             )
         ]
-        pinned_seed_configs.append(config_gen.unflatten(config_gen.default_flat()))
-        self.pin_finalist_configs(pinned_seed_configs)
+        # (a default the spec refuses, under an override its other fields
+        # do not go with, is no pin, as it is no member of the population:
+        # ``random_population_flat`` left it out above and told the log)
+        default = config_gen.default_flat_config_pair()
+        self.pin_finalist_configs(
+            [*user_seed_configs, *(() if default is None else (default[1],))]
+        )
+        self.pin_finalist_configs(
+            [config for _flat, config in config_gen.seed_flat_config_pairs()],
+            compiler_seed=True,
+        )
         if self.config_gen.config_spec.cute_flash_search_enabled:
             return population
         # The pre-screen's refill replaces the candidates it rejects and no
@@ -651,15 +666,16 @@ class PatternSearch(PopulationBasedSearch):
         patience included.
 
         ``min_improvement_delta``, except in a search that reads its
-        candidates from the CUDA activity trace (``traces_candidates``; a
-        search timed with CUDA events keeps the fixed delta whatever its
-        backend): that timer resolves steps far smaller than it repeats to,
+        candidates from the CUDA activity trace or from batched graph
+        replays (``reads_kernel_durations``; a search timed with CUDA events
+        keeps the fixed delta whatever its backend): such a timer resolves
+        steps far smaller than it repeats to,
         so a path that took every such step as an improvement would walk on
         noise through all its generations and polish rounds. There a step
         also has to exceed what the search's readings repeat to at ``perf``
         (``trace_tie_tolerance``).
         """
-        if not self.traces_candidates:
+        if not self.reads_kernel_durations:
             return self.min_improvement_delta
         return max(self.min_improvement_delta, trace_tie_tolerance(self, perf))
 

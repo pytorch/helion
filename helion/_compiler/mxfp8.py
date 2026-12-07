@@ -63,20 +63,22 @@ class PackedScaleMatch:
     group_block_id: int | None
 
 
-def host_tensor(node: object) -> torch.Tensor | None:
+def host_tensor(node: object, ndim: int = 2) -> torch.Tensor | None:
+    """The fake value of a host tensor node of rank ``ndim`` (2-D by default), or None (any other rank too)."""
     if (
         not isinstance(node, torch.fx.Node)
         or node.target is not _tracing_ops._host_tensor
     ):
         return None
     value = node.meta.get("val")
-    return value if isinstance(value, torch.Tensor) and value.ndim == 2 else None
+    return value if isinstance(value, torch.Tensor) and value.ndim == ndim else None
 
 
 def tile_load(
-    node: object, *, allow_mask: bool = False
+    node: object, ndim: int = 2, *, allow_mask: bool = False
 ) -> tuple[torch.Tensor, list[object]] | None:
-    """A 2-D ``hl.load`` of a host tensor, as ``(tensor, indices)``."""
+    """An ``hl.load`` of a host tensor of rank ``ndim`` (2-D by default; one index per dimension), as
+    ``(tensor, indices)``."""
     if (
         not isinstance(node, torch.fx.Node)
         or node.target is not memory_ops.load
@@ -85,10 +87,10 @@ def tile_load(
         or (not allow_mask and node.args[2] is not None)
         or node.kwargs
         or not isinstance(node.args[1], (list, tuple))
-        or len(node.args[1]) != 2
+        or len(node.args[1]) != ndim
     ):
         return None
-    tensor = host_tensor(node.args[0])
+    tensor = host_tensor(node.args[0], ndim)
     return (tensor, list(node.args[1])) if tensor is not None else None
 
 

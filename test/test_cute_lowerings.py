@@ -9624,7 +9624,8 @@ class TestCuteLowerings(unittest.TestCase):
             )
 
     def test_tcgen05_sched_stage_count_config_validation(self) -> None:
-        """Two-stage sched mailbox is restricted to clustered CLC scheduling."""
+        """A staged sched mailbox is restricted to role-local CLC scheduling
+        of one CTA or of a 256-row CTA pair."""
 
         config_spec = ConfigSpec(backend=CuteBackend())
         with self.assertRaisesRegex(
@@ -14091,6 +14092,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("tl.reshape", emitted)
         self.assertIn("[4, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_supports_dim_none_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14114,6 +14116,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("axis=0", emitted)
         self.assertIn("jnp.full([1, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_preserves_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14452,12 +14455,7 @@ class TestCuteLowerings(unittest.TestCase):
             codegen=codegen,
             device_function=SimpleNamespace(
                 tensor_arg=lambda tensor: SimpleNamespace(name="A"),
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                ),
+                cute_state=CuteDeviceFunctionState(),
             ),
         )
 
@@ -15792,14 +15790,7 @@ class TestCuteLowerings(unittest.TestCase):
                 ),
             ),
             sympy_expr=lambda expr: str(expr),
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )
         env = SimpleNamespace(
             get_block_id=lambda size: 1 if int(size) == 8 else None,
@@ -15833,14 +15824,7 @@ class TestCuteLowerings(unittest.TestCase):
     def test_cute_combined_mask_skips_none_axes(self) -> None:
         state = SimpleNamespace(
             codegen=_FakeMaskCodegen(_FakeMaskedLoopStrategy([1]), {1}),
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )
         env = SimpleNamespace(
             get_block_id=lambda size: 1 if int(size) == 8 else None,
@@ -15905,9 +15889,17 @@ class TestCuteLowerings(unittest.TestCase):
         expression = _mod(_floordiv(numerator, 2), 7)
         evaluate = expression.compile()
 
-        rendered = expression.render({"row": "row", "pair": "pair"})
+        names = {"row": "row", "pair": "pair"}
+        rendered = expression.render(names)
         self.assertIn("//", rendered)
-        self.assertIn("%", rendered)
+        # The dividend is negative for some rows and CuTe's integer ``%``
+        # truncates, so the remainder is rendered as Python's. A dividend
+        # that is proved non-negative keeps ``%``.
+        self.assertIn("_cute_python_mod(", rendered)
+        self.assertNotIn("%", rendered)
+        positive = _mod(_floordiv(_add(_mul(row, 3), _mul(pair, 5)), 2), 7)
+        self.assertIn("%", positive.render(names))
+        self.assertNotIn("_cute_python_mod(", positive.render(names))
         for row_value in range(4):
             for pair_value in range(5):
                 variables = {"row": row_value, "pair": pair_value}
@@ -15987,6 +15979,7 @@ class TestCuteLowerings(unittest.TestCase):
             "Any",
             SimpleNamespace(
                 requires_fragment_epilogue=True,
+                output_store_analysis=None,
                 operands=SimpleNamespace(
                     output_block_ids=(),
                     lhs=SimpleNamespace(
@@ -16933,10 +16926,13 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
 
     def test_register_plan_accepts_two_matmuls_with_different_aux(self) -> None:
         """End-to-end pin for the per-anchor descriptor design:
-        a kernel with two matmuls that share collective parameters
-        but reference different aux tensors must register both
-        plans without tripping the "mixed tcgen05 matmul collective
-        plans" guard in ``cute_state.register_tcgen05_matmul_plan``.
+        a flat kernel (no role-local persistent body) with two
+        matmuls in two K loops that share collective parameters but
+        reference different aux tensors must register both plans
+        without tripping the "mixed tcgen05 matmul collective plans"
+        guard in ``cute_state.register_tcgen05_matmul_plan``. (A
+        role-local persistent kernel runs the products of one K loop
+        only, and the same guard refuses a second loop's.)
 
         Hits the registration site directly with two real
         ``CuteTcgen05MatmulPlan`` instances rather than a
@@ -16957,17 +16953,21 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         # Real CuTe state registration site. The two plans below share every
         # collective parameter and differ only in their aux descriptors; the
         # guard must accept the second plan as compatible.
+        # The one-CTA geometry that the flat render of two products in two
+        # K loops registers (test_cute_role_local_renders.py); a cluster
+        # of two CTAs is refused for a pid type that is not persistent
+        # before any plan is registered.
         cute_state = CuteDeviceFunctionState()
         base_kwargs = {
-            "bm": 256,
-            "bn": 256,
-            "bk": 128,
+            "bm": 128,
+            "bn": 128,
+            "bk": 64,
             "k_tile_count": 16,
-            "cluster_m": 2,
-            "is_two_cta": True,
-            "uses_role_local_persistent_body": True,
+            "cluster_m": 1,
+            "is_two_cta": False,
+            "uses_role_local_persistent_body": False,
             "cta_thread_count": 256,
-            "physical_m_threads": 128,
+            "physical_m_threads": 32,
             "acc_stage_count": 2,
             "ab_stage_count": 2,
             "c_stage_count": 2,
@@ -17000,10 +17000,11 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         plan_b = _CuteTcgen05MatmulPlan(
             **base_kwargs, aux_tensor_descriptors=(descriptor_b,)
         )
-        cute_state.register_tcgen05_matmul_plan(plan_a)
+        cute_state.register_tcgen05_matmul_plan(plan_a, graph=torch.fx.Graph())
         # Must not raise: the second matmul's distinct aux tensor
-        # is per-anchor data, not a collective-plan difference.
-        cute_state.register_tcgen05_matmul_plan(plan_b)
+        # is per-anchor data, not a collective-plan difference, and a
+        # flat kernel's second K loop is its own graph.
+        cute_state.register_tcgen05_matmul_plan(plan_b, graph=torch.fx.Graph())
         # The registered plan is the first one (the guard is
         # idempotent on equal plans), confirming the field is
         # excluded from equality.
@@ -22637,36 +22638,6 @@ def _cute_tuple_reduce_transposed(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _cute_dot_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = hl.dot(a[tm, tk], b[tk, tn], acc=acc)
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _cute_addmm_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
 def _cute_slice_store_of_transposed_slice(x: torch.Tensor) -> torch.Tensor:
     """``out[tile_m, :] = x[:, tile_m]``: the slot's slice is addressed by the
     load's reduction block, so both dims of the value re-bind."""
@@ -23360,25 +23331,6 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
         )
         torch.testing.assert_close(rows, expected_rows, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(columns, expected_columns, rtol=1e-4, atol=1e-4)
-
-    def test_matmul_transposed_accumulator_rejected(self) -> None:
-        # Tracing admits ``acc=t.T`` with equal block sizes; Triton adds the
-        # blockwise t.T to the product, the SIMT fallback adds each thread's
-        # own element, so the accumulator is checked positionally and refused.
-        a = torch.randn(64, 32, device=DEVICE)
-        b = torch.randn(32, 64, device=DEVICE)
-        t = torch.randn(64, 64, device=DEVICE)
-        for kernel in (
-            _cute_dot_transposed_accumulator,
-            _cute_addmm_transposed_accumulator,
-        ):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported, "at the position of another block's lane"
-                ),
-            ):
-                code_and_output(kernel, (a, b, t), block_sizes=[16, 16, 32])
 
     def test_consistent_join_stays_exact(self) -> None:
         torch.manual_seed(0)

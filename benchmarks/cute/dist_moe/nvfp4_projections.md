@@ -18,8 +18,9 @@ at the same commit. The Dist-MoE license is in [LICENSE.dist-moe](LICENSE.dist-m
 
 - `w13(a, w, sa, sw, out, row_scale, post, edges, alpha=None, limit=None)`
   writes the activated BF16 values into `out` and returns it. Omit both
-  coefficients for ordinary SwiGLU, or pass both as positive finite numbers
-  for clamped SwiGLU. The host wrapper checks this before calling the kernel.
+  coefficients for ordinary SwiGLU, or pass both as positive numbers within
+  the FP32 range for clamped SwiGLU (an integer is converted to a float).
+  The host wrapper checks this before calling the kernel.
 - `_nvfp4_batched_peer_rows(a, w, sa, sw, row_scale, post, edges, routes,
   owners, dest0, dest1)` writes the BF16 result to the routed peer slots and
   returns `(dest0, dest1)`.
@@ -50,11 +51,11 @@ with cpu_render_target(GB300, matmul_num_sm=152,
 PYTHON
 ```
 
-W2 uses generic lowering here. W13 is supplied as a compiler workload: the
-public backend declines its native block-scaled contraction; generic lowering
-with 16×16 output tiles cannot reshape the gate/up layout consumed by
-`hl.split`. Reproducing W13's measured code requires the unpublished Helion
-compiler revision below as well as its winning configuration.
+W2 uses generic lowering here: its decorator config turns the native
+block-scaled contraction off. W13 has no generic lowering, because 16×16
+output tiles cannot reshape the gate/up layout consumed by `hl.split`; its
+decorator config is the single-CTA native baseline. Both projections lower to
+the native block-scaled contraction with the configurations below.
 
 The fixture preserves the measured tensor shapes, strides, and W13 constants
 (`alpha=1.702`, `limit=7.0`). It uses deterministic synthetic values and
@@ -65,15 +66,17 @@ communication, the routing workload, or full-forward timing.
 
 Each projection had its own 48-proposal search. Both ranks selected the
 same W13 configuration and the same W2 configuration. The complete settings
-below are for the unpublished Helion development compiler
-`2c718b26f53c3831b18b3e9074a6cbfaca963575`. The public compiler lacks
-`cute_scaled_accumulator_stages`, `cute_scaled_gated_lane_pairs`,
-`cute_scaled_reuse_row_scale`, and `cute_scaled_warp_route`. It also rejects
-two values: `cute_scaled_persistent="shared"` (only booleans are accepted)
-and W13's `cute_scaled_stages=6` (the public NVFP4 choices are 2 through 5).
-Rendering W2 with the public config does not measure its performance. Using the full settings with
-the historical compiler produced these SM103a cubins byte-for-byte for both
-ranks of the recorded full forward (SHA-256):
+below were found with the unpublished Helion development compiler
+`2c718b26f53c3831b18b3e9074a6cbfaca963575`. This compiler carries a later
+revision of that compiler's batched block-scaled lowering and accepts every
+key and value below; `test/test_cute_dist_moe_nvfp4_projections.py` checks
+that both projections bind to the native contraction with them. Rendering W2
+with its decorator config does not measure its performance. This compiler
+plans the same two launches as the historical one (grid, block and plan) and
+compiles them to other bytes, because the stage that folds the signs of the
+scales has been revised since. Using the full settings, the historical
+compiler produced these SM103a cubins byte-for-byte for both ranks of the
+recorded full forward (SHA-256):
 
 - W13: `853199ddf80a4e796abfe9e33b2b33080ef9f657a7fddb515259be3b590e8b66`
 - W2: `30aa144a4c6235bf6e0a759c9d6b5a712dd52856c8062a8870112b37b1568455`

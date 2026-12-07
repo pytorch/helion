@@ -22,10 +22,14 @@ from . import search_surface
 from .atomic_output_promotions import collect_cute_half_atomic_output_promotions
 from .atomic_output_promotions import promote_cute_root_graph_host_tensors
 from .atomic_output_promotions import rewrite_cute_half_atomic_output_allocations
+from .host_values import CALLER_NOT_KEYED
+from .host_values import key_the_caller
+from .host_values import unheld_host_value
 from .state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal
 
     import torch
 
@@ -34,6 +38,115 @@ if TYPE_CHECKING:
     from ..host_function import HostFunction
 
     StagePass = Callable[[HostFunction | None, DeviceIR, DeviceIRAnalysis | None], None]
+
+
+def judge_host_values_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Ask once whether the host code is written in the constructs that the
+    bind's key holds (``host_values.unheld_host_value``) and keep the answer
+    on the bind, for the index reach proof
+    (``cute_mma._index_reach_proven``), which ``key_host_values_pass``
+    settles once the graphs are lowered. It runs ahead of every other pass:
+    the list is about the code that the user wrote as the trace typed it,
+    and a pass may rewrite that code in place. The half-precision atomic
+    output promotion below turns an allocation's ``dtype=`` into a
+    ``torch.float32`` that the trace never typed, which is no construct of
+    the list."""
+    cute_env_state(
+        CompileEnvironment.current()
+    ).unlisted_host_code = unheld_host_value()
+
+
+def key_host_values_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Settle whether the index reach proof
+    (``cute_mma._index_reach_proven``) may rest on the bind's host code.
+
+    The proof rests on the caller of the bind's call too: the classes of
+    its tensors and its torch modes, which the trace does not show
+    (``host_values.key_the_caller``). That is asked here, of every bind
+    that a planner can hand the proof to: a kernel of the kind that
+    ``index_reach_is_asked`` names, with static shapes and row indices with
+    a limit, without either of which the proof does not rest on host code,
+    and with host code of the list (``judge_host_values_pass``). Whether
+    its tensors lie within reach is not asked here, nor whether the kernel
+    is a tcgen05 candidate: the search gate makes a kernel one by proofs
+    that ask this answer. Any other bind has no proof
+    (``host_values.CALLER_NOT_KEYED``). When a view of the grouped weights is
+    the only potential consumer, ``CuteBackend.register_search_surface``
+    releases the provisional hold unless the search selects such a view.
+
+    It runs where the device IR is complete, ahead of everything that plans
+    by it; asked before it, the proof holds nothing."""
+    from .cute_mma import _index_reach_limit
+
+    env = CompileEnvironment.current()
+    state = cute_env_state(env)
+    state.unheld_host_value = state.unlisted_host_code
+    state.pending_row_view_hold = False
+    if state.unheld_host_value is None:
+        kind = (
+            _grouped_reach_kind(device_ir)
+            if env.settings.static_shapes and _index_reach_limit(env) is not None
+            else None
+        )
+        state.unheld_host_value = (
+            key_the_caller() if kind is not None else CALLER_NOT_KEYED
+        )
+        # The row-view gate itself needs the provisional reach proof. The
+        # completed search surface decides whether any view actually used it.
+        state.pending_row_view_hold = (
+            kind == "row view" and state.unheld_host_value is None
+        )
+
+
+def index_reach_is_asked(device_ir: DeviceIR) -> bool:
+    """Whether this kernel is of the kind whose plans are to ask if its
+    tensors lie within the reach of its row indices
+    (``cute_mma._index_reach_proven``): the kernels whose binds
+    ``key_host_values_pass`` asks about their caller. No kernel's key
+    changes by it.
+
+    The kind is read ahead of the first plan that asks for the proof. It is a
+    kernel with a grouped layout: a contraction whose right operand is
+    grouped, the weights of a segment group of a host worklist or of a
+    packed group of a device layout, or a matrix that the groups share. It
+    is read from the graphs as the search gate reads it
+    (``analyze_cute_mma_node``: the grouped reading,
+    ``_analyze_rank3_rhs_grouped_search_operands``, of operands that the
+    plain reading does not take), ahead of every proof and of no answer of
+    one. Whoever asks the proof for another kind of kernel names that kind
+    here."""
+    return _grouped_reach_kind(device_ir) is not None
+
+
+def _grouped_reach_kind(device_ir: DeviceIR) -> Literal["grouped", "row view"] | None:
+    """Distinguish holds needed solely by potential grouped weight row views."""
+    from .cute_mma import _analyze_mma_operands
+    from .cute_mma import _analyze_rank3_rhs_grouped_search_operands
+    from .cute_mma import _decode_cute_mma_target
+
+    env = CompileEnvironment.current()
+    saw_view = False
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            target = _decode_cute_mma_target(node, device_ir=device_ir)
+            if (
+                target is None
+                or _analyze_mma_operands(target.lhs, target.rhs, env) is not None
+            ):
+                continue
+            operands = _analyze_rank3_rhs_grouped_search_operands(
+                target.lhs, target.rhs, env, device_ir
+            )
+            if operands is None:
+                continue
+            if operands.rhs.rhs_row_view is None:
+                return "grouped"
+            saw_view = True
+    return "row view" if saw_view else None
 
 
 def select_random_stream_pass(
@@ -77,13 +190,17 @@ def canonicalize_traced_graphs_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
     """Graph rewrites that must precede ``prepare_graph_lowerings``:
-    reduction canonicalization, the one-hot sum fold, scaled-contraction and
-    MXFP8 exposure, the no-op store / accumulation / u32-multiply peepholes,
-    the flat gather lane's place in its index's add chain,
-    affine-reduction factoring under ``fast_math`` and the half-precision
-    atomic output promotion (a host-AST rewrite as well as a graph one).
-    The nested graphs' arguments follow the values the rewrites replace
-    (``_remap_node_args``)."""
+    reduction canonicalization, the one-hot sum fold, scaled-contraction
+    exposure, the no-op store / accumulation / u32-multiply peepholes, the
+    flat gather lane's place in its index's add chain, the whole-root plan
+    exposures (the first that matches stops the rest, in this order: SM120
+    NVFP4-KV attention, SM120 BF16-KV attention, MXFP8, batched whole-K MXFP8,
+    SM120 NVFP4, SM120 W4A8), affine-reduction factoring under ``fast_math`` and
+    the half-precision atomic output promotion (a host-AST rewrite as well as a
+    graph one).  The nested graphs' arguments follow the values the rewrites
+    replace (``_remap_node_args``)."""
+    from .bf16_kv_attention_sm120 import expose_bf16_kv_attention_sm120
+    from .block_scaled_dot import expose_scaled_dot
     from .canonicalize_reductions import canonicalize_reductions
     from .elide_split_join import elide_split_join_roundtrips
     from .flat_gather_lane import reassociate_flat_gather_lanes
@@ -93,7 +210,10 @@ def canonicalize_traced_graphs_pass(
     from .fuse_native_s2f6 import fuse_native_s2f6
     from .fuse_u32_multiply import fuse_u32_multiply
     from .mxfp8_mma import expose_mxfp8
+    from .nvfp4_attention_sm120 import expose_nvfp4_attention_sm120
+    from .nvfp4_sm120 import expose_nvfp4_sm120
     from .scaled_contraction import expose_scaled_contractions
+    from .w4a8_sm120 import expose_w4a8_sm120
 
     # Each value a rewrite replaced, with what replaced it.
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
@@ -110,7 +230,14 @@ def canonicalize_traced_graphs_pass(
             graph_info.graph,
             CompileEnvironment.current().config_spec.target_device_capability,
         )
-    expose_mxfp8(device_ir)
+    if (
+        not expose_nvfp4_attention_sm120(device_ir)
+        and not expose_bf16_kv_attention_sm120(device_ir)
+        and not expose_mxfp8(device_ir)
+        and not expose_scaled_dot(device_ir)
+        and not expose_nvfp4_sm120(device_ir)
+    ):
+        expose_w4a8_sm120(device_ir)
     # ``refresh_active_blocks_pass`` needs the count after the core's
     # ``prepare_graph_lowerings``; it crosses that step on the env.
     cute_env_state(
@@ -276,10 +403,16 @@ def mark_rolled_graph_nodes_pass(
 
 # One entry per stage, in pipeline order; a stage runs its passes in order.
 _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
-    DeviceIRStage.BEFORE_RANDOM_OPS: (select_random_stream_pass,),
+    DeviceIRStage.BEFORE_RANDOM_OPS: (
+        judge_host_values_pass,
+        select_random_stream_pass,
+    ),
     DeviceIRStage.BEFORE_GRAPH_LOWERINGS: (canonicalize_traced_graphs_pass,),
     DeviceIRStage.AFTER_GRAPH_LOWERINGS: (),
-    DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (promote_partitioned_outputs_pass,),
+    DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (
+        key_host_values_pass,
+        promote_partitioned_outputs_pass,
+    ),
     DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION: (
         search_surface.detect_collective_knobs,
         cse_device_graphs_pass,

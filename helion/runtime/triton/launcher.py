@@ -230,6 +230,12 @@ def default_launcher(
     **kwargs: dict,
 ) -> object:
     """Default launcher function that executes the kernel immediately."""
+    # Arithmetic alone on a ROCm launch: only a grid this large reads the
+    # device.  Triton launches ``num_ctas`` blocks for each program.
+    if torch.version.hip is not None:
+        num_ctas = cast("int", kwargs.get("num_ctas", 1))
+        if grid[0] * num_ctas * num_warps >= _HIP_DISPATCH_WARPS:
+            _check_hip_dispatch(grid, num_ctas, num_warps)
     if _remote_copy_signal_slots_per_program:
         if _remote_copy_signal_dst is None or _remote_copy_process_group_name is None:
             raise RuntimeError(
@@ -387,6 +393,26 @@ def default_launcher(
     )
 
 
+def _check_hip_dispatch(grid: tuple[int, ...], num_ctas: int, num_warps: int) -> None:
+    """Refuse the launch of ``grid`` on ROCm when HIP cannot count its
+    threads along x (``HIP_DISPATCH_REFUSED``).  An empty grid launches
+    nothing.  Triton launches ``num_ctas`` blocks of ``num_warps`` waves for
+    each program (the ``num_ctas`` launch option; the launcher's
+    ``num_warps``: nothing on ROCm compiles a kernel for more)."""
+    if 0 in grid:
+        return
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    program_threads = num_ctas * num_warps * props.warp_size
+    threads = grid[0] * program_threads
+    if threads >= HIP_DISPATCH_THREADS:
+        raise RuntimeError(
+            f"{HIP_DISPATCH_REFUSED}{grid[0]} programs along x of "
+            f"{program_threads} threads are {threads} threads, of which ROCm "
+            f"would run only the count modulo {HIP_DISPATCH_THREADS}. Use "
+            "larger block sizes or fewer warps."
+        )
+
+
 def _patched_launch_lock(triton_kernel: object) -> threading.Lock:
     """The lock a launch of ``triton_kernel`` in clusters, as a resident
     cohort or as a cooperative grid holds from its compile and metadata patch
@@ -406,6 +432,16 @@ def _patched_launch_lock(triton_kernel: object) -> threading.Lock:
 # default launcher raises ``helion.exc.InvalidConfig`` for it, which the
 # autotuner skips).
 CLUSTER_LAUNCH_REFUSED = "A launch in clusters cannot run: "
+
+# Likewise for a launch on ROCm whose programs along x hold 2**32 threads or
+# more.  ROCm's dispatch packet counts a grid in threads, in 32 bits a
+# dimension (its ``grid_size_x``), and ROCm 7.0 does not refuse a larger one:
+# hipModuleLaunchKernel reports success and runs the count modulo 2**32, part
+# of the grid.
+HIP_DISPATCH_REFUSED = "A launch has more threads than a HIP dispatch counts: "
+HIP_DISPATCH_THREADS = 2**32
+# The fewest warps of such a launch: a wave has at most 64 threads.
+_HIP_DISPATCH_WARPS = HIP_DISPATCH_THREADS // 64
 
 # The largest portable cluster; larger ones need an opt-in
 # (``CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED``) that the occupancy

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
@@ -17,6 +16,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import output_only
@@ -25,7 +25,6 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfMetal
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
@@ -2128,7 +2127,6 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(hi, torch.argmax(x[:, 1::2], dim=-1))
         torch.testing.assert_close(lo, x[:, 8:32].amin(dim=-1))
 
-    @skipIfRocm("ROCm Triton worker crashes while compiling this reduction kernel")
     def test_reduction_loops_integer_values(self):
         """Test that reduction_loops with integer values works (issue #345 fix)."""
 
@@ -3292,10 +3290,7 @@ class TestReductions(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton", "cute"])
     @xfailIfFn(
-        lambda: (
-            _get_backend() in ("triton", "tileir")
-            and os.environ.get("HELION_INTERPRET") != "1"
-        ),
+        lambda: _get_backend() in ("triton", "tileir") and not in_ref_eager_mode(),
         "Triton lowers the view as a tl.reshape of the range's 8 padded lanes "
         "to its length, 5, which does not compile",
     )

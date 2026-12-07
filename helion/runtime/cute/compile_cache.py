@@ -535,6 +535,13 @@ _DIVISION_COMPILE_OPTIONS = (
     FULL_RANGE_DIVISION_COMPILE_OPTION,
     IEEE_DIVISION_COMPILE_OPTION,
 )
+# ``Settings.fp_contraction=False``: libNVVM contracts no multiply and add
+# into an FMA. For ``a * b + c`` the PTX holds ``mul.rn.f32`` and
+# ``add.rn.f32``, which ptxas does not contract either, where by default it
+# holds ``fma.rn.f32``; an explicit ``cute.math.fma`` stays an FMA. The
+# compile joins it and the division option into one ``nvvm-options`` value
+# (``standalone_launcher._standalone_compile``).
+NO_FP_CONTRACTION_COMPILE_OPTION = "nvvm-options=-fma=0"
 
 
 def merge_default_compile_options(compile_options: str | None) -> str:

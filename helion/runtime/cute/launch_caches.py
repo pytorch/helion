@@ -364,6 +364,19 @@ class GroupedStaticMetadataResult:
     runtime_tile_records: torch.Tensor | None = None
     direct_pointers: torch.Tensor | None = None
     direct_strides: torch.Tensor | None = None
+    # The largest index, among the weights' groups, of its groups that have
+    # rows: the group that the device multiplies by the weights' group stride.
+    source_last_group: int = 0
+    # The rows and columns of the destination that the schedule reaches (the
+    # largest ``start + size`` of its groups and its widest group), and the
+    # first row of the last of its groups that has rows.
+    destination_rows: int = 0
+    destination_columns: int = 0
+    destination_last_start: int = 0
+    # The largest K of its groups that have rows: with the widest group
+    # (``destination_columns``, a group's N), what the schedule reaches of
+    # each row of A and of each group's weights.
+    source_k: int = 0
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
         return (

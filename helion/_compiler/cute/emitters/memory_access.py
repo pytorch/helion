@@ -26,6 +26,7 @@ from ...host_function import HostFunction
 from ...indexing_strategy import TileWithOffsetInfo
 from ...indexing_strategy import _get_tile_with_offset_info
 from ...indexing_strategy import _scalar_tensor_index_ast
+from ...indexing_strategy import is_block_size_index
 from ...utils import compute_slice_size
 from ...variable_origin import BlockSizeOrigin
 from ...variable_origin import GridOrigin
@@ -481,6 +482,90 @@ def _cute_wrap_negative_index(idx: object, dim_size: int | torch.SymInt) -> obje
     return idx
 
 
+def _unmasked_singleton_vector(
+    state: CodegenState, index: object, tile_info: TileWithOffsetInfo | None
+) -> bool:
+    # Reference indexing clamps unmasked index tensors into the only
+    # element. A scalar tile attribute is still an actual coordinate,
+    # and a masked gather checks its requested index before reading.
+    node = state.fx_node
+    return (
+        node is not None
+        and (len(node.args) < 3 or node.args[2] is None)
+        and (
+            tile_info is not None
+            or is_block_size_index(index)
+            or (isinstance(index, torch.Tensor) and index.ndim > 0)
+        )
+    )
+
+
+def _spans_padded_unit_extent(
+    state: CodegenState, idx: object, tile_info: TileWithOffsetInfo | None
+) -> bool:
+    """Whether ``idx`` addresses a size-1 tensor dim as a tiled one: a tile at
+    offset 0 of a loop from 0 over an extent of one whose block the lowering
+    pads past it (``BlockSizeSpec.pads_unit_extent``, the tcgen05 GEMM's
+    zero-filled tile over a single row) to a configured block above one. Its
+    lanes past the extent are masked and lane 0's index is the dim's 0, so
+    the tile's index addresses the dim as the literal ``0`` does, while
+    varying over the tile's lanes as it does over any extent the block
+    overshoots. Any other tile over a size-1 dim keeps the literal, the
+    singleton broadcast (a fixed ``hl.tile(1, 2, block_size=4)`` starts at
+    1). The SIMT fallback of a single row (bf16 64 x 1x128x512, block_sizes
+    [1, 64, 16, 16]) then places the accumulation inside the block's lane
+    loop, as over two rows:
+
+        for lane_1 in range(4):
+            indices_1 = tile_offset_1 + thread_idx()[0] * 4 + lane_1
+            mask_1 = indices_1 < 1
+            ...
+                load = (a.iterator + ... + indices_1 * a.layout.stride[1]
+                        + ...).load() if mask_1 else cutlass.BFloat16(0)
+
+    where a literal ``0`` left the accumulation invariant over ``lane_1`` and
+    the lane placement refused it ("depends on its own result and would
+    repeat once per lane_1")."""
+    env = CompileEnvironment.current()
+    if tile_info is not None:
+        if tile_info.block_size is None or not env.known_equal(tile_info.offset, 0):
+            return False
+        block_id: int | None = tile_info.block_id
+    elif isinstance(idx, torch.SymInt):
+        block_id = env.get_block_id(idx)
+    else:
+        return False
+    if block_id is None:
+        return False
+    block_id = env.canonical_block_id(block_id)
+    info = env.block_sizes[block_id]
+    if not isinstance(info.size, (int, torch.SymInt)) or not env.known_equal(
+        info.size, 1
+    ):
+        return False
+    try:
+        pads = env.config_spec.block_sizes.block_id_lookup(block_id).pads_unit_extent
+    except KeyError:
+        return False
+    loops = state.codegen.active_device_loops.get(_cute_remap_block_id(state, block_id))
+    grid_state = state.codegen.current_grid_state
+    loop_info = (
+        loops[-1].block_id_to_info.get(block_id)
+        if loops
+        else grid_state.block_id_to_info.get(block_id)
+        if grid_state is not None
+        else None
+    )
+    if (
+        not pads
+        or loop_info is None
+        or (loop_info.begin_expr is not None and loop_info.begin_expr != 0)
+    ):
+        return False
+    block_size = info.from_config(state.device_function.config)
+    return isinstance(block_size, int) and block_size > 1
+
+
 @dataclasses.dataclass(frozen=True)
 class CuteDimResolution:
     """How one subscript position addresses one tensor dimension.
@@ -771,7 +856,12 @@ def _cute_resolve_subscript(
             tensor is not None
             and tensor_dim < tensor.ndim
             and env.known_equal(tensor.shape[tensor_dim], 1)
+            and (
+                not state.device_function.cute_state.split_store_owners
+                or (not for_store and _unmasked_singleton_vector(state, idx, tile_info))
+            )
             and not (isinstance(idx, slice) and idx == slice(None))
+            and not _spans_padded_unit_extent(state, idx, tile_info)
         ):
             resolved("unit", None, "0")
             tensor_dim += 1
@@ -809,7 +899,11 @@ def _cute_resolve_subscript(
                     "cute", f"tensor index without AST at position {pos}"
                 )
             lifted = state.codegen.lift(ast_idx, dce=True, prefix="index")
-            index_dtype = env.backend.dtype_str(env.index_dtype)
+            index_dtype = (
+                "cutlass.Int64"
+                if state.device_function.cute_state.split_store_owners
+                else env.backend.dtype_str(env.index_dtype)
+            )
             resolved("tensor", None, f"{index_dtype}({lifted.id})")
             tensor_dim += 1
         elif isinstance(idx, slice) and idx == slice(None):
@@ -1134,8 +1228,20 @@ def _cute_scalar_pointer_expr(tensor_name: str, index_exprs: list[str]) -> str:
     if not index_exprs:
         # Rank-0 tensor (``scale[()]``): the base pointer is the element.
         return f"({tensor_name}.iterator)"
-    env = CompileEnvironment.current()
-    index_dtype = env.index_type()
+    from ...device_function import DeviceFunction
+    from ...device_function import NoCurrentFunction
+
+    index_dtype = CompileEnvironment.current().index_type()
+    try:
+        function = DeviceFunction.current()
+    except NoCurrentFunction:
+        pass
+    else:
+        if function.cute_state.split_store_owners:
+            # A strided tensor can have few elements but span billions of
+            # addresses. Keep the source's row indices and widen the physical
+            # multiply before a newly supported split starts accessing it.
+            index_dtype = "cutlass.Int64"
     offset = " + ".join(
         f"({index_dtype}({index}) * {index_dtype}({tensor_name}.layout.stride[{dim}]))"
         for dim, index in enumerate(index_exprs)
@@ -1259,6 +1365,8 @@ def _cute_combined_mask(
     def tile_with_offset_mask_terms(
         tile_info: TileWithOffsetInfo,
         tensor_dim: int,
+        *,
+        check_tensor_bound: bool,
     ) -> list[str]:
         block_id = tile_info.block_id
         local_coord = active_local_coord(block_id)
@@ -1301,7 +1409,7 @@ def _cute_combined_mask(
                         f"({local_coord})"
                     )
                 tile_terms.append(f"({loop_coord}) < {end}")
-        if tensor is not None and tensor_dim < tensor.ndim:
+        if check_tensor_bound and tensor is not None and tensor_dim < tensor.ndim:
             dim_size = _cute_tensor_dim_size_expr(state, tensor, tensor_dim)
             tile_terms.append(f"({global_coord}) < {dim_size}")
         return tile_terms
@@ -1341,13 +1449,25 @@ def _cute_combined_mask(
         block_id: int | None = None
         if idx is None:
             continue
-        if (
-            tile_info := _get_tile_with_offset_info(
-                idx, getattr(state, "fx_node", None), pos
-            )
-        ) is not None and tile_info.block_size is not None:
+        tile_info = _get_tile_with_offset_info(
+            idx, getattr(state, "fx_node", None), pos
+        )
+        # Exclude just the physical singleton address bound. The mask
+        # of a partial tile still zeros its inactive reduction lanes.
+        folded_singleton = bool(
+            not for_store
+            and state.device_function.cute_state.split_store_owners
+            and tensor is not None
+            and tensor_dim < tensor.ndim
+            and env.known_equal(tensor.shape[tensor_dim], 1)
+            and _unmasked_singleton_vector(state, idx, tile_info)
+            and not _spans_padded_unit_extent(state, idx, tile_info)
+        )
+        if tile_info is not None and tile_info.block_size is not None:
             seen.add(tile_info.block_id)
-            for term in tile_with_offset_mask_terms(tile_info, tensor_dim):
+            for term in tile_with_offset_mask_terms(
+                tile_info, tensor_dim, check_tensor_bound=not folded_singleton
+            ):
                 if term not in terms:
                     terms.append(term)
             tensor_dim += 1
@@ -1531,6 +1651,7 @@ def _cute_combined_mask(
                             break
                 if (
                     not added_tensor_index_mask
+                    and not folded_singleton
                     and (bound := tensor_index_bounds_term(pos, tensor_dim)) is not None
                 ):
                     if bound not in terms:
@@ -1552,6 +1673,7 @@ def _cute_combined_mask(
                     continue
             if (
                 not added_tensor_index_mask
+                and not folded_singleton
                 and (bound := tensor_index_bounds_term(pos, tensor_dim)) is not None
             ):
                 if bound not in terms:

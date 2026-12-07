@@ -1087,16 +1087,23 @@ def _require_tcgen05_runtime_test() -> None:
         pytest.skip("tcgen05 F16/BF16 MMA is not supported on this machine")
 
 
-def _run_configured(
+def _run_bound(
     kernel: Any, args: tuple[torch.Tensor, ...], config: helion.Config
-) -> torch.Tensor:
+) -> tuple[Any, torch.Tensor]:
+    """Bind ``kernel``, run ``config`` once: the bound kernel and the output."""
     with patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False):
         bound = kernel.bind(args)
         bound.env.config_spec.tcgen05.search_enabled = True
         bound.set_config(config)
         out = bound(*args)
         torch.cuda.synchronize()
-    return out
+    return bound, out
+
+
+def _run_configured(
+    kernel: Any, args: tuple[torch.Tensor, ...], config: helion.Config
+) -> torch.Tensor:
+    return _run_bound(kernel, args, config)[1]
 
 
 def test_rank3_rhs_grouped_nt_persistent_runtime() -> None:
@@ -1248,13 +1255,63 @@ def test_rank3_rhs_unsafe_store_fallback_runtime() -> None:
 def test_rank3_rhs_grouped_static_dynamic_bk64_runtime(direct: bool) -> None:
     _require_tcgen05_runtime_test()
     args = _make_documented_mixed_k_args()
-    out = _run_configured(
-        _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes,
-        args,
-        _dynamic_bk64_config(direct=direct),
+    config = _dynamic_bk64_config(direct=direct)
+    bound, out = _run_bound(
+        _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes, args, config
     )
     assert out is args[-1]
     _assert_mixed_result(out, args)
+
+    # The compiled launcher takes any destination (the bound kernel's own
+    # call binds again for other arguments). The schedule's groups reach row
+    # 400: the first 128 rows of an allocation are refused for a
+    # destination, whether the device builds each group's D TensorMap from
+    # it or takes it from the host's tables, and nothing is stored behind
+    # the view.
+    launch = bound.compile_config(config)
+    backing = torch.full_like(out, -77.0)
+    refusal = (
+        "D segment exceeds the output extent"
+        if direct
+        else "rows and columns that the schedule of this launch reaches"
+    )
+    with pytest.raises(exc.BackendUnsupported, match=refusal):
+        launch(*args[:-1], backing[:128])
+    torch.cuda.synchronize()
+    assert bool((backing == -77.0).all())
+
+    # It takes any A and weights as well. The layout names four groups that
+    # reach row 400, the largest of K 1536: the first 256 rows of A, the
+    # first two groups of the weights and rows of half that K are refused,
+    # whether the device builds each group's maps from them at the
+    # schedule's rows or takes them from the host's tables; nothing is
+    # stored, and the kernel's own operands compute the reference again.
+    a, b_grouped = args[:2]
+    a_half = a[:, :768].contiguous()
+    for operands, by_the_tables in (
+        ((a[:256], b_grouped), "A segment exceeds the source extent"),
+        ((a, b_grouped[:2]), "B group is out of range"),
+        ((a_half, b_grouped), "A segment exceeds the source extent"),
+    ):
+        refusal = by_the_tables if direct else "schedule of this launch reaches"
+        with pytest.raises(exc.BackendUnsupported, match=refusal):
+            launch(*operands, *args[2:-1], backing)
+        torch.cuda.synchronize()
+        assert bool((backing == -77.0).all())
+    out.fill_(-77.0)
+    launch(*args)
+    torch.cuda.synchronize()
+    _assert_mixed_result(out, args)
+
+    # Under sizes that fit them, the rows of half the K and weights to match
+    # are launched: the kernel reads each group's own N and K, whatever K
+    # it was compiled for, and computes each group's product.
+    k_half = torch.tensor((32, 768, 16, 16), device=DEVICE, dtype=torch.int32)
+    half = (a_half, b_grouped[:, :, :768].contiguous(), *args[2:4], k_half, out)
+    out.fill_(-77.0)
+    launch(*half)
+    torch.cuda.synchronize()
+    _assert_mixed_result(out, half)
 
 
 @pytest.mark.parametrize(

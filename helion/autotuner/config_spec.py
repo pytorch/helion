@@ -1276,6 +1276,10 @@ class ConfigSpec:
         # indexed by the reduction dimension alone (``w[:]``), so the kernel's
         # structure offers ``cute_share_invariant_operands`` at every extent.
         self.cute_share_invariant_operand_sites = False
+        # Set by DeviceIR analysis: a looped sweep (a reduction loop the roller
+        # builds) reads two or more tensors (an add + LayerNorm's input and
+        # residual), so ``cute_pipeline_row_packets`` is tunable.
+        self.cute_pipeline_row_packet_sites = False
         # Set with the compiler seeds (or the coverage groups when automatic
         # seeds are off): whether ``cute_share_invariant_operands`` is live at
         # this shape (its seeded layout exists, the row-invariant operands
@@ -1355,6 +1359,40 @@ class ConfigSpec:
         # need no alignment guard, so ``cute_store_packet_tiers`` reads off
         # there too (``aligned_row_multiples``).
         self.cute_store_tier_row_multiples: dict[int, int] = {}
+        # Set by DeviceIR analysis: whether a load or store goes through a
+        # stack tensor of a packet dtype (``hl.stacktensor_like``: an address
+        # read on the device), in a kernel with static shapes,
+        # ``index_dtype=torch.int32`` and no matmul.  The search then gives
+        # the configs it decodes ``cute_pointer_packets`` where they have
+        # vector lanes (``pointer_packets.device_pointer_accesses``, as the
+        # next two).
+        self.cute_pointer_packet_sites = False
+        # ... the widest element among those accesses (0 without one): the
+        # pointwise seeds size their packets by it where the kernel's own
+        # tensors hold nothing wider ...
+        self.cute_pointer_packet_itemsize = 0
+        # Set by DeviceIR analysis: whether such an access has an
+        # ``extra_mask``, in a kernel with static shapes and no matmul under
+        # any index type.  The search then has ``cute_masked_packets`` among
+        # its fields: the flat layout is the same for every index type a
+        # binding resolves.  Where ``cute_pointer_packet_sites`` is set too
+        # the search draws the field and the pointwise seeds set it on the
+        # row tiles of a launch whose rows may be off; elsewhere the search
+        # leaves it at its default.
+        self.cute_masked_packet_sites = False
+        # Set by DeviceIR analysis: whether the kernel has inline assembly
+        # (``hl.inline_asm_elementwise``) that is declared pure and proven to
+        # be scalar arithmetic, the compiler's own uniform stream
+        # (``hl.rand``) apart.  The search then gives the configs it decodes
+        # ``cute_asm_packets`` where they have vector lanes
+        # (``asm_packets.has_scalar_arithmetic_assembly``).
+        self.cute_asm_packet_sites = False
+        # Set by DeviceIR analysis: whether the kernel has a scan
+        # (``torch.cumsum``, ``hl.associative_scan``), none in a kernel with a
+        # matmul or without static shapes.  The search then gives the configs
+        # it decodes ``cute_scan_warp_totals``
+        # (``scan_ops.has_associative_scan``).
+        self.cute_scan_sites = False
         # Set by DeviceIR analysis: the names (``MemoryOpFact.tensor_name``)
         # of the stored tensors whose base is on no 16-byte boundary, none in
         # a kernel with a matmul.  Config normalization reads
@@ -1420,13 +1458,57 @@ class ConfigSpec:
         # (``predicated_element_loads.has_masked_gather_sites``), so
         # ``cute_predicated_element_loads`` is tunable at every extent.
         self.cute_masked_gather_sites = False
+        # Set by DeviceIR analysis: one tensor loaded at subscripts a constant
+        # apart, the taps of a window (``predicated_element_loads.
+        # has_window_taps``), so ``cute_predicated_element_loads`` is tunable
+        # at every extent of a kernel with a reduction and no matmul.
+        self.cute_window_tap_sites = False
+        # Set by DeviceIR analysis: a reduction kernel that loads, indexed by
+        # the reduction dimension and every grid dimension, a tensor no
+        # reduction reads (``early_sweep_loads.has_late_read_operands``), so
+        # ``cute_early_sweep_loads`` is tunable at every extent of a kernel
+        # without a matmul.
+        self.cute_late_read_sites = False
+        # Set by DeviceIR analysis: a reduction kernel that loads through a
+        # value it loads (``cached_gathers.has_loaded_index_gathers``), so
+        # ``cute_cached_gathers`` is tunable at every extent of a kernel
+        # without a matmul.
+        self.cute_loaded_index_gather_sites = False
         self.cute_scaled_mma_available = False
+        # Set by the CuTe host-structure hook: a batched block-scaled root
+        # whose two stores are proved row placements through a forward and
+        # an inverse owner table, and the extents (M, N, K) the binding
+        # proves for it, which decide the tiles two CTAs can place.
+        self.cute_scaled_owned_rows = False
+        self.cute_scaled_owned_row_extents: tuple[int, int, int] | None = None
         self.cute_mxfp8_fused_scales_available = False
         self.cute_mxfp8_sf_tma_available = False
         self.cute_mxfp8_problem_shape: tuple[int, int, int] | None = None
         self.cute_mxfp8_output_element_size = 0
         self.cute_mxfp8_tma_output_available = False
         self.cute_mxfp8_mma_available = False
+        # Set by DeviceIR analysis (``mxfp8_mma.expose_mxfp8``, ...): an SM120 native block-scaled plan
+        # (``sm120_block_scaled_plan``) proves the contraction short of its launch config, so ``cute_scaled_mma``
+        # defaults to it on SM120.  The plan must then accept every flat-pid config that selects it: the search
+        # surface collapses the replaced root's source-only knobs.
+        self.cute_sm120_block_scaled_available = False
+        # Set with it when the proved kernel has no generic CuTe lowering on SM120 (``mxfp8_sm120``'s
+        # ``generic_lowering_refuses``): ``cute_scaled_mma`` then offers True alone, since a config that turns
+        # the native plan off could not compile (``block_scaled_config.sm120_block_scaled_choices``).
+        self.cute_sm120_block_scaled_native_only = False
+        # Set with it by a format whose plan's CTA tile K is a knob (``nvfp4_sm120.expose_nvfp4_sm120``): the
+        # ``cute_scaled_tile_k`` choices, the default first (``block_scaled_config.sm120_block_scaled_choices``).
+        self.cute_sm120_block_scaled_tile_k: tuple[int, ...] = ()
+        # Set with it by the W4A8 format (``w4a8_sm120.expose_w4a8_sm120``): the proved plan's (M, N, K), which
+        # offers its knobs (``block_scaled_config.SM120_W4A8_CHOICES``: ``cute_w4a8_decode``, ``cute_sm120_swizzle``,
+        # ``cute_sm120_raster_m``) and gives their canonical values (``canonicalize_sm120_w4a8_config``).
+        self.cute_sm120_w4a8_shape: tuple[int, int, int] | None = None
+        # Set with it when that W4A8 plan's weight comes pre-decoded (``sm120_prepared_scales``): no decode knob.
+        self.cute_sm120_w4a8_predecoded = False
+        # Set by DeviceIR analysis (``nvfp4_attention_sm120``): a proved NVFP4-KV prefill attention on SM120.
+        self.cute_nvfp4_attention_available = False
+        # Set by DeviceIR analysis (``bf16_kv_attention_sm120``): a proved BF16-KV pool prefill attention on SM120.
+        self.cute_bf16_kv_attention_available = False
         self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False
@@ -1580,6 +1662,13 @@ class ConfigSpec:
         # captured graph (``autotune_benchmark_input_banks`` above one), the
         # regime that observes it. Elsewhere searched configs keep the default.
         self.cute_pdl_capture_overlap_searched: bool = False
+        # Whether the kernel's searches behind a benchmark prelude time their
+        # candidates in back-to-back cycles of the prelude's work and the
+        # candidate (``autotune_prelude_regime="cycle"``), the one benchmark
+        # that sees what a candidate does to the launch of the kernel its
+        # sequence runs next.  Set from the kernel's settings when it binds,
+        # so a backend can shape the search space by it at bind.
+        self.timed_in_sequence_cycles: bool = False
         # Whether the search samples the range skew of that kernel's balanced
         # work partition: the same regime, whose back-to-back launches of
         # several input banks resolve an effect of a few tenths of a percent.
@@ -1684,6 +1773,11 @@ class ConfigSpec:
         # CTA's spare warp.
         self.cute_mma_dag_partition_look: EnumFragment | None = None
         self.cute_mma_dag_loads: EnumFragment | None = None
+        # How the warp mode's TMA ring hands slots back
+        # (``cute_mma_dag_slot_release``: barrier / mbarrier).
+        self.cute_mma_dag_slot_release: EnumFragment | None = None
+        # The unroll hint of the loops walking a ring (``cute_mma_dag_unroll``).
+        self.cute_mma_dag_unroll: EnumFragment | None = None
         self.cute_mma_dag_aux: EnumFragment | None = None
         # How a dot operand that is a pointwise chain over loaded tiles
         # reaches its tile (``cute_mma_dag_derived``: the exchange of a
@@ -1767,6 +1861,17 @@ class ConfigSpec:
         # reduction is an atomic add into an output kept in a dtype with a
         # packed atomic add (``split_k_workspace.atomic_epilogue_admissible``).
         self.cute_split_k_atomic_epilogue_available: bool = False
+        # A proved per-group row contraction and the tiles its in-place
+        # ``cute_ragged_k_gemm`` lowering has for it (the backend's
+        # ``RaggedKFacts``, read through its ``ragged_k_facts_of``).
+        self.cute_ragged_k_gemm_facts: object | None = None
+        # The reason that lowering refuses a contraction it proved, as a
+        # sentence for the error of a config that asks for it.
+        self.cute_ragged_k_gemm_refusal: str | None = None
+        # A producer loop and the consumer loop that reads its rows, bound as
+        # kernels of their own (the backend's ``CompanionState``, read through
+        # its ``companion_state_of``): ``cross_loop_pipeline="companion"``.
+        self.cute_companion_pipeline: object | None = None
         # ``cute_split_k_partials="output"`` (16-bit partials) is offered when
         # a proved plain GEMM store's 16-bit output may take them
         # (``split_k_workspace.partials_admissible``).
@@ -2501,8 +2606,10 @@ class ConfigSpec:
         cross-loop dependencies and its backend lowers a pipeline other than
         root barriers between separate phases."""
         fragment = self.cross_loop_pipeline
+        # "companion" joins two roots in one launch without the megakernel's
+        # task schedule (and its timeline).
         return fragment is not None and any(
-            choice != "barrier" for choice in fragment.choices
+            choice not in ("barrier", "companion") for choice in fragment.choices
         )
 
     @property
@@ -4853,6 +4960,12 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # (``drop_occupancy_floor``).
         self.occupancy_floor: tuple[int, int] | None = None
         self.data_dependent: bool = data_dependent
+        # Set by a lowering whose tile overshoots an extent of one (the
+        # tcgen05 GEMM's zero-filled MMA tile over a single row): the
+        # dimension takes the configured block instead of 1
+        # (``LoopSpecBlockSizeSource.from_config``), as every dimension of a
+        # backend whose tiles may exceed their extents does.
+        self.pads_unit_extent: bool = False
         if self.max_size < self.min_size:
             self.max_size = self.min_size
         assert self.min_size <= self.max_size

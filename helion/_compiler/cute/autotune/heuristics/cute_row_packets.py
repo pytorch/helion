@@ -45,6 +45,7 @@ from __future__ import annotations
 from copy import deepcopy
 from itertools import combinations
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import NamedTuple
 from typing import cast
 
@@ -808,6 +809,46 @@ def _row_loads_slices(
     )
 
 
+def _row_gathers_lanes_apart(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> bool:
+    """Whether every load along the row ``block_id`` (``_loads_along_row``)
+    is a gather whose index steps consecutive lanes more than one element
+    apart: a mixed-radix sum (``_index_digits``) whose lowest lane digit,
+    ``a % m`` or the lane ``a`` itself, has a multiple past 1.  No load along
+    the row then reads two consecutive elements of a lane's packet, so each
+    thread loads its V elements one by one.  DenseNet's transition pools 2 x 2
+    windows into its BatchNorm, reading each of the window's four elements at
+    ``2 * (a % 4) + 16 * ((a // 4) % 4) + 64 * c + 5632 * (a // 16)`` (plus
+    0, 1, 8 and 9).  A load the digits do not parse, or a slice, counts as a
+    packet row's."""
+    extent = _cute_static_block_extent(env, block_id)
+    if extent is None:
+        return False
+    loads = list(_loads_along_row(env, device_ir, extent))
+    if not loads:
+        return False
+    host_function = device_ir.host_function
+    assert host_function is not None
+    # Tile indices name their axes through the host function's symbols.
+    with host_function:
+        for node in loads:
+            indices = _index_tensors(node)
+            if len(indices) != 1:
+                return False
+            parsed = _index_digits(env, indices[0], extent, {})
+            if parsed is None:
+                return False
+            lowest = [
+                coefficient
+                for digit, coefficient in parsed[0].items()
+                if digit.block is None and digit.below == 1
+            ]
+            if len(lowest) != 1 or lowest[0] <= 1:
+                return False
+    return True
+
+
 class _Digit(NamedTuple):
     """A term of a mixed-radix index, of range ``[0, radix)``: the index of
     the tile axis ``block``, or (``block`` None) the digit ``(a // below) %
@@ -1067,6 +1108,17 @@ class CuteLooplessVectorRowHeuristic(AutotunerHeuristic):
     gathered rows read 11% faster at d431181f's kernel and level at
     2eb9cc7a's.
 
+    A row whose gathers step its lanes apart (``_row_gathers_lanes_apart``:
+    DenseNet's transitions read the four elements of each pooling window two
+    apart) holds no packet: each thread loads its V elements one by one, and
+    fewer threads put fewer loads in flight.  It takes the row on the thread
+    budget instead (``budget_row_seed_config``): over a BatchNorm of 88
+    channels of 2048 pooled bf16 elements (better-benchmark
+    var_mean_ba4e73ab2deb_00fa08bd, one row per CTA, GB300, cold, one
+    process), 1024 threads of 2 elements read 3.29 us, 512 of 4 3.71, 256 of
+    8 4.64 and 128 of 16 7.26, and of three full searches seeded with the
+    packet rows one found the 1024 threads, two kept 512.
+
     No seed for an argmin or argmax row (its combine stays within a warp), a
     kernel with a block size that no root loop over the rows tiles
     (``_row_tile_groups``) or a tile loop fixed at more than one block (its
@@ -1095,6 +1147,9 @@ class CuteLooplessVectorRowHeuristic(AutotunerHeuristic):
             or _row_loads_slices(env, device_ir, block_id)
         ):
             return []
+        if _row_gathers_lanes_apart(env, device_ir, block_id):
+            budget = cls.budget_row_seed_config(env, block_id)
+            return [] if budget is None else [budget]
         seeds = CuteReductionTileHeuristic.vector_row_seed_configs(
             env, device_ir, block_id
         )
@@ -1105,6 +1160,43 @@ class CuteLooplessVectorRowHeuristic(AutotunerHeuristic):
             is not None
         ]
         return seeds + [twin for twin in twins if twin not in seeds]
+
+    @classmethod
+    def budget_row_seed_config(
+        cls, env: CompileEnvironment, block_id: int
+    ) -> Config | None:
+        """The row on the thread budget (``max_reduction_threads``), its
+        extent over the budget elements a thread (one when the extent fits),
+        one row per CTA and register reloads: the most loads in flight a row
+        takes where its gathers step lanes apart (``_row_gathers_lanes_apart``)
+        and a packet would be V scalar loads.  None for a dynamic or
+        non-power-of-two extent, less than a warp of threads, or a width the
+        row's ``cute_vector_widths`` slot does not offer."""
+        spec = env.config_spec
+        extent = _cute_static_block_extent(env, block_id)
+        if (
+            extent is None
+            or extent & (extent - 1)
+            or block_id not in spec.num_threads.valid_block_ids()
+            or block_id not in spec.cute_vector_widths.valid_block_ids()
+        ):
+            return None
+        threads = min(spec.max_reduction_threads or MAX_THREADS_PER_BLOCK, extent)
+        vec = extent // threads
+        choices = (
+            spec.cute_vector_widths.block_id_lookup(block_id)._fragment(spec).choices
+        )
+        if threads < WARP_THREADS or threads % WARP_THREADS or vec not in choices:
+            return None
+        seed: dict[str, Any] = {
+            "block_sizes": [1] * len(spec.block_sizes),
+            "num_threads": _seq_config_list(spec.num_threads, {block_id: threads}),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, {block_id: vec}
+            ),
+            **CuteReductionTileHeuristic._row_reload_entries(spec, block_id),
+        }
+        return Config(**seed)
 
     #: Rows per CTA of a one-warp row's twin.
     TWIN_ROWS = 2

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     import torch
 
     from ..inductor_lowering import CodegenState
+    from .packet_access import PacketAccess
     from .reduction_emitter import CuteBlockReductionEmitter
     from .resident_sequence_cache import SequenceCache
 
@@ -301,7 +302,9 @@ def _pointer_root(expression: ast.expr) -> str:
     return parts[0]
 
 
-def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
+def _memory_roots(
+    body: list[ast.AST], tensor_dtypes: Mapping[str, str]
+) -> tuple[set[str], set[str]]:
     """Fail closed on unmodelled memory effects throughout this device function."""
     reads: set[str] = set()
     writes: set[str] = set()
@@ -357,7 +360,7 @@ def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
                 root = _pointer_root(node.func.value)
                 (reads if node.func.attr == "load" else writes).add(root)
             elif path in _VECTOR_LOADS:
-                if not _valid_vector_load(node):
+                if not _valid_direct_load(node, tensor_dtypes):
                     raise _Decline
                 reads.add(_pointer_root(node.args[0]))
             elif path in {
@@ -406,18 +409,48 @@ def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
 
 
 def _valid_vector_load(node: ast.Call) -> bool:
-    """A plain or L2-hinted packet load whose keywords are string cache hints."""
+    """A plain or L2-hinted packet load whose keywords match ``CachePolicy``."""
     access = match_packet_access(node)
     return (
         access is not None
         and access.kind in ("packet", "hinted_packet")
-        and all(
-            keyword.arg
-            in {"cop", "level1_eviction_priority", "level2_eviction_priority"}
-            and isinstance(keyword.value, ast.Constant)
-            and isinstance(keyword.value.value, str)
-            for keyword in access.keywords
-        )
+        and access.cache_policy() is not None
+    )
+
+
+def _valid_scalar_arch_load(
+    node: ast.Call, tensor_dtypes: Mapping[str, str]
+) -> PacketAccess | None:
+    """A hinted scalar element ``cute.arch.load(ptr, cutlass.T, ...)`` whose
+    cache-hint keywords match ``CachePolicy`` and whose carrier matches
+    ``tensor_dtypes`` for ``ptr``'s root tensor.
+
+    Requires at least one cache-hint keyword and a matching element carrier, so
+    unhinted byte/packed-integer loads (``Uint8``, ``Uint16/32/64``) and
+    mismatched-dtype loads are declined.
+    """
+    access = match_packet_access(node)
+    if (
+        access is None
+        or access.kind != "arch_load"
+        or not access.keywords
+        or access.cache_policy() is None
+        or access.carrier is None
+        or not access.carrier.startswith("cutlass.")
+        or access.carrier[8:] not in _NUMERIC_TYPES
+    ):
+        return None
+    parts = _pointer_parts(access.pointer)
+    if parts is None or tensor_dtypes.get(parts[0]) != access.carrier:
+        return None
+    return access
+
+
+def _valid_direct_load(node: ast.Call, tensor_dtypes: Mapping[str, str]) -> bool:
+    """A validated packet load or hinted scalar element ``cute.arch.load``."""
+    return (
+        _valid_vector_load(node)
+        or _valid_scalar_arch_load(node, tensor_dtypes) is not None
     )
 
 
@@ -439,7 +472,9 @@ def _vector_loads(statements: list[ast.stmt]) -> set[str]:
     return result
 
 
-def _pure_expression(expression: ast.expr, vectors: set[str]) -> bool:
+def _pure_expression(
+    expression: ast.expr, vectors: set[str], tensor_dtypes: Mapping[str, str]
+) -> bool:
     """Validate vector leaves separately, then use the scalar recipe grammar."""
 
     class VectorLeaves(ast.NodeTransformer):
@@ -450,9 +485,9 @@ def _pure_expression(expression: ast.expr, vectors: set[str]) -> bool:
 
         def visit_Call(self, node: ast.Call) -> ast.AST:
             if _qualified(node.func) in _VECTOR_LOADS:
-                if not _valid_vector_load(node):
+                if not _valid_direct_load(node, tensor_dtypes):
                     raise _Decline
-                # The compiler emitted this vector type; only the pointer can
+                # The compiler emitted this load type; only the pointer can
                 # read memory or depend on a scalar coordinate.
                 _pointer_root(node.args[0])
                 if build_recipe(node.args[0], [], _reads(node.args[0])) is None:
@@ -465,10 +500,12 @@ def _pure_expression(expression: ast.expr, vectors: set[str]) -> bool:
     return build_recipe(value, [], _reads(value)) is not None
 
 
-def _pure_statement(statement: ast.stmt, vectors: set[str]) -> bool:
+def _pure_statement(
+    statement: ast.stmt, vectors: set[str], tensor_dtypes: Mapping[str, str]
+) -> bool:
     if isinstance(statement, ast.Assign) and _assignment(statement) is not None:
         return _marker(statement) is not None or _pure_expression(
-            statement.value, vectors
+            statement.value, vectors, tensor_dtypes
         )
     return False
 
@@ -497,6 +534,11 @@ def _dtype(expression: ast.expr, tensor_dtypes: Mapping[str, str]) -> str | None
                 and path[8:] in _NUMERIC_TYPES
                 else None
             )
+        if path in _VECTOR_LOADS:
+            access = _valid_scalar_arch_load(expression, tensor_dtypes)
+            if access is None:
+                return None
+            return access.carrier
         if (
             isinstance(expression.func, ast.Attribute)
             and expression.func.attr == "load"
@@ -693,7 +735,7 @@ def _lower_region(
     vectors = _vector_loads(outer)
     statements = [*outer, *inner]
     if len(statements) > _MAX_STATEMENTS or not all(
-        _pure_statement(statement, vectors) for statement in statements
+        _pure_statement(statement, vectors, tensor_dtypes) for statement in statements
     ):
         raise _Decline
     assigned = [_assignment(statement) for statement in statements]
@@ -925,6 +967,7 @@ def _lower_region(
                 initialized,
                 origin,
                 rename_groups,
+                tensor_dtypes=tensor_dtypes,
             )
             if cache is not None:
                 exports.append(cache)
@@ -1048,7 +1091,7 @@ def materialize_resident_sequences(
     try:
         if not regions:
             raise _Decline
-        reads, writes = _memory_roots(body)
+        reads, writes = _memory_roots(body, context.tensor_dtypes)
         if any(
             frozenset((read, write)) not in context.disjoint_pairs
             for read in reads
@@ -1134,7 +1177,11 @@ def materialize_resident_sequences(
                     )
                     reused = (
                         reuse_sequence_cache(
-                            statement, caches, dominating, rename_groups
+                            statement,
+                            caches,
+                            dominating,
+                            rename_groups,
+                            tensor_dtypes=context.tensor_dtypes,
                         )
                         if not nested_regions and caches
                         else None

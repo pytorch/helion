@@ -24,6 +24,7 @@ from .... import _compat
 from ...._utils import next_power_of_2
 from ...._utils import prev_power_of_2
 from ...._utils import widest_halvable
+from ....autotuner.block_id_sequence import flattened_entries
 from ....autotuner.compiler_refinement import compiler_refinement_policy
 from ....autotuner.config_fragment import BooleanFragment
 from ....autotuner.config_fragment import ConfigSpecFragment
@@ -34,9 +35,27 @@ from ....autotuner.config_spec import _as_sequence
 from ....autotuner.config_spec import generic_block_size_default
 from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
+from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
+from ..bf16_kv_attention_config import normalize_bf16_kv_attention_config
+from ..block_scaled_config import ACCUMULATOR_STAGES
+from ..block_scaled_config import GATED_LANE_PAIRS_KEY
+from ..block_scaled_config import RETAIN_RHS_KEY
+from ..block_scaled_config import ROW_SCALE_REUSE_KEY
+from ..block_scaled_config import batched_block_scaled_grid
 from ..block_scaled_config import block_scaled_choices
+from ..block_scaled_config import check_sm120_scaled_mma
+from ..block_scaled_config import default_scaled_mma
 from ..block_scaled_config import normalize_block_scaled_config
+from ..block_scaled_config import possible_row_placement
+from ..block_scaled_config import sm120_block_scaled_choices
+from ..block_scaled_config import sm120_native_only_pid_type
+from ..block_scaled_config import sm120_search_choices
 from ..cache_hint_forms import L2_POLICY_FORMS
+from ..companion_config import companion_search_fields
+from ..companion_config import companion_state_of
+from ..companion_config import enter_companion_config
+from ..companion_config import finalize_companion_config
+from ..companion_config import normalize_companion_config
 from ..cooperative_grid_init import grid_init_carrier
 from ..cooperative_grid_init import grid_init_surface
 from ..cute_flash import FLASH_KV_STAGE_KEY
@@ -74,9 +93,11 @@ from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
+from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
 from ..cute_mma_dag import MMA_DAG_V_LAG_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
@@ -111,6 +132,8 @@ from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
 from ..gathered_panel_layout import VALUE_PANEL
+from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
+from ..nvfp4_attention_config import normalize_nvfp4_attention_config
 from ..packet_store_policy import store_policy_reaches_a_packet
 from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
 from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
@@ -129,6 +152,12 @@ from ..pdl_release import CUTE_PDL_RELEASE_CHOICES
 from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
 from ..pdl_release import capture_policy_available
+from ..ragged_k_gemm_config import RAGGED_K_CONFIG_KEYS
+from ..ragged_k_gemm_config import RAGGED_K_KEY
+from ..ragged_k_gemm_config import finalize_ragged_k_config
+from ..ragged_k_gemm_config import normalize_ragged_k_config
+from ..ragged_k_gemm_config import ragged_k_facts_of
+from ..ragged_k_gemm_config import ragged_k_search_fields
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import WARP_THREADS
 from ..reduction_lanes import fit_reduction_threads
@@ -180,6 +209,7 @@ from ..split_k_workspace_config import STAGES_KEY as SPLIT_K_STAGES_KEY
 from ..split_k_workspace_config import WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY
 from ..split_k_workspace_config import normalize_workspace_config
 from ..split_k_workspace_config import workspace_search_fields
+from ..split_k_workspace_config import workspace_tile_n_choices_of
 from ..target_facts import widest_packet_bytes
 from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
@@ -211,8 +241,10 @@ from ..warp_carry_packet import warp_carry_tile
 from ..warp_row_dot_spec import row_dot_geometry
 from ..warp_row_unroll import unrolled_row_geometry
 from .config_generation_ext import CuteConfigGenerationExtension
+from .config_generation_ext import launch_release_measured
 from .config_keys import COMPACT_ROWS_KEY
 from .config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
+from .config_keys import CUTE_ASM_PACKETS_KEY
 from .config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
 from .config_keys import CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY
 from .config_keys import CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY
@@ -226,6 +258,10 @@ from .config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
 from .config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
 from .config_keys import CUTE_IMPLICIT_DEFAULT_KEYS
 from .config_keys import CUTE_LOAD_HINT_FORM_KEYS
+from .config_keys import CUTE_MASKED_PACKETS_KEY
+from .config_keys import CUTE_MIXED_TILE_ORDER_KEY
+from .config_keys import CUTE_POINTER_PACKETS_KEY
+from .config_keys import CUTE_SCAN_WARP_TOTALS_KEY
 from .config_keys import CUTE_TOPK_CHOICES
 from .config_keys import DIRECT_INDEXED_PACKETS_KEY
 from .config_keys import EARLY_INDEXED_INPUT_KEY
@@ -233,6 +269,8 @@ from .config_keys import GRID_INIT_KEY
 from .config_keys import INDEXED_ROW_EPILOGUE_KEY
 from .config_keys import ORDERED_COLUMN_PAIRS_KEY
 from .config_keys import PHASE_PARTICIPATION_KEY
+from .config_keys import PIPELINE_ROW_PACKET_CHOICES
+from .config_keys import PIPELINE_ROW_PACKETS_KEY
 from .config_keys import REUSE_INDEXED_INPUT_KEY
 from .config_keys import ROW_DOT_KEY
 from .config_keys import SELECTION_HANDOFF_KEY
@@ -285,6 +323,7 @@ from .mma_dag_surface import value_ring_tiles_needs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -378,6 +417,12 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "epilogue_subtile",
     }
 )
+# A proved SM120 KV-cache attention (``nvfp4_attention_sm120``, ``bf16_kv_attention_sm120``) replaces its whole root
+# with one launch of a standalone runtime, which only its plan's ``cute_*_attn_*`` knobs (and the compile options)
+# change: the coordinates of the displaced lowering, its store policy included, cannot.
+_KV_ATTENTION_ROOT_LOWERING_KEYS = _CUTE_MXFP8_ROOT_LOWERING_KEYS | {
+    "cute_store_policy"
+}
 
 
 _COMPILER_PIPELINE_FRAGMENT = EnumFragment(choices=CUTE_COMPILER_PIPELINE_CHOICES)
@@ -1682,6 +1727,38 @@ def _normalize_cute_exact_div_form(
         config.pop(key, None)
 
 
+def _normalize_cute_pipeline_row_packets(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_pipeline_row_packets`` is ``False`` (a looped sweep's first row
+    packet alone rides the load pipeline), ``True`` (every packet), or the
+    registers per thread ptxas then caps the kernel at (any count from 2 to
+    255, not 1, which equals ``True`` and hashes as it; the search offers
+    ``PIPELINE_ROW_PACKET_CHOICES``).  A kernel
+    without a looped sweep of two or more tensors
+    (``cute_pipeline_row_packet_sites``) has no other packets: there an
+    explicit ``False`` is dropped, as is anything else under
+    ``fix_invalid``, and any other value is an error.  An absent knob stays
+    absent (``False``), so compiler seeds normalize to themselves."""
+    key = PIPELINE_ROW_PACKETS_KEY
+    if key not in config:
+        return
+    value = config[key]
+    if not (type(value) is bool or (type(value) is int and 2 <= value <= 255)):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key} must be a boolean or a register count from 2 to 255, "
+                f"got {value!r}"
+            )
+        config[key] = value = False
+    if not config_spec.cute_pipeline_row_packet_sites:
+        if value is not False and not fix_invalid:
+            raise InvalidConfig(
+                f"{key} requires a looped sweep reading two or more tensors"
+            )
+        config.pop(key)
+
+
 def _normalize_cute_async_load_pipeline(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -1845,9 +1922,57 @@ def predicated_element_loads_offered(config_spec: ConfigSpec) -> bool:
     """Whether ``cute_predicated_element_loads`` is offered: a pointwise
     kernel with a load under an ``extra_mask`` that gathers single elements
     along its tensor's last dim at every config, through a scaled or loaded
-    coordinate (``predicated_element_loads.has_masked_gather_sites``).
-    Structure only."""
-    return config_spec.cute_masked_gather_sites and bool(config_spec.pointwise_facts)
+    coordinate (``predicated_element_loads.has_masked_gather_sites``), or
+    a kernel with a reduction and no matmul that loads one tensor at
+    subscripts a constant apart, the taps of a window
+    (``cute_window_tap_sites``; a pointwise kernel keeps the offer #4613
+    measured), or that is offered ``cute_early_sweep_loads`` and loads
+    through a gathered or computed coordinate or under an ``extra_mask``
+    (``cute_guarded_lane_sites``).  Structure only."""
+    if config_spec.pointwise_facts:
+        return config_spec.cute_masked_gather_sites
+    reductions = config_spec.reduction_kernel_fact
+    return (
+        (
+            config_spec.cute_window_tap_sites
+            # The element loads the early sweep loads issue beside the
+            # reductions' own, masked where the reduction pads.
+            or (
+                early_sweep_loads_offered(config_spec)
+                and config_spec.cute_guarded_lane_sites
+            )
+        )
+        and reductions is not None
+        and bool(reductions.reductions)
+        and not config_spec.matmul_facts
+    )
+
+
+def early_sweep_loads_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_early_sweep_loads`` is offered: a kernel with a
+    reduction and no matmul that loads a tensor no reduction reads, indexed
+    by the reduction dimension and every dimension of the grid
+    (``early_sweep_loads.has_late_read_operands``).  Structure only."""
+    reductions = config_spec.reduction_kernel_fact
+    return (
+        config_spec.cute_late_read_sites
+        and reductions is not None
+        and bool(reductions.reductions)
+        and not config_spec.matmul_facts
+    )
+
+
+def cached_gathers_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_cached_gathers`` is offered: a kernel with a reduction
+    and no matmul that loads through a value it loads
+    (``cached_gathers.has_loaded_index_gathers``).  Structure only."""
+    reductions = config_spec.reduction_kernel_fact
+    return (
+        config_spec.cute_loaded_index_gather_sites
+        and reductions is not None
+        and bool(reductions.reductions)
+        and not config_spec.matmul_facts
+    )
 
 
 def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
@@ -3065,6 +3190,33 @@ def _hold_proposed_capture_policy(
     )
 
 
+def _hold_proposed_launch_release(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> tuple[str, ...]:
+    """Give ``config``, a normalized proposal that reaches a search under
+    ``overrides`` from outside its flat fields
+    (``ConfigSpec.search_proposal``), the release placement that search
+    keeps, in place, and name the option if this changed it.
+
+    A candidate decoded from a flat config reads ``launch`` as ``auto`` in
+    a search that cannot rank it (``launch_release_measured``,
+    ``CuteConfigGenerationExtension.repair_flat_config``).  A proposal, the
+    configs of an LLM's reply, is decoded from no flat config, so the same
+    step is applied here.  An override of ``cute_pdl_release`` is left to
+    the search, which layers it over the proposal afterwards, as over every
+    candidate."""
+    if (
+        config.get("cute_pdl_release") != "launch"
+        or "cute_pdl_release" in overrides
+        or launch_release_measured(config_spec)
+    ):
+        return ()
+    config["cute_pdl_release"] = CUTE_PDL_RELEASE_DEFAULT
+    return ("cute_pdl_release",)
+
+
 def _capture_policy_overrides(overrides: Mapping[str, object]) -> dict[str, object]:
     """The entries of ``overrides`` that decide whether the guarded capture
     policy of a config no search produced is declined: the policy's own
@@ -3391,6 +3543,274 @@ def open_load_hint_forms(config: dict[str, object]) -> None:
             config[key] = True
 
 
+def _normalize_boolean_knob(
+    config: dict[str, object], key: str, *, fix_invalid: bool
+) -> None:
+    """A knob that is a boolean where a config names it and is left out
+    where it does not: any other value is refused, or repaired to False."""
+    if key not in config:
+        return
+    value = config[key]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{key} must be a boolean")
+        value = False
+    config[key] = value
+
+
+def _normalize_cute_pointer_packets(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_pointer_packets`` is a boolean, absent meaning False: a config
+    saved before the knob existed renders the element loads and stores of a
+    stack tensor it was tuned with.  It is not in the flat search layout: a
+    config with the knob off renders the scalar loop inside the same lanes,
+    which the packets replace wherever they apply, so a searched boolean
+    would only repeat slower code.  ``open_pointer_packets`` sets it on the
+    configs the search decodes."""
+    _normalize_boolean_knob(config, CUTE_POINTER_PACKETS_KEY, fix_invalid=fix_invalid)
+
+
+def has_vector_lanes(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` gives a lane loop more than one element: an entry
+    above 1 among its ``cute_vector_widths``.
+
+    The entries are read as ``normalize`` flattens them
+    (``flattened_entries``), because a decoded config can hold them in any
+    spelling ``normalize`` takes: an override (``autotune_config_overrides``)
+    is laid over the config as its author wrote it, before ``normalize``
+    runs.  A scalar, a tuple and a nested list that name the same widths
+    are the same lanes, so the knobs that follow the lanes
+    (``open_pointer_packets``) come out the same for each.  An entry counts
+    as the lane loops read it: any ``int`` above 1."""
+    return any(
+        isinstance(width, int) and width > 1
+        for width in flattened_entries(config.get("cute_vector_widths"))
+    )
+
+
+def open_pointer_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Give a config decoded from the flat search layout the packet form of
+    its stack tensor accesses (``cute_pointer_packets``) when the kernel has
+    such an access (``ConfigSpec.cute_pointer_packet_sites``: a kernel with
+    static shapes, ``index_dtype=torch.int32`` and no matmul) and the config
+    has vector lanes to move it with.
+
+    With the knob off the lanes of a stack tensor are single elements at
+    every ``cute_vector_widths``, so a search over the lane layout of a
+    gather or scatter through device addresses timed one element per
+    transaction whatever it chose.  The knob picks no layout of its own: the
+    lanes, their threads and their tiles are the config's, and a packet is
+    taken only where its address checks pass at run time.  Only decoded
+    configs acquire the knob. Normalizing an existing config preserves its
+    generated code; a true knob with no remaining lanes is redundant."""
+    if config_spec.cute_pointer_packet_sites and has_vector_lanes(config):
+        config[CUTE_POINTER_PACKETS_KEY] = True
+
+
+def _normalize_cute_asm_packets(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_asm_packets`` is a boolean, absent meaning False: a config
+    saved before the knob existed renders the element loads and stores a
+    lane loop with inline assembly was tuned with.  Like
+    ``cute_pointer_packets`` it is not in the flat search layout (with the
+    knob off the same lanes move the same values one element at a time):
+    ``open_asm_packets`` sets it on the configs the search decodes.  On a
+    lane-loop kernel without such assembly it says nothing and renders
+    nothing, so a config that turns it on there normalizes to the one that does
+    not: the config of a kernel whose assembly depends on its arguments is
+    then the search's own candidate for every one of them.  (A kernel with a
+    matmul has no such sites whatever its assembly, so there a config keeps
+    what it names.)"""
+    if CUTE_ASM_PACKETS_KEY not in config:
+        return
+    value = config[CUTE_ASM_PACKETS_KEY]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_ASM_PACKETS_KEY} must be a boolean")
+        value = False
+    if value and not config_spec.cute_asm_packet_sites and not config_spec.matmul_facts:
+        del config[CUTE_ASM_PACKETS_KEY]
+        return
+    config[CUTE_ASM_PACKETS_KEY] = value
+
+
+def open_asm_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Give a config decoded from the flat search layout the packets of its
+    lane loops with inline assembly (``cute_asm_packets``) when the kernel
+    has assembly that is proven scalar arithmetic and the config has vector
+    lanes.
+
+    With the knob off such a loop loads and stores single elements at every
+    ``cute_vector_widths`` wherever the plain packet staging does not take
+    it first (rows of a stack tensor, a packed call, two lanes, a kernel
+    without pointwise facts, among the loops it declines), so a search over
+    the lanes of such a kernel timed one element per transaction whatever
+    widths it chose.  The
+    lanes are read as ``open_pointer_packets`` reads them
+    (``has_vector_lanes``: the widths in any spelling ``normalize`` takes),
+    and only decoded configs acquire the knob. Normalizing a saved or
+    pinned config preserves the generated code. An enabled knob left with
+    scalar lanes is redundant (``settle_packet_knobs``)."""
+    if config_spec.cute_asm_packet_sites and has_vector_lanes(config):
+        config[CUTE_ASM_PACKETS_KEY] = True
+
+
+def settle_packet_knobs(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Drop enabled packet knobs on eligible kernels left without vector lanes.
+
+    A one-thread register run can remove a width that was present at decode.
+    On a kernel whose decoded configs take the knob, the resulting scalar
+    config must equal the one obtained by decoding its own flat layout.
+    """
+    for sites, key in (
+        (config_spec.cute_asm_packet_sites, CUTE_ASM_PACKETS_KEY),
+        (config_spec.cute_pointer_packet_sites, CUTE_POINTER_PACKETS_KEY),
+    ):
+        if sites and config.get(key) is True and not has_vector_lanes(config):
+            del config[key]
+
+
+def reopen_asm_packets(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """``open_asm_packets`` again for a decoded config whose
+    ``cute_vector_widths`` an override (``autotune_config_overrides``)
+    replaced: the knob follows the lanes the config runs with, not the
+    sampled ones the override threw away, so the candidates of a search with
+    fixed lanes render the same loads and stores and one with none carries no
+    knob.  A knob the overrides name themselves stays as they set it."""
+    if "cute_vector_widths" not in overrides or CUTE_ASM_PACKETS_KEY in overrides:
+        return
+    config.pop(CUTE_ASM_PACKETS_KEY, None)
+    open_asm_packets(config_spec, config)
+
+
+def _normalize_cute_scan_warp_totals(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_scan_warp_totals`` is a boolean.  A config that does not name
+    it leaves the choice to the scan (``scan_ops.emit_cross_warp``): the warp
+    scan of the warp totals for a scan that computes in integers, where it
+    gives the fold's bits and is what the default config and the configs the
+    search decodes name, and the per-thread fold for a scan with a
+    floating-point value, whose rounding a config saved before the knob
+    existed was tuned with.  A value that is no boolean, fixed, is dropped
+    for the same choice.
+    The knob is not in the flat search layout: the warp scan does the fold's
+    work in fewer steps wherever a scan spans several warps and changes
+    nothing elsewhere, so a searched boolean would only repeat slower code.
+    ``open_scan_warp_totals`` names it on the configs the search decodes."""
+    if CUTE_SCAN_WARP_TOTALS_KEY not in config:
+        return
+    if type(config[CUTE_SCAN_WARP_TOTALS_KEY]) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_SCAN_WARP_TOTALS_KEY} must be a boolean")
+        del config[CUTE_SCAN_WARP_TOTALS_KEY]
+
+
+def open_scan_warp_totals(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Name the warp scan of a scan's warp totals (``cute_scan_warp_totals``)
+    on a config decoded from the flat search layout when the kernel has a
+    scan.
+
+    With the knob off every thread of a scan over ``W`` warps folds the
+    ``W`` warp totals itself, so a search over the threads of a scan timed
+    work that grows with the square of what it chose.  The knob picks no
+    layout of its own and a scan inside one warp renders the same code with
+    it.  A config that does not name the knob renders the same warp scan
+    for a scan that computes in integers and the fold for one with a
+    floating-point value (``_normalize_cute_scan_warp_totals``); the decoded
+    configs name it, so that a saved search result says which scan it timed.
+    Only decoded configs are touched: a config given to ``normalize`` (a
+    saved or pinned one) keeps what it names.  A kernel with a matmul has no
+    scan sites (``ConfigSpec.cute_scan_sites``): its configs keep the choice
+    of a config without the knob.  A kernel without static shapes has none
+    either, and its scans fold (``scan_ops.emit_cross_warp``)."""
+    if config_spec.cute_scan_sites:
+        config[CUTE_SCAN_WARP_TOTALS_KEY] = True
+
+
+def _normalize_cute_mixed_tile_order(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_mixed_tile_order`` is a boolean, absent meaning False: a config
+    saved before the knob existed runs its tiles in the linear order it was
+    tuned with.  It orders the tiles of a flat grid, so another ``pid_type``
+    cannot carry it, nor can an L2 grouping (``l2_groupings`` above 1), which
+    is an order of the grid of its own.  It is not in the flat search layout
+    and no decoded config gets it: on one device the order of independent
+    tiles moves no time a search could tell from noise, and what it is for
+    (tiles that live on another device) a search on one device does not see.
+    A config names it.  The groupings are read as ``normalize`` flattens them
+    (``flattened_entries``): this runs ahead of the sequences' own
+    normalization, on whatever spelling the config came in."""
+    if CUTE_MIXED_TILE_ORDER_KEY not in config:
+        return
+    value = config[CUTE_MIXED_TILE_ORDER_KEY]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_MIXED_TILE_ORDER_KEY} must be a boolean")
+        value = False
+    if value and (
+        config.get("pid_type", config_spec.allowed_pid_types[0]) != "flat"
+        or any(
+            isinstance(group, int) and not isinstance(group, bool) and group > 1
+            for group in flattened_entries(config.get("l2_groupings"))
+        )
+    ):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{CUTE_MIXED_TILE_ORDER_KEY} requires pid_type='flat' without an "
+                "L2 grouping: it orders the tiles of a flat grid"
+            )
+        value = False
+    config[CUTE_MIXED_TILE_ORDER_KEY] = value
+
+
+def _normalize_cute_masked_packets(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_masked_packets`` is a boolean, absent meaning False: a config
+    saved before the knob existed sends a fragment with a false mask through
+    the element loop it was tuned with.  It picks no layout of its own; what
+    it changes is the time of the fragments a mask turns off, which a search
+    sees where the operands it times have such fragments.  It is a field of
+    the search where a kernel with static shapes and no matmul has a masked
+    access through a device pointer (``ConfigSpec.cute_masked_packet_sites``),
+    off unless a seed or a draw sets it.  Where the kernel's index type
+    gives those accesses no packets (any but ``torch.int32``) the search
+    leaves the field at its default (``close_masked_packets``).  A config
+    names the knob for any kernel, and a named value is kept."""
+    _normalize_boolean_knob(config, CUTE_MASKED_PACKETS_KEY, fix_invalid=fix_invalid)
+
+
+def close_masked_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Leave ``cute_masked_packets`` at its default in a config decoded
+    from the flat search layout where the kernel's masked accesses through
+    device pointers take no packets (``ConfigSpec.cute_masked_packet_sites``
+    without ``cute_pointer_packet_sites``: an index type other than
+    ``torch.int32``).
+
+    The field is in the flat layout of such a kernel all the same.  A kernel
+    that leaves its index type automatic takes it from the shapes it is
+    bound with, and ``autotune_multi`` asks one layout of all its bindings
+    (``ConfigSpec.structural_fingerprint``): a field that came and went with
+    the index type would refuse two shapes of one kernel.  The search draws
+    the option only for bindings whose device pointers take packets; for
+    every other binding it leaves the field off.  Only decoded configs are
+    touched: a config given to ``normalize`` (a saved or pinned one, a
+    kernel's ``autotune_config_overrides``) keeps what it names."""
+    if (
+        config_spec.cute_masked_packet_sites
+        and not config_spec.cute_pointer_packet_sites
+    ):
+        config[CUTE_MASKED_PACKETS_KEY] = False
+
+
 def reopen_load_hint_forms(
     config: dict[str, object], overrides: Mapping[str, object]
 ) -> None:
@@ -3413,6 +3833,24 @@ def reopen_load_hint_forms(
             config[key] = True
         else:
             config.pop(key, None)
+
+
+def reopen_pointer_packets(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """``open_pointer_packets`` again for a decoded config whose
+    ``cute_vector_widths`` an override (``autotune_config_overrides``)
+    replaced: the knob follows the lanes the config runs with, not the
+    sampled ones the override threw away, so every candidate of a search
+    with fixed widths moves a stack tensor's rows the same way (the default
+    candidate, sampled without lanes, included).  A knob the overrides name
+    themselves stays as they set it."""
+    if "cute_vector_widths" not in overrides or CUTE_POINTER_PACKETS_KEY in overrides:
+        return
+    config.pop(CUTE_POINTER_PACKETS_KEY, None)
+    open_pointer_packets(config_spec, config)
 
 
 def _normalize_cute_bool_byte_packets(
@@ -4285,7 +4723,8 @@ def _cute_reduction_plans(
       synthetic lanes (``synthetic_reduction_lanes``; a masked row only the
       lanes that hold an element, which the knob rounds up to its multiple),
       on one warp unless one vector per thread covers the row, whose lanes are
-      then the vector's elements.  It counts only with an even number of
+      then the vector's elements, or its threads hold the row as several
+      whole vectors that one warp would not (a constexpr loop).  It counts only with an even number of
       lanes, the ones an unroll factor divides (``_unrollable_lanes``).
 
     The fit multiplies the threads of every tile and reduction, where the
@@ -4375,7 +4814,8 @@ def _cute_reduction_plans(
             # through the helpers it calls: threads whose lanes do not tile
             # the padded row drop to a power of two (``tiled_row_threads``);
             # the row then runs on one warp unless one vector per thread
-            # covers it; lanes that are whole vectors form a constexpr loop
+            # covers it or its threads hold it as several whole vectors that
+            # one warp would not; lanes that are whole vectors form a constexpr loop
             # (``whole_vector_lanes``); and a masked row walks only its live
             # lanes, unless the knob rounds them up to its multiple
             # (``masked_row_lanes``).  The code also keeps every lane of a
@@ -4398,7 +4838,23 @@ def _cute_reduction_plans(
                 threads = tiled
                 lanes = cast("int", synthetic_reduction_lanes(threads, size))
             if not (vector and lanes == vec):
-                if threads > WARP_THREADS:
+                if threads > WARP_THREADS and not (
+                    # Several whole vectors a thread keep their warps where
+                    # one warp would not hold the row as whole vectors
+                    # (``multiwarp_chunked_row``).
+                    vector
+                    and threads % WARP_THREADS == 0
+                    and whole_vector_lanes(lanes, vec)
+                    and not whole_vector_lanes(
+                        synthetic_reduction_lanes(WARP_THREADS, size), vec
+                    )
+                    and block_id not in config_spec.cute_scanned_block_ids
+                    and fits_row_packets(
+                        config_spec.cute_row_itemsizes.get(block_id),
+                        vec,
+                        config_spec.target_device_capability,
+                    )
+                ):
                     threads = WARP_THREADS
                     lanes = cast("int", synthetic_reduction_lanes(threads, size))
                 if not (
@@ -4653,28 +5109,90 @@ def _normalize_cute_topk(
 
 
 def _normalize_cute_mxfp8_root_lowering(
-    config_spec: ConfigSpec, config: dict[str, object]
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
     """Collapse source-only choices for the proved complete native root.
 
     This proof covers every operation in the root. The native planner
-    either replaces it completely or rejects compilation; it never falls
-    back to the displaced lowering when cute_scaled_mma is selected.
-    Scalar configurations retain their entire independent search space.
+    (SM100 ``plan_mxfp8``, or an SM120 plan whose proof set
+    ``cute_sm120_block_scaled_available``) either replaces it completely or
+    rejects compilation; it never falls back to the displaced lowering when
+    cute_scaled_mma is selected. Scalar configurations retain their entire
+    independent search space.
     """
+    capability = config_spec.target_device_capability
+    sm120_available = config_spec.cute_sm120_block_scaled_available
+    # A native-only SM120 kernel's pid_type is repaired to flat (or rejected), and an explicit cute_scaled_mma
+    # checked, first, so that the knobs collapse in the same pass and a second normalization changes nothing.
+    pid_type = sm120_native_only_pid_type(
+        config,
+        cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
+        capability=capability,
+        sm120_available=sm120_available,
+        sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        fix_invalid=fix_invalid,
+    )
+    check_sm120_scaled_mma(
+        config,
+        pid_type,
+        capability=capability,
+        sm120_available=sm120_available,
+        sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        fix_invalid=fix_invalid,
+    )
     if (
-        not config_spec.cute_mxfp8_mma_available
-        or config.get("cute_scaled_mma") is not True
-        or config_spec.target_device_capability is None
-        or config_spec.target_device_capability[0] != 10
-        or config.get("pid_type", config_spec.allowed_pid_types[0]) != "flat"
+        capability is None
+        or not (
+            (capability[0] == 10 and config_spec.cute_mxfp8_mma_available)
+            or (capability[0] == 12 and sm120_available)
+        )
+        # An omitted key takes the normalized default (``default_scaled_mma``).
+        or config.get(
+            "cute_scaled_mma",
+            default_scaled_mma(capability, sm120_available, pid_type),
+        )
+        is not True
+        or pid_type != "flat"
     ):
         return
     key = config_spec.cute_mxfp8_partition_key
     if key is not None and (type(config.get(key)) is not int or config.get(key) != 1):
         raise InvalidConfig(f"native complete MXFP8 reduction requires {key}=1")
+    # ``cute_pdl`` is not source-only for the SM120 W4A8 plan: it launches the plan's GEMM as a programmatic
+    # dependent of its pre-pass (``w4a8_sm120.plan_w4a8_sm120``).
+    kept = (
+        {"cute_pdl"}
+        if capability[0] == 12 and config_spec.cute_sm120_w4a8_shape is not None
+        else set()
+    )
+    _collapse_to_defaults(
+        config_spec, config, _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config) - kept
+    )
+
+
+def _normalize_kv_attention_root_lowering(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """Collapse the displaced lowering's choices for a proved KV-cache attention root: the plan replaces the
+    whole root (``plan_nvfp4_attention_sm120``, ``plan_bf16_kv_attention_sm120``), so they would only multiply
+    configs that run one kernel."""
+    if (
+        config_spec.cute_nvfp4_attention_available
+        or config_spec.cute_bf16_kv_attention_available
+    ):
+        _collapse_to_defaults(
+            config_spec,
+            config,
+            _KV_ATTENTION_ROOT_LOWERING_KEYS.intersection(config),
+        )
+
+
+def _collapse_to_defaults(
+    config_spec: ConfigSpec, config: dict[str, object], keys: Iterable[str]
+) -> None:
+    """Set ``keys`` of ``config`` to their defaults (drop those without a field); user tunables stay."""
     fields = config_spec._flat_fields()
-    for key in _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config):
+    for key in keys:
         if key in config_spec.user_defined_tunables:
             continue
         field = fields.get(key)
@@ -4701,12 +5219,18 @@ def _drop_inert_workspace_knobs(config: Config) -> None:
             SPLIT_K_PARTIALS_KEY,
         ):
             config.config.pop(key, None)
+    # Likewise the ragged-K grouped GEMM: seeded, never the plain default.
+    if config.config.get(RAGGED_K_KEY, False) is False:
+        for key in RAGGED_K_CONFIG_KEYS:
+            config.config.pop(key, None)
 
 
 def normalize_entry(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    _normalize_cute_mxfp8_root_lowering(config_spec, config)
+    _normalize_cute_mxfp8_root_lowering(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_kv_attention_root_lowering(config_spec, config)
+    enter_companion_config(config_spec, config)
     if CUTE_COMPILER_PIPELINE_KEY in config:
         _normalize_enum_fragment(
             config,
@@ -4863,6 +5387,18 @@ def normalize_knobs(
         partition_choices=config_spec.cute_split_k_partition_choices,
         atomic_epilogue_available=config_spec.cute_split_k_atomic_epilogue_available,
         partials_available=config_spec.cute_split_k_partials_available,
+        tile_n_choices=workspace_tile_n_choices_of(config_spec),
+    )
+    normalize_ragged_k_config(
+        config,
+        facts=ragged_k_facts_of(config_spec),
+        fix_invalid=fix_invalid,
+        refusal=config_spec.cute_ragged_k_gemm_refusal,
+    )
+    normalize_companion_config(
+        config,
+        state=companion_state_of(config_spec),
+        fix_invalid=fix_invalid,
     )
     normalize_grouped_rna_config(
         config,
@@ -4923,7 +5459,9 @@ def normalize_knobs(
         and config.get("cute_parallel_row_sum") is True
         and config_spec.target_device_capability is not None
         and config_spec.target_device_capability[0] == 10,
-        requirement="a full-CTA BF16 row square-sum on SM100",
+        requirement=(
+            "a full-CTA BF16 row square-sum on SM100 and Settings.fp_contraction"
+        ),
         fix_invalid=fix_invalid,
         fill=False,
     )
@@ -5097,6 +5635,7 @@ def normalize_knobs(
     normalize_radix_selection(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_rng_packet(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_vector_reductions(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_pipeline_row_packets(config_spec, config, fix_invalid=fix_invalid)
     _normalize_gated_boolean(
         config,
         "cute_pair_lane_math",
@@ -5232,6 +5771,29 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_early_sweep_loads",
+        enabled=early_sweep_loads_offered(config_spec),
+        requirement=(
+            "a kernel with a reduction and no matmul that loads a tensor no "
+            "reduction reads, indexed by the reduction dimension and every grid "
+            "dimension"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_cached_gathers",
+        enabled=cached_gathers_offered(config_spec),
+        requirement=(
+            "a kernel with a reduction and no matmul that loads through a value "
+            "it loads"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_predicated_element_loads",
         enabled=predicated_element_loads_offered(config_spec),
         requirement=(
@@ -5239,7 +5801,11 @@ def normalize_knobs(
             "or gathered coordinate (not a tile or a tile shifted by a "
             "constant, nor a row offset plus a tile's index into a tensor "
             "that vector lanes load in packets), in a pointwise kernel (no "
-            "reduction, matmul or atomic)"
+            "reduction, matmul or atomic), or, in a kernel with a reduction "
+            "and no matmul, loads of one tensor at subscripts a constant "
+            "apart (the taps of a window) or, where cute_early_sweep_loads is "
+            "offered, a load through a gathered or computed coordinate or "
+            "under an extra_mask"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -5282,6 +5848,11 @@ def normalize_knobs(
     )
     _normalize_accumulate_stores_sink(config, fix_invalid=fix_invalid)
     _normalize_cute_load_hint_forms(config, fix_invalid=fix_invalid)
+    _normalize_cute_pointer_packets(config, fix_invalid=fix_invalid)
+    _normalize_cute_asm_packets(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_scan_warp_totals(config, fix_invalid=fix_invalid)
+    _normalize_cute_mixed_tile_order(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_masked_packets(config, fix_invalid=fix_invalid)
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
@@ -6004,10 +6575,15 @@ def normalize_reduction_threads(
                     # or one whose tile could not shrink far enough, so the
                     # autotuner skips it.
                     if available < 2:
+                        # A tcgen05 config on a kernel the thread-local
+                        # epilogue planner declined is judged as a generic
+                        # one, and ends here when its tile is a GEMM tile:
+                        # say why it is not a tcgen05 config.
                         raise InvalidConfig(
                             f"cute backend: reduction axis {i} has no thread "
                             f"budget left (non-reduction axes use "
                             f"{other_threads} of {budget} threads)."
+                            + config_spec.tcgen05.epilogue_decline_note(config)
                         )
                     forms_register_tile = (
                         register_tiles
@@ -6099,16 +6675,58 @@ def normalize_reduction_threads(
 def normalize_after_defaults(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    normalize_nvfp4_attention_config(
+        config,
+        available=config_spec.cute_nvfp4_attention_available,
+        fix_invalid=fix_invalid,
+    )
+    normalize_bf16_kv_attention_config(
+        config,
+        available=config_spec.cute_bf16_kv_attention_available,
+        fix_invalid=fix_invalid,
+    )
     normalize_block_scaled_config(
         config,
         available=config_spec.cute_scaled_mma_available,
         capability=config_spec.target_device_capability,
         fix_invalid=fix_invalid,
         mxfp8=config_spec.cute_mxfp8_mma_available,
+        batched=batched_block_scaled_grid(config_spec),
+        gated_lane_pairs=config_spec.tcgen05.gated_lane_pairs_available,
+        placement=possible_row_placement(config_spec),
+        owned_rows=config_spec.cute_scaled_owned_rows,
+        owned_row_extents=(
+            config_spec.cute_scaled_owned_row_extents
+            if (config_spec.num_sm or 1) >= 2
+            else None
+        ),
+        single_output=len(config_spec.store_indices) == 1,
         fused_scales_available=config_spec.cute_mxfp8_fused_scales_available,
         sf_tma_available=config_spec.cute_mxfp8_sf_tma_available,
         tma_output_available=config_spec.cute_mxfp8_tma_output_available,
+        sm120_available=config_spec.cute_sm120_block_scaled_available,
+        sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        sm120_tile_k=config_spec.cute_sm120_block_scaled_tile_k,
+        sm120_w4a8_shape=config_spec.cute_sm120_w4a8_shape,
+        sm120_w4a8_predecoded=config_spec.cute_sm120_w4a8_predecoded,
+        num_sm=config_spec.num_sm,
+        # ``pid_type`` is filled after this phase: an omitted one is the first allowed choice.
+        pid_type=cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
+        batched_mxfp8=config_spec.tcgen05.batched_mxfp8_available,
+        k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
+        gate_window=config_spec.tcgen05.gate_window,
+        flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
     )
+    if (
+        config_spec.tcgen05.gate_window
+        and config.get("cute_scaled_mma") is True
+        and config.get("reduction_loops")
+    ):
+        # The native contraction replays the window's reduction on the
+        # registers of the lane that owns the row
+        # (``block_scaled_window_program``): no loop of it exists to roll,
+        # whatever chunk its extent's hint would give the generic lowering.
+        config["reduction_loops"] = [None] * len(config_spec.reduction_loops)
 
 
 def _normalize_enum_fragment(
@@ -6343,12 +6961,33 @@ def normalize_finalize(
     for key in CUTE_IMPLICIT_DEFAULT_KEYS - provided_keys - preserve_keys:
         config.pop(key, None)
 
+    finalize_ragged_k_config(
+        config,
+        facts=ragged_k_facts_of(config_spec),
+        fix_invalid=fix_invalid,
+    )
+    finalize_companion_config(config)
     validate_cluster_config(config_spec, config, fix_invalid=fix_invalid)
     normalize_cluster_finalizer(
         config,
         available=config_spec.cute_split_k_cluster_facts is not None,
         fix_invalid=fix_invalid,
     )
+
+
+def launch_release_observed(config_spec: ConfigSpec) -> bool:
+    """Whether the kernel's searches time their candidates in back-to-back
+    cycles behind a benchmark prelude, the only benchmark that sees what
+    ``cute_pdl_release="launch"`` changes (``pdl_fields``): the kernel's
+    settings name that regime, which the sequence harnesses give a kernel
+    they mean to time behind its predecessor
+    (``ConfigSpec.timed_in_sequence_cycles``); a search of it that runs
+    with no prelude reads ``launch`` as ``auto``
+    (``config_generation_ext.launch_release_measured``).
+    The question is answered at bind, so the search space is the one the
+    bind's compiler coverage groups recorded
+    (``ConfigSpec.register_compiler_coverage_group``)."""
+    return config_spec.timed_in_sequence_cycles
 
 
 def pdl_fields(
@@ -6368,16 +7007,35 @@ def pdl_fields(
     kernel runs (their CTAs sit resident at their own wait), ``exit``
     after the body's last statement, ``none`` leaves the implicit trigger
     at grid completion, ``last_wave`` releases at entry in the last wave's
-    CTAs only (plain entry for a one-wave grid).  Inert when ``cute_pdl``
-    is off (the default value is then normalized away).  The search
-    leaves the placement at ``auto``: a kernel whose back-to-back calls
-    are separated by a plain launch (the zero fill of an output) cannot
-    observe its own placement in isolation, so a searched placement is a
-    coin flip there, while the kernel's dependent in the real call
+    CTAs only (plain entry for a one-wave grid), ``launch`` right ahead of
+    the wait (``passes.pdl._pdl_release_placement``).  Inert when
+    ``cute_pdl`` is off (the default value is then normalized away).  The
+    search leaves the placement at ``auto``: a kernel whose back-to-back
+    calls are separated by a plain launch (the zero fill of an output)
+    cannot observe its own placement in isolation, so a searched placement
+    is a coin flip there, while the kernel's dependent in the real call
     sequence pays for a non-releasing pick (mamba2_ssd backward: dqkg
     alone reads 3.66 us under every placement; the sequence reads 11.2 us
     per call with dqkg at ``none`` and 10.3 at ``entry``).  The explicit
     values stay valid for pins, seeds and users.
+
+    The exception is ``launch`` for a kernel whose searches time their
+    candidates behind a prelude in back-to-back cycles of the prelude's
+    work and the candidate (``autotune_prelude_regime="cycle"``, which the
+    sequence harnesses give a kernel they mean to time behind its
+    predecessor; ``launch_release_observed``).  There the next cycle's work launches
+    behind the candidate as the sequence's next kernel does, so the search
+    reads what ``launch`` changes: the work's launch and prologue overlap
+    the candidate's predecessor instead of waiting for it (a 64-CTA row-max
+    fold behind a 4096 x 128256 x 4096 GEMM: 2126 us a call against 2166
+    at ``entry``), and a chain of releases ahead of their waits parks the
+    CTAs of every later kernel (32 back-to-back 128-CTA row sums: 3.21 us
+    a call against 2.05 at ``entry``).  Every other search leaves
+    ``launch`` out, which no isolated timing can rank: a kernel such a
+    harness gives the setting but then tunes alone (no prelude could be
+    built, or the provider refused it) reads ``launch`` as ``auto`` in its
+    candidates and in the proposals it admits
+    (``config_generation_ext.launch_release_measured``).
 
     The dependent-launch policy of a proved paired kernel (the capture
     contract: ``cute_pdl``, capture overlap and its ``loader_tail`` release)
@@ -6420,13 +7078,16 @@ def pdl_fields(
         fields["cute_pdl_capture_overlap"] = EnumFragment(
             (False, True), search_choices=(False, True) if observed else (False,)
         )
+    release_choices: tuple[object, ...] = (CUTE_PDL_RELEASE_DEFAULT,)
+    if observed:
+        release_choices = (
+            CUTE_PDL_RELEASE_DEFAULT,
+            CUTE_PDL_CAPTURE_DEFAULT["cute_pdl_release"],
+        )
+    elif searched and launch_release_observed(config_spec):
+        release_choices = (CUTE_PDL_RELEASE_DEFAULT, "launch")
     fields["cute_pdl_release"] = EnumFragment(
-        CUTE_PDL_RELEASE_CHOICES,
-        search_choices=(
-            (CUTE_PDL_RELEASE_DEFAULT, CUTE_PDL_CAPTURE_DEFAULT["cute_pdl_release"])
-            if observed
-            else (CUTE_PDL_RELEASE_DEFAULT,)
-        ),
+        CUTE_PDL_RELEASE_CHOICES, search_choices=release_choices
     )
     # Pad the kernel's shared memory to one wave's density so an early
     # launch cannot pack its CTAs onto the SMs its primary left idle
@@ -6650,6 +7311,18 @@ def cute_flat_fields(
         )
     elif config_spec.tcgen05.search_enabled:
         fields.update(surface.flat_fields(config_spec.tcgen05))
+        if config_spec.tcgen05.grouped_warp_mma_search_supported:
+            # A grouped worklist search also measures flat warp alternatives.
+            # Preserve their physical thread layout across flatten/unflatten;
+            # all-zero thread counts keep legacy configs on the auto layout.
+            fields["num_threads"] = config_spec.num_threads
+            # A warp launch needs a coherent tile, thread layout and flat PID.
+            # Admit authored and compiler warp starts without mixing these
+            # coordinates independently into random native or SIMT programs.
+            fields["cute_collective_mma"] = EnumFragment(
+                (False, True), search_choices=(False,)
+            )
+            fields["cute_collective_static_layouts"] = BooleanFragment()
         if config_spec.cute_pointwise_region_block_ids:
             fields["num_threads"] = config_spec.num_threads
             fields["cute_vector_widths"] = config_spec.cute_vector_widths
@@ -6981,6 +7654,18 @@ def cute_flat_fields(
             # config whose masked loads are all packets renders its code
             # without the knob.
             fields["cute_predicated_element_loads"] = BooleanFragment()
+        if early_sweep_loads_offered(config_spec):
+            # A later sweep's load of an operand no reduction reads, issued
+            # in the first sweep and held in registers; the same elements
+            # and values.  A config whose register cache does not take the
+            # load renders its code without the knob (``early_sweep_loads``).
+            fields["cute_early_sweep_loads"] = BooleanFragment()
+        if cached_gathers_offered(config_spec):
+            # A later sweep's gather through a cached index read from the
+            # first sweep's cache; the same elements and values.  A config
+            # whose register cache does not take the gather renders its code
+            # without the knob (``fuse_two_pass_loads``).
+            fields["cute_cached_gathers"] = BooleanFragment()
         if config_spec.cute_store_tier_blocks:
             # A lane loop's stores in narrower packets where a row fails the
             # full packet's alignment guard, instead of the scalar loop;
@@ -7018,6 +7703,18 @@ def cute_flat_fields(
             # lanes; bitwise identical, fewer instructions against more
             # registers.
             fields["cute_pair_lane_math"] = BooleanFragment()
+        if config_spec.cute_pipeline_row_packet_sites:
+            # A looped sweep's other row packets issued a trip ahead beside
+            # its first (``pipeline_inner_loads._other_packets``); bitwise
+            # identical, no trip waiting on a load against a register buffer
+            # a packet, which the register counts win back as CTAs an SM.
+            # One knob, so that pipelining under a cap is one move from a
+            # config without it: neither half alone gained (the cap alone
+            # 8.22 us against 8.26 on the add + LayerNorm of
+            # ``PIPELINE_ROW_PACKET_CHOICES``).
+            fields[PIPELINE_ROW_PACKETS_KEY] = EnumFragment(
+                choices=PIPELINE_ROW_PACKET_CHOICES
+            )
         if config_spec.cute_share_invariant_operand_sites:
             # An operand indexed by the reduction dimension alone, loaded
             # once per CTA of several rows into shared memory; bitwise
@@ -7044,6 +7741,8 @@ def cute_flat_fields(
         # for plain tcgen05 GEMM stores alike; the latter has no
         # collective ``matmul_facts``, so the knobs live outside them.
         fields.update(workspace_search_fields(config_spec))
+        if ragged_k_facts_of(config_spec) is not None:
+            fields.update(ragged_k_search_fields())
         if config_spec.matmul_facts:
             if (
                 config_spec.cute_grouped_rna_k_choices
@@ -7157,6 +7856,12 @@ def cute_flat_fields(
                 )
         if config_spec.cute_proven_bounds_enabled:
             fields["cute_proven_bounds"] = BooleanFragment()
+        if config_spec.cute_masked_packet_sites:
+            # The kernel's structure opens it: a masked access through a
+            # device pointer, whatever index type the binding resolved (the
+            # bindings of one ``autotune_multi`` call share this layout).
+            # Off in a config that does not name it.
+            fields[CUTE_MASKED_PACKETS_KEY] = BooleanFragment()
         if config_spec.cute_warp_aggregated_atomics_enabled:
             fields["cute_warp_aggregated_atomics"] = BooleanFragment()
         if config_spec.cute_privatize_atomics_enabled:
@@ -7512,6 +8217,12 @@ def cute_flat_fields(
         if look_fragment is not None:
             fields[MMA_DAG_PARTITION_LOOK_KEY] = look_fragment
         fields[MMA_DAG_LOADS_KEY] = loads_fragment
+        slot_release_fragment = config_spec.cute_mma_dag_slot_release
+        if slot_release_fragment is not None:
+            fields[MMA_DAG_SLOT_RELEASE_KEY] = slot_release_fragment
+        unroll_fragment = config_spec.cute_mma_dag_unroll
+        if unroll_fragment is not None:
+            fields[MMA_DAG_UNROLL_KEY] = unroll_fragment
         # (Locals: the type checker's attribute narrowing does not
         # reach this far into the function.)
         aux_fragment = config_spec.cute_mma_dag_aux
@@ -7561,6 +8272,11 @@ def cute_flat_fields(
                     choices=(False,)
                     if key == "cute_scaled_fused_scales"
                     and not config_spec.cute_mxfp8_fused_scales_available
+                    # The reduced scale team is a search choice of the batched
+                    # grid only; elsewhere it stays an explicit request.
+                    else tuple(v for v in choices if v != "fused_active")
+                    if key == "cute_scaled_prepare"
+                    and not batched_block_scaled_grid(config_spec)
                     else (False,)
                     if key in ("cute_scaled_sf_tma", "cute_scaled_sf_inplace")
                     and not config_spec.cute_mxfp8_sf_tma_available
@@ -7574,8 +8290,47 @@ def cute_flat_fields(
                 ),
             )
             for key, choices in block_scaled_choices(
-                mxfp8=config_spec.cute_mxfp8_mma_available
+                mxfp8=config_spec.cute_mxfp8_mma_available,
+                batched=batched_block_scaled_grid(config_spec),
+                gated_lane_pairs=config_spec.tcgen05.gated_lane_pairs_available,
+                placement=possible_row_placement(config_spec),
+                single_output=len(config_spec.store_indices) == 1,
+                batched_mxfp8=config_spec.tcgen05.batched_mxfp8_available,
+                k_prefix_block=config_spec.tcgen05.batched_mxfp8_k_block,
+                gate_window=config_spec.tcgen05.gate_window,
+                flat_store=config_spec.tcgen05.batched_mxfp8_flat_store,
             ).items()
+        )
+    elif (
+        config_spec.cute_sm120_block_scaled_available
+        and config_spec.target_device_capability is not None
+        and config_spec.target_device_capability[0] == 12
+    ):
+        # SM120 native block-scaled plans (``sm120_block_scaled_plan``): their own knobs, native first.
+        search = sm120_search_choices(
+            config_spec.cute_sm120_w4a8_shape,
+            config_spec.num_sm,
+            w4a8_predecoded=config_spec.cute_sm120_w4a8_predecoded,
+        )
+        fields.update(
+            (key, EnumFragment(choices=choices, search_choices=search.get(key)))
+            for key, choices in sm120_block_scaled_choices(
+                config_spec.cute_sm120_block_scaled_tile_k,
+                config_spec.cute_sm120_w4a8_shape,
+                native_only=config_spec.cute_sm120_block_scaled_native_only,
+            ).items()
+        )
+    if config_spec.cute_nvfp4_attention_available:
+        # SM120 NVFP4-KV prefill attention (``nvfp4_attention_sm120``)
+        fields.update(
+            (key, EnumFragment(choices=choices))
+            for key, choices in NVFP4_ATTENTION_CHOICES.items()
+        )
+    if config_spec.cute_bf16_kv_attention_available:
+        # SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``)
+        fields.update(
+            (key, EnumFragment(choices=choices))
+            for key, choices in BF16_KV_ATTENTION_CHOICES.items()
         )
     if config_spec.cute_matmul_min_blocks_search_enabled:
         fields["cute_min_blocks_per_mp"] = EnumFragment(choices=(0, 1))
@@ -7597,6 +8352,9 @@ def cute_flat_fields(
         fields["pid_type"] = EnumFragment(config_spec.allowed_pid_types)
     if config_spec.cross_loop_pipeline is not None:
         fields["cross_loop_pipeline"] = config_spec.cross_loop_pipeline
+        companion = companion_state_of(config_spec)
+        if companion is not None and companion.roots is not None:
+            fields.update(companion_search_fields(companion))
     fields.update(config_spec.user_defined_tunables)
     if (radix := config_spec.cute_radix_selection_graph) is not None:
         fields[RADIX_ALGORITHM_KEY] = EnumFragment(choices=RADIX_ALGORITHMS)
@@ -7623,12 +8381,16 @@ def flatten_missing_field_default(
 ) -> tuple[bool, object]:
     if key == CUTE_COMPILER_PIPELINE_KEY:
         return True, CUTE_COMPILER_PIPELINE_CHOICES[0]
+    if key == ACCUMULATOR_STAGES:
+        return True, 1
     if key == RADIX_ALGORITHM_KEY:
         return True, "legacy"
     if key == RADIX_HISTOGRAM_KEY:
         return True, RADIX_HISTOGRAM_MODES[0]
     if key in RADIX_GEOMETRY_CHOICES:
         return True, RADIX_GEOMETRY_CHOICES[key][0]
+    if key == CUTE_MASKED_PACKETS_KEY:
+        return True, False
     if key == "cute_materialized_schedule":
         return True, "off"
     if key == "cute_materialized_operand_schedule":
@@ -7640,6 +8402,9 @@ def flatten_missing_field_default(
     if key == STAGED_GRID_KEY:
         return True, 1
     if key in (
+        GATED_LANE_PAIRS_KEY,
+        RETAIN_RHS_KEY,
+        ROW_SCALE_REUSE_KEY,
         "cute_fragment_private_scalar_loops",
         GRID_INIT_KEY,
         "cute_warp_row_reductions",
@@ -7764,6 +8529,10 @@ def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> N
         if config.get(key) is None:
             config.pop(key, None)
     open_load_hint_forms(config)
+    open_pointer_packets(config_spec, config)
+    open_asm_packets(config_spec, config)
+    open_scan_warp_totals(config_spec, config)
+    close_masked_packets(config_spec, config)
 
 
 # ``load_eviction_policies`` values of the CuTe loads.  "first"/"last" lower to
@@ -8200,6 +8969,7 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         normalize_after_defaults(config_spec, config, fix_invalid=fix_invalid)
+        settle_packet_knobs(config_spec, config)
 
     def normalize_recurrence_families(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
@@ -8240,7 +9010,11 @@ class CuteSearchSurface(BackendSearchSurface):
         returned = surface.repair_search_proposal(
             config_spec.tcgen05, config, overrides
         )
-        return returned + _hold_proposed_capture_policy(config_spec, config, overrides)
+        return (
+            returned
+            + _hold_proposed_capture_policy(config_spec, config, overrides)
+            + _hold_proposed_launch_release(config_spec, config, overrides)
+        )
 
     def prepare_config_generation_overrides(
         self, config_spec: ConfigSpec, overrides: Mapping[str, object] | None
@@ -8260,6 +9034,8 @@ class CuteSearchSurface(BackendSearchSurface):
     ) -> None:
         prepare_override_normalization(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
+        reopen_pointer_packets(config_spec, config, overrides)
+        reopen_asm_packets(config_spec, config, overrides)
         # The partition, then a page order, which the partition must
         # run, then a depth of the raw V ring, which the partition's CTA
         # must hold, and its count in tiles, then the spare warp's look,
@@ -8342,9 +9118,15 @@ class CuteSearchSurface(BackendSearchSurface):
         return CuteTcgen05Config(config_spec)
 
     def pins_thread_knobs(self, config_spec: ConfigSpec, block_id: int) -> bool:
-        return bool(
+        # The grouped warp field table carries explicit layouts through
+        # transfer. Keep the previous auto-only sampler for axes added solely
+        # for warp seeds; pointwise regions retain their own thread search.
+        return (
             config_spec.tcgen05.search_enabled
-            and config_spec.cute_pointwise_region_block_ids
+            and bool(
+                config_spec.cute_pointwise_region_block_ids
+                or config_spec.tcgen05.grouped_warp_mma_search_supported
+            )
             and block_id not in config_spec.cute_pointwise_region_block_ids
         )
 

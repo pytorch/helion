@@ -95,6 +95,102 @@ def scale_beside_update_then_read(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def scale_then_update_then_tile(
+    x: torch.Tensor, c: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """Two phases: ``x`` scaled in place, then each program updates one
+    element of ``c`` in place and scales ``y`` in a loop whose tiles take the
+    threads.  The update depends on no thread, so the threads of ``y``'s
+    tiles would repeat it."""
+    out = torch.empty_like(y)
+    for t in hl.tile(x.size(0)):
+        x[t] = x[t] * 2.0
+    hl.barrier()
+    for t in hl.tile(c.size(0)):
+        c[t] = c[t] * 2.0 + 1.0
+        for ty in hl.tile(y.size(0)):
+            out[ty] = y[ty] * 0.5
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scale_then_copy_then_tile(
+    x: torch.Tensor, c: torch.Tensor, d: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """:func:`scale_then_update_then_tile` with the update reading ``d``:
+    ``c[t] = d[t] * 2.0 + 1.0`` is an in-place update only when ``c`` and
+    ``d`` share a storage, which shows at the call alone."""
+    out = torch.empty_like(y)
+    for t in hl.tile(x.size(0)):
+        x[t] = x[t] * 2.0
+    hl.barrier()
+    for t in hl.tile(c.size(0)):
+        c[t] = d[t] * 2.0 + 1.0
+        for ty in hl.tile(y.size(0)):
+            out[ty] = y[ty] * 0.5
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scale_then_toggle_then_tile(
+    x: torch.Tensor, c: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """:func:`scale_then_update_then_tile` with the update a sign flip by a
+    test of the element: its stores write constants, but the test reads
+    what they write."""
+    out = torch.empty_like(y)
+    for t in hl.tile(x.size(0)):
+        x[t] = x[t] * 2.0
+    hl.barrier()
+    for i in hl.grid(c.size(0)):
+        if hl.load(c, [i]) > 0:
+            hl.store(c, [i], -1.0)
+        else:
+            hl.store(c, [i], 1.0)
+        for ty in hl.tile(y.size(0)):
+            out[ty] = y[ty] * 0.5
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scale_then_round_trip_then_tile(
+    x: torch.Tensor, c: torch.Tensor, tmp: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """:func:`scale_then_update_then_tile` with the update made through a
+    scratch tensor, written and read back on the way."""
+    out = torch.empty_like(y)
+    for t in hl.tile(x.size(0)):
+        x[t] = x[t] * 2.0
+    hl.barrier()
+    for t in hl.tile(c.size(0)):
+        tmp[t] = c[t] + 1.0
+        c[t] = tmp[t] * 2.0
+        for ty in hl.tile(y.size(0)):
+            out[ty] = y[ty] * 0.5
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scale_then_accumulate_then_tile(
+    x: torch.Tensor, c: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """:func:`scale_then_update_then_tile` with the update carried through a
+    loop: ``acc`` adds up ``c[t]`` four times, then ``c[t] = acc``."""
+    out = torch.empty_like(y)
+    for t in hl.tile(x.size(0)):
+        x[t] = x[t] * 2.0
+    hl.barrier()
+    for t in hl.tile(c.size(0)):
+        acc = hl.zeros([t], dtype=torch.float32)
+        for _ in hl.tile(4):
+            acc = acc + c[t]
+        c[t] = acc
+        for ty in hl.tile(y.size(0)):
+            out[ty] = y[ty] * 0.5
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def scatter_beside_scale(
     x: torch.Tensor, out: torch.Tensor, y: torch.Tensor
 ) -> torch.Tensor:
@@ -111,6 +207,33 @@ def scatter_beside_scale(
     for t2 in hl.tile(y.size(0)):
         ys[t2] = y[t2] * 2.0
     return ys
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scale_then_add_rowsum(y: torch.Tensor, x: torch.Tensor, s: torch.Tensor) -> None:
+    """Two phases: ``y`` scaled in place, then each program adds a row sum of
+    ``x`` into its element of ``s``.  The update's address depends on no
+    thread; its value reads the sum, which every thread of the reduction
+    gets, and each of those threads would apply it."""
+    for t in hl.tile(y.size(0)):
+        y[t] = y[t] * 2.0
+    hl.barrier()
+    for tm in hl.tile(x.size(0)):
+        s[tm] = x[tm, :].sum(-1) + s[tm]
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scale_then_add_masked_rowsum(
+    y: torch.Tensor, x: torch.Tensor, s: torch.Tensor
+) -> None:
+    """:func:`scale_then_add_rowsum` with the update masked by the sum, which,
+    like the value, every thread of the reduction gets."""
+    for t in hl.tile(y.size(0)):
+        y[t] = y[t] * 2.0
+    hl.barrier()
+    for tm in hl.tile(x.size(0)):
+        r = x[tm, :].sum(-1)
+        hl.store(s, [tm], r + s[tm], extra_mask=r > 0)
 
 
 @helion.kernel(backend="metal", static_shapes=True)

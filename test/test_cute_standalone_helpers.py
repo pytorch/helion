@@ -15,6 +15,7 @@ import textwrap
 import types
 import typing
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -31,8 +32,13 @@ from helion._compiler.cute.standalone import _module_identifiers
 from helion._compiler.cute.standalone import _pin_defaults
 from helion._compiler.cute.standalone import _schema_repr
 from helion._compiler.output_code_utils import _HOST_FUNCTIONS
+from helion._testing import cpu_render_target
+from helion._testing import default_cute_mma_support
+from helion._testing import import_example
+from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import require_cute_codegen
 import helion.language as hl
 from helion.runtime.cute import standalone_launcher
 from helion.runtime.cute.arg_signature import ScalarArgFact
@@ -731,3 +737,49 @@ def test_float_constants_match_exactly() -> None:
     ):
         with pytest.raises(ValueError, match="does not match the exported CuTe"):
             _standalone_validate(arg, entry)
+
+
+@skipIfRefEager("to_code is asked for generated code; not meaningful in ref-eager")
+def test_exports_no_config_has_are_refused_before_code_is_generated() -> None:
+    """The two exports this backend has for no config of a kernel without
+    static shapes, the dependency-free module and a JAX entry point, are
+    refused before any code is generated.  Code generation specializes
+    sizes of such a kernel on the bound kernel (the jagged grouped GEMM's
+    generic lowering reads K and N as integers), so an export refused
+    afterwards changed the code of the next config: after the refused
+    exports the bound kernel records no size it did not record before, and
+    the config generated next is the first code of a second bind."""
+    require_cute_codegen()
+    kernel = helion.kernel(
+        import_example("grouped_gemm").grouped_gemm_jagged.fn,
+        backend="cute",
+        static_shapes=False,
+        cute_segmented_matmul_tiling=True,
+    )
+    args = (
+        torch.empty((640, 128), dtype=torch.bfloat16),
+        torch.empty((128, 128), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int32) * 160,
+    )
+    config = helion.Config(block_sizes=[16, 16, 16])
+    # (one device model, a B200: the refusals read nothing of the device)
+    with cpu_render_target(mma_support=default_cute_mma_support(), matmul_num_sm=148):
+        bound, fresh = kernel._bind_isolated(args), kernel._bind_isolated(args)
+        assert bound.config_spec.target_device_capability == (10, 0)
+        recorded = dict(bound.env.shape_env.replacements)
+        with patch("helion.runtime.kernel.generate_ast") as generate_ast:
+            for options, refusal in (
+                (
+                    helion.OutputCodeOptions(allow_helion_deps=False),
+                    "Standalone CuTe export requires static_shapes=True",
+                ),
+                (
+                    helion.OutputCodeOptions(allow_helion_deps=False, jax_fn=True),
+                    r"the 'cute' backend does not support to_code\(jax_fn=True\)",
+                ),
+            ):
+                with pytest.raises(NotImplementedError, match=refusal):
+                    bound.to_code(config, options=options)
+        generate_ast.assert_not_called()
+        assert dict(bound.env.shape_env.replacements) == recorded
+        assert bound.to_code(config) == fresh.to_code(config)

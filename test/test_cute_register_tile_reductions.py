@@ -406,6 +406,77 @@ def test_reduction_derived_scale_is_emitted_in_the_consume_nest() -> None:
     assert code.count(COLUMN_REDUCE) == 1
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def col_sum_broadcast(
+    x: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-column values stored at every row of the reduced axis: ``c``,
+    computed from an input (Inductor fuses ``y = (b * 2 + 1).to(bf16)``
+    expanded over the rows with a column sum masked by it), and the column
+    sum ``s`` itself."""
+    m, n = x.size()
+    y = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    z = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    out = torch.empty(n, dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        c = b[tile_n] * 2.0 + 1.0
+        y[:, tile_n] = c[None, :].expand(m, tile_n).to(y.dtype)
+        s = torch.where(c[None, :] > 0, x[:, tile_n], 0.0).sum(0)
+        z[:, tile_n] = s[None, :].expand(m, tile_n).to(z.dtype)
+        out[tile_n] = s
+    return y, z, out
+
+
+def _packet_appends(loop: ast.For) -> dict[str, int]:
+    """The tensors the vector stores in ``loop`` write, each with the number
+    of appends in ``loop`` to the packet its store flushes (one store per
+    tensor: a second store into the same tensor would replace the first's
+    entry)."""
+    calls = [node for node in ast.walk(loop) if isinstance(node, ast.Call)]
+    appended = [
+        ast.unparse(call.func.value)
+        for call in calls
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "append"
+    ]
+    return {
+        ast.unparse(call.args[0]).split(".")[0]: appended.count(
+            ast.unparse(call.args[-1])
+        )
+        for call in calls
+        if isinstance(call.func, ast.Name) and call.func.id.startswith("_cute_store_")
+    }
+
+
+def test_broadcast_values_fill_their_packets_in_the_consume_nest() -> None:
+    # ``c`` and ``s`` are lane-invariant, but their stores into ``y`` and
+    # ``z`` write every row, so the stores run in the consume nest, and so
+    # must the appends to the packets they flush.  The appends used to follow
+    # their lane-invariant values into the once-only tail, which left the
+    # consume nest flushing empty packets (an MLIR error when compiled:
+    # "vector types must have positive constant sizes but got 0").
+    arguments = (
+        torch.empty((128, 1024), dtype=torch.float32),
+        torch.empty(1024, dtype=torch.float32),
+    )
+    bound = cpu_bind(col_sum_broadcast, arguments)
+    code = bound.to_code(
+        column_config(bound, block=32, tile_threads=8, reduction_threads=8)
+    )
+    _assert_defined_before_use(code)
+    accumulate, consume = _owner_loops(code)
+    assert "_cute_store_" not in ast.unparse(accumulate)
+    assert _packet_appends(consume) == {"y": 1, "z": 1}
+    # ``c`` is read back from the accumulate nest's stash and ``s`` from the
+    # combine's results; the stores cover every row of the reduction group,
+    # so neither takes an owner guard.
+    consume_source = ast.unparse(consume)
+    assert "_lane_stash[" in consume_source
+    assert "_lane_results[" in consume_source
+    assert not any(isinstance(node, ast.If) for node in ast.walk(consume))
+    assert code.count(COLUMN_REDUCE) == 1
+    assert code.count("_cute_store_u32_vec(out.iterator") == 1
+
+
 @pytest.mark.parametrize(
     ("policy", "helper"),
     (
@@ -1873,3 +1944,31 @@ def test_dynamic_extent_binding_covers_larger_extents() -> None:
         out = compiled(x)
         torch.cuda.synchronize()
         torch.testing.assert_close(out, x.sum(0), rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.cuda
+def test_broadcast_values_match_reference() -> None:
+    # The kernel of ``test_broadcast_values_fill_their_packets_in_the_consume_nest``:
+    # every row of ``y`` and ``z`` holds its column's value.
+    torch.manual_seed(0)
+    x = torch.randn(128, 1024, device=DEVICE)
+    b = torch.randn(1024, device=DEVICE)
+    bound = col_sum_broadcast.bind((x, b))
+    config = column_config(bound, block=32, tile_threads=8, reduction_threads=8)
+    code = bound.to_code(config)
+    assert CONSTEXPR_OWNER in code
+    assert code.count(COLUMN_REDUCE) == 1
+    compiled = bound.compile_config(config)
+    for _ in range(2):
+        y, z, out = compiled(x, b)
+        torch.cuda.synchronize()
+        c = b * 2.0 + 1.0
+        expected = torch.where(c > 0, x, 0.0).sum(0)
+        torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(y, c.expand_as(x).to(torch.bfloat16), rtol=0, atol=0)
+        torch.testing.assert_close(
+            z, out.expand_as(x).to(torch.bfloat16), rtol=0, atol=0
+        )
+        x.uniform_(-1, 1)
+        b.uniform_(-1, 1)

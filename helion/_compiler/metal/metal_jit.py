@@ -50,6 +50,7 @@ import torch
 
 from ... import exc
 from ._constants import DTYPE_TO_METAL
+from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from .c10_helpers import c10_source
 from .deferred_reduction import defer_group_sums
@@ -59,6 +60,9 @@ from .fma_fusion import fuse_multiply_adds
 from .fragment_mma import FRAGMENT_LOWERING
 from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
+from .fragment_mma import SHARE_PHASE
+from .fragment_mma import SHARE_PREFIX
+from .fragment_mma import TILE_COPY
 from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
 from .lane_fold import BF16_TRUNC
@@ -67,24 +71,50 @@ from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import names_in
+from .lane_fold import pointer_base
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
+from .lane_vectors import VECTOR_ALIGNED
+from .lane_vectors import VECTOR_LOADS
+from .lane_vectors import VECTOR_PREAMBLE
+from .lane_vectors import VECTOR_STORE
+from .lane_vectors import vector_lane_accesses
 from .masked_branch import branch_masked_steps
+from .metal_launcher import check_grid
+from .mpp_lines import EXCHANGE_BYTES_GLOBAL
+from .mpp_lines import LINE_EXCHANGE
+from .mpp_lines import defer_line_sums
+from .mpp_lines import read_globals as read_line_globals
 from .mpp_matmul import ACC
+from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
 from .mpp_matmul import MARKER_PREFIX
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
 from .mpp_matmul import SLOT_TYPE_GLOBAL_PREFIX
+from .mpp_matmul import call_name
+from .mpp_matmul import run_operand
+from .mpp_matmul import run_spaces
 from .mpp_registers import GRID_TILE
 from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
 from .mpp_registers import grid_tiles
+from .mpp_support import mpp_preamble
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
+from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
+from .msl_phases import PHASE_ACCESS_GLOBAL
+from .msl_phases import PHASE_PREAMBLE
+from .msl_phases import PHASE_STATE_GLOBAL
 from .msl_phases import REPEATED_READS_GLOBAL
+from .msl_phases import SITE_DIMS_GLOBAL
+from .msl_phases import coherent_alias_types
+from .msl_phases import coherent_buffers
+from .msl_phases import coherent_param_prologue
+from .msl_phases import uses_phases
+from .msl_phases import vector_coherent_loads
 from .msl_reduction import GROUP_PATHS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .msl_reduction import REDUCTION_PREAMBLE
@@ -98,6 +128,8 @@ from .reduction import RED_SITE_GLOBAL_PREFIX
 from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
+from .ticketed_phases import serialize_tiles
+from .tile_completion import TILE_COMPLETION_GLOBAL
 from .tile_sharing import share_tiles
 from .topk import TOPK_PREAMBLE
 from .topk import TOPK_SITE_GLOBAL_PREFIX
@@ -110,6 +142,8 @@ from .topk import site_scratch_slots as topk_scratch_slots
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
 #: The MSL type each runtime scalar's Python type binds as.  torch binds a
@@ -134,6 +168,10 @@ class _MetalKernel:
             tuple[object, ...], tuple[Callable[..., object], tuple[int, ...]]
         ] = {}
         self._keys_overlaps: bool | None = None
+        self._keys_tiles: bool | None = None
+        #: The persistent counters of a per-tile phased launch, by device
+        #: and MPS stream (``metal_launcher.tile_counters``).
+        self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
 
     def capture(
         self,
@@ -143,14 +181,32 @@ class _MetalKernel:
         by_value: tuple[int, ...],
     ) -> MetalLaunch:
         """The launch :meth:`launch` would dispatch, with the MSL it would
-        compile, as data: nothing is compiled or dispatched."""
+        compile, as data: nothing is compiled or dispatched.  A grid that
+        :meth:`launch` refuses (:func:`_grid_dims`) is captured; exporting
+        it refuses it (``MetalLaunch.to_mlx``)."""
+        gx, gy, gz = (*grid, 1, 1)[:3]
         _check_runtime_scalars(args, by_value)
         msl = self._msl(args, by_value, block_dims)
         names = self._param_names
         written, read = _buffer_access(self._fn_def().body, names)
         shared = {i for group in _shared_storage(args) for i in group}
         params = {p.name: p for p in msl.params}
-        gx, gy, gz = (*grid, 1, 1)[:3]
+        # A phased launch's ticket counters are written, through atomics,
+        # and their contents read only as the zeros each call starts from.
+        counters = self._fn.__globals__.get(PHASE_STATE_GLOBAL)
+        # The phases that read and that store to each of its tensor arguments.
+        access: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = (
+            self._fn.__globals__.get(PHASE_ACCESS_GLOBAL, {})
+        )
+        # A per-tile launch's counters are the kernel's own, kept for its
+        # later launches (``metal_launcher.tile_counters``): a capture gets
+        # zeros of its own, which nothing it does can carry back.
+        args = tuple(
+            torch.zeros_like(arg)
+            if name == counters and isinstance(arg, torch.Tensor)
+            else arg
+            for name, arg in zip(names, args, strict=True)
+        )
         return MetalLaunch(
             name=self._name,
             source=msl.render(),
@@ -167,9 +223,11 @@ class _MetalKernel:
                         if params[name].by_value
                         else "buffer"
                     ),
-                    written=name in written,
-                    read=name in read,
+                    written=name in written or name == counters,
+                    read=name in read and name != counters,
                     shares_storage=i in shared,
+                    counters=name == counters,
+                    handed_on=_handed_on(*access.get(name, ((), ()))),
                 )
                 for i, (name, arg) in enumerate(zip(names, args, strict=True))
             ),
@@ -187,12 +245,14 @@ class _MetalKernel:
 
         ``by_value`` holds the positions of the runtime scalars.
         """
+        gx, gy, gz = _grid_dims(grid)
         key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
+        if self._completes_tiles():
+            key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         plan = self._plans.get(key)
         if plan is None:
             plan = self._plans[key] = self._plan(block_dims, args, by_value)
         fn, dispatched = plan
-        gx, gy, gz = (*grid, 1, 1)[:3]
         bx, by, bz = block_dims
         fn(
             *[args[i] for i in dispatched],
@@ -209,6 +269,14 @@ class _MetalKernel:
         if self._keys_overlaps is None:
             self._keys_overlaps = REPEATED_READS_GLOBAL in self._fn.__globals__
         return self._keys_overlaps
+
+    def _completes_tiles(self) -> bool:
+        """Whether the kernel's barrier completes per tile
+        (``TILE_COMPLETION_GLOBAL``): its shader then depends on whether an
+        argument's view overlaps itself too (:func:`_shares_tile_buffers`)."""
+        if self._keys_tiles is None:
+            self._keys_tiles = TILE_COMPLETION_GLOBAL in self._fn.__globals__
+        return self._keys_tiles
 
     @staticmethod
     def _plan_key(
@@ -310,6 +378,14 @@ class _MetalKernel:
         return [a.arg for a in self._fn_def().args.args]
 
 
+def _grid_dims(grid: tuple[int, ...]) -> tuple[int, int, int]:
+    """``grid`` as three threadgroup counts, refusing an x count of
+    more than ``metal_launcher.MAX_GRID_X`` (``check_grid``)."""
+    gx, gy, gz = (*grid, 1, 1)[:3]
+    check_grid(gx)
+    return gx, gy, gz
+
+
 def _check_runtime_scalars(args: tuple[object, ...], by_value: tuple[int, ...]) -> None:
     for i in by_value:
         if type(args[i]) not in _RUNTIME_SCALAR_TYPES:
@@ -324,11 +400,15 @@ def _buffer_access(
     body_stmts: list[ast.stmt], param_names: list[str]
 ) -> tuple[set[str], set[str]]:
     """The parameters the body writes and the ones it reads.  A buffer is
-    written through the base pointer of a ``tl.store(buf + offset, ...)``,
-    the one way the generated code writes one (``msl_ast_walker``); any
+    written through the base pointer of a ``tl.store(buf + offset, ...)``
+    or of a run's vector store (``lane_vectors``), the ways the generated
+    code writes one (``msl_ast_walker``) but for a phased launch's ticket
+    counters, which its atomics update (:meth:`_MetalKernel.capture` marks
+    those); a run's alignment check names it without an access, and any
     other use of its name reads it."""
     params = set(param_names)
     stores: Counter[str] = Counter()
+    unread: Counter[str] = Counter()
     named: Counter[str] = Counter()
     for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
         if isinstance(node, ast.Name) and node.id in params:
@@ -339,7 +419,17 @@ def _buffer_access(
                 ptr = ptr.left
             if isinstance(ptr, ast.Name) and ptr.id in params:
                 stores[ptr.id] += 1
-    return set(stores), {name for name in named if named[name] > stores[name]}
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in (VECTOR_STORE, VECTOR_ALIGNED)
+            and isinstance(base := node.args[0], ast.Name)
+            and base.id in params
+        ):
+            (stores if node.func.id == VECTOR_STORE else unread)[base.id] += 1
+    return set(stores), {
+        name for name in named if named[name] > stores[name] + unread[name]
+    }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -396,6 +486,14 @@ class MSLKernel:
     #: (``EmitState.device_views``), which a runtime that binds small inputs
     #: in ``constant`` memory, as MLX does, cannot run.
     device_views: frozenset[str]
+    #: The threadgroup arrays the body stores four elements at a time
+    #: (``EmitState.vector_tiles``), declared aligned to 16 bytes.
+    aligned: frozenset[str] = frozenset()
+
+    def scratch_decl(self, t: str, n: str, slots: int) -> str:
+        """The declaration of the threadgroup array ``n``."""
+        align = " __attribute__((aligned(16)))" if n in self.aligned else ""
+        return f"threadgroup {t} {n}[{slots}]{align};"
 
     def render(self) -> str:
         """The complete MSL source of the ``kernel void``."""
@@ -416,7 +514,10 @@ class MSLKernel:
                 f"{threads}kernel void {self.name}(\n    {sig}\n) {{",
                 *(line for _, line in self.constexprs),
                 *self.prologue,
-                *(f"    threadgroup {t} {n}[{slots}];" for t, n, slots in self.scratch),
+                *(
+                    f"    {self.scratch_decl(t, n, slots)}"
+                    for t, n, slots in self.scratch
+                ),
                 *self.body,
                 "}",
             ]
@@ -426,7 +527,8 @@ class MSLKernel:
 def _shared_storage(args: tuple[object, ...]) -> tuple[tuple[int, ...], ...]:
     """The groups of tensor argument positions that share a storage (an
     in-place call passing one tensor twice, or views of one tensor), each of
-    two or more, which :func:`_overlapping` compares within."""
+    two or more.  The grouping, not only who shares, is part of the plan key:
+    a phased kernel's coherent buffers depend on it."""
     seen: dict[int, list[int]] = {}
     for i, arg in enumerate(args):
         if isinstance(arg, torch.Tensor) and arg.numel() > 0:
@@ -583,9 +685,16 @@ def _generate_msl_kernel(
     topk_sites = _topk_sites(fn_globals, referenced, layout)
     _check_selections_run_once(body_stmts, topk_inits)
     body_stmts, threadgroup_buffers = _threadgroup_buffers(
-        body_stmts, fn_globals, referenced, reduction_sites, layout, topk_sites
+        body_stmts,
+        fn_globals,
+        referenced,
+        reduction_sites,
+        layout,
+        topk_sites,
+        reserved=cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
     )
     tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
+    body_stmts = defer_line_sums(body_stmts)
     body_stmts = fuse_multiply_adds(
         body_stmts,
         {
@@ -600,15 +709,30 @@ def _generate_msl_kernel(
         },
     )
     shared = {i for group in _shared_storage(args) for i in group}
-    body_stmts = branch_masked_steps(body_stmts)
-    body_stmts = select_masked_loads(
-        body_stmts,
-        frozenset(
-            name
-            for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
-            if isinstance(arg, torch.Tensor) and arg.numel() > 0 and i not in shared
-        ),
+    unshared = frozenset(
+        name
+        for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
+        if isinstance(arg, torch.Tensor) and i not in shared
     )
+    # The buffers with an element 0 that no other parameter shares storage
+    # with: those the kernel only loads load at a safe index.
+    loadable = frozenset(
+        name
+        for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
+        if isinstance(arg, torch.Tensor) and arg.numel() > 0 and i not in shared
+    )
+    if simdgroups == 1 and not uses_phases(body_stmts):
+        # The other SIMD groups of a split kernel don't store, and a phase's
+        # coherent buffers take their own loads and stores
+        # (``msl_phases.vector_coherent_loads``).
+        body_stmts = vector_lane_accesses(
+            body_stmts,
+            tensor_types,
+            unshared,
+            read_only_buffers(body_stmts, loadable),
+        )
+    body_stmts = branch_masked_steps(body_stmts)
+    body_stmts = select_masked_loads(body_stmts, loadable)
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
     # code too, as the only one would, so codegen refuses kernels with
@@ -616,10 +740,15 @@ def _generate_msl_kernel(
     # ``fragment_mma.row_split_refusal``): their threadgroup memory would take writes
     # from all of them.
     # The fragment runs' tiles take every thread's copy and barriers
-    # (``fragment_mma.emit_tile_copies``).
+    # (``fragment_mma.emit_tile_copies``), and a shared rhs's tile each SIMD
+    # group's share of the writes between barriers
+    # (``fragment_mma._share_writes``).
     assert simdgroups == 1 or not (
         uses_reductions
-        or any(not n.startswith(TILE_PREFIX) for n, _, _ in threadgroup_buffers)
+        or any(
+            not n.startswith((TILE_PREFIX, SHARE_PREFIX))
+            for n, _, _ in threadgroup_buffers
+        )
     )
     if uses_reductions:
         reduction_at, preamble_at = len(msl_parts), len(msl_parts) + 2
@@ -633,25 +762,8 @@ def _generate_msl_kernel(
     # The M5's fragment atom is MPP's ``matmul2d`` (``fragment_mma``).
     if uses_mpp or nax:
         _raise_if_mpp_unsupported_device()
-        msl_parts.extend(
-            [
-                "#if !__has_include(<metal_tensor>)",
-                '#error "Helion Metal MPP lowering requires <metal_tensor>"',
-                "#endif",
-                (
-                    "#if !__has_include("
-                    "<MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>)"
-                ),
-                (
-                    '#error "Helion Metal MPP lowering requires '
-                    '<MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>"'
-                ),
-                "#endif",
-                "#include <metal_tensor>",
-                "#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>",
-                "using namespace mpp::tensor_ops;",
-            ]
-        )
+        msl_parts.extend(mpp_preamble())
+    phase_aliases: list[str] = []
     if REPEATED_READS_GLOBAL in fn_globals:
         _reject_aliased_updates(
             fn_globals[REPEATED_READS_GLOBAL],  # type: ignore[arg-type]
@@ -660,6 +772,48 @@ def _generate_msl_kernel(
                 for name, arg in zip(param_names, args, strict=True)
                 if isinstance(arg, torch.Tensor) and arg.numel() > 0
             },
+        )
+    if INVARIANT_VIEWS_GLOBAL in fn_globals:
+        _reject_aliased_invariant_views(
+            fn_globals[INVARIANT_VIEWS_GLOBAL],  # type: ignore[arg-type]
+            _buffer_access(body_stmts, param_names)[0],
+            {
+                name: arg.untyped_storage().data_ptr()
+                for name, arg in zip(param_names, args, strict=True)
+                if isinstance(arg, torch.Tensor) and arg.numel() > 0
+            },
+        )
+    if uses_phases(body_stmts):
+        msl_parts.append(PHASE_PREAMBLE)
+        storages = {
+            name: arg.untyped_storage().data_ptr()
+            for name, arg in zip(param_names, args, strict=True)
+            if isinstance(arg, torch.Tensor) and arg.numel() > 0
+        }
+        coherent = coherent_buffers(
+            fn_globals[PHASE_ACCESS_GLOBAL],  # type: ignore[arg-type]
+            storages,
+        )
+        _reject_coherent_views(body_stmts, coherent)
+        tiles = fn_globals.get(TILE_COMPLETION_GLOBAL)
+        if isinstance(tiles, dict) and _shares_tile_buffers(
+            tiles["kept_apart"],
+            storages,
+            {
+                name
+                for name, arg in zip(param_names, args, strict=True)
+                if _overlaps_itself(arg)
+            },
+        ):
+            body_stmts = serialize_tiles(body_stmts, tiles)
+        metal_dtypes = {
+            name: DTYPE_TO_METAL[dtype] for name, dtype in tensor_dtypes.items()
+        }
+        body_stmts, phase_aliases = coherent_param_prologue(
+            body_stmts, coherent, metal_dtypes, param_names
+        )
+        body_stmts = vector_coherent_loads(
+            body_stmts, coherent_alias_types(phase_aliases), fn_globals
         )
     # A register run writes its bfloat operands' elements through BF16_CAST
     # (``msl_ast_walker``'s put).
@@ -675,6 +829,12 @@ def _generate_msl_kernel(
         for node in ast.walk(stmt)
     ):
         msl_parts.append(MASKED_LOAD_PREAMBLE)
+    if any(
+        isinstance(node, ast.Name) and node.id in (*VECTOR_LOADS, VECTOR_STORE)
+        for stmt in body_stmts
+        for node in ast.walk(stmt)
+    ):
+        msl_parts.append(VECTOR_PREAMBLE)
     msl_parts.append("")
 
     params: list[MSLParam] = []
@@ -691,23 +851,30 @@ def _generate_msl_kernel(
             # one recompiles rather than reusing a stale shader.
             constexprs.append((name, f"    {_constexpr_decl(name, arg)}"))
             continue
-        # A 0-dim tensor too: its loads index element 0.
+        # A 0-dim tensor too: its loads index element 0, so a later phase
+        # reads what an earlier one wrote.
         params.append(
             MSLParam("device", DTYPE_TO_METAL[arg.dtype], name, by_value=False)
         )
 
+    # An MPP plan's line layouts (``mpp_lines``); its line code reads the
+    # lane and SIMD group indices.
+    mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
+    # A kernel compiled under its fast_math setting folds row values and
+    # takes max and min as MSL's own (``c10_helpers.FAST_HELPERS``).
+    fast_math = fn_globals.get(FAST_MATH_GLOBAL) is True
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
     if simdgroups == 1:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
-    if uses_registers:
+    if uses_registers or mpp_line_layouts:
         attributes.append(("uint", REGISTER_LANE, "thread_index_in_simdgroup"))
-    if simdgroups > 1 or grid:
+    if simdgroups > 1 or grid or mpp_line_layouts:
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
-    prologue: list[str] = []
+    prologue: list[str] = [f"    {line}" for line in phase_aliases]
 
     # Declare _BLOCK_SIZE_* constants from module globals
     block_sizes = {
@@ -724,6 +891,9 @@ def _generate_msl_kernel(
         prologue.append(f"    constexpr uint {site} = {GROUP_PATHS.index(path)};")
     if uses_fragments:
         prologue.extend(f"    {line}" for line in LANE_PREAMBLE)
+    if any(n.startswith(SHARE_PREFIX) for n, _, _ in threadgroup_buffers):
+        # The shared tile a shared rhs's run takes (``fragment_mma._share_at``).
+        prologue.append(f"    ushort {SHARE_PHASE} = 0;")
     if simdgroups > 1:
         # Each SIMD group's lanes take the layout's threads, in launch order.
         assert layout is not None
@@ -770,21 +940,31 @@ def _generate_msl_kernel(
             if required_threads_per_threadgroup is None
             else math.prod(required_threads_per_threadgroup)
         ),
+        mpp_lines=mpp_line_layouts,
+        mpp_rows=mpp_line_rows,
+        fast_folds=fast_math,
     )
 
     body: list[str] = []
     _emit_stmts(body_stmts, body, indent=4, state=state)
-    # The grid runs' tiles share the threadgroup memory with the planned
-    # buffers; the tiles' leading dimensions and the lane bases of the
-    # register operands' layouts open the body.
+    # The grid runs' tiles and the line reductions' exchanges share the
+    # threadgroup memory with the planned buffers; the tiles' leading
+    # dimensions and the lane bases of the register operands' layouts open
+    # the body.
     planned = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
+    planned += MSL_SCALAR_BYTES["float"] * state.line_exchange
     tiles, lds, used = grid_tiles(state.grid_runs, planned)
-    if tiles and used > MAX_THREADGROUP_MEMORY_BYTES:
+    if (tiles or state.line_exchange) and used > MAX_THREADGROUP_MEMORY_BYTES:
+        users = "MPP staging and grid runs' tiles"
+        if state.line_exchange:
+            users = "MPP staging, grid runs' tiles and row exchanges"
         raise exc.BackendUnsupported(
             "metal",
-            f"MPP staging and grid runs' tiles need {used} bytes of threadgroup "
-            f"memory (max {MAX_THREADGROUP_MEMORY_BYTES})",
+            f"{users} need {used} bytes of threadgroup memory "
+            f"(max {MAX_THREADGROUP_MEMORY_BYTES})",
         )
+    if state.line_exchange:
+        scratch.append(("float", LINE_EXCHANGE, state.line_exchange))
     scratch += [(t, f"{GRID_TILE}_{t}", n) for t, n in tiles.items()]
     decls = [
         *(f"constexpr int _mst{gid}_ld = {ld};" for gid, ld in lds.items()),
@@ -799,6 +979,8 @@ def _generate_msl_kernel(
             <= MAX_THREADGROUP_MEMORY_BYTES
         )
         scratch.append(("float", SPLIT_BUFFER, state.split_slots))
+    # A vector store's alignment comes from its tile's declaration.
+    assert state.vector_tiles <= {n for _, n, _ in scratch}, state.vector_tiles
     slots = (c10_at, reduction_at, preamble_at)
     kernel = MSLKernel(
         name=kernel_name,
@@ -815,8 +997,9 @@ def _generate_msl_kernel(
         scratch=tuple(scratch),
         body=tuple(body),
         device_views=frozenset(state.device_views),
+        aligned=frozenset(state.vector_tiles),
     )
-    c10_lines, reduction_lines = c10_source(kernel.render(), uses_reductions)
+    c10_lines, reduction_lines = c10_source(kernel.render(), uses_reductions, fast_math)
     filled: list[str | None] = [*preamble]
     filled[c10_at] = "\n".join(c10_lines) if c10_lines else None
     if reduction_at is not None:
@@ -851,6 +1034,91 @@ def _float_literal(value: float) -> str:
     return repr(value)
 
 
+def _shares_tile_buffers(
+    kept_apart: list[str], storages: dict[str, int], self_overlapping: set[str]
+) -> bool:
+    """Whether a call breaks what a per-tile phased launch proved
+    (``tile_completion.py``) about the allocations codegen was bound with:
+    an argument either phase writes shares its storage with another
+    argument, or its view overlaps itself.  Through such a view a group's
+    phase 1 could meet another group's phase 0."""
+    return any(
+        name in self_overlapping
+        or (
+            name in storages
+            and any(
+                other != name and storage == storages[name]
+                for other, storage in storages.items()
+            )
+        )
+        for name in kept_apart
+    )
+
+
+def _overlaps_itself(arg: object) -> bool:
+    """Whether two indices of tensor ``arg`` may name one element: unless
+    its dims of size above 1, by increasing stride, each step past the
+    span of the ones before."""
+    if not isinstance(arg, torch.Tensor):
+        return False
+    span = 1
+    for stride, size in sorted(
+        (abs(st), sz) for st, sz in zip(arg.stride(), arg.shape, strict=True) if sz > 1
+    ):
+        if stride < span:
+            return True
+        span = stride * size
+    return False
+
+
+def _handed_on(reads: tuple[int, ...], writes: tuple[int, ...]) -> bool:
+    """Whether a phase writes a buffer before any phase reads it
+    (``MetalArgument.handed_on``): ``reads`` and ``writes`` are the phases
+    that read it and that store to it (``PHASE_ACCESS_GLOBAL``)."""
+    return bool(reads and writes) and min(writes) < min(reads)
+
+
+def _reject_coherent_views(body_stmts: list[ast.stmt], coherent: set[str]) -> None:
+    """Refuse a matmul's view in place of a buffer that phases hand on.
+    Codegen stages every MPP operand of a buffer it sees an earlier phase
+    write and keeps tile stores off a tensor anything else accesses
+    (``mpp_matmul._order_memory``), but it sees only how the arguments it was
+    bound with share storage: a call whose arguments share a storage that
+    codegen took as two buffers can make a viewed buffer coherent.  An MPP
+    tensor view can't read or write through a coherent pointer (a run's
+    unstaged operand, a register run's operand, a tile store), and a
+    fragment tile copy would cast the coherence away."""
+    for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
+        if not isinstance(node, ast.Call):
+            continue
+        name = call_name(node)
+        if name == RUN:
+            for i, staged in enumerate(run_spaces(node)):
+                viewed = names_in([ast.Expr(run_operand(node, i)[0])]) & coherent
+                if viewed and not staged:
+                    raise exc.BackendUnsupported(
+                        "metal",
+                        f"an MPP matmul operand viewed in place in {min(viewed)}, "
+                        "which shares its storage with a buffer an earlier "
+                        "hl.barrier() phase writes; pass a separate tensor",
+                    )
+            continue
+        if name in (REG_RUN, TILE_COPY):
+            viewed = names_in([ast.Expr(node)]) & coherent
+        elif tl_store(node) and any(k.arg == "tile" for k in node.keywords):
+            viewed = {pointer_base(node.args[0]) or ""} & coherent
+        else:
+            continue
+        if viewed:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"a matmul's view in place of {min(viewed)} (a register run's "
+                "operand, a fragment tile copy or a tile store), which shares "
+                "its storage with a buffer an earlier hl.barrier() phase "
+                "writes; pass a separate tensor",
+            )
+
+
 def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
     """The storage of a non-empty ``t`` and the byte range in it its
     elements lie in, first byte to one past the last."""
@@ -861,6 +1129,38 @@ def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
         for n, stride in zip(t.shape, t.stride(), strict=True)
     )
     return t.untyped_storage().data_ptr(), first, first + (last + 1) * size
+
+
+def _reject_aliased_invariant_views(
+    views: tuple[str, ...], written: set[str], storages: dict[str, int]
+) -> None:
+    """Refuse a call where a tensor whose load before its loop MPP ops read
+    at the op (``views``, ``mpp_matmul.INVARIANT_VIEWS_GLOBAL``) shares its
+    storage with another argument the kernel writes (``written``, from
+    :func:`_buffer_access`, which counts an MPP tile store's ``tl.store``):
+    the ops would read what the writes leave, where the load before the
+    loop read the tensor once.  Codegen stages the view of a tensor it sees
+    written (``mpp_matmul._order_memory``), but it tells tensors apart by
+    name, and two arguments can share a storage only at the call.  Views of
+    one buffer that the kernel only reads (a fused QKV projection's q, k
+    and v) keep the view.  The plan key holds which arguments share a
+    storage (:func:`_shared_storage`), so a call that shares one where an
+    earlier one didn't makes a new plan, and this check runs."""
+    for name in views:
+        if name not in storages:
+            continue
+        shared = sorted(
+            other
+            for other in written
+            if other != name and storages.get(other) == storages[name]
+        )
+        if shared:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"an MPP matmul operand that reads {name}, loaded before its "
+                f"loop, at the op, while {shared[0]}, which shares its "
+                "storage, is written; pass a separate tensor",
+            )
 
 
 def _reject_aliased_updates(
@@ -874,8 +1174,8 @@ def _reject_aliased_updates(
     in-place update, which each of those threads would apply again.  Views
     whose ranges interleave without sharing an element (``buf[0::2]`` and
     ``buf[1::2]``) are refused too.  Codegen makes such an update through
-    one argument land once (``multi_root.write_updates_once``), but it tells
-    tensors apart by name, and two
+    one argument land once (``multi_root.write_updates_once``), or refuses
+    it in a phased launch, but it tells tensors apart by name, and two
     arguments can share memory only at the call.  The plan key holds the
     overlapping pairs (:func:`_overlapping`), so a call that overlaps where
     an earlier one didn't makes a new plan, and this check runs."""
@@ -989,6 +1289,17 @@ def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:
     return False
 
 
+def _site_dims(
+    fn_globals: dict[str, object], site: str, launch: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    """The thread layout a reduction or top-k site's collective runs over:
+    its root's in a phased launch whose roots lay their threads out
+    differently (``ticketed_phases.relayout_roots``), else the launch's."""
+    per_site = fn_globals.get(SITE_DIMS_GLOBAL, {})
+    assert isinstance(per_site, dict)
+    return tuple(per_site.get(site, launch))  # type: ignore[return-value]
+
+
 def _reduction_sites(
     fn_globals: dict[str, object],
     referenced: set[str],
@@ -1009,7 +1320,7 @@ def _reduction_sites(
         if site not in referenced:
             continue
         assert threads_per_threadgroup is not None
-        path = group_path(axis, threads_per_threadgroup)
+        path = group_path(axis, _site_dims(fn_globals, site, threads_per_threadgroup))
         sites[str(site)] = (path, int(axis))
     return sites
 
@@ -1019,8 +1330,9 @@ def _topk_sites(
     referenced: set[str],
     threads_per_threadgroup: tuple[int, int, int] | None,
 ) -> dict[str, tuple[TopkSite, TopkLayout]]:
-    """Each ``torch.topk`` site the body calls and its layout at the launch
-    (``topk.layout``); written by ``topk.codegen_topk_metal`` as generated
+    """Each ``torch.topk`` site the body calls and its layout at the launch,
+    or at its root's in a re-laid-out phased launch (``_site_dims``;
+    ``topk.layout``); written by ``topk.codegen_topk_metal`` as generated
     module-level globals, like the reduction sites."""
     sites: dict[str, tuple[TopkSite, TopkLayout]] = {}
     for name in sorted(fn_globals):
@@ -1038,7 +1350,11 @@ def _topk_sites(
             bool(largest),
             getattr(torch, str(dtype)),
         )
-        lay = topk_layout(site.axis, site.span, threads_per_threadgroup)
+        lay = topk_layout(
+            site.axis,
+            site.span,
+            _site_dims(fn_globals, site.name, threads_per_threadgroup),
+        )
         check_topk_scratch(site, lay)
         sites[site.name] = (site, lay)
     return sites
@@ -1073,6 +1389,7 @@ def _threadgroup_buffers(
     reduction_sites: dict[str, tuple[str, int]],
     threads_per_threadgroup: tuple[int, int, int] | None,
     topk_sites: dict[str, tuple[TopkSite, TopkLayout]],
+    reserved: int = 0,
 ) -> tuple[list[ast.stmt], list[tuple[str, str, int]]]:
     """Collect ``(name, metal_dtype, slots)`` scratch declarations to hoist,
     with MPP tiles that are never live together sharing one
@@ -1089,14 +1406,17 @@ def _threadgroup_buffers(
     exceeds the threadgroup memory the largest such site falls back to the
     ``masked`` path (updating ``reduction_sites``), whose slots are one per
     SIMD group.  Kernels whose scratch still exceeds it are unsupported.
+    ``reserved`` bytes, the line reductions' exchanges declared at MSL
+    emission (``mpp_lines.EXCHANGE_BYTES_GLOBAL``), count against it too.
     """
-    declared: list[tuple[str, str, int | str]] = []
-    for name in sorted(fn_globals):
-        if not name.startswith(TG_BUFFER_GLOBAL_PREFIX):
-            continue
-        buf_name, buf_dtype, buf_slots = fn_globals[name]  # type: ignore[misc]
-        if buf_name in referenced:
-            declared.append((str(buf_name), str(buf_dtype), buf_slots))  # type: ignore[arg-type]
+    declared = _referenced_buffers(
+        [
+            cast("tuple[str, str, int | str]", fn_globals[name])
+            for name in sorted(fn_globals)
+            if name.startswith(TG_BUFFER_GLOBAL_PREFIX)
+        ],
+        referenced,
+    )
     body_stmts, declared = share_tiles(body_stmts, declared)
 
     def slots(buf_slots: int | str) -> int:
@@ -1107,7 +1427,8 @@ def _threadgroup_buffers(
             return topk_scratch_slots(site, lay, buf_slots.partition(".")[2])
         path, axis = reduction_sites[buf_slots]
         assert threads_per_threadgroup is not None
-        return max(1, group_scratch_slots(path, threads_per_threadgroup, axis))
+        dims = _site_dims(fn_globals, buf_slots, threads_per_threadgroup)
+        return max(1, group_scratch_slots(path, dims, axis))
 
     def site_bytes(site: str) -> int:
         return sum(
@@ -1120,7 +1441,7 @@ def _threadgroup_buffers(
         return [(name, dtype, slots(buf_slots)) for name, dtype, buf_slots in declared]
 
     def used() -> int:
-        return sum(MSL_SCALAR_BYTES[dtype] * n for _, dtype, n in buffers())
+        return reserved + sum(MSL_SCALAR_BYTES[dtype] * n for _, dtype, n in buffers())
 
     strided = sorted(s for s, (path, _) in reduction_sites.items() if path == "strided")
     while used() > MAX_THREADGROUP_MEMORY_BYTES and strided:
@@ -1130,7 +1451,12 @@ def _threadgroup_buffers(
     if used() > MAX_THREADGROUP_MEMORY_BYTES:
         raise exc.BackendUnsupported(
             "metal",
-            f"reduction scratch and MPP staging need {used()} bytes of "
+            (
+                "reduction scratch, MPP staging and row exchanges"
+                if reserved
+                else "reduction scratch and MPP staging"
+            )
+            + f" need {used()} bytes of "
             f"threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
             + (
                 f", the scratch of {len(topk_sites)} torch.topk selection(s) included"
@@ -1139,6 +1465,124 @@ def _threadgroup_buffers(
             ),
         )
     return body_stmts, buffers()
+
+
+def least_threadgroup_buffers(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    drop: Collection[str] = (),
+) -> list[tuple[str, str, int]]:
+    """The fewest threadgroup buffers :func:`_threadgroup_buffers` can declare
+    for a generated kernel, read at codegen from its device body and module
+    statements: the buffers the body names, MPP tiles merged as
+    :func:`tile_sharing.share_tiles` merges them, and each group reduction's
+    buffer at one slot, the least any path takes.  Grid runs' tiles and the
+    split buffer, sized at MSL assembly, are left out.  The buffers in
+    ``drop`` are left out before the tiles merge: what the kernel would
+    declare without them.  The count holds as long as the passes that run
+    before :func:`_threadgroup_buffers` (online-softmax fusion, deferred
+    sums, element loops, lane passes) drop no buffer's reference and
+    shorten no tile's live range."""
+    # Unparsed and parsed again: the source the kernel's MSL is read from.
+    body = ast.parse(
+        ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    ).body
+    entries = [
+        entry
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX)
+        and (entry := ast.literal_eval(stmt.value))[0] not in drop
+    ]
+    referenced = {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    _, declared = share_tiles(body, _referenced_buffers(entries, referenced))
+    return [
+        (name, dtype, slots if isinstance(slots, int) else 1)
+        for name, dtype, slots in declared
+    ]
+
+
+def assembled_buffers_fit(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    launch: tuple[int, int, int],
+    reserved: int,
+) -> bool:
+    """Whether :func:`_threadgroup_buffers` fits a generated kernel's
+    buffers, sized as it sizes them at ``launch`` (each reduction site on
+    the path it picks, each ``torch.topk`` site's scratch), beside
+    ``reserved`` bytes: read at codegen, as :func:`least_threadgroup_buffers`
+    reads them, so that a pass whose line exchanges leave too little can
+    retry without them before MSL assembly refuses it.  The tiles of grid
+    runs (``mpp_registers.grid_tiles``) are sized only as the body is
+    emitted, so a body with any is taken not to fit."""
+    if _grid_runs(body_stmts):
+        return False
+    body = ast.parse(
+        ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    ).body
+    prefixes = (
+        TG_BUFFER_GLOBAL_PREFIX,
+        RED_SITE_GLOBAL_PREFIX,
+        TOPK_SITE_GLOBAL_PREFIX,
+        SITE_DIMS_GLOBAL,
+    )
+    fn_globals: dict[str, object] = {
+        target.id: ast.literal_eval(stmt.value)
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(prefixes)
+    }
+    referenced = names_in(body)
+    try:
+        _threadgroup_buffers(
+            body,
+            fn_globals,
+            referenced,
+            _reduction_sites(fn_globals, referenced, launch),
+            launch,
+            _topk_sites(fn_globals, referenced, launch),
+            reserved=reserved,
+        )
+    except exc.BackendUnsupported:
+        return False
+    return True
+
+
+def least_threadgroup_bytes(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    drop: Collection[str] = (),
+) -> int:
+    """The bytes of :func:`least_threadgroup_buffers`."""
+    return sum(
+        MSL_SCALAR_BYTES[dtype] * slots
+        for _, dtype, slots in least_threadgroup_buffers(
+            body_stmts, module_statements, drop
+        )
+    )
+
+
+def _referenced_buffers(
+    entries: Iterable[tuple[str, str, int | str]], referenced: set[str]
+) -> list[tuple[str, str, int | str]]:
+    """The ``(name, dtype, slots)`` buffer declarations whose names the body
+    reads (``referenced``): a global left behind by discarded codegen
+    declares nothing."""
+    return [
+        (str(name), str(dtype), slots)
+        for name, dtype, slots in entries
+        if name in referenced
+    ]
 
 
 def _raise_if_mpp_unsupported_device() -> None:

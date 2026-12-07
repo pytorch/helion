@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import torch
 from torch._inductor.codecache import PyCodeCache
@@ -67,6 +68,7 @@ def render_msl(
     args: tuple[object, ...],
     config: helion.Config,
     num_sm: int = 16,
+    run_args: tuple[object, ...] | None = None,
 ) -> str:
     """The MSL ``kernel`` generates for ``args`` at ``config``, without an
     Apple GPU: its generated module runs on ``args``, CPU tensors whose
@@ -78,11 +80,29 @@ def render_msl(
     The module is generated anew, not taken from the bound kernel's compile
     cache, so a render under a patched heuristic sees the code the patch
     generates.  Each launch renders its MSL again, so one module serves
-    every core count."""
-    module, _, args = _load(kernel, args, config, "render_msl")
+    every core count.
+
+    ``run_args``, when given, are what the module runs on instead of
+    ``args``: the same shapes and dtypes, sharing storage differently from
+    the arguments codegen saw."""
+    return render_code_and_msl(kernel, args, config, num_sm, run_args)[1]
+
+
+def render_code_and_msl(
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    config: helion.Config,
+    num_sm: int = 16,
+    run_args: tuple[object, ...] | None = None,
+) -> tuple[str, str]:
+    """The Python module ``kernel`` generates for ``args`` at ``config`` and
+    the MSL its launch renders, from one generation (:func:`render_msl`)."""
+    module, code, args = _load(kernel, args, config, "render_msl")
+    if run_args is not None:
+        args = kernel.normalize_args(*run_args)
     entry = getattr(module, kernel.fn.__name__)
     (launch,) = record_launches(entry, args, num_sm=num_sm)
-    return launch.source
+    return code, launch.source
 
 
 def run_with_msl(
@@ -135,6 +155,499 @@ def scores_softmax(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return out
 
 
+#: An MPP op's lhs read at the op from ``q``: the device view of a q tile
+#: loaded before the op's loop (``attention_q_before_loop``), its extents
+#: static where every tile is whole.
+Q_VIEW = (
+    r"_mpp_a = tensor<device half, (?:dextents<int32_t, 2>|"
+    r"extents<int32_t, \d+, \d+>), tensor_inline>\(q \+"
+)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_q_before_loop(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """Online-softmax attention over [B, M, D] whose q tile, loaded before
+    the key loop, is the QK op's lhs itself, as in the benchmark's
+    ``gqa_attention_partial`` (``examples/attention.py`` scales it in the
+    loop first)."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_b, tile_n, :])
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_q_before_loop_into(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``attention_q_before_loop`` writing into ``out``, an argument a call
+    may pass sharing ``q``'s storage."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_b, tile_n, :])
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_v_converted(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``attention_q_before_loop`` over bfloat16 inputs whose P.V takes P and
+    V converted to float16: V, computed, is staged at each key tile by the
+    head dim's ``:`` lane loop, which moves into the key loop with q's
+    tile, staged once before it, ahead of it (``mpp_matmul._sink_lane_loop``)."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            vt = v[tile_b, tile_n, :].to(torch.float16)
+            acc = torch.baddbmm(acc, p.to(torch.float16), vt)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_split_p(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``attention_v_converted`` with P split into two float16 parts, hi =
+    half(P) and lo = half(P - hi), which keep about 22 bits of P: two P.V
+    matmuls chained on one accumulator, each key tile running both into its
+    cooperative tensor (``mpp_matmul.MppGroup.links``)."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            vt = v[tile_b, tile_n, :].to(torch.float16)
+            p_hi = p.to(torch.float16)
+            p_lo = (p - p_hi.to(torch.float32)).to(torch.float16)
+            acc = torch.baddbmm(acc, p_hi, vt)
+            acc = torch.baddbmm(acc, p_lo, vt)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_addmm(a1: torch.Tensor, a2: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a1 @ half(b) + a2 @ half(b)``, two addmm chained on one carry: the
+    first's result is the second's acc, and the operand they share, half(b),
+    is staged once per K tile."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            bt = b[tk, tn].to(torch.float16)
+            acc = torch.addmm(acc, a1[tm, tk], bt)
+            acc = torch.addmm(acc, a2[tm, tk], bt)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_addmm_scaled(
+    a1: torch.Tensor, a2: torch.Tensor, a3: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """Three addmm chained on one carry, which an element-wise update halves
+    ahead of the first at each K tile."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = acc * 0.5
+            acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            acc = torch.addmm(acc, a2[tm, tk], b[tk, tn])
+            acc = torch.addmm(acc, a3[tm, tk], b[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_around_another(
+    a1: torch.Tensor,
+    a2: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``chained_addmm`` with another group's op, staging an operand of its
+    own, between the two links that read half(b)'s one tile."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        acc2 = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            bt = b[tk, tn].to(torch.float16)
+            acc = torch.addmm(acc, a1[tm, tk], bt)
+            acc2 = torch.addmm(acc2, c[tm, tk], d[tk, tn].to(torch.float16))
+            acc = torch.addmm(acc, a2[tm, tk], bt)
+        out[tm, tn] = acc
+        out2[tm, tn] = acc2
+    return out, out2
+
+
+#: :func:`attention_q_before_loop` under ``fast_math``.
+attention_q_before_loop_fast = helion.kernel(
+    attention_q_before_loop.fn, backend="metal", static_shapes=True, fast_math=True
+)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_dot_acc(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """An unnormalized online softmax over tiles of batches and rows: the
+    running max of the float32 product of bf16 Q and K rescales ``acc``, and
+    an ``hl.dot`` adds P, rounded to V's dtype, times V into it."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(
+                q[tile_b, tile_m, :], kt.transpose(1, 2), out_dtype=torch.float32
+            )
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            acc = acc * torch.exp(m_i - m_ij)[:, :, None]
+            p = torch.exp(qk - m_ij[:, :, None])
+            acc = hl.dot(p.to(v.dtype), v[tile_b, tile_n, :], acc=acc)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def int_row_sums(x: torch.Tensor, y: torch.Tensor, offset: int) -> torch.Tensor:
+    """The row sums of ``(acc - offset)`` in float32, ``acc`` an int8
+    matmul's int32 accumulator: a line reduction whose terms are integer
+    ops on the accumulator, converted to float only after them."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.int32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], y[tk, :])
+        out[tm] = (acc - offset).to(torch.float32).sum(-1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_beside_half_rows(
+    x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """exp of a K loop's accumulator, stored twice, beside its row sums in
+    half, which no line holds: no row value in registers, so no held one."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        e = torch.exp(acc * 0.1)
+        out[tile_m, :] = e
+        out2[tile_m, :] = 2 * e
+        rows[tile_m] = acc.sum(1).to(torch.float16)
+    return out, out2
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_partner_sum(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two accumulators of one K loop, a = x @ y with its row sums in
+    registers and p = a + b stored twice: a value held over a's elements
+    that reads its partner b at each element."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        a = hl.zeros([tile_m, n], dtype=torch.float32)
+        b = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = torch.addmm(a, x[tile_m, tile_k], y[tile_k, :])
+            b = torch.addmm(b, x[tile_m, tile_k], z[tile_k, :])
+        rows[tile_m] = a.sum(-1)
+        p = a + b
+        out[tile_m, :] = p
+        out2[tile_m, :] = 2 * p
+    return out, out2, rows
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sum_of_column_shift(
+    x: torch.Tensor, y: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    """The row sums of ``acc * 0.5 + c``, ``c`` a column max of ``w`` staged
+    over the N block: a line reduction whose elements read a staged
+    vector."""
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        for tn in hl.tile(n, block_size=n):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], y[tk, tn])
+            c = torch.amax(w[:, tn].to(torch.float32), 0)
+            out[tm] = (acc * 0.5 + c[None, :]).sum(-1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_partner_relu(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two accumulators of one K loop, a = x @ y with its row sums in
+    registers and p = relu(b) held over b's elements, which the store of
+    a + 2 * p reads in a loop over a: a held value of a partner."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        a = hl.zeros([tile_m, n], dtype=torch.float32)
+        b = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = torch.addmm(a, x[tile_m, tile_k], y[tile_k, :])
+            b = torch.addmm(b, x[tile_m, tile_k], z[tile_k, :])
+        rows[tile_m] = a.sum(-1)
+        p = torch.relu(b)
+        out[tile_m, :] = p
+        out2[tile_m, :] = a + p * 2
+    return out, out2, rows
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_and_column_sums(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row and column sums of ``acc * 0.5`` over 32-row tiles: the column
+    sum keeps the value in the Scalar layout, so its row sum can't be a
+    line."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    cols = torch.empty([m // 32, n], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m, block_size=32):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], y[tk, :])
+        d = acc * 0.5
+        rows[tm] = d.sum(-1)
+        cols[tm.id, :] = d.sum(0)
+    return rows, cols
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def centered_column_sums(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row sums of ``acc`` over 32-row tiles, and column sums of ``acc``
+    less them: the difference reads the row sum as a line, but its column
+    sum keeps it in the Scalar layout."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    cols = torch.empty([m // 32, n], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m, block_size=32):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], y[tk, :])
+        r = acc.sum(-1)
+        rows[tm] = r
+        cols[tm.id, :] = (acc - r[:, None]).sum(0)
+    return rows, cols
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_scale_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Each row of x times w: with a block wider than its threads, a lane
+    loop whose loads and store move four lanes at a time
+    (``metal/lane_vectors.py``)."""
+    r, h = x.size()
+    out = torch.empty([r, h], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] * w[tile_c][None, :]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_add_int_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Each int32 row of x plus w: lane_scale_rows's lane loop over integer
+    loads, which move four lanes at a time too."""
+    r, h = x.size()
+    out = torch.empty([r, h], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] + w[tile_c][None, :]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_scale_rows_into(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """lane_scale_rows converted to out's type, which may be an integer's."""
+    r, h = x.size()
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = (x[tile_r, tile_c] * w[tile_c][None, :]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """A row's sum of squares over its one tile, whose loads the store pass
+    reads back from the lane stash (``lane_reduction``)."""
+    r, h = x.size()
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(r):
+        for tile_c in hl.tile(h):
+            xf = x[tile_r, tile_c].to(torch.float32)
+            inv = torch.rsqrt(torch.sum(xf * xf, dim=-1) / h + 1e-5)
+            normed = (xf * inv[:, None]).to(x.dtype)
+            out[tile_r, tile_c] = (w[tile_c].to(torch.float32) * normed).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def norm_add_norm(
+    x: torch.Tensor, res: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A decoder layer's norm, residual add and second norm over ``:`` rows:
+    the add written in x's dtype, then its own RMSNorm.  Two reductions over
+    each row, every element of it read by both, so a row wider than its
+    threads rolls into chunks read again per pass, or, under
+    ``metal_lane_walk``, walks in lanes held across both."""
+    r, h = x.size()
+    h_out = torch.empty_like(x)
+    n_out = torch.empty_like(x)
+    for tile_r in hl.tile(r):
+        xf = x[tile_r, :].to(torch.float32)
+        inv1 = torch.rsqrt(torch.sum(xf * xf, -1) / h + 1e-6)
+        n1 = (xf * inv1[:, None] * w1[None, :]).to(x.dtype)
+        hb = (res[tile_r, :].to(torch.float32) + n1.to(torch.float32)).to(x.dtype)
+        h_out[tile_r, :] = hb
+        hf = hb.to(torch.float32)
+        inv2 = torch.rsqrt(torch.sum(hf * hf, -1) / h + 1e-6)
+        n_out[tile_r, :] = (hf * inv2[:, None] * w2[None, :]).to(x.dtype)
+    return h_out, n_out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_and_positives(x: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+    """Each row's sum over a ':' dim, and the row's positive elements stored
+    under an if on each element of that dim: a fold of the row's lanes
+    can't copy the if per lane."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        row = x[tile_m, :]
+        out[tile_m] = row.float().sum(-1)
+        if row > 0:
+            kept[tile_m, :] = row
+    return out
+
+
+def norm_add_norm_reference(
+    x: torch.Tensor, res: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`norm_add_norm` in torch, rounding where it does."""
+    h = x.size(-1)
+    xf = x.float()
+    inv1 = torch.rsqrt((xf * xf).sum(-1, keepdim=True) / h + 1e-6)
+    hb = (res.float() + (xf * inv1 * w1).to(x.dtype).float()).to(x.dtype)
+    hf = hb.float()
+    inv2 = torch.rsqrt((hf * hf).sum(-1, keepdim=True) / h + 1e-6)
+    return hb, (hf * inv2 * w2).to(x.dtype)
+
+
+def no_mpp_lines() -> mock._patch[mock.MagicMock]:
+    """A patch under which MPP plans keep row values in the Scalar layout,
+    as for ops whose layout keeps none in registers (``metal/mpp_lines.py``):
+    for tests of the Scalar layout's paths, which lines take over where a
+    layout keeps them.  A context manager, or ``start()`` and ``stop()``."""
+    from .._compiler.metal import fragment_lines
+
+    return mock.patch.object(fragment_lines, "has_row_reductions", return_value=False)
+
+
 def mpp_only(
     kernel: helion.Kernel, args: tuple[object, ...], config: helion.Config | None
 ) -> helion.Config:
@@ -152,4 +665,79 @@ def scale_by_0dim(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] * s[()]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_scaled_sums(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """``(x * s[:, None]).sum(-1)`` over a tile of rows wider than its
+    threads: each row's scale, a lone load ahead of the K loop that reads
+    it, and the rows' loads of x in the loop, which issue together."""
+    m, k = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        sv = s[tile_m]
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = acc + (x[tile_m, tile_k] * sv[:, None]).sum(-1)
+        out[tile_m] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scaled_rint_matvec(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``s * sum_k rint(x[k] / s) * w[n, k]`` with ``s = max(|x|) / 128``: a
+    per-program prologue loop (the amax, which no output column reads) and
+    a loop doing math (``metal::rint``, ``c10::metal::max``) beside a lane
+    loop over each thread's output columns, when the column block holds
+    more columns than threads (lane-loop placement runs the prologue once,
+    outside the column lanes, and jams them into the main loop)."""
+    (k,) = x.size()
+    n = w.size(0)
+    bk = hl.register_block_size(1, k)
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        amax = hl.zeros([bk], dtype=torch.float32)
+        for tile_a in hl.tile(k, block_size=bk):
+            amax = torch.maximum(amax, torch.abs(x[tile_a]))
+        s = amax.amax(0) / 128.0
+        acc = hl.zeros([tile_n, bk], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=bk):
+            q = torch.round(x[tile_k] / s)
+            acc = acc + w[tile_n, tile_k] * q[None, :]
+        out[tile_n] = acc.sum(1) * s
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def slice_sum_beside_loop_sum(x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """``x.sum(-1) + z.sum(-1)``: a ':' slice's sum, whose lanes run in a
+    loop when the slice is wider than its threads, then a device loop's
+    accumulator, which the slice's reduction (a call the lane loop pins)
+    reads after it; the loop and its accumulator's start run in the slice's
+    lane loop together."""
+    m, n = x.shape
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    block_n = hl.register_block_size(n)
+    for tile_m in hl.tile(m):
+        row = z[tile_m, :].sum(-1)
+        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_n):
+            acc += x[tile_m, tile_n]
+        out[tile_m] = acc.sum(-1) + row
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_scaled_sum(part: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
+    """``part.sum(0) * sx[:, None]`` over a tile of rows and columns wider than
+    its threads: the row scale, read after the loop over the splits, stays
+    after that loop in the column lane loop."""
+    splits, m, n = part.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=part.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for s in range(splits):
+            acc = acc + part[s, tile_m, tile_n]
+        out[tile_m, tile_n] = acc * sx[tile_m][:, None]
     return out

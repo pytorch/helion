@@ -24,18 +24,48 @@ from ...._compiler.cute.grouped_row_union import (
 )
 from ...._compiler.cute.strategies import tcgen05_default_epilogue_tile_expr
 from ...._compiler.cute.strategies import tcgen05_explicit_d_store_tile_expr
+from ...._compiler.cute.strategies import tcgen05_explicit_epilogue_tile_expr
 from ...._compiler.cute.strategies import tcgen05_smem_layout_expr
 from ...._compiler.cute.strategies import tcgen05_smem_stage_expr
 from ...._compiler.cute.tcgen05_constants import (
     TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY,
 )
+from ..arg_signature import schema_layout_facts
+from ..arg_signature import schema_pointer_alignment
+from ..occupancy import get_max_active_clusters
 from ..plan_facts import tcgen05_grouped_dynamic_ab_tensormap_rank
 from ..plan_facts import tcgen05_grouped_scheduler_mode
+from ..plan_facts import tcgen05_has_worklist_tensormaps
 from ..plan_facts import tcgen05_plan_orientation
+from ..plan_facts import tcgen05_static_tensor_maps
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
+from .grouped_static import RESIDENT_GRID_PLAN_KEY
 from .grouped_static import grouped_static_active_clusters
 from .grouped_static import grouped_static_quotas
+
+
+def _refuse_layouts_off_their_tensor_maps(ctx: HostWrapperContext) -> None:
+    """Ask the plan's static TensorMaps of the key the wrapper is compiled for
+    (``Tcgen05StaticTensorMap.refuse_unless_described``).
+
+    A key that bakes a tensor's layout is asked it here, once for all the
+    launches it serves; the wrapper compiled for it is the same whatever
+    stride a dimension of one element has, so that stride is asked nothing.
+    A key that keeps the layout a runtime value serves every layout with one
+    wrapper: it is asked the base alone, and the launcher asks the live
+    tensors (``_build_cute_schema_and_args``).  An emission without a key
+    asks nothing.
+    """
+    if ctx.schema_key is None or tcgen05_has_worklist_tensormaps(
+        (ctx.plan, *ctx.kernel_plans)
+    ):
+        return
+    for tensor_map in tcgen05_static_tensor_maps(ctx.plan):
+        entry = ctx.schema_key[tensor_map.index]
+        tensor_map.refuse_unless_described(
+            schema_pointer_alignment(entry), schema_layout_facts(entry), baked=True
+        )
 
 
 def append_epilogue_tma_wrapper(
@@ -234,6 +264,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"layout=cute.make_layout(({rows}, {cols}), "
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride1)))"
         )
+    _refuse_layouts_off_their_tensor_maps(ctx)
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=d_idx,
@@ -268,6 +299,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     stage_count = ctx.plan_int("stage_count")
     input_dtype = str(plan["input_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
+    _refuse_layouts_off_their_tensor_maps(ctx)
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=c_idx,
@@ -282,12 +314,18 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         # that subtile in its own element type. Without this a bf16
         # residual of an FP32 output got a (128, 64) box beside the
         # kernel's (128, 32) stage and wrote past its ring (illegal
-        # address).
-        epi_tile_raw_expr=tcgen05_default_epilogue_tile_expr(
-            bm,
-            bn,
-            str(plan["epi_dtype"]),
-            c_layout="cutlass.utils.layout.LayoutEnum.ROW_MAJOR",
+        # address). A plan that took an explicit subtile names it
+        # (``epi_tile``): the default (128, 64) box beside a (128, 32) stage
+        # would overrun the ring the same way.
+        epi_tile_raw_expr=(
+            tcgen05_explicit_epilogue_tile_expr(*cast("list[int]", plan["epi_tile"]))
+            if "epi_tile" in plan
+            else tcgen05_default_epilogue_tile_expr(
+                bm,
+                bn,
+                str(plan["epi_dtype"]),
+                c_layout="cutlass.utils.layout.LayoutEnum.ROW_MAJOR",
+            )
         ),
     )
 
@@ -309,6 +347,23 @@ def emit_grouped_static_persistent(
         num_sm_multiplier=ctx.plan_int("num_sm_multiplier", 1),
         cluster_n=cluster_n,
     )
+    resident_grid = plan.get(RESIDENT_GRID_PLAN_KEY) is True
+    if resident_grid and ctx.device is not None and ctx.device.type == "cuda":
+        # The count above is SMs over the CTAs of a cluster.  The device holds
+        # fewer clusters of more than a pair at once (a cluster lives inside
+        # one GPC), and one CTA of these kernels an SM whatever the
+        # multiplier asks for: the surplus clusters would start only as the
+        # first ones retire, which a launch that waits for every CTA of its
+        # grid never lets them.  The count is the device's: it is asked
+        # without the stream of the launch, so a context that holds a part
+        # of the device's SMs is not seen (a stated limit of such launches,
+        # ``companion_device``, Alias guard).
+        max_active_clusters = min(
+            max_active_clusters,
+            get_max_active_clusters(
+                ctx.device, max(1, cluster_m) * cluster_n, reserved_sms=reserved_sms
+            ),
+        )
     quota_args = tuple(
         str(arg)
         for arg in cast("tuple[object, ...]", plan.get("static_group_quota_args", ()))
@@ -333,6 +388,12 @@ def emit_grouped_static_persistent(
             bn=ctx.plan_int("bn"),
             bk=ctx.plan_int("bk"),
             max_active_clusters=max_active_clusters,
+        )
+    if runtime_direct_clc and resident_grid:
+        raise exc.BackendUnsupported(
+            "cute",
+            "a CLC request grid launches a cluster per work item, which the "
+            "device does not hold at once",
         )
     if runtime_direct_clc:
         # The host table is exact: one real output record per z cluster, with
@@ -442,6 +503,45 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     b_k_major = bool(plan.get("b_k_major"))
     lhs_tma_order = ctx.plan_optional_order("lhs_tma_order")
     rhs_tma_order = ctx.plan_optional_order("rhs_tma_order")
+    # A grouped B whose rows are a permuted view of the stored rows: every
+    # mode of the row axis is a TensorMap dimension of its own, and a tile is
+    # one box over them (no copy of the operand in the paired order).
+    rhs_row_modes = ctx.plan_optional_row_modes("rhs_tma_row_modes")
+    lhs_row_modes = ctx.plan_optional_row_modes("lhs_tma_row_modes")
+
+    def row_modes_layout(
+        idx: int, modes: tuple[tuple[int, int], ...], form: str
+    ) -> str:
+        """The layout of the grouped ``[group, row, k]`` argument ``idx`` with
+        its rows as the modes of a view, in the form of its descriptor: the
+        rows of one group (``"rows"``, placed per group on the device), of
+        every group in one axis (``"groups"``: the groups are one more mode,
+        the slowest) or of one group beside a group axis (``"rank3"``)."""
+        extents = [str(extent) for extent, _ in modes]
+        strides = [f"{step} * arg{idx}_stride1" for _, step in modes]
+        if form == "groups":
+            extents.append(f"arg{idx}_shape0")
+            strides.append(f"arg{idx}_stride0")
+        rows = f"({', '.join(extents)},)"
+        row_strides = f"({', '.join(strides)},)"
+        if form == "rank3":
+            return (
+                f"({rows}, arg{idx}_shape2, arg{idx}_shape0), "
+                f"stride=({row_strides}, arg{idx}_stride2, arg{idx}_stride0)"
+            )
+        return f"({rows}, arg{idx}_shape2), stride=({row_strides}, arg{idx}_stride2)"
+
+    # A physical operand that is a rank-1 buffer of rows: its descriptor
+    # view is built from the plan's static geometry (dynamic TensorMaps
+    # place it per group on device).
+    lhs_tma_flat = ctx.plan_optional_flat_matrix("lhs_tma_flat")
+    rhs_tma_flat = ctx.plan_optional_flat_matrix("rhs_tma_flat")
+    if (lhs_tma_flat is not None and lhs_tma_order is not None) or (
+        rhs_tma_flat is not None and rhs_tma_order is not None
+    ):
+        raise exc.BackendUnsupported(
+            "cute", "a tcgen05 operand view is either permuted or a flat matrix"
+        )
     rhs_rank3_grouped_nt = bool(plan.get("rhs_rank3_grouped_nt"))
     lhs_rank3_grouped_nt = bool(plan.get("lhs_rank3_grouped_nt"))
     shared_rhs = bool(plan.get("shared_rhs"))
@@ -569,6 +669,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     else:
         assert len(kernel_args) == 4
         tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = kernel_args
+    _refuse_layouts_off_their_tensor_maps(ctx)
 
     # CtaGroup.TWO is selected when ``cluster_m == 2 and bm == 256`` —
     # the V=2 path. ``cluster_n`` extends the cluster along the N axis
@@ -606,6 +707,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or fixed_ab_tensormaps
             or swapped_nm
             or lhs_tma_order is not None
+            or lhs_tma_flat is not None
         )
         else f"arg{lhs_idx}"
     )
@@ -623,6 +725,18 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             lhs_tma_layout = (
                 f"(arg{lhs_idx}_shape1, arg{lhs_idx}_shape0), "
                 f"stride=(arg{lhs_idx}_stride1, arg{lhs_idx}_stride0)"
+            )
+        elif lhs_row_modes is not None:
+            # The weights' rows are the modes of a view in every descriptor
+            # form: immutable over all groups or rewritten per group.
+            lhs_tma_layout = row_modes_layout(
+                lhs_idx,
+                lhs_row_modes,
+                (
+                    ("rank3" if fixed_grouped_b_rank3 else "groups")
+                    if fixed_ab_tensormaps or full_allocation_a
+                    else ("rows" if dynamic_ab_tensormap_rank2 else "rank3")
+                ),
             )
         elif fixed_ab_tensormaps or full_allocation_a:
             if fixed_grouped_b_rank3:
@@ -713,7 +827,21 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"arg{rhs_idx}.iterator, "
                 "layout=cute.make_layout("
                 + (
-                    f"({rhs_physical_n}, arg{rhs_idx}_shape2), "
+                    # The weights' rows as the modes of a view, in the form
+                    # of their descriptor.
+                    row_modes_layout(
+                        rhs_idx,
+                        rhs_row_modes,
+                        (
+                            ("groups" if full_allocation_b else "rows")
+                            if dynamic_ab_tensormap_rank2
+                            and not full_allocation_b_rank3
+                            else "rank3"
+                        ),
+                    )
+                    + "))"
+                    if rhs_row_modes is not None
+                    else f"({rhs_physical_n}, arg{rhs_idx}_shape2), "
                     f"stride=(arg{rhs_idx}_stride1, arg{rhs_idx}_stride2)))"
                     if dynamic_ab_tensormap_rank2 and not full_allocation_b_rank3
                     else (
@@ -757,10 +885,18 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
     if rhs_tma_order is not None:
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
+    if lhs_tma_flat is not None:
+        ctx.append_flat_matrix_view(lhs_tma, lhs_idx, lhs_tma_flat)
+    if rhs_tma_flat is not None:
+        ctx.append_flat_matrix_view(rhs_tma, rhs_idx, rhs_tma_flat)
     lhs_tma_setup_lines = (
-        () if lhs_tma_order is not None or a_cp_async else lhs_tma_setup
+        ()
+        if lhs_tma_order is not None or lhs_tma_flat is not None or a_cp_async
+        else lhs_tma_setup
     )
-    rhs_tma_setup_lines = () if rhs_tma_order is not None else rhs_tma_setup
+    rhs_tma_setup_lines = (
+        () if rhs_tma_order is not None or rhs_tma_flat is not None else rhs_tma_setup
+    )
     ctx.body.extend(
         (
             (
@@ -844,6 +980,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             ),
         )
     )
+    if lhs_tma_flat is not None:
+        ctx.append_flat_matrix_coordinates(tma_tensor_a, lhs_tma_flat)
+    if rhs_tma_flat is not None:
+        ctx.append_flat_matrix_coordinates(tma_tensor_b, rhs_tma_flat)
     ctx.call_args.extend(kernel_args)
 
 

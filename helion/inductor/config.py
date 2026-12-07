@@ -33,7 +33,8 @@ def _default_backend() -> Literal["triton", "cute"]:
 
 # Lower matmuls natively (dot reductions) and emit them as Helion. A matmul that
 # HelionChoices declines when lowering (dynamic shapes, dims of size 1, the
-# strict and deterministic modes, cpp_wrapper) keeps its extern kernel. One whose
+# strict and deterministic modes, emulate_precision_casts, cpp_wrapper) keeps
+# its extern kernel. One whose
 # kernel Helion cannot emit, which only scheduling shows (a[i] @ b with an i of
 # unknown range, whose bounds check Helion kernels lack, or a CPU scalar in its
 # epilogue), fails the compile with Unsupported.

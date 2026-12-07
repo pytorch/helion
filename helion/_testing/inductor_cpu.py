@@ -5,6 +5,7 @@ GPU touched and no Helion kernel compiled or run."""
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -156,6 +157,39 @@ def fake_cuda() -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def restored_triton_libdevice() -> Iterator[None]:
+    """Undo, after the block, the process-wide libdevice choice that a
+    compile under emulate_precision_casts makes: stock Inductor's Triton
+    kernels and helion.inductor's Triton kernel modules
+    (helion.inductor.support.link_toolkit_libdevice()) point Triton's
+    knobs.nvidia.libdevice_path and TRITON_LIBDEVICE_PATH at the CUDA
+    toolkit's libdevice for the rest of the process, so later tests of the
+    worker, and the processes they start, would otherwise compile with it.
+    Only that variable: the rest of the environment keeps what the block set
+    (a cached setup such as _set_triton_ptxas_path() sets TRITON_PTXAS_PATH
+    once per process)."""
+    try:
+        from triton import knobs
+    except ImportError:
+        knobs = None
+
+    overridden = knobs is not None and "libdevice_path" in knobs.nvidia.__dict__
+    saved = knobs.nvidia.__dict__.get("libdevice_path") if knobs is not None else None
+    saved_env = os.environ.get("TRITON_LIBDEVICE_PATH")
+    try:
+        yield
+    finally:
+        if knobs is not None:
+            knobs.nvidia.__dict__.pop("libdevice_path", None)
+            if overridden:
+                knobs.nvidia.__dict__["libdevice_path"] = saved
+        if saved_env is None:
+            os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+        else:
+            os.environ["TRITON_LIBDEVICE_PATH"] = saved_env
+
+
 def cuda_tensor(
     *shape: int | torch.SymInt,
     dtype: torch.dtype = torch.float32,
@@ -181,11 +215,29 @@ def helion_sources(
     fn: Callable[..., Any],
     *args: torch.Tensor,
     backend: str = "cute",
+    autotune_effort: str = "none",
     **options: object,
 ) -> list[str]:
     """The Helion kernels helion.inductor writes for `fn` over the fake CUDA
-    tensors `args` (cuda_tensor()), at autotune effort none, with Inductor's
-    `options`."""
+    tensors `args` (cuda_tensor()), at `autotune_effort` (none by default),
+    with Inductor's `options`."""
+    return SOURCE_RE.findall(
+        helion_output_code(
+            fn, *args, backend=backend, autotune_effort=autotune_effort, **options
+        )
+    )
+
+
+def helion_output_code(
+    fn: Callable[..., Any],
+    *args: torch.Tensor,
+    backend: str = "cute",
+    autotune_effort: str = "none",
+    **options: object,
+) -> str:
+    """The output code (the kernels and the wrapper that calls them)
+    helion.inductor writes for `fn`, as helion_sources() compiles it, its
+    kernels at `autotune_effort` (rendered only: the kernels never run)."""
     from torch._inductor import config as inductor_config
     from torch._inductor.compile_fx import compile_fx
     from torch._inductor.graph import GraphLowering
@@ -200,10 +252,10 @@ def helion_sources(
         fresh_cache(),
         mock.patch.object(GraphLowering, "save_output_code", codes.append),
         inductor_config.patch({"cuda_backend": "helion", **options}),
-        helion.inductor.config.patch(backend=backend, autotune_effort="none"),
+        helion.inductor.config.patch(backend=backend, autotune_effort=autotune_effort),
         torch.no_grad(),
     ):
         with detect_fake_mode(args) or FAKE_MODE:
             gm = make_fx(fn)(*args)
         compile_fx(gm, list(args))
-    return SOURCE_RE.findall("\n".join(codes))
+    return "\n".join(codes)

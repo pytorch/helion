@@ -700,8 +700,10 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "lds_v2_f32",
         "lds_v4_b32",
         "lds_v4_f32",
+        "mma_s8",
         "mma_tf32",
         "movmatrix_trans",
+        "pack_s8x4",
         "round_bf16_f32",
         "shfl_down_add_f32",
         "shfl_up_add_f32",
@@ -711,12 +713,14 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "stg_f32",
         "stg_v2_f32",
         "stg_v4_b32",
+        "sts_b16",
         "sts_b32",
         "sts_f32",
         "sts_v2_b32",
         "sts_v2_f32",
         "sts_v4_b32",
         "sts_v4_f32",
+        "tf32_split",
         "unpack_f16x2",
     ),
     "_mma_dag_tcgen05_runtime": (
@@ -765,9 +769,18 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "tma_store_commit_group",
     ),
     "partial_sum_runtime": ("ldcg_f32", "ldcg_v4_f32"),
+    "sm120_bf16_kv_attention_runtime": ("stg_lo_b16",),
     # Rows generated kernels import from ``device.ptx`` itself
-    # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them).
-    "device.ptx": ("exact_div_fast_f32x2", "exp_f32x2_parts"),
+    # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them), and
+    # the rows the SM120 W4A8 host entry calls as ``ptx.<row>``
+    # (``sm120_block_scaled_entry``).
+    "device.ptx": (
+        "exact_div_fast_f32x2",
+        "exp_f32x2_parts",
+        "ldg_nc_b32",
+        "scale_e2m1x8_to_e4m3x8",
+        "splat_f16x2",
+    ),
     "device.half_extrema": (
         "max_nan_bf16x2",
         "max_nan_f16x2",
@@ -1048,6 +1061,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "f32",
         "Float32",
     ),
+    "ldg_nc_b32": (
+        "ld.global.nc.b32 $0, [$1];",
+        "=r,l",
+        False,
+        ("i64",),
+        "i32",
+        "Uint32",
+    ),
     "ldg_s32_pred": (
         "{ .reg .pred p; setp.ne.s32 p, $2, 0; mov.s32 $0, 0; @p ld.global.s32 $0, [$1]; }",
         "=r,l,r,~{memory}",
@@ -1208,6 +1229,30 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         _F32_QUAD,
         ("Float32", "Float32", "Float32", "Float32"),
     ),
+    "mma_s8": (
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"),
+        _I32_QUAD,
+        ("Int32", "Int32", "Int32", "Int32"),
+    ),
+    "pack_s8x4": (
+        "{ .reg .b32 t0, t1; prmt.b32 t0, $1, $2, 0x0040; prmt.b32 t1, $3, $4, 0x0040; prmt.b32 $0, t0, t1, 0x5410; }",
+        "=r,r,r,r,r",
+        False,
+        ("i32", "i32", "i32", "i32"),
+        "i32",
+        "Uint32",
+    ),
+    "tf32_split": (
+        "{ .reg .b32 h; .reg .f32 r; cvt.rna.tf32.f32 h, $2; sub.f32 r, $2, h; mov.b32 $0, h; mov.b32 $1, r; }",
+        "=r,=r,r",
+        False,
+        ("i32",),
+        _I32_PAIR,
+        ("Uint32", "Uint32"),
+    ),
     "max_nan_bf16x2": (
         "max.NaN.bf16x2 $0, $1, $2;",
         "=r,r,r",
@@ -1280,6 +1325,24 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "f32",
         "Float32",
     ),
+    "scale_e2m1x8_to_e4m3x8": (
+        (
+            "{.reg .b8 b0, b1, b2, b3; .reg .b32 h0, h1, h2, h3; .reg .b16 e0, e1, e2, e3;"
+            " mov.b32 {b0, b1, b2, b3}, $2;"
+            " cvt.rn.f16x2.e2m1x2 h0, b0; cvt.rn.f16x2.e2m1x2 h1, b1;"
+            " cvt.rn.f16x2.e2m1x2 h2, b2; cvt.rn.f16x2.e2m1x2 h3, b3;"
+            " mul.rn.f16x2 h0, h0, $3; mul.rn.f16x2 h1, h1, $3;"
+            " mul.rn.f16x2 h2, h2, $3; mul.rn.f16x2 h3, h3, $3;"
+            " cvt.rn.satfinite.e4m3x2.f16x2 e0, h0; cvt.rn.satfinite.e4m3x2.f16x2 e1, h1;"
+            " cvt.rn.satfinite.e4m3x2.f16x2 e2, h2; cvt.rn.satfinite.e4m3x2.f16x2 e3, h3;"
+            " mov.b32 $0, {e0, e1}; mov.b32 $1, {e2, e3};}"
+        ),
+        "=r,=r,r,r",
+        False,
+        ("i32", "i32"),
+        _I32_PAIR,
+        ("Uint32", "Uint32"),
+    ),
     "sel_eq_f32": (
         "{ .reg .pred p; setp.eq.s32 p, $1, $2; selp.f32 $0, $3, $4, p; }",
         "=f,r,r,f,f",
@@ -1344,8 +1407,24 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "f32",
         "Float32",
     ),
+    "splat_f16x2": (
+        "{.reg .b16 h; cvt.rn.f16.f32 h, $1; mov.b32 $0, {h, h};}",
+        "=r,f",
+        False,
+        ("f32",),
+        "i32",
+        "Uint32",
+    ),
     "stg_b32": (
         "st.global.b32 [$0], $1;",
+        "l,r,~{memory}",
+        True,
+        ("i64", "i32"),
+        None,
+        None,
+    ),
+    "stg_lo_b16": (
+        "{ .reg .b16 h; cvt.u16.u32 h, $1; st.global.b16 [$0], h; }",
         "l,r,~{memory}",
         True,
         ("i64", "i32"),
@@ -1499,6 +1578,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "sts_b16": (
+        "{ .reg .b16 h; cvt.u16.u32 h, $1; st.shared.b16 [$0], h; }",
+        "r,r,~{memory}",
+        True,
+        ("i32", "i32"),
+        None,
+        None,
+    ),
     "sts_f32": (
         "st.shared.f32 [$0], $1;",
         "r,f,~{memory}",
@@ -1618,6 +1705,46 @@ INLINE_ASM_FINGERPRINTS: dict[tuple[str, str], _Fingerprint] = {
         )
         for module_name, asm in _BF16_UNPACK_ASM.items()
     },
+    # The cluster-scope handoff of shared memory to a peer CTA's reader
+    # (``device.sync``): a release restricted to this CTA's shared memory and
+    # a relaxed cluster arrival; a relaxed cluster wait and an acquire
+    # restricted to shared::cluster accesses.  CTA-scoped forms do not order
+    # the stores for the peer; the unrestricted cluster-scope forms add a
+    # ``MEMBAR.ALL.GPU`` or a ``CCTL.IVALL``.
+    ("device.sync", "fence_release_shared_cluster"): (
+        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;",
+        "~{memory}",
+        True,
+        (),
+        None,
+        None,
+    ),
+    ("device.sync", "mbar_arrive_relaxed_cluster"): (
+        (
+            "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+            "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra];\n\t}"
+        ),
+        "r,r,~{memory}",
+        True,
+        ("smem_ptr", "i32"),
+        None,
+        None,
+    ),
+    ("device.sync", "mbar_wait_shared_cluster"): (
+        (
+            "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+            "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 "
+            "P1, [$0], $1, 10000000;"
+            "\n\t@!P1 bra LAB_WAIT;\n\t"
+            "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;"
+            "\n\t}"
+        ),
+        "r,r,~{memory}",
+        True,
+        ("smem_ptr", "i32"),
+        None,
+        None,
+    ),
 }
 # The MLIR operand type behind each operand spec; the pointer specs stand for a
 # ``cute.Pointer`` whose ``toint`` is that address.
@@ -1719,6 +1846,48 @@ def test_inline_asm_helpers_trace_to_their_pinned_ops(
             [result_type] if result_type is not None else []
         )
         assert _return_kind(returned) == return_kind
+
+
+def test_mbar_arrive_relaxed_cluster_count_operand() -> None:
+    """``mbar_arrive_relaxed_cluster`` omits the count operand for its default
+    count of 1 and emits the 3-operand ``_, [ra], $2`` form for larger counts
+    (such as a warp's 32-lane direct-stage arrival)."""
+    helper = importlib.import_module(
+        f"{CUTE_PACKAGE}.device.sync"
+    ).mbar_arrive_relaxed_cluster
+    expected_with_count = (
+        "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+        "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra], $2;\n\t}"
+    )
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        with ir.InsertionPoint(module.body):
+            block = func.FuncOp("probe", ([], [])).add_entry_block()
+        with ir.InsertionPoint(block):
+            helper(_operand("smem_ptr"), _operand("i32"), 1)
+            helper(_operand("smem_ptr"), _operand("i32"), 32)
+            func.ReturnOp([])
+        asm_ops = [
+            op for op in block.operations if op.operation.name == "llvm.inline_asm"
+        ]
+        assert len(asm_ops) == 2
+        default_op, counted_op = asm_ops
+        assert (
+            ir.StringAttr(default_op.operation.attributes["asm_string"]).value
+            == INLINE_ASM_FINGERPRINTS["device.sync", "mbar_arrive_relaxed_cluster"][0]
+        )
+        assert tuple(str(v.type) for v in default_op.operands) == ("i32", "i32")
+        assert (
+            ir.StringAttr(counted_op.operation.attributes["asm_string"]).value
+            == expected_with_count
+        )
+        assert (
+            ir.StringAttr(counted_op.operation.attributes["constraints"]).value
+            == "r,r,r,~{memory}"
+        )
+        assert "has_side_effects" in counted_op.operation.attributes
+        assert tuple(str(v.type) for v in counted_op.operands) == ("i32", "i32", "i32")
+        assert list(counted_op.results) == []
 
 
 def test_every_flash_config_field_is_read() -> None:

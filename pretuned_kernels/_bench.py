@@ -90,6 +90,19 @@ def capture_cuda_graph(
     return graph, output
 
 
+def captured_replay(call: Callable[[], object]) -> Callable[[], None]:
+    """``call`` captured in a CUDA graph (``capture_cuda_graph``), as a closure that replays the graph, for
+    ``run_sweep(pre_captured_cudagraph=True)``.  A graph keeps raw device addresses, not references: the closure
+    holds ``call``, and with it the tensors it reads, and the captured output, so that none of their memory is
+    reused (by the timer's L2-clearing buffer, for one) while the replays are timed."""
+    graph, output = capture_cuda_graph(call)
+
+    def replay(retained: tuple[object, ...] = (call, output)) -> None:
+        graph.replay()
+
+    return replay
+
+
 def balanced_order(sample: int, count: int) -> tuple[int, ...]:
     """The order of ``count`` implementations in timing round ``sample``: every
     rotation, then the rotations reversed, so no implementation always sees the

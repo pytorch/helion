@@ -5,13 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from test.test_cute_block_scaled_mma import _native_config
-from test.test_cute_block_scaled_mma import _wrapper_plan
-
 import helion
 from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
 from helion._testing import DEVICE
 from helion._testing import import_example
+from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
+from helion._testing.cute_nvfp4 import native_config as _native_config
 
 _examples_nvfp4_gemm = import_example("nvfp4_gemm")
 _nvfp4_w4a4_matmul_kernel = _examples_nvfp4_gemm._nvfp4_w4a4_matmul_kernel

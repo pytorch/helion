@@ -25,6 +25,8 @@ such a value in generated source).
 
 from __future__ import annotations
 
+import re
+
 import torch
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.fx import Node
@@ -54,6 +56,42 @@ CUTLASS_POINTER_DTYPE_NAME: dict[torch.dtype, str] = {
     **CUTLASS_DTYPE_NAME,
     torch.bool: "cutlass.Uint8",
 }
+
+# The unsigned element types of the table above.  The DSL types a read
+# through a pointer to one, from global or from shared memory, as the signed
+# integer of its width.
+CUTLASS_UNSIGNED_DTYPE_NAMES = ("cutlass.Uint8", "cutlass.Uint32")
+
+
+def _spelled_kind(name: str) -> tuple[str, int]:
+    """The kind and the width in bits of a scalar type as generated code
+    spells it."""
+    match = re.fullmatch(r"cutlass\.(Boolean|Int|Uint|B?Float)(\d*)\w*", name)
+    assert match is not None, name
+    kind = {"Boolean": "bool", "Int": "int", "Uint": "uint"}.get(match[1], "float")
+    return kind, int(match[2] or 1)
+
+
+def _own_kind(dtype: torch.dtype) -> tuple[str, int]:
+    """The kind and the width in bits of a torch dtype."""
+    if dtype is torch.bool:
+        return "bool", 1
+    if dtype.is_floating_point:
+        return "float", 8 * dtype.itemsize
+    return ("int" if dtype.is_signed else "uint"), 8 * dtype.itemsize
+
+
+# The dtypes of the table above that generated code spells as another type
+# than their own, by its sign, its width or its kind: ``uint64`` is the
+# signed integer of its width, and the packed ``float4_e2m1fn_x2`` its raw
+# byte.  What generated code computes from a value of one, it computes in
+# the spelled type: the difference of two ``uint64`` values is negative
+# where PyTorch has wrapped it.
+CUTLASS_RESPELLED_DTYPES = frozenset(
+    dtype
+    for dtype, name in CUTLASS_DTYPE_NAME.items()
+    if _own_kind(dtype) != _spelled_kind(name)
+)
 
 # The integer and boolean scalar types as generated code spells them: every
 # type above that is not a float, and the unsigned 16- and 64-bit carriers no

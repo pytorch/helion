@@ -1,0 +1,35 @@
+"""Numerics of register-MMA DAG pairs over tiles whose columns are not
+contiguous (``MmaDagEmitterBase.pair_hi_address``)."""
+
+from __future__ import annotations
+
+import torch
+
+import helion
+from helion._testing import DEVICE
+from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfNotCUDA
+from helion._testing.cute_mma_dag_views import SUM_OF_VIEWS_CONFIG
+from helion._testing.cute_mma_dag_views import sum_of_views_mm
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
+def test_a_derived_operand_over_transposed_views_matches_torch() -> None:
+    # B = x.t() + y.t(): with each pair's second element read from the next
+    # K row instead of the next column, the product was off by up to 7.9.
+    m, n, k = 64, 256, 96
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=DEVICE)
+    y = torch.randn(m, k, dtype=torch.bfloat16, device=DEVICE)
+    w = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16)
+    out = torch.empty(m, n, dtype=torch.bfloat16, device=DEVICE)
+    args = (x.t(), y.t(), w, out.t())
+    bound = sum_of_views_mm.bind(args)
+    with bound.env:
+        config = bound.config_spec.normalized_config(
+            helion.Config(**SUM_OF_VIEWS_CONFIG)
+        )
+    assert "_helion_mma_dag" in bound.to_code(config)
+    bound.compile_config(config)(*args)
+    expected = (x.float() + y.float()).to(torch.bfloat16).float() @ w.float().t()
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)

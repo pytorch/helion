@@ -24,6 +24,7 @@ from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from ..grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
@@ -71,12 +72,14 @@ from ..tcgen05_constants import TCGEN05_GROUPED_EXTERNAL_DIRECT_STRIDES_CONFIG_K
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
@@ -90,6 +93,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -155,15 +159,49 @@ class Tcgen05GroupedWorklistSmemFacts(NamedTuple):
     group_count: int
     device_split_sizes: bool
     output_dtype_bytes: int = 2
+    # What the worklist's store keeps in shared memory
+    # (``TCGEN05_GROUPED_OUTPUT_STAGINGS``).
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING
 
 
 TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH = (
     "is outside the grouped N,M worklist envelope (a 256x128 tile with a "
     "resolvable MMA profile, tcgen05_cluster_n=1, tcgen05_acc_stages=2, "
-    "tcgen05_c_stages=2 and 4 <= tcgen05_ab_stages <= 7)"
+    "tcgen05_c_stages=2 and at least 4 tcgen05_ab_stages)"
 )
 TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH = (
     "exceeds the grouped N,M worklist per-CTA SMEM footprint"
+)
+TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes beside a statement of the kernel's own in "
+    "its root loop (a store, an atomic, a print or an impure instruction "
+    "that is not the worklist's store)"
+)
+TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes in a kernel without static shapes (a "
+    "graph may keep a stride of the destination symbolic, which the bind "
+    "cannot see, and the worklist's store needs contiguous columns and "
+    "rows a multiple of 16 bytes apart)"
+)
+TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes in a kernel that keeps the configs it "
+    "had: one of its tensors is not proven to lie within the reach of its "
+    "row indices (its last element may start further from its first than "
+    "the index type counts: a tensor known to lie that far, or a size or "
+    "stride that the bind holds as a symbol), or the bind is not held: its "
+    "host code is written in more than the constructs that a bind's key "
+    "holds, or its row indices are 64-bit ones, under which no key holds "
+    "the caller"
+)
+TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes over a table of records whose store has "
+    "the mask of its loads (the worklist stores a record's tiles whole, "
+    "zero into the rows between the rows it loads and its extent, which "
+    "the source does not store)"
 )
 TCGEN05_GROUPED_DYNAMIC_AB4_STAGE = 4
 TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES = ((4, 2), (8, 4))
@@ -342,6 +380,7 @@ CUTE_TCGEN05_TUNABLE_KEYS: tuple[str, ...] = (
     TCGEN05_EPI_SUBTILE_N_CONFIG_KEY,
     TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY,
     TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY,
+    TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY,
     TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY,
     TCGEN05_C_STORE_MODE_CONFIG_KEY,
     TCGEN05_NUM_EPI_WARPS_CONFIG_KEY,
@@ -396,6 +435,7 @@ CUTE_TCGEN05_GROUPED_CONFIG_KEYS: frozenset[str] = frozenset(
         TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY,
         GROUPED_PANEL_ALTERNATE_KEY,
         GROUPED_PANEL_RATIO_KEY,
+        GROUPED_MIXED_ROWS_KEY,
     }
 )
 
@@ -426,6 +466,21 @@ def parse_tcgen05_grouped_static_problem_signature(
 
 CUTE_TCGEN05_STRATEGY_CONFIG_KEYS: frozenset[str] = frozenset(
     TCGEN05_STRATEGY_CONFIG_KEYS
+)
+# The option names of the tcgen05 pipeline: the ``tcgen05_`` keys of the key
+# tables the backend's search surface registers.  A kernel's own tunable may
+# be named ``tcgen05_...`` as well (``hl.register_tunable`` refuses the
+# registered keys and their singulars) and is none of them.
+CUTE_TCGEN05_OPTION_KEYS: frozenset[str] = frozenset(
+    key
+    for key in (
+        *CUTE_TCGEN05_TUNABLE_KEYS,
+        *CUTE_TCGEN05_GROUPED_CONFIG_KEYS,
+        *CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS,
+        *CUTE_TCGEN05_STRATEGY_CONFIG_KEYS,
+        *CUTE_TCGEN05_DIAGNOSTIC_CONFIG_KEYS,
+    )
+    if key.startswith("tcgen05_")
 )
 # Ownership key: proved schedules may lift only this CuTe-owned pid veto.
 _TWO_CTA_PERSISTENT_PID_VETO = (

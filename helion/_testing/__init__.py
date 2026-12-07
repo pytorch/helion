@@ -68,6 +68,7 @@ import typing
 from ..runtime.config import Config
 from ..runtime.ref_mode import is_ref_mode_enabled
 from ..runtime.settings import RefMode
+from ..runtime.settings import _get_ref_mode
 
 if TYPE_CHECKING:
     import types
@@ -326,22 +327,34 @@ def get_nvidia_gpu_model() -> str:
     return ""
 
 
+def in_ref_eager_mode() -> bool:
+    """Whether ``HELION_INTERPRET`` selects ref eager mode.
+
+    Asked of the reader that gives ``Settings.ref_mode`` its default, so that
+    the tests and the kernels they run agree on the mode: ``1``, ``true``,
+    ``yes`` and ``on`` select it, in any letter case. What that reader
+    refuses is refused here too: a value that is no boolean (``ValueError``)
+    and ``TRITON_INTERPRET=1`` beside a value that selects ref eager mode
+    (``IncompatibleInterpretModes``)."""
+    return _get_ref_mode() is RefMode.EAGER
+
+
 def skipIfRefEager(reason: str) -> Callable[[Callable], Callable]:
-    """Skip test if running in ref eager mode (HELION_INTERPRET=1)."""
-    return unittest.skipIf(os.environ.get("HELION_INTERPRET") == "1", reason)
+    """Skip test if running in ref eager mode (:func:`in_ref_eager_mode`)."""
+    return unittest.skipIf(in_ref_eager_mode(), reason)
 
 
 def skipIfRefEagerMark(reason: str) -> pytest.MarkDecorator:
-    """Return a pytest mark that skips in ref eager mode (HELION_INTERPRET=1).
+    """Return a pytest mark that skips in ref eager mode (:func:`in_ref_eager_mode`).
 
     For a module's ``pytestmark``, which takes pytest marks rather than the
     unittest decorator :func:`skipIfRefEager` returns."""
-    return pytest.mark.skipif(os.environ.get("HELION_INTERPRET") == "1", reason=reason)
+    return pytest.mark.skipif(in_ref_eager_mode(), reason=reason)
 
 
 def skipIfNormalMode(reason: str) -> Callable[[Callable], Callable]:
-    """Skip test if running in normal mode (i.e. if HELION_INTERPRET=1 is not set)."""
-    return unittest.skipIf(os.environ.get("HELION_INTERPRET") != "1", reason)
+    """Skip test if running in normal mode (not :func:`in_ref_eager_mode`)."""
+    return unittest.skipIf(not in_ref_eager_mode(), reason)
 
 
 def skipIfRocm(reason: str) -> Callable[[Callable], Callable]:
@@ -1318,7 +1331,7 @@ class RefEagerTestBase:
         super().setUp()  # type: ignore[misc]
 
         # Check if HELION_INTERPRET is already set
-        self._in_ref_eager_mode = os.environ.get("HELION_INTERPRET") == "1"
+        self._in_ref_eager_mode = in_ref_eager_mode()
 
         # If not in ref eager mode, skip the setup
         if not self._in_ref_eager_mode:
@@ -2335,7 +2348,7 @@ class RefEagerTestDisabled:
 
     def setUp(self) -> None:
         """Skip test if ref eager mode is enabled."""
-        if os.environ.get("HELION_INTERPRET") == "1":
+        if in_ref_eager_mode():
             self.skipTest("Test class disabled in ref eager mode")  # type: ignore[attr-defined]
         super().setUp()  # type: ignore[misc]
 

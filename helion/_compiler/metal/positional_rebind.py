@@ -32,6 +32,7 @@ from ..compile_environment import CompileEnvironment
 from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import size1_reduction_positions
+from ..rebound_dims import matmul_product_sizes
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -115,12 +116,17 @@ def _check_node(node: Node, why: str) -> None:
         assert isinstance(result, torch.Tensor)
         for operand in node.all_input_nodes:
             _check_operand("a where operand", node, operand, result.shape, why)
-    elif node.target is dot:
+    elif node.target is dot or node.target in (
+        torch.ops.aten.addmm.default,
+        torch.ops.aten.baddbmm.default,
+    ):
+        # The accumulator meets the product, whose dims are its operands'
+        # (hl.dot's result takes the accumulator's own sizes).
         assert isinstance(result, torch.Tensor)
-        _check_operand("a matmul accumulator", node, node.args[2], result.shape, why)
-    elif node.target in (torch.ops.aten.addmm.default, torch.ops.aten.baddbmm.default):
-        assert isinstance(result, torch.Tensor)
-        _check_operand("a matmul accumulator", node, node.args[0], result.shape, why)
+        acc = node.args[2] if node.target is dot else node.args[0]
+        _check_operand(
+            "a matmul accumulator", node, acc, matmul_product_sizes(node), why
+        )
     elif node.target is _tracing_ops._phi:
         # A loop's or branch's result has the fake value its body assigns, so
         # this compares the layout a carry leaves with the one it enters with

@@ -200,10 +200,16 @@ def block_size_index_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> 
         out[y // 512, head, y % 512, x % 64] = acc.to(torch.bfloat16)
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    index_dtype=torch.int32,
+)
 def wrapped_constant_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     """``y % (2**32 + 512)``: torch narrows the constant to the int32 index
-    dtype, so the kernel computes ``y % 512``."""
+    dtype, so the kernel computes ``y % 512``. The kernel names that dtype:
+    with 64-bit indices the constant is not narrowed."""
     m, k = a.shape
     n = b.shape[1]
     for tile_y, tile_x in hl.tile([m, n]):
@@ -215,11 +221,17 @@ def wrapped_constant_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> 
         out[y % 4294967808, x] = acc.to(torch.bfloat16)
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    index_dtype=torch.int32,
+)
 def overflowing_head_split_mm(
     a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
 ) -> None:
-    """``y * 2**24`` wraps in the kernel's int32 index arithmetic."""
+    """``y * 2**24`` wraps in the kernel's int32 index arithmetic, which the
+    kernel names: with 64-bit indices the product does not wrap."""
     m, k = a.shape
     n = b.shape[1]
     for tile_y, tile_x in hl.tile([m, n]):

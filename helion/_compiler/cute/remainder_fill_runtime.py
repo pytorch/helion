@@ -13,6 +13,12 @@ Every DSL value the loops use is formed before them: a Python scalar
 captured inside a staged ``while`` body becomes a staged ``Int32`` and a
 ``range_constexpr`` bound cannot be formed there, so the coordinate
 decomposition is written out per rank under ``const_expr`` branches.
+
+The arithmetic is 64-bit whatever the kernel's index type: the region's
+first element, an element's offset and a thread's index among all threads
+of the grid are sizes of the tensor and of the launch, which need not fit
+32 bits where the kernel's own indices do (an output of 2**31 elements, a
+grid whose threads number as many).
 """
 
 from __future__ import annotations
@@ -32,18 +38,18 @@ def _cute_remainder_fill(
 ) -> None:
     rank: int = len(tensor.shape)  # pyrefly: ignore[bad-argument-type]
     extents = [
-        cutlass.Int32(remainder) if i == dim else cutlass.Int32(tensor.shape[i])  # pyrefly: ignore[bad-index]
+        cutlass.Int64(remainder) if i == dim else cutlass.Int64(tensor.shape[i])  # pyrefly: ignore[bad-index]
         for i in range(rank)
     ]
     strides = [
-        cutlass.Int32(tensor.stride[i])  # pyrefly: ignore[bad-index, missing-attribute]
+        cutlass.Int64(tensor.stride[i])  # pyrefly: ignore[bad-index, missing-attribute]
         for i in range(rank)
     ]
     base = (
-        cutlass.Int32(tensor.shape[dim])  # pyrefly: ignore[bad-index]
-        - cutlass.Int32(remainder)
+        cutlass.Int64(tensor.shape[dim])  # pyrefly: ignore[bad-index]
+        - cutlass.Int64(remainder)
     ) * strides[dim]
-    count = cutlass.Int32(1)
+    count = cutlass.Int64(1)
     for extent in extents:
         count = count * extent
     if cutlass.const_expr(is_float):
@@ -54,18 +60,18 @@ def _cute_remainder_fill(
     bx, by, bz = cute.arch.block_idx()
     bdx, bdy, bdz = cute.arch.block_dim()
     gdx, gdy, gdz = cute.arch.grid_dim()
-    threads = cutlass.Int32(bdx) * cutlass.Int32(bdy) * cutlass.Int32(bdz)
+    threads = cutlass.Int64(bdx) * cutlass.Int64(bdy) * cutlass.Int64(bdz)
     thread = (
-        cutlass.Int32(tx)
-        + cutlass.Int32(ty) * cutlass.Int32(bdx)
-        + cutlass.Int32(tz) * cutlass.Int32(bdx) * cutlass.Int32(bdy)
+        cutlass.Int64(tx)
+        + cutlass.Int64(ty) * cutlass.Int64(bdx)
+        + cutlass.Int64(tz) * cutlass.Int64(bdx) * cutlass.Int64(bdy)
     )
     block = (
-        cutlass.Int32(bx)
-        + cutlass.Int32(by) * cutlass.Int32(gdx)
-        + cutlass.Int32(bz) * cutlass.Int32(gdx) * cutlass.Int32(gdy)
+        cutlass.Int64(bx)
+        + cutlass.Int64(by) * cutlass.Int64(gdx)
+        + cutlass.Int64(bz) * cutlass.Int64(gdx) * cutlass.Int64(gdy)
     )
-    total = threads * cutlass.Int32(gdx) * cutlass.Int32(gdy) * cutlass.Int32(gdz)
+    total = threads * cutlass.Int64(gdx) * cutlass.Int64(gdy) * cutlass.Int64(gdz)
     index = block * threads + thread
     if cutlass.const_expr(rank == 1):
         while index < count:

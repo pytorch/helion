@@ -33,6 +33,9 @@ from .compile_options import CONFIG_COMPILE_OPTION_KEYS
 from .compile_options import compile_options_keyword
 from .compile_options import config_compile_options
 from .cute_mma import analyze_cute_mma_node
+from .dense_aligned_n import TILE_N_KEY
+from .dense_aligned_n import carrier_n
+from .dense_gemm import prove_dense_gemm_facts
 from .host_zero_fill_launches import zero_fill_kernel_launch
 from .materialized_fission_codegen import _empty_graph
 from .materialized_fission_codegen import _module_source
@@ -47,6 +50,8 @@ from .split_k_workspace import torch_dtype_name
 from .split_k_workspace import workspace_schedule
 from .state import cute_env_state
 from .tcgen05_config import facts
+from .tcgen05_prologue import PROLOGUE_RUNTIME_MODULE
+from .tcgen05_schedule_facts import analyze_native_gemm
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -183,16 +188,38 @@ def _producer_source(
             facts.register_pipeline_smem_facts(
                 child.config_spec._cute_tcgen05_config, pipeline_facts
             )
+            # An aligned width (``cute_split_k_tile_n``) runs the aligned-N
+            # family behind its power-of-two carrier, as ``tcgen05_tile_n``
+            # runs a plain GEMM's: the producer's 256x192 pair renders
+            #     tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 192), ...)
+            #     gB_tma = cute.local_tile(tma_tensor_b, (192, 64, 1), (n_tile, None, partition))
+            # The family's plan reads the dense facts of one partition's GEMM:
+            # the proof below, whose ``leading_batch`` skips the batched-GEMM
+            # facts that would take the partitions for a batch of matrices
+            # (the child is compiled, not bound, so no default registration
+            # runs ``prove_dense_gemm_facts`` on it).
+            width = schedule.bn if schedule.bn & (schedule.bn - 1) else 0
+            if width:
+                dense = prove_dense_gemm_facts(
+                    analyze_native_gemm(child, host.device_ir), leading_batch=True
+                )
+                if dense is None:
+                    raise exc.BackendUnsupported(
+                        "cute", "native partition producer aligned-N proof declined"
+                    )
+                child.config_spec._cute_tcgen05_config.dense_gemm_facts = dense
             producer_config = Config(
-                block_sizes=[schedule.bm, schedule.bn, schedule.bk],
+                block_sizes=[schedule.bm, carrier_n(schedule.bn), schedule.bk],
                 tcgen05_cta_group="two",
                 tcgen05_cluster_m=2,
-                tcgen05_cluster_n=1,
+                tcgen05_cluster_n=schedule.cluster_n,
                 tcgen05_ab_stages=schedule.stages,
                 tcgen05_acc_stages=2,
                 tcgen05_c_stages=2,
                 pid_type="persistent_blocked",
             )
+            if width:
+                producer_config.config[TILE_N_KEY] = width
             for key in CONFIG_COMPILE_OPTION_KEYS:
                 if key in owner_config:
                     producer_config.config[key] = owner_config[key]
@@ -208,7 +235,14 @@ def _producer_source(
                 * -(-proof.m // schedule.bm)
                 * -(-proof.n // schedule.bn)
             )
-            if units > max(1, (child.config_spec.num_sm or 0) // 2):
+            if (
+                units > max(1, (child.config_spec.num_sm or 0) // 2)
+                and schedule.cluster_n == 1
+            ):
+                # (a 2x2 cluster's two pairs run one partition's N tile pair
+                # of one M tile, which the decode's cluster coordinate
+                # names; the remap would hand them different M tiles under
+                # one multicast A stage)
                 _order_partition_units_output_major(module, schedule, proof)
             if schedule.atomic_epilogue:
                 plans = _rewrite_producer_for_atomic_epilogue(
@@ -354,7 +388,8 @@ def _reducer_source(
 ) -> str:
     """The reducer launch: a thread owns one 4-wide output vector, issues the
     loads of its partitions before the first addition and stores their sum in
-    the output's dtype. For a 768 x 768 bf16 output of two partitions (147456
+    the output's dtype (rounded to the proof's ``rounding_dtype`` first where
+    the source rounds before an fp32 store). For a 768 x 768 bf16 output of two partitions (147456
     vectors, 576 CTAs of 256 threads):
 
         cute.arch.griddepcontrol_launch_dependents()
@@ -391,6 +426,13 @@ def _reducer_source(
     ragged = vectors % REDUCER_THREADS != 0
     bits = proof.output_dtype.itemsize * 8
     output_type = cutlass_dtype_name(proof.output_dtype)
+    # (an fp32 output of a 16-bit rounded sum: ``.to(cutlass.BFloat16)``
+    # before the store's ``.to(cutlass.Float32)``, as the source rounds)
+    rounding = (
+        f".to({cutlass_dtype_name(proof.rounding_dtype)})"
+        if proof.rounding_dtype is not None
+        else ""
+    )
     # 16-bit partials (``cute_split_k_partials="output"``) load four at a time
     # into ``raw_<q>`` and widen to the fp32 ``loaded_<q>`` the sum reads.
     sixteen = schedule.partial_dtype != torch.float32
@@ -476,7 +518,7 @@ def _reducer_source(
     lines.extend(
         (
             f"{indent}converted = cute.make_rmem_tensor((4,), {output_type})",
-            f"{indent}converted.store(({total}).to({output_type}))",
+            f"{indent}converted.store(({total}){rounding}.to({output_type}))",
             f"{indent}store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), {output_type}, num_bits_per_copy={bits * 4})",
             f"{indent}cute.copy(store_atom, converted, cute.make_tensor(out.iterator + output_begin, cute.make_layout((4,), stride=(1,))))",
         )
@@ -546,7 +588,17 @@ def _rewrite_producer_for_atomic_epilogue(
             "cute", "split-K atomic epilogue expects one producer kernel"
         )
     kernel, wrapper = kernels[0], wrappers[0]
-    geometry = _emitted_epilogue_geometry(kernel, proof, schedule)
+    prologue = next(
+        (
+            alias.asname
+            for statement in module.body
+            if isinstance(statement, ast.Import)
+            for alias in statement.names
+            if alias.name == PROLOGUE_RUNTIME_MODULE
+        ),
+        None,
+    )
+    geometry = _emitted_epilogue_geometry(kernel, proof, schedule, prologue)
     store_params = ("tcgen05_tma_store_atom", "tcgen05_tma_store_tensor")
     names = [argument.arg for argument in kernel.args.args]
     if (
@@ -743,6 +795,7 @@ def _emitted_epilogue_geometry(
     kernel: ast.FunctionDef,
     proof: SplitKWorkspaceProof,
     schedule: SplitKWorkspaceSchedule,
+    prologue: str | None,
 ) -> AtomicEpilogueGeometry:
     """The staged-subtile geometry of the generated producer, read off its
     ``tcgen05_store_epi_tile = compute_epilogue_tile_shape(...)`` statement
@@ -782,7 +835,7 @@ def _emitted_epilogue_geometry(
     cta_m, cta_n = (cast("ast.Constant", element).value for element in shape.elts)
     source_c = keywords.get("elem_ty_c")
     geometry = atomic_epilogue_geometry(
-        rows=_emitted_cta_rows(kernel, schedule),
+        rows=_emitted_cta_rows(kernel, schedule, prologue),
         cta_m=cast("int", cta_m),
         cta_n=cast("int", cta_n),
         use_2cta_instrs=bool(call.args[1].value),
@@ -808,7 +861,7 @@ _TWO_CTA_GROUP = "cute.nvgpu.tcgen05.CtaGroup.TWO"
 
 
 def _emitted_cta_rows(
-    kernel: ast.FunctionDef, schedule: SplitKWorkspaceSchedule
+    kernel: ast.FunctionDef, schedule: SplitKWorkspaceSchedule, prologue: str | None
 ) -> int:
     """The output rows one CTA of the generated producer owns, read off its
     ``tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (M, N), ...)``:
@@ -853,8 +906,8 @@ def _emitted_cta_rows(
         if isinstance(statement, ast.Assign)
         and assigned_name(statement) == "mma_slice_tidx"
     ]
-    if selector != [
-        "_helion_tc_pro.mod_nonneg(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()), 2)"
+    if prologue is None or selector != [
+        f"{prologue}.mod_nonneg(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()), 2)"
     ]:
         raise exc.BackendUnsupported(
             "cute", "split-K atomic epilogue expects the cluster rank MMA slice"
@@ -1256,12 +1309,22 @@ def generate_split_k_workspace(
         # modules stay as they were)
         **({"k_offset": True} if schedule.k_offset else {}),
         "tile": (schedule.bm, schedule.bn, schedule.bk),
+        # (recorded where the producer pairs its N tiles, so 2x1 modules
+        # stay as they were)
+        **({"cluster_n": schedule.cluster_n} if schedule.cluster_n != 1 else {}),
         "ab_stages": schedule.stages,
         "partial_dtype": None
         if schedule.atomic_epilogue
         else torch_dtype_name(schedule.partial_dtype),
         "output_dtype": str(proof.output_dtype),
         "bias_partition": 0 if proof.bias is not None else None,
+        # (recorded where the sum is rounded, so other modules stay as they
+        # were)
+        **(
+            {"rounding_dtype": str(proof.rounding_dtype)}
+            if proof.rounding_dtype is not None
+            else {}
+        ),
         "epilogue": "atomic" if schedule.atomic_epilogue else "reducer",
     }
     result = ast.Module(

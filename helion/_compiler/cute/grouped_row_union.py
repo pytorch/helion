@@ -440,6 +440,9 @@ class GroupedRowUnionPlan:
     prefix: str
     resident_ctas: int = 1
     schedule: RowUnionSchedule | None = None
+    # The output is not proved fresh and the launch guards it
+    # (``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
+    guarded_output: bool = False
 
     @property
     def paired_protocol(self) -> PairedRowUnionProtocol | None:

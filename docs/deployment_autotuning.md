@@ -173,8 +173,27 @@ flash pipeline family), the best shortlisted config of up to two families
 the ranking would drop, each within 1.25x of the best reading, joins the
 shortlist and the survivors of the screen, so the steady windows, which
 run at the sustained power-capped clock, see every body in contention and
-not only the one the search's boost-clock windows preferred. On the CuTe
-backend the code a kernel runs without autotuning, when a compiler seed was
+not only the one the search's boost-clock windows preferred. The
+shortlist holds the search's best configs and the configs the search
+pinned, whatever it read for them. The pattern searches (the default
+search among them) pin the compiler's seeds, the user's seed configs and
+the autotuning reference config; a differential-evolution search pins
+them only when it starts from the best available configs
+(`from_best_available`).
+On the CuTe backend, whose heuristics plant 50 to 170 seeds for a
+tensor-core kernel, a compiler seed read beyond 1.25x of the search's
+best reading loses its pinned place, except the best four compiler
+seeds, the seed that stands for the kernel's default (next) and a seed
+that still holds a CUDA-event reading: where the search moved to the
+trace or to graph replays and did not read a seed again, that
+reading holds the launch's time on the host and is not compared with
+readings that leave it out, so the seed is read in the screen, or in the
+rounds where the shortlist is too short for a screen (where a budget sheds
+the screen, in the rounds only if their ranking takes it). The rounds of
+such a short shortlist take every shortlisted config that still holds a
+CUDA-event reading, a seed or not.
+On the CuTe backend the code a kernel runs without autotuning, when a
+compiler seed was
 promoted to its default config, runs the rounds as well whatever its screen
 reading, under the default's config or, where a search does not time
 repeats of generated code (see below), under whichever config with that
@@ -1083,6 +1102,8 @@ heuristic**.  At runtime, the heuristic picks a tuned config for the
 caller's shape in microseconds — no autotuner involved.  The pretuned
 kernels under [`pretuned_kernels/`](https://github.com/pytorch/helion/tree/main/pretuned_kernels)
 ship pretuned heuristic files that demonstrate this end-to-end.
+To publish a kernel together with its heuristic files on the Hugging Face
+Kernel Hub, see {doc}`hf_kernels`.
 
 ### When to use AOT
 

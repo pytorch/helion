@@ -59,12 +59,14 @@ if TYPE_CHECKING:
     from torch.fx.node import Node
 
     from ..device_function import DeviceFunction
+    from ..device_ir import DeviceIR
     from ..device_ir import ForLoopGraphInfo
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from .cute_epilogue import Tcgen05UnaryEpilogueChain
     from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_epilogue import _LeafBindings
+    from .cute_mma import _CuteMmaNode
 
 WARP_MMA_FAMILY_KEY = "cute_matmul_family"
 MATMUL_FAMILY_TCGEN05 = "tcgen05"
@@ -221,11 +223,12 @@ def warp_mma_admission_reason(
 
     The structural facts here are the ones the search plan knows before the
     kernel body is analyzed; the body match (``detect_warp_mma_gemm``) is the
-    second, complete gate.  Fissioned kernels are admitted when their GEMM
-    region is one plain matmul (the caller passes ``warp_mma_plain_kernel`` =
-    exactly one matmul candidate, regardless of how many fission regions the
-    kernel has): the family lowers that region's root tile loop and leaves the
-    other regions to their own launches.
+    second, complete gate.  The caller passes ``warp_mma_plain_kernel``:
+    exactly one matmul candidate, and a device body the detector's
+    structural gates accept (``warp_mma_body_reason``).  Fissioned kernels
+    are admitted when the region of the GEMM is one plain matmul, whatever
+    the other regions hold: the family lowers that region's root tile loop
+    and leaves the other regions to their own launches.
     """
     kind = warp_mma_dtype_kind(dtype)
     if kind is None:
@@ -315,6 +318,10 @@ class WarpMmaGroupedMatch:
     offsets_fake: torch.Tensor
     # Element stride of the offsets vector.
     offsets_stride: int
+    # The output is not proved fresh, and the launch asks whether it overlaps
+    # a tensor that the kernel reads
+    # (``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
+    sink_guarded_at_launch: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -436,8 +443,8 @@ def detect_warp_mma_gemm(
     traded for another lowering).
     """
     from ..host_function import HostFunction
+    from .cute_mma import _BATCH_OFF_ITS_BEGIN_REFUSAL
     from .cute_mma import _tcgen05_tma_matrix_major
-    from .cute_mma import analyze_cute_mma_node
 
     env = CompileEnvironment.current()
     device_ir = HostFunction.current().device_ir
@@ -450,19 +457,7 @@ def detect_warp_mma_gemm(
     k_block_id = env.canonical_block_id(block_ids[0])
 
     graphs = fn.codegen.codegen_graphs
-    candidates = []
-    for graph_info in graphs:
-        if getattr(graph_info, "block_ids", None) != block_ids:
-            continue
-        for node in graph_info.graph.nodes:
-            candidate = analyze_cute_mma_node(
-                node, graphs=graphs, allow_integer_casts=True
-            )
-            if (
-                candidate is not None
-                and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
-            ):
-                candidates.append((node, candidate))
+    candidates = _k_loop_candidates(env, graphs, block_ids)
     if not candidates and len(root) == 3:
         # ``for g in hl.grid(G): for tile_m, tile_n in hl.tile([M_g, N]):``
         # flattens to one (group, m, n) root grid whose matmul reads the
@@ -560,6 +555,13 @@ def detect_warp_mma_gemm(
         k_block_ids=block_ids,
         store_nodes={store.store_node for store in stores},
     )
+    if (
+        candidate.output_store_analysis is not None
+        and candidate.output_store_analysis.batch_off_its_begin
+    ):
+        # The family walks the batch of the operands and of the output by
+        # its own tile: ``a[batch.end]`` would be the tile's own batch.
+        raise exc.BackendUnsupported("cute", _BATCH_OFF_ITS_BEGIN_REFUSAL)
     fn.cute_state.root_plans.warp_mma_gemm_plan = CuteWarpMmaGemmMatch(
         mma_node=mma_node,
         lhs_fake=lhs_fake,
@@ -612,6 +614,7 @@ def detect_warp_mma_grouped_gemm(
     from .cute_mma import _GroupedMmaAxes
     from .cute_mma import _tcgen05_tma_matrix_major
     from .cute_mma import analyze_tcgen05_matmul_store_chains
+    from .cute_mma import grouped_read_sink_refusal
 
     env = CompileEnvironment.current()
     cg = fn.codegen
@@ -717,6 +720,13 @@ def detect_warp_mma_grouped_gemm(
     offsets_stride = _static_int(env, offsets.stride(0))
     if offsets_stride is None:
         raise _decline("the group offsets must have a static stride")
+    # The row union reschedules the contraction, which is sound only while
+    # the output is none of the kernel's reads. A kernel whose reach is not
+    # proven is matched without the proof of that, and its proof holds what
+    # is known against its output (``_analyze_rank3_rhs_grouped_mma``): the
+    # config is refused here, behind every decline above.
+    if proof.sink_can_be_read:
+        raise grouped_read_sink_refusal(env)
     fn.cute_state.root_plans.warp_mma_gemm_plan = CuteWarpMmaGemmMatch(
         mma_node=mma_node,
         lhs_fake=lhs_fake,
@@ -742,7 +752,10 @@ def detect_warp_mma_grouped_gemm(
             ),
         ),
         grouped=WarpMmaGroupedMatch(
-            groups=groups, offsets_fake=offsets, offsets_stride=offsets_stride
+            groups=groups,
+            offsets_fake=offsets,
+            offsets_stride=offsets_stride,
+            sink_guarded_at_launch=proof.sink_guarded_at_launch,
         ),
     )
     return True
@@ -940,6 +953,96 @@ def warp_mma_store_matches(
     return tuple(stores)
 
 
+def _k_loop_candidates(
+    env: CompileEnvironment, graphs: Sequence[GraphInfo], block_ids: list[int]
+) -> list[tuple[Node, _CuteMmaNode]]:
+    """The dense matmuls over the K block of the loops over ``block_ids``."""
+    from .cute_mma import analyze_cute_mma_node
+
+    k_block_id = env.canonical_block_id(block_ids[0])
+    candidates = []
+    for graph_info in graphs:
+        if getattr(graph_info, "block_ids", None) != block_ids:
+            continue
+        for node in graph_info.graph.nodes:
+            candidate = analyze_cute_mma_node(
+                node, graphs=graphs, allow_integer_casts=True
+            )
+            if (
+                candidate is not None
+                and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
+            ):
+                candidates.append((node, candidate))
+    return candidates
+
+
+def warp_mma_body_reason(
+    device_ir: DeviceIR, mma_node: Node, *, separate_launches: bool
+) -> str | None:
+    """Why the family declines the dense device body around ``mma_node``
+    under every config (None: it may lower it), from the graphs of the bind:
+    the gates of ``detect_warp_mma_gemm`` and ``_require_complete_root`` that
+    read no config. The detector reads the codegen graphs, the sides of a
+    branch a config folds away included, so a second product or loop over
+    the K block, a K loop the root does not call, a branch in that root, or
+    a second root tile grid declines every config of the family.
+    ``separate_launches``: each root is its own launch (a fission plan,
+    dependent phases, or ordered barrier phases under ``pid_type="flat"``),
+    and the detector reads the region of the K loop alone. A root of three
+    tile axes without a dense product is the grouped row union, which the
+    detector sends to ``detect_warp_mma_grouped_gemm``: the dense body is
+    declined here, and the grouped admission
+    (``register_grouped_row_union_warp_mma``) decides the family."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import RootGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from .cute_mma import _is_tracing_for_loop_node
+
+    env = CompileEnvironment.current()
+    loop = next(
+        (info for info in device_ir.graphs if info.graph is mma_node.graph), None
+    )
+    if not isinstance(loop, ForLoopGraphInfo) or len(loop.block_ids) != 1:
+        return "the K reduction must be one device loop"
+    block_ids = list(loop.block_ids)
+    graphs: list[GraphInfo] = list(device_ir.graphs)
+    if separate_launches:
+        # The graphs a root that calls the K loop reaches.
+        reached: set[int] = set()
+        pending = [
+            info.graph_id
+            for info in graphs
+            if isinstance(info, RootGraphInfo)
+            and any(
+                _is_tracing_for_loop_node(node) and node.args[0] == loop.graph_id
+                for node in info.graph.nodes
+            )
+        ]
+        while pending:
+            graph_id = pending.pop()
+            if graph_id not in reached:
+                reached.add(graph_id)
+                for node in device_ir.graphs[graph_id].graph.nodes:
+                    pending.extend(control_flow_child_graph_ids(node))
+        graphs = [info for info in graphs if info.graph_id in reached]
+    elif len(device_ir.grid_block_ids) != 1:
+        return "the kernel must have one root tile grid"
+    try:
+        candidates = _k_loop_candidates(env, graphs, block_ids)
+        if len(candidates) != 1:
+            raise _decline("the K loop must hold exactly one dense matmul")
+        node, candidate = candidates[0]
+        stores = warp_mma_store_matches(graphs, node, candidate.operands, env=env)
+        _require_complete_root(
+            graphs,
+            k_block_ids=block_ids,
+            store_nodes={store.store_node for store in stores},
+        )
+    except exc.BackendUnsupported as error:
+        return str(error)
+    return None
+
+
 def _require_complete_root(
     graphs: Sequence[object], *, k_block_ids: list[int], store_nodes: set[Node]
 ) -> None:
@@ -1018,6 +1121,8 @@ def emit_warp_mma_gemm_module_statements(cg: GenerateAST) -> None:
 
 def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     """Replace the device body by the register-MMA GEMM of the recorded match."""
+    from .cute_mma import grouped_sink_alias_plan
+    from .cute_mma import grouped_sink_compiled_strides
     from .memory_ops import cute_tensor_base_is_aligned
 
     df = cg.device_function
@@ -1038,12 +1143,18 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     # element by element, which torch's element alignment always allows.
     out_pairs: list[bool] = []
     aux_pairs: list[list[bool]] = []
+    # The arguments that the body moves as pairs, each with the bytes of its
+    # pair: the bind proved their bases, and the wrapper holds a launch's
+    # pointers to the same boundary (``emit_warp_mma_gemm``).
+    pair_bytes: dict[str, int] = {}
     for store in match.stores:
         out_arg = df.tensor_arg(store.fake)
         out_args.append(out_arg.name)
         out_pairs.append(
             cute_tensor_base_is_aligned(env, store.fake, 2 * store.fake.dtype.itemsize)
         )
+        if out_pairs[-1]:
+            pair_bytes[out_arg.name] = 2 * store.fake.dtype.itemsize
         names: list[str] = []
         pairs: list[bool] = []
         for aux in store.aux:
@@ -1052,6 +1163,9 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
             pairs.append(
                 cute_tensor_base_is_aligned(env, aux.fake, 2 * aux.fake.dtype.itemsize)
             )
+            # (a column vector moves element by element whatever its base)
+            if pairs[-1] and aux.kind != "colvec":
+                pair_bytes[aux_arg.name] = 2 * aux.fake.dtype.itemsize
         aux_args.append(names)
         aux_pairs.append(pairs)
     df.placeholder_args.update((a_arg.name, b_arg.name, *out_args))
@@ -1079,8 +1193,61 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
         "rhs_name": b_arg.name,
         "out_name": out_args[0],
     }
+    # The body takes every tensor from its pointer by the strides of the
+    # match and walks the tiles of the bind's extents, all literals of its
+    # text, whatever tensor a launch brings: a transposed contiguous operand
+    # of the same sizes would be read in the bind's order, and an operand
+    # of fewer rows past its end. The plan names each tensor with those
+    # strides and the sizes that the trace holds as constants
+    # (``stride_names`` resolves to ``stride_idx``; None for a size that is
+    # none), and the launcher holds a launch to them
+    # (``launcher._validate_held_layouts``). It names the tensors that the
+    # body stores into and does not load as well (``held_stored``): the
+    # body stores the bind's extents alone, so such an output of a launch
+    # may have more of a dimension than the bind's had (rows to spare),
+    # and not less. A tensor that the body also loads is held to the
+    # bind's sizes: of A stored in place the source computes every row of
+    # the tensor it is handed (its loops take their extents from it), and
+    # the body the bind's rows alone. The rule is by the name, so an input
+    # of the epilogue that is stored in place is held to the bind's sizes
+    # too, though the source stores the operands' rows alone into one with
+    # rows to spare (a conservative refusal).
+    held: dict[str, tuple[torch.Tensor, tuple[int, ...]]] = {
+        a_arg.name: (match.lhs_fake, match.lhs_strides),
+        b_arg.name: (match.rhs_fake, match.rhs_strides),
+    }
+    for store, out_name, names in zip(match.stores, out_args, aux_args, strict=True):
+        held[out_name] = (store.fake, store.strides)
+        held.update(
+            (name, (aux.fake, aux.strides))
+            for name, aux in zip(names, store.aux, strict=True)
+        )
+    plan["stride_names"] = list(held)
+    plan["held_strides"] = [list(strides) for _, strides in held.values()]
+    plan["held_sizes"] = [
+        [_static_int(env, size) for size in fake.shape] for fake, _ in held.values()
+    ]
+    loaded = {a_arg.name, b_arg.name, *(name for names in aux_args for name in names)}
+    plan["held_stored"] = [name in out_args and name not in loaded for name in held]
+    if pair_bytes:
+        # ``pair_names`` resolves to ``pair_idx`` the same way; the names
+        # stay for the wrapper's refusal.
+        plan["pair_names"] = list(pair_bytes)
+        plan["pair_bytes"] = list(pair_bytes.values())
     if offsets_name is not None:
         plan["offsets_name"] = offsets_name
+    if match.grouped is not None and not match.grouped.sink_guarded_at_launch:
+        # The body loads one entry more than it has groups, each at a
+        # multiple of the stride that the bind's offsets had: both numbers
+        # are literals of its text, whatever tensor a launch brings. Into
+        # an output that is proved fresh no guard holds a launch's offsets
+        # to them, so the plan names the offsets (``layout_name`` resolves
+        # to ``layout_idx``), their sizes and their stride, and the
+        # launcher holds a launch to them
+        # (``launcher._validate_held_layouts``).
+        plan["layout_name"] = offsets_name
+        plan["layout_sizes"] = [match.grouped.groups + 1]
+        plan["layout_strides"] = [match.grouped.offsets_stride]
     first_aux = aux_args[0] if aux_args else []
     if first_aux:
         plan["epi_aux_count"] = len(first_aux)
@@ -1098,6 +1265,22 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     if pdl:
         plan["use_pdl"] = True
     cute_codegen_state(cg).wrapper_plans.append(plan)
+    if match.grouped is not None and match.grouped.sink_guarded_at_launch:
+        cute_codegen_state(cg).wrapper_plans.append(
+            grouped_sink_alias_plan(cg, df, match.stores[0].fake)
+        )
+        # The body takes every tensor from its pointer by the strides of the
+        # match: the guard measures the launch's tensors by them.
+        compiled = [
+            (match.lhs_fake, match.lhs_strides),
+            (match.rhs_fake, match.rhs_strides),
+            (match.grouped.offsets_fake, (match.grouped.offsets_stride,)),
+        ]
+        for store in match.stores:
+            compiled.append((store.fake, store.strides))
+            compiled.extend((aux.fake, aux.strides) for aux in store.aux)
+        for fake, strides in compiled:
+            grouped_sink_compiled_strides(cg, df, fake, strides)
     df.body = emit_warp_mma_gemm_body(
         df,
         match,

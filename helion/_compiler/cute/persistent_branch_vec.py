@@ -26,6 +26,7 @@ import torch
 
 from ..ast_extension import clone_ast
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import binding_names
 from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_read
@@ -132,11 +133,9 @@ def _binding_write_roots(node: ast.AST) -> set[str]:
             target = target.value
         return target.id if isinstance(target, ast.Name) else None
 
-    result: set[str] = set()
+    result = binding_names(node)
     for child in ast.walk(node):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
-            result.add(child.id)
-        elif isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(
+        if isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(
             child.ctx, (ast.Store, ast.Del)
         ):
             if (name := root_name(child)) is not None:
@@ -237,6 +236,7 @@ def _definition_snapshots(
     *,
     required_names: set[str] | None = None,
     admit: Callable[[str, ast.expr], bool] | None = None,
+    written_aliases: Callable[[set[str]], set[str]] | None = None,
 ) -> list[dict[str, ast.expr]] | None:
     """Return the definitions dominating each top-level statement.
 
@@ -275,6 +275,8 @@ def _definition_snapshots(
             definition = definitions.get(name)
             if definition is not None:
                 invalidated.update(definition_reads[name])
+        if written_aliases is not None:
+            invalidated = written_aliases(invalidated)
         while invalidated:
             newly_invalidated: set[str] = set()
             for name in tuple(definitions):
@@ -282,7 +284,11 @@ def _definition_snapshots(
                     definitions.pop(name)
                     definition_reads.pop(name)
                     newly_invalidated.add(name)
-            invalidated = newly_invalidated
+            invalidated = (
+                written_aliases(newly_invalidated)
+                if written_aliases is not None
+                else newly_invalidated
+            )
         for name, value in exact_definitions.items():
             if required_names is not None and name not in required_names:
                 continue
@@ -602,11 +608,15 @@ def _memory_definition_snapshots(
     statements: list[ast.stmt],
     *,
     admit: Callable[[str, ast.expr], bool] | None = None,
+    written_aliases: Callable[[set[str]], set[str]] | None = None,
 ) -> list[dict[str, ast.expr]] | None:
     """Freeze only the definitions needed by scalar addresses and their guards
     (``admit``: ``_definition_snapshots``'s)."""
     return _definition_snapshots(
-        statements, required_names=_memory_definition_names(statements), admit=admit
+        statements,
+        required_names=_memory_definition_names(statements),
+        admit=admit,
+        written_aliases=written_aliases,
     )
 
 
@@ -2677,7 +2687,8 @@ def vectorize_branch_local_persistent_fragments(
     ``chunked_lanes`` names the lane loops of chunked persistent rows (lane
     variable -> V), which take one packet per V-wide chunk.  The packets of
     a guarded load in a lane loop of ``predicated_lanes`` (an unrolled
-    masked row's, lane variable -> the lane's index) load predicated, zeros
+    masked row's or a vector row's, lane variable -> the lane's index) load
+    predicated, zeros
     where the guard fails, instead of reading the tensor's first packet
     there, and their guards test a comparison that is one value for the
     chunk at its first lane (``_uniform_guard``)."""

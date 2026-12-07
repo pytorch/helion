@@ -43,6 +43,7 @@ from helion._compiler.cute.autotune.heuristics.cute import (
     grouped_row_union_paired_clc_carrier,
 )
 from helion._compiler.cute.tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
+from helion._compiler.cute.tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from helion._testing import cpu_render_target
 from helion._testing import import_example
@@ -139,6 +140,7 @@ def _bind_with_legacy_projection(
         dtype_bytes: int,
         capacity_bytes: int,
         output_dtype_bytes: int | None = None,
+        output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
     ) -> list[helion.Config]:
         result = _tcgen05_grouped_output_ring_seeds(
             seeds,
@@ -146,6 +148,7 @@ def _bind_with_legacy_projection(
             dtype_bytes=dtype_bytes,
             capacity_bytes=capacity_bytes,
             output_dtype_bytes=output_dtype_bytes,
+            output_staging=output_staging,
         )
         ring_calls.append(copy.deepcopy(result))
         return result

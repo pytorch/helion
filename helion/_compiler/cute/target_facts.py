@@ -227,6 +227,35 @@ def static_smem_budget() -> int:
     return _STATIC_SMEM_BUDGET_BYTES
 
 
+# The 4-CTA clusters a device co-schedules, one CTA per SM, by capability and
+# SM count. A cluster lives inside one GPC, and floorsweeping leaves the GPCs
+# uneven TPC counts, so a device holds fewer than a quarter of its SMs; the
+# launcher asks the driver (``helion.runtime.cute.occupancy``), the planners
+# read this model: B200 33 clusters of its 148 SMs, GB300 36 of 152.
+FOUR_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 0), 148): 33,
+    ((10, 3), 152): 36,
+}
+
+
+def resident_four_cta_clusters(
+    capability: tuple[int, int] | None, num_sm: int, reserved_sms: int = 0
+) -> int:
+    """The 4-CTA clusters a persistent grid holds at once on the device of
+    ``capability`` whose ``num_sm`` SMs are left after ``reserved_sms``
+    (``FOUR_CTA_CLUSTERS``; where the device is not modelled, B200's ratio
+    of 33 clusters to 148 SMs, which no known device undercuts), at most a
+    quarter of the SMs left: the cap ``get_max_active_clusters(device, 4,
+    reserved_sms=...)`` gives the launch, without a driver query. A device
+    whose floorsweeping holds fewer runs the surplus clusters as a later
+    wave: slower, never wrong."""
+    total = num_sm + reserved_sms
+    modelled = total * 33 // 148
+    if capability is not None:
+        modelled = FOUR_CTA_CLUSTERS.get((capability, total), modelled)
+    return min(modelled, num_sm // 4)
+
+
 # The CPU test models.  ``B200`` is what ``test/_cute_binding.py`` /
 # ``test/cute_population_contracts.py`` pin: capability (10, 0), 148 SMs, the
 # 227 KiB opt-in SMEM as the tcgen05 capacity (the budget derives from it in
@@ -243,5 +272,14 @@ GB300 = TargetFacts(
     num_sm=152,
     smem_capacity_bytes=232448,
     hardware_name="NVIDIA GB300",
+    is_hip=False,
+)
+# The SM120 model of the SM120 plans' CPU tests (``helion._testing.cute_sm120``): an RTX 5090, capability (12, 0),
+# 170 SMs and 99 KiB of opt-in SMEM per CTA.
+RTX5090 = TargetFacts(
+    capability=(12, 0),
+    num_sm=170,
+    smem_capacity_bytes=SM12X_MAX_SMEM_PER_BLOCK,
+    hardware_name="NVIDIA GeForce RTX 5090",
     is_hip=False,
 )

@@ -112,7 +112,7 @@ PidTypeLiteral = Literal[
     "persistent_blocked",
     "persistent_interleaved",
 ]
-CrossLoopPipelineLiteral = Literal["barrier", "static", "dynamic"]
+CrossLoopPipelineLiteral = Literal["barrier", "static", "dynamic", "companion"]
 EvictionPolicyLiteral = Literal["", "first", "last"]
 LoadCacheModifierLiteral = Literal["", ".cg"]
 StoreCacheModifierLiteral = Literal["", ".cs", ".wt"]
@@ -128,7 +128,7 @@ CuteAffineScanScheduleLiteral = Literal[
 ]
 CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
 CutePdlReleaseLiteral = Literal[
-    "auto", "entry", "none", "exit", "last_wave", "loader_tail"
+    "auto", "entry", "none", "exit", "last_wave", "loader_tail", "launch"
 ]
 NumSmMultiplierLiteral = int
 MaxnregLiteral = int | None
@@ -190,6 +190,8 @@ class Config(Mapping[str, object]):
         cute_guarded_lanes: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
+        cute_early_sweep_loads: bool | None = None,
+        cute_cached_gathers: bool | None = None,
         cute_store_packet_tiers: bool | None = None,
         cute_defer_tile_reduce: bool | None = None,
         cute_accumulate_stores: bool | None = None,
@@ -198,6 +200,11 @@ class Config(Mapping[str, object]):
         cute_wide_packet_hints: bool | None = None,
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
+        cute_pointer_packets: bool | None = None,
+        cute_asm_packets: bool | None = None,
+        cute_scan_warp_totals: bool | None = None,
+        cute_mixed_tile_order: bool | None = None,
+        cute_masked_packets: bool | None = None,
         cute_pdl: bool | None = None,
         cute_pdl_capture_overlap: bool | None = None,
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
@@ -536,7 +543,40 @@ class Config(Mapping[str, object]):
                 ``hl.load`` under an ``extra_mask`` whose last subscript is
                 a scaled or gathered coordinate (not a tile or a tile
                 shifted by a constant, nor a row offset plus a tile's index
-                into a tensor that vector lanes load in packets), and
+                into a tensor that vector lanes load in packets), and on
+                kernels with a reduction and no matmul that load one tensor
+                at subscripts a constant apart (the taps of a window,
+                such as a 2 x 2 average pool's ahead of a BatchNorm's
+                statistics), or, where ``cute_early_sweep_loads`` is
+                offered, that load any tensor through a gathered or computed
+                coordinate or under an ``extra_mask`` (the element loads the
+                early sweep issues beside the reductions' own are masked
+                where the row pads), and elsewhere rejected (an explicit
+                False is dropped).
+            cute_early_sweep_loads: In a reduction that sweeps its rows
+                several times, load an operand that only a later sweep reads
+                (the residual a BatchNorm adds to its normalized rows) in the
+                first sweep, beside the loads the reductions read, and keep
+                it in registers until the later sweep, instead of loading it
+                after the reductions.  The same elements are read, so every
+                value is unchanged; a load the register cache cannot take
+                (``cute_reduction_reloads`` ``"gmem"``, a store in between
+                that may write the element) stays in the later sweep.  Off
+                by default; offered to the autotuner on kernels with a
+                reduction and no matmul that load a tensor no reduction reads,
+                indexed by the reduction dimension and every dimension of the
+                grid (not a tensor every tile along a grid dimension shares),
+                and elsewhere rejected (an explicit False is dropped).
+            cute_cached_gathers: In a reduction that sweeps its rows
+                several times and caches its first sweep's loads in
+                registers (``cute_reduction_reloads``), also cache a gather
+                through a loaded index (an embedding row, a relative-position
+                bias) for the later sweeps that gather through the same index,
+                instead of gathering again in each sweep.  The same elements
+                are read, so every value is unchanged; the gathered values
+                stay live across the sweeps, which can cost occupancy.  Off by
+                default; offered to the autotuner on kernels with a reduction
+                and no matmul that load through a value they load, and
                 elsewhere rejected (an explicit False is dropped).
             cute_store_packet_tiers: Store a vector lane loop's elements in
                 narrower packets where a row fails the full packet's
@@ -690,6 +730,199 @@ class Config(Mapping[str, object]):
                 always have. The autotuner neither searches nor sets it: the
                 hinted 2-byte load costs instructions of its own and has
                 measured slower than the plain one.
+            cute_pointer_packets: Move the elements of a stack tensor
+                (``hl.stacktensor_like``: rows at addresses the kernel reads
+                on the device) in packets where a vector lane loop walks them
+                (``cute_vector_widths``), as the lanes of an ordinary tensor
+                already move: loads and stores of up to 16 bytes instead of
+                one per element. Nothing is known about such an address when
+                the kernel is compiled, so what an ordinary tensor has proofs
+                for is checked at run time, for the lanes of one thread at a
+                time: the address is a multiple of the packet's bytes, and
+                the bytes a store writes are apart from the bytes of every
+                other access of the loop that no proof separates from it.
+                Two accesses that each move those lanes as one aligned
+                packet of the same size are the same bytes or apart, so the
+                second check is skipped for a packet that is loaded before
+                it is stored and for two packets stored one after the
+                other: there the packets do what the elements do. (A packet
+                loaded after a store of the loop keeps the check.) Lanes
+                that fail a check are moved one element at a time, as
+                before; under ``cute_store_packet_tiers`` a store that is
+                not aligned to its packet takes narrower packets first.
+                Values and their order are unchanged. Off by default: the
+                lanes of a stack tensor then load and store single elements,
+                as they always have. The autotuner sets it on every config
+                it tries that gives vector lanes to a kernel with an access
+                of a stack tensor whose elements those lanes pack (16- and
+                32-bit floats and 32-bit integers), a kernel with a matrix
+                multiply apart; where the lane loop of such a config takes
+                no packets (another access of the loop keeps it scalar) the
+                option changes nothing. A load of unsigned 32-bit integers
+                keeps its element loads: the backend reads one as the signed
+                integer of its width. It acts in a
+                kernel with static shapes whose index type is ``torch.int32``
+                (``index_dtype``, declared or chosen for the arguments) only:
+                under ``static_shapes=False`` or another index type, 64-bit or
+                narrower (which the backend widens to 32 bits), the autotuner
+                does not set it, and the lanes of a stack tensor
+                keep their element loads and stores under every config.
+            cute_asm_packets: Keep the packets of a vector lane loop
+                (``cute_vector_widths``) whose arithmetic has inline assembly
+                (``hl.inline_asm_elementwise``) that is declared pure and is
+                scalar arithmetic on registers alone: no memory operand, no
+                branch, no special register. Such a call computes one lane's
+                value from that lane's values, as any other arithmetic does,
+                and stays as written, once per lane; the loads and stores
+                around it move in the packets a loop without the call takes.
+                Values and their order are unchanged. The loops it concerns
+                are all but those the plain packet staging takes first, and
+                those with ``hl.rand``, which another pass owns. That
+                staging runs only in a kernel of pointwise facts and takes
+                only a loop of 4, 8 or 16 lanes with ordinary loads, one
+                store apart from them and no packed call (``pack``); what it
+                takes, it takes around unpacked assembly with or without the
+                option. Off by default: in every other loop (rows of a stack
+                tensor, a packed call, two lanes, a kernel without pointwise
+                facts, among those the staging declines) such a call keeps
+                the loads and stores to single elements, as it always has.
+                A loop that takes its packets through this option keeps the
+                masks of its loads and stores as the run-time values they
+                are: where a loop without assembly drops a select whose mask
+                is known to hold, this one keeps it, since assembly cannot
+                take the constant such a mask would become. The
+                autotuner sets it on every config it tries that gives vector
+                lanes to a kernel with such assembly and no matmul; for a
+                kernel with a matmul it leaves the option out, and a config
+                keeps the value it names. A kernel without such assembly
+                (and without a matmul) renders the same code with or without
+                it, and a config that turns it on there is the config that
+                does not; so is, in a kernel with such assembly, a config
+                that turns it on without vector lanes. A binding whose code
+                an AOT bundle without versions may hold keeps the single
+                elements under the option: the bundle runs the code for
+                inputs at any address, and the packets need an aligned one.
+            cute_scan_warp_totals: How a scan over more than one warp of
+                threads (``torch.cumsum`` / ``hl.associative_scan`` along a
+                tile axis) carries between its warps. Each warp scans its own
+                elements with shuffles and publishes its total; a thread then
+                needs the combination of the totals of the warps before its
+                own. On, each warp scans the totals once with shuffles (one
+                read and ``log2(warps)`` merges per thread). Off, every
+                thread folds them itself, one shared-memory read and merge
+                per warp of the scan: work that grows with the square of the
+                warps. Every merge keeps its operands in scan order, so an
+                associative combine gives the same result either way
+                (integers exactly); a floating-point scan may round
+                differently between the two, because the warp scan groups
+                the totals as a tree instead of left to right. A config that
+                does not name the option therefore takes the warp scan for a
+                scan that computes in integers, where the choice changes no
+                bit, and the fold for a scan with a floating-point value
+                (a stream of it, or a value its combine function computes
+                on the way), which keeps the rounding of a config written
+                before the option existed. The default config and every
+                config the autotuner tries name the warp scan, whatever the
+                elements, for a kernel with a scan and no matrix multiply,
+                unless ``autotune_config_overrides`` name the option, which
+                then holds the value they give; the configs of a kernel with
+                a matrix multiply do not name it.
+                Nothing is exchanged, and the option changes nothing, where
+                a scan stays inside one warp or is not lowered to the warps
+                at all (a boolean stream over several warps is scanned
+                serially). The warp scan is for a kernel with static shapes:
+                under ``static_shapes=False`` every scan folds its warp
+                totals: the autotuner does not name the option for such a
+                kernel, and a value given for it, an override included,
+                changes nothing. A scan whose combine graph passes a
+                keyword argument to a call (``torch.add(a, b, alpha=2)``;
+                ``alpha=1``, the call's default, leaves none there and is
+                the plain sum, which takes the warp scan),
+                takes a Python number as an operand, takes tensor operands
+                of different element types, takes the maximum or the
+                minimum of floating-point values, or holds a value of an
+                element type that generated code spells as another type
+                (``torch.uint64``, the signed integer of its width there:
+                a scan of such elements, or a function that computes one)
+                folds its totals under every config too: the backend does
+                not run such a function as the kernel wrote it, so only the
+                grouping the scan had gives the values it gave. A scan of
+                unsigned elements (``uint8``, ``uint32``, and the packed
+                ``float4_e2m1fn_x2``, which generated code stores as
+                ``Uint8``) over more than one warp with such a combine
+                function is refused instead, whatever the option.
+            cute_mixed_tile_order: Run the tiles of a flat grid
+                (``pid_type="flat"``, no L2 grouping) in a mixed order. Block
+                ``b`` otherwise runs tile ``b``; where blocks start in the
+                order of their index (observed on the devices this was
+                measured on, not promised by CUDA), the blocks in flight are
+                a run of neighbouring tiles, and where the cost of a tile
+                differs along the grid in long runs (rows reached through
+                device pointers, some on another device), the launch works
+                through the slow runs and the fast runs one after the other.
+                On, block ``b`` of a grid coordinate with ``n`` tiles runs
+                tile ``(b * s) % n``, ``s`` the integer coprime to ``n``
+                nearest ``round(n * (sqrt(5) - 1) / 2)`` (the golden section
+                of the range; the lower of two equally near;
+                each coordinate of a grid of several on its own; one with
+                fewer than five tiles, or whose count is not known when the
+                kernel is compiled, keeps its order). Guaranteed is a
+                permutation of each coordinate: every tile still runs
+                exactly once, and what a tile computes and stores is
+                unchanged; only which block runs it is. That consecutive
+                blocks of the fastest coordinate then run tiles far apart,
+                so slow and fast tiles are in flight together, is what the
+                step is chosen for; what it saves depends on the workload.
+                Off by default, and never set by the autotuner: a search on
+                one device does not see what it is for. A config that turns
+                it on (``True``) with another ``pid_type`` or with an
+                ``l2_groupings`` above 1 is invalid. Compilation refuses it
+                for a kernel with several root loops, one whose launch a host
+                wrapper plans (a matrix multiply on tensor cores, for one),
+                one a whole-kernel generator emits, and one that reads the
+                block index, the index of its cluster or the block's place in
+                its cluster outside its tile coordinates, inline assembly
+                that names a register of these (``%ctaid``, ``%clusterid``,
+                ``%cluster_ctaid``, ``%cluster_ctarank``) included.
+            cute_masked_packets: Let a mask that does not depend on an
+                element's place in its tile decide the packets of its own
+                load or store. A vector lane loop moves a fragment in
+                packets when every mask of the loop holds for it, and
+                element by element otherwise: a row that one ``extra_mask``
+                turns off (a row past the live count, a store only some
+                launches need) then costs the loop over its elements, and so
+                does every other access of that row. On, such a mask
+                conditions its own access: a load it turns off is a
+                predicated packet that reads as zeros, a store it turns off
+                is skipped, the alignment and overlap checks of an access
+                count only where it is on, and a fragment whose stores are
+                all off runs nothing where the loop leaves no value behind.
+                The masks that differ between the elements of a tile (its
+                bounds) still choose between the packets and the element
+                loop. Values are unchanged. An access keeps its mask on the
+                fragment where its packets would evaluate, with the mask
+                false, what the mask may be there to guard: a load whose
+                address is more than sums and products of integers, a store
+                whose value converts a float to an integer, a mask any part
+                of which divides, takes a remainder or converts a float
+                (``live and count // n > 0`` stays on the fragment); and so
+                does a load of fp16 elements or of a packet narrower than
+                four bytes. A binding whose code an AOT bundle without
+                versions may hold renders the same code with or without
+                the option: a predicated packet needs a helper that a
+                standalone export of such a bundle does not import. Off by
+                default. A search has it among its
+                fields for a kernel with static shapes and without a matmul
+                that has a masked load or store through a device pointer
+                (``hl.stacktensor_like``) of a dtype the lanes move in
+                packets. The autotuner tries it there where the kernel's
+                index type is ``torch.int32`` (named, or chosen for its
+                shapes where ``index_dtype`` is left automatic), the one
+                under which lanes move in packets through a device pointer,
+                and its seeds then name it on the row tiles of a launch
+                whose rows may be off; under another index type the search
+                leaves it off. A config may name it for any kernel and
+                keeps what it names.
             cute_pdl: Launch the kernel as a programmatic dependent of the
                 previous kernel in the stream: its launch and prologue overlap
                 that kernel's tail and it waits (``griddepcontrol.wait``) ahead
@@ -778,13 +1011,23 @@ class Config(Mapping[str, object]):
                 leave the SMs a partial last wave frees idle until that
                 wave's loaders finish. Its waits and
                 ancestor-storage proof are unchanged. It is the placement of
-                the default capture overlap policy above. Every placement
-                reads the same data: a dependent's own wait blocks until this
-                grid has completed and flushed. On the tcgen05 GEMM kernels,
-                whose lowering waits in its warp roles and releases after the
-                last MMA, ``entry`` and ``last_wave`` add the release right
-                after each of those waits and ``exit`` / ``none`` keep the
-                late release alone. Inert when ``cute_pdl`` is off.
+                the default capture overlap policy above. ``launch``
+                releases right ahead of the kernel's own wait, so the
+                dependents launch once this grid's CTAs are all resident,
+                while its own predecessor may still run: a small kernel
+                between two large ones lets the second launch while the
+                first finishes, but a chain of small kernels that all release
+                this way parks the CTAs of every later kernel, so no default
+                takes it and only a search timed in back-to-back cycles
+                behind a prelude (``autotune_prelude_regime="cycle"``)
+                samples it; paged attention kernels take ``entry`` for it.
+                Every placement reads the same data: a dependent's own wait
+                blocks until this grid has completed and flushed. On the
+                tcgen05 GEMM kernels, whose lowering waits in its warp roles
+                and releases after the last MMA, ``entry``, ``last_wave``
+                and ``launch`` add the release right after each of those
+                waits and ``exit`` / ``none`` keep the late release alone.
+                Inert when ``cute_pdl`` is off.
             cute_pdl_spread: Pad a ``cute_pdl`` kernel's shared memory so that
                 at most ``ceil(CTAs / SMs)`` of its CTAs fit on one SM, its
                 density on an idle device. A programmatic dependent launches
@@ -845,7 +1088,33 @@ class Config(Mapping[str, object]):
                 with fixed worker ownership or one-shot packet dispatch,
                 respectively (under the gluon ring, dynamic workers claim the
                 tasks of a data-dependent task count past a fixed first wave).
+                ``"companion"`` (CuTe only) runs row-mover loops on extra
+                warps of the loop that reads the rows of one, a grouped
+                tcgen05 worklist or a batched MXFP8 contraction
+                (``hl.dot_scaled``), in one launch; ``cute_companion_warps``,
+                ``cute_companion_chunk``, ``cute_companion_rows`` and
+                ``cute_companion_configs`` (the loops' own configs, the
+                reading loop's last) shape it. Where a mover reads at
+                addresses it loads and another loop stores into a tensor of
+                the caller's, a worklist's launch compares those addresses
+                with the stored tensors and keeps the loops in the order of
+                the source where one lies inside; it compares virtual
+                addresses, so one buffer mapped at two addresses is the
+                caller's to rule out, it waits for every block of the launch
+                before any loop stores, so two such launches must not run on
+                one device at the same time (from two streams), and a search
+                takes this form for such a kernel only where
+                ``autotune_config_overrides`` names it. Where a mover and
+                the worklist store windows of one flat tensor of the
+                caller's, the launch compares the windows, with the same
+                wait for its blocks and the same rule for a search. A
+                batched MXFP8 contraction takes neither kind of kernel: it
+                rejects this value there.
                 Unsupported kernels reject this field.
+                A launch that compares addresses or windows is for a context
+                that holds the whole device: in one that holds a part of its
+                SMs (a green context, an MPS limit on the active threads)
+                its blocks may never all start.
             num_sm_multiplier: Positive integer multiplier for the number of SMs
                 in persistent kernels. The autotuner searches powers of two, but
                 explicit configurations may use intermediate values.
@@ -938,6 +1207,8 @@ class Config(Mapping[str, object]):
             "cute_guarded_lanes": cute_guarded_lanes,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
+            "cute_early_sweep_loads": cute_early_sweep_loads,
+            "cute_cached_gathers": cute_cached_gathers,
             "cute_store_packet_tiers": cute_store_packet_tiers,
             "cute_defer_tile_reduce": cute_defer_tile_reduce,
             "cute_accumulate_stores": cute_accumulate_stores,
@@ -946,6 +1217,11 @@ class Config(Mapping[str, object]):
             "cute_wide_packet_hints": cute_wide_packet_hints,
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,
+            "cute_pointer_packets": cute_pointer_packets,
+            "cute_asm_packets": cute_asm_packets,
+            "cute_scan_warp_totals": cute_scan_warp_totals,
+            "cute_mixed_tile_order": cute_mixed_tile_order,
+            "cute_masked_packets": cute_masked_packets,
             "cute_pdl": cute_pdl,
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
             "cute_pdl_release": cute_pdl_release,
@@ -1297,6 +1573,28 @@ class Config(Mapping[str, object]):
     @property
     def cute_narrow_load_hints(self) -> bool:
         return self.config.get("cute_narrow_load_hints") is True
+
+    @property
+    def cute_pointer_packets(self) -> bool:
+        return self.config.get("cute_pointer_packets") is True
+
+    @property
+    def cute_asm_packets(self) -> bool:
+        return self.config.get("cute_asm_packets") is True
+
+    @property
+    def cute_scan_warp_totals(self) -> bool | None:
+        # None where the config does not name it: the scan then decides.
+        value = self.config.get("cute_scan_warp_totals")
+        return value if type(value) is bool else None
+
+    @property
+    def cute_mixed_tile_order(self) -> bool:
+        return self.config.get("cute_mixed_tile_order") is True
+
+    @property
+    def cute_masked_packets(self) -> bool:
+        return self.config.get("cute_masked_packets") is True
 
     @property
     def cute_exact_div_form(self) -> CuteExactDivFormLiteral:

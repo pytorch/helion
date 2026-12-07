@@ -402,9 +402,10 @@ def fused_linear_jsd_pytorch(
     student_log_prob = torch.log_softmax(student_scaled.to(torch.float), dim=-1)
     teacher_log_prob = torch.log_softmax(teacher_scaled.to(torch.float), dim=-1)
 
-    # Mixture distribution
+    # Mixture distribution, clamped as in the kernels: ROCm's eager softmax
+    # flushes fp32 subnormal probabilities to zero as well
     m = (1 - beta) * student_prob + beta * teacher_prob
-    log_m = torch.log(m)
+    log_m = torch.log(torch.clamp(m, min=FP32_TINY))
 
     # JSD = (1-beta) * KL(student || m) + beta * KL(teacher || m)
     student_kl = (student_prob * (student_log_prob - log_m)).sum(dim=-1)

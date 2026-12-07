@@ -39,13 +39,25 @@ most ``CP_ASYNC_MAX_N`` wide, on a 16-byte bound base: the flat one-CTA
 kernel's epilogue warps copy it with ``cp.async`` instead
 (``_cp_async_lhs_names``). Dynamic shapes are left alone;
 ``cute_stage_unaligned_operands=False`` disables the pass.
+
+``torch.constant_pad_nd`` fills the padded rows and then copies the operand
+into them through PyTorch's generic strided copy: 20 + 65 us for a bf16
+[768, 197, 197] operand on GB300 (394-byte rows), ahead of a 23 us GEMM.
+Where the operand's rows are its unit-stride axis, the generated host code
+instead allocates the padded rows uninitialized and launches a small copy
+kernel emitted into the same module (``lower_host_staged_copies``), which
+writes each row once with 16-byte stores: 23 us there. The pad columns stay
+unwritten: every reader addresses the K-wide slice, whose TensorMap
+zero-fills the K tail itself.
 """
 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import math
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
@@ -53,7 +65,10 @@ from torch._subclasses.fake_tensor import FakeTensor
 from ..ast_extension import ExtendedAST
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..type_info import TensorType
+from ..zero_fill_kernels import stage_copy_kernel_name
 from . import mma_support
+from .compile_options import compile_options_keyword
 from .cp_async_operand import tcgen05_cp_async_a_strided_layout
 from .full_slice_matmul import _bound_names
 from .full_slice_matmul import _global_value
@@ -61,6 +76,8 @@ from .tcgen05_config.knobs import _tcgen05_mma_impl_allowed
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..host_function import HostFunction
 
 # Operands below this many elements keep the scalar producers: the copy's
@@ -537,3 +554,339 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         statements.append(statement)
     host.body[:0] = statements
     return True
+
+
+# The staging copy kernel (``lower_host_staged_copies``): CTAs of 256 threads,
+# at most eight per SM in one grid-stride wave, each thread copying two
+# 16-byte packets of padded row a round. The GB300 study of the copy of a bf16
+# [768, 197, 197] operand into 256-column rows (CUDA graphs, per copy): two
+# packets a round 23.3 us, four 28.4 us, eight (four CTAs an SM) 42.9 us; 128-
+# and 512-thread CTAs at four packets 28.3 and 29.2 us; PyTorch's
+# ``constant_pad_nd`` 84.3 us, a contiguous ``clone`` of the operand 39.2 us.
+_STAGE_COPY_DTYPES: dict[torch.dtype, str] = {
+    torch.float16: "cutlass.Float16",
+    torch.bfloat16: "cutlass.BFloat16",
+}
+_STAGE_COPY_THREADS = 256
+_STAGE_COPY_PACKETS = 2
+_STAGE_COPY_CTAS_PER_SM = 8
+_STAGE_COPY_PACKET_BYTES = 16
+# The copy kernel counts packets and element offsets in Int32, with room
+# above the last packet for the grid-stride loop's final step.
+_STAGE_COPY_MAX_OFFSET = 2**30
+
+
+@dataclasses.dataclass(frozen=True)
+class _StagedCopy:
+    """A staging statement the copy kernel takes: the staged argument's
+    name, the static sizes and strides of the operand, the padded row width
+    (in elements) of the copy and the element type."""
+
+    target: str
+    sizes: tuple[int, ...]
+    strides: tuple[int, ...]
+    width: int
+    dtype: torch.dtype
+
+    @property
+    def packet(self) -> int:
+        """Elements of a 16-byte packet."""
+        return _STAGE_COPY_PACKET_BYTES // self.dtype.itemsize
+
+    @property
+    def packets_per_row(self) -> int:
+        """Packets of padded row a row of K elements takes."""
+        return -(-self.sizes[-1] // self.packet)
+
+    @property
+    def packets(self) -> int:
+        """Packets of the whole copy."""
+        return math.prod(self.sizes[:-1]) * self.packets_per_row
+
+
+def _staging_call(statement: ast.AST) -> tuple[str, ast.Call] | None:
+    """``(target, call)`` for ``target = <torch>.constant_pad_nd(target, ...)[...]``,
+    the form ``stage_unaligned_matmul_operands`` inserts (and code generation
+    keeps, the slice spelled out per axis)."""
+    if not (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(target := statement.targets[0], ast.Name)
+        and isinstance(statement.value, ast.Subscript)
+        and isinstance(call := statement.value.value, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "constant_pad_nd"
+        and len(call.args) == 2
+        and isinstance(source := call.args[0], ast.Name)
+        and source.id == target.id
+    ):
+        return None
+    return target.id, call
+
+
+def _admitted_staged_copy(statement: ast.AST) -> _StagedCopy | None:
+    """The staging copy of ``statement`` (a typed host statement the pass
+    inserted) when the copy kernel can take it: an operand whose last axis
+    has unit stride (the rows the TensorMap rule failed on), of a dtype the
+    kernel spells, whose packets and element offsets fit Int32. Other
+    staged layouts (an M-major operand re-laid out densely) keep
+    ``constant_pad_nd``."""
+    if not (
+        isinstance(statement, ExtendedAST)
+        and statement._compiler_inserted
+        and (found := _staging_call(statement)) is not None
+    ):
+        return None
+    target, call = found
+    source, pads = call.args
+    if not (
+        isinstance(source, ExtendedAST)
+        and isinstance(source_type := source._type_info, TensorType)
+        and isinstance(pads, ast.List)
+        and len(pads.elts) == 2
+        and all(
+            isinstance(pad_value, ast.Constant) and type(pad_value.value) is int
+            for pad_value in pads.elts
+        )
+    ):
+        return None
+    # (the check above admits int constants only)
+    leading, pad = (
+        cast("int", cast("ast.Constant", value).value) for value in pads.elts
+    )
+    fake = source_type.fake_value
+    sizes, strides = tuple(fake.size()), tuple(fake.stride())
+    if not all(type(value) is int for value in (*sizes, *strides)):
+        return None
+    if (
+        leading != 0
+        or pad <= 0
+        or fake.dtype not in _STAGE_COPY_DTYPES
+        or strides[-1] != 1
+        or any(stride < 0 for stride in strides)
+    ):
+        return None
+    copy = _StagedCopy(target, sizes, strides, sizes[-1] + pad, fake.dtype)
+    span = sum((size - 1) * stride for size, stride in zip(sizes, strides, strict=True))
+    if (
+        # every padded row starts 16-byte aligned and holds the last packet
+        copy.width % copy.packet
+        or copy.width < copy.packets_per_row * copy.packet
+        or max(copy.packets, math.prod(sizes[:-1]) * copy.width, span + 1)
+        >= _STAGE_COPY_MAX_OFFSET
+    ):
+        return None
+    return copy
+
+
+def stage_copy_kernel_source(name: str, copy: _StagedCopy, *, use_pdl: bool) -> str:
+    """The copy kernel ``name`` of a staged operand. Launched as a
+    programmatic dependent (``use_pdl``), it waits for the stream's previous
+    kernel and releases its own dependents at entry (the kernel the copy
+    stages for, whose wait orders it behind the copy). It copies every row
+    into the padded destination, each thread a 16-byte packet of a padded
+    row at a time: scalar loads from the source row, whose start may be
+    2-byte aligned only, and one vector store into the destination row,
+    which is 16-byte aligned. The last packet of a row loads only the
+    columns before K and stores, past K, whatever its registers held into
+    the pad columns, which nothing reads. bf16 [768, 197, 197] into rows of
+    256::
+
+        sc_row = sc_item // 25
+        sc_col = (sc_item - sc_row * 25) * 8
+        sc_off = sc_row // 197 * 38809 + sc_row % 197 * 197 + sc_col
+        ...
+        cute.copy(sc_atom, sc_vals[None, 0], sc_dst)  # 16-byte store
+    """
+    element = _STAGE_COPY_DTYPES[copy.dtype]
+    packet = copy.packet
+    k = copy.sizes[-1]
+    packets_per_row = copy.packets_per_row
+    items = copy.packets
+    per_cta = _STAGE_COPY_THREADS * _STAGE_COPY_PACKETS
+    if len(copy.sizes) == 3:
+        row_offset = (
+            f"sc_row // {copy.sizes[1]} * {copy.strides[0]}"
+            f" + sc_row % {copy.sizes[1]} * {copy.strides[1]}"
+        )
+    else:
+        row_offset = f"sc_row * {copy.strides[0]}"
+    unrolled = f"cutlass.range_constexpr({_STAGE_COPY_PACKETS})"
+    dependent = (
+        "    cute.arch.griddepcontrol_wait()\n"
+        "    cute.arch.griddepcontrol_launch_dependents()\n"
+        if use_pdl
+        else ""
+    )
+    return (
+        "@cute.kernel\n"
+        f"def {name}(sc_src, sc_dst):\n"
+        f"{dependent}"
+        f"    sc_first = cutlass.Int32(cute.arch.block_idx()[0]) * {per_cta}"
+        " + cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        f"    sc_step = cutlass.Int32(cute.arch.grid_dim()[0]) * {per_cta}\n"
+        "    sc_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), "
+        f"{element}, num_bits_per_copy={_STAGE_COPY_PACKET_BYTES * 8})\n"
+        "    sc_vals = cute.make_rmem_tensor("
+        f"({packet}, {_STAGE_COPY_PACKETS}), {element})\n"
+        f"    for sc_start in range(sc_first, {items}, sc_step):\n"
+        f"        for sc_u in {unrolled}:\n"
+        f"            sc_item = sc_start + sc_u * {_STAGE_COPY_THREADS}\n"
+        f"            if sc_item < {items}:\n"
+        f"                sc_row = sc_item // {packets_per_row}\n"
+        f"                sc_col = (sc_item - sc_row * {packets_per_row}) * {packet}\n"
+        f"                sc_off = {row_offset} + sc_col\n"
+        f"                for sc_j in cutlass.range_constexpr({packet}):\n"
+        f"                    if sc_col + sc_j < {k}:\n"
+        "                        sc_vals[sc_j, sc_u] = "
+        "(sc_src.iterator + sc_off + sc_j).load()\n"
+        f"        for sc_u in {unrolled}:\n"
+        f"            sc_item = sc_start + sc_u * {_STAGE_COPY_THREADS}\n"
+        f"            if sc_item < {items}:\n"
+        f"                sc_row = sc_item // {packets_per_row}\n"
+        f"                sc_col = (sc_item - sc_row * {packets_per_row}) * {packet}\n"
+        "                sc_dst_packet = cute.make_tensor("
+        f"sc_dst.iterator + cute.assume(sc_row * {copy.width} + sc_col, "
+        f"divby={packet}), "
+        f"cute.make_layout(({packet},), stride=(1,)))\n"
+        "                cute.copy(sc_atom, sc_vals[None, sc_u], sc_dst_packet)\n"
+    )
+
+
+def _resliced(subscript: ast.Subscript, name: str) -> str:
+    """``subscript``'s slice applied to ``name`` (``a_staged[:, :, :197]``)."""
+    return ast.unparse(
+        ast.Subscript(
+            value=ast.Name(id=name, ctx=ast.Load()),
+            slice=subscript.slice,
+            ctx=ast.Load(),
+        )
+    )
+
+
+def lower_host_staged_copies(
+    host: HostFunction,
+    body: list[ast.AST],
+    *,
+    new_var: Callable[[str], str],
+    kernel_name: str,
+    num_sm: int | None,
+    use_pdl: bool,
+    launcher: str = "_launcher",
+    compile_options: str = "",
+) -> tuple[list[ast.AST], list[ast.AST]]:
+    """Rewrite the staging statements of ``body`` that the copy kernel takes
+    (``_admitted_staged_copy``) into an uninitialized padded allocation, the
+    launch of the copy kernel and the K-wide slice of the copy::
+
+        a_staged = torch.empty((768, 197, 256), dtype=a.dtype, device=a.device)
+        _launcher(
+            _helion_stage_copy_0_helion_bmm,
+            (1216,),
+            a if not a.is_neg() else ...,
+            a_staged,
+            block=(256, 1, 1),
+        )
+        a = a_staged[:, :, :197]
+
+    in place of ``a = torch.constant_pad_nd(a, [0, 59])[:, :, :197]``, which
+    fills the padded rows and then copies through PyTorch's generic strided
+    copy. A lazily negated view (``torch._neg_view``) is first materialized
+    with its own strides (``torch.empty_strided(a.size(), a.stride(), ...)
+    .copy_(a)``): the copy kernel reads the operand through the strides it
+    was compiled for, which ``resolve_neg()`` does not keep for rows with
+    gaps between them, and the CuTe launcher takes no negated view. Every
+    call launches the copy kernel, so the kernel compiles at the module's
+    first call, while its source is where the module was loaded from. The
+    staged tensor keeps the strides and the fresh 16-byte aligned base the
+    TensorMap proof read off ``constant_pad_nd``, and every reader addresses
+    the K-wide slice, so the pad columns are never read: a TensorMap built on
+    it zero-fills the K tail of its last box itself.
+
+    The statements are found by their source location and target among the
+    typed statements of ``host.body`` the pass inserted, and rewritten where
+    code generation kept their form. Returns the new host statements and the
+    module statements defining the copy kernels, named by
+    ``stage_copy_kernel_name`` after the device kernel ``kernel_name``. A
+    copy kernel launches as a programmatic dependent (``use_pdl``) where the
+    kernel it stages for does. The staging statements open the host body
+    (``stage_unaligned_matmul_operands`` inserts them first), so every copy
+    kernel launches ahead of the host zero fills' kernels: a kernel whose
+    wait moves down behind them (``passes.pdl._late_pdl_wait_names``) starts
+    only once their entry waits saw the copies complete.
+    """
+    admitted = {
+        (statement._location, copy.target): copy
+        for statement in host.body
+        if (copy := _admitted_staged_copy(statement)) is not None
+        and isinstance(statement, ExtendedAST)
+    }
+    if not admitted:
+        return body, []
+    max_ctas = _STAGE_COPY_CTAS_PER_SM * max(1, num_sm or 1)
+    option = compile_options_keyword(compile_options)
+    # Every name the host code binds or reads: the staged temporary must
+    # shadow none of them (a parameter returned or read only on the host is
+    # no device argument, so the device namespace does not reserve it).
+    taken = {
+        *host.params.arguments,
+        *(
+            node.id
+            for statement in body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Name)
+        ),
+    }
+    result: list[ast.AST] = []
+    module: list[ast.AST] = []
+    index = 0
+    for statement in body:
+        found = _staging_call(statement) if isinstance(statement, ExtendedAST) else None
+        copy = (
+            admitted.get((statement._location, found[0]))
+            if found is not None and isinstance(statement, ExtendedAST)
+            else None
+        )
+        if found is None or copy is None:
+            result.append(statement)
+            continue
+        target, call = found
+        assert isinstance(statement, ast.Assign)
+        assert isinstance(statement.value, ast.Subscript)
+        assert isinstance(call.func, ast.Attribute)
+        name = stage_copy_kernel_name(index, kernel_name)
+        index += 1
+        module.extend(
+            ast.parse(stage_copy_kernel_source(name, copy, use_pdl=use_pdl)).body
+        )
+        if use_pdl:
+            module.append(statement_from_string(f"{name}._helion_cute_use_pdl = True"))
+        staged = new_var(f"{target}_staged")
+        while staged in taken:
+            staged = new_var(f"{target}_staged")
+        taken.add(staged)
+        owner = ast.unparse(call.func.value)
+        shape = ", ".join(str(size) for size in (*copy.sizes[:-1], copy.width))
+        per_cta = _STAGE_COPY_THREADS * _STAGE_COPY_PACKETS
+        grid = max(1, min(-(-copy.packets // per_cta), max_ctas))
+        materialized = (
+            f"{owner}.empty_strided({target}.size(), {target}.stride(), "
+            f"dtype={target}.dtype, device={target}.device).copy_({target})"
+        )
+        result.extend(
+            (
+                statement_from_string(
+                    f"{staged} = {owner}.empty(({shape},), dtype={target}.dtype, "
+                    f"device={target}.device)"
+                ),
+                statement_from_string(
+                    f"{launcher}({name}, ({grid},), {target} if not "
+                    f"{target}.is_neg() else {materialized}, {staged}, "
+                    f"block=({_STAGE_COPY_THREADS}, 1, 1){option})"
+                ),
+                statement_from_string(
+                    f"{target} = {_resliced(statement.value, staged)}"
+                ),
+            )
+        )
+    return result, module

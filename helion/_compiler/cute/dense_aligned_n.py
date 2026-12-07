@@ -14,16 +14,25 @@ from .one_cta_pipeline import one_cta_pipeline_defaults
 from .pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
 from .pipeline_smem import Tcgen05PipelineSmemFacts
 from .pipeline_smem import deepest_fitting_ab_stages
+from .pipeline_smem import max_one_cta_pipeline_ab_stages
 from .pipeline_smem import paired_pipeline_max_ab_stages
 from .pipeline_smem import pipeline_smem_bytes
+from .pipeline_smem import row_reduction_partials_take
 from .strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from .tcgen05_constants import TCGEN05_ALIGNED_N_MN_B_ROW_BYTES
+from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
+from .tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
+from .tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
 from .tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_MN_B_64B_ATOM_STREAM_COST
 from .tcgen05_constants import TCGEN05_ODD_WIDTH_SUBTILE_N
 from .tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from .tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from .tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
+from .tcgen05_constants import TCGEN05_PAIR_TILE_HBM_RATIO
 from .tcgen05_constants import TCGEN05_PAIR_TILE_STREAM_RATIO
 from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
@@ -38,6 +47,7 @@ from .tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Mapping
 
     from .dense_gemm import DenseGemmFacts
@@ -157,7 +167,7 @@ DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K = 64
 
 
 def dense_aligned_n_defaults(
-    *, acc_stages: int = 2, store_mode: str = "normal"
+    *, acc_stages: int = 2, store_mode: str = "normal", batched: bool = False
 ) -> dict[str, object]:
     assert store_mode in ("normal", "direct")
     return {
@@ -168,13 +178,49 @@ def dense_aligned_n_defaults(
         "tcgen05_acc_stages": acc_stages,
         "tcgen05_l2_swizzle_size": 1,
         "l2_groupings": [1],
-        "loop_orders": [[0, 1]],
+        "loop_orders": [[0, 1, 2]] if batched else [[0, 1]],
         "num_sm_multiplier": 1,
         # The family's own epilogue tile: a seed merged onto a default that
         # names explicit layout overrides (the direct-entry default's
         # (128, 32) tile) must not inherit them.
         **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
     }
+
+
+# The single-CTA tile heights of the family (``one_cta_aligned_n_plan``):
+# the M64 and M128 CtaGroup.ONE instructions, whose N is any multiple of 16
+# up to 256 (``ALIGNED_N_CHOICES``).
+ONE_CTA_ALIGNED_N_BLOCK_MS = (TCGEN05_ONE_CTA_MIN_BLOCK_M, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+# The K packets of the single-CTA tile: the one-CTA persistent kernel's
+# 64- and 128-deep stages.
+ONE_CTA_ALIGNED_N_BLOCK_KS = (64, 128)
+
+
+def one_cta_aligned_n_defaults(
+    *, acc_stages: int = 2, store_mode: str = "normal"
+) -> dict[str, object]:
+    """The single-CTA tile's pinned values: the role-local one-CTA schedule
+    (one CTA per cluster, ``one_cta_pipeline_defaults``), no explicit
+    epilogue tile."""
+    assert store_mode in ("normal", "direct")
+    return {
+        **one_cta_pipeline_defaults(),
+        "tcgen05_c_store_mode": store_mode,
+        "tcgen05_acc_stages": acc_stages,
+        "tcgen05_l2_swizzle_size": 1,
+        "num_sm_multiplier": 1,
+        **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+    }
+
+
+def one_cta_aligned_n_config(config: Mapping[str, object]) -> bool:
+    """Whether an aligned-N config asks for the single-CTA tile: it names one
+    CTA per cluster (``tcgen05_cluster_m=1``) and no CTA pair. A config that
+    leaves the cluster out keeps the pair, whose plan pins it."""
+    return (
+        config.get("tcgen05_cluster_m") == 1
+        and config.get("tcgen05_cta_group", "auto") != "two"
+    )
 
 
 def pair_tile_wave_cost(
@@ -198,13 +244,186 @@ def pair_tile_wave_cost(
     run per wave. ``stream_cost`` scales the K blocks' time (an operand
     layout that slows them: ``TCGEN05_MN_B_64B_ATOM_STREAM_COST``)."""
     tiles = -(-m // block_m) * -(-n // width)
+    return -(-tiles // sm_pairs) * _pair_tile_pipeline(
+        k, width=width, block_m=block_m, stream_cost=stream_cost
+    )
+
+
+def batched_pair_tile_wave_cost(
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    width: int,
+    block_m: int,
+    sm_pairs: int,
+    stream_cost: float = 1.0,
+) -> float:
+    """Wave-quantized time of a 16-bit pair-tile grid over ``batch``
+    matrices of ``m`` x ``n`` x ``k`` (``pair_tile_wave_cost``'s units, ~1 ns
+    of a pair): ``batch x ceil(m / block_m) x ceil(n / width)`` tiles, each
+    matrix's tiles stopping at its edges, ``sm_pairs`` a wave. A tile takes
+    the longer of its own pipeline (``pair_tile_wave_cost``'s K blocks, MMA
+    or L2 stream, and its fixed prologue and epilogue) and its share of the
+    HBM stream: ``TCGEN05_PAIR_TILE_HBM_RATIO`` x the operand rows it reads
+    from HBM per K block, its A slab's ``min(block_m, m)`` rows shared by the
+    tiles of its matrix's row and its B slab's ``min(width, n)`` rows by those
+    of its column (the batch-slowest raster runs a matrix's tiles together,
+    so a shared slab is read once). A memory-bound tile hides its prologue
+    and epilogue under the other pairs' stream.
+
+    A skinny product is memory-bound: bf16 32 x 4096x128x4096 reads 1 GB of
+    a for 137 GFLOP. Computed transposed (out[i].T = b[i].T @ a[i].T, 128 x
+    4096 a matrix), the 128-row pair at 160 columns runs 32 x 26 = 832 tiles,
+    10.95 waves on 76 pairs, each streaming 160 rows of a and 128 rows of
+    b[i].T shared by 26 tiles: 11 x 64 x 1.44 x (160 + 128 / 26) = 167.2k;
+    256-row pairs as written (or 256 columns transposed) 7 waves of 512
+    tiles reading 264 rows: 170.3k. CUTLASS's 2-CTA tiles transposed, one
+    process, GB300 (us, burst / sustained): 128x160 166.68 / 165.83,
+    128x256 169.93 / 167.73, 128x224 (8 waves, priced 170.1k) 170.28 /
+    167.60, 128x128 (13.5 waves, 170.3k) 169.31 / 169.07, as written
+    256x128 170.14 / 167.75. A short last wave runs faster than priced:
+    128x192 (9.26 waves, 182.3k) 171.37 / 170.09."""
+    tiles, pipeline, hbm = _batched_pair_tile_terms(
+        batch, m, n, k, width=width, block_m=block_m, stream_cost=stream_cost
+    )
+    return -(-tiles // sm_pairs) * max(pipeline, hbm)
+
+
+def batched_pair_tile_hbm_bound(
+    m: int, n: int, k: int, *, width: int, block_m: int
+) -> bool:
+    """Whether a ``block_m`` x ``width`` pair tile over ``m`` x ``n`` x
+    ``k`` matrices takes its share of the HBM stream longer than its own
+    pipeline (``batched_pair_tile_wave_cost``'s two terms): the regime the
+    batched model was measured in."""
+    _tiles, pipeline, hbm = _batched_pair_tile_terms(
+        1, m, n, k, width=width, block_m=block_m
+    )
+    return hbm >= pipeline
+
+
+def batched_aligned_n_default_tile(
+    m: int, n: int, k: int, *, width: int, block_m: int
+) -> bool:
+    """Whether the batched 16-bit aligned-N default takes a ``block_m`` x
+    ``width`` pair tile over ``m`` x ``n`` x ``k`` matrices: a width of whole
+    16-row groups of B per CTA (a multiple of 32, the widths the 16-bit
+    seeds take) whose tile is HBM-bound (``batched_pair_tile_hbm_bound``),
+    the regime the batched model was measured in."""
+    return width % 32 == 0 and batched_pair_tile_hbm_bound(
+        m, n, k, width=width, block_m=block_m
+    )
+
+
+def _batched_pair_tile_terms(
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    width: int,
+    block_m: int,
+    stream_cost: float = 1.0,
+) -> tuple[int, float, float]:
+    """``(tiles, pipeline, hbm)`` of ``batched_pair_tile_wave_cost``: the
+    batch's tiles and one tile's own pipeline (``pair_tile_wave_cost``'s
+    per-tile time) and HBM share."""
+    m_tiles = -(-m // block_m)
+    n_tiles = -(-n // width)
+    k_blocks = -(-k // DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K)
+    hbm_rows = min(block_m, m) / n_tiles + min(width, n) / m_tiles
+    return (
+        batch * m_tiles * n_tiles,
+        _pair_tile_pipeline(k, width=width, block_m=block_m, stream_cost=stream_cost),
+        k_blocks * TCGEN05_PAIR_TILE_HBM_RATIO * hbm_rows,
+    )
+
+
+def _pair_tile_pipeline(
+    k: int, *, width: int, block_m: int, stream_cost: float = 1.0
+) -> float:
+    """One pair tile's time in ``pair_tile_wave_cost``: its K blocks, each
+    the larger of its MMA time and its operand stream, and its fixed
+    prologue and epilogue."""
     k_blocks = -(-k // DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K)
     k_block = max(
         width * block_m / TCGEN05_TWO_CTA_BLOCK_M,
         TCGEN05_PAIR_TILE_STREAM_RATIO * (block_m + width),
     )
     fixed = TCGEN05_PAIR_TILE_FIXED_KBLOCKS * TCGEN05_TWO_CTA_BLOCK_N
-    return -(-tiles // sm_pairs) * (k_blocks * k_block * stream_cost + fixed)
+    return k_blocks * k_block * stream_cost + fixed
+
+
+def batched_transposed_pair_tile_gain(
+    batch: int, m: int, n: int, k: int, *, sm_pairs: int, b_n_major: bool = False
+) -> float:
+    """How much faster ``batched_pair_tile_wave_cost`` prices the tile a
+    batched 16-bit ``batch x (m x n x k)`` product over a K-major ``a`` runs
+    transposed than the best tiling as written and every other tiling
+    transposed: the transposed product's default takes a clipped aligned
+    width (``batched_aligned_n_default_tile``) where it leads every other
+    tiling, as ``tcgen05_config.facts.batched_aligned_n_lead`` ranks them.
+    Each orientation tiles with the 128-row pair, or the 256-row pair over
+    sides of more than 128 rows, at a width no wider than its side (or 64):
+    the power-of-two ones, the aligned widths that divide the side and the
+    clipped aligned widths its default takes, over an N-major B only those
+    whose half rows hold 64-byte swizzle atoms
+    (``dense_aligned_n_mn_b_width``). As written B is ``b`` (N-major with
+    ``b_n_major``), transposed it is a[i].T, K-major; the transposed product
+    tiles out[i].T, ``n x m``.
+
+    The pair tiles its M side in 128-row steps and its N side in 16-column
+    ones, so a product whose long side is m tiles it finer transposed. bf16
+    32 x 4096x128x4096 with b stored [K, N]: as written 512 tiles of 256x128
+    (6.74 waves of 76 pairs), transposed 832 of 128x160 (10.95): 1.019."""
+    power_of_two = (64, 128, TCGEN05_TWO_CTA_BLOCK_N)
+    pair128_m = TCGEN05_TWO_CTA_BLOCK_M // 2
+
+    def tilings(
+        rows: int, cols: int, *, n_major_b: bool
+    ) -> Iterator[tuple[float, bool]]:
+        # (cost, whether the tile is a clipped aligned width)
+        for block_m in (pair128_m, TCGEN05_TWO_CTA_BLOCK_M):
+            if block_m != pair128_m and rows <= pair128_m:
+                continue
+            for width in (*power_of_two, *ALIGNED_N_CHOICES):
+                clipped = width not in power_of_two and cols % width != 0
+                if (
+                    width > max(cols, 64)
+                    or (n_major_b and not dense_aligned_n_mn_b_width(width, 2))
+                    or (
+                        clipped
+                        and not batched_aligned_n_default_tile(
+                            rows, cols, k, width=width, block_m=block_m
+                        )
+                    )
+                ):
+                    continue
+                cost = batched_pair_tile_wave_cost(
+                    batch,
+                    rows,
+                    cols,
+                    k,
+                    width=width,
+                    block_m=block_m,
+                    sm_pairs=sm_pairs,
+                    stream_cost=(
+                        TCGEN05_MN_B_64B_ATOM_STREAM_COST
+                        if n_major_b and dense_aligned_n_mn_b_atom_bytes(width, 2) == 64
+                        else 1.0
+                    ),
+                )
+                yield cost, clipped
+
+    written = min(cost for cost, _ in tilings(m, n, n_major_b=b_n_major))
+    transposed = list(tilings(n, m, n_major_b=False))
+    lead = min((cost for cost, clipped in transposed if clipped), default=math.inf)
+    others = min(
+        (cost for cost, clipped in transposed if not clipped), default=math.inf
+    )
+    return min(written, others) / lead
 
 
 def transposed_double_edge_without_pairs(m: int, n: int) -> bool:
@@ -461,6 +680,11 @@ def transposed_pair_tile_orientation(
         cost = min(costs)
 
         def warms(width: int, block_m: int) -> bool:
+            # (On a grid of whole tiles, more CTAs than SMs and at most two
+            # tiles per pair, the kernel bulk-prefetches each CTA's first
+            # tile ahead of the release instead of warming every row
+            # (``tcgen05_tma_l2_prefetch_kblocks``): the warm L2 this
+            # predicts, by another prefetch.)
             tiles = -(-rows // block_m) * -(-cols // width)
             return bool(
                 tcgen05_pdl_l2_warmup_kblocks(
@@ -613,14 +837,49 @@ def dense_aligned_n_plan(
     bounds: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
     sm_pairs: int,
     m_paired: bool = False,
+    sm_count: int = 0,
+    batched_partial_tiles: bool = True,
+    smem_facts: Tcgen05PipelineSmemFacts | None = None,
+    row_stage_itemsizes: tuple[int, ...] = (),
 ) -> DenseAlignedNPlan | None:
-    """Reuse the strict ordinary native multiplicative-epilogue facts.
+    """Reuse the strict ordinary native epilogue facts (scales, a residual,
+    a bias row, an elementwise op of the accumulator: ``DenseGemmFacts``).
 
     DenseGemmFacts describes the native graph in the frontend's coordinates;
     this family leaves every auxiliary expression and coordinate view unchanged.
+    ``smem_facts``: the kernel's pipeline SMEM facts
+    (``Tcgen05PipelineSmemFacts``), whose staged auxiliary rings an
+    epilogue that bulk-loads its residual (``tcgen05_aux_load_mode="epi_tma"``)
+    keeps beside the AB and C rings; without them the residual reads its
+    tiles into registers (``simt``), the family's default.
     ``m_paired``: the kernel admits the M-paired tile (``dense_aligned_n_block_ms``).
+    A config of one CTA per cluster (``one_cta_aligned_n_config``) runs the
+    single-CTA tile instead (``one_cta_aligned_n_plan``), on ``sm_count``
+    SMs (0: two per pair).
+    ``batched_partial_tiles``: a batched GEMM may run partial tiles (an M or
+    N edge, a K tail), which its pairs take on the flat-edge TMA path only
+    (``cute_flat_edge_tma``: ``cute_mma._ragged_batched_tcgen05_config``
+    declines them without it, and the tile takes the generic lowering).
+    ``row_stage_itemsizes``: the element sizes of the epilogue's row-vector
+    operands, each of which the staged ring over a clipped last N tile
+    stages beside its rings (below).
     """
     width = config.get(TILE_N_KEY, 0)
+    if (
+        facts is not None
+        and type(width) is int
+        and width > 0
+        and not row_reduction_partials_take(
+            facts.row_reduction_partials, facts.shape[1], width
+        )
+    ):
+        # A row-reduction sink's partial buffer must take the physical N
+        # tiles, the one-CTA tile's included (``row_reduction_partials_take``).
+        return None
+    if one_cta_aligned_n_config(config):
+        return one_cta_aligned_n_plan(
+            facts, config, tile, bounds=bounds, sm_count=sm_count or 2 * sm_pairs
+        )
     block_ms = (
         ()
         if facts is None
@@ -686,6 +945,11 @@ def dense_aligned_n_plan(
         or (block_m == 2 * TCGEN05_TWO_CTA_BLOCK_M and (m % bm or acc_stages != 2))
         or (n % width and not sixteen_bit)
         or k < bk
+        or (
+            facts.batch is not None
+            and not batched_partial_tiles
+            and bool(m % bm or n % width or k % bk)
+        )
         or (k + bk - 1) // bk > tcgen05_two_cta_max_k_tiles(facts.input_dtype.itemsize)
         or type(c_stages) is not int
         or c_stages not in (2, 4)
@@ -701,8 +965,14 @@ def dense_aligned_n_plan(
     # Values the family pins; the 16-bit pair keeps the persistent raster's L2
     # grouping and may pair N tiles (A multicast) where they split evenly.
     pinned = dense_aligned_n_defaults(
-        acc_stages=acc_stages, store_mode=cast("str", store_mode)
+        acc_stages=acc_stages,
+        store_mode=cast("str", store_mode),
+        batched=facts.batch is not None,
     )
+    if facts.leading_batch:
+        # (the batch's grid order is the kernel's: a rank-two order would
+        # not name its leading axis)
+        pinned.pop("loop_orders")
     # The family's producer is the role-local TMA producer, which one or two
     # A/B-load warps run (``cute_mma._build_shared_ring_producer``).
     pinned.pop("tcgen05_warp_spec_ab_load_warps")
@@ -715,10 +985,46 @@ def dense_aligned_n_plan(
         if (
             config.get("tcgen05_cluster_n") == 2
             and not facts.output_column_major
+            # (a batch keeps one N tile per cluster: its N-paired clusters
+            # take whole N-tile pairs without an L2 grouping or swizzle,
+            # ``cute_mma._ragged_batched_pair_config``, which no aligned
+            # width was measured under)
+            and facts.batch is None
             and n % width == 0
             and (n // width) % 2 == 0
         ):
             pinned.pop("tcgen05_cluster_n")
+    # A residual (an exact-shape auxiliary tile) may be bulk-loaded through
+    # the epilogue-issued ring of the 256-row pair, which its epilogue warps
+    # fill without a producer warp (``TCGEN05_AUX_LOAD_MODE_EPI_TMA``); its
+    # ring is priced below. bf16 4096x4032x4096 with a bf16 residual on the
+    # 256x224 pair (18 whole N tiles), six AB stages, two aux stages:
+    #
+    #     out[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(out.dtype)
+    aux_load_mode = config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, "simt")
+    aux_stages = config.get(
+        TCGEN05_AUX_STAGES_CONFIG_KEY, TCGEN05_AUX_STAGE_COUNT_DEFAULT
+    )
+    staged_aux = (
+        aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+        and sixteen_bit
+        and not facts.plain_epilogue
+        and block_m == TCGEN05_TWO_CTA_BLOCK_M
+        and smem_facts is not None
+        and bool(smem_facts.ring_aux_itemsizes)
+    )
+    if staged_aux:
+        if (
+            type(aux_stages) is not int
+            or aux_stages not in TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
+        ):
+            return None
+        pinned.pop(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+    # An added operand or an elementwise op is applied beside the normal
+    # (TMA) store only, the store its codegen is tested with; the direct
+    # (R2G) store keeps the plain and scaled products.
+    if facts.extended_epilogue and store_mode != "normal":
+        return None
     if any(config.get(key, value) != value for key, value in pinned.items()):
         return None
     # The physical tile is a paired instruction: M128 FP8 with a 64-row,
@@ -740,6 +1046,12 @@ def dense_aligned_n_plan(
         facts.output_dtype.itemsize,
         facts.capacity_bytes,
         output_column_major=facts.output_column_major,
+        exchange_bytes=facts.exchange_bytes,
+        ring_aux_itemsizes=(
+            smem_facts.ring_aux_itemsizes
+            if staged_aux and smem_facts is not None
+            else ()
+        ),
     )
     epi_warp_groups = config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
     configured_subtile_n = config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)
@@ -819,7 +1131,8 @@ def dense_aligned_n_plan(
         if facts.plain_epilogue
         else TCGEN05_SMEM_AWARE_MAX_AB_STAGES
     )
-    if -(-m // block_m) * -(-n // width) <= sm_pairs:
+    # (a batch's pairs walk every matrix's tiles)
+    if facts.matrices * -(-m // block_m) * -(-n // width) <= sm_pairs:
         max_stages = min(max_stages, (k + bk - 1) // bk)
     # A plain 16-bit pair allocates the AB and C rings and nothing else, so
     # its arena is priced as ptxas lays it out (``plain_layout``, the
@@ -840,9 +1153,34 @@ def dense_aligned_n_plan(
         acc_stages=acc_stages,
         epi_warp_groups=epi_warp_groups,
         plain_layout=sixteen_bit and facts.plain_epilogue,
+        **(
+            {"aux_load_mode": TCGEN05_AUX_LOAD_MODE_EPI_TMA, "aux_stages": aux_stages}
+            if staged_aux
+            else {}
+        ),
+    )
+    # The staged ring over a clipped last N tile runs every tile through the
+    # partial-output TMA store (``cute_mma``'s
+    # ``tcgen05_partial_output_tma_store``), whose row-vector operands (a bias
+    # row beside the residual) stage each N tile through the predicated row
+    # copy (``store_epilogue``'s ``stage_partial_tma_rowvec``), one
+    # physical-width row of each at 128-byte alignment; bf16 4096^3 + bias +
+    # residual on the 256x224 pair:
+    #
+    #     tcgen05_aux_rowvec_smem_layout_0 = cute.make_layout((224,), stride=(1,))
+    #     tcgen05_aux_rowvec_smem_ptr_0 = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(tcgen05_aux_rowvec_smem_layout_0), alignment=128)
+    #
+    # (512 bytes priced beside six AB, two C and two aux stages).
+    row_stage_bytes = (
+        sum(-(-width * size // 128) * 128 for size in row_stage_itemsizes)
+        if staged_aux and n % width
+        else 0
     )
     maximum = deepest_fitting_ab_stages(
-        lambda stages: ring_bytes(ab_stages=stages, epi_subtile_n=store_subtile_n),
+        lambda stages: (
+            ring_bytes(ab_stages=stages, epi_subtile_n=store_subtile_n)
+            + row_stage_bytes
+        ),
         facts.capacity_bytes,
         max_stages=max_stages,
     )
@@ -870,4 +1208,174 @@ def dense_aligned_n_plan(
             store_subtile_n = TCGEN05_ODD_WIDTH_SUBTILE_N
     return DenseAlignedNPlan(
         facts.block_ids, public, physical, maximum, store_subtile_n
+    )
+
+
+def one_cta_aligned_n_mn_b_width(width: int) -> bool:
+    """Whether the single-CTA tile stages an N-major B (a [K, N] row-major
+    weight) at a ``width``-column tile in whole swizzle atoms of at least
+    ``TCGEN05_ALIGNED_N_MN_B_ROW_BYTES``: one CTA stages the whole width as
+    one SMEM row of B, so 96, 160, 192 and 224 bf16 columns take 64- or
+    128-byte atoms, and 80, 112, 144, 176, 208 and 240 only 32-byte ones,
+    which the CTA pair streams at 0.66 of cuBLAS (``dense_aligned_n_mn_b_width``,
+    whose CTAs stage half rows)."""
+    return dense_aligned_n_mn_b_width(2 * width, 2)
+
+
+def one_cta_aligned_n_plan(
+    facts: DenseGemmFacts | None,
+    config: Mapping[str, object],
+    tile: tuple[int, int, int],
+    *,
+    bounds: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+    sm_count: int,
+) -> DenseAlignedNPlan | None:
+    """The single-CTA aligned-N tile: a 64- or 128-row CtaGroup.ONE tile
+    whose MMA N is the physical width (``ALIGNED_N_CHOICES``) behind its
+    power-of-two carrier, on the persistent one-CTA schedule, for a plain
+    16-bit GEMM over whole M and K tiles. A partial last N tile runs that
+    schedule's N edge: the producer issues the tile's B box whole (TMA
+    zero-fills its rows past N) and the store clips the tile at N.
+
+    A plain 16-bit output only (the store measured), and an N-major B only
+    at widths whose SMEM rows hold 64-byte swizzle atoms or wider
+    (``one_cta_aligned_n_mn_b_width``).
+
+    A skinny GEMM tiles only its N side, so a power-of-two width quantizes
+    the wave coarsely where a width in between fills it: bf16 64x14336x4096
+    as written (one 64-row M tile) runs 224 tiles of 64x64 (1.47 waves of
+    152 SMs) or 112 of 64x128 (0.74), and 150 of 64x96 in one wave; cuBLAS
+    runs that grid (``nvjet ... 96x64 ... 10 stages``).
+
+    The arena is the one-CTA byte model's at the physical width
+    (``one_cta_pipeline_smem_bytes``: the AB ring, the default C ring and
+    the barriers); a grid of at most one tile per CTA fills at most its K
+    loop's stages.
+    """
+    width = config.get(TILE_N_KEY, 0)
+    if (
+        facts is None
+        # (a batch of matrices runs the CTA pairs: the one-CTA tile's grid
+        # and edges were measured on rank-2 GEMMs only)
+        or facts.batch is not None
+        or not dense_aligned_n_sixteen_bit(facts.input_dtype)
+        or facts.output_dtype not in (torch.float16, torch.bfloat16)
+        or not facts.plain_epilogue
+        or facts.capacity_bytes <= 0
+        or type(width) is not int
+        or width not in ALIGNED_N_CHOICES
+        or any(type(value) is not int for value in tile)
+        # (an N-major B: whole 64-byte swizzle atoms per SMEM row)
+        or not (facts.rhs_k_major or one_cta_aligned_n_mn_b_width(width))
+    ):
+        return None
+    bm, _bn, bk = tile
+    public = (bm, carrier_n(width), bk)
+    physical = (bm, width, bk)
+    m, n, k = facts.shape
+    c_stages = config.get("tcgen05_c_stages", 2)
+    acc_stages = config.get("tcgen05_acc_stages", 2)
+    store_mode = config.get("tcgen05_c_store_mode", "normal")
+    subtile_n = config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)
+    epi_warp_groups = config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
+    if (
+        bm not in ONE_CTA_ALIGNED_N_BLOCK_MS
+        or bk not in ONE_CTA_ALIGNED_N_BLOCK_KS
+        or tile not in (public, physical)
+        or any(
+            not low <= value <= high
+            for candidate in (public, physical)
+            for value, (low, high) in zip(candidate, bounds, strict=True)
+        )
+        # whole M and K tiles; N at least one tile wide (a partial last N
+        # tile runs the one-CTA N edge)
+        or m % bm
+        or k % bk
+        or n < width
+        # (the direct store writes a row-major output only)
+        or (facts.output_column_major and store_mode == "direct")
+        or type(c_stages) is not int
+        or c_stages not in (2, 4)
+        or type(acc_stages) is not int
+        or acc_stages not in (1, 2)
+        or store_mode not in ("normal", "direct")
+        # the default epilogue tile and one epilogue warp group
+        or (type(subtile_n) is int and subtile_n > 0)
+        or epi_warp_groups != 1
+        or config.get("pid_type")
+        not in ("persistent_blocked", "persistent_interleaved")
+        or config.get("tcgen05_grouped_mode") is not None
+        or config.get("cute_split_k_workspace")
+        or config.get("tcgen05_split_k", 1) not in (1, None)
+    ):
+        return None
+    pinned = one_cta_aligned_n_defaults(
+        acc_stages=acc_stages, store_mode=cast("str", store_mode)
+    )
+    if any(config.get(key, value) != value for key, value in pinned.items()):
+        return None
+    allocations = Tcgen05PipelineSmemFacts(
+        facts.input_dtype.itemsize,
+        facts.output_dtype.itemsize,
+        facts.capacity_bytes,
+        output_column_major=facts.output_column_major,
+    )
+    max_stages = TCGEN05_SMEM_AWARE_MAX_AB_STAGES
+    if (m // bm) * -(-n // width) <= sm_count:
+        max_stages = min(max_stages, k // bk)
+    # The ring is priced beside the C ring on either store. A 64-row tile
+    # over a partial last N tile and the register-direct store allocate
+    # none, but the stage that room would hold loses: bf16 64x14336x4096 on
+    # 150 tiles of 64x96x64, GB300, in one process, nine / ten / eleven AB
+    # stages 20.40 / 20.01 / 20.31 us.
+    maximum = max_one_cta_pipeline_ab_stages(
+        allocations,
+        bm=bm,
+        bn=width,
+        bk=bk,
+        c_stages=c_stages,
+        acc_stages=acc_stages,
+        max_stages=max_stages,
+    )
+    if maximum == 0:
+        return None
+    return DenseAlignedNPlan(facts.block_ids, public, physical, maximum)
+
+
+# The power-of-two widths the single-CTA aligned-N widths are ranked against
+# (``one_cta_aligned_n_widths``): the one-CTA tiles the small-grid seeds and
+# the search run.
+ONE_CTA_ALIGNED_N_REFERENCE_WIDTHS = (16, 32, 64, 128, 256)
+
+
+def one_cta_aligned_n_widths(
+    m: int, n: int, *, block_m: int, sm_count: int
+) -> tuple[int, ...]:
+    """The aligned widths (``ALIGNED_N_CHOICES``) whose single-CTA grid over
+    an ``m`` x ``n`` output of ``block_m``-row tiles runs ahead of every
+    power-of-two one-CTA width (``ONE_CTA_ALIGNED_N_REFERENCE_WIDTHS``), the
+    best first. A skinny GEMM streams its operands: each tile reads its
+    ``block_m`` rows of A and ``width`` rows of B per K step, so a width's
+    time is its waves times ``block_m + width``. bf16 64x14336x4096 as
+    written, 152 SMs: 150 tiles of 64x96 in one wave (160) and 128 of
+    64x112 (176) rank ahead of 112 of 64x128 (192) and 224 of 64x64 in two
+    waves (256); GB300, in one process, 20.00 / 20.38 / 20.96 us (64x64x128:
+    21.61 us).
+    """
+
+    def cost(width: int) -> int:
+        tiles = -(-m // block_m) * -(-n // width)
+        return -(-tiles // sm_count) * (block_m + width)
+
+    references = [w for w in ONE_CTA_ALIGNED_N_REFERENCE_WIDTHS if w <= n]
+    if not references or sm_count <= 0:
+        return ()
+    limit = min(map(cost, references))
+    return tuple(
+        width
+        for _cost, width in sorted(
+            (cost(width), width)
+            for width in ALIGNED_N_CHOICES
+            if width <= n and cost(width) < limit
+        )
     )

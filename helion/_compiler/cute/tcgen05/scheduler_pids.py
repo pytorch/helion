@@ -40,8 +40,11 @@ from ..emitters.role_item_loop import RoleItemLoop
 from ..emitters.role_item_loop import StaticSchedulerHandle
 from ..emitters.role_item_loop import persistent_tile_scheduler_params_stmt
 from ..fallback_cluster import fallback_cluster_select
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
+from ..loop_nesting import k_loop_branches
+from ..loop_nesting import k_loop_in_a_loop
 from ..state import cute_env_state
 from ..strategies import TCGEN05_BATCH_RASTER_DEFAULT
 from ..strategies import TCGEN05_BATCH_RASTER_SLOWEST
@@ -75,10 +78,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
+    import torch
+
     from ...inductor_lowering import CodegenState
     from ...program_id import PidDivisionExprs
     from ..cute_mma import _Tcgen05SchedPipelinePlan
     from ..device_state import CuteTcgen05MatmulPlan
+    from ..device_state import Tcgen05EpiAuxLookahead
     from ..device_state import Tcgen05EpiRowPrefetch
 
 
@@ -522,6 +528,23 @@ class _RoleTileCounter:
         if self.var is None or not self.increment_per_tile:
             return []
         return [statement_from_string(f"{self.var} = {self.var} + cutlass.Int32(1)")]
+
+
+def _k_loop_is_nested(fn: DeviceFunction, k_loop: torch.fx.Graph) -> bool:
+    """Whether this config's code has the K loop with body ``k_loop`` inside
+    a loop of the tile loop (``k_loop_in_a_loop``, which also declines a host
+    worklist) or under a branch of it that the device decides, instead of in
+    the tile loop's own body. A branch whose test is a constant for this
+    config has its live side emitted where the ``_if`` stands
+    (``DeviceFunction.constexpr_taken_graph_id``) and decides nothing. A
+    dense product written without a K loop is planned with the K loop that
+    the full-slice rewrite writes where it stands, a statement of the tile
+    loop."""
+    graphs = fn.graph_infos()
+    return k_loop_in_a_loop(graphs, k_loop) or any(
+        fn.constexpr_taken_graph_id(call) is None
+        for call in k_loop_branches(graphs, k_loop)
+    )
 
 
 _TCGEN05_GROUPED_SELECTED_MAILBOX_CTA_M = 0
@@ -1836,7 +1859,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # body before the partitioner ran, or a tag buried in a
         # container the recursion does not enter (anything other than
         # a top-level ``for`` / ``while``). Either case would silently
-        # drop the role gate, so we assert below.
+        # drop the role gate: below, a kernel whose K loop is nested is
+        # refused by name and any other miss asserts.
         visited_role_ids: set[int] = set()
 
         def role_predicate_for(stmt: ast.stmt) -> str | None:
@@ -1923,6 +1947,26 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
         registered_role_ids = frozenset(role_predicates_by_id)
         missed_ids = registered_role_ids - visited_role_ids
+        k_loop = cute_state.tcgen05.matmul_plan_graph
+        if (
+            missed_ids
+            and k_loop is not None
+            and _k_loop_is_nested(device_function, k_loop)
+        ):
+            # The roles' statements are gated at the top of the per-tile
+            # body, the K loop's own one level in. A product that a loop of
+            # the tile loop runs, or a branch of it that the device decides,
+            # has them elsewhere: outside the per-tile body with its loop,
+            # or under the branch. That is what the kernel says, not a
+            # registration to assert on. A branch this config folds leaves
+            # the K loop where the `_if` stands: a miss there asserts.
+            raise exc.BackendUnsupported(
+                "cute",
+                "a persistent tcgen05 kernel runs a product whose K loop is a "
+                "statement of its tile loop; this kernel has the K loop inside "
+                "another loop or a branch of it (pid_type='flat' has no "
+                "persistent schedule)",
+            )
         assert not missed_ids, (
             f"{len(missed_ids)} tcgen05 role-tagged statement(s) were "
             "registered but not visited by the role partitioner. Top-level "
@@ -2184,7 +2228,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
         if self._tcgen05_uses_staged_work_tile_mailbox() and not omit_shared_loop:
             raise exc.InvalidConfig(
-                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY}=2 requires omitted "
+                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY} > 1 requires omitted "
                 "shared-loop full role-local scheduler codegen"
             )
         if use_role_local_body:
@@ -2599,11 +2643,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
             plan = self._tcgen05_plan()
             assert plan is not None and (
-                (plan.is_clc_persistent and plan.cluster_m > 1)
+                plan.is_clc_persistent
                 or self._scheduler_family() is SchedulerFamily.GROUPED_MAILBOX
             ), (
-                "staged work-tile mailbox is only validated for clustered CLC "
-                "and the grouped N,M worklist scheduler"
+                "staged work-tile mailbox is only validated for the CLC "
+                "scheduler and the grouped N,M worklist scheduler"
             )
             stage_count = self._tcgen05_sched_stage_count()
             alloc_extent = f"cutlass.Int32({field_count * stage_count})"
@@ -2931,6 +2975,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         assert not row_prefetches or family is SchedulerFamily.STATIC, (
             "the staged-row lookahead needs the static role-local scheduler"
         )
+        aux_lookahead = (
+            device_function.cute_state.tcgen05.epi_aux_lookahead
+            if role_block.role_predicate == self._tcgen05_epi_role_predicate()
+            else None
+        )
+        assert aux_lookahead is None or family is SchedulerFamily.STATIC, (
+            "the epilogue-issued aux ring's lookahead needs the static "
+            "role-local scheduler"
+        )
         if family.uses_worklist:
             return self._build_grouped_worklist_nm_role_local_while(
                 device_function,
@@ -3121,6 +3174,26 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # Consumed: the copies exist once, and a loop built any other way
             # leaves them behind for the check after the role loops.
             device_function.cute_state.tcgen05.epi_row_prefetches = []
+        if aux_lookahead is not None:
+            plan = self._tcgen05_plan()
+            assert plan is not None and not plan.one_shot_role_scheduler
+            aux_prelude, aux_per_tile = self._tcgen05_aux_lookahead_stmts(
+                device_function,
+                aux_lookahead,
+                sched_params_var=sched_params_var,
+                scheduler_var_prefix=scheduler_var_prefix,
+                dependency_stmts=dependency_stmts or [],
+                linear_pid_expr_for=linear_pid_expr_for,
+            )
+            prelude.extend(aux_prelude)
+            lookahead_per_tile = [*aux_per_tile, *lookahead_per_tile]
+            # Behind the tile's body (logical tiles only): the next tile's
+            # first ring stages are in flight when it is a logical tile.
+            per_tile_body.append(
+                statement_from_string(f"{aux_lookahead.issued} = {aux_lookahead.valid}")
+            )
+            # Consumed, as the staged rows are.
+            device_function.cute_state.tcgen05.epi_aux_lookahead = None
         last_tile_next_work = (
             device_function.cute_state.tcgen05.epi_last_tile_next_work
             if role_block.role_predicate == self._tcgen05_epi_role_predicate()
@@ -3307,6 +3380,88 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         per_tile = [
             statement_from_string(f"{work} = {sched}.get_current_work()"),
             *step("row_lookahead"),
+        ]
+        return prelude, per_tile
+
+    def _tcgen05_aux_lookahead_stmts(
+        self,
+        device_function: DeviceFunction,
+        lookahead: Tcgen05EpiAuxLookahead,
+        *,
+        sched_params_var: str,
+        scheduler_var_prefix: str,
+        dependency_stmts: list[ast.stmt],
+        linear_pid_expr_for: Callable[[str], str],
+    ) -> tuple[list[ast.stmt], list[ast.stmt]]:
+        """Name the next tile's partitions of the epilogue-issued aux ring.
+
+        A second scheduler walks one step ahead of the role's own (as the
+        staged-row lookahead does); the next tile's coordinates come from a
+        renamed copy of the part of the PID decomposition the partitions
+        read. Generated for the epilogue role of bf16 16384x768x768 + bias +
+        residual on 256x256 pairs (``la`` abbreviates
+        ``<scheduler_var_prefix>_aux_lookahead``)::
+
+            la_sched = cutlass.utils.StaticPersistentTileScheduler.create(...)
+            la_sched.advance_to_next_work()
+            tcgen05_aux_next_issued = cutlass.Boolean(False)
+            while <role work tile>.is_valid_tile:
+                la_work = la_sched.get_current_work()
+                tcgen05_aux_next_valid = la_work.is_valid_tile
+                virtual_pid_aux_lookahead = <la_work's linear pid>
+                ...  # pid_0 / tile_offset_0 / ... of that tile, renamed
+                ...  # its TMA partitions (``Tcgen05EpiAuxLookahead.bind``)
+                la_sched.advance_to_next_work()
+                ...  # this tile; its last refills issue the next tile's
+                ...  # first stages when tcgen05_aux_next_valid
+                tcgen05_aux_next_issued = tcgen05_aux_next_valid
+
+        The next work tile counts only when the role will run it: a padding
+        slot of the scheduler is no logical tile, so the tile after it
+        prefetches its own stages. The partitions are computed for an
+        invalid next tile too (pointer arithmetic, no access); nothing is
+        issued from them then.
+        """
+        sched = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_sched")
+        work = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_work")
+        selected = self._role_local_dependency_stmts(
+            dependency_stmts,
+            [statement_from_string(coordinate) for coordinate in lookahead.coordinates],
+        )
+        mapping = {
+            self.virtual_pid_var: device_function.new_var(
+                f"{self.virtual_pid_var}_aux_lookahead"
+            )
+        }
+        for stmt in selected:
+            mapping.update(
+                {
+                    name: device_function.new_var(f"{name}_aux_lookahead")
+                    for name in _stmt_name_uses(stmt)[1]
+                }
+            )
+
+        def translate(expr: str) -> str:
+            return ast.unparse(ast_rename(ast.parse(expr, mode="eval"), mapping))
+
+        padding = self._tcgen05_work_tile_padding_predicate(work)
+        logical = f"{work}.is_valid_tile" + (f" and ({padding})" if padding else "")
+        prelude = [
+            statement_from_string(
+                f"{sched} = {StaticSchedulerHandle.static_create_expr(sched_params_var)}"
+            ),
+            statement_from_string(f"{sched}.advance_to_next_work()"),
+            statement_from_string(f"{lookahead.issued} = cutlass.Boolean(False)"),
+        ]
+        per_tile = [
+            statement_from_string(f"{work} = {sched}.get_current_work()"),
+            statement_from_string(f"{lookahead.valid} = {logical}"),
+            statement_from_string(
+                f"{mapping[self.virtual_pid_var]} = {linear_pid_expr_for(work)}"
+            ),
+            *(ast_rename(_clone_stmt(stmt), mapping) for stmt in selected),
+            *ast.parse(lookahead.bind(translate)).body,
+            statement_from_string(f"{sched}.advance_to_next_work()"),
         ]
         return prelude, per_tile
 
@@ -4599,6 +4754,34 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 ),
             ]
 
+        def mn_mixed_rows_stmts() -> list[ast.stmt]:
+            """Take the panel's row index as a position in the mixed order.
+
+            ``grouped_mixed_row_tile`` on the device: the panel above left
+            the index of a row cluster of the matched group, every one of
+            them once, and this maps them onto themselves.
+            """
+            if device_function.config.get(GROUPED_MIXED_ROWS_KEY) is not True:
+                return []
+            backend = CompileEnvironment.current().backend
+            m_clusters = device_function.new_var("tcgen05_grouped_mixed_m_clusters")
+            return [
+                statement_from_string(
+                    f"{m_clusters} = "
+                    + backend.cdiv_expr(
+                        f"{group_info_var}.problem_shape_m",
+                        f"cutlass.Int32({plan.bm})",
+                        is_device=True,
+                    )
+                ),
+                statement_from_string(
+                    f"{cta_tile_idx_m_var} = "
+                    f"({cta_tile_idx_m_var} >> cutlass.Int32(1)) + "
+                    f"({cta_tile_idx_m_var} & cutlass.Int32(1)) * "
+                    f"(({m_clusters} + cutlass.Int32(1)) >> cutlass.Int32(1))"
+                ),
+            ]
+
         def publish_current_tile_leader_stmts() -> list[ast.stmt]:
             return publish.leader_stmts(
                 [
@@ -4650,7 +4833,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                         else []
                     ),
                     *(
-                        mn_panel_choice_stmts()
+                        [*mn_panel_choice_stmts(), *mn_mixed_rows_stmts()]
                         if plan.accumulator_view == "mn"
                         and (
                             self._tcgen05_l2_swizzle_size() > 1
@@ -6500,6 +6683,10 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # for the copies, so one left behind would read stale rows.
         assert not cute_state.tcgen05.epi_row_prefetches, (
             "a staged-row lookahead was not rendered by the epilogue role loop"
+        )
+        assert cute_state.tcgen05.epi_aux_lookahead is None, (
+            "the epilogue-issued aux ring's lookahead was not rendered by the "
+            "epilogue role loop"
         )
         assert not cute_state.tcgen05.epi_last_tile_next_work, (
             "the last-tile staging's lookahead was not rendered by the epilogue role loop"

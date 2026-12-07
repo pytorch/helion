@@ -37,10 +37,19 @@ from helion._compiler.metal import tile_sharing
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.staged_matmul_heuristic import MetalStagedMatmulHeuristic
 from helion._testing import import_example
+from helion._testing.metal import Q_VIEW
+from helion._testing.metal import attention_q_before_loop
+from helion._testing.metal import attention_split_p
+from helion._testing.metal import attention_v_converted
+from helion._testing.metal import chained_addmm
+from helion._testing.metal import chained_addmm_scaled
+from helion._testing.metal import chained_around_another
 from helion._testing.metal import mpp_only
+from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
+from helion._testing.metal_fragment import mixed_dot
 from helion._testing.metal_staged import dequant_args
 from helion._testing.metal_staged import dequant_mm
 import helion.language as hl
@@ -82,6 +91,31 @@ pytestmark = pytest.mark.skipif(
 _requires_mps = unittest.skipUnless(
     sys.platform == "darwin" and torch.backends.mps.is_available(),
     "requires a Metal GPU",
+)
+
+
+def _float_bits_fold(test: Callable[..., None]) -> Callable[..., None]:
+    """For a test that checks a float32 carry of int8 products folded into
+    an int32 destination tensor as its bits (``mpp_matmul._plan_fold``),
+    which needs a GPU whose int32 tensors keep them
+    (``coop_layout.int_destination_keeps_bits``, macOS 27 and a probe):
+    skipped elsewhere, decided when the test runs, not at import."""
+
+    @functools.wraps(test)
+    def run(self: unittest.TestCase, *args: object, **kwargs: object) -> None:
+        if not coop_layout.int_destination_keeps_bits(on_gpu=True):
+            self.skipTest("this GPU's int32 tensors don't keep a float's bits")
+        test(self, *args, **kwargs)
+
+    return run
+
+
+#: MPP's int4b/uint4b operand formats: macOS 27 adds them
+#: (``__TENSOR_OPS_SUPPORT_DEPLOYMENT_TARGET_27_0``); macOS 26's Metal
+#: compiler has no ``int4b_format``.
+_mpp_4bit_formats = unittest.skipUnless(
+    coop_layout.mpp_4bit_formats(on_gpu=True),
+    "MPP's int4b/uint4b formats need macOS 27",
 )
 
 
@@ -5140,8 +5174,9 @@ class TestMppStaging(_MppCase):
         at a fixed address too or beside the K tile's index, from a constant
         fill, a scalar argument or a
         block size, and a ':' K view staged in its loop because the loop
-        writes its tensor, under a lane jam; on one SIMD group (JAM64) the
-        K loop's operand is built in registers instead."""
+        writes its tensor, under a lane jam, or with one SIMD group's M lanes
+        in a loop inside the K loop (JAM64_STAGED); on one SIMD group (JAM64)
+        the K loop's operand is built in registers instead."""
         bf = torch.bfloat16
         x = torch.randn(48, 72, device=DEVICE, dtype=bf)
         y = torch.randn(72, 128, device=DEVICE, dtype=bf)
@@ -5203,7 +5238,11 @@ class TestMppStaging(_MppCase):
                         self.assertIn("_mr_a", msl)
                         continue
                     self.assertIn("threadgroup bfloat _mpp_tile", msl)
-                    if config is configs[1] or config is JAM64:
+                    if config is JAM64_STAGED:
+                        # One SIMD group's M lanes run in a loop inside the
+                        # K loop, around the stage.
+                        self.assertRegex(msl, _LANES_IN_LOOP)
+                    elif config is configs[1]:
                         # A one-SIMD-group stage jams its lanes.
                         self.assertIn("__lane1", msl)
         torch.testing.assert_close(q, q0)
@@ -5253,12 +5292,13 @@ class TestMppStagingRejects(_MppCase):
             None,
             "an hl.dot over per-thread parts with out_dtype=torch.float16",
         )
-        self._rejects(
-            computed_rhs,
-            (self.x, self.y.float()),
-            TILE16,
-            "MPP operands of two dtypes",
-        )
+        # Two float dtypes run on MPP (TestMppMixedFloats) and on simdgroup
+        # fragments, in float fragments (test_metal_fragment_mma.py's
+        # TestFragmentMixedFloats).
+        args = (self.x, self.y.float())
+        out, code, _ = _run(computed_rhs, args, mpp_only(computed_rhs, args, TILE16))
+        self._assert_mpp(code)
+        _close(out, _d(self.x) @ torch.exp(_d(self.y)))
         self._rejects(
             parts_arange_base,
             (a, b0, b1),
@@ -6418,11 +6458,16 @@ class TestMppConversionRejects(_MppCase):
         """An element loop that would read a thread's own element of a
         materialization raises, here with each planner rule that prevents it
         patched out: the input half of the pruning fixpoint, and the rule that
-        a value the op updates in place is never recomputable."""
+        a value the op updates in place is never recomputable.  ``mixed_prune``
+        keeps its row sum in the Scalar layout (``no_mpp_lines``): on MPP lines
+        the sum reads ``d1`` from registers and materializes nothing."""
         y = torch.randn(72, 48, device=DEVICE, dtype=torch.float16)
         msg = "this thread's own element of a materialized MPP result"
         s = torch.zeros(48, device=DEVICE)
-        with patch.object(mpp_matmul, "_inputs_kept", return_value=True):
+        with (
+            patch.object(mpp_matmul, "_inputs_kept", return_value=True),
+            no_mpp_lines(),
+        ):
             self._rejects(mixed_prune, (self.x, y, s), ROWS[0], msg)
         with patch.object(
             mpp_matmul.Recomputable, "_updated_in_place", return_value=False
@@ -7670,10 +7715,13 @@ LANES = helion.Config(block_sizes=[32, 32, 32], num_threads=[8, 8, 0])
 
 
 def _device_views(msl: str) -> int:
-    """How many device views the ops read: every device tensor handle but
-    the views tile stores write (``_mpp_store<n>_view``)."""
+    """How many device views the ops read: every device tensor handle, of
+    run-time or static extents, but the views tile stores write
+    (``_mpp_store<n>_view``)."""
     return len(
-        re.findall(r"auto (?!_mpp_store\d+_view)\w+ = tensor<device \w+, dextents", msl)
+        re.findall(
+            r"auto (?!_mpp_store\d+_view)\w+ = tensor<device \w+, d?extents<", msl
+        )
     )
 
 
@@ -8384,16 +8432,19 @@ class TestMppLaneJam(unittest.TestCase):
     ) -> None:
         """Run ``kernel`` and compare each ``(got, ref)``: a tensor argument
         the kernel writes, or the index of one of its outputs.  The lanes
-        run as copies or rolled loops (with ``lanes``; without, the kernel
-        has no Scalar work for them) beside one ``run`` per op, which no
-        lane loop encloses."""
+        run as copies, rolled loops or a staging nest's unrolled copies
+        (``_pipeline_loads``; with ``lanes``; without, the kernel has no
+        Scalar work for them) beside one ``run`` per op, which no lane loop
+        encloses."""
         with self.subTest(kernel=kernel.name, config=config):
             out, _, msl = _run(kernel, args, config)
             outs = out if isinstance(out, tuple) else (out,)
             for got, ref in refs:
                 _close(outs[got] if isinstance(got, int) else got, ref)
             if lanes:
-                self.assertRegex(msl, r"__lane1|for \(int lane_\d+ = 0")
+                self.assertRegex(
+                    msl, r"__lane1|for \(int lane_\d+ = 0|lane_\d+__p\d+u\d+"
+                )
             self.assertEqual(msl.count(".run("), runs)
             for match in re.finditer(r"\.run\(", msl):
                 loops = _open_loops(msl, match.start())
@@ -8644,14 +8695,21 @@ class TestMppLaneJamRejects(_MppCase):
         )
 
     def test_lane_reduction(self) -> None:
-        """A lane reduction whose lane body holds a ``for``, the op's K loop."""
+        """A lane reduction whose lane body holds a ``for``, the op's K loop,
+        with the row sum in the Scalar layout (``no_mpp_lines``).  Where the
+        op's layout keeps it in registers, as the M5 Max's does, it is a line
+        (``metal/mpp_lines.py``) and the kernel runs."""
         y = torch.randn(72, 64, device=DEVICE)
-        self._rejects(
-            row_sum,
-            (self.x, y),
-            None,
-            "lane reduction beside a statement the split cannot schedule",
-        )
+        with no_mpp_lines():
+            self._rejects(
+                row_sum,
+                (self.x, y),
+                None,
+                "lane reduction beside a statement the split cannot schedule",
+            )
+        if coop_layout.gpu_family() == "M5":
+            out, _, _ = _run(row_sum, (self.x, y), None)
+            _close(out, (_d(self.x) @ _d(y)).sum(-1))
 
     def test_colon_k_seed_positions(self) -> None:
         """A ':' K seed whose dims, or whose producers' dims, meet M and N out
@@ -9241,10 +9299,160 @@ def _staged_tile(dtype: torch.dtype) -> str:
 #: A staging store before the first device loop, and one inside or after it.
 _STAGED_BEFORE = r"\{ _mpp_tile\w*\[[\s\S]*for \(int offset_"
 _STAGED_IN = r"for \(int offset_[\s\S]*\{ _mpp_tile\w*\["
+#: A lane loop inside a K loop around a staging write: the lanes of a ':' dim
+#: or a tile, moved into the loop that holds the op.
+_LANES_IN_LOOP = (
+    r"for \(int offset_[\s\S]*for \(int \w*lane_\d+ = [^;]*;[\s\S]*\{ _mpp_tile\w*\["
+)
 
 
 #: N on 128 threads, no slice lanes.
 N_THREADS = helion.Config(block_sizes=[16, 64], num_threads=[1, 4], num_warps=32)
+
+
+@_requires_mps
+class TestMppInvariantViews(unittest.TestCase):
+    """``attention_q_before_loop`` with its q tile read at the op (32 x 128,
+    where staging it before the key loop leaves too little threadgroup
+    memory) and staged before the loop (32 x 64), against float64, with
+    tails in M and N; S's rows in the Scalar layout (``no_mpp_lines``: in
+    registers, no materialization takes the memory)."""
+
+    def setUp(self) -> None:
+        patch = no_mpp_lines()
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_attention(self) -> None:
+        torch.manual_seed(0)
+        h = torch.float16
+        q = torch.randn(2, 40, 128, dtype=h)
+        k, v = torch.randn(2, 200, 128, dtype=h), torch.randn(2, 200, 128, dtype=h)
+        scores = q.double() @ k.double().transpose(1, 2)
+        ref = torch.softmax(scores, -1) @ v.double()
+        args = tuple(t.to(DEVICE) for t in (q, k, v))
+        for block_sizes, at_op in (([32, 128], True), ([32, 64], False)):
+            config = helion.Config(
+                block_sizes=block_sizes, num_warps=4, metal_matmul="mpp"
+            )
+            with self.subTest(block_sizes=block_sizes):
+                out, _, msl = _run(attention_q_before_loop, args, config)
+                _close(out, ref)
+                if at_op:
+                    self.assertRegex(msl, Q_VIEW)
+                else:
+                    self.assertNotRegex(msl, Q_VIEW)
+
+
+@_requires_mps
+class TestMppChainedAccumulators(unittest.TestCase):
+    """Matmuls chained on one accumulator (``mpp_matmul.MppGroup.links``)
+    against float64, with tails in M, N and K."""
+
+    def test_chained_addmm(self) -> None:
+        torch.manual_seed(0)
+        h = torch.float16
+        a1, a2 = torch.randn(48, 80, dtype=h), torch.randn(48, 80, dtype=h)
+        b = torch.randn(80, 40, dtype=torch.bfloat16)
+        ref = (a1.double() + a2.double()) @ b.double()
+        args = tuple(t.to(DEVICE) for t in (a1, a2, b))
+        for block_sizes in ([16, 16, 32], [32, 32, 16]):
+            config = helion.Config(
+                block_sizes=block_sizes, num_warps=4, metal_matmul="mpp"
+            )
+            with self.subTest(block_sizes=block_sizes):
+                out, _, msl = _run(chained_addmm, args, config)
+                _close(out, ref)
+                self.assertEqual(len(re.findall(r"_mpp_op_0\.run\(", msl)), 2)
+
+    def test_another_op_between_two_links(self) -> None:
+        torch.manual_seed(0)
+        h, bf = torch.float16, torch.bfloat16
+        a1, a2, c = (torch.randn(48, 80, dtype=h) for _ in range(3))
+        b, d = torch.randn(80, 40, dtype=bf), torch.randn(80, 40, dtype=bf)
+        args = tuple(t.to(DEVICE) for t in (a1, a2, b, c, d))
+        config = helion.Config(
+            block_sizes=[16, 16, 32], num_warps=4, metal_matmul="mpp"
+        )
+        (out, out2), _, _ = run_with_msl(chained_around_another, args, config)
+        _close(out, (a1.double() + a2.double()) @ b.double())
+        _close(out2, c.double() @ d.double())
+
+    def test_update_ahead_of_three_links(self) -> None:
+        torch.manual_seed(0)
+        h = torch.float16
+        a = [torch.randn(48, 80, dtype=h) for _ in range(3)]
+        b = torch.randn(80, 40, dtype=h)
+        args = tuple(t.to(DEVICE) for t in (*a, b))
+        for block_sizes in ([16, 16, 32], [32, 32, 16]):
+            ref = torch.zeros(48, 40, dtype=torch.float64)
+            for ks in _k_tiles(80, block_sizes[2]):
+                ref = ref * 0.5 + sum(_d(x)[:, ks] for x in a) @ _d(b)[ks]
+            config = helion.Config(
+                block_sizes=block_sizes, num_warps=4, metal_matmul="mpp"
+            )
+            with self.subTest(block_sizes=block_sizes):
+                out, _, _ = _run(chained_addmm_scaled, args, config)
+                _close(out, ref)
+
+    def test_split_p_attention(self) -> None:
+        """The two float16 parts of P keep about 22 bits of it: against
+        float64, P.V's error is a small fraction of float16 P's
+        (``attention_v_converted``, ``TestMppSinkStaging``), at each tile."""
+        ref = _bf16_attention_case()[1]
+        for block_sizes in _BF16_ATTENTION_TILES:
+            with self.subTest(block_sizes=block_sizes):
+                split = _bf16_attention(attention_split_p, tuple(block_sizes))
+                half = _bf16_attention(attention_v_converted, tuple(block_sizes))
+                _close(split, ref)
+                err_split = (split - ref).abs().max().item()
+                err_half = (half - ref).abs().max().item()
+                self.assertLess(err_split * 8, err_half)
+
+
+#: The K tiles the bfloat16 attention tests take: q staged once ahead of the
+#: key loop (32 x 32, 16 x 32), and read at the op (32 x 64).
+_BF16_ATTENTION_TILES = ([32, 32], [16, 32], [32, 64])
+
+
+@functools.cache
+def _bf16_attention_case() -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """bfloat16 q, k and v on the device, with tails in M and N, and their
+    attention in float64."""
+    torch.manual_seed(0)
+    bf = torch.bfloat16
+    q = torch.randn(2, 40, 128, dtype=bf) * 0.2
+    k = torch.randn(2, 200, 128, dtype=bf)
+    v = torch.randn(2, 200, 128, dtype=bf)
+    scores = q.double() @ k.double().transpose(1, 2)
+    ref = torch.softmax(scores, -1) @ v.double()
+    return tuple(t.to(DEVICE) for t in (q, k, v)), ref
+
+
+@functools.cache
+def _bf16_attention(
+    kernel: helion.Kernel, block_sizes: tuple[int, int]
+) -> torch.Tensor:
+    """``kernel``'s output on :func:`_bf16_attention_case`, compiled and
+    launched once per tile for the module."""
+    config = helion.Config(
+        block_sizes=list(block_sizes), num_warps=4, metal_matmul="mpp"
+    )
+    out, _, _ = _run(kernel, _bf16_attention_case()[0], config)
+    return out.cpu().double()
+
+
+@_requires_mps
+class TestMppSinkStaging(unittest.TestCase):
+    """``attention_v_converted`` against float64 at K tiles where q's tile
+    is staged once ahead of the key loop (``mpp_matmul._sink_lane_loop``)
+    and where it is read at the op, with tails in M and N."""
+
+    def test_attention(self) -> None:
+        ref = _bf16_attention_case()[1]
+        for block_sizes in _BF16_ATTENTION_TILES:
+            with self.subTest(block_sizes=block_sizes):
+                _close(_bf16_attention(attention_v_converted, tuple(block_sizes)), ref)
 
 
 @_requires_mps
@@ -9549,10 +9757,12 @@ class TestMppColonSlices(unittest.TestCase):
     def test_staged_in_loop_admitted(self) -> None:
         """Operands of an op over a ':' M, N or K staged inside a loop: in
         bfloat from values the loop reloads, and in float16 and float32 from
-        any value, lane-jammed at the second config but for ``kb_colon_m_lhs``,
-        whose second config has no jam.  None is staged before the loop: each
-        is computed from a carry, a loop offset or index, or a load in the
-        loop, its loop runs in another loop, or it spans the loop's tile."""
+        any value, their lanes jammed or in a loop inside the K loop
+        (``inner_loadin``, ``where_dead_load``, ``kb_colon_m_lhs``'s first
+        config; its second config has neither).  None is staged before the
+        loop: each is computed from a carry, a loop offset or index, or a
+        load in the loop, its loop runs in another loop, or it spans the
+        loop's tile."""
         in_loop = (_STAGED_IN,)
         bf = torch.bfloat16
         q = torch.randn(48, 128, device=DEVICE, dtype=bf)
@@ -9561,7 +9771,11 @@ class TestMppColonSlices(unittest.TestCase):
         # The tiles on 8 x 8 threads leave the ':' dim 16 of 1024.
         tiles8 = helion.Config(block_sizes=[32, 32], num_threads=[8, 8], num_warps=32)
         jam8 = helion.Config(block_sizes=[64, 32], num_threads=[8, 8], num_warps=32)
-        for kernel in (inner_loadin, vary_in_if, load_in_if):
+        for kernel, lanes in (
+            (inner_loadin, _LANES_IN_LOOP),
+            (vary_in_if, "__lane1"),
+            (load_in_if, "__lane1"),
+        ):
             for config in (tiles8, jam8):
                 self._check(
                     kernel,
@@ -9569,7 +9783,7 @@ class TestMppColonSlices(unittest.TestCase):
                     config,
                     scaled,
                     re.escape(_staged_tile(bf)),
-                    "__lane1",
+                    lanes,
                     *in_loop,
                     absent=(_STAGED_BEFORE,),
                 )
@@ -9591,9 +9805,9 @@ class TestMppColonSlices(unittest.TestCase):
             q = torch.randn(48, 128, device=DEVICE, dtype=dtype)
             k = torch.randn(40, 128, device=DEVICE, dtype=dtype)
             scaled = _mm(q * 0.125, k.T)
-            for kernel, args in (
-                (carry_identity, (q, k)),
-                (where_dead_load, (q, k, torch.randn_like(q))),
+            for kernel, args, lanes in (
+                (carry_identity, (q, k), "__lane1"),
+                (where_dead_load, (q, k, torch.randn_like(q)), _LANES_IN_LOOP),
             ):
                 for config in configs:
                     self._check(
@@ -9602,7 +9816,7 @@ class TestMppColonSlices(unittest.TestCase):
                         config,
                         scaled,
                         re.escape(_staged_tile(dtype)),
-                        "__lane1",
+                        lanes,
                         *in_loop,
                         absent=(_STAGED_BEFORE,),
                         dtype=dtype,
@@ -9614,7 +9828,7 @@ class TestMppColonSlices(unittest.TestCase):
         for config, patterns in (
             (
                 helion.Config(block_sizes=[32, 32], num_threads=[16, 16], num_warps=32),
-                ("__lane1",),
+                (_LANES_IN_LOOP,),
             ),
             (helion.Config(block_sizes=[64, 32], num_threads=[1, 1], num_warps=32), ()),
         ):
@@ -10197,8 +10411,17 @@ _BATCH_VIEW = (
     r"0 <= _mpp_[ab]_x0 && _mpp_[ab]_x0 < \(long\)\(3\)",
     r"_mpp_[ab]_x0 \* \d+\)",
 )
-#: A matmul with no acc fills its cooperative tensor with zeros at the op.
-_ZERO_FILL = r"_mpp_c_\d+\.get_capacity\(\); _e\+\+\) _mpp_c_\d+\[_e\] = 0\.0f;"
+#: A matmul with no acc writes a fresh cooperative tensor: its op multiplies,
+#: with no fill of zeros to add the product to.
+_FRESH = r"matmul2d_descriptor\([^;]*mode::multiply\);"
+#: Where a view is range-tested, the fill takes the place of empty views.
+_FRESH_FILL = (
+    r"\} else \{\s*#pragma clang loop unroll\(full\)\s*for \(ushort _e = 0; "
+    r"_e < (_mpp_c_\d+)\.get_capacity\(\); _e\+\+\) \1\[_e\] = 0\.0f;"
+)
+#: A fill of zeros right before the op's block, which a fresh accumulator
+#: doesn't take.
+_ZERO_FILL = r"_mpp_c_\d+\[_e\] = 0\.0f;\n\s*\{"
 
 
 def _bmm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -10286,7 +10509,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 #define DESTINATION                                                          \
     constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr},     \
-        false, matmul2d_descriptor::mode::multiply_accumulate);              \
+        false, matmul2d_descriptor::mode::{mode});                           \
     matmul2d<desc, execution_simdgroups<{groups}>> op;                       \
     auto c = op.get_destination_cooperative_tensor<{left}, {right}, {dtype}>();
 kernel void capacity(device int* out [[buffer(0)]],
@@ -10333,6 +10556,7 @@ def _slots_agree(op: coop_layout.DestinationOp, dtype: str, groups: int) -> bool
                 left=op.left,
                 right=op.right,
                 dtype=t,
+                mode=op.mode,
             )
         )
         for t in (op.acc, dtype)
@@ -10356,8 +10580,10 @@ def _slots_agree(op: coop_layout.DestinationOp, dtype: str, groups: int) -> bool
 
 def _destination_agrees(msl: str, dtype: str) -> bool:
     """:func:`_slots_agree` for the first op of a kernel's MSL."""
-    ((m, n, k, tl, tr),) = re.findall(
-        r"matmul2d_descriptor\((\d+), (\d+), (\d+), (true|false), (true|false)", msl
+    ((m, n, k, tl, tr, mode),) = re.findall(
+        r"matmul2d_descriptor\((\d+), (\d+), (\d+), (true|false), (true|false), "
+        r"false, matmul2d_descriptor::mode::(\w+)\)",
+        msl,
     )
     ((left, right),) = re.findall(
         rf"_mpp_op_0\.get_destination_cooperative_tensor<({_TENSOR_TYPE}), "
@@ -10368,7 +10594,7 @@ def _destination_agrees(msl: str, dtype: str) -> bool:
         int(t) for t in re.findall(r"constexpr uint _TG_SIZE_[XYZ] = (\d+);", msl)
     )
     op = coop_layout.DestinationOp(
-        int(m), int(n), int(k), tl == "true", tr == "true", left, right, "float"
+        int(m), int(n), int(k), tl == "true", tr == "true", left, right, "float", mode
     )
     return _slots_agree(op, dtype, threads // 32)
 
@@ -10458,11 +10684,40 @@ class TestMppTileStore(unittest.TestCase):
         self.assertIn("matmul2d_descriptor", msl)
         self.assertNotIn("_mpp_store", msl)
 
+    def test_run_stores(self) -> None:
+        """An element-wise store writes four slots at a time, with one vector
+        store where they are consecutive elements from an aligned address and
+        slot by slot otherwise: at whole and edge tiles, into rows that start
+        off a vector's alignment and into a column-major output."""
+        config = helion.Config(block_sizes=[32, 64, 32], num_warps=4)
+        bf = torch.bfloat16
+        for m, k, n in ((80, 96, 72), (80, 96, 90)):
+            x, y = _randn(m, k), _randn(k, n)
+            for out in (
+                torch.empty(m, n, dtype=bf, device=DEVICE),
+                torch.empty(m, n + 1, dtype=bf, device=DEVICE)[:, 1:],
+                torch.empty(n, m, dtype=bf, device=DEVICE).T,
+            ):
+                with self.subTest(
+                    shape=(m, k, n),
+                    strides=out.stride(),
+                    offset=out.storage_offset(),
+                ):
+                    res, _, msl = _run(tile_store_mm, (x, y, out), config)
+                    _close(res, _mm(x, y) + y[0].cpu().double())
+                    self.assertIs(res, out)
+                    self.assertIn("_rs_o[_er] = (long)(", msl)
+
     def test_destination_probe(self) -> None:
         """The probe the tile store asks (``coop_layout``) agrees with each
         thread's slots read back to the host, for half and bfloat
-        destinations at one, four and eight SIMD groups."""
-        for dtype in ("half", "bfloat"):
+        destinations at one, four and eight SIMD groups, of an op in either
+        mode."""
+        for dtype, mode in (
+            ("half", "multiply_accumulate"),
+            ("bfloat", "multiply_accumulate"),
+            ("half", "multiply"),
+        ):
             for m, n, k, groups in (
                 (32, 128, 256, 4),
                 (64, 128, 256, 8),
@@ -10477,8 +10732,9 @@ class TestMppTileStore(unittest.TestCase):
                     f"tensor<device {dtype}, extents<int32_t, {k}, {m}>, tensor_inline>",
                     f"tensor<device {dtype}, extents<int32_t, {k}, {n}>, tensor_inline>",
                     "float",
+                    mode,
                 )
-                with self.subTest(dtype=dtype, op=(m, n, k), groups=groups):
+                with self.subTest(dtype=dtype, op=(m, n, k), groups=groups, mode=mode):
                     self.assertEqual(
                         coop_layout.same_destination_layout(op, dtype, groups, True),
                         _slots_agree(op, dtype, groups),
@@ -10489,8 +10745,8 @@ class TestMppTileStore(unittest.TestCase):
 class TestMppBatched(unittest.TestCase):
     """``bmm``, ``bmm.dtype``, ``baddbmm`` and ``@`` on 3-D tiles, whose
     batch block holds one index: one rank-2 op on that index's matrices.
-    And ``mm``/``bmm`` with no acc over a ':' K: the op fills a fresh
-    cooperative tensor with zeros."""
+    And ``mm``/``bmm`` with no acc over a ':' K: the op writes a fresh
+    cooperative tensor in multiply mode."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -10654,20 +10910,27 @@ class TestMppBatched(unittest.TestCase):
         self._check(bmm_4d, (x4, y4), None, _bmm(x4, y4), r"_mpp_[ab]_x1 \* \d+\)")
         x = torch.randn(3, 48, 32, device=DEVICE, dtype=h)
         y = torch.randn(3, 32, 40, device=DEVICE, dtype=h)
-        self._check(bmm_sum_scalar, (x, y), None, 3 * _bmm(x, y), _ZERO_FILL)
+        self._check(bmm_sum_scalar, (x, y), None, 3 * _bmm(x, y), _FRESH, _FRESH_FILL)
         self._check(matmul_op3, (xf, yf), None, _bmm(xf, yf), *_BATCH_VIEW)
 
     def test_no_acc(self) -> None:
+        """A matmul with no acc writes its result in multiply mode, with no
+        fill of zeros at the op; a view of an outer index that may be out of
+        range fills the result instead where the view is empty."""
         x = torch.randn(48, 64, device=DEVICE)
         y = torch.randn(64, 40, device=DEVICE)
         for config in (None, helion.Config(block_sizes=[32, 32])):
-            self._check(mm_colon, (x, y), config, _mm(x, y) + 1, _ZERO_FILL)
+            self._check(
+                mm_colon, (x, y), config, _mm(x, y) + 1, _FRESH, absent=(_ZERO_FILL,)
+            )
         k = torch.randn(40, 64, device=DEVICE)
-        self._check(mm_loop, (x, k), None, _mm(x, k.T), _ZERO_FILL)
-        self._check(matmul_op2, (x, y), None, _mm(x, y), _ZERO_FILL)
+        self._check(mm_loop, (x, k), None, _mm(x, k.T), _FRESH, absent=(_ZERO_FILL,))
+        self._check(matmul_op2, (x, y), None, _mm(x, y), _FRESH, absent=(_ZERO_FILL,))
         xs = torch.randn(3, 48, 64, device=DEVICE)
         ys = torch.randn(3, 64, 40, device=DEVICE)
-        self._check(mm_carry_sum, (xs, ys), None, _bmm(xs, ys).sum(0), _ZERO_FILL)
+        self._check(
+            mm_carry_sum, (xs, ys), None, _bmm(xs, ys).sum(0), _FRESH, _FRESH_FILL
+        )
 
     def test_seed_and_partner_results(self) -> None:
         """A result with no acc as another op's seed goes through threadgroup
@@ -10835,10 +11098,13 @@ class TestMppInt8(_MppCase):
 
     def test_group_products(self) -> None:
         """Each group's product scaled into a float carry, also with M's
-        rows on lanes.  The int32 product is read through its
-        materialization: an op's destinations of two dtypes may lay out
-        differently, so the fold holds only a carry of the product's dtype
-        (``mpp_matmul._plan_fold``; TestMppFold.test_int_carry)."""
+        rows on lanes.  Where the GPU's int32 tensors keep a float's bits,
+        the carry is a fold held as its bits in an int32 tensor of the
+        product's op, which has no float destination
+        (``mpp_matmul._plan_fold``; TestMppFold.test_float_carry_of_int8_products),
+        so the product needs no materialization; elsewhere it is read
+        through one."""
+        folds = coop_layout.int_destination_keeps_bits(on_gpu=True)
         x, y = self.x, self.y
         s = torch.rand(3, 48, device=DEVICE)
         groups = torch.einsum(
@@ -10851,8 +11117,12 @@ class TestMppInt8(_MppCase):
             with self.subTest(config=config):
                 out, code, msl = _run(i8_group_products, (x, y, s), config)
                 self.assertEqual(code.count("_helion_mpp_run("), 1)
-                self.assertNotIn("fold=True", code)
-                self.assertIn("_mpp_mat", msl)
+                if folds:
+                    self.assertIn("fold=True, bits='float'", code)
+                    self.assertNotIn("_mpp_mat", msl)
+                else:
+                    self.assertNotIn("fold=True", code)
+                    self.assertIn("_mpp_mat", msl)
                 torch.testing.assert_close(
                     out.cpu().double(), ref, rtol=1e-6, atol=1e-2
                 )
@@ -10968,13 +11238,80 @@ def fold_reads_its_seed(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(**S)
+def fold_grouped_int8(
+    xq: torch.Tensor,
+    q: torch.Tensor,
+    sx: torch.Tensor,
+    xs: torch.Tensor,
+    sw: torch.Tensor,
+    bw: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped int8 quantization, as a W4A8 matmul computes it: each 32-deep
+    K tile's int32 product of int8 activations and 4-bit codes shifted to
+    int8 (a computed operand, so staged), scaled by its row's and column's
+    group scales, plus the zero-point term, into a float carry."""
+    m, k = xq.size()
+    _, n = q.size()
+    out = torch.empty([m, n], dtype=torch.float16, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            g = tk.begin // 32
+            w = (q[tk, tn].to(torch.int32) - 8).to(torch.int8)
+            d = hl.dot(xq[tm, tk], w, out_dtype=torch.int32)
+            acc = (
+                acc
+                + d.to(torch.float32) * sx[tm, g][:, None] * sw[g, tn][None, :]
+                + xs[tm, g][:, None] * bw[g, tn][None, :]
+            )
+        out[tm, tn] = acc.to(torch.float16)
+    return out
+
+
+@helion.kernel(**S)
+def fold_int8_seeded(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A float carry of int8 products seeded at 0.5, stored as ``out``'s
+    dtype."""
+    m, k = x.size()
+    _, n = y.size()
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.full([tm, tn], 0.5, dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            d = hl.dot(x[tm, tk], y[tk, tn], out_dtype=torch.int32)
+            acc = acc + d.to(torch.float32) * s[tk.begin // 32, tn][None, :]
+        out[tm, tn] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(**S)
+def fold_int8_row_sums(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """A float carry of int8 products read in the Scalar layout after its
+    loop: a row sum."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            d = hl.dot(x[tm, tk], y[tk, :], out_dtype=torch.int32)
+            acc = acc + d.to(torch.float32) * s[tk.begin // 32, :][None, :]
+        out[tm] = acc.sum(1)
+    return out
+
+
 @_requires_mps
 class TestMppFold(_MppCase):
     """A K loop carry that each K tile's product updates element-wise is
     held as a second cooperative tensor of the product's op, of the carry's
-    dtype; an element loop updates it after each op, reading the product at
-    the same index, so the product needs no materialization.  A carry the
-    planner can't hold so keeps the product's materialization."""
+    dtype (a float32 carry of int8 products as its bits in an int32 one); an
+    element loop updates it after each op, reading the product at the same
+    index, so the product needs no materialization.  A carry the planner
+    can't hold so keeps the product's materialization."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -11051,6 +11388,101 @@ class TestMppFold(_MppCase):
                 self.assertEqual(len(set(descriptors)), 1, descriptors)
                 _close(out, _mm(x, y).sum(1))
 
+    @_float_bits_fold
+    def test_float_carry_of_int8_products(self) -> None:
+        """A float carry of int8 per-tile products is a fold too, held as its
+        bits in an int32 tensor of the product's op: MPP has no float
+        destination for int8 operands.  Without the product's
+        materialization, a 128-row tile fits in threadgroup memory."""
+        torch.manual_seed(0)
+
+        def inputs(m: int, n: int, k: int = 96) -> tuple[torch.Tensor, ...]:
+            g = k // 32
+            return (
+                torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE),
+                torch.randint(0, 16, (k, n), dtype=torch.uint8, device=DEVICE),
+                torch.rand(m, g, device=DEVICE) * 0.01 + 1e-3,
+                torch.randn(m, g, device=DEVICE),
+                torch.rand(g, n, device=DEVICE) * 0.02,
+                torch.randn(g, n, device=DEVICE) * 0.01,
+            )
+
+        def ref(xq, q, sx, xs, sw, bw):
+            m, k = xq.shape
+            g = k // 32
+            tiles = torch.einsum(
+                "mgk,gkn->gmn",
+                _d(xq).view(m, g, 32),
+                (_d(q) - 8).view(g, 32, q.shape[1]),
+            )
+            scale = _d(sx).T[:, :, None] * _d(sw)[:, None, :]
+            return (tiles * scale).sum(0) + _d(xs) @ _d(bw)
+
+        for (m, n), config in (
+            ((48, 40), helion.Config(block_sizes=[16, 16])),
+            ((48, 40), helion.Config(block_sizes=[32, 32], num_warps=4)),
+            ((160, 136), helion.Config(block_sizes=[64, 64], num_warps=4)),
+            ((160, 136), helion.Config(block_sizes=[128, 64], num_warps=4)),
+            ((4, 40), helion.Config(block_sizes=[16, 16])),
+        ):
+            with self.subTest(m=m, n=n, config=config):
+                args = inputs(m, n)
+                out, code, msl = _run(fold_grouped_int8, args, config)
+                self._folded(code, msl)
+                self.assertIn("bits='float'", code)
+                self.assertIn("as_type<float>(*_it)", msl)
+                want = ref(*args)
+                err = (out.cpu().double() - want).abs().max() / want.abs().max()
+                self.assertLess(err.item(), 1e-3)
+
+    @_float_bits_fold
+    def test_float_carry_of_int8_products_seeded_and_stored(self) -> None:
+        """The fold's fill is the seed's bits, and its stores read the carry
+        as float32: element-wise for a float32 output (the op has no float
+        destination), through a tile of the op's own int32 destination for
+        an int32 one."""
+        torch.manual_seed(0)
+        x = torch.randint(-127, 128, (48, 96), dtype=torch.int8, device=DEVICE)
+        y = torch.randint(-127, 128, (96, 40), dtype=torch.int8, device=DEVICE)
+        # Powers of two: every partial sum is exact in float32.
+        s = 2.0 ** torch.randint(-2, 2, (3, 40), device=DEVICE).float()
+        tiles = torch.einsum(
+            "mgk,gkn->gmn", _d(x).view(48, 3, 32), _d(y).view(3, 32, 40)
+        )
+        want = 0.5 + (tiles * _d(s)[:, None, :]).sum(0)
+        config = helion.Config(block_sizes=[16, 16])
+        for dtype, expect in ((torch.float32, want), (torch.int32, want.trunc())):
+            with self.subTest(dtype=dtype):
+                out = torch.empty(48, 40, dtype=dtype, device=DEVICE)
+                out, code, msl = _run(fold_int8_seeded, (x, y, s, out), config)
+                self._folded(code, msl)
+                self.assertIn("as_type<int>(0.5f)", msl)
+                if dtype == torch.int32:
+                    self.assertIn("_mpp_store0.store(", msl)
+                else:
+                    self.assertNotIn("_mpp_store", msl)
+                torch.testing.assert_close(out.cpu().double(), expect, rtol=0, atol=0)
+
+    @_float_bits_fold
+    def test_float_carry_of_int8_products_read_after_the_loop(self) -> None:
+        """A row sum after the loop reads the fold's materialization, a float
+        tile of the bits' values."""
+        torch.manual_seed(0)
+        x = torch.randint(-127, 128, (48, 96), dtype=torch.int8, device=DEVICE)
+        y = torch.randint(-127, 128, (96, 32), dtype=torch.int8, device=DEVICE)
+        s = torch.rand(3, 32, device=DEVICE)
+        tiles = torch.einsum(
+            "mgk,gkn->gmn", _d(x).view(48, 3, 32), _d(y).view(3, 32, 32)
+        )
+        want = (tiles * _d(s)[:, None, :]).sum(0).sum(1)
+        out, code, msl = _run(
+            fold_int8_row_sums, (x, y, s), helion.Config(block_sizes=[16])
+        )
+        self.assertEqual(code.count("fold=True"), 1)
+        self.assertIn("as_type<float>(*_it)", msl)
+        self.assertRegex(msl, r"threadgroup float _mpp_mat\w*\[")
+        torch.testing.assert_close(out.cpu().double(), want, rtol=1e-6, atol=1e-2)
+
     def test_kept_in_the_scalar_layout(self) -> None:
         """A carry seeded from a load, one product that updates two carries,
         and a carry whose update reads its seed, read the product through its
@@ -11067,6 +11499,669 @@ class TestMppFold(_MppCase):
         out, code, msl = _run(fold_reads_its_seed, (x, y), config)
         self._not_folded(code, msl)
         _close(out, 0.5 + _mm(x, y))
+
+
+def _nibble_codes(wpt: torch.Tensor, signed: bool) -> torch.Tensor:
+    """The 4-bit codes of ``wpt`` [N, K / 2] as float64 [N, K]: element k is
+    nibble k % 2 of byte k // 2, the low nibble first; signed codes are two's
+    complement."""
+    b = wpt.cpu().to(torch.int16)
+    q = torch.stack([b & 15, (b >> 4) & 15], -1).flatten(-2)
+    return (torch.where(q >= 8, q - 16, q) if signed else q).double()
+
+
+@helion.kernel(**S)
+def nibble_int8_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """int8 x signed 4-bit codes, unpacked from bytes packed along K
+    (wpt [N, K / 2]), accumulated by the op: an int4b view."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.int32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.int32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            w = ((nib ^ 8) - 8).to(torch.int8)
+            acc = hl.dot(xq[tm, tk], w.T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_int8_fold(
+    xq: torch.Tensor, wpt: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """W4A8 with 64-wide weight groups: each K tile's int8 x int4b product,
+    scaled by its group's column scales, into a float carry."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=torch.int32
+            )
+            acc = acc + d.to(torch.float32) * s[tk.begin // 64, tn][None, :]
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_half_acc(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """half x unsigned 4-bit codes, accumulated by the op: a uint4b view."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_half_fold(
+    x: torch.Tensor,
+    xs: torch.Tensor,
+    wpt: torch.Tensor,
+    s: torch.Tensor,
+    b: torch.Tensor,
+) -> torch.Tensor:
+    """W4A16 on unsigned codes with 64-wide groups: each K tile's half x
+    uint4b product times its group's scales, plus the bias times the
+    activations' group sums (xs [M, K / 64]), into a float carry."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float16, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(x[tm, tk], nib.to(torch.float16).T, out_dtype=torch.float32)
+            g = tk.begin // 64
+            acc = (
+                acc
+                + d * s[g, tn].to(torch.float32)[None, :]
+                + xs[tm, g][:, None] * b[g, tn].to(torch.float32)[None, :]
+            )
+        out[tm, tn] = acc.to(torch.float16)
+    return out
+
+
+@helion.kernel(**S)
+def nibble_bf16_signed(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """bfloat x signed 4-bit codes: an int4b view beside a bfloat left."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], ((nib ^ 8) - 8).to(torch.bfloat16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_float_staged_left(
+    d: torch.Tensor, wpt: torch.Tensor, k: hl.constexpr, half_codes: hl.constexpr
+) -> torch.Tensor:
+    """A bfloat left built from a vector loaded before the K loop, which is
+    staged into a float32 tile (``_stage_in_float``), beside signed codes
+    converted to bfloat, or to half (``half_codes``)."""
+    m = d.size(0)
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=d.device)
+    for tm, tn in hl.tile([m, n]):
+        dt = d[tm]
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a = (dt[:, None] + hl.zeros([tm, tk], dtype=torch.float32)).to(
+                torch.bfloat16
+            )
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            codes = (nib ^ 8) - 8
+            w = codes.to(torch.float16) if half_codes else codes.to(torch.bfloat16)
+            acc = hl.dot(a, w.T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_from_one(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """Codes from k = 1 on: the K loop starts at an odd code, so its tiles
+    don't start at a low nibble."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(1, k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_kn(x: torch.Tensor, wkn: torch.Tensor) -> torch.Tensor:
+    """Codes read from a [K / 2, N] view whose K dim has unit stride (the
+    transpose of a packed [N, K / 2]), unpacked as [K, N] with no permute."""
+    m, k = x.size()
+    n = wkn.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wkn[tk.index // 2, tn].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[:, None]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16), acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@_requires_mps
+class TestMppNibbles(_MppCase):
+    """A right operand that unpacks 4-bit codes from bytes packed two to a
+    byte along K is read by the op itself, as MPP's 4-bit type of the
+    bytes: ``int4b_format`` for signed codes (beside an int8 or 16-bit
+    float left), ``uint4b_format`` for unsigned ones (beside a 16-bit
+    float), with nothing unpacked or staged."""
+
+    def _viewed(self, msl: str, fmt: str) -> None:
+        self.assertRegex(msl, rf"tensor<device {fmt}, d?extents<int32_t, \d+")
+        self.assertNotIn("_mpp_tile", msl)
+        self.assertNotIn("threadgroup_barrier", msl)
+
+    @_mpp_4bit_formats
+    def test_int8_by_signed_codes(self) -> None:
+        torch.manual_seed(0)
+        for (m, k, n), config in (
+            ((48, 256, 64), helion.Config(block_sizes=[16, 32, 64])),
+            ((48, 256, 64), helion.Config(block_sizes=[32, 64, 128], num_warps=4)),
+            # M, N and K tails: the view's extents end at the tensor.
+            ((40, 288, 72), helion.Config(block_sizes=[32, 32, 64], num_warps=2)),
+        ):
+            with self.subTest(shape=(m, k, n), config=config):
+                xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                out, _, msl = _run(nibble_int8_acc, (xq, wpt), config)
+                self._viewed(msl, "int4b_format")
+                ref = _d(xq) @ _nibble_codes(wpt, signed=True).T
+                torch.testing.assert_close(out.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    @_float_bits_fold
+    def test_int8_by_signed_codes_folded(self) -> None:
+        torch.manual_seed(0)
+        for (m, k, n), config in (
+            ((64, 256, 128), helion.Config(block_sizes=[32, 128], num_warps=4)),
+            ((64, 256, 128), helion.Config(block_sizes=[64, 64], num_warps=4)),
+            ((50, 192, 200), helion.Config(block_sizes=[16, 64], num_warps=2)),
+        ):
+            with self.subTest(shape=(m, k, n), config=config):
+                xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                s = torch.rand(k // 64, n, device=DEVICE) + 0.5
+                out, code, msl = _run(nibble_int8_fold, (xq, wpt, s), config)
+                self._viewed(msl, "int4b_format")
+                self.assertIn("fold=True, bits='float'", code)
+                q = _nibble_codes(wpt, signed=True)
+                ref = torch.zeros(m, n, dtype=torch.float64)
+                for g in range(k // 64):
+                    part = (
+                        _d(xq)[:, g * 64 : (g + 1) * 64] @ q[:, g * 64 : (g + 1) * 64].T
+                    )
+                    ref += part * _d(s)[g][None, :]
+                # float32 adds of exact int32 products: rounding relative to
+                # the largest output.
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-6 * ref.abs().max().item(), rtol=0
+                )
+
+    @_mpp_4bit_formats
+    def test_half_by_unsigned_codes(self) -> None:
+        torch.manual_seed(0)
+        for (m, k, n), config in (
+            ((48, 256, 64), helion.Config(block_sizes=[16, 32, 64])),
+            ((48, 256, 64), helion.Config(block_sizes=[16, 32, 32])),
+            ((40, 288, 72), helion.Config(block_sizes=[32, 64, 64], num_warps=4)),
+        ):
+            with self.subTest(shape=(m, k, n), config=config):
+                x = torch.randn(m, k, device=DEVICE).half()
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                out, _, msl = _run(nibble_half_acc, (x, wpt), config)
+                self._viewed(msl, "uint4b_format")
+                _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+    def test_codes_the_op_cant_read(self) -> None:
+        """MPP takes 4-bit codes only at K tiles of multiples of 32
+        (``MPPTensorOpsMatMul2dImpl.h``), and a view of them starts at a
+        byte: a K tile of 16, or a K loop from an odd k, keeps the codes a
+        computed, staged operand, with the kernel's results."""
+        torch.manual_seed(0)
+        x = torch.randn(48, 256, device=DEVICE).half()
+        wpt = torch.randint(0, 256, (64, 128), dtype=torch.uint8, device=DEVICE)
+        codes = _nibble_codes(wpt, signed=False)
+        for kernel, config, ref in (
+            (nibble_half_acc, helion.Config(block_sizes=[16, 32, 16]), _d(x) @ codes.T),
+            (
+                nibble_from_one,
+                helion.Config(block_sizes=[16, 32, 64]),
+                _d(x)[:, 1:] @ codes[:, 1:].T,
+            ),
+        ):
+            with self.subTest(kernel=kernel.name):
+                out, _, msl = _run(kernel, (x, wpt), config)
+                self.assertNotIn("4b_format", msl)
+                self.assertIn("threadgroup_barrier", msl)
+                _close(out, ref)
+
+    @_mpp_4bit_formats
+    def test_half_by_unsigned_codes_folded(self) -> None:
+        """W4A16's per-group form on the raw unsigned codes."""
+        torch.manual_seed(0)
+        m, k, n = 50, 192, 136
+        x = torch.randn(m, k, device=DEVICE).half()
+        xs = x.float().view(m, k // 64, 64).sum(-1)
+        wpt = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE)
+        s = (torch.rand(k // 64, n, device=DEVICE) * 0.02).half()
+        b = (torch.randn(k // 64, n, device=DEVICE) * 0.01).half()
+        q = _nibble_codes(wpt, signed=False)
+        w = q * _d(s).repeat_interleave(64, 0).T + _d(b).repeat_interleave(64, 0).T
+        ref = _d(x) @ w.T
+        for config in (
+            helion.Config(block_sizes=[32, 64], num_warps=2),
+            helion.Config(block_sizes=[64, 128], num_warps=8),
+        ):
+            with self.subTest(config=config):
+                out, code, msl = _run(nibble_half_fold, (x, xs, wpt, s, b), config)
+                self._viewed(msl, "uint4b_format")
+                self.assertIn("fold=True", code)
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=2e-3, rtol=2e-3
+                )
+
+    @_mpp_4bit_formats
+    def test_bfloat_by_signed_codes(self) -> None:
+        torch.manual_seed(0)
+        x = torch.randn(40, 256, device=DEVICE).bfloat16()
+        wpt = torch.randint(0, 256, (48, 128), dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_bf16_signed, (x, wpt), helion.Config(block_sizes=[32, 32, 64])
+        )
+        self._viewed(msl, "int4b_format")
+        _close(out, _d(x) @ _nibble_codes(wpt, signed=True).T)
+
+    @_mpp_4bit_formats
+    def test_k_tails_shorter_than_32_codes(self) -> None:
+        """A last K tile of 14 or 16 codes on the view: MPP requires a K
+        tile of 32 codes, not a K extent, and zero-fills past it."""
+        torch.manual_seed(0)
+        for k, config in ((270, [16, 32, 64]), (272, [16, 32, 32])):
+            xq = torch.randint(-127, 128, (32, k), dtype=torch.int8, device=DEVICE)
+            x = torch.randn(32, k, device=DEVICE).half()
+            wpt = torch.randint(
+                0, 256, (48, (k + 1) // 2), dtype=torch.uint8, device=DEVICE
+            )
+            for kernel, a, signed in (
+                (nibble_int8_acc, xq, True),
+                (nibble_half_acc, x, False),
+            ):
+                with self.subTest(k=k, kernel=kernel.name):
+                    out, _, msl = _run(
+                        kernel, (a, wpt), helion.Config(block_sizes=config)
+                    )
+                    self._viewed(msl, "int4b_format" if signed else "uint4b_format")
+                    ref = _d(a) @ _nibble_codes(wpt, signed=signed)[:, :k].T
+                    if signed:
+                        torch.testing.assert_close(out.cpu().double(), ref)
+                    else:
+                        _close(out, ref)
+
+    def test_codes_a_tile_broadcasts(self) -> None:
+        """Bytes [N, 1] beside a K of 32: Helion's indexing repeats the one
+        byte along K, which a view would read once, so the codes stay a
+        computed operand."""
+        x = torch.ones(16, 32, device=DEVICE).half()
+        wpt = torch.full((16, 1), 0x21, dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_half_acc,
+            (x, wpt),
+            helion.Config(block_sizes=[16, 16, 32], metal_matmul="mpp"),
+        )
+        self.assertNotIn("4b_format", msl)
+        # Element k reads nibble k % 2 of byte 0: 1, 2, 1, 2, ...
+        _close(out, torch.full((16, 16), 48.0, dtype=torch.float64))
+
+    def test_codes_beside_a_bfloat_staged_in_float(self) -> None:
+        """MPP pairs no float32 tile with 4-bit codes: beside a bfloat left
+        staged into one, the codes stay a computed operand.  Today the codes
+        beside a computed left also arrive masked, which no 4-bit view
+        matches, so this holds the outcome whatever form they take; the
+        check in ``_nibble_view`` is what keeps it when they don't."""
+        torch.manual_seed(0)
+        d = torch.randn(40, device=DEVICE)
+        wpt = torch.randint(0, 256, (48, 128), dtype=torch.uint8, device=DEVICE)
+        out, code, msl = _run(
+            nibble_float_staged_left,
+            (d, wpt, 256, False),
+            helion.Config(block_sizes=[32, 32, 64], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        self.assertTrue(_staged_as_float(msl))
+        self.assertNotIn("4b_format", msl)
+        _close(out, _bf(d)[:, None] * _nibble_codes(wpt, signed=True).sum(1))
+
+    @_mpp_4bit_formats
+    def test_codes_of_a_unit_stride_k_dim(self) -> None:
+        """[K / 2, N] bytes whose K dim has unit stride, unpacked as [K, N]."""
+        torch.manual_seed(0)
+        x = torch.randn(32, 256, device=DEVICE).half()
+        wpt = torch.randint(0, 256, (40, 128), dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_kn, (x, wpt.T), helion.Config(block_sizes=[32, 32, 64])
+        )
+        self._viewed(msl, "uint4b_format")
+        _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+
+@helion.kernel(**S)
+def dot_k_of(x: torch.Tensor, y: torch.Tensor, k: hl.constexpr) -> torch.Tensor:
+    """An accumulated matmul over a K of ``k``, which either operand's K dim
+    may broadcast from size 1."""
+    m = x.size(0)
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def dot_last_column(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """An accumulated matmul into column 3 of four, over a tile of N that
+    begins at 3."""
+    m, k = x.size()
+    out = torch.zeros([m, 4], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([0, 3], [m, 4]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def mixed_full_k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Operands of two float dtypes over a ``:`` K: one op."""
+    m, _ = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = hl.dot(x[tm, :], y[:, tn])
+    return out
+
+
+@helion.kernel(**S)
+def mixed_tile_products(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Each K tile's product of operands of two float dtypes, without an
+    acc, added into a float32 carry."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            acc = acc + hl.dot(x[tm, tk], y[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_f32_left(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """float32 activations times unsigned codes converted to half: MPP has
+    no float x uint4b op, so the codes stay a computed half operand."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def mixed_zero_point(
+    xq: torch.Tensor,
+    q: torch.Tensor,
+    sx: torch.Tensor,
+    xs: torch.Tensor,
+    sw: torch.Tensor,
+    bw: torch.Tensor,
+) -> torch.Tensor:
+    """W4A8 with one activation scale per row: the int8 products' carry,
+    then the zero-point term as a float32 x float16 matmul over the groups
+    (``xs [M, G]`` by ``bw [G, N]``)."""
+    m, k = xq.size()
+    n = q.size(1)
+    groups = xs.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            w = (q[tk, tn].to(torch.int32) - 8).to(torch.int8)
+            d = hl.dot(xq[tm, tk], w, out_dtype=torch.int32)
+            acc = acc + d.to(torch.float32) * sw[tk.begin // 32, tn][None, :]
+        zp = hl.zeros([tm, tn], dtype=torch.float32)
+        for tg in hl.tile(groups):
+            zp = hl.dot(xs[tm, tg], bw[tg, tn], acc=zp)
+        out[tm, tn] = acc * sx[tm][:, None] + zp
+    return out
+
+
+@_requires_mps
+class TestMppBroadcastViews(_MppCase):
+    """A size-1 operand dim that a tile indexes over a larger extent
+    broadcasts: every load reads its one element.  A device view, whose
+    extent is the dim's size, would read it once, so such an operand is
+    staged."""
+
+    def test_k_dim_of_size_one(self) -> None:
+        torch.manual_seed(0)
+        config = helion.Config(block_sizes=[16, 16, 32], metal_matmul="mpp")
+        for x, y in (
+            (
+                torch.randn(16, 32, device=DEVICE).half(),
+                torch.randn(1, 24, device=DEVICE).half(),
+            ),
+            (
+                torch.randn(16, 1, device=DEVICE).half(),
+                torch.randn(32, 24, device=DEVICE).half(),
+            ),
+        ):
+            with self.subTest(x=tuple(x.shape), y=tuple(y.shape)):
+                out, code, _ = _run(dot_k_of, (x, y, 32), config)
+                self.assertIn("_helion_mpp_run(", code)
+                _close(out, _d(x).expand(16, 32) @ _d(y).expand(32, 24))
+
+    def test_batch_of_one(self) -> None:
+        """A [1, K, N] right operand beside a batch of 2: every batch reads
+        its one matrix."""
+        torch.manual_seed(0)
+        x = torch.randn(2, 32, 32, device=DEVICE).half()
+        y = torch.randn(1, 32, 32, device=DEVICE).half()
+        out, code, _ = _run(
+            bmm_kloop,
+            (x, y),
+            helion.Config(block_sizes=[1, 32, 32, 32], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        _close(out, _d(x) @ _d(y).expand(2, 32, 32))
+
+    def test_one_column_past_its_begin(self) -> None:
+        """A [K, 1] right operand under an N tile that begins at 3: the load
+        drops the column dim and reads column 0, so the view's origin is 0,
+        not the tile's offset."""
+        torch.manual_seed(0)
+        x = torch.randn(16, 32, device=DEVICE).half()
+        y = torch.randn(32, 1, device=DEVICE).half()
+        out, code, _ = _run(
+            dot_last_column,
+            (x, y),
+            helion.Config(block_sizes=[16, 1, 32], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        ref = torch.zeros(16, 4, dtype=torch.float64)
+        ref[:, 3:] = _d(x) @ _d(y)
+        _close(out, ref)
+
+    def test_one_row_beside_a_base(self) -> None:
+        """``x[tile_m.index + 4, tk]`` over a one-row x: the load drops the
+        row dim and reads row 0, which a view from row 4 would miss.  The
+        cooperative op stages no operand over a size-1 M, so the config falls
+        back to another lowering."""
+        x = torch.ones(1, 32, device=DEVICE).half()
+        y = torch.ones(32, 16, device=DEVICE).half()
+        config = helion.Config(block_sizes=[1, 16, 32])
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "a staged MPP operand over a size-1 M or N"
+        ):
+            _run(literal_base_rows, (x, y), mpp_only(literal_base_rows, (x, y), config))
+        out, _, _ = _run(literal_base_rows, (x, y), config)
+        _close(out, torch.full((1, 16), 32.0, dtype=torch.float64))
+
+
+@_requires_mps
+class TestMppMixedFloats(_MppCase):
+    """MPP multiplies any two of half, bfloat and float into float: an
+    hl.dot of two float dtypes is an op too, not a reason to keep every
+    matmul of the kernel on the scalar contraction."""
+
+    def test_two_float_dtypes(self) -> None:
+        torch.manual_seed(0)
+        for a, b in (
+            (torch.float32, torch.float16),
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float16),
+            (torch.float16, torch.bfloat16),
+            (torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+        ):
+            with self.subTest(a=a, b=b):
+                x = torch.randn(48, 96, device=DEVICE).to(a)
+                y = torch.randn(96, 40, device=DEVICE).to(b)
+                config = mpp_only(
+                    mixed_dot, (x, y), helion.Config(block_sizes=[16, 16, 32])
+                )
+                out, code, _ = _run(mixed_dot, (x, y), config)
+                self._assert_mpp(code)
+                # At float32 precision, as the scalar contraction was: rounding
+                # the float32 operand to the other dtype first would be off by
+                # 2e-4 (half) to 2e-3 (bfloat) of the largest output.
+                ref = _d(x) @ _d(y)
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-5 * ref.abs().max().item(), rtol=0
+                )
+        x = torch.randn(48, 96, device=DEVICE).half()
+        y = torch.randn(96, 40, device=DEVICE)
+        for kernel, config in (
+            (mixed_full_k, helion.Config(block_sizes=[16, 16])),
+            (mixed_tile_products, helion.Config(block_sizes=[16, 16])),
+        ):
+            with self.subTest(kernel=kernel.name):
+                out, code, _ = _run(kernel, (x, y), mpp_only(kernel, (x, y), config))
+                self.assertIn("_helion_mpp_run(", code)
+                _close(out, _d(x) @ _d(y))
+        # A computed float16 lhs beside a float32 rhs, formerly a test of the
+        # scalar contraction.
+        x16, y32 = _randn(32, 48), _randn(48, 40, dtype=torch.float32)
+        out, code, _ = _run(
+            dot_mixed_dtypes, (x16, y32), mpp_only(dot_mixed_dtypes, (x16, y32), None)
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        _close(out, (2 * _d(x16)) @ _d(y32))
+
+    def test_bfloat_staged_in_float_beside_half_codes(self) -> None:
+        """A bfloat left staged into a float32 tile beside codes converted to
+        half: no 4-bit view, both operands staged, on MPP.  As in
+        TestMppNibbles.test_codes_beside_a_bfloat_staged_in_float, the codes
+        also arrive masked today; the test holds the outcome."""
+        torch.manual_seed(0)
+        d = torch.randn(40, device=DEVICE)
+        wpt = torch.randint(0, 256, (48, 128), dtype=torch.uint8, device=DEVICE)
+        out, code, msl = _run(
+            nibble_float_staged_left,
+            (d, wpt, 256, True),
+            helion.Config(block_sizes=[32, 32, 64], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        self.assertTrue(_staged_as_float(msl))
+        self.assertNotIn("4b_format", msl)
+        _close(out, _bf(d)[:, None] * _nibble_codes(wpt, signed=True).sum(1))
+
+    def test_float32_left_beside_codes(self) -> None:
+        """MPP pairs 4-bit codes with a half, bfloat or int8 left only: a
+        float32 left keeps the codes a computed half operand, on MPP."""
+        torch.manual_seed(0)
+        x = torch.randn(48, 256, device=DEVICE)
+        wpt = torch.randint(0, 256, (64, 128), dtype=torch.uint8, device=DEVICE)
+        config = helion.Config(block_sizes=[16, 32, 64], metal_matmul="mpp")
+        out, code, msl = _run(nibble_f32_left, (x, wpt), config)
+        self.assertIn("_helion_mpp_run(", code)
+        self.assertNotIn("4b_format", msl)
+        _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+    def test_zero_point_of_two_dtypes(self) -> None:
+        """Both of a per-row W4A8 kernel's matmuls on MPP with a float16
+        zero-point plane beside float32 group sums."""
+        torch.manual_seed(0)
+        m, k, n = 40, 96, 48
+        g = k // 32
+        xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+        q = torch.randint(0, 16, (k, n), dtype=torch.uint8, device=DEVICE)
+        sx = torch.rand(m, device=DEVICE) * 0.01 + 1e-3
+        xs = torch.randn(m, g, device=DEVICE)
+        sw = torch.rand(g, n, device=DEVICE) * 0.02
+        bw = (torch.randn(g, n, device=DEVICE) * 0.01).half()
+        out, code, msl = _run(
+            mixed_zero_point,
+            (xq, q, sx, xs, sw, bw),
+            helion.Config(block_sizes=[16, 16, 32], metal_matmul="mpp"),
+        )
+        # Both matmuls run on MPP (the carry's fold is a third tensor).
+        self.assertEqual(code.count("_helion_mpp_run("), 2)
+        self.assertIn("tensor<device half", msl)
+        tiles = torch.einsum(
+            "mgk,gkn->gmn", _d(xq).view(m, g, 32), (_d(q) - 8).view(g, 32, n)
+        )
+        ref = (tiles * _d(sw)[:, None, :]).sum(0) * _d(sx)[:, None] + _d(xs) @ _d(bw)
+        _close(out, ref)
 
 
 @_requires_mps
@@ -12860,13 +13955,16 @@ def epi_col_as_row(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+#: The head of an unrolled element loop: one slot at a time, or a loop that
+#: stores runs of four slots.
+_ELEMENT_LOOP = r"for \(ushort (_e[ij]) = 0; \1 < _mpp_slots; \1(?:\+\+| \+= 4)\) \{"
+
+
 def _vec_stores(msl: str) -> int:
     """How many element loops store a value read from a staged vector (an
     update's loop writes its element back instead)."""
     count = 0
-    for match in re.finditer(
-        r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{", msl
-    ):
+    for match in re.finditer(_ELEMENT_LOOP, msl):
         depth, end = 1, match.end()
         while depth:
             depth += {"{": 1, "}": -1}.get(msl[end], 0)
@@ -12999,7 +14097,10 @@ class TestMppEpilogueVectors(unittest.TestCase):
         """Two ops in one body, each staging the row vector they share (the
         two vectors, never live together, share one tile), and a row sum of
         another op's or the result's own materialization read by the store
-        (another op's sum reuses its materialization's tile)."""
+        (another op's sum reuses its materialization's tile, with the rows in
+        the Scalar layout: ``no_mpp_lines``, as the M4 Pro's layout of a
+        16 x 32 op keeps them in registers; its numbers are checked as
+        planned too)."""
         x = torch.randn(48, 64, device=DEVICE, dtype=torch.float16)
         y, w = (
             torch.randn(64, 40, device=DEVICE, dtype=torch.float16) for _ in range(2)
@@ -13016,15 +14117,19 @@ class TestMppEpilogueVectors(unittest.TestCase):
         rt = _mm(x, y)
         for bn in (16, 32):
             config = helion.Config(block_sizes=[16, bn], num_threads=[128 // bn, bn])
-            msl = self._check(
-                other_rownorm,
-                (x, y, w),
-                config,
-                _mm(x, w) / (_tile_row_sums(rt.abs(), bn) + 1),
-                vecs=(),
-                mats=1,
-            )
+            with no_mpp_lines():
+                msl = self._check(
+                    other_rownorm,
+                    (x, y, w),
+                    config,
+                    _mm(x, w) / (_tile_row_sums(rt.abs(), bn) + 1),
+                    vecs=(),
+                    mats=1,
+                )
             self.assertRegex(msl, r"_mpp_owner\)+ \{ _mpp_mat\[")
+            # And as planned where the layout keeps the rows in registers.
+            out, _, _ = _run(other_rownorm, (x, y, w), config, "lines")
+            _close(out, _mm(x, w) / (_tile_row_sums(rt.abs(), bn) + 1))
         self._check(
             own_rownorm, (x, y), None, rt / (rt.abs().sum(-1, keepdim=True) + 1), mats=1
         )
@@ -13032,7 +14137,12 @@ class TestMppEpilogueVectors(unittest.TestCase):
     def test_attention(self) -> None:
         """``examples/attention.py``'s ``acc / l_i`` divides in the store's
         element loop, so only the scores are materialized, and an M tile of
-        32 rows over a head dim of 128 fits the threadgroup's memory."""
+        32 rows over a head dim of 128 fits the threadgroup's memory; with
+        the rows in the Scalar layout (``no_mpp_lines``: in registers, ``l_i``
+        is a line, ``test_metal_mpp_lines_mps``)."""
+        patch = no_mpp_lines()
+        patch.start()
+        self.addCleanup(patch.stop)
         for shape, config in (
             ((1, 3, 72, 64), None),
             ((1, 3, 72, 64), helion.Config(block_sizes=[1, 32, 64], num_warps=4)),
@@ -13497,7 +14607,10 @@ class TestMppLaneFoldRejects(_MppCase):
                 ),
             ),
         ):
-            self._rejects(kernel, args, config, message)
+            # The row max in the Scalar layout: in registers it is stored
+            # once, after the op's loads (``mpp_lines``).
+            with no_mpp_lines():
+                self._rejects(kernel, args, config, message)
 
 
 # --- hl.dot accumulators seeded away from zero -----------------------------
@@ -15462,8 +16575,6 @@ class TestMppWholeKDotRejects(_WholeKDotCase):
             _randn(48, 48, dtype=torch.bfloat16),
         )
         self._scalar(dot_bf16_out, (xb, yb), None, _mm(xb, yb))
-        y32 = _randn(48, 40, dtype=torch.float32)
-        self._scalar(dot_mixed_dtypes, (x, y32), None, (2 * xd) @ y32.cpu().double())
         # A float32 out_dtype over a float16 acc: the product sum, rounded to
         # float32, adds to the acc, whose dtype the result takes.
         xh, yh = _randn(32, 48).half(), _randn(48, 40).half()
@@ -15636,7 +16747,7 @@ class TestMppWholeKDotRejects(_WholeKDotCase):
             dot_colon_decayed,
             (x, y),
             None,
-            "a lane loop around an MPP op would run 160 copies",
+            "a lane loop around an MPP op would run 128 copies",
         )
 
 
@@ -15644,8 +16755,7 @@ def _element_loops_with(msl: str, pattern: str) -> list[int]:
     """Where each element loop over a cooperative tensor whose body matches
     ``pattern`` starts in ``msl``."""
     starts = []
-    head = r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{"
-    for loop in re.finditer(head, msl):
+    for loop in re.finditer(_ELEMENT_LOOP, msl):
         depth, end = 1, loop.end()
         while depth:
             depth += {"{": 1, "}": -1}.get(msl[end], 0)
@@ -15691,6 +16801,32 @@ class TestMppElementStaging(_WholeKDotCase):
                 code, msl = self._mpp(lin_attn, args, config, ref, ops=2)
                 self.assertNotIn("_helion_mpp_materialize", code)
                 self._staged_from_elements(msl)
+
+    def test_fold_over_another_lane_in_the_k_loop(self) -> None:
+        """A row max of the first dot's result, over each N tile, folds the
+        lanes of its N beside the second op: the lane loop around the ops
+        runs inside their K loop, where the fold reads one iteration's
+        lanes."""
+        q, k, v = (
+            _randn(24, 64, dtype=torch.bfloat16) * 0.3,
+            _randn(72, 64, dtype=torch.bfloat16) * 0.3,
+            _randn(72, 48, dtype=torch.bfloat16),
+        )
+        out, _, msl = _run(
+            lin_attn_side_rowmax,
+            (q, k, v),
+            helion.Config(block_sizes=[32, 32], num_warps=4),
+        )
+        self.assertEqual(_ops(msl), 2)
+        qd, kd, vd = _cpu64(q, k, v)
+        s = qd @ kd.T
+        side = torch.cat(
+            [t - t.amax(-1, keepdim=True) for t in s.split(32, dim=1)], dim=1
+        )
+        p = (s.float() * 0.125).to(torch.bfloat16).double()
+        result, side_out = cast("tuple[torch.Tensor, torch.Tensor]", out)
+        _close(side_out, side)
+        _close(result, p @ vd)
 
     def test_one_value_staged_into_two_ops(self) -> None:
         """Both dots that read ``lin_attn``'s lhs stage it from the first
@@ -15999,22 +17135,6 @@ class TestMppElementStagingRejects(_WholeKDotCase):
         )
         code, _ = self._mpp(gdn_fwd_h_column_sums, args, None, ref, ops=2)
         self.assertIn("_helion_mpp_materialize", code)
-
-    def test_fold_over_another_lane_in_a_jam(self) -> None:
-        """A row max of the first dot's result folds the lanes of its N
-        beside the second op, inside the lane loop the second op is jammed
-        across."""
-        args = (
-            _randn(24, 64, dtype=torch.bfloat16) * 0.3,
-            _randn(72, 64, dtype=torch.bfloat16) * 0.3,
-            _randn(72, 48, dtype=torch.bfloat16),
-        )
-        self._rejects(
-            lin_attn_side_rowmax,
-            args,
-            helion.Config(block_sizes=[32, 32], num_warps=4),
-            "a lane loop around an MPP op holds a reduction over another lane loop",
-        )
 
     def test_batched_chain(self) -> None:
         """A batched op's result reaches the next op through a
@@ -16354,7 +17474,12 @@ class TestMppThreadgroupBudget(unittest.TestCase):
         (out, _), code, msl = _run(attention_metal, args, None)
         _close(out, expected)
         self.assertEqual(math.prod(_launch(code)), 128)
-        self.assertEqual(msl.count("for (int slice_lane_"), 1)
+        # One lane loop, which may run as a loads-first pair over the same
+        # loop variable (``mpp_matmul._loads_first``): a lane or, dealt in
+        # blocks, its block index.
+        headers = re.findall(r"for \(int (slice_lane_\w+) =", msl)
+        self.assertEqual(len(set(headers)), 1)
+        self.assertLessEqual(len(headers), 2)
         runs = [m.start() for m in re.finditer(r"_mpp_op_\d+\.run\(", msl)]
         self.assertTrue(runs)
         for pos in runs:
@@ -16492,7 +17617,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 for slice_lane_0 in range(4):
                     i = static_cast(long, slice_lane_0) * 16
                     tl.store(y + i, 1.0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(out + i, 2.0)
                 """
             ),
@@ -16501,7 +17626,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 for slice_lane_0 in range(4):
                     i = static_cast(long, slice_lane_0) * 16
                     tl.store(y + i, 1.0)
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 for slice_lane_0 in range(4):
                     i = static_cast(long, slice_lane_0) * 16
                     tl.store(out + i, 2.0)"""
@@ -16519,7 +17644,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                     i = slice_lane_0 * 16
                     t = n * 2
                     tl.store(y + i, tl.load(x + i) * t)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(w, t)
                     tl.store(out + i, tl.load(z + i))
                 """
@@ -16530,7 +17655,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 for slice_lane_0 in range(4):
                     i = slice_lane_0 * 16
                     tl.store(y + i, tl.load(x + i) * t)
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 tl.store(w, t)
                 for slice_lane_0 in range(4):
                     i = slice_lane_0 * 16
@@ -16543,7 +17668,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
             _distribute(
                 """
                 for slice_lane_0 in range(4):
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(y + slice_lane_0, 1.0)
                     tl.store(w, t)
                     t = n * 2
@@ -16552,7 +17677,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
             ),
             textwrap.dedent(
                 """\
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 for slice_lane_0 in range(4):
                     tl.store(y + slice_lane_0, 1.0)
                 tl.store(w, t)
@@ -16592,7 +17717,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                     i = slice_lane_0 * 16
                     i = i + 1
                     tl.store(y + i, 1.0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     tl.store(out + i, 2.0)
                 """,
             ),
@@ -16606,12 +17731,12 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 """,
             ),
             (
-                "loaded value read by a later run",
+                "load of a stored tensor read by a later run",
                 """
                 for slice_lane_0 in range(4):
                     q = tl.load(x + slice_lane_0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
-                    tl.store(out + slice_lane_0, q)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
+                    tl.store(x + slice_lane_0, q + 1.0)
                 """,
             ),
             (
@@ -16633,7 +17758,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 """
                 for slice_lane_0 in range(2):
                     tl.store(y + slice_lane_0, 1.0)
-                    _mpp_acc_0 = _helion_mpp_acc(0, None)
+                    _mpp_acc_0 = _helion_mpp_acc(0, a)
                     s = 0.0
                     for j in range(3):
                         s = s + tl.load(x + slice_lane_0 * 3 + j)
@@ -16644,7 +17769,7 @@ class TestMppThreadgroupBudget(unittest.TestCase):
                 """\
                 for slice_lane_0 in range(2):
                     tl.store(y + slice_lane_0, 1.0)
-                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
                 for slice_lane_0 in range(2):
                     s = 0.0
                     for j in range(3):
@@ -17426,19 +18551,57 @@ def scaled_k_rhs(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def _spread_loops(msl: str) -> list[tuple[int, int, int, str]]:
-    """Each lane loop that starts at a thread index: its thread axis, extent,
-    step and body."""
+    """Each staging lane loop dealt over a thread axis
+    (``mpp_matmul._Replicas._deal``), with its thread axis, extent, thread
+    count and body: round robin, from the thread's index by the threads, or
+    in blocks of adjacent lanes, ``b`` per thread (``lane = tid * b +
+    lane_blk``, or in runs of ``r`` of them, ``lane = tid * b + run * r +
+    lane_blk``), whose loads-first loop of loads alone, without a staging
+    write, is left out."""
+
+    def body(start: int) -> str:
+        end, depth = start, 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(msl[end], 0)
+            end += 1
+        return msl[start:end]
+
     loops = []
     for match in re.finditer(
         r"for \(int (\w*lane_\d+) = tid\[(\d)\]; \1 < (\d+); \1 \+= (\d+)\) \{", msl
     ):
-        end, depth = match.end(), 1
-        while depth:
-            depth += {"{": 1, "}": -1}.get(msl[end], 0)
-            end += 1
         axis, extent, step = (int(g) for g in match.groups()[1:])
-        loops.append((axis, extent, step, msl[match.end() : end]))
+        loops.append((axis, extent, step, body(match.end())))
+    for match in re.finditer(
+        r"for \(int (\w*lane_\d+)_blk = 0; \1_blk < (\d+); \1_blk \+= 1\) \{\s*"
+        r"auto \1 = \(\(static_cast<int>\(tid\[(\d)\]\) \* \2\) \+ \1_blk\);",
+        msl,
+    ):
+        b, axis = int(match.group(2)), int(match.group(3))
+        threads = re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)
+        assert threads is not None, msl
+        n = int(threads.group(1))
+        text = body(match.end())
+        if re.search(_STAGE_WRITE, text):
+            loops.append((axis, b * n, n, text))
+    for match in re.finditer(
+        r"for \(int (\w*lane_\d+)_blk = 0; \1_blk < (\d+); \1_blk \+= 1\) \{\s*"
+        r"auto \1 = \(\(\(static_cast<int>\(tid\[(\d)\]\) \* (\d+)\) \+ "
+        r"\(_mpp_run_\1_* \* \2\)\) \+ \1_blk\);",
+        msl,
+    ):
+        axis, b = int(match.group(3)), int(match.group(4))
+        threads = re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)
+        assert threads is not None, msl
+        n = int(threads.group(1))
+        text = body(match.end())
+        if re.search(_STAGE_WRITE, text):
+            loops.append((axis, b * n, n, text))
     return loops
+
+
+#: A staging write's store, of one element or of four (a vector).
+_STAGE_WRITE = r"\{ (\*\(\(threadgroup vec<\w+, 4>\*\)&)?_mpp_(tile|seed)\w*\["
 
 
 def _assert_one_writer(case: unittest.TestCase, code: str, msl: str) -> None:
@@ -17459,7 +18622,7 @@ def _assert_one_writer(case: unittest.TestCase, code: str, msl: str) -> None:
             case.assertNotIn("_mpp_owner", body)
     else:
         case.assertFalse(loops)
-        case.assertRegex(msl, r"_mpp_owner\w*\)+ \{ _mpp_tile")
+        case.assertRegex(msl, r"_mpp_owner\w*\)+ " + _STAGE_WRITE)
 
 
 #: A staging write that an owner test pins, in a lane loop from 0.
@@ -17472,8 +18635,10 @@ _OWNED_LANES = (
 class TestMppStagingSpread(_MppCase):
     """A lane loop staging an operand that the threads of another block's
     axis all hold, whose writes an owner test gives the thread at 0 of that
-    axis, deals its lanes out over the axis instead: thread ``t`` runs lanes
-    ``t``, ``t + n``, ... and writes them without the owner test."""
+    axis, deals its lanes out over the axis instead: thread ``t`` runs its
+    share of the lanes (a block of adjacent lanes where their loads then go
+    first, else ``t``, ``t + n``, ...) and writes them without the owner
+    test."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -17484,7 +18649,7 @@ class TestMppStagingSpread(_MppCase):
         without an owner test; return its MSL position."""
         (loop,) = _spread_loops(msl)
         self.assertEqual(loop[:3], (axis, extent, _launch(code)[axis]))
-        self.assertRegex(loop[3], r"\{ _mpp_(tile|seed)\w*\[")
+        self.assertRegex(loop[3], _STAGE_WRITE)
         self.assertNotIn("_mpp_owner", loop[3])
         return msl.index(loop[3])
 
@@ -17621,275 +18786,6 @@ class TestMppStagingSpread(_MppCase):
             self.assertFalse(_spread_loops(msl))
 
 
-_SPREAD_OWNER = "_mpp_owner = tid[0] == 0 and tid[2] == 0\n"
-_SPREAD_VALUE = "v_1 = float(slice_lane_0) * 2.0"
-_SPREAD_STAGE = (
-    "_helion_mpp_stage(_mpp_tile, tid[1] * 16 + slice_lane_0, v_1,"
-    " slice_lane_0 < 16 and _mpp_owner, (0, 2))"
-)
-
-
-def _spread_body(
-    pre: str = "",
-    run: tuple[str, ...] = (_SPREAD_VALUE, _SPREAD_STAGE),
-    extent: str = "16",
-    wrap: str | None = None,
-) -> str:
-    """A kernel body whose lane loop holds the staging statements ``run``
-    beside a K loop holding an op, after ``pre``, under ``wrap``."""
-    loop = "\n".join(
-        [
-            f"for slice_lane_0 in range({extent}):",
-            *(f"    {s}" for s in run),
-            "    for offset_3 in tl.range(0, 64, 16):",
-            "        acc = _helion_mpp_run(0)",
-        ]
-    )
-    if wrap is not None:
-        loop = f"{wrap}\n{textwrap.indent(loop, '    ')}"
-    return f"{_SPREAD_OWNER}{pre}{loop}\n"
-
-
-def _spread_value(scale: str) -> tuple[str, str]:
-    return (f"v_1 = float(slice_lane_0) * {scale}", _SPREAD_STAGE)
-
-
-def _spread_owner(test: str) -> str:
-    """A body whose staging write's last term is a name bound to ``test``."""
-    stage = _SPREAD_STAGE.replace("_mpp_owner,", "_mpp_owner_9,")
-    return _spread_body(f"_mpp_owner_9 = {test}\n", (_SPREAD_VALUE, stage))
-
-
-class TestMppStagingSpreadRule(unittest.TestCase):
-    """``_run_lane_loops_once`` on hand-built bodies at threadgroup
-    (8, 32, 1), where the staging writes pin ``tid[0]`` (8 threads) and
-    ``tid[2]``: which lane loops are dealt out over ``tid[0]``."""
-
-    def _rewrite(
-        self, source: str, tg_size: tuple[int, int, int] = (8, 32, 1)
-    ) -> list[ast.stmt]:
-        return mpp_matmul._run_lane_loops_once(
-            ast.parse(source).body,
-            set(),
-            {},
-            frozenset({"_mpp_tile", "_mpp_tile_1"}),
-            tg_size,
-        )
-
-    def _lanes(self, source: str, tg_size: tuple[int, int, int] = (8, 32, 1)) -> str:
-        """The header of the staging lane loop after the rewrite."""
-        out = self._rewrite(source, tg_size)
-        text = ast.unparse(ast.fix_missing_locations(ast.Module(out, [])))
-        (header,) = re.findall(r"for slice_lane_0 in range\(.*\):", text)
-        return header
-
-    def test_deals_lanes(self) -> None:
-        loop = self._rewrite(_spread_body())[1]
-        self.assertEqual(
-            ast.unparse(ast.fix_missing_locations(loop)).splitlines(),
-            [
-                "for slice_lane_0 in range(tid[0], 16, 8):",
-                "    v_1 = float(slice_lane_0) * 2.0",
-                (
-                    "    _helion_mpp_stage(_mpp_tile, tid[1] * 16 + slice_lane_0, v_1,"
-                    " slice_lane_0 < 16, ())"
-                ),
-            ],
-        )
-        self.assertEqual(
-            self._lanes(_spread_body(), (2, 32, 1)),
-            "for slice_lane_0 in range(tid[0], 16, 2):",
-        )
-
-    def test_uniform_inputs_deal_lanes(self) -> None:
-        """Names and control every thread of the threadgroup computes alike,
-        a write index through a name, and a per-element name of an element
-        loop, which declares its own variable."""
-        for name, source in {
-            "uniform_if_assign": _spread_body(
-                "s = 1.0\nif tgid[0] < 4:\n    s = 2.0\n", _spread_value("s")
-            ),
-            "uniform_augassign": _spread_body(
-                "s = 1.0\ns += 2.0\n", _spread_value("s")
-            ),
-            "under_uniform_if": _spread_body(wrap="if tgid[0] < 4:"),
-            "under_uniform_for": _spread_body(wrap="for i in tl.range(0, 4):"),
-            "index_through_a_name": _spread_body(
-                run=(
-                    "i_1 = tid[1] * 16 + slice_lane_0",
-                    _SPREAD_VALUE,
-                    _SPREAD_STAGE.replace("tid[1] * 16 + slice_lane_0,", "i_1,"),
-                )
-            ),
-            "element_loop_bind": _spread_body(
-                "s = 2.0\nfor _e in _helion_mpp_elements(acc):\n    s = float(tid[0])\n",
-                _spread_value("s"),
-            ),
-        }.items():
-            with self.subTest(name=name):
-                self.assertEqual(
-                    self._lanes(source), "for slice_lane_0 in range(tid[0], 16, 8):"
-                )
-
-    def _spread_alone(self, *run: str) -> None:
-        """Assert ``_Replicas.spread`` keeps a lane loop holding ``run``."""
-        body = ast.parse(
-            _SPREAD_OWNER
-            + "for slice_lane_0 in range(16):\n"
-            + "".join(f"    {s}\n" for s in run)
-        ).body
-        loop = body[1]
-        assert isinstance(loop, ast.For)
-        replicas = mpp_matmul._Replicas(body, (8, 32, 1), frozenset({"_mpp_tile"}))
-        self.assertIs(replicas.spread(loop), loop)
-
-    def test_keeps_a_collective(self) -> None:
-        """A collective in the run must run as often on every thread, even
-        one whose result no write reads."""
-        self._spread_alone(
-            "s_1 = helion_red.simd_sum(float(slice_lane_0))",
-            _SPREAD_VALUE,
-            _SPREAD_STAGE,
-        )
-
-    def test_keeps_a_carry_to_a_later_lane(self) -> None:
-        """A name a lane reads before a statement assigns it holds the
-        previous lane's value.  ``_distribute_lane_loop`` hands such a loop
-        to the jam, so only a direct call reaches ``spread`` with it."""
-        self._spread_alone(*_spread_value("s"), "s = float(slice_lane_0)")
-
-    def test_keeps(self) -> None:
-        """Kept: one case per condition of the rule, per form that binds a
-        name the run reads, per owner check and per kind of thread-varying
-        control around the loop."""
-        stage = _SPREAD_STAGE
-        tile_1 = stage.replace("_mpp_tile,", "_mpp_tile_1,")
-        cases = {
-            "range_not_constant": _spread_body(extent="n"),
-            "range_with_start": _spread_body(extent="0, 16"),
-            "reduction_in_run": _spread_body(
-                run=(
-                    "s_1 = helion_red.simd_sum(float(slice_lane_0))",
-                    "v_1 = s_1 * 2.0",
-                    stage,
-                )
-            ),
-            "threadgroup_read_in_run": _spread_body(
-                run=("v_1 = _mpp_tile_1[slice_lane_0] * 2.0", stage)
-            ),
-            "device_store_in_run": _spread_body(
-                run=(_SPREAD_VALUE, "tl.store(out + slice_lane_0, v_1, None)", stage)
-            ),
-            **{
-                f"reduction_in_write_{arg}": _spread_body(
-                    run=(_SPREAD_VALUE, stage.replace(old, new))
-                )
-                for arg, old, new in (
-                    (
-                        "index",
-                        "slice_lane_0,",
-                        "slice_lane_0 + helion_red.simd_max(0),",
-                    ),
-                    ("value", " v_1,", " helion_red.simd_max(v_1),"),
-                    ("predicate", " < 16 ", " < helion_red.simd_max(16) "),
-                )
-            },
-            "lane_jammed_name": _SPREAD_OWNER
-            + "for slice_lane_0 in range(16):\n"
-            + "    for lane_1 in range(2):\n"
-            + "        t_1 = foo(tid[0], lane_1)\n"
-            + "        for offset_3 in tl.range(0, 64, 16):\n"
-            + "            acc = _helion_mpp_run(0)\n"
-            + "        v_1 = float(slice_lane_0) * t_1\n"
-            + f"        {stage}\n",
-            "different_pins": _spread_body(
-                "_mpp_owner_1 = tid[0] == 0\n",
-                (
-                    _SPREAD_VALUE,
-                    stage,
-                    tile_1.replace("_mpp_owner, (0, 2)", "_mpp_owner_1, (0,)"),
-                ),
-            ),
-            "reads_tid": _spread_body(
-                run=("v_1 = float(slice_lane_0 + tid[0])", stage)
-            ),
-            "index_without_lane": _spread_body(
-                run=(_SPREAD_VALUE, stage.replace(" + slice_lane_0,", ","))
-            ),
-            "index_rebound": _spread_body(
-                run=(
-                    "i_1 = tid[1] * 16 + slice_lane_0",
-                    "i_1 = tid[1] * 16",
-                    _SPREAD_VALUE,
-                    stage.replace("tid[1] * 16 + slice_lane_0,", "i_1,"),
-                )
-            ),
-            "self_carry": _spread_body(
-                "s = 0.0\n",
-                ("s = s + float(slice_lane_0)", stage.replace(" v_1,", " s,")),
-            ),
-            "self_carry_two": _spread_body(
-                "s = 0.0\n",
-                (
-                    "v_1 = float(slice_lane_0)",
-                    "s = s + v_1",
-                    stage.replace(" v_1,", " s,"),
-                ),
-            ),
-            **{
-                name: _spread_body(pre, _spread_value(scale))
-                for name, pre, scale in (
-                    ("if_tid", "s = 1.0\nif tid[0] < 4:\n    s = 2.0\n", "s"),
-                    ("for_tid", "s = 1.0\nfor i in range(tid[0]):\n    s = 2.0\n", "s"),
-                    ("while_tid", "s = 1.0\nwhile tid[0] < 4:\n    s = 2.0\n", "s"),
-                    ("walrus_in_test", "if (s := float(tid[0])) > 0:\n    pass\n", "s"),
-                    ("augassign", "s = 1.0\ns += float(tid[0])\n", "s"),
-                    ("tuple_target", "s, t = (float(tid[0]), 1.0)\n", "s"),
-                    ("annassign", "s: float = float(tid[0])\n", "s"),
-                    (
-                        "for_target",
-                        "for j in range(tid[0], tid[0] + 1):\n    pass\n",
-                        "float(j)",
-                    ),
-                    ("whole_tid", "s = helper(tid)\n", "s"),
-                    ("coop_value", "s = _helion_mpp_acc(0)\n", "s"),
-                    ("subscript_store", "arr[0] = float(tid[0])\n", "arr[0]"),
-                    ("attribute_store", "o.x = float(tid[0])\n", "o.x"),
-                    ("nested_store", "o.x[0][0] = float(tid[0])\n", "o.x[0][0]"),
-                    (
-                        "bound_later_in_a_loop",
-                        "s = 1.0\nfor i in tl.range(0, 4):\n    u = s\n    s = float(tid[0])\n",
-                        "u",
-                    ),
-                    ("tid_named_axis", "j = 0\n", "tid[j]"),
-                )
-            },
-            "last_term_not_a_name": _spread_body(
-                run=(_SPREAD_VALUE, stage.replace("_mpp_owner,", "tgid[0] < 12,"))
-            ),
-            "owner_axes_mismatch": _spread_owner("tid[0] == 0"),
-            "owner_tests_tgid": _spread_owner("tgid[0] == 0 and tid[2] == 0"),
-            "owner_nonzero": _spread_owner("tid[0] == 1 and tid[2] == 0"),
-            "owner_not_equality": _spread_owner("tid[0] <= 0 and tid[2] == 0"),
-            "owner_chained": _spread_owner("tid[0] == 0 == tgid[0] and tid[2] == 0"),
-            "owner_named_axis": _spread_owner("tid[j] == 0 and tid[2] == 0"),
-            "owner_named_value": _spread_owner("tid[0] == k and tid[2] == 0"),
-            "owner_rebound": _spread_body(
-                "if tgid[0] < 1:\n    _mpp_owner = tid[0] == 0 and tid[2] == 0\n"
-            ),
-            "under_tid_if": _spread_body(wrap="if tid[0] < 4:"),
-            "under_tid1_if": _spread_body(wrap="if tid[1] < 4:"),
-            "under_tid1_else": _spread_body(wrap="if tid[1] < 4:\n    pass\nelse:"),
-            "under_tid_for": _spread_body(wrap="for i in range(tid[1]):"),
-        }
-        for name, source in cases.items():
-            with self.subTest(name=name):
-                self.assertNotIn("tid[", self._lanes(source))
-        for name, tg_size in (("two_threaded_pins", (8, 32, 4)), ("none", (1, 32, 1))):
-            with self.subTest(name=name):
-                self.assertNotIn("tid[", self._lanes(_spread_body(), tg_size))
-
-
 # --- MPP tiles that share storage ------------------------------------------
 
 
@@ -18022,7 +18918,14 @@ _ATTENTION_SHARED = (
 class TestMppTileSharing(unittest.TestCase):
     """MPP threadgroup tiles that are never live together share one tile,
     with a threadgroup barrier before each later user's first access and,
-    in a loop, after the last user's last access."""
+    in a loop, after the last user's last access.  The attention kernels
+    keep S's rows in the Scalar layout (``no_mpp_lines``), whose
+    materialization shares with P's tile: in registers, S takes no tile."""
+
+    def setUp(self) -> None:
+        patch = no_mpp_lines()
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def _attention(
         self, shape: tuple[int, ...], dtype: torch.dtype
@@ -18697,7 +19600,13 @@ class TestStagedMatmulSeedsRun(unittest.TestCase):
                     out.cpu().double(), ref, rtol=2e-2, atol=2e-1
                 )
                 self.assertIn("matmul2d_descriptor(256,", msl)
-                self.assertRegex(msl, r"for \(int lane_\d+ = tid\[0\];")
+                self.assertRegex(
+                    msl,
+                    r"for \(int lane_\d+ = tid\[0\];|"
+                    r"auto lane_\d+ = \(\(static_cast<int>\(tid\[0\]\) \* \d+\) \+ lane_\d+_blk\);|"
+                    r"auto lane_\d+ = \(\(\(static_cast<int>\(tid\[0\]\) \* \d+\) \+ "
+                    r"\(_mpp_run_lane_\d+_* \* \d+\)\) \+ lane_\d+_blk\);",
+                )
 
 
 if __name__ == "__main__":

@@ -53,6 +53,49 @@ TEMPLATE_CALLS = frozenset(
 #: registers: the casts and ``decltype``.  (``MetalBackend.pure_device_calls``)
 PURE_CALLS = TEMPLATE_CALLS | {"decltype"}
 
+#: The elementwise math the Metal standard library and torch's c10 Metal
+#: headers define for Inductor's and Helion's op overrides: each computes a
+#: register from its register arguments, with no memory access,
+#: synchronization or exchange between threads.  ``frexp`` and ``modf``
+#: (results through a reference), the ``simd_``, ``quad_`` and
+#: ``threadgroup_`` collectives, atomics, barriers and c10's random number
+#: functions are not among them.
+_METAL_MATH = frozenset(
+    {
+        "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+        "ceil", "clamp", "clz", "copysign", "cos", "cosh", "ctz", "divide",
+        "exp", "exp10", "exp2", "fabs", "fdim", "floor", "fma", "fmax", "fmin",
+        "fmod", "isfinite", "isinf", "isnan", "isnormal", "isordered",
+        "isunordered", "ldexp", "log", "log10", "log2", "mad", "max", "min",
+        "mix", "popcount", "pow", "powr", "rint", "round", "rsqrt", "saturate",
+        "select", "sign", "signbit", "sin", "sinh", "sqrt", "step", "tan",
+        "tanh", "trunc",
+    }
+)  # fmt: skip
+_C10_MATH = frozenset(
+    {
+        "max", "min", "floor_divide", "remainder", "safe_mod", "hypot",
+        "log1p", "expm1f", "sinc",
+    }
+)  # fmt: skip
+
+#: ``_METAL_MATH`` and ``_C10_MATH`` as the call paths their device-code
+#: AST spells (``metal.rint``, ``metal.precise.sin``, ``c10.metal.max``),
+#: with or without MSL's leading ``::`` (``GLOBAL_SCOPE``): what lane-loop
+#: placement may run once instead of once per lane, or move across the
+#: statements around it (``MetalBackend.pure_device_calls``).
+MATH_CALLS = frozenset(
+    f"{root}{space}.{name}"
+    for root in ("", f"{GLOBAL_SCOPE}.")
+    for space, names in (
+        ("metal", _METAL_MATH),
+        ("metal.precise", _METAL_MATH),
+        ("metal.fast", _METAL_MATH),
+        ("c10.metal", _C10_MATH),
+    )
+    for name in names
+)
+
 #: A statement ``helion_device_barrier()`` emits a threadgroup barrier over
 #: device memory (``multi_root.write_updates_once``).
 DEVICE_BARRIER = "helion_device_barrier"
@@ -286,6 +329,48 @@ def cast_source(metal_type: str, expr: str) -> str:
     """Device-code source of the MSL ``static_cast<metal_type>(expr)``, in the
     form ``parse_msl_expression`` builds: ``static_cast(metal_type, expr)``."""
     return f"static_cast({metal_type}, {expr})"
+
+
+def _cast(metal_type: str, node: ast.expr) -> ast.expr:
+    """``static_cast(metal_type, node)``, as ``cast_source`` writes it."""
+    return ast.Call(
+        ast.Name("static_cast", ast.Load()),
+        [ast.Name(metal_type, ast.Load()), node],
+        [],
+    )
+
+
+def _is_cast(node: ast.expr, metal_type: str) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "static_cast"
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == metal_type
+    )
+
+
+class _FloatSelects(ast.NodeTransformer):
+    def visit_IfExp(self, node: ast.IfExp) -> ast.expr:
+        self.generic_visit(node)
+        if not (_is_cast(node.body, "bfloat") or _is_cast(node.orelse, "bfloat")):
+            return node
+        return _cast(
+            "bfloat",
+            ast.IfExp(
+                node.test, _cast("float", node.body), _cast("float", node.orelse)
+            ),
+        )
+
+
+def float_selects(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """``stmts`` with each select of bfloat values, ``x if m else
+    static_cast(bfloat, 0)`` (a tile mask's ``_mask_to`` or a K tail's, one
+    of its values cast to bfloat), made on their float values and cast
+    back: exact, as every bfloat is a float.  Metal's compiler got bfloat
+    selects wrong in some fragment runs' operand elements, which compute
+    right with the same selects in float (``fragment_mma.MMA_FENCE``)."""
+    return [ast.fix_missing_locations(_FloatSelects().visit(s)) for s in stmts]
 
 
 def parse_msl_expression(text: str) -> ast.expr:

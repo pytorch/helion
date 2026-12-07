@@ -2825,7 +2825,7 @@ class TestPallas(TestCase):
                 # Two tiles cover [4, 12), and each reports a count of two.
                 torch.testing.assert_close(out, torch.full_like(out, 4.0))
 
-    @unittest.expectedFailure  # nested-scratch resolution bug; see _find_dma_scratch_loop TODO
+    @unittest.expectedFailure  # KNOWN_GAPS.md: pallas-nested-dma-scratch-binds-outer
     def test_fori_loop_nested_same_tensor_scratch_miscompiles(self) -> None:
         """Nested fori_loops that scratch-route the same tensor miscompile.
 
@@ -2834,8 +2834,8 @@ class TestPallas(TestCase):
         bind to the *first* matching scratch (the outer loop's) via
         ``_find_dma_scratch_loop``, while its DMA uses the inner loop's scratch,
         so each inner iteration adds to the whole-row buffer -- producing a wrong
-        result (x + 5 instead of x + 3) with no error.  xpasses once scratch
-        resolution picks the innermost (current) loop instead of first-match.
+        result (x + 5 instead of x + 3) with no error.  See ``KNOWN_GAPS.md``,
+        ``pallas-nested-dma-scratch-binds-outer``.
         """
 
         @helion.kernel(backend="pallas", static_shapes=True)
@@ -2857,6 +2857,290 @@ class TestPallas(TestCase):
             pallas_loop_type="fori_loop",
         )
         torch.testing.assert_close(out, x + 3.0)
+
+    def test_emit_pipeline_store_smaller_outer_dim(self) -> None:
+        """A 2-D emit_pipeline store whose outer dim is smaller than its block
+        size keeps the full block shape when writing to the block-sized
+        pipeline VMEM scratch (matching _padded_value_for_load)."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scale_2d(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            out = torch.empty([m, k], dtype=torch.float32, device=x.device)
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    out[tile_m, tile_k] = x[tile_m, tile_k] * 2.0
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(17, 128, device=DEVICE, dtype=torch.float32)
+        code, out = code_and_output(
+            scale_2d,
+            (x,),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("emit_pipeline", code)
+        torch.testing.assert_close(out, x * 2.0, rtol=0.0, atol=0.0)
+
+    def test_direct_tile_load_extra_mask_and_store_refusal(self) -> None:
+        """Direct-tile hl.load extra_mask zeros masked-off lanes (including
+        under emit_pipeline with outer dim < block_size), while masked
+        hl.store raises BackendUnsupported rather than silently writing."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def masked_prefix(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            out = torch.empty([m, k], dtype=torch.float32, device=x.device)
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    out[tile_m, tile_k] = hl.load(
+                        x, [tile_m, tile_k], extra_mask=(tile_k.index < 96)[None, :]
+                    )
+            return out
+
+        x = torch.ones(17, 256, device=DEVICE, dtype=torch.float32)
+        code, out = code_and_output(
+            masked_prefix,
+            (x,),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("jnp.where(", code)
+        expected = torch.cat(
+            [torch.ones(17, 96, device=DEVICE), torch.zeros(17, 160, device=DEVICE)],
+            dim=1,
+        )
+        torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+
+        @helion.kernel(backend="pallas", static_shapes=True, autotune_effort="none")
+        def masked_store(x: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                hl.store(out, [tile], x[tile], extra_mask=tile.index < 64)
+
+        with self.assertRaises(helion.exc.BackendUnsupported):
+            masked_store(
+                torch.ones(128, device=DEVICE), torch.zeros(128, device=DEVICE)
+            )
+
+        # Explicit masked hl.load on a tile.index value also honors extra_mask.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def masked_tile_index(out: torch.Tensor) -> None:
+            for tile in hl.tile(out.size(0)):
+                idx = tile.index
+                out[tile] = hl.load(idx, [slice(None)], extra_mask=idx < 64)
+
+        out_idx = torch.empty(128, device=DEVICE, dtype=torch.int32)
+        code_idx, _ = code_and_output(masked_tile_index, (out_idx,), block_sizes=[128])
+        self.assertIn("jnp.where(", code_idx)
+        expected_idx = torch.where(
+            torch.arange(128, device=DEVICE, dtype=torch.int32) < 64,
+            torch.arange(128, device=DEVICE, dtype=torch.int32),
+            torch.zeros(128, device=DEVICE, dtype=torch.int32),
+        )
+        torch.testing.assert_close(out_idx, expected_idx, rtol=0.0, atol=0.0)
+
+    def test_emit_pipeline_inplace_read_write(self) -> None:
+        """In-place read-modify-write tensors inside emit_pipeline stay on the
+        outer BlockSpec instead of streaming through write-only out_specs."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def inplace_scale(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    x[tile_m, tile_k] = x[tile_m, tile_k] * 2.0
+            return x
+
+        x = torch.arange(32 * 256, device=DEVICE, dtype=torch.float32).reshape(32, 256)
+        code, out = code_and_output(
+            inplace_scale,
+            (x.clone(),),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("emit_pipeline", code)
+        self.assertNotIn("out_specs=", code)
+        torch.testing.assert_close(out, x * 2.0, rtol=0.0, atol=0.0)
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def inplace_masked_prefix(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    x[tile_m, tile_k] = (
+                        hl.load(
+                            x,
+                            [tile_m, tile_k],
+                            extra_mask=(tile_k.index < 96)[None, :],
+                        )
+                        * 2.0
+                    )
+            return x
+
+        x17 = torch.arange(17 * 256, device=DEVICE, dtype=torch.float32).reshape(
+            17, 256
+        )
+        _, out17 = code_and_output(
+            inplace_masked_prefix,
+            (x17.clone(),),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        expected17 = torch.cat(
+            [
+                x17[:, :96] * 2.0,
+                torch.zeros((17, 160), device=DEVICE, dtype=torch.float32),
+            ],
+            dim=1,
+        )
+        torch.testing.assert_close(out17, expected17, rtol=0.0, atol=0.0)
+
+    def test_emit_pipeline_sibling_read_write_agreement(self) -> None:
+        """Sibling emit_pipeline loops agree on HBM vs outer BlockSpec."""
+        x = torch.arange(32 * 256, device=DEVICE, dtype=torch.float32).reshape(32, 256)
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def store_then_load_with_sibling(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            tmp = torch.empty_like(x)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    tmp[tile_m, tile_k] = x[tile_m, tile_k]
+                    tmp[tile_m, tile_k] = tmp[tile_m, tile_k] + 1.0
+                for tile_j in hl.tile(k):
+                    out[tile_m, tile_j] = tmp[tile_m, tile_j] * 2.0
+            return out
+
+        code_stl, out_stl = code_and_output(
+            store_then_load_with_sibling,
+            (x,),
+            block_sizes=[32, 128, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("out_specs=", code_stl)
+        torch.testing.assert_close(out_stl, (x + 1.0) * 2.0, rtol=0.0, atol=0.0)
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def inplace_then_sibling_reduce(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            out = torch.empty([m], dtype=torch.float32, device=x.device)
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    x[tile_m, tile_k] = x[tile_m, tile_k] * 2.0
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_j in hl.tile(k):
+                    acc = acc + x[tile_m, tile_j].sum(-1)
+                out[tile_m] = acc
+            return out
+
+        code_sib, out_sib = code_and_output(
+            inplace_then_sibling_reduce,
+            (x.clone(),),
+            block_sizes=[32, 128, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertNotIn("in_specs=", code_sib)
+        torch.testing.assert_close(out_sib, (x * 2.0).sum(-1), rtol=0.0, atol=0.0)
+
+    def test_emit_pipeline_branch_read_write(self) -> None:
+        """If-branch loads before a store exclude out_specs, while loads after
+        a dominating unconditional store keep streaming via out_specs."""
+        x = torch.arange(32 * 256, device=DEVICE, dtype=torch.float32).reshape(32, 256)
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def branch_load_before_store(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    if tile_k.begin == 0:
+                        value = x[tile_m, tile_k]
+                    else:
+                        value = x[tile_m, tile_k] + 1.0
+                    x[tile_m, tile_k] = value * 2.0
+            return x
+
+        code_br, out_br = code_and_output(
+            branch_load_before_store,
+            (x.clone(),),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertNotIn("out_specs=", code_br)
+        expected_br = torch.cat([x[:, :128] * 2.0, (x[:, 128:] + 1.0) * 2.0], dim=1)
+        torch.testing.assert_close(out_br, expected_br, rtol=0.0, atol=0.0)
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def store_then_branch_load(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            tmp = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    tmp[tile_m, tile_k] = x[tile_m, tile_k]
+                    if tile_k.begin == 0:
+                        value = tmp[tile_m, tile_k] + 1.0
+                    else:
+                        value = tmp[tile_m, tile_k] + 2.0
+                    tmp[tile_m, tile_k] = value
+            return tmp
+
+        code_sbr, out_sbr = code_and_output(
+            store_then_branch_load,
+            (x,),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("out_specs=", code_sbr)
+        expected_sbr = torch.cat([x[:, :128] + 1.0, x[:, 128:] + 2.0], dim=1)
+        torch.testing.assert_close(out_sbr, expected_sbr, rtol=0.0, atol=0.0)
+
+    def test_emit_pipeline_nested_read_write(self) -> None:
+        """Nested store-before-load keeps streaming via out_specs, while nested
+        read-before-write keeps out on the outer BlockSpec."""
+        x = torch.arange(32 * 256, device=DEVICE, dtype=torch.float32).reshape(32, 256)
+        x17 = torch.arange(17 * 256, device=DEVICE, dtype=torch.float32).reshape(
+            17, 256
+        )
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def nested_store_then_load(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            tmp = torch.empty_like(x)
+            for _ in hl.grid(1):
+                for tile_m in hl.tile(m):
+                    for tile_k in hl.tile(k):
+                        tmp[tile_m, tile_k] = x[tile_m, tile_k]
+                        tmp[tile_m, tile_k] = tmp[tile_m, tile_k] + 1.0
+            return tmp
+
+        code_nstl, out_nstl = code_and_output(
+            nested_store_then_load,
+            (x,),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("out_specs=", code_nstl)
+        torch.testing.assert_close(out_nstl, x + 1.0, rtol=0.0, atol=0.0)
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def nested_emit_pipeline_rmw(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            for _ in hl.grid(1):
+                for tile_m in hl.tile(m):
+                    out[tile_m, :] = x[tile_m, :] + 1.0
+                    for tile_n in hl.tile(n):
+                        out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0
+            return out
+
+        _, out_nrmw = code_and_output(
+            nested_emit_pipeline_rmw,
+            (x17,),
+            block_sizes=[32, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        torch.testing.assert_close(out_nrmw, x17 + 3.0, rtol=0.0, atol=0.0)
 
     def test_add_does_not_donate_inputs(self) -> None:
         """Verify that read-only inputs are not donated by the kernel.

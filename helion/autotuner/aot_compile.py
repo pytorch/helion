@@ -36,6 +36,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .. import runtime
+from .._compiler.backend_registry import get_backend_class
+from .._compiler.backend_registry import list_backends
 from .._compiler.compile_environment import (
     tensor_descriptor_runtime_alignment_signature,
 )
@@ -43,6 +46,7 @@ from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
 from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
 from .._compiler.output_code_utils import host_functions_read
+from .._compiler.output_code_utils import imports_helion
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
 from ..runtime.kernel import _tensor_index_class
@@ -209,7 +213,21 @@ def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
     """
     sfx = f"_c{config_idx}"
 
-    body = body.replace(f"_helion_{kernel_name}", f"_helion_{kernel_name}{sfx}")
+    # An imported device helper may share this prefix with the kernel (a
+    # kernel named tc, for instance). Only names the variant itself defines
+    # move with it. Keep references inside embedded kernel source consistent.
+    prefix = f"_helion_{kernel_name}"
+    symbols = symtable.symtable(body, "<config>", "exec").get_symbols()
+    device_names = {
+        symbol.get_name()
+        for symbol in symbols
+        if symbol.is_assigned() and symbol.get_name().startswith(prefix)
+    }
+    if device_names:
+        pattern = r"\b(?:" + "|".join(map(re.escape, sorted(device_names))) + r")\b"
+        body = re.sub(
+            pattern, lambda match: prefix + sfx + match.group()[len(prefix) :], body
+        )
 
     body = re.sub(
         rf"^(def ){kernel_name}\(",
@@ -597,22 +615,9 @@ def _referenced_globals(table: symtable.SymbolTable) -> set[str]:
     return names
 
 
-def _imports_helion(tree: ast.AST) -> bool:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name.split(".")[0] == "helion" for alias in node.names):
-                return True
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and (node.module or "").split(".")[0] == "helion"
-        ):
-            return True
-    return False
-
-
 def _key_requires_helion(source: str) -> bool:
     tree = ast.parse(source)
-    if _imports_helion(tree):
+    if imports_helion(tree):
         return True
     modules: set[str] = set()
     loaders = {"__import__"}
@@ -841,12 +846,30 @@ def generate_standalone_file(
     runtime_source: str | None = None
     runtime_references: set[str] = set()
     has_helion_deps = False
-    imports_helion = False
+    needs_helion_import = False
 
+    backend_imports = [
+        native
+        for backend in list_backends()
+        if (native := get_backend_class(backend).aot_runtime_imports())
+    ]
     for i, code in enumerate(triton_codes):
         imports, body = _split_imports_and_body(code)
+        # A runtime-backed variant can retain its own device helpers. The
+        # exact launcher import identifies the backend for this variant.
+        native_variants = [
+            (launcher, helpers)
+            for launcher, helpers in backend_imports
+            if launcher in imports
+        ]
+        runtime_launchers = {launcher for launcher, _ in native_variants}
+        static_helpers = (
+            {helper for _, helpers in native_variants for helper in helpers}
+            if dispatch_keys is not None
+            else set()
+        )
         for imp in imports:
-            if "helion" in imp:
+            if "helion" in imp and imports_helion(ast.parse(imp)):
                 if imp == "import helion.language as hl":
                     # The generated module postpones annotations. Retain the
                     # usual refusal if hl is also read by executable code.
@@ -855,10 +878,13 @@ def generate_standalone_file(
                     )
                     if "hl" not in _referenced_globals(table):
                         continue
-                if "default_cute_launcher" in imp:
-                    # CuTe does not yet expose a dependency-free launcher. Keep
-                    # its required runtime import instead of silently emitting
-                    # a module whose wrapper references an undefined name.
+                # A compiler-selected alternate helper alias gains underscores
+                # when a source parameter already owns its preferred name.
+                if (
+                    imp in runtime_launchers
+                    or imp in static_helpers
+                    or (" as " in imp and imp.rstrip("_") in static_helpers)
+                ):
                     all_imports.add(imp)
                     has_helion_deps = True
                     continue
@@ -868,16 +894,29 @@ def generate_standalone_file(
                     )
                 if "default_launcher" in imp:
                     needs_runtime = True
-                imports_helion = imports_helion or imp == "import helion"
+                needs_helion_import = needs_helion_import or imp == "import helion"
                 continue
             all_imports.add(imp)
         references = _runtime_references(body)
+        if runtime_launchers:
+            # This variant's helpers execute against the installed runtime.
+            if missing := [
+                name for name in sorted(references) if not hasattr(runtime, name)
+            ]:
+                raise ValueError(
+                    "unsupported Helion runtime helper in standalone AOT input: "
+                    + ", ".join(missing)
+                )
+            needs_helion_import = needs_helion_import or bool(references)
+        else:
+            needs_runtime = needs_runtime or bool(references)
+        # If a hand-linked variant embeds Triton's runtime, every reference
+        # in that file must also exist in the namespace its shim installs.
         runtime_references.update(references)
-        needs_runtime = needs_runtime or bool(references)
         bodies.append(_rename_config_symbols(body, kernel_name, i))
     if n > 1:
         bodies = _separate_config_names(bodies, kernel_name)
-    if has_helion_deps and imports_helion:
+    if has_helion_deps and needs_helion_import:
         # A file that imports its launcher from Helion has the package: the
         # host code of its kernel may call it (``helion.cdiv``).
         all_imports.add("import helion")

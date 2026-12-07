@@ -245,6 +245,11 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
     return decomp_table
 
 
+def _slot_itself(slot: object) -> object:
+    """What the proxy slot hook of ``_make_fx`` does for a caller without a transform."""
+    return slot
+
+
 def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     """
     We monkey patch get_proxy_slot to support Tensor/SymInt/SymFloat/SymBool in the
@@ -256,7 +261,7 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
         obj: object,
         tracer: proxy_tensor.PythonKeyTracer,
         default: object = proxy_tensor.no_default,
-        transform: Callable[[object], object] = lambda x: x,
+        transform: Callable[[object], object] = _slot_itself,
     ) -> object:
         if isinstance(obj, torch.Tensor) and not isinstance(obj, Tile):
             tracker = tracer.tensor_tracker
@@ -304,7 +309,17 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
                     raise KeyError(
                         f"Tensor {obj} not found in tensor_to_origin and is not a scalar constant"
                     )
-            return transform(tracker[obj])
+            slot = tracker[obj]
+            if isinstance(slot, torch.fx.Proxy) and transform is not _slot_itself:
+                # A tensor originated above (a host tensor, a scalar constant)
+                # has the proxy itself for its slot, where the slots torch
+                # makes hold one in their ``proxy`` field. A caller's
+                # transform is written for those: the tracer takes ``.proxy``
+                # from the slot of every tensor a traced body returns, and on
+                # the proxy itself that traces an attribute access. Give the
+                # transform a slot of torch's form.
+                slot = proxy_tensor._ProxyTensor(slot, None)
+            return transform(slot)
         if isinstance(obj, proxy_tensor.py_sym_types):
             tracker = tracer.symnode_tracker
             if obj not in tracker:
@@ -4564,14 +4579,23 @@ def fast_math_sensitive_ops(device_ir: DeviceIR, backend: Backend) -> list[str]:
     return sorted(names)
 
 
-def warn_fast_math_unused(device_ir: DeviceIR) -> None:
-    """Warn once per kernel when ``fast_math`` is off and the kernel has
-    operations the setting would speed up (``exc.FastMathUnused``)."""
+def fast_math_unused_ops(device_ir: DeviceIR) -> list[str]:
+    """The operations ``exc.FastMathUnused`` names for ``device_ir``: none when
+    ``fast_math`` is on or the backend does not warn."""
     env = CompileEnvironment.current()
     if env.settings.fast_math or not env.backend.warns_fast_math_unused:
-        return
-    ops = fast_math_sensitive_ops(device_ir, env.backend)
-    if ops:
+        return []
+    return fast_math_sensitive_ops(device_ir, env.backend)
+
+
+def warn_fast_math_unused(ops: list[str]) -> None:
+    """Warn once per kernel when ``fast_math`` is off and the kernel has
+    operations the setting would speed up (``exc.FastMathUnused``): ``ops``,
+    read from the traced graphs (``fast_math_unused_ops``), unless the backend
+    has since found that the setting changes none of the kernel's code
+    (``Backend.fast_math_reaches_code``)."""
+    backend = CompileEnvironment.current().backend
+    if ops and backend.fast_math_reaches_code():
         warning(exc.FastMathUnused(", ".join(ops)))
 
 
@@ -4614,8 +4638,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_RANDOM_OPS, func, device_ir)
         for graph in device_ir.graphs:
             rewrite_implicit_random_ops(graph.graph)
-        warn_fast_math_unused(device_ir)
+        fast_math_ops = fast_math_unused_ops(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
+        # After the backend's rewrites: a native plan they prove may ignore the setting.
+        warn_fast_math_unused(fast_math_ops)
         for graph in device_ir.graphs:
             prepare_graph_lowerings(graph.graph)
         backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)

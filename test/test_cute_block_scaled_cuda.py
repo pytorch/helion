@@ -5,11 +5,10 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from test.test_cute_block_scaled_mma import _native_config
-from test.test_cute_block_scaled_mma import _plain_scales
-
 import helion
 from helion._testing import import_example
+from helion._testing.cute_nvfp4 import native_config as _native_config
+from helion._testing.cute_nvfp4 import plain_scales as _plain_scales
 
 _examples_nvfp4_gemm = import_example("nvfp4_gemm")
 _nvfp4_w4a4_matmul_kernel = _examples_nvfp4_gemm._nvfp4_w4a4_matmul_kernel

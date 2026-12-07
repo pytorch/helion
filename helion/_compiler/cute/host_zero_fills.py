@@ -502,7 +502,45 @@ def _store_coverage(
         # for this row): a store under it that does not index its tile then
         # runs zero times, and nothing proves the rows it would have written.
         return None
+    device_ir = host.device_ir
+    root_axes = {
+        block_id
+        for root_id, axes in zip(
+            device_ir.root_ids, device_ir.grid_block_ids, strict=True
+        )
+        if graphs[root_id].graph is info.graph
+        for block_id in axes
+    }
+    if any(
+        not _block_runs_a_tile(host, env, block_id)
+        for block_id in (allowed | root_axes).difference(block_ids)
+    ):
+        # A loop the store does not index, whole-extent or of the grid, may
+        # run no tile (an input without rows, a grid with a negative step or
+        # a begin at its end): the store then runs zero times too.  A store
+        # that indexes the loop's tile needs no such proof, as the dimension
+        # it covers is as empty as the loop.
+        return None
     return tuple(coverage)
+
+
+def _block_runs_a_tile(
+    host: HostFunction, env: CompileEnvironment, block_id: int
+) -> bool:
+    """Whether the loop of ``block_id`` runs a tile in every call the binding
+    serves: it starts at 0 with a step of 1 and has a static extent of at
+    least 1.
+
+    Only a static extent says so: a binding with dynamic shapes serves sizes
+    of 0 and 1 with the code of the size it was bound at.  A loop with
+    another begin or step (``DeviceIR.noncanonical_task_origin_block_ids``),
+    a positive literal step included, is not counted here and is taken to
+    run none."""
+    return (
+        block_id not in host.device_ir.noncanonical_task_origin_block_ids
+        and isinstance(extent := env.block_sizes[block_id].size, int)
+        and extent >= 1
+    )
 
 
 def _remainder_fill(statement: ast.AST, name: str, remainders: tuple[int, ...]) -> bool:
@@ -661,6 +699,19 @@ class HostFillElision:
             self.roots,
             self.host,
             self.config,
+        )
+
+    def every_grid_launches(self) -> bool:
+        """Whether every root grid launches a program in every call the
+        binding serves (:func:`_block_runs_a_tile` of each axis).
+
+        A launch without programs runs no thread, so a fill a proof moved
+        into the kernel is not made.  The zero-fill proof asks the same of
+        the loops a covering store does not index (``_store_coverage``)."""
+        return all(
+            _block_runs_a_tile(self.host, self.env, block_id)
+            for block_ids in self.host.device_ir.grid_block_ids
+            for block_id in block_ids
         )
 
     def host_statements_after_device_loops(self) -> range:

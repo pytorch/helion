@@ -301,13 +301,14 @@ def test_persistent_kernel_with_a_scheduler_warp_waits_at_entry() -> None:
 def test_the_entry_wait_path_takes_the_release_placement() -> None:
     # A tcgen05 kernel that gets the generic entry wait takes the release
     # placement (``cute_pdl_release``) like every other kernel: ``auto``
-    # (this one-wave persistent grid), ``entry`` and ``last_wave`` (plain
-    # entry on one wave) release right after that wait, ahead of the
+    # (this one-wave persistent grid), ``entry``, ``last_wave`` (plain
+    # entry on one wave) and ``launch`` (whose release ahead of the wait
+    # would cascade here) release right after that wait, ahead of the
     # family's release after the MMA warp's last MMA; ``exit`` and ``none``
     # leave the family's release as the only trigger.
     bound = _bind_gemm((1024, 1024, 1024), torch.float16)
     sources: dict[str, str] = {}
-    for placement in (None, "auto", "entry", "exit", "none", "last_wave"):
+    for placement in (None, "auto", "entry", "exit", "none", "last_wave", "launch"):
         config = _persistent_config(
             cute_pdl=True,
             tcgen05_strategy="role_local_with_scheduler",
@@ -337,7 +338,7 @@ def test_the_entry_wait_path_takes_the_release_placement() -> None:
             assert releases == [wait_index + 1, family]
         sources[placement or "default"] = source
     assert sources["default"] == sources["auto"] == sources["entry"]
-    assert sources["auto"] == sources["last_wave"]
+    assert sources["auto"] == sources["last_wave"] == sources["launch"]
     assert sources["exit"] == sources["none"] != sources["auto"]
 
 

@@ -296,9 +296,10 @@ class DifferentialEvolutionSearch(PopulationBasedSearch):
 
         ``min_improvement_delta`` (``None``: no early stop was asked for),
         except in a search that reads its candidates from the CUDA activity
-        trace (``traces_candidates``): there at least what its readings
-        repeat to at ``perf`` (``pattern_search.trace_tie_tolerance``), so a
-        delta of 0 no longer switches the stop off in such a search. That
+        trace or from batched graph replays (``reads_kernel_durations``):
+        there at least what its readings repeat to at ``perf``
+        (``pattern_search.trace_tie_tolerance``), so a delta of 0 no longer
+        switches the stop off in such a search. Such a
         timer resolves steps far smaller than it repeats to: a child can
         read a little below the best with no difference between the two,
         which the fixed delta counts as an improvement, so the stop is put
@@ -319,7 +320,7 @@ class DifferentialEvolutionSearch(PopulationBasedSearch):
         readings of the history that the final verification draws its
         finalists from (``final_rebenchmark_best``).
         """
-        if self.min_improvement_delta is None or not self.traces_candidates:
+        if self.min_improvement_delta is None or not self.reads_kernel_durations:
             return self.min_improvement_delta
         return max(self.min_improvement_delta, trace_tie_tolerance(self, perf))
 

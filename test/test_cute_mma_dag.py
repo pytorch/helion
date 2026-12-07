@@ -14,9 +14,10 @@ import dataclasses
 import functools
 import importlib.util
 import itertools
-import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -44,7 +45,12 @@ from helion._compiler.variable_origin import BlockSizeOrigin
 from helion._compiler.variable_origin import DeviceOrigin
 from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
+from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag_stored import bmm_stored
+from helion._testing.cute_mma_dag_views import pair_load_offsets
+from helion._testing.cute_mma_dag_views import seeded_grad_x
+from helion._testing.cute_mma_dag_views import transposed_gram_wy
+from helion._testing.cute_mma_dag_views import transposed_seed_fwd
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -1068,6 +1074,32 @@ def test_renders_the_seeded_row_rescaled_forward() -> None:
     assert loop.count(f"{RT}.ldg_f32(") == 2
     assert "exp" in loop
     assert loop.index(f"{RT}.ldg_f32(") < loop.index(f"{RT}.mma_bf16(")
+
+
+def test_a_seed_over_transposed_storage_loads_each_pair_by_column() -> None:
+    body = _kernel_body(
+        _source(transposed_seed_fwd(), _config(64, 64, warps=4, stages=2))
+    )
+    seed = body[: body.index("for md_i in cutlass.range(")]
+    # Each lane's 16 pairs of the h0 seed load singly, the second a column
+    # (128 bytes) on, not the next element (the next row's).
+    pairs = pair_load_offsets(seed)
+    assert len(pairs) == 16
+    assert all(hi - lo == 128 for lo, hi in pairs), pairs
+
+
+def test_a_gram_seed_over_transposed_storage_loads_each_pair_by_column() -> None:
+    # The carries ``A = -(beta * Akk[b])`` and ``T = eye + A`` evaluate
+    # their chain per element of the gram's pairs (``init_value``): over a
+    # transposed Akk each of the 2 x 16 pairs loads its second element a
+    # column (128 bytes) on.
+    body = _kernel_body(
+        _source(transposed_gram_wy(), _config(32, 64, warps=4, stages=2))
+    )
+    seed = body[: body.index("for md_i in cutlass.range(")]
+    pairs = pair_load_offsets(seed)
+    assert len(pairs) == 32
+    assert all(hi - lo == 128 for lo, hi in pairs), pairs
 
 
 def test_renders_the_scalar_decay_forward_with_an_inplace_operand_pass() -> None:
@@ -8058,24 +8090,40 @@ def test_hinted_packets_need_a_disassembler() -> None:
     assert cutedsl_compat.hinted_cp_async_available() == available
 
 
-def test_hinted_packets_fall_back_where_nvdisasm_cannot_run(tmp_path: Path) -> None:
+def test_hinted_packets_fall_back_where_nvdisasm_cannot_run() -> None:
     # A disassembler that dies at startup (the aarch64 wheel's binary on the
     # GB300 hosts) verifies nothing either: the render is the plain one, as
     # without a disassembler, where the launcher's SASS check used to refuse
     # the hinted kernel ("could not disassemble: nvdisasm failed (-11)").
-    crashing = tmp_path / "nvdisasm"
-    crashing.write_text("#!/bin/sh\nkill -SEGV $$\n")
-    crashing.chmod(0o755)
+    # The probe's child is a stand-in that ends with that status, and no
+    # process is started here: a real child's start and its reaping take the
+    # host's time (one that kills itself is reaped only after the core-dump
+    # handler has run), and on a loaded host the probe gave up first and
+    # reported a hang, test_a_disassembler_that_hangs_counts_as_unusable's
+    # case.
+    crashing = "/no/such/directory/nvdisasm"
+    died = subprocess.CompletedProcess([crashing, "--version"], -signal.SIGSEGV)
     hinted = _config(1, 64, warps=4, stages=4, load_eviction_policies=["l2_last"] * 7)
-    available = cutedsl_compat.hinted_cp_async_available()
     cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
     try:
-        with patch.object(
-            cutedsl_compat, "_nvdisasm_binary", return_value=str(crashing)
+        with (
+            patch.object(cutedsl_compat, "_nvdisasm_binary", return_value=crashing),
+            patch.object(subprocess, "run", wraps=subprocess.run) as real_run,
         ):
-            assert cutedsl_compat.nvdisasm_unusable_reason() == (
-                f"{crashing} --version exits with status -11"
-            )
+            with patch.object(subprocess, "run", return_value=died) as probe:
+                assert cutedsl_compat.nvdisasm_unusable_reason() == (
+                    f"{crashing} --version exits with status -11"
+                )
+            # One probe, of this binary's version. It leaves a failing status
+            # to its caller (asked to check it, `subprocess.run` raises an
+            # error that neither of the probe's handlers catches), and it has
+            # a limit. Its answer is cached: nothing below probes again.
+            (asked,) = probe.call_args_list
+            assert asked.args == ([crashing, "--version"],)
+            assert not asked.kwargs.get("check")
+            limit = asked.kwargs["timeout"]
+            assert limit == cutedsl_compat._NVDISASM_PROBE_TIMEOUT_S
+            assert isinstance(limit, (int, float)) and 0 < limit < float("inf")
             assert cutedsl_compat.nvdisasm_path() is None
             assert not cutedsl_compat.hinted_cp_async_available()
             bound = _bind_fn(_head_sum_logits_batched, _head_sum_inputs(h=32))
@@ -8083,11 +8131,21 @@ def test_hinted_packets_fall_back_where_nvdisasm_cannot_run(tmp_path: Path) -> N
                 normalized = bound.config_spec.normalized_config(hinted)
             assert normalized.config["load_eviction_policies"] == [""] * 7
             source = bound.to_code(normalized)
+            # The plain config has no slot to pin, so its render is the same
+            # with and without a disassembler.
+            plain = _source(bound, _config(1, 64, warps=4, stages=4))
+            # Nothing above probed again: the real `subprocess.run`, watched
+            # around the stand-in, was never called, and the cache counts one
+            # miss since the test cleared it.
+            assert not real_run.called, real_run.call_args_list
+            assert cutedsl_compat.nvdisasm_unusable_reason.cache_info().misses == 1
     finally:
         cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
     assert "cp_async_16_l2" not in source and "_helion_cute_sass_checks" not in source
-    assert source == _source(bound, _config(1, 64, warps=4, stages=4))
-    assert cutedsl_compat.hinted_cp_async_available() == available
+    assert source == plain
+    # The stand-in's answer is gone and nothing has probed the installed
+    # binary in its place: the next reader asks for itself.
+    assert cutedsl_compat.nvdisasm_unusable_reason.cache_info().currsize == 0
 
 
 def test_a_disassembler_that_hangs_counts_as_unusable(tmp_path: Path) -> None:
@@ -8251,33 +8309,6 @@ def test_anchored_wy_seeds_the_neumann_chain_from_the_loaded_gram() -> None:
     assert f"{RT}.mma_" not in seed
 
 
-def _tf32_se_block_bwd_dx(
-    grad_out: torch.Tensor, x: torch.Tensor, w: torch.Tensor, s: torch.Tensor
-) -> torch.Tensor:
-    """examples/se_block.py's ``se_block_bwd_dx`` before the example moved its
-    matmul operands to the input dtype: an fp32 (tf32) dot whose A operand is
-    the derived chain ``2 * g * x * s * (1 - s)`` over widened half tiles and
-    whose B is the widened transposed w tile, with the half-typed
-    ``acc += 2.0 * grad_out * s`` seeding the carry.  The subject of the tf32
-    derived-chain tests here, in the tcgen05 files and on the GPU."""
-    m, n = x.size()
-    grad_x = torch.empty([m, n], dtype=torch.float32, device=x.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        acc += 2.0 * grad_out[tile_m, tile_n] * s[tile_m, tile_n]
-        for tile_k in hl.tile(n):
-            grad_to_w = (
-                2.0
-                * grad_out[tile_m, tile_k].to(torch.float32)
-                * x[tile_m, tile_k].to(torch.float32)
-                * s[tile_m, tile_k].to(torch.float32)
-                * (1.0 - s[tile_m, tile_k].to(torch.float32))
-            )
-            acc += grad_to_w @ w[tile_n, tile_k].to(torch.float32).T
-        grad_x[tile_m, tile_n] = acc.to(x.dtype)
-    return grad_x
-
-
 def _tf32_se_block_bwd_dw(
     grad_out: torch.Tensor, x: torch.Tensor, s: torch.Tensor
 ) -> torch.Tensor:
@@ -8301,7 +8332,7 @@ def _tf32_se_block_bwd_dw(
 
 
 TF32_SE_BLOCK: dict[str, Callable[..., torch.Tensor]] = {
-    "se_block_bwd_dx": _tf32_se_block_bwd_dx,
+    "se_block_bwd_dx": seeded_grad_x,
     "se_block_bwd_dw": _tf32_se_block_bwd_dw,
 }
 
@@ -10308,10 +10339,7 @@ def test_the_rounding_root_is_found_through_views() -> None:
 # and the stage / store / exchange knobs being pure data movement.
 
 
-_COMPILED_PATH = pytest.mark.skipif(
-    os.environ.get("HELION_INTERPRET") == "1" or not torch.cuda.is_available(),
-    reason="runtime checks require native CUDA and pinned compiled configs",
-)
+_COMPILED_PATH = compiled_path_mark()
 
 
 def _randn(
@@ -11274,6 +11302,9 @@ def test_exchange_routes_are_pure_data_movement(kernel: str) -> None:
             assert torch.equal(lhs, rhs)
 
 
+# Eight programs compiled and launched under both backends: 55 to 65 s alone
+# on a GB300.
+@pytest.mark.slow
 @_COMPILED_PATH
 @pytest.mark.cuda
 def test_the_promoted_defaults_run_on_tensor_cores() -> None:

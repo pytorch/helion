@@ -520,9 +520,35 @@ class LLMGuidedSearch(PopulationBasedSearch):
             [self.config_spec.autotune_reference_config()]
         )
         seen_config_keys = {self._config_key(cfg) for cfg in seed_configs}
-        for flat in self.config_gen.random_population_flat(
-            self.initial_random_configs + 1
-        )[1:]:
+        # (The generation's default is none of this round's configs: the
+        # reference config leads the round in its place. A default that the
+        # population leaves out is therefore not counted among the configs
+        # this search explored and the spec refused, as before.)
+        explored_invalid = self.config_gen.invalid_config_count
+        if (
+            self.config_spec.cute_flash_search_enabled
+            or self.config_gen.default_flat_config_pair() is not None
+        ):
+            # (as before: the generic population leads with the default,
+            # which the reference config above stands for; a population that
+            # the backend designs, a flash search's, never led with it and
+            # loses its first row all the same)
+            population = self.config_gen.random_population_flat(
+                self.initial_random_configs + 1
+            )[1:]
+        else:
+            # A default the spec refuses under ``autotune_config_overrides``
+            # has no place in the generic population, so the round asks for
+            # its own configs alone and keeps every row it gets: the rows
+            # that followed the default, the seeds and then the draws. (A
+            # population can be shorter than asked, since a draw the backend
+            # declines is not replaced: dropping a row here would drop a
+            # seed.)
+            population = self.config_gen.random_population_flat(
+                self.initial_random_configs
+            )
+        self.config_gen.invalid_config_count = explored_invalid
+        for flat in population:
             try:
                 cfg = self.config_gen.unflatten(flat)
             except Exception:

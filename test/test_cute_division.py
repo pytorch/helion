@@ -24,6 +24,7 @@ from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
 from helion.runtime.cute.compile_cache import FULL_RANGE_DIVISION_COMPILE_OPTION
 from helion.runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
+from helion.runtime.cute.compile_cache import NO_FP_CONTRACTION_COMPILE_OPTION
 from helion.runtime.cute.compile_cache import compile_with_options
 from helion.runtime.cute.compile_cache import merge_default_compile_options
 
@@ -375,6 +376,27 @@ def test_the_division_option_reaches_the_compiler_as_a_raw_pass_option(
             cute.EnableTVMFFI: True,
             compiler.ExtraCompilerOpts: division,
         }
+    # The contraction option (Settings.fp_contraction=False) joins the
+    # division option, the launcher's or the kernel's, in one nvvm-options
+    # value: libNVVM reads one, and a second nvvm-options= token would replace
+    # the first (-prec-div=0 then -fma=0 compiles / as the IEEE div.rn.f32).
+    for chosen, joined in (
+        ("", "nvvm-options='-prec-div=0 -fma=0'"),
+        (FULL_RANGE_DIVISION_COMPILE_OPTION, "nvvm-options='-prec-div=0 -fma=0'"),
+        (IEEE_DIVISION_COMPILE_OPTION, "nvvm-options='-prec-div=1 -fma=0'"),
+    ):
+        compile_.calls.clear()
+        options = merge_default_compile_options(
+            f"{chosen} {NO_FP_CONTRACTION_COMPILE_OPTION} --generate-line-info"
+        )
+        compile_with_options("jit", ("a",), options)
+        ((_, parsed, _),) = compile_.calls
+        compiler.CompileOptions(tuple(parsed))  # type: ignore[arg-type]
+        assert {type(option): option.value for option in parsed} == {  # type: ignore[attr-defined]
+            cute.GenerateLineInfo: True,
+            cute.EnableTVMFFI: True,
+            compiler.ExtraCompilerOpts: joined,
+        }
     # Another option, or two division options, is an error rather than a
     # kernel compiled with a division nobody chose.
     for bad in (
@@ -382,6 +404,7 @@ def test_the_division_option_reaches_the_compiler_as_a_raw_pass_option(
         "--opt-level",
         f"{FULL_RANGE_DIVISION_COMPILE_OPTION} {IEEE_DIVISION_COMPILE_OPTION}",
         "nvvm-options=-ftz=1",
+        f"{NO_FP_CONTRACTION_COMPILE_OPTION} {NO_FP_CONTRACTION_COMPILE_OPTION}",
     ):
         with pytest.raises(ValueError, match="option"):
             compile_with_options("jit", ("a",), merge_default_compile_options(bad))
@@ -441,6 +464,9 @@ def test_the_standalone_launcher_compiles_as_the_launcher_does(
         IEEE_DIVISION_COMPILE_OPTION,
         f"--opt-level 2 {ptxas} --generate-line-info",
         f"{IEEE_DIVISION_COMPILE_OPTION} {ptxas}",
+        NO_FP_CONTRACTION_COMPILE_OPTION,
+        f"{FULL_RANGE_DIVISION_COMPILE_OPTION} {NO_FP_CONTRACTION_COMPILE_OPTION}",
+        f"{IEEE_DIVISION_COMPILE_OPTION} {NO_FP_CONTRACTION_COMPILE_OPTION} {ptxas}",
     ):
         expected = _recorded(compile_, launcher, options)
         assert _recorded(compile_, standalone, options) == expected, options
@@ -450,6 +476,7 @@ def test_the_standalone_launcher_compiles_as_the_launcher_does(
         f"{FULL_RANGE_DIVISION_COMPILE_OPTION} {IEEE_DIVISION_COMPILE_OPTION}",
         "nvvm-options=-ftz=1",
         "nvvm-options=-prec-div=2",
+        f"{NO_FP_CONTRACTION_COMPILE_OPTION} {NO_FP_CONTRACTION_COMPILE_OPTION}",
     ):
         for compile_under in (launcher, standalone):
             with pytest.raises(ValueError, match="option"):

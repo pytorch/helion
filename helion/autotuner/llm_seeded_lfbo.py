@@ -315,9 +315,10 @@ class LLMSeededSearch(BaseSearch):
         stage's reading. Otherwise the two stages' configs are timed here,
         in one batch on this search's own benchmark provider. The stages'
         own readings do not compare: stage 2 may have moved to the CUDA
-        activity trace (``PopulationBasedSearch.traces_candidates``), whose
-        readings leave out the launch latency of the LLM stage's event
-        readings. The faster config of the batch is returned with its
+        activity trace or to batched graph replays
+        (``PopulationBasedSearch.reads_kernel_durations``), whose readings
+        leave out the launch latency of the LLM stage's event readings. The
+        faster config of the batch is returned with its
         reading there, and a config the batch does not read loses to one it
         reads. Where it reads neither, each config keeps the reading of its
         own stage and stage 2's stays, unless the batch rejected that one:
@@ -535,6 +536,10 @@ class LLMSeededSearch(BaseSearch):
             isinstance(second_stage_search, PopulationBasedSearch)
             and second_stage_search.traces_candidates
         )
+        second_stage_replayed = (
+            isinstance(second_stage_search, PopulationBasedSearch)
+            and second_stage_search.replays_candidates
+        )
 
         self.hybrid_stage_breakdown = {
             # (False as well for a seed stage 2 did not time as it was
@@ -558,8 +563,10 @@ class LLMSeededSearch(BaseSearch):
             "second_stage_time_s": second_stage_wall_time,
             "second_stage_configs_tested": second_stage_tested,
             # the second stage's objective is a kernel duration from the CUDA
-            # activity trace; the LLM stage's is always a CUDA-event reading
+            # activity trace, or from batched graph replays; the LLM stage's
+            # is always a CUDA-event reading
             "second_stage_traced": second_stage_traced,
+            "second_stage_replayed": second_stage_replayed,
         }
 
         # Aggregate metrics from both stages
@@ -571,15 +578,16 @@ class LLMSeededSearch(BaseSearch):
                 + getattr(second_stage_metrics, field),
             )
 
-        # A second stage that moved to the trace timer
-        # (``PopulationBasedSearch.traces_candidates``) timed the seed again
-        # and reads every config without the launch latency the LLM stage's
-        # CUDA-event readings carry: the best of the two stages is then the
-        # second stage's, not the lower number. (Where stage 2 did not time
-        # the seed, the caller sets the reading of the config it returns.)
+        # A second stage that moved to the trace timer or to batched graph
+        # replays (``PopulationBasedSearch.reads_kernel_durations``) timed
+        # the seed again and reads every config without what an event pair
+        # adds to a launch, which the LLM stage's CUDA-event readings carry:
+        # the best of the two stages is then the second stage's, not the
+        # lower number. (Where stage 2 did not time the seed, the caller
+        # sets the reading of the config it returns.)
         stages = (
             (second_stage_search,)
-            if second_stage_traced
+            if second_stage_traced or second_stage_replayed
             else (llm_search, second_stage_search)
         )
         candidate_best = [

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import inspect
+import os
 from unittest.mock import patch
 
 import pytest
@@ -66,6 +67,31 @@ def test_offline_target_preserves_sdk_architecture_without_probing(
         probe.assert_not_called()
     assert vars(environment) == before
     assert inspect.getattr_static(EnvironmentVarManager, "arch") is descriptor
+
+
+def test_a_process_without_a_visible_device_asks_no_driver() -> None:
+    """With ``CUDA_VISIBLE_DEVICES`` empty no device can tell the SDK its
+    architecture, which the SDK would ask the CUDA driver for on first use.
+    The suite names one through ``CUTE_DSL_ARCH`` before the SDK is imported
+    (test/conftest.py): the SDK's settings have it, as have settings a test
+    builds, and neither asks the driver.
+
+    The lanes scripts/run_tests.py runs without a GPU are such processes.
+    CI's CPU lane leaves the variable unset, so this test is skipped there."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+        pytest.skip('CUDA_VISIBLE_DEVICES is not "": this process may see a device')
+    from cutlass.base_dsl.env_manager import EnvironmentVarManager
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    named = os.environ.get("CUTE_DSL_ARCH")
+    assert named
+    with patch(
+        "cutlass.base_dsl.env_manager.detect_gpu_arch",
+        side_effect=AssertionError("device probe forbidden"),
+    ) as probe:
+        assert CuTeDSL._get_dsl().envar.arch == named
+        assert EnvironmentVarManager("CUTE_DSL").arch == named
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize("initialized", [False, True])

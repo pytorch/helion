@@ -25,14 +25,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
-# Frozen copies of ``compile_cache.FULL_RANGE_DIVISION_COMPILE_OPTION`` and of
-# the two division options a launch may name (a test keeps the two launchers'
-# option handling equal).
+# Frozen copies of ``compile_cache.FULL_RANGE_DIVISION_COMPILE_OPTION``, of
+# the two division options a launch may name and of
+# ``compile_cache.NO_FP_CONTRACTION_COMPILE_OPTION`` (a test keeps the two
+# launchers' option handling equal).
 _STANDALONE_DIVISION_OPTION = "nvvm-options=-prec-div=0"
 _STANDALONE_DIVISION_OPTIONS = (
     _STANDALONE_DIVISION_OPTION,
     "nvvm-options=-prec-div=1",
 )
+_STANDALONE_NO_CONTRACTION_OPTION = "nvvm-options=-fma=0"
 _STANDALONE_LAUNCHES: dict[str, tuple[Any, ...]] = {}
 _STANDALONE_COMPILED: dict[tuple[str, int], Any] = {}
 # A frozen copy of ``helion._compiler.cute.dtypes.CUTLASS_POINTER_DTYPE_NAME``
@@ -182,6 +184,16 @@ def _standalone_validate_aliases(
         raise ValueError("Tensor aliasing does not match the exported CuTe workload")
 
 
+def _standalone_validate_one_device(
+    args: Sequence[torch.Tensor], expected: bool
+) -> None:
+    """The one-device fact of a grouped worklist whose rows are placed
+    through a table: whether the packed rows, the tables and the
+    destinations are on one device, as at the export."""
+    if (len({tensor.device for tensor in args}) <= 1) != expected:
+        raise ValueError("Tensor devices do not match the exported CuTe workload")
+
+
 def _standalone_validate_mma_dag_aliases(
     args: Sequence[object], indices: tuple[int, ...], stored: tuple[bool, ...]
 ) -> None:
@@ -249,7 +261,13 @@ def _standalone_compile(
     spelling for a libNVVM option, so those go in as raw pass options, next
     to the DSL's option objects for the options a kernel launches with.
     Helion's launcher compiles through this function too
-    (``compile_with_options``)."""
+    (``compile_with_options``).
+
+    The compile reads one ``nvvm-options`` value: a second one replaces the
+    first, so ``nvvm-options=-prec-div=0 nvvm-options=-fma=0`` would compile
+    an fp32 ``/`` as the IEEE ``div.rn.f32``. The division and the
+    contraction option (``-fma=0``) join in one value,
+    ``nvvm-options='-prec-div=0 -fma=0'``."""
     tokens = shlex.split(options or "")
     if "--enable-tvm-ffi" not in tokens:
         tokens.append("--enable-tvm-ffi")
@@ -257,10 +275,13 @@ def _standalone_compile(
         tokens.append(_STANDALONE_DIVISION_OPTION)
     compile_options: list[object] = []
     division = []
+    contraction = []
     remaining = iter(tokens)
     for token in remaining:
         if token in _STANDALONE_DIVISION_OPTIONS:
             division.append(token)
+        elif token == _STANDALONE_NO_CONTRACTION_OPTION:
+            contraction.append(token)
         elif token == "--enable-tvm-ffi":
             compile_options.append(cute.EnableTVMFFI(True))
         elif token == "--generate-line-info":
@@ -278,7 +299,14 @@ def _standalone_compile(
             raise ValueError(f"Unsupported CuTe compile option: {token!r}")
     if len(division) > 1:
         raise ValueError(f"More than one division option: {options!r}")
-    compile_options.append(ExtraCompilerOpts(" ".join(division)))
+    if len(contraction) > 1:
+        raise ValueError(f"More than one contraction option: {options!r}")
+    nvvm = [token.partition("=")[2] for token in (*division, *contraction)]
+    compile_options.append(
+        ExtraCompilerOpts(
+            division[0] if len(nvvm) == 1 else f"nvvm-options='{' '.join(nvvm)}'"
+        )
+    )
     return cute.compile[tuple(compile_options)](wrapper, *launch_args)
 
 

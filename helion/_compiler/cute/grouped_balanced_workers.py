@@ -10,6 +10,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+# States that this compiler has the ``retire_idle`` workers below (the
+# fixed-stride N,M offset-worklist policy: idle clusters retire and every
+# productive cluster keeps the original physical schedule). Kernels outside
+# the repository that pin ``tcgen05_grouped_balanced_workers="retire_idle"``
+# read it to fail early on a compiler without those workers. It changes no
+# code, so it enters no plan and no cache key.
+GROUPED_RETIRE_IDLE_ABI = 1
+
+
 def balanced_workers_index_domain(
     groups: int, m: int, n: int, collective_m: int, collective_n: int
 ) -> bool:
@@ -40,6 +49,9 @@ class GroupedBalancedWorkersPlan:
     collective_n: int
     cluster_m: int
     cluster_n: int = 1
+    # The fixed-stride N,M offset-worklist policy: idle clusters retire and
+    # every productive cluster keeps the original physical schedule.
+    retire_idle: bool = False
 
     @property
     def active_predicate(self) -> str:
@@ -78,6 +90,13 @@ for {group} in cutlass.range(cute.arch.lane_idx(), {groups}, 32, unroll=1):
     {columns} = {problem_sizes}[{group}, cutlass.Int32(1)]
     {partial} = {partial} + (({rows} + cutlass.Int32({self.collective_m - 1})) // cutlass.Int32({self.collective_m})) * (({columns} + cutlass.Int32({self.collective_n - 1})) // cutlass.Int32({self.collective_n}))
 {self.total_tiles} = cute.arch.warp_reduction_sum({partial}, threads_in_group=32)
+"""
+        if self.retire_idle:
+            # Never reassign a productive tile. An initial Z outside the
+            # clipped prefix is invalid for every subsequent physical stride.
+            source += f"{self.workers} = {self.total_tiles}\n{self.grid} = cute.arch.grid_dim()"
+            return ast.parse(source).body
+        source += f"""
 {maximum} = cutlass.Int32(cute.arch.grid_dim()[2])
 {waves} = max(cutlass.Int32(1), {self.total_tiles} // {maximum} + cutlass.Int32({self.total_tiles} % {maximum} != cutlass.Int32(0)))
 {self.workers} = max(cutlass.Int32(1), min({maximum}, {self.total_tiles} // {waves} + cutlass.Int32({self.total_tiles} % {waves} != cutlass.Int32(0))))

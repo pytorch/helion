@@ -90,13 +90,23 @@ def zero_fill_launches_apply(
     """Whether this kernel's host zero fills launch as dependent kernels:
     the kernel itself launches as a programmatic dependent (``cute_pdl``,
     through the generic path, a wrapper plan's ``use_pdl`` or the tcgen05
-    entry wait) on a target with ``griddepcontrol``."""
+    entry wait) on a target with ``griddepcontrol``.  Not when a whole-root
+    plan's host entry replaces the kernel's launch (``whole_root_host_call``):
+    the rewrite overlaps the fill with this kernel's launch and orders it by
+    this kernel's entry wait, and the entry launches its own kernels instead.
+    (The native proofs of those plans require a fully covered output, whose
+    zero fill ``lower_host_zero_fills`` has already dropped as dead, so in
+    practice such a kernel keeps no fill to rewrite.)"""
     if env.backend_name != "cute" or config.config.get("cute_pdl") is not True:
         return False
     capability = env.config_spec.target_device_capability
     if capability is None or capability < (9, 0):
         return False
     from .passes.pdl import pdl_applies
+    from .passes.pdl import whole_root_host_call
+
+    if whole_root_host_call(device_function):
+        return False
 
     state = device_function.cute_state
     return (

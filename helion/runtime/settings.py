@@ -68,6 +68,7 @@ AutotuneFp8Accuracy = Literal["ulp", "bitwise"]
 # dtype, also exchanged rounded to a 16-bit output dtype, or no split at all
 # (``Settings.split_k_reduction``).
 SplitKReduction = Literal["accumulator", "output", "none"]
+PreludeRegime = Literal["flush", "cycle"]
 _TRUE_LITERALS = frozenset({"1", "true", "yes", "on"})
 _FALSE_LITERALS = frozenset({"0", "false", "no", "off"})
 
@@ -471,6 +472,9 @@ class _Settings:
     fast_math: bool = dataclasses.field(
         default_factory=functools.partial(_env_get_bool, "HELION_FAST_MATH", False)
     )
+    fp_contraction: bool = dataclasses.field(
+        default_factory=functools.partial(_env_get_bool, "HELION_FP_CONTRACTION", True)
+    )
     split_k_reduction: SplitKReduction = dataclasses.field(
         default_factory=functools.partial(
             _env_get_literal,
@@ -686,6 +690,14 @@ class _Settings:
             _env_get_bool, "HELION_AUTOTUNE_L2_FLUSH_SWEEP", False
         )
     )
+    autotune_prelude_regime: PreludeRegime = dataclasses.field(
+        default_factory=functools.partial(
+            _env_get_literal,
+            "HELION_AUTOTUNE_PRELUDE_REGIME",
+            cast("PreludeRegime", "flush"),
+            mapping={k: k for k in get_args(PreludeRegime)},
+        )
+    )
     autotune_best_available_max_configs: int = dataclasses.field(
         default_factory=functools.partial(
             _env_get_int, "HELION_BEST_AVAILABLE_MAX_CONFIGS", 20
@@ -756,6 +768,11 @@ class _Settings:
     cute_exact_division: bool = dataclasses.field(
         default_factory=functools.partial(
             _env_get_bool, "HELION_CUTE_EXACT_DIVISION", False
+        )
+    )
+    cute_ptxas_opt_level: int | None = dataclasses.field(
+        default_factory=functools.partial(
+            _env_get_optional_int, "HELION_CUTE_PTXAS_OPT_LEVEL"
         )
     )
     cute_promote_half_atomic_outputs: bool = dataclasses.field(
@@ -831,6 +848,20 @@ class Settings(_Settings):
             "flash-attention polynomial exp2 packets, and Inductor-level). "
             "May reduce numerical precision and change NaN/Inf behavior. "
             "Set HELION_FAST_MATH=1 to enable."
+        ),
+        "fp_contraction": (
+            "If True (the default), the backend compilers may contract a "
+            "floating-point multiply and the add or subtract that reads it into "
+            "one fused multiply-add (FMA), rounding once where the source rounds "
+            "twice. If False, every product and every sum the kernel writes "
+            "separately is rounded on its own: Triton compiles the kernel with "
+            "enable_fp_fusion=False and CuTe with libNVVM's -fma=0, and CuTe's "
+            "own FMA-forming rewrites skip it (its attention templates keep the "
+            "FMAs they write). An FMA the program asks for "
+            "(torch.addcmul) and the internal steps of math functions (exp, erf, "
+            "IEEE division) stay fused. Triton, Gluon and CuTe only: other "
+            "backends raise for False. Set HELION_FP_CONTRACTION=0 to disable "
+            "contraction."
         ),
         "split_k_reduction": (
             "The split-K reductions the compiler may introduce into a dot's K loop: "
@@ -966,8 +997,12 @@ class Settings(_Settings):
             "count. Also the number of CuTe render workers alive at once, "
             "which default to the CPUs this process may run on, divided by "
             "the autotuning processes of the host (LOCAL_WORLD_SIZE or the "
-            "process group size), capped at 32. Does not affect results or "
-            "the autotune cache key."
+            "process group size), capped at 32. Not part of the autotune "
+            "cache key. It can change how far a search with a budget gets "
+            "(autotune_budget_seconds), and on a kernel without static "
+            "shapes the number of render workers can change the code a "
+            "search times (KNOWN_GAPS.md, "
+            "to-code-specializes-sizes-for-later-configs)."
         ),
         "autotune_random_seed": "Seed used for autotuner random number generation. Defaults to HELION_AUTOTUNE_RANDOM_SEED or a time-based seed.",
         "autotune_best_of_k": (
@@ -1121,6 +1156,15 @@ class Settings(_Settings):
             "truncated or floored is exact either way, and under fast_math an "
             "fp32 division is div.approx.ftz either way."
         ),
+        "cute_ptxas_opt_level": (
+            "CuTe only. The optimization level ptxas assembles the kernel at "
+            "(0 to 3, its -O option); None (the default) keeps ptxas's own "
+            "default, -O3. Set HELION_CUTE_PTXAS_OPT_LEVEL to apply one to "
+            "every kernel. helion.inductor sets 2 on the kernels that store "
+            "the parts of a complex output: ptxas -O3 of CUDA 13.0 "
+            "miscompiles some configs of such kernels (KNOWN_GAPS.md, "
+            "cute-ptxas-o3-tile-loop-miscompile)."
+        ),
         "cute_promote_half_atomic_outputs": (
             "If True, a fresh float16 allocation that the CuTe kernel only "
             "ever writes through hl.atomic_add is accumulated in a float32 "
@@ -1273,6 +1317,23 @@ class Settings(_Settings):
             "Readings leave the sweep out as they leave the flush out. "
             "Default False. Set HELION_AUTOTUNE_L2_FLUSH_SWEEP=1 to enable."
         ),
+        "autotune_prelude_regime": (
+            "How a search timed behind a benchmark prelude (the kernel calls "
+            "before it in a sequence, ``benchmark_prelude.timed_behind``) times "
+            "its candidates. 'flush' (default): every timed call follows an L2 "
+            "flush and the prelude's work, and the reading leaves the work "
+            "out. 'cycle': back-to-back cycles over rotating copies of the "
+            "arguments, without a flush, the regime the kernels run in when "
+            "the sequence repeats: CUDA graphs of cycles of the work alone and "
+            "of the work and the candidate, and the reading is the time the "
+            "candidate adds to a cycle, which counts what it does to the next "
+            "cycle's work (the L2 lines it leaves, the release of a dependent "
+            "launch). Its winners get autotune cache keys of their own. Set "
+            "HELION_AUTOTUNE_PRELUDE_REGIME=cycle to enable. helion.inductor's "
+            "tune_in_sequence uses 'cycle' for kernels timed behind another "
+            "unless HELION_AUTOTUNE_PRELUDE_REGIME is set or "
+            "HELION_BENCHMARK_CUDAGRAPH is off."
+        ),
         "autotune_benchmark_fn": (
             "Custom benchmark function for rebenchmarking during autotuning. "
             "Should have the following signature: "
@@ -1372,6 +1433,13 @@ class Settings(_Settings):
                 "autotune_benchmark_input_banks must be a positive integer"
             )
 
+        if self.autotune_prelude_regime not in get_args(PreludeRegime):
+            raise ValueError(
+                "autotune_prelude_regime must be one of "
+                f"{', '.join(get_args(PreludeRegime))}, "
+                f"got {self.autotune_prelude_regime!r}"
+            )
+
         if self.split_k_reduction not in get_args(SplitKReduction):
             raise ValueError(
                 "split_k_reduction must be one of "
@@ -1419,6 +1487,11 @@ class Settings(_Settings):
             raise ValueError(
                 "autotune_fp8_accuracy must be 'ulp' or 'bitwise', "
                 f"got {self.autotune_fp8_accuracy!r}"
+            )
+        level = self.cute_ptxas_opt_level
+        if level is not None and (type(level) is not int or not 0 <= level <= 3):
+            raise ValueError(
+                f"cute_ptxas_opt_level must be None or 0 to 3, got {level!r}"
             )
 
         self._check_ref_eager_mode_before_print_output_code()

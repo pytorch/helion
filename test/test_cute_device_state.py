@@ -195,6 +195,7 @@ class TestCuteDeviceFunctionState(unittest.TestCase):
             n_size=64,
             k_size=64,
             layout_dtype=torch.int32,
+            row_dtype=torch.int32,
         )
 
         source = ast.unparse(ast.Module(body=prefix, type_ignores=[]))
@@ -316,12 +317,36 @@ class TestCuteDeviceFunctionState(unittest.TestCase):
 
     def test_register_tcgen05_matmul_plan_rejects_mixed_plan(self) -> None:
         state = CuteDeviceFunctionState()
-        state.register_tcgen05_matmul_plan(_plan())
+        loop = Graph()
+        state.register_tcgen05_matmul_plan(_plan(), graph=loop)
 
         with self.assertRaisesRegex(
             exc.BackendUnsupported, "mixed tcgen05 matmul collective plans"
         ):
-            state.register_tcgen05_matmul_plan(_plan(bn=128))
+            state.register_tcgen05_matmul_plan(_plan(bn=128), graph=loop)
+
+    def test_role_local_persistent_plan_takes_one_k_loop(self) -> None:
+        # The products of one loop share the plan; a second loop's products
+        # need a second walk over the tiles, which only a kernel without the
+        # role-local persistent body makes.
+        state = CuteDeviceFunctionState()
+        loop = Graph()
+        state.register_tcgen05_matmul_plan(_plan(), graph=loop)
+        state.register_tcgen05_matmul_plan(_plan(), graph=loop)
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "runs the products of one K loop"
+        ):
+            state.register_tcgen05_matmul_plan(_plan(), graph=Graph())
+        # Another loop's unequal plan keeps the error it had.
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "mixed tcgen05 matmul collective plans"
+        ):
+            state.register_tcgen05_matmul_plan(_plan(bn=128), graph=Graph())
+        flat = CuteDeviceFunctionState()
+        plan = _plan(uses_role_local_persistent_body=False)
+        flat.register_tcgen05_matmul_plan(plan, graph=Graph())
+        flat.register_tcgen05_matmul_plan(plan, graph=Graph())
+        self.assertIs(flat.tcgen05.matmul_plan, plan)
 
     def test_root_lane_loop_suppression_is_one_shot(self) -> None:
         state = CuteDeviceFunctionState()

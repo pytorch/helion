@@ -8,12 +8,14 @@ from contextlib import contextmanager
 import dataclasses
 import importlib.util
 import operator
+import re
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
 from unittest import SkipTest
 from unittest.mock import patch
+import weakref
 
 import torch
 from torch._inductor.runtime.hints import DeviceProperties
@@ -24,6 +26,8 @@ from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
 
 from .._compiler.compile_environment import CompileEnvironment
+from .._compiler.cute import cute_mma
+from .._compiler.cute import tcgen05_constants
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
 from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
@@ -242,6 +246,82 @@ def kernel_body(code: str) -> str:
     )
 
 
+# Bytes of the element types generated kernels allocate shared memory in.
+_SMEM_ELEMENT_BYTES = {
+    "Uint8": 1,
+    "BFloat16": 2,
+    "Float16": 2,
+    "Int32": 4,
+    "Float32": 4,
+    "Int64": 8,
+}
+
+
+def smem_allocations(code: str) -> list[tuple[str, int | None, int]]:
+    """The shared memory a rendered CuTe module allocates, in source order.
+
+    Args:
+        code: Source of a rendered module.
+
+    Returns:
+        ``(name, bytes, alignment)`` of each ``name = cute.arch.alloc_smem(
+        dtype, count[, alignment=...])`` statement. ``bytes`` is None where
+        the count is not a literal (a layout's ``cute.cosize``); without an
+        alignment argument the element's size aligns the allocation.
+    """
+    statements = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "cute.arch.alloc_smem"
+    ]
+    allocations: list[tuple[str, int | None, int]] = []
+    for node in sorted(statements, key=lambda node: node.lineno):
+        call = cast("ast.Call", node.value)
+        element = _SMEM_ELEMENT_BYTES[
+            ast.unparse(call.args[0]).removeprefix("cutlass.")
+        ]
+        count = call.args[1]
+        if isinstance(count, ast.Call) and ast.unparse(count.func) == "cutlass.Int32":
+            count = count.args[0]
+        elements = count.value if isinstance(count, ast.Constant) else None
+        alignment = element
+        for keyword in call.keywords:
+            assert keyword.arg == "alignment"
+            alignment = cast("int", ast.literal_eval(keyword.value))
+        allocations.append(
+            (
+                ast.unparse(node.targets[0]),
+                element * elements if isinstance(elements, int) else None,
+                alignment,
+            )
+        )
+    return allocations
+
+
+def priced_smem_allocations(
+    footprint: Callable[[], int],
+) -> tuple[list[tuple[int, int]], int]:
+    """What a tcgen05 shared-memory footprint bound prices.
+
+    Args:
+        footprint: A call of a bound of ``tcgen05_constants``, such as
+            ``tcgen05_grouped_worklist_smem_bytes`` with its geometry bound.
+
+    Returns:
+        The ``(bytes, alignment)`` allocations the bound lays out, in order,
+        and its total. Tests compare the allocations with those of a rendered
+        kernel (``smem_allocations``).
+    """
+    append = tcgen05_constants._append_aligned_tcgen05_smem
+    with patch.object(
+        tcgen05_constants, "_append_aligned_tcgen05_smem", wraps=append
+    ) as appended:
+        total = footprint()
+    return [call.args[1:] for call in appended.call_args_list], total
+
+
 def cpu_bind(
     kernel: Kernel[object],
     args: tuple[object, ...],
@@ -260,6 +340,48 @@ def cpu_bind(
         raise SkipTest(reason)
     with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=False):
         return kernel._bind_isolated(args)
+
+
+def with_index_type(
+    kernel: Kernel[object], index_dtype: torch.dtype = torch.int32
+) -> Kernel[object]:
+    """``kernel``'s function, configs and settings with ``index_dtype`` for
+    the type of its indices.
+
+    A kernel whose settings name no index type takes the environment's
+    (``HELION_INDEX_DTYPE``). A test whose expectation follows the index
+    type of its bind, what a bind with 32-bit row indices is offered for
+    one, binds the kernel this returns, so that it holds under either
+    setting of the environment."""
+    return type(kernel)(
+        kernel.fn,
+        configs=list(kernel.configs),
+        settings=dataclasses.replace(kernel.settings, index_dtype=index_dtype),
+        key=kernel._key_fn,
+    )
+
+
+def cpu_bind_in_outer_trace(
+    kernel: Kernel[object], args: Sequence[object]
+) -> BoundKernel[object]:
+    """Bind inside a foreign FakeTensor trace without specializing its example hints."""
+    with FakeTensorMode(allow_non_fake_inputs=True) as mode, cpu_target():
+        wrapped = tuple(
+            mode.from_tensor(t) if isinstance(t, torch.Tensor) else t for t in args
+        )
+        return kernel._bind_isolated(wrapped)
+
+
+def whole_refusal(limit: str) -> str:
+    """A ``pytest.raises`` pattern for a native block-scaled plan declined at
+    ``limit`` and nothing else: "proof declined: ", the limit's whole text,
+    then the end of the refusal or the location that ``helion.exc`` appends
+    ("\\nWhile processing:\\n"). A refusal with another reason, or with one
+    more, fails it, and so does a text that says more or less than the one
+    written in the test, in front or behind, on the same line or on a new
+    one: what a limit tells a kernel it may write is part of what such a
+    test holds."""
+    return re.escape(f"proof declined: {limit}") + r"(\nWhile processing:\n|$)"
 
 
 def roll_loops(code: str, target: str = "roffset_1") -> list[ast.For]:
@@ -286,6 +408,19 @@ def exact_division_redo_branches(tree: ast.AST) -> list[ast.If]:
         if isinstance(node, ast.If)
         and "_cute_exact_div_redo_" in ast.unparse(node.test)
     ]
+
+
+@contextmanager
+def held_proof_given() -> Generator[None, None, None]:
+    """Inside, a bind is held wherever its reach is proven: the held proof
+    (``cute_mma._held_bind_proven``) answers as the reach proof does.
+
+    No bind is held under 64-bit row indices, where a key does not hold the
+    caller, so a test of what a held bind is planned under them binds and
+    renders its kernel in here; the same bind outside is one that takes
+    nothing that is added."""
+    with patch.object(cute_mma, "_held_bind_proven", cute_mma._index_reach_proven):
+        yield
 
 
 @contextmanager
@@ -485,6 +620,124 @@ def cuda_fake(backend: object, tensor: torch.Tensor) -> torch.Tensor:
             requires_grad=tensor.requires_grad,
         )
     return FakeTensor(tensor.fake_mode, meta, torch.device("cuda:0"))
+
+
+class HostStorage(torch.Tensor):
+    """A CPU tensor that reports ``cuda:0``: the launch validators then read
+    its real byte range and layout without a GPU."""
+
+    @property
+    def device(self) -> torch.device:  # pyrefly: ignore[bad-override]
+        return torch.device("cuda", 0)
+
+
+def grouped_raw_launch_kernel(
+    plans: list[dict[str, object]], arg_count: int
+) -> SimpleNamespace:
+    """A stand-in for the compiled kernel of a rendered grouped worklist: its
+    launch plans, and no Constexpr parameter among its ``arg_count``."""
+    return SimpleNamespace(
+        _helion_cute_wrapper_plans=plans,
+        _helion_cute_param_constexpr=(False,) * arg_count,
+    )
+
+
+def marshal_grouped_raw_launch(
+    plans: list[dict[str, object]],
+    args: Sequence[torch.Tensor],
+    *,
+    host_schedule: tuple[int, int, int] | None = None,
+) -> object:
+    """Marshal a raw launch of a rendered grouped worklist from CPU tensors.
+
+    ``args`` are in the launcher's argument order (the plans' ``*_idx``
+    entries). Runs the stage of a launch that builds its arguments
+    (``launcher._build_cute_schema_and_args``): the launcher's operand
+    validation and its alias guard, as a relaunch with new tensors would run
+    them, with a stand-in for the compiled kernel
+    (``grouped_raw_launch_kernel``) and for the TensorMap workspace; raises
+    what that stage would raise. What a launch asks ahead of that stage is
+    not asked here: the element type of a layout that a plan names
+    (``launcher._validate_held_layouts``), which
+    ``helion._testing.cute_launcher.marshalled_launch`` runs.
+
+    ``host_schedule``: for a kernel whose schedule the host builds (a static
+    layout, a host worklist). The launcher makes that schedule's tensors on
+    the device, so the launch takes a stand-in of the given reach instead:
+    the rows and the columns of the output that the schedule reaches and the
+    first row of its last group, which the launch holds the output to. The
+    stand-in runs what the launcher validates before it builds a schedule
+    (the tensors' device, the fixed TensorMaps of a host worklist) and
+    skips the build: it reads no value of the layout, so it refuses nothing
+    of what the launcher refuses while it builds (groups out of order,
+    sizes off the tile, a tail the kernel was not specialized for), and it
+    has none of the schedule's tensors, so what is returned lacks them. It
+    is for what the launch validates of its operands and its output.
+    """
+    from ..runtime.cute import launch_caches
+    from ..runtime.cute import launcher
+
+    kernel = grouped_raw_launch_kernel(plans, len(args))
+    workspace = torch.empty((1, 3, 128), dtype=torch.uint8).as_subclass(HostStorage)
+    host = tuple(tensor.as_subclass(HostStorage) for tensor in args)
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                launcher,
+                "_get_cute_launcher_imports",
+                return_value=(
+                    None,
+                    lambda typ, address, space, assumed_align: address,
+                    None,
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                launcher,
+                "_tcgen05_grouped_dynamic_tensormap_workspace",
+                return_value=workspace,
+            )
+        )
+        if host_schedule is not None:
+            (grouped,) = launcher._tcgen05_grouped_static_plans(kernel)
+            layout = launcher._tcgen05_grouped_static_layout_arg(grouped, host)
+            rows, columns, last_start = host_schedule
+            schedule = launch_caches.GroupedStaticMetadataCacheEntry(
+                layout_ref=weakref.ref(layout),
+                n_sizes_ref=None,
+                k_sizes_ref=None,
+                has_m_tail=False,
+                has_n_tail=False,
+                result=launch_caches.GroupedStaticMetadataResult(
+                    problem_sizes=None,
+                    starts=None,
+                    total_clusters=1,
+                    destination_rows=rows,
+                    destination_columns=columns,
+                    destination_last_start=last_start,
+                ),
+            )
+
+            def build(
+                cute_kernel: object,
+                plan: dict[str, object],
+                launched: tuple[object, ...],
+            ) -> object:
+                # (the launcher's own first steps)
+                launcher._validate_tcgen05_grouped_tensor_devices(
+                    launcher._tcgen05_grouped_static_layout_arg(plan, launched),
+                    launched,
+                )
+                launcher._validate_tcgen05_grouped_fixed_tensormaps(
+                    cute_kernel, plan, launched
+                )
+                return schedule
+
+            stack.enter_context(
+                patch.object(launcher, "_build_tcgen05_grouped_static_metadata", build)
+            )
+        return launcher._build_cute_schema_and_args(kernel, host, (1, 1, 8))
 
 
 def full_tile_launch_plan(

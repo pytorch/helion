@@ -70,11 +70,17 @@ _SHAPE_OPS = (
 class RadixStoreLayout:
     """``(extent, stride)`` modes, innermost first, of each tile coordinate:
     the rows and columns of the ``[M, N]`` tile, and a batched matmul's batch
-    coordinate (empty for a rank-two one)."""
+    coordinate (empty for a rank-two one).
+
+    ``reach`` is a fact of the proved store beside its layout, and no part of
+    the layout's identity: one more than the largest index that the store
+    writes along each dimension of its destination, the fewest elements that
+    a tensor must have there to hold the store."""
 
     rows: tuple[tuple[int, int], ...]
     cols: tuple[tuple[int, int], ...]
     batch: tuple[tuple[int, int], ...] = ()
+    reach: tuple[int, ...] = dataclasses.field(default=(), compare=False)
 
     @staticmethod
     def _mode_expr(modes: tuple[tuple[int, int], ...], part: int) -> str:
@@ -379,6 +385,9 @@ def prove_radix_store_layout(
         return None
     indices = cast("list[Node]", list(subscript))
     sizes_and_strides = (tuple(tensor.shape), tuple(tensor.stride()))
+    # The largest index evaluated along each dimension, plus one: the proof
+    # evaluates every coordinate, so this is the store's reach.
+    reach = [0] * tensor.ndim
 
     def addresses(*coords: torch.Tensor) -> torch.Tensor:
         evaluator = _IndexEvaluator(block_ids, coords)
@@ -396,14 +405,17 @@ def prove_radix_store_layout(
         )
         if bool((stacked < 0).any()) or bool((stacked >= sizes).any()):
             raise _Unsupported
+        largest = stacked.reshape(-1, len(reach)).amax(dim=0).tolist()
+        reach[:] = [max(old, new + 1) for old, new in zip(reach, largest, strict=True)]
         return (stacked * strides).sum(dim=-1)
 
     # Real CPU tensors: no fake mode, and no Helion factory padding mode.
     with unset_fake_temporarily(), _disable_current_modes():
         try:
-            return _prove(addresses, extents)
+            layout = _prove(addresses, extents)
         except _Unsupported:
             return None
+    return None if layout is None else dataclasses.replace(layout, reach=tuple(reach))
 
 
 def _prove(

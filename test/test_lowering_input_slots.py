@@ -5,6 +5,8 @@ import ast
 import pytest
 import sympy
 import torch
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import get_backend_features
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import Pointwise
@@ -13,6 +15,7 @@ from torch.utils._ordered_set import OrderedSet
 
 import helion
 from helion import exc
+from helion._compiler.inductor_lowering import FakeGraphLowering
 from helion._compiler.inductor_lowering import InductorLowering
 from helion._compiler.inductor_lowering import PointwiseLowering
 from helion._compiler.inductor_lowering import lowering_input_nodes
@@ -365,3 +368,22 @@ def test_reprepare_uses_current_operands_for_opmath_dtype():
     assert current.input_nodes(square) == list(square.args)
     assert opmath_scalar_dtype(square) is torch.bfloat16
     ast.parse(bound.to_code(helion.Config(block_sizes=[32])))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_device_without_an_inductor_scheduling_has_no_backend_feature():
+    # Inductor has no scheduling for ``meta``: asked for a feature of it,
+    # Inductor raises "no scheduling registered for device meta", and since
+    # PyTorch 2.17 the lowering of every reduction asks. This bind lowers
+    # softmax's reductions on ``meta`` tensors.
+    example = torch.empty(128, 128, device="meta")  # @ignore-device-lint
+    bound = cpu_bind(import_example("softmax").softmax, (example,))
+    assert bound.host_function.device_ir.graphs
+    with bound.env:
+        graph = FakeGraphLowering()
+    for feature in BackendFeature:
+        assert not graph.has_feature(torch.device("meta"), feature)
+        assert graph.has_feature(None, feature) is False
+        assert graph.has_feature(torch.device("cpu"), feature) == (
+            feature in get_backend_features("cpu")
+        )
