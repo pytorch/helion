@@ -165,6 +165,13 @@ class CuteEnvState:
     # Clear a provisional hold at the end of search-surface construction
     # when no grouped weight view uses the proof and it has no other consumer.
     pending_row_view_hold: bool = False
+    # Exact values proven against their argument's input-specialization
+    # extractor, for the same launch/search check as held tensor metadata.
+    keyed_plain_ints: tuple[tuple[int, str, int], ...] = ()
+    # Extra scalar facts can supply an ordinary owned-output worklist
+    # search without making the bind's generic and view routes held.
+    scalar_worklist_eligible: bool = False
+    scalar_worklist_constants: tuple[tuple[int, object, bool], ...] = ()
     # The bound kernel that this environment is made for, kept weakly, and
     # whether the torch modes of its caller run no Python of their own
     # inside a torch call and none is a fake tensor mode

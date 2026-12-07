@@ -22,6 +22,8 @@ from .. import exc
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .._compiler.inductor_lowering import CodegenState
     from .._compiler.type_info import TypeInfo
@@ -210,6 +212,20 @@ def tiles_as_sizes_prepare_args(*args: object) -> tuple[object, ...]:
 
 def no_op_prepare_args(*args: object) -> tuple[object, ...]:
     return args
+
+
+def bind_compiler_api_call(
+    fn: APIFunc, args: Sequence[object], kwargs: Mapping[str, object]
+) -> inspect.BoundArguments:
+    """Bind a user call before passing internal metadata to the type function."""
+    if "origin" in kwargs:
+        raise exc.TypeInferenceError(
+            f"hl.{fn.__name__}() got an unexpected keyword argument 'origin'"
+        )
+    try:
+        return fn._signature.bind(*args, **kwargs)
+    except TypeError as error:
+        raise exc.TypeInferenceError(f"hl.{fn.__name__}(): {error}") from None
 
 
 def api(

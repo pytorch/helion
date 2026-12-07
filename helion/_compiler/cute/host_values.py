@@ -23,10 +23,13 @@ import ast
 import contextlib
 import contextvars
 import functools
+from functools import partial
+import struct
 from typing import TYPE_CHECKING
 from typing import cast
 import weakref
 
+import sympy
 import torch
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensor
@@ -36,7 +39,9 @@ from ...language._decorators import is_api_func
 from ...language.constexpr import ConstExpr
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
+from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..output_header import library_import_value
 from ..tensor_utils import call_modes_held
@@ -56,6 +61,7 @@ from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Mapping
     from collections.abc import Sequence
     from typing import Any
 
@@ -169,6 +175,23 @@ def _constant(value: object) -> bool:
     return _exactly(kind, (*_PLAIN, torch.device))
 
 
+def _held_constant_key(value: object) -> object:
+    """Only encode the exact builtin classes admitted by the binding proof."""
+    if not _constant(value):
+        return None
+    if type(value) is tuple:
+        return ("tuple", tuple(_held_constant_key(item) for item in value))
+    if type(value) is float:
+        return ("float", struct.pack("!d", value))
+    if type(value) is complex:
+        return ("complex", struct.pack("!dd", value.real, value.imag))
+    if type(value) is torch.device:
+        return ("device", value.type, value.index)
+    if type(value) is torch.dtype:
+        return ("dtype", str(value))
+    return (type(value).__name__, value)
+
+
 def _as_called(traced: object, called: object) -> bool:
     """Whether the trace has of a value among the arguments, ``traced``, what
     a launch reads of the caller's, ``called``, shown kind by kind and never
@@ -187,8 +210,9 @@ def _as_called(traced: object, called: object) -> bool:
       instance under names of their own (``_dynamo_static_indices``,
       ``_helion_static_dims``), iterating what they find there.
 
-    Anything else is not shown, whatever it is: a number that is no
-    ``hl.constexpr``, of which the trace has a symbol; a list, a tuple or a
+    The caller separately checks a directly keyed, specialized Python int,
+    whose trace has a symbol. Anything else is not shown: a number with no
+    such key, a list, a tuple or a
     dict, which the trace makes anew; a function; and a record (a named
     tuple, a dataclass), an instance of any other class, an object that can
     be called. The key, the trace's copy and a launch come by one of those
@@ -258,6 +282,34 @@ def _keyed_as_traced(keyed: object, traced: FakeTensor) -> bool:
     )
 
 
+def _keyed_plain_int(
+    bound: BoundKernel[Any] | None, position: int, name: str, traced: object
+) -> int | None:
+    """The value keyed by the extra extractor for this very integer formal."""
+    if (
+        bound is None
+        or not bound.env.settings.static_shapes
+        or type(traced) is not torch.SymInt
+    ):
+        return None
+    env = bound.env
+    symbol = _symint_expr(traced)
+    if not isinstance(symbol, sympy.Symbol) or symbol not in env.specialized_vars:
+        return None
+    # Match BoundKernel._specialize_extra: it uses the first source's
+    # extractor for each specialized symbol. A size hint is not a key.
+    sources = env.shape_env.var_to_sources.get(symbol)
+    if (
+        not sources
+        or type(source := sources[0]) is not LocalSource
+        or source.local_name != name
+        or bound._keyed_argument(position) is not int
+    ):
+        return None
+    value = env.shape_env.replace(symbol)
+    return int(value) if isinstance(value, sympy.Integer) else None
+
+
 def _argument_not_as_called() -> str | None:
     """The name of the first argument of the bind of which the trace is not
     shown to have what a launch reads (``_as_called``), or None. The
@@ -274,26 +326,53 @@ def _argument_not_as_called() -> str | None:
     stored holds the element type, sizes and strides that the trace has of
     it (``_keyed_as_traced``): the bound kernel knows its key
     (``remember_the_bind``), and an environment that no bind of a call made
-    has none to compare with."""
+    has none to compare with. For an exact plain int, the extra specialization
+    extractor must key this same formal and value. This conditional proof is
+    available only to a masked grouped offset row pair with its own call check."""
     env = CompileEnvironment.current()
     called = env.runtime_arg_values_by_name
     arguments = HostFunction.current().params.arguments
     made_for = cute_env_state(env).bound_kernel
     bound = None if made_for is None else made_for()
+    specialized_ints = []
+    constants = []
     for position, (name, traced) in enumerate(arguments.items()):
         if name not in called:
             return name
         value = called[name]
-        if type(value) is ConstExpr:
-            value = value.value
+        if (
+            type(value) is int
+            and (keyed := _keyed_plain_int(bound, position, name, traced)) is not None
+        ):
+            if value != keyed:
+                return name
+            specialized_ints.append((position, name, keyed))
+            continue
+        was_wrapped = type(value) is ConstExpr
+        if was_wrapped:
+            value = cast("ConstExpr", value).value
         if not _as_called(traced, value):
             return name
+        if type(traced) is not FakeTensor:
+            constants.append(
+                (
+                    position,
+                    _held_constant_key(value),
+                    was_wrapped
+                    or bound is not None
+                    and bound.kernel._annotations[position] is ConstExpr,
+                )
+            )
         if type(traced) is FakeTensor and not (
             bound is not None
             and env.settings.static_shapes
             and _keyed_as_traced(bound._keyed_argument(position), traced)
         ):
             return name
+    cute_env_state(env).keyed_plain_ints = tuple(specialized_ints)
+    cute_env_state(env).scalar_worklist_constants = (
+        tuple(constants) if specialized_ints else ()
+    )
     return next((name for name in called if name not in arguments), None)
 
 
@@ -574,33 +653,112 @@ def _call_check(
     proof is of; None for a bind that is not held."""
     if cute_env_state(bound.env).unheld_host_value is not None:
         return None
-    name = bound.kernel.name
+    return partial(
+        check_held_grouped_call, bound.kernel.name, _held_tensor_layouts(bound), ()
+    )
+
+
+def _held_tensor_layouts(
+    bound: BoundKernel[Any],
+) -> tuple[tuple[int, torch.dtype, tuple[int, ...], tuple[int, ...]], ...]:
     tensors = []
     for position, traced in enumerate(bound.fake_args):
         if type(traced) is FakeTensor:
-            element_type, sizes, strides, _marks = cast(
+            dtype, sizes, strides, _marks = cast(
                 "tuple[Any, ...]", bound._keyed_argument(position)
             )
-            tensors.append((position, element_type, sizes, strides))
+            tensors.append((position, dtype, sizes, strides))
+    return tuple(tensors)
 
-    def refused(what: str, position: int) -> exc.BackendUnsupported:
-        return exc.BackendUnsupported("cute", f"{name}: {what} (argument {position})")
 
-    def check(args: tuple[object, ...]) -> None:
-        if not launch_modes_held():
-            raise exc.BackendUnsupported("cute", f"{name}: {MODE_AT_A_LAUNCH}")
-        for position, element_type, sizes, strides in tensors:
-            arg = args[position]
-            if not (isinstance(arg, torch.Tensor) and exact_tensor(arg)):
-                raise refused(SUBCLASS_AT_A_LAUNCH, position)
-            if (
-                arg.dtype is not element_type
-                or arg.shape != sizes
-                or arg.stride() != strides
+def _refused_grouped_call(
+    name: str, what: str, position: int
+) -> exc.BackendUnsupported:
+    return exc.BackendUnsupported("cute", f"{name}: {what} (argument {position})")
+
+
+def check_held_grouped_call(
+    name: str,
+    tensors: tuple[tuple[int, torch.dtype, tuple[int, ...], tuple[int, ...]], ...],
+    integers: tuple[tuple[int, int], ...],
+    args: tuple[object, ...],
+    constants: tuple[tuple[int, object, bool], ...] = (),
+) -> None:
+    """Validate the exact inputs for which the grouped layout was proven."""
+    if not launch_modes_held():
+        raise exc.BackendUnsupported("cute", f"{name}: {MODE_AT_A_LAUNCH}")
+    for position, expected in integers:
+        actual = args[position]
+        if type(actual) is not int or actual != expected:
+            raise _refused_grouped_call(
+                name,
+                "specialized integer differs from the value held by the bind",
+                position,
+            )
+    for position, expected_constant, allows_wrapper in constants:
+        actual = args[position]
+        if allows_wrapper and type(actual) is ConstExpr:
+            actual = actual.value
+        if _held_constant_key(actual) != expected_constant:
+            raise _refused_grouped_call(
+                name, "constant differs from the value held by the bind", position
+            )
+    for position, element_type, sizes, strides in tensors:
+        arg = args[position]
+        if not (isinstance(arg, torch.Tensor) and exact_tensor(arg)):
+            raise _refused_grouped_call(name, SUBCLASS_AT_A_LAUNCH, position)
+        if integers:
+            own = vars(arg)
+            if type(own) is not dict or any(
+                callable(attribute) for attribute in own.values()
             ):
-                raise refused(LAYOUT_AT_A_LAUNCH, position)
+                raise _refused_grouped_call(
+                    name,
+                    "tensor has a callable instance attribute or custom attribute dictionary",
+                    position,
+                )
+        if (
+            arg.dtype is not element_type
+            or arg.shape != sizes
+            or arg.stride() != strides
+        ):
+            raise _refused_grouped_call(name, LAYOUT_AT_A_LAUNCH, position)
 
-    return check
+
+def specialized_grouped_call_guard(
+    env: CompileEnvironment, config: Mapping[str, object]
+) -> ast.stmt | None:
+    """Guard a scalar-dependent search result before any generated host operation."""
+    from .tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
+
+    if config.get(GROUPED_SPECIALIZED_INT) is not True:
+        return None
+    facts = cute_env_state(env)
+    owner = facts.bound_kernel
+    bound = None if owner is None else owner()
+    if (
+        bound is None
+        or not facts.scalar_worklist_eligible
+        or not env.per_call_facts_enforced
+    ):
+        raise exc.InvalidConfig(
+            "a scalar-keyed CuTe worklist requires a checked bound kernel"
+        )
+    integers = tuple((i, value) for i, _name, value in facts.keyed_plain_ints)
+    return statement_from_string(
+        "_cute_check_held_grouped_call({name}, {tensors}, {integers}, {args}, {constants})",
+        name=ast.Constant(value=bound.kernel.name),
+        tensors=ast.parse(repr(_held_tensor_layouts(bound)), mode="eval").body,
+        integers=ast.parse(repr(integers), mode="eval").body,
+        args=ast.Tuple(
+            elts=[
+                ast.Name(id=n, ctx=ast.Load())
+                for n in bound.kernel.signature.parameters
+            ],
+            ctx=ast.Load(),
+        ),
+        constants=ast.parse(repr(facts.scalar_worklist_constants), mode="eval").body,
+    )
 
 
 def _key_not_held() -> str | None:
@@ -1014,8 +1172,9 @@ def unheld_host_value() -> str | None:
     is assigned to and as an argument of a function of the language, and
     nowhere else (not as an operand of row 6, a size of an allocation or
     the place of a size). A number among the arguments that is no
-    ``hl.constexpr`` is a symbol too, and no bind over one is held
-    (``_as_called``).
+    ``hl.constexpr`` is a symbol too. A masked offset CTA pair alone can
+    use an exact int whose formal the extra specialization key checks
+    (``_keyed_plain_int``); the ordinary bind remains unheld.
 
     An ``assert`` of row 12 leaves every value as it is: the trace reads
     its test and goes on whatever the test says, and a launch of the key
@@ -1110,9 +1269,10 @@ def key_the_caller() -> str | None:
       enters afterwards can hide one of the caller's).
     - An argument of any other kind is held where the trace takes it as it
       is (``_as_called``): an ``hl.constexpr``, a string, an element type, a
-      device or None of exactly the builtin type. No number that the trace
-      has as a symbol is, no container, no function, no record and no other
-      instance.
+      device or None of exactly the builtin type. A separately keyed plain
+      int (``_keyed_plain_int``) is eligible only for a guarded grouped offset
+      row pair. Other symbolic numbers remain unheld, as do containers,
+      functions, records and other instances.
 
     A kernel of which no call is held, whatever the call brings
     (``_key_not_held``: a key function of its own, a default that can

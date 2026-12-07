@@ -22,6 +22,7 @@ from . import search_surface
 from .atomic_output_promotions import collect_cute_half_atomic_output_promotions
 from .atomic_output_promotions import promote_cute_root_graph_host_tensors
 from .atomic_output_promotions import rewrite_cute_half_atomic_output_allocations
+from .host_values import ARGUMENT_NOT_AS_CALLED
 from .host_values import CALLER_NOT_KEYED
 from .host_values import key_the_caller
 from .host_values import unheld_host_value
@@ -99,6 +100,13 @@ def key_host_values_pass(
         # completed search surface decides whether any view actually used it.
         state.pending_row_view_hold = (
             kind == "row view" and state.unheld_host_value is None
+        )
+    if state.unheld_host_value is None and state.keyed_plain_ints:
+        # Keep the general reach proof and its default launch treatment.
+        # Only an ordinary grouped worklist may opt into these extra facts.
+        state.scalar_worklist_eligible = True
+        state.unheld_host_value = (
+            f"{ARGUMENT_NOT_AS_CALLED}: {state.keyed_plain_ints[0][1]}"
         )
 
 

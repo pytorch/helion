@@ -160,7 +160,7 @@ def export_specialized_input_facts(
 def export_runtime_guards(
     bound: BoundKernel, args: tuple[object, ...]
 ) -> tuple[tuple[RuntimeGuard, ...], tuple[object, ...]]:
-    """Snapshot relocatable storage and canonical metadata classifiers.
+    """Snapshot relocatable storage and metadata classifiers.
 
     The same named classifier executes during exported dispatch. Its source
     module identity is checked when the artifact loads; no tensor contents or
@@ -176,7 +176,11 @@ def export_runtime_guards(
     for key, specialization in sorted(bound.env.runtime_input_specializations.items()):
         classifier = specialization.classifier
         canonical = type(classifier) is _CanonicalLayoutClassifier
-        if not canonical and not specialization.reusable_tensor_properties:
+        properties = (
+            specialization.reusable_tensor_properties
+            | specialization.export_metadata_properties
+        )
+        if not canonical and not properties:
             raise StructuralPolicyError(
                 "Standalone AOT cannot relocate tensor-content specialization "
                 "classifiers; retain runtime AOT for this kernel"
@@ -204,7 +208,7 @@ def export_runtime_guards(
             implementation.__qualname__,
             hashlib.sha256(Path(source_file).read_bytes()).hexdigest(),
             repr(specialization.classifier_identity),
-            tuple(sorted(specialization.reusable_tensor_properties)),
+            tuple(sorted(properties)),
             tuple(
                 _export_projection(source, indices) for source in specialization.sources
             ),
@@ -250,15 +254,10 @@ def export_runtime_guards(
                 "Standalone storage classifier is not its declared global"
             )
     observed = _export_guard_key(args, plans, classifiers)
-    snapshots = dict(bound.env.bound_runtime_input_specialization_results)
-    for guard in plans:
-        if (
-            len(guard) == 8
-            and guard[0] in bound.env.bound_metadata_specialization_results
-        ):
-            snapshots[guard[0]] = bound.env.bound_metadata_specialization_results[
-                guard[0]
-            ]
+    snapshots = (
+        bound.env.bound_runtime_input_specialization_results
+        | bound.env.bound_metadata_specialization_results
+    )
     if any(guard[0] not in snapshots for guard in plans):
         raise StructuralPolicyError(
             "Standalone storage guard requires a new binding snapshot"

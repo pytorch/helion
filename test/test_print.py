@@ -18,8 +18,10 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfTileIR
+from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 
@@ -192,94 +194,122 @@ class TestPrint(RefEagerTestDisabled, TestCase):
 
         self.run_test_with_and_without_triton_interpret_envvar(run_test)
 
-    def test_print_no_prefix_error(self):
-        """Test that print without arguments raises an error"""
+    def assert_print_type_error(self, kernel: helion.Kernel, message: str) -> None:
+        with (
+            cpu_render_target(),
+            pytest.raises(helion.exc.TypeInferenceError, match=message),
+        ):
+            cpu_bind(kernel, (torch.empty(4),))
 
-        def run_test(interpret_mode):
-            @helion.kernel
-            def print_no_args_kernel(x: torch.Tensor) -> torch.Tensor:
-                out = torch.empty_like(x)
-                m, n = x.shape
-                for tile_m, tile_n in hl.tile([m, n]):
-                    print()  # This should fail
-                    out[tile_m, tile_n] = x[tile_m, tile_n]
-                return out
+    @pytest.mark.cpu_only
+    def test_device_print_tile_begin_diagnostic(self) -> None:
+        @helion.kernel
+        def print_begin(x: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(0)):
+                hl.device_print("begin", tile.begin)
+            return x
 
-            x = torch.randn([32, 32], device=DEVICE)
-            with pytest.raises(
-                helion.exc.InternalError,
-                match="print\\(\\) requires at least one argument",
-            ):
-                code_and_output(print_no_args_kernel, (x,))
+        self.assert_print_type_error(print_begin, r"Argument 1 is .*not a tensor")
 
-        self.run_test_with_and_without_triton_interpret_envvar(run_test)
+    @pytest.mark.cpu_only
+    def test_print_no_prefix_error(self) -> None:
+        @helion.kernel
+        def missing(x: torch.Tensor) -> None:
+            for _ in hl.tile(x.size(0)):
+                print()
 
-    def test_print_non_string_prefix_error(self):
-        """Test that print with non-string prefix raises an error"""
+        self.assert_print_type_error(
+            missing, r"print\(\) requires at least one argument"
+        )
 
-        def run_test(interpret_mode):
-            @helion.kernel
-            def print_bad_prefix_kernel(x: torch.Tensor) -> torch.Tensor:
-                out = torch.empty_like(x)
-                m, n = x.shape
-                for tile_m, tile_n in hl.tile([m, n]):
-                    print(123, x[tile_m, tile_n])  # Non-string prefix
-                    out[tile_m, tile_n] = x[tile_m, tile_n]
-                return out
+    @pytest.mark.cpu_only
+    def test_print_non_string_prefix_error(self) -> None:
+        @helion.kernel
+        def bad_prefix(x: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                print(123, x[tile])
 
-            x = torch.randn([32, 32], device=DEVICE)
-            with pytest.raises(
-                helion.exc.InternalError,
-                match="First argument to print\\(\\) must be a string prefix",
-            ):
-                code_and_output(print_bad_prefix_kernel, (x,))
+        self.assert_print_type_error(
+            bad_prefix, r"First argument to print\(\) must be a string prefix"
+        )
 
-        self.run_test_with_and_without_triton_interpret_envvar(run_test)
+    @pytest.mark.cpu_only
+    def test_print_compile_time_value_error(self) -> None:
+        """A tensor shape used as a print value raises during type inference."""
 
-    def test_print_compile_time_value_error(self):
-        """Test that printing compile-time values works (now supported)"""
+        @helion.kernel
+        def shape(x: torch.Tensor) -> None:
+            size = x.size(0)
+            for _ in hl.tile(size):
+                print("shape: ", size)
 
-        def run_test(interpret_mode):
-            @helion.kernel
-            def print_shape_kernel(x: torch.Tensor) -> torch.Tensor:
-                out = torch.empty_like(x)
-                m, n = x.shape
-                for tile_m, tile_n in hl.tile([m, n]):
-                    print("shape: ", m)  # Compile-time value inside loop
-                    out[tile_m, tile_n] = x[tile_m, tile_n]
-                return out
+        self.assert_print_type_error(
+            shape, r"print\(\) only supports runtime tensor values"
+        )
 
-            x = torch.randn([32, 32], device=DEVICE)
-            with pytest.raises(
-                helion.exc.InternalError,
-                match="print\\(\\) only supports runtime tensor values",
-            ):
-                code_and_output(print_shape_kernel, (x,))
+    @pytest.mark.cpu_only
+    def test_device_print_duplicate_prefix_error(self) -> None:
+        @helion.kernel
+        def duplicate(x: torch.Tensor) -> None:
+            for _ in hl.tile(x.size(0)):
+                hl.device_print("first", prefix="second")
 
-        self.run_test_with_and_without_triton_interpret_envvar(run_test)
+        @helion.kernel
+        def duplicate_keyword(x: torch.Tensor) -> None:
+            for _ in hl.tile(x.size(0)):
+                options = {"prefix": "second"}
+                hl.device_print(prefix="first", **options)
+
+        self.assert_print_type_error(duplicate, "multiple values for argument 'prefix'")
+        self.assert_print_type_error(
+            duplicate_keyword, "multiple values for keyword argument 'prefix'"
+        )
+
+    @pytest.mark.cpu_only
+    def test_builtin_print_rejects_keyword_prefix(self) -> None:
+        @helion.kernel
+        def builtin(x: torch.Tensor) -> None:
+            for _ in hl.tile(x.size(0)):
+                print(prefix="begin")
+
+        self.assert_print_type_error(builtin, "invalid keyword argument for print")
+
+    @pytest.mark.cpu_only
+    def test_device_print_rejects_origin_keyword(self) -> None:
+        @helion.kernel
+        def unexpected_origin(x: torch.Tensor) -> None:
+            for _ in hl.tile(x.size(0)):
+                hl.device_print("begin", origin=0)
+
+        self.assert_print_type_error(
+            unexpected_origin, "unexpected keyword argument 'origin'"
+        )
 
     def test_print_prefix_only(self):
         def run_test(interpret_mode):
             @helion.kernel
-            def print_message_kernel(x: torch.Tensor) -> torch.Tensor:
+            def print_message_kernel(x: torch.Tensor, prefix: str) -> torch.Tensor:
                 out = torch.empty_like(x)
                 m, n = x.shape
                 for tile_m, tile_n in hl.tile([m, n]):
                     print("processing tile")
+                    hl.device_print(prefix=prefix)
                     out[tile_m, tile_n] = x[tile_m, tile_n] * 2
                 return out
 
             x = torch.ones([2, 2], device=DEVICE)
 
             code, result, output = self.run_kernel_and_capture_output(
-                print_message_kernel, (x,)
+                print_message_kernel, (x, "keyword prefix")
             )
             torch.testing.assert_close(result, x * 2)
 
             self.assert_print_in_code(code, "processing tile")
+            self.assert_print_in_code(code, "keyword prefix")
 
             if not interpret_mode:
                 self.assertIn("processing tile", output)
+                self.assertIn("keyword prefix", output)
 
         self.run_test_with_and_without_triton_interpret_envvar(run_test)
 
