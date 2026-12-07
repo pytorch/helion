@@ -418,23 +418,17 @@ def glmf_moe_tp4(
     # The tail's code toward L2 again: the experts' weight stream evicted it
     # (runs where workers reach the combine, in the ring's idle MMA partition).
     hl.prefetch_code()
-    # 8. combine per eighth of the hidden (a W2 part: the routed scratch is
-    # part-major, so a task waits only for its part's W2 tasks, not for every
-    # one): each token's pick rows weighted in pick order (FP32 weights) plus
-    # the shared output, this rank's partial. Over 8 rows per quarter of a
-    # part: there the combine waits for the whole W2 root, and 4x the tasks
-    # (64 at two requests) take 2-3 us off its tail
-    for c_t, c_n in hl.tile(
-        [tokens, hidden], block_size=[8, 512 if tokens <= 8 else 128]
-    ):
+    # 8. combine per quarter of a W2 part (an eighth of the hidden: the routed
+    # scratch is part-major, so at one request a task waits only for its part's
+    # W2 tasks; over 8 rows for the whole W2 root): each token's pick rows
+    # weighted in pick order (FP32 weights) plus the shared output, this rank's
+    # partial. 4x the tasks of one per part take 2-5 us off the combine's tail
+    for c_t, c_n in hl.tile([tokens, hidden], block_size=[8, 128]):
         # the shared output first: it is ready long before the routed rows
         c_shared = shared_output[c_t, c_n].to(torch.float32)
-        if tokens <= 8:
-            c_columns = c_n.index - c_n.begin
-        else:
-            c_columns = c_n.index - c_n.begin // 512 * 512
+        c_part = c_n.begin // 512
+        c_columns = c_n.index - c_part * 512
         c_routed = hl.zeros([c_t, c_n], dtype=torch.float32)
-        c_part = c_n.id if tokens <= 8 else c_n.begin // 512
         for c_k in hl.static_range(8):  # top_k picks, in order
             c_routed = c_routed + topk_weights[c_t, c_k][:, None] * routed_output[
                 c_part, c_k, c_t, c_columns
