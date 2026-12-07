@@ -789,9 +789,9 @@ def test_counters_of_one_key_space_merge() -> None:
 def test_last_ordinal_by_source_is_the_enumerated_maximum() -> None:
     """A key's last position in a task order, derived symbolically, is the
     largest ordinal of its tasks (enumeration is the oracle): block keys in
-    either PID order, strided ranges, overlapping pieces (the larger corner)
-    and a range clipped at the domain's end.  An L2-grouped order and a key
-    entering a range through a quotient have no closed form."""
+    either PID order, strided ranges, overlapping pieces (the larger corner),
+    a range clipped at the domain's end and a range entered through a quotient
+    of the key.  An L2-grouped order has no closed form."""
     from helion._testing import tile_dependency_oracle as oracle
 
     tasks = _domain((10, 56), (11, 8), identity=0)
@@ -809,6 +809,7 @@ def test_last_ordinal_by_source_is_the_enumerated_maximum() -> None:
         )
 
     block = items(((0, 14), (10, 4 * k, 4 * k + 4, 1), (11, 0, 8, 1)))
+    quotient = 8 * FloorDiv(k, 2)
     cases = [
         block,
         items(((0, 14), (10, k, k + 43, 14), (11, 0, 8, 1))),
@@ -817,6 +818,7 @@ def test_last_ordinal_by_source_is_the_enumerated_maximum() -> None:
             ((0, 7), (10, 4 * k, 4 * k + 1, 1), (11, 7, 8, 1)),
         ),
         items(((0, 14), (10, 4 * k, sympy.Min(4 * k + 6, 56), 1), (11, 2, 5, 1))),
+        items(((0, 14), (10, quotient, quotient + 8, 1), (11, 0, 8, 1))),
     ]
     key_points, task_points = oracle.Points.of(keys, {}), oracle.Points.of(tasks, {})
     for pid_order in ((10, 11), (11, 10)):
@@ -845,12 +847,6 @@ def test_last_ordinal_by_source_is_the_enumerated_maximum() -> None:
     grouped = DenseTaskOrder.from_pid(tasks, (10, 11), l2_group_size=4)
     assert grouped is not None
     assert block.last_ordinal_by_source(grouped.ordinal_by_task) is None
-    order = DenseTaskOrder.from_pid(tasks, (10, 11))
-    assert order is not None
-    quotient = items(
-        ((0, 14), (10, 8 * FloorDiv(k, 2), 8 * FloorDiv(k, 2) + 8, 1), (11, 0, 8, 1))
-    )
-    assert quotient.last_ordinal_by_source(order.ordinal_by_task) is None
 
 
 def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:

@@ -1891,37 +1891,14 @@ class CoordinateRelation:
         mapped = self if values.is_positional_bijection() else self.then(values)
         if mapped is None or len(mapped.target_domain.axis_order) != 1:
             return None
-        cells = _relation_source_cells(mapped)
-        if cells is None:
-            return None
-        value_axis = values.target_domain.axis_order[0]
-        result = []
-        for bounds in cells:
-            maxima = []
-            for piece in mapped.pieces:
-                if not _source_box_covers(piece.source_bounds_items, bounds):
-                    continue
-                if len(piece.target_ranges) != 1:
-                    return None
-                _axis, _begin, end, step = piece.target_ranges[0]
-                if step != 1:
-                    return None
-                # pyrefly: ignore [unsupported-operation]
-                maxima.append(sympy.simplify(end - 1))
-            if not maxima:
-                continue
-            maximum = sympy.Max(*maxima)
-            result.append(
-                _CoordinateRelationPiece(
-                    # pyrefly: ignore [unsupported-operation]
-                    bounds,
-                    # pyrefly: ignore [unsupported-operation]
-                    ((value_axis, maximum, maximum + 1, 1),),
-                )
-            )
-        return CoordinateRelation(
-            self.source_domain, values.target_domain, tuple(result)
-        )
+
+        def maximum(piece: _CoordinateRelationPiece, _bounds: object) -> object:
+            if len(piece.target_ranges) != 1 or piece.target_ranges[0][3] != 1:
+                return None
+            # pyrefly: ignore [unsupported-operation]
+            return sympy.simplify(piece.target_ranges[0][2] - 1)
+
+        return _max_by_source_cell(mapped, values.target_domain, maximum)
 
     def last_ordinal_by_source(
         self, ordinal_by_target: CoordinateRelation
@@ -1929,7 +1906,7 @@ class CoordinateRelation:
         """Per source point, the largest ordinal of its targets (a
         ``max_target_value_by_source`` into a task order's ordinals).
 
-        Derived where the ordinal is one affine form with non-negative
+        Derived where the ordinal is one affine form with non-negative integer
         coefficients over the whole target domain (a PID order without L2
         grouping): a piece's targets then peak at its upper corner (each target
         range's last element, clipped to the domain), and a source cell takes
@@ -1943,84 +1920,52 @@ class CoordinateRelation:
         ):
             return None
         (order,) = ordinal_by_target.pieces
-        ((ordinal_axis, ordinal, ordinal_end, ordinal_step),) = order.target_ranges
+        ((_axis, ordinal, ordinal_end, ordinal_step),) = order.target_ranges
         if (
             order.source_bounds_items != _full_bounds(ordinal_by_target.source_domain)
             or ordinal_step != 1
             or sympy.simplify(ordinal_end - ordinal) != 1  # pyrefly: ignore[unsupported-operation]
         ):
             return None
-        target_symbols = {
-            axis: coordinate_axis_symbol(axis) for axis in self.target_domain.axis_order
-        }
-        affine = _affine_form(sympy.expand(ordinal), tuple(target_symbols.values()))
-        if affine is None or not all(
-            _is_provably_nonnegative(coefficient, None)
-            for coefficient in affine[1].values()
-        ):
+        affine = _static_affine_coefficients(ordinal, domain=self.target_domain)
+        if affine is None:
             return None
-        constant, coefficients = affine
-        cells = _relation_source_cells(self)
-        if cells is None:
-            return None
+        coefficients, constant = affine
         counts = self.target_domain.axis_count_expressions
-        result = []
-        for bounds in cells:
-            corners = []
-            for piece in self.pieces:
-                if not _source_box_covers(piece.source_bounds_items, bounds):
-                    continue
-                corner = {}
-                for axis, begin, end, step in piece.target_ranges:
-                    width = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
-                    if step == 1:
-                        last = end - 1  # pyrefly: ignore[unsupported-operation]
-                    elif isinstance(width, sympy.Integer):
-                        last = begin + step * ((int(width) - 1) // step)  # pyrefly: ignore[unsupported-operation]
-                    else:
-                        return None
-                    first_extrema = _box_extrema(begin, bounds)
-                    last_extrema = _box_extrema(last, bounds)
-                    span = _box_extrema(last - begin, bounds)  # pyrefly: ignore[unsupported-operation]
-                    count = counts[axis]
-                    if (
-                        first_extrema is None
-                        or last_extrema is None
-                        or span is None
-                        or not isinstance(count, (int, sympy.Integer))
-                        or first_extrema[0] < 0
-                        or first_extrema[1] >= count
-                        or span[0] < 0
-                    ):
-                        return None
-                    corner[axis] = (
-                        last if last_extrema[1] < count else sympy.Min(last, count - 1)
-                    )
-                corners.append(
-                    sympy.expand(
-                        sympy.Add(
-                            constant,
-                            *(
-                                sympy.Mul(coefficients[target_symbols[axis]], value)
-                                for axis, value in corner.items()
-                            ),
-                        )
-                    )
-                )
-            if not corners:
-                continue
-            maximum = sympy.Max(*corners)
-            result.append(
-                _CoordinateRelationPiece(
-                    # pyrefly: ignore [unsupported-operation]
-                    bounds,
-                    # pyrefly: ignore [unsupported-operation]
-                    ((ordinal_axis, maximum, maximum + 1, 1),),
-                )
-            )
-        return CoordinateRelation(
-            self.source_domain, ordinal_by_target.target_domain, tuple(result)
-        )
+
+        def corner(
+            piece: _CoordinateRelationPiece, bounds: ConcreteRelationBounds
+        ) -> sympy.Expr | None:
+            """The ordinal at the piece's upper corner over the cell ``bounds``."""
+            total: sympy.Expr = sympy.Integer(constant)
+            for axis, begin, end, step in piece.target_ranges:
+                width = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                if step == 1:
+                    last = end - 1  # pyrefly: ignore[unsupported-operation]
+                elif isinstance(width, sympy.Integer):
+                    last = begin + step * ((int(width) - 1) // step)  # pyrefly: ignore[unsupported-operation]
+                else:
+                    return None
+                domain = self.source_domain
+                first_extrema = _box_extrema(begin, domain, bounds)
+                last_extrema = _box_extrema(last, domain, bounds)
+                span = _box_extrema(last - begin, domain, bounds)  # pyrefly: ignore[unsupported-operation]
+                count = counts[axis]
+                if (
+                    first_extrema is None
+                    or last_extrema is None
+                    or span is None
+                    or not isinstance(count, (int, sympy.Integer))
+                    or first_extrema[0] < 0
+                    or first_extrema[1] >= count
+                    or span[0] < 0
+                ):
+                    return None
+                value = last if last_extrema[1] < count else sympy.Min(last, count - 1)
+                total += coefficients[axis] * value  # pyrefly: ignore[unsupported-operation]
+            return sympy.expand(total)
+
+        return _max_by_source_cell(self, ordinal_by_target.target_domain, corner)
 
     def value_bounds(
         self,
@@ -4279,81 +4224,59 @@ def _source_box_covers(
     )
 
 
-def _affine_form(
-    expression: sympy.Expr, symbols: tuple[sympy.Symbol, ...]
-) -> tuple[sympy.Expr, dict[sympy.Symbol, sympy.Expr]] | None:
-    """``expression`` as a constant plus a coefficient per symbol (no symbol in
-    either), or None when it is not affine in ``symbols``."""
-    if not symbols:
-        return expression, {}
-    try:
-        polynomial = sympy.Poly(expression, *symbols)
-    except sympy.PolynomialError:
-        return None
-    if polynomial.total_degree() > 1:
-        return None
-    return polynomial.coeff_monomial(1), {
-        symbol: polynomial.coeff_monomial(symbol) for symbol in symbols
-    }
-
-
-def _affine_box_extrema(
-    expression: sympy.Expr, bounds: ConcreteRelationBounds
-) -> tuple[int, int] | None:
-    """The least and greatest values over a unit-stride box of an expression
-    affine in the box's coordinates with integer coefficients, from its corners;
-    None for any other expression."""
-    symbols = {axis: coordinate_axis_symbol(axis) for axis, *_ in bounds}
-    affine = _affine_form(sympy.expand(expression), tuple(symbols.values()))
-    if affine is None:
-        return None
-    constant, coefficients = affine
-    if not all(
-        isinstance(value, sympy.Integer) for value in (constant, *coefficients.values())
-    ):
-        return None
-    low = high = int(constant)
-    for axis, begin, end, _step in bounds:
-        coefficient = int(coefficients[symbols[axis]])
-        ends = (coefficient * begin, coefficient * (end - 1))
-        low += min(ends)
-        high += max(ends)
-    return low, high
-
-
 def _box_extrema(
-    expression: sympy.Expr, bounds: ConcreteRelationBounds
+    expression: sympy.Expr, domain: CoordinateDomain, bounds: ConcreteRelationBounds
 ) -> tuple[int, int] | None:
-    """Bounds on an expression over a unit-stride box: exact for an affine
-    form (``_affine_box_extrema``); for a Min (Max) of such forms, plus an
-    affine term, its least (greatest) value exactly and a bound on the other
-    end.  None for any other expression."""
+    """Integer bounds on an expression over a unit-stride box of ``domain``
+    (``_logical_expression_bounds``); a Min (Max) plus a term first takes the
+    term inside, so its least (greatest) value stays exact."""
     expression = sympy.expand(expression)
-    affine = _affine_box_extrema(expression, bounds)
-    if affine is not None:
-        return affine
     lattice = (sympy.Min, SymbolicMin, sympy.Max, SymbolicMax)
-    if isinstance(expression, sympy.Add):
-        terms = [term for term in expression.args if term.func in lattice]
-        if len(terms) != 1:
-            return None
-        (term,) = terms
-        rest = expression - term  # pyrefly: ignore[unsupported-operation]
-        return _box_extrema(
-            term.func(*(argument + rest for argument in term.args)), bounds
+    terms = [term for term in sympy.Add.make_args(expression) if term.func in lattice]
+    if isinstance(expression, sympy.Add) and len(terms) == 1:
+        rest = expression - terms[0]  # pyrefly: ignore[unsupported-operation]
+        expression = cast(
+            "sympy.Expr",
+            terms[0].func(*(argument + rest for argument in terms[0].args)),
         )
-    if expression.func not in lattice:
+    result = _logical_expression_bounds(expression, domain, bounds)
+    if result is None or not all(isinstance(value, sympy.Integer) for value in result):
         return None
-    parts = [
-        _box_extrema(cast("sympy.Expr", argument), bounds)
-        for argument in expression.args
-    ]
-    if any(part is None for part in parts):
+    return int(result[0]), int(result[1])
+
+
+def _max_by_source_cell(
+    relation: CoordinateRelation,
+    value_domain: CoordinateDomain,
+    maximum: Callable[[_CoordinateRelationPiece, ConcreteRelationBounds], object],
+) -> CoordinateRelation | None:
+    """Per source cell (``_relation_source_cells``), the largest of the values
+    ``maximum`` gives the pieces covering it, as a point relation into the
+    one-axis ``value_domain`` (None: a cell or a piece with no value)."""
+    cells = _relation_source_cells(relation)
+    if cells is None:
         return None
-    lows, highs = zip(*cast("list[tuple[int, int]]", parts), strict=True)
-    if expression.func in (sympy.Min, SymbolicMin):
-        return min(lows), min(highs)
-    return max(lows), max(highs)
+    (value_axis,) = value_domain.axis_order
+    result = []
+    for bounds in cells:
+        maxima = [
+            maximum(piece, bounds)
+            for piece in relation.pieces
+            if _source_box_covers(piece.source_bounds_items, bounds)
+        ]
+        if any(value is None for value in maxima):
+            return None
+        if maxima:
+            value = sympy.Max(*maxima)
+            result.append(
+                _CoordinateRelationPiece(
+                    # pyrefly: ignore [unsupported-operation]
+                    bounds,
+                    # pyrefly: ignore [unsupported-operation]
+                    ((value_axis, value, value + 1, 1),),
+                )
+            )
+    return CoordinateRelation(relation.source_domain, value_domain, tuple(result))
 
 
 def _relation_source_cells(
