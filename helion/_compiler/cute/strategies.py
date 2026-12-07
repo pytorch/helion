@@ -1043,9 +1043,9 @@ _STRATEGY_REQUIRES_WARPGROUP_ALIGNED_TOTAL: frozenset[Tcgen05Strategy] = frozens
 
 # Strategy-conditional cluster-shape capability. Each entry lists
 # the cluster_m values the strategy's lowering is currently known
-# to run correctly. ``ROLE_LOCAL_MONOLITHIC`` runs at cluster_m 1
-# and 2 (the validated cluster_m=2 ONE-CTA bridge plus the
-# default cluster_m=1 path). ``ROLE_LOCAL_WITH_SCHEDULER`` runs
+# to run correctly. ``ROLE_LOCAL_MONOLITHIC`` runs at cluster_m 1,
+# 2 (the validated cluster_m=2 pair/ONE-CTA paths), and 4 (4x1
+# two-pair B-multicast). ``ROLE_LOCAL_WITH_SCHEDULER`` runs
 # correctly at cluster_m 1 and 2 — both CTAs in the cluster run
 # their own scheduler that publishes locally and consumers
 # release locally (see ``cute_mma._codegen_cute_mma`` for the
@@ -1054,7 +1054,7 @@ _STRATEGY_REQUIRES_WARPGROUP_ALIGNED_TOTAL: frozenset[Tcgen05Strategy] = frozens
 # cross-fragment validator so a user config can't reach a
 # hanging runtime.
 _STRATEGY_SUPPORTED_CLUSTER_M: dict[Tcgen05Strategy, frozenset[int]] = {
-    Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC: frozenset({1, 2}),
+    Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC: frozenset({1, 2, 4}),
     Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER: frozenset({1, 2}),
 }
 

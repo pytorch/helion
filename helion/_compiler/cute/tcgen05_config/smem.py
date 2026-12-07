@@ -45,6 +45,7 @@ from ..tcgen05.knobs import aux_stages_knob
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05.knobs import epi_warp_groups_knob
 from ..tcgen05.knobs import epi_warps_knob
+from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.knobs import positive_int_knob
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
@@ -67,6 +68,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
+from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
 from ..tcgen05_constants import TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES
@@ -86,7 +88,9 @@ from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
 from ..tcgen05_constants import tcgen05_fixed_smem_overhead_bytes
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
+from ..tcgen05_constants import tcgen05_m_pair_keeps_wide_epilogue_subtile
 from ..tcgen05_constants import tcgen05_partial_output_row_stage_smem_bytes
+from ..tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from ..tcgen05_constants import tcgen05_round_up_smem_bytes
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_staged_store_fits
@@ -492,7 +496,7 @@ def _ab_stages_fit_constraints(
 ) -> bool:
     if constraints is None:
         return False
-    if cluster_m not in (1, 2):
+    if cluster_m not in (1, 2, 4):
         return False
     if bm <= 0 or bn <= 0 or bk <= 0:
         return False
@@ -602,7 +606,7 @@ def default_layout_smem_bytes(
     bn = stacked_bn(state, bn)
     constraints = state.ab_stages_three_search_constraints
     facts = state.rowvec_aux_facts
-    if constraints is None or cluster_m not in (1, 2):
+    if constraints is None or cluster_m not in (1, 2, 4):
         return None
     if facts is None and stage_rows:
         return None
@@ -644,6 +648,7 @@ def default_layout_smem_bytes(
         cluster_m=cluster_m,
         stage_rows=stage_rows,
         epi_subtile_n=epi_subtile_n,
+        c_stages=c_stages,
     )
     c_bytes = (
         tcgen05_c_smem_bytes_per_cta(
@@ -827,7 +832,7 @@ def c_stages_fits(
     constraints = state.ab_stages_three_search_constraints
     if constraints is None:
         return False
-    if cluster_m not in (1, 2):
+    if cluster_m not in (1, 2, 4):
         return False
     if bm <= 0 or bn <= 0 or bk <= 0:
         return False
@@ -909,16 +914,16 @@ def output_edge_tma_store_smem_fits(
     232 448 B opt-in) fell back to the SIMT epilogue and lost to ab=5,
     while the hand-kept TMA store at ab=6 compiled and ran 2.8% faster.
     This judges the measured arena model (``default_layout_smem_fits``)
-    at the C subtile the output-edge plan renders: power-of-two edge tiles
-    never take the plain (128, 32) narrow subtile (it needs static full
-    tiles; the aligned-N family prices its own M-edge ring), so the ring
-    is charged at CuTe's with-source subtile, or at a configured explicit
-    tile when that is wider. Fails closed like the model.
+    at the C subtile the output-edge plan renders
+    (``_output_edge_epi_subtile_n``: (128, 32) on plain row-major 16-bit
+    two-CTA partial-output stores where ``tcgen05_plain_narrow_subtile``
+    applies, otherwise CuTe's with-source subtile or a wider explicit
+    override). Fails closed like the model.
     ``extra_stage_bytes`` adds the partial-output store's row stages
     (``partial_output_row_stage_fits``).
     """
     facts = state.rowvec_aux_facts
-    if facts is None or cluster_m not in (1, 2):
+    if facts is None or cluster_m not in (1, 2, 4):
         return False
     if _store_lowering_stages_rows(config) and facts.rows:
         # This route does not admit ``pre_acc_wait`` rows (the hybrid
@@ -942,7 +947,9 @@ def output_edge_tma_store_smem_fits(
         cluster_m=cluster_m,
         ab_stages=ab_stages,
         c_stages=c_stages,
-        epi_subtile_n=_output_edge_epi_subtile_n(state, config, bm=bm, bn=bn),
+        epi_subtile_n=_output_edge_epi_subtile_n(
+            state, config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m, c_stages=c_stages
+        ),
         extra_stage_bytes=extra_stage_bytes,
     )
 
@@ -1359,30 +1366,66 @@ def partial_output_row_stage_fits(
         cluster_m=cluster_m,
         ab_stages=ab_stages,
         c_stages=c_stages,
-        extra_stage_bytes=slots
-        * tcgen05_partial_output_row_stage_smem_bytes(rows=rowvec_facts.rows, bn=bn),
+        extra_stage_bytes=tcgen05_partial_output_row_stage_smem_bytes(
+            rows=rowvec_facts.rows, bn=bn, slots=slots
+        ),
     )
 
 
 def _output_edge_epi_subtile_n(
-    state: CuteTcgen05Config, config: dict[str, object], *, bm: int, bn: int
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    cluster_m: int,
+    c_stages: int,
 ) -> int:
     """The C subtile width the output-edge TMA-store plan renders.
 
-    Power-of-two edge tiles never take the plain (128, 32) narrow subtile
-    (it needs static full tiles), so the ring is charged at CuTe's
-    with-source subtile, or at a configured explicit tile when wider.
+    Plain row-major 16-bit two-CTA partial-output TMA stores take the narrow
+    (128, 32) subtile when ``tcgen05_plain_narrow_subtile_covers_n`` holds over
+    whole K tiles (except M-paired 512-row tiles with ``c_stages <= 2``, which
+    keep CuTe's (128, 64) subtile).  Every other output-edge kernel takes
+    CuTe's with-source subtile, or a configured explicit tile when wider.
     """
-    facts = state.rowvec_aux_facts
-    assert facts is not None
-    out_bits = facts.output_itemsize * 8
+    facts_rowvec = state.rowvec_aux_facts
+    assert facts_rowvec is not None
+    configured_vals = (
+        epi_subtile_n_knob(config),
+        layout_overrides_from_config(config).epi_tile_n,
+    )
+    pipeline_facts = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    if (
+        all(val is None for val in configured_vals)
+        and cluster_m == 2
+        and not tcgen05_m_pair_keeps_wide_epilogue_subtile(bm=bm, c_stages=c_stages)
+        and pipeline_facts is not None
+        and not pipeline_facts.output_column_major
+        and facts._plain_narrow_subtile_facts(state, bm=bm, bn=bn, cluster_m=2)
+        and extents is not None
+        and isinstance(extents[0], int)
+        and isinstance(extents[1], int)
+        and isinstance(extents[2], int)
+        and extents[2] % bk == 0
+        and tcgen05_plain_narrow_subtile_covers_n(
+            extents[0],
+            extents[1],
+            extents[2],
+            bm=min(bm, TCGEN05_TWO_CTA_BLOCK_M),
+            bn=bn,
+            bk=bk,
+            sm_pairs=facts._sm_pairs(state),
+        )
+    ):
+        return TCGEN05_PLAIN_NARROW_SUBTILE_N
+    out_bits = facts_rowvec.output_itemsize * 8
     _subtile_m, subtile_n = tcgen05_default_epilogue_tile_size(
         bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
     )
-    for configured in (
-        epi_subtile_n_knob(config),
-        layout_overrides_from_config(config).epi_tile_n,
-    ):
+    for configured in configured_vals:
         if configured is not None:
             subtile_n = max(subtile_n, configured)
     return subtile_n
@@ -1736,6 +1779,7 @@ def epilogue_subtile(
     cluster_m: int,
     stage_rows: bool,
     epi_subtile_n: int | None = None,
+    c_stages: int,
 ) -> tuple[int, int]:
     """The C subtile ``(m, n)`` the role-local TMA-store epilogue renders.
 
@@ -1745,9 +1789,10 @@ def epilogue_subtile(
     are staged, or for a plain 16-bit store on the 192- or 256-wide
     two-CTA tile (``tcgen05_plain_narrow_subtile``: one output store and no auxiliary
     operand -- a two-output or aux epilogue keeps CuTe's with-source
-    (128, 64) subtile there, 64 KiB of C rings for two outputs; the plan
-    also asks for a single store over static full tiles, or over whole N
-    and K tiles whose partial last M tile the TMA store clips); otherwise
+    (128, 64) subtile there, 64 KiB of C rings for two outputs, and an
+    M-paired 512-row tile with ``c_stages <= 2`` also keeps (128, 64); the
+    plan also asks for a single store over static full tiles, or over whole
+    N and K tiles whose partial last M tile the TMA store clips); otherwise
     CuTe's with-source rule at the output width, sized for a 32-bit output
     without store facts.
     """
@@ -1755,7 +1800,7 @@ def epilogue_subtile(
     rowvec_facts = state.rowvec_aux_facts
     if epi_subtile_n is not None:
         return (
-            tcgen05_epilogue_subtile_m(bm=bm, is_two_cta=cluster_m == 2),
+            tcgen05_epilogue_subtile_m(bm=bm, is_two_cta=cluster_m in (2, 4)),
             epi_subtile_n,
         )
     out_bits = 32 if rowvec_facts is None else rowvec_facts.output_itemsize * 8
@@ -1769,12 +1814,15 @@ def epilogue_subtile(
             and all(row.promoted for row in rowvec_facts.rows)
         )
         and tcgen05_explicit_epilogue_tile_supported(
-            is_two_cta=cluster_m == 2,
+            is_two_cta=cluster_m in (2, 4),
             bm=bm,
             bn=bn,
             tile_shape=(128, 32, 32),
         )
-    ) or facts._plain_narrow_subtile_facts(state, bm=bm, bn=bn, cluster_m=cluster_m)
+    ) or (
+        not tcgen05_m_pair_keeps_wide_epilogue_subtile(bm=bm, c_stages=c_stages)
+        and facts._plain_narrow_subtile_facts(state, bm=bm, bn=bn, cluster_m=cluster_m)
+    )
     if narrow_subtile:
         return 128, 32
     return tcgen05_default_epilogue_tile_size(
@@ -1814,6 +1862,7 @@ def epilogue_subtile_count(
         cluster_m=cluster_m,
         stage_rows=_store_lowering_stages_rows(config),
         epi_subtile_n=epi_subtile_n_knob(config),
+        c_stages=non_bool_int_knob(config, "tcgen05_c_stages", 2),
     )
     rows = (
         bm // 2
@@ -1871,6 +1920,7 @@ def aux_prefetch_depth_limit(
         cluster_m=cluster_m,
         stage_rows=_store_lowering_stages_rows(config),
         epi_subtile_n=epi_subtile_n_knob(config),
+        c_stages=non_bool_int_knob(config, "tcgen05_c_stages", 2),
     )
     per_subtile = tcgen05_aux_subtile_fragment_bytes_per_thread(
         epi_tile_m=epi_tile_m,
@@ -1983,7 +2033,7 @@ def max_ab_stages_that_fit(
     constraints = state.ab_stages_three_search_constraints
     if constraints is None or bm <= 0 or bn <= 0 or bk <= 0:
         return 0
-    if cluster_m not in (1, 2):
+    if cluster_m not in (1, 2, 4):
         return 0
 
     # Calculate SMEM cost for ab_stages=1 (baseline)
@@ -2076,7 +2126,7 @@ def epi_tma_ab_stage_limit(
     if not all(
         type(value) is int and value > 0
         for value in (bm, bn, bk, cluster_m, ab_stages, c_stages)
-    ) or cluster_m not in (1, 2):
+    ) or cluster_m not in (1, 2, 4):
         return None
     if (
         default_layout_smem_bytes(

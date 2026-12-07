@@ -36,6 +36,7 @@ from ...program_id import _clone_stmt
 from ...program_id import _prune_dead_side_effect_free_generated_assignments
 from ...program_id import _stmt_name_uses
 from ..cutedsl_compat import emit_pipeline_advance
+from ..device_state import CuteTcgen05MatmulPlan
 from ..emitters.role_item_loop import RoleItemLoop
 from ..emitters.role_item_loop import StaticSchedulerHandle
 from ..emitters.role_item_loop import persistent_tile_scheduler_params_stmt
@@ -71,6 +72,7 @@ from .aux_producer import plan_aux_producer_body
 from .knobs import CLUSTER_M_KEY
 from .knobs import CLUSTER_N_KEY
 from .knobs import clamp_cluster_extent
+from .knobs import clamp_cluster_m_extent
 from .knobs import parsed_int_knob
 from .scheduler_family import SchedulerFamily
 from .scheduler_family import select_scheduler_family
@@ -84,7 +86,6 @@ if TYPE_CHECKING:
     from ...inductor_lowering import CodegenState
     from ...program_id import PidDivisionExprs
     from ..cute_mma import _Tcgen05SchedPipelinePlan
-    from ..device_state import CuteTcgen05MatmulPlan
     from ..device_state import Tcgen05EpiAuxLookahead
     from ..device_state import Tcgen05EpiRowPrefetch
 
@@ -625,7 +626,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         if (plan := self._tcgen05_plan()) is not None:
             return plan.cluster_m
         config = DeviceFunction.current().config
-        return clamp_cluster_extent(parsed_int_knob(config, CLUSTER_M_KEY, 1))
+        return clamp_cluster_m_extent(parsed_int_knob(config, CLUSTER_M_KEY, 1))
 
     def _tcgen05_cluster_n(self) -> int:
         # The tcgen05 plan owns ``cluster_n`` once the matmul plan has been
@@ -752,9 +753,17 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         """
         problem = self._tcgen05_num_tiles_expr(is_device=True, cluster_n=cluster_n)
         l2_swizzle = self._tcgen05_l2_swizzle_size()
+        # A 4x1 cluster (two CtaGroup.TWO pairs along M multicasting B) walks
+        # N fastest (vertical raster) so consecutive clusters keep the same
+        # M-cluster's wide A rows hot in L2 (GB300 5120x1000x2880: 21.15 vs
+        # 21.92 us sustained vs raster_along_m=True). Keep cluster_m <= 2
+        # byte-identical.
+        raster_suffix = (
+            ", raster_along_m=False" if cluster_m > 2 and cluster_n == 1 else ""
+        )
         if l2_swizzle <= 1:
-            return f"{problem}, ({cluster_m}, {cluster_n}, 1)"
-        return f"{problem}, ({cluster_m}, {cluster_n}, 1), swizzle_size={l2_swizzle}"
+            return f"{problem}, ({cluster_m}, {cluster_n}, 1){raster_suffix}"
+        return f"{problem}, ({cluster_m}, {cluster_n}, 1), swizzle_size={l2_swizzle}{raster_suffix}"
 
     def _tcgen05_is_two_cta(self) -> bool:
         if (plan := self._tcgen05_plan()) is not None:
@@ -922,6 +931,18 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         """
         identity = tuple(range(len(self.pid_info)))
         if not self._tcgen05_batched_grid():
+            plan = self._tcgen05_plan()
+            if (
+                isinstance(plan, CuteTcgen05MatmulPlan)
+                and len(self.pid_info) == 2
+                and plan.cluster_m > 2
+                and plan.swap_ab
+            ):
+                # Swapped 4x1 cluster: logical axis 1 is the MMA's physical M
+                # (two consecutive pairs per cluster sharing physical N = axis 0
+                # by B multicast). Put axis 1 on scheduler dim 0 so both pairs
+                # receive the same axis-0 tile and consecutive axis-1 tiles.
+                return (1, 0)
             return identity
         if self._tcgen05_batch_raster() == TCGEN05_BATCH_RASTER_SLOWEST:
             return (1, 2, 0)
@@ -934,14 +955,14 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
     ) -> list[str]:
         dims = self._tcgen05_output_tile_dims_expr(is_device=is_device)
         axes = self._tcgen05_scheduler_axes(cluster_n=cluster_n)
-        if len(axes) == 3:
-            dims = [dims[axis] for axis in axes]
+        if axes != tuple(range(len(self.pid_info))):
+            dims[: len(axes)] = [dims[axis] for axis in axes]
         if self._tcgen05_is_two_cta():
-            # CtaGroup.TWO uses two CTAs to produce one logical tile along
-            # the scheduler's dim 0. Model that dim as CTA slots, then
-            # collapse back to the logical coordinate when binding
-            # virtual_pid for PID decomposition.
-            dims[0] = f"({dims[0]}) * {self._tcgen05_cluster_m()}"
+            # CtaGroup.TWO uses two CTAs (V=2) to produce one logical tile along
+            # the scheduler's dim 0 (at cluster_m=4, each 4-CTA cluster covers
+            # two consecutive logical tiles along dim 0). Model that dim as CTA
+            # slots, then collapse back by 2 when binding virtual_pid.
+            dims[0] = f"({dims[0]}) * 2"
         if (split := self._tcgen05_cluster_split_k()) > 1:
             # A K-split cluster's two pairs take one output tile: the
             # scheduler walks ``split`` virtual N tiles per output tile, so
@@ -1183,8 +1204,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
     def _tcgen05_max_persistent_work_clusters_expr(self) -> str:
         """Return the launch-grid persistent work-cluster capacity.
 
-        Capacity is in cluster slots; divide by ``cluster_m`` (V-pair
-        size) so each cluster slot consumes one SM regardless of
+        Capacity is in cluster slots; for two-CTA V-pairs (``cluster_m == 2``)
+        divide by ``cluster_m`` so each pair slot consumes two SMs regardless of
         ``cluster_n``. Independent of ``cluster_n`` so cluster_n=2
         does not collapse the launch to one wave.  Batched cluster_n=2
         grids (whose 4-CTA clusters outnumber the SMs: 16 x 512x768x1024
@@ -1236,6 +1257,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # keeps its CTAs persistent over several tiles instead of
             # launching a second hardware wave of one-tile CTAs (see
             # ``TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY``).
+            return self._tcgen05_whole_cluster_capacity_expr()
+        if cluster_m > 2:
+            # 4x1 clusters (two V-pairs stacked along M) co-schedule fewer
+            # whole clusters than ``_NUM_SM // 4`` (e.g. 33 vs 37 on B200,
+            # 36 vs 38 on GB300), so cap at ``_MAX_ACTIVE_CLUSTERS`` to avoid
+            # spilling surplus clusters into a second hardware wave.
             return self._tcgen05_whole_cluster_capacity_expr()
         return f"max(1, ({self.grid_size_expr}) // {cluster_m})"
 
@@ -1305,10 +1332,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
     def _tcgen05_logical_m_coord_expr(self, coord: str) -> str:
         if self._tcgen05_is_two_cta():
-            cluster_m = self._tcgen05_cluster_m()
-            return inline_floordiv_nonneg_expr(
-                coord, f"cutlass.Int32({cluster_m})", cluster_m
-            )
+            return inline_floordiv_nonneg_expr(coord, "cutlass.Int32(2)", 2)
         return coord
 
     def _tcgen05_linear_virtual_pid_expr(
@@ -2230,7 +2254,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         )
         use_validated_two_cta_role_local_body = (
             has_all_role_local_bodies
-            and layout.cluster_m == 2
+            and layout.cluster_m in (2, 4)
             and self._tcgen05_has_validated_role_local_two_cta_runtime()
             and not is_multi_root
         )

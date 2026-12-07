@@ -25,6 +25,7 @@ from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
 from ..cute_warp_mma_gemm import warp_mma_k_step
 from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
+from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import carrier_n
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..one_cta_pipeline import one_cta_pipeline_supported
@@ -70,6 +71,7 @@ from ..tcgen05_constants import TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
+from ..tcgen05_constants import TCGEN05_CLC_MAX_GRID_CLUSTERS
 from ..tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from ..tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN_K_TILES
@@ -77,6 +79,7 @@ from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_SEED_MIN_K_TILES
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
@@ -306,10 +309,16 @@ def _paired_pipeline_parameters(
         pipeline_facts is None
         or view is None
         or config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two"
-        or config.get("tcgen05_cluster_m", 1) != 2
+        or config.get("tcgen05_cluster_m", 1) not in (2, 4)
         # cluster_n=2 is the 2x2 cluster of CTA pairs (A multicast across
-        # the N neighbours); the SMEM model is per CTA either way.
+        # the N neighbours); cluster_m=4 is the 4x1 cluster of CTA pairs
+        # (B multicast across the M neighbours); the SMEM model is per CTA
+        # either way.
         or config.get("tcgen05_cluster_n", 1) not in (1, 2)
+        or (
+            config.get("tcgen05_cluster_m", 1) == 4
+            and config.get("tcgen05_cluster_n", 1) != 1
+        )
         or config.get("pid_type")
         not in (
             "persistent_blocked",
@@ -339,6 +348,7 @@ def _paired_pipeline_parameters(
     acc_stages = config.get("tcgen05_acc_stages", 2)
     if (
         bm not in (128, 256)
+        or (config.get("tcgen05_cluster_m", 1) == 4 and bm != TCGEN05_TWO_CTA_BLOCK_M)
         or bn not in (64, 128, 256)
         or bk not in (64, 128, 256)
         or c_stages not in (2, 4)
@@ -1693,7 +1703,10 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if surface._clc_persistence_search_enabled(state):
         # (no aux operand here: the plain CLC family)
         (pair_seed,) = [seed for seed in seeds if seed.config["tcgen05_cluster_n"] == 1]
-        seeds.append(_batched_clc_seed_config(state, pair_seed, bm=bm, bn=bn, bk=bk))
+        batched_clc = _batched_clc_seed_config(state, pair_seed, bm=bm, bn=bn, bk=bk)
+        launched = repair._standalone_clc_launched_clusters(state, batched_clc.config)
+        if launched is None or launched <= TCGEN05_CLC_MAX_GRID_CLUSTERS:
+            seeds.append(batched_clc)
     return seeds
 
 
@@ -3072,20 +3085,30 @@ def _plain_clc_seed_config(
     }
     if state.config_spec.indexing.length == 3:
         seed_config["indexing"] = ["tensor_descriptor"] * 3
+    launched = repair._standalone_clc_launched_clusters(state, seed_config)
+    if launched is not None and launched > TCGEN05_CLC_MAX_GRID_CLUSTERS:
+        return None
     return Config(**seed_config)
 
 
 def _fallback_cluster_seed_configs(
     state: CuteTcgen05Config, seeds: list[Config]
 ) -> list[Config]:
-    """Twins of the CLC 2x2 seeds launched with their pair as the fallback
+    """Twins of the 2x2 seeds launched with their pair as the fallback
     (``tcgen05_fallback_cluster``) where the grid has a 2x2 slot per four SMs
     or more: GB300 co-schedules 36 4-CTA clusters, 144 of its 152 SMs, and the
     GPU forms pairs on the rest; the CLC schedule lets the pairs take tiles at
     their own pace.  bf16 4096x50264x2048 transposed (1576 2x2 slots, one
     process, of cuBLAS): the CLC 2x2 0.941, the same with the fallback 0.994;
     the static 2x2 0.943 and 0.976 (a static schedule hands the slower pairs
-    a slot's share)."""
+    a slot's share).
+
+    On moderate grids (up to ``TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES``
+    waves of 2x2 slots, e.g. bf16 1000x28672x4096 with 224 slots = 5.89 waves
+    on GB300), static-persistent 2x2 seeds also receive fallback-cluster twins
+    (clearing the inert ``tcgen05_persistent_grid_cap``): over a handful of
+    waves, the static schedule avoids CLC's larger cluster launch and scheduler
+    warp (122.69 / 146.53 us vs CLC's 123.68 / 147.01 us)."""
     extents = state.matmul_compile_time_static_extents
     if (
         not surface.fallback_cluster_search_enabled(state)
@@ -3094,16 +3117,24 @@ def _fallback_cluster_seed_configs(
     ):
         return []
     m, n, _k = extents
+    slot_capacity = state.device_sm_count // 4
     twins: list[Config] = []
     for seed in seeds:
+        pm = (
+            seed.config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+            or Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+        )
+        is_clc = pm == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        is_static = pm == Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+        if not (is_clc or is_static):
+            continue
+        if seed.config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is True:
+            continue
         config = {**seed.config, TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY: True}
+        if is_static:
+            config.pop(TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY, None)
         view = facts._matmul_config_view(state, config)
-        if (
-            view is None
-            or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
-            != Tcgen05PersistenceModel.CLC_PERSISTENT.value
-            or repair._fallback_cluster_refusal(state, config) is not None
-        ):
+        if view is None or repair._fallback_cluster_refusal(state, config) is not None:
             continue
         blocks, m_index, n_index, _k_index = view
         bm, bn = blocks[m_index], blocks[n_index]
@@ -3117,8 +3148,14 @@ def _fallback_cluster_seed_configs(
         # one 2x2 slot per pair tile along M and two tiles along N
         n_tiles = -(-n // bn)
         slots = -(-m // bm) * -(-n_tiles // 2)
-        if slots >= state.device_sm_count // 4:
-            twins.append(Config.from_dict(config))
+        if slots < slot_capacity:
+            continue
+        if is_static and (
+            bn != TCGEN05_TWO_CTA_BLOCK_N
+            or slots > TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES * slot_capacity
+        ):
+            continue
+        twins.append(Config.from_dict(config))
     return twins
 
 
@@ -3194,10 +3231,15 @@ def _m_pair_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     vs 35.3-36.2 for the 256x256 pairs, 36.9 for the bk=128 M-pair seed,
     36.4 on the 2x1 pair, 35.1 with a two-deep C ring).  Seeded on the
     2x2 super-tile and the 2x1 pair in the static-persistent monolithic
-    schedule: the deepest AB ring that fits next to a two-deep C ring,
-    and the four-deep C ring where it fits as well.  Nothing here reads
-    the problem's extents beyond what ``_m_pair_block_m_is_valid`` and
-    the K-step validity already require.
+    schedule: the flat-reserve AB ring next to a four-deep (or two-deep) C
+    ring at ``l2_groupings=[1]``, and—when the 512x256 2x2 grid fills at
+    least one wave of the device (``slots >= device_sm_count // 4``, read
+    from ``matmul_compile_time_static_extents`` and ``device_sm_count``)—also
+    the deepest ring the complete arena fits beside ``c_stages=2`` at
+    ``l2_groupings=[4]`` (four AB stages on B200-class parts) whenever
+    ``pipeline_smem_facts`` proves a deeper AB ring than the flat reserve
+    (plus a CLC-persistent fallback-cluster 2x2 seed over whole K when plain
+    CLC persistence and fallback clusters are enabled).
     """
     if not repair._m_pair_block_m_is_valid(state):
         return []
@@ -3242,24 +3284,100 @@ def _m_pair_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if ab_stages < 2:
         return []
     c_stages = 4 if fits(ab_stages, 4) else 2
+    variants: list[tuple[int, int, int]] = [(ab_stages, c_stages, 1)]
+    extents = state.matmul_compile_time_static_extents
+    fills_a_wave = False
+    if (
+        state.device_sm_count > 0
+        and extents is not None
+        and isinstance(extents[0], int)
+        and isinstance(extents[1], int)
+    ):
+        m_tiles = -(-extents[0] // pair_bm)
+        n_tiles = -(-extents[1] // bn)
+        slots = m_tiles * -(-n_tiles // 2)
+        fills_a_wave = slots >= state.device_sm_count // 4
+    pipeline_facts = state.pipeline_smem_facts
+    if (
+        fills_a_wave
+        and pipeline_facts is not None
+        and pipeline_facts.input_dtype_bytes == 2
+        and not pipeline_facts.has_auxiliary_loads
+    ):
+        deep_ab = max_pipeline_ab_stages(
+            pipeline_facts,
+            bm=pair_bm,
+            bn=bn,
+            bk=bk,
+            c_stages=2,
+            acc_stages=2,
+        )
+        if deep_ab > ab_stages:
+            # When the 512x256 2x2 grid fills at least one wave (at least one
+            # 2x2 slot per four SMs, where fallback clusters and cross-wave B
+            # reuse matter), the complete arena model fits four 48 KiB AB
+            # stages beside a two-deep C ring (vs three under the flat 48 KiB
+            # reserve); paired with L2 grouping 4 so B is reused across M tiles
+            # (bf16 1000x28672x4096 on GB200: 138.1 / 142.9 us vs 139.7 /
+            # 149.0 us at ab=3 c=4 and 138.2 / 148.0 us for QuACK).
+            variants.append((deep_ab, 2, TCGEN05_TWO_CTA_SEED_L2_GROUPING))
     seeds: list[Config] = []
-    for cluster_n in (2, 1):
-        seed_config: dict[str, Any] = {
+    for depth, c_depth, l2_group in variants:
+        for cluster_n in (2, 1):
+            seed_config: dict[str, Any] = {
+                "block_sizes": facts._matmul_seed_block_sizes(
+                    state, bm=pair_bm, bn=bn, bk=bk
+                ),
+                "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+                "l2_groupings": [l2_group],
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": cluster_n,
+                "tcgen05_num_epi_warps": 4,
+                "tcgen05_ab_stages": depth,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": c_depth,
+            }
+            if state.config_spec.indexing.length == 3:
+                seed_config["indexing"] = ["tensor_descriptor"] * 3
+            seeds.append(Config(**seed_config))
+    if (
+        len(variants) > 1
+        and surface._plain_clc_persistence_search_enabled(state)
+        and surface._clc_persistence_search_enabled(state)
+        and surface.fallback_cluster_search_enabled(state)
+        and extents is not None
+        and isinstance(extents[2], int)
+        and extents[2] % bk == 0
+    ):
+        # Also seed the CLC-persistent fallback-cluster 2x2 candidate of the
+        # complete-arena ring over whole K alongside static (GB300 bf16
+        # 1000x28672x4096: CLC 123.52/146.10 vs static 123.26/146.36 us and
+        # QuACK 123.53/145.61 us).
+        depth, c_depth, l2_group = variants[1]
+        clc_seed: dict[str, Any] = {
             "block_sizes": facts._matmul_seed_block_sizes(
                 state, bm=pair_bm, bn=bn, bk=bk
             ),
             "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
-            "l2_groupings": [1],
+            "l2_groupings": [l2_group],
             "tcgen05_cluster_m": 2,
-            "tcgen05_cluster_n": cluster_n,
+            "tcgen05_cluster_n": 2,
             "tcgen05_num_epi_warps": 4,
-            "tcgen05_ab_stages": ab_stages,
+            "tcgen05_ab_stages": depth,
             "tcgen05_acc_stages": 2,
-            "tcgen05_c_stages": c_stages,
+            "tcgen05_c_stages": c_depth,
+            TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY: True,
+            TCGEN05_STRATEGY_CONFIG_KEY: (
+                Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+            ),
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            ),
+            TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
         }
         if state.config_spec.indexing.length == 3:
-            seed_config["indexing"] = ["tensor_descriptor"] * 3
-        seeds.append(Config(**seed_config))
+            clc_seed["indexing"] = ["tensor_descriptor"] * 3
+        seeds.append(Config(**clc_seed))
     return seeds
 
 
@@ -4285,14 +4403,132 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
     by sampling (0.97 at five stages).
 
     The M-paired tile (``block_m=512``) seeds the clipped width it ranks
-    first too, at its deepest AB ring: bf16 512x30528x32768 with a [K, N]
-    row-major b runs 137 tiles of 512x224 (1.80 waves of 76 pairs) against
-    120 of 512x256 (1.58), 0.989-1.008 of cuBLAS at four AB stages against
-    0.945-0.962 at three (GB300, each timed alone at the power cap)."""
+    first too, at its deepest AB ring (plus an ``l2_groupings=[4]`` twin when
+    the grid spans multiple N tiles and at least eight M tiles): bf16
+    512x30528x32768 with a [K, N] row-major b runs 137 tiles of 512x224 (1.80
+    waves of 76 pairs) against 120 of 512x256 (1.58), 0.989-1.008 of cuBLAS at
+    four AB stages against 0.945-0.962 at three (GB300, each timed alone at
+    the power cap), and bf16 4096x2112x7168 runs 72 tiles of 512x240 at four
+    AB stages (65.77 / 76.86 us vs cuBLASLt 68.09 / 79.24).
+
+    Single-tile odd-16 widths (``facts._dense_aligned_n_odd16_roundup``:
+    80, 176, 208 -> 96, 192, 224) seed the rounded-up width at both pair
+    heights (256 and 128 rows) and both C-ring depths (2 and 4 stages).
+
+    When a width takes the (128, 48) odd-width subtile only at a shallower AB
+    ring than ``plan.max_ab_stages`` (``plan.odd_width_max_ab_stages``, e.g.
+    256x240: 6 stages with five (128, 48) subtiles vs 7 stages with fifteen
+    (128, 16) subtiles), seed that depth as well (and an L2-grouped twin when
+    the grid spans multiple N tiles and at least eight M tiles): fp16
+    8192x2048x512 on GB300 runs 256x240 ab=7 l2=1 at 14.15 / 16.23 us, ab=6
+    l2=1 at 13.61 / 15.48, ab=6 l2=4 at 13.28 / 15.31 (cuBLASLt 13.95 /
+    15.65, QuACK 13.94 / 15.52).
+
+    When a 256-row K-major-B aligned-N search seed spans an even count of at
+    least four N tiles and at least one wave of 2x2 slots (up to
+    ``TCGEN05_CLC_MAX_GRID_CLUSTERS``) on a fallback-cluster eligible GEMM
+    (plain or 1-D broadcast SIMT aux, whole K, whole N or double-edge M+N),
+    also emit its ``tcgen05_cluster_n=2`` fallback-cluster CLC twin priced
+    under ``TCGEN05_CLC_SCHEDULER_SMEM_BYTES`` (plus a static fallback twin on
+    moderate grids up to ``TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES`` waves):
+    on GB200, bf16 1000x5120x2880 + bias on 256x144 (72 even 2x2 slots, ab=8)
+    with direct multicast CLC and PDL L2 warm-up cuts L2 traffic by 55.8 MB vs
+    2x1 static (256.1 vs 311.9 MB; cuBLASLt 273.7 MB), while static 2x2f with
+    L2 warm-up runs 20.47 / 27.14 us vs cuBLASLt 20.51 / 27.16 us (GB300:
+    19.60 / 22.52 vs cuBLASLt 19.74 / 21.98 us)."""
     block_m = facts._dense_aligned_n_block_m(state)
     if block_m is None or not facts._dense_aligned_n_sixteen_bit(state):
         return []
+    dense = state.dense_gemm_facts
     found: list[Config] = []
+
+    def _append_l2_twin(entry: dict[str, Any], *, width: int, tile_m: int) -> None:
+        if (
+            dense is not None
+            and dense.batch is None
+            and dense.shape[1] > width
+            and dense.shape[0] >= 8 * tile_m
+            and "persistent_interleaved" in state.allowed_pid_types
+        ):
+            found.append(
+                Config.from_dict(
+                    entry
+                    | {
+                        "pid_type": "persistent_interleaved",
+                        "l2_groupings": [4],
+                    }
+                )
+            )
+
+    def _append_fallback_twins(values: dict[str, Any], *, width: int) -> None:
+        if (
+            block_m != TCGEN05_TWO_CTA_BLOCK_M
+            or dense is None
+            or dense.batch is not None
+            or dense.output_column_major
+            or not dense.rhs_k_major
+            or not surface.fallback_cluster_search_enabled(state)
+            or state.device_sm_count <= 0
+            or dense.shape[2] % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K != 0
+        ):
+            return
+        m, n, _k = dense.shape
+        n_tiles = -(-n // width)
+        slot_capacity = state.device_sm_count // 4
+        slots = -(-m // block_m) * (n_tiles // 2)
+        if (
+            n_tiles < 4
+            or n_tiles % 2 != 0
+            or slots < slot_capacity
+            or (n % width != 0 and m % block_m == 0)
+        ):
+            return
+        if slots <= TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES * slot_capacity:
+            stat_base: dict[str, Any] = values | {
+                "tcgen05_cluster_n": 2,
+                TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY: True,
+                "l2_groupings": [1],
+            }
+            stat_plan = facts._dense_aligned_n_plan(state, stat_base)
+            if (
+                stat_plan is not None
+                and repair._fallback_cluster_refusal(state, stat_base) is None
+            ):
+                stat_stages = (
+                    stat_plan.odd_width_max_ab_stages
+                    if stat_plan.odd_width_max_ab_stages is not None
+                    else stat_plan.max_ab_stages
+                )
+                found.append(
+                    Config.from_dict(stat_base | {"tcgen05_ab_stages": stat_stages})
+                )
+        if slots > TCGEN05_CLC_MAX_GRID_CLUSTERS:
+            return
+        clc_base: dict[str, Any] = values | {
+            "tcgen05_cluster_n": 2,
+            TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY: True,
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            ),
+            TCGEN05_STRATEGY_CONFIG_KEY: (
+                Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+            ),
+            TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+            "l2_groupings": [1],
+        }
+        clc_plan = facts._dense_aligned_n_plan(state, clc_base)
+        if (
+            clc_plan is None
+            or repair._fallback_cluster_refusal(state, clc_base) is not None
+        ):
+            return
+        stages = (
+            clc_plan.odd_width_max_ab_stages
+            if clc_plan.odd_width_max_ab_stages is not None
+            else clc_plan.max_ab_stages
+        )
+        found.append(Config.from_dict(clc_base | {"tcgen05_ab_stages": stages}))
+
     seeded = facts._dense_aligned_n_clipped_widths(state)
     for ranking in (
         facts._dense_aligned_n_clipped_ranking(state, block_m, search=True),
@@ -4303,10 +4539,19 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
                 break
             plans = list(facts._dense_aligned_n_proved_plans(state, width))
             if plans:
-                found.extend(
-                    Config.from_dict(values | {"tcgen05_ab_stages": plan.max_ab_stages})
-                    for values, plan in plans
-                )
+                for values, plan in plans:
+                    found.append(
+                        Config.from_dict(
+                            values | {"tcgen05_ab_stages": plan.max_ab_stages}
+                        )
+                    )
+                    if plan.odd_width_max_ab_stages is not None:
+                        odd_values = values | {
+                            "tcgen05_ab_stages": plan.odd_width_max_ab_stages
+                        }
+                        found.append(Config.from_dict(odd_values))
+                        _append_l2_twin(odd_values, width=width, tile_m=block_m)
+                    _append_fallback_twins(values, width=width)
                 break
     m_pair = 2 * TCGEN05_TWO_CTA_BLOCK_M
     if m_pair in facts._dense_aligned_n_block_ms(state):
@@ -4317,11 +4562,32 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
                 facts._dense_aligned_n_proved_plans(state, width, block_m=m_pair)
             )
             if plans:
-                found.extend(
-                    Config.from_dict(values | {"tcgen05_ab_stages": plan.max_ab_stages})
-                    for values, plan in plans
-                )
+                for values, plan in plans:
+                    entry = values | {"tcgen05_ab_stages": plan.max_ab_stages}
+                    found.append(Config.from_dict(entry))
+                    _append_l2_twin(entry, width=width, tile_m=m_pair)
                 break
+    roundup = facts._dense_aligned_n_odd16_roundup(state)
+    if roundup is not None:
+        # Seed both pair heights (256 and 128 rows) and both C-ring depths
+        # (2 and 4 stages): rounding an odd-16 single-tile N up to the next
+        # 32-multiple widens CuTe's epilogue subtiles 2x-4x (at N = 176,
+        # 128x192 gets three (64, 64) subtiles instead of eleven (64, 16)
+        # ones) and on 128-row pairs a 4-stage C ring still fits a deep AB
+        # ring (bf16 39200x176x192: 128x192 c4 ab9 6.80 / 6.23 us vs 256x176
+        # c2 ab8 7.59 / 7.07, GB300).
+        for bm in facts._dense_aligned_n_block_ms(state):
+            if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M:
+                continue
+            for c_stages in (2, 4):
+                for values, plan in facts._dense_aligned_n_proved_plans(
+                    state, roundup, block_m=bm, c_stages=c_stages
+                ):
+                    seed = Config.from_dict(
+                        values | {"tcgen05_ab_stages": plan.max_ab_stages}
+                    )
+                    if not any(existing.config == seed.config for existing in found):
+                        found.append(seed)
     return found
 
 

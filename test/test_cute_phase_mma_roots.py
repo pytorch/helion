@@ -174,7 +174,7 @@ def test_barrier_phases_plan_one_tcgen05_triple_per_gemm(bind: object) -> None:
     } <= keys
     assert "tcgen05_materialized_pdl" not in keys
     # Explicit configs still validate the full coordinate set.
-    assert surface.optional_fragments(state)["tcgen05_cluster_m"].choices == (1, 2)  # type: ignore[attr-defined]
+    assert surface.optional_fragments(state)["tcgen05_cluster_m"].choices == (1, 2, 4)  # type: ignore[attr-defined]
 
 
 def test_phase_seeds_round_trip_and_render_three_launches() -> None:

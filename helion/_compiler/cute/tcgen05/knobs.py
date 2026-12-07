@@ -245,9 +245,16 @@ def clamp_cluster_extent(value: int) -> int:
     return max(1, min(2, value))
 
 
+def clamp_cluster_m_extent(value: int) -> int:
+    """A cluster-M extent held to the validated ``{1, 2, 4}`` range."""
+    if value == 4:
+        return 4
+    return clamp_cluster_extent(value)
+
+
 def cluster_m_knob(config: Mapping[str, object]) -> int:
-    """``tcgen05_cluster_m`` (default 1) clamped to 1..2."""
-    return clamp_cluster_extent(int_knob(config, CLUSTER_M_KEY, 1))
+    """``tcgen05_cluster_m`` (default 1) clamped to ``{1, 2, 4}``."""
+    return clamp_cluster_m_extent(int_knob(config, CLUSTER_M_KEY, 1))
 
 
 def cluster_n_knob(config: Mapping[str, object]) -> int:

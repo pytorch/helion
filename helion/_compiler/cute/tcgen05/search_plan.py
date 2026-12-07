@@ -1971,16 +1971,26 @@ def _plan_cute_tcgen05_search_candidate(
     )
     # block_m=512 (tcgen05 M-paired tiles): two 256-row CtaGroup.TWO UMMA
     # subtiles share each K stage's B buffer, halving B's SMEM/L2/DRAM
-    # traffic (fp16 16384^3: 0.92 -> 1.01 vs cuBLAS). Only searchable on the
-    # 16-bit full-tile plain family the codegen validates; the tcgen05
-    # config projections demote ineligible 512 samples back to 256.
+    # traffic (fp16 16384^3: 0.92 -> 1.01 vs cuBLAS). Searchable on the
+    # 16-bit plain family over whole 512-row M tiles or M-edge shapes with
+    # M > 512, M % 512 > 256, whole 256-wide N and whole 64-deep K; the
+    # tcgen05 config projections demote ineligible 512 samples back to 256.
     if (
         max_tcgen05_m == 256
         and not is_fp8
         and not is_tf32
         and static_m is not None
-        and static_m % 512 == 0
         and static_n is not None
+        and (
+            static_m % 512 == 0
+            or (
+                static_m > 512
+                and static_m % 512 > 256
+                and static_n % 256 == 0
+                and static_k is not None
+                and static_k % 64 == 0
+            )
+        )
         and max_tcgen05_n >= 128
     ):
         max_search_m = 512

@@ -48,6 +48,7 @@ from ..inductor_lowering_extra import patch_inductor_lowerings
 from . import grouped_static_tail
 from .aux_tensor import host_function_has_tcgen05_aux_kernel_pattern
 from .aux_tensor import host_function_has_tcgen05_exact_shape_aux_kernel_pattern
+from .aux_tensor import host_function_has_tcgen05_non_broadcast_aux_load
 from .aux_tensor import host_function_matmul_has_non_tcgen05_operand
 from .aux_tensor import host_function_tcgen05_aux_loads_on_every_store
 from .aux_tensor import host_function_tcgen05_rowvec_aux_facts
@@ -179,6 +180,9 @@ def record_host_structural_facts(
     config_spec.tcgen05.kernel_has_atomics = host_function.device_ir.has_atomic_ops()
     config_spec.tcgen05.exact_shape_aux_kernel_detected = (
         host_function_has_tcgen05_exact_shape_aux_kernel_pattern(host_function)
+    )
+    config_spec.tcgen05.non_broadcast_aux_kernel_detected = (
+        host_function_has_tcgen05_non_broadcast_aux_load(host_function)
     )
     # ``pre_acc_wait`` renders only where every store chain has per-subtile
     # auxiliary loads (or the shared fanout epilogue merges the chains); the
