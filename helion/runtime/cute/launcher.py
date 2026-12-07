@@ -4529,8 +4529,9 @@ def _build_cute_schema_and_args(
     # shift, is validated in this function, after the comparison.
     _validate_compiled_dtypes(cute_kernel, args)
     # Universal MMA needs runtime tensor layouts for its SMEM-load guards.
-    # Full-tile tcgen05 wrapper schemas are specialized by problem shape and
-    # stride, while partial-tile paths still propagate runtime tensor layouts.
+    # Full-tile and TMA-clipped partial-tile tcgen05 wrapper schemas are
+    # specialized by problem shape and stride, while hybrid TMA+SIMT-fringe and
+    # other unbaked partial-tile paths keep runtime tensor layouts.
     if bake_tensor_shapes:
         if not _cute_bake_tensor_shapes_guard(cute_kernel):
             bake_tensor_shapes = False

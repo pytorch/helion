@@ -2253,8 +2253,15 @@ def _codegen_cute_store_tcgen05_tile(
     # per-subtile (the generic ``ttr_aux_subtile.load()`` path below, placed
     # after the c_pipeline acquire / acc ``consumer_wait`` / T2R prefix per the
     # cycle-69 placement).
+    # local: ``..memory_ops`` imports this module
+    from ..memory_ops import cute_tensor_base_is_aligned
+
     rowvec_aux_stage_records: list[_RowvecAuxStageRecord | None] = []
     for aux_idx, rec in enumerate(aux_step_records):
+        # Decide partial-output rowvec staging eligibility at 128 bits so the
+        # emitter's staging gate stays aligned with SMEM modeling regardless of
+        # base pointer alignment; only after staging is admitted do we narrow
+        # ``copy_bits`` to the base's proven alignment.
         copy_bits = 128
         copy_elems = _tcgen05_rowvec_aux_stage_copy_elems(
             rec.aux_dtype_bits,
@@ -2271,6 +2278,22 @@ def _codegen_cute_store_tcgen05_tile(
             # against the mask's byte storage: a mask reads it directly
             and not rec.is_boolean_mask
         )
+        if stage_partial_tma_rowvec:
+            aux_row_tensor = rec.expr.load_node.args[0]
+            assert isinstance(aux_row_tensor, torch.fx.Node)
+            aux_row_val = aux_row_tensor.meta["val"]
+            # Shrink the copy width to the widest power-of-two alignment proven
+            # for the row's base pointer (up to 128 bits).  With baked static
+            # tensor layouts, CuTe's MLIR verifier checks ``CopyUniversalOp``'s
+            # ``num_bits_per_copy`` against the pointer's ``assumed_align``
+            # (``bias = buf[1:1 + n]`` has 16-bit alignment and fails
+            # verification at 128 bits).  A smaller power of two still divides
+            # ``tcgen05_aux_bn`` and ``rec.aux_extent``.
+            while copy_bits > rec.aux_dtype_bits and not cute_tensor_base_is_aligned(
+                env, aux_row_val, copy_bits // 8
+            ):
+                copy_bits //= 2
+            copy_elems = copy_bits // rec.aux_dtype_bits
         stage_rowvec_per_warp = can_stage_rowvec_per_warp(
             rec, has_full_register_hoist=rec.aux_rmem_full is not None
         )
@@ -2288,17 +2311,13 @@ def _codegen_cute_store_tcgen05_tile(
             copy_elems = shared_copy_elems
             copy_bits = rec.aux_dtype_bits * shared_copy_elems
         # ``cute_mma`` decides the walk (``partial_output_row_lookahead``);
-        # the row must also be one copy pass of the epilogue warps, from a
-        # base its ``cp.async`` vectors are aligned to: the copy atom needs
-        # ``copy_bits`` alignment where the synchronous copy compiles at the
-        # pointer's own (``bias = buf[1:1 + n]``: 2 bytes, so a 128-bit
-        # ``CopyG2SOp`` failed IR verification).
-        # local: ``..memory_ops`` imports this module
-        from ..memory_ops import cute_tensor_base_is_aligned
-
+        # ``copy_bits == 128`` after the alignment loop above already proves a
+        # 16-byte-aligned base for the 128-bit ``cp.async`` pass (narrower
+        # unaligned views keep the synchronous copy at their aligned width).
         prefetch_row = (
             tcgen05_value.partial_output_row_lookahead
             and stage_partial_tma_rowvec
+            and copy_bits == 128
             and copy_elems is not None
             and _rowvec_copy_threads(tcgen05_aux_bn, copy_elems)
             <= tcgen05_value.epi_warp_count * 32
@@ -5175,15 +5194,17 @@ def _codegen_cute_store_tcgen05_tile(
                     if tcgen05_value.role_local_tile_counter
                     else f"cutlass.Int32({destination_subtile})"
                 )
+                # Leader-only post-barrier async shared fence (see the
+                # invariant comment in ``tma_store_tail_region`` below).
                 scheduled_source += (
                     f"    {epilog_sync_barrier}.arrive_and_wait()\n"
                     f"    {c_buffer} = ({c_buffer_index}) % "
                     f"cutlass.Int32({tcgen05_value.c_stage_count})\n"
                     f"    cute.copy({tiled_copy_r2s}, {trs_rd}, "
                     f"{trs_sd}[(None, None, None, {c_buffer})])\n"
-                    "    cute.arch.fence_view_async_shared()\n"
                     f"    {epilog_sync_barrier}.arrive_and_wait()\n"
                     f"    if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
+                    "        cute.arch.fence_view_async_shared()\n"
                     f"        cute.copy({tcgen05_value.tma_store_atom}, "
                     f"{bsg_sd}[(None, {c_buffer})], "
                     f"{bsg_gd}[(None, cutlass.Int32({destination_subtile}))])\n"
@@ -5937,9 +5958,9 @@ def _codegen_cute_store_tcgen05_tile(
                 f"        {epilog_sync_barrier}.arrive_and_wait()\n"
                 f"        {c_buffer} = ({tma_c_buffer_expr}) % cutlass.Int32({tcgen05_c_stage_count})\n"
                 f"        cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buffer})])\n"
-                f"        cute.arch.fence_view_async_shared()\n"
                 f"        {epilog_sync_barrier}.arrive_and_wait()\n"
                 f"        if {paired_row_issuers}:\n"
+                "            cute.arch.fence_view_async_shared()\n"
                 f"            if ({m_index}) + cutlass.Int32(_tcgen05_subtile) * cutlass.Int32({row_union.schedule.epi_n}) < cutlass.Int32({row_union.m}):\n"
                 f"                cute.copy({tma_store_atom}, {bsg_sd}[(None, {issuer_half}), {c_buffer}], {bsg_gd}[(None, {issuer_half}), {tma_store_d_subtile_expr}])\n"
                 f"            {c_pipeline}.producer_commit()\n"
@@ -5959,14 +5980,24 @@ def _codegen_cute_store_tcgen05_tile(
                 "            else:\n"
                 f"    {tma_copy_line}"
             )
+        # Deliberately departs from CUTLASS's fence-before-barrier sequence: on
+        # SM10x, ``ptxas`` lowers ``fence.proxy.async.shared::cta`` after
+        # ``stmatrix`` to ``MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S``, so fencing
+        # ahead of ``epilog_sync_barrier`` stalls all four epilogue warps every
+        # subtile.  Under PTX mixed-proxy causality (PTX ISA §8.9.5), the
+        # CTA-scoped ``epilog_sync_barrier`` orders every warp's generic R2S
+        # stores ahead of the TMA-store leader warp, so placing the fence after
+        # the barrier inside the leader branch alone makes all R2S writes
+        # visible to the async-proxy TMA store while letting non-issuer warps
+        # skip ``MEMBAR.ALL.CTA``.
         return (
             f"{late_later_subtile_acquire}"
             f"        {epilog_sync_barrier}.arrive_and_wait()\n"
             f"        {c_buffer} = {c_buffer_group_offset}({tma_c_buffer_expr}) % cutlass.Int32({tcgen05_c_stage_count})\n"
             f"        cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buffer})])\n"
-            f"        cute.arch.fence_view_async_shared()\n"
             f"        {epilog_sync_barrier}.arrive_and_wait()\n"
             f"        if {epi_leader_predicate}:\n"
+            "            cute.arch.fence_view_async_shared()\n"
             f"{tma_copy_line}"
             f"            {c_pipeline}.producer_commit()\n"
         )
@@ -6193,9 +6224,9 @@ def _codegen_cute_store_tcgen05_tile(
             "    tcgen05_epilog_sync_barrier.arrive_and_wait()\n"
             f"    tcgen05_c_buffer = tcgen05_tma_c_buffer_index % cutlass.Int32({tcgen05_c_stage_count})\n"
             "    cute.copy(tcgen05_tiled_copy_r2s, tcgen05_tRS_rD, tcgen05_tRS_sD[(None, None, None, tcgen05_c_buffer)])\n"
-            "    cute.arch.fence_view_async_shared()\n"
             "    tcgen05_epilog_sync_barrier.arrive_and_wait()\n"
             "    if tcgen05_warp_idx == cutlass.Int32(0):\n"
+            "        cute.arch.fence_view_async_shared()\n"
             "        cute.copy(tcgen05_tma_store_atom, tcgen05_bSG_sD[(None, tcgen05_c_buffer)], tcgen05_bSG_gD[(None, cutlass.Int32(_tcgen05_subtile))])\n"
             "        tcgen05_c_pipeline.producer_commit()"
         )

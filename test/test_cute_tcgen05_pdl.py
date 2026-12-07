@@ -27,9 +27,15 @@ from test.test_cute_tcgen05_fixed_chain import _kernel_body
 import helion
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
+from helion._compiler.cute.tcgen05_constants import (
+    tcgen05_flat_pdl_wait_before_tmem_applies,
+)
+from helion._testing.cute_mma_dag import bias_gemm as _bias_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
+from helion._testing.cute_mma_dag import flat_bmm as _flat_bmm
 from helion._testing.cute_mma_dag import normalized_source as _source
 from helion._testing.cute_mma_dag import persistent_gemm_config as _persistent_config
+from helion._testing.cute_mma_dag import residual_gemm as _residual_gemm
 import helion.language as hl
 
 # The B200 model with tcgen05 MMA support, CUDA hidden, the inputs traced
@@ -588,3 +594,298 @@ def test_a_multi_wave_flat_grid_releases_from_its_last_wave() -> None:
         _source(bound, _flat_config(cute_pdl=True, cute_min_blocks_per_mp=2))
     )
     assert f"if pdl_cta >= {grid - 2 * num_sm}:" in paired
+
+
+def test_flat_two_cta_per_sm_partial_wave_waits_before_tmem_alloc() -> None:
+    # On 148 SMs (227 KiB per-CTA limit / 228 KiB per SM), a flat one-CTA
+    # kernel whose full SMEM footprint (AB + D ring + barriers + 1 KiB reserve)
+    # fits twice per SM (115,968 B at 128x64x64 ab=4 c=2) and whose grid runs a
+    # partial second CTA per SM (148 < work_ctas < 296) waits ahead of
+    # ``tcgen05_tmem_allocator.allocate`` so early dependent CTAs landing on
+    # free second-CTA slots do not stall the primary's TMEM path. Grids at
+    # <= num_sm (148 CTAs), >= 2 * num_sm (296 CTAs), or 1 CTA/SM (ab=5, or
+    # c_stages=4 whose 32 KiB D ring pushes the footprint to 132,352 B) keep
+    # the wait after ``allocate``.
+    alloc = "tcgen05_tmem_allocator.allocate("
+    # Pure helper exact edge checks (148 SMs, 232,448 B per-CTA limit):
+    assert tcgen05_flat_pdl_wait_before_tmem_applies(
+        work_ctas=149,
+        num_sm=148,
+        ab_ring_bytes=98304,
+        c_ring_bytes=16384,
+        ab_stages=4,
+        acc_stages=1,
+        smem_capacity=232448,
+    )
+    assert not tcgen05_flat_pdl_wait_before_tmem_applies(
+        work_ctas=148,
+        num_sm=148,
+        ab_ring_bytes=98304,
+        c_ring_bytes=16384,
+        ab_stages=4,
+        acc_stages=1,
+        smem_capacity=232448,
+    )
+    assert not tcgen05_flat_pdl_wait_before_tmem_applies(
+        work_ctas=296,
+        num_sm=148,
+        ab_ring_bytes=98304,
+        c_ring_bytes=16384,
+        ab_stages=4,
+        acc_stages=1,
+        smem_capacity=232448,
+    )
+    assert not tcgen05_flat_pdl_wait_before_tmem_applies(
+        work_ctas=256,
+        num_sm=148,
+        ab_ring_bytes=98304,
+        c_ring_bytes=32768,
+        ab_stages=4,
+        acc_stages=1,
+        smem_capacity=232448,
+    )
+    cfg_ab4 = helion.Config(
+        block_sizes=[128, 64, 64],
+        pid_type="flat",
+        tcgen05_ab_stages=4,
+        tcgen05_acc_stages=1,
+        cute_pdl=True,
+    )
+    cfg_ab4_c4 = helion.Config(
+        block_sizes=[128, 64, 64],
+        pid_type="flat",
+        tcgen05_ab_stages=4,
+        tcgen05_acc_stages=1,
+        tcgen05_c_stages=4,
+        cute_pdl=True,
+    )
+    cfg_ab4_direct = helion.Config(
+        block_sizes=[128, 64, 64],
+        pid_type="flat",
+        tcgen05_ab_stages=4,
+        tcgen05_acc_stages=1,
+        tcgen05_c_store_mode="direct",
+        cute_pdl=True,
+    )
+    cfg_ab5 = helion.Config(
+        block_sizes=[128, 64, 64],
+        pid_type="flat",
+        tcgen05_ab_stages=5,
+        tcgen05_acc_stages=1,
+        cute_pdl=True,
+    )
+    # Batched GEMM: 8 * 32 * 1 = 256 CTAs (148 < 256 < 296), 2 CTAs/SM -> wait < alloc
+    bmm_bound = _flat_bmm._bind_isolated(
+        (
+            torch.empty(8, 4096, 4096, dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty(8, 64, 4096, dtype=torch.bfloat16, device=CPU_DEVICE).transpose(
+                1, 2
+            ),
+        )
+    )
+    bmm_body = _kernel_body(_source(bmm_bound, cfg_ab4))
+    assert bmm_body.count(WAIT) == 1 and bmm_body.count(RELEASE) == 2
+    assert bmm_body.index(WAIT) < bmm_body.index(alloc)
+    assert "if pdl_cta >= 108:" in bmm_body
+    # c_stages=4 grows the D ring to 32 KiB (132,352 B -> 1 CTA/SM): wait stays after
+    bmm_c4 = _kernel_body(_source(bmm_bound, cfg_ab4_c4))
+    assert bmm_c4.count(WAIT) == 1 and bmm_c4.index(WAIT) > bmm_c4.index(alloc)
+    # direct store drops the D ring (2 CTAs/SM): wait stays before allocate
+    bmm_dir = _kernel_body(_source(bmm_bound, cfg_ab4_direct))
+    assert bmm_dir.count(WAIT) == 1 and bmm_dir.index(WAIT) < bmm_dir.index(alloc)
+
+    # 2-D GEMM exact boundaries on 148 SMs (bm=128, bn=64):
+    for shape, cfg, wait_before_alloc in (
+        # 256 CTAs, ab=4 c=2 (2 CTAs/SM): wait before allocate
+        ((32768, 64, 4096), cfg_ab4, True),
+        # 256 CTAs, ab=4 c=4 (1 CTA/SM): wait stays after allocate
+        ((32768, 64, 4096), cfg_ab4_c4, False),
+        # 256 CTAs, ab=5 c=2 (1 CTA/SM): wait stays after allocate
+        ((32768, 64, 4096), cfg_ab5, False),
+        # Exactly 148 CTAs (37 * 4 == num_sm): wait stays after allocate
+        ((4736, 256, 4096), cfg_ab4, False),
+        # Exactly 296 CTAs (37 * 8 == 2 * num_sm): wait stays after allocate
+        ((4736, 512, 4096), cfg_ab4, False),
+    ):
+        bound = _bind_gemm(shape, torch.bfloat16)
+        body = _kernel_body(_source(bound, cfg))
+        assert body.count(WAIT) == 1 and body.count(RELEASE) == 2
+        assert (body.index(WAIT) < body.index(alloc)) is wait_before_alloc
+
+    # Epilogues with auxiliary operands (staged epi_tma residual rings, or
+    # 16-bit / 32-bit bias rowvec stages under pre_acc_wait) are excluded from
+    # the early-wait gate and keep the wait after allocate.
+    res_bound = _residual_gemm._bind_isolated(
+        (
+            torch.empty(32768, 4096, dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty(4096, 64, dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty(32768, 64, dtype=torch.bfloat16, device=CPU_DEVICE),
+        )
+    )
+    res_epi_tma = _kernel_body(
+        _source(
+            res_bound,
+            helion.Config(
+                block_sizes=[128, 64, 64],
+                pid_type="flat",
+                tcgen05_ab_stages=4,
+                tcgen05_acc_stages=1,
+                tcgen05_c_stages=2,
+                tcgen05_aux_load_mode="epi_tma",
+                tcgen05_aux_stages=2,
+                cute_pdl=True,
+            ),
+        )
+    )
+    assert res_epi_tma.count(WAIT) == 1
+    assert res_epi_tma.index(WAIT) > res_epi_tma.index(alloc)
+
+    # 16-bit rowvec bias under pre_acc_wait with an explicit subtile (256 CTAs)
+    # and 32-bit rowvec bias under pre_acc_wait (256 CTAs): both keep the late wait.
+    for n, bias_dtype, cfg in (
+        (
+            256,
+            torch.bfloat16,
+            helion.Config(
+                block_sizes=[128, 256, 64],
+                pid_type="flat",
+                tcgen05_ab_stages=2,
+                tcgen05_acc_stages=1,
+                tcgen05_c_stages=2,
+                tcgen05_epi_subtile_n=32,
+                tcgen05_aux_load_mode="simt",
+                tcgen05_aux_load_placement="pre_acc_wait",
+                cute_pdl=True,
+            ),
+        ),
+        (
+            128,
+            torch.float32,
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                pid_type="flat",
+                tcgen05_ab_stages=3,
+                tcgen05_acc_stages=1,
+                tcgen05_c_stages=2,
+                tcgen05_aux_load_mode="simt",
+                tcgen05_aux_load_placement="pre_acc_wait",
+                cute_pdl=True,
+            ),
+        ),
+    ):
+        bias_bound = _bias_gemm._bind_isolated(
+            (
+                torch.empty(32768, 4096, dtype=torch.bfloat16, device=CPU_DEVICE),
+                torch.empty(4096, n, dtype=torch.bfloat16, device=CPU_DEVICE),
+                torch.empty(n, dtype=bias_dtype, device=CPU_DEVICE),
+            )
+        )
+        bias_body = _kernel_body(_source(bias_bound, cfg))
+        assert bias_body.count(WAIT) == 1
+        assert bias_body.index(WAIT) > bias_body.index(alloc)
+
+
+def test_direct_multicast_clc_pdl_release_and_pacing() -> None:
+    # Direct Tile-0 hardware multicast CLC (`PipelineClcFetchAsync`) on
+    # CtaGroup.TWO pairs: `cute_pdl=True` with default `cute_pdl_release="auto"`
+    # releases dependents once right after the TMA-load `while` loop exits (plus
+    # the MMA exit release -> 2 total) instead of at entry where the dependent
+    # grid races `try_cancel`. Explicit `"entry"` keeps entry releases after
+    # every wait (4 total); explicit `"exit"` leaves only the MMA exit release
+    # (1 total). `tcgen05_clc_query_pacing="eager"` omits the throttle barrier.
+    bound = _bind_gemm((1000, 5120, 2880), torch.bfloat16)
+    base = {
+        "block_sizes": [256, 128, 64],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 2,
+        "tcgen05_fallback_cluster": True,
+        "tcgen05_persistence_model": "clc_persistent",
+        "tcgen05_strategy": "role_local_with_scheduler",
+        "tcgen05_warp_spec_scheduler_warps": 1,
+        "tcgen05_ab_stages": 7,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        "cute_pdl": True,
+    }
+    auto_src = _source(bound, helion.Config(**base))
+    assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in auto_src
+    assert "multicast=True)" in auto_src
+    assert "tma_gA_all" in auto_src
+    assert "tcgen05_clc_throttle_barrier.arrive_and_wait()" in auto_src
+    assert "_cute_store_shared_remote_x4" not in auto_src
+    assert auto_src.count(WAIT) == 3 and auto_src.count(RELEASE) == 2
+    # No entry release immediately follows any wait under `auto`; the first
+    # release sits right after the TMA-load `while` loop (same indentation as
+    # the `while` and immediately ahead of `if not tcgen05_tma_warp:`), and the
+    # second is the MMA exit release.
+    auto_lines = auto_src.splitlines()
+    for idx, line in enumerate(auto_lines):
+        if WAIT in line:
+            assert RELEASE not in auto_lines[idx + 1]
+    tma_while = next(
+        i
+        for i, line in enumerate(auto_lines)
+        if line.strip().startswith("while tcgen05_role_local_0_clc_valid")
+    )
+    first_release = next(i for i, line in enumerate(auto_lines) if RELEASE in line)
+    after_tma = next(
+        i
+        for i in range(tma_while + 1, len(auto_lines))
+        if auto_lines[i].strip() == "if not tcgen05_tma_warp:"
+    )
+    assert tma_while < first_release < after_tma
+    assert _indent(auto_lines[first_release]) == _indent(auto_lines[tma_while])
+    assert auto_src.index("tcgen05_sched_pipeline.consumer_release(") < auto_src.index(
+        RELEASE
+    )
+
+    entry_src = _source(bound, helion.Config(**base, cute_pdl_release="entry"))
+    assert entry_src.count(WAIT) == 3 and entry_src.count(RELEASE) == 4
+    _assert_release_follows_every_wait(entry_src)
+
+    exit_src = _source(bound, helion.Config(**base, cute_pdl_release="exit"))
+    assert exit_src.count(WAIT) == 3 and exit_src.count(RELEASE) == 1
+
+    eager_src = _source(bound, helion.Config(**base, tcgen05_clc_query_pacing="eager"))
+    assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in eager_src
+    assert "tcgen05_clc_throttle_barrier" not in eager_src
+
+
+def test_direct_multicast_clc_epilogue_waits_even_when_cute_pdl_false() -> None:
+    # Direct-multicast CLC kernels still launch with use_pdl=True and start
+    # Tile 0 without a scheduler handshake, so the epilogue role must emit
+    # griddepcontrol_wait() in its prelude even when cute_pdl=False (e.g.
+    # pre_acc_wait aux loads ahead of the accumulator wait).
+    bound = _bias_gemm._bind_isolated(
+        (
+            torch.empty((1024, 256), dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty((1024,), dtype=torch.bfloat16, device=CPU_DEVICE),
+        )
+    )
+    src = _source(
+        bound,
+        helion.Config(
+            block_sizes=[256, 256, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_cta_group="auto",
+            tcgen05_aux_load_mode="simt",
+            tcgen05_ab_stages=3,
+            tcgen05_acc_stages=2,
+            tcgen05_c_stages=2,
+            tcgen05_persistence_model="clc_persistent",
+            tcgen05_strategy="role_local_with_scheduler",
+            tcgen05_warp_spec_scheduler_warps=1,
+            tcgen05_aux_load_placement="pre_acc_wait",
+            cute_pdl=False,
+        ),
+    )
+    assert "PipelineClcFetchAsync" in src
+    epi_idx = src.index(
+        "if cute.arch.make_warp_uniform(cute.arch.warp_idx()) < cutlass.Int32(4):"
+    )
+    epi_tail = src[epi_idx : epi_idx + 1200]
+    assert "cute.arch.griddepcontrol_wait()" in epi_tail

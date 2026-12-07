@@ -187,24 +187,23 @@ def test_the_static_grid_fills_every_sm() -> None:
 
 def test_a_fallback_clc_leader_feeds_its_pair() -> None:
     code = _code("clc")
-    # the scheduler mailbox's releases and publishes span the physical cluster
+    # Direct Tile-0 multicast CLC (`PipelineClcFetchAsync`): each consumer warp
+    # releases via `elect_one()`, so empty-barrier arrivals span the physical
+    # cluster's consumer warps (6 * 2 = 12 fallback, 6 * 4 = 24 preferred).
     assert (
         "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
-        "cutlass.pipeline.Agent.Thread, cutlass.Int32(384 if tcgen05_fallback_cluster "
-        "else 768))"
+        "cutlass.pipeline.Agent.Thread, cutlass.Int32(12 if tcgen05_fallback_cluster "
+        "else 24))"
     ) in code
-    assert (
-        code.count(
-            "if tcgen05_clc_sched_peer_rank < cutlass.Int32(2 if "
-            "tcgen05_fallback_cluster else 4):"
-        )
-        == 2
-    )
-    # a cancelled pair-sized unit decodes its own N lane of the 2x2 slot
-    assert (
-        "tcgen05_clc_initial_sched.cta_id_in_cluster = (cutlass.Int32(0), "
-        "tcgen05_clc_bidy % cutlass.Int32(2), cutlass.Int32(0))"
-    ) in code
+    assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in code
+    assert "cute.arch.issue_clc_query(" in code
+    assert "multicast=True)" in code
+    assert "_cute_store_shared_remote_x4" not in code
+    # A cancelled pair-sized unit decodes its own N lane of the 2x2 slot in
+    # both TMA and epilogue consumer roles.
+    assert code.count("if tcgen05_fallback_cluster:") >= 2
+    assert ".cta_id_in_cluster = (" in code
+    assert "% cutlass.Int32(2), cutlass.Int32(0))" in code
 
 
 def test_a_fallback_pair_splits_the_l2_prefetch_by_its_n_lane() -> None:

@@ -470,6 +470,17 @@ class CuteTcgen05State:
     # (``program_id``) syncs on it before every CLC query only then, so a
     # producer path without the credit never leaves the scheduler waiting.
     clc_throttle_barrier: str | None = None
+    # Direct Tile-0 hardware multicast CLC fast path (``PipelineClcFetchAsync``
+    # + ``issue_clc_query(..., multicast=True)``): consumer roles start Tile 0
+    # directly from ``block_idx()`` and decode Tile 1+ from their local
+    # multicast CLC response slots with ``elect_one()`` warp-leader release.
+    clc_direct_multicast: bool = False
+    # Under ``clc_direct_multicast`` with ``cute_pdl=True`` and default
+    # ``cute_pdl_release="auto"``, the TMA-load role releases dependents once
+    # right after its ``while`` loop exits (once CLC cancellation has drained
+    # the launch queue), instead of at entry where the dependent grid races
+    # ``try_cancel``.
+    pdl_clc_after_tma_release: bool = False
     # The materialized-operand dependency wait was emitted inside the
     # initial AB prefetch (independent operand first); the role-local
     # prelude must not wait again ahead of those loads.
