@@ -189,6 +189,7 @@ class CuteTcgen05Config:
         self.matmul_explicit_epi_tile_compatible: bool | None = None
         self.aux_kernel_detected: bool = False
         self.exact_shape_aux_kernel_detected: bool = False
+        self.non_broadcast_aux_kernel_detected: bool = False
         # The device program's only side effect is one tile store
         # (``split_k_exchange.host_function_has_plain_store_body``): the
         # precondition of ``tcgen05_split_k``, whose last-arriver check

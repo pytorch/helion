@@ -115,6 +115,7 @@ from ..tcgen05.knobs import aux_stages_knob
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05.knobs import epi_warp_groups_knob
 from ..tcgen05.knobs import epi_warps_knob
+from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
@@ -149,6 +150,7 @@ from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_C_STORE_MODES
+from ..tcgen05_constants import TCGEN05_CLC_MAX_GRID_CLUSTERS
 from ..tcgen05_constants import TCGEN05_CLC_QUERY_PACING_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_CLC_QUERY_PACING_TILE
 from ..tcgen05_constants import TCGEN05_CLC_QUERY_PACINGS
@@ -980,32 +982,51 @@ def _m_pair_block_m_is_valid(state: CuteTcgen05Config) -> bool:
     """Whether block_m=512 (M-paired tiles) is admissible for this kernel.
 
     The codegen envelope is the plain 16-bit static family over whole
-    512-row M tiles: M divisible by 512 with the canonical 256-wide N tile
-    (the fix pass projects bn to 256 and validates bk). K may end in a
-    tail (the edge K-tail family's K, ``cluster_m2_bk_is_valid``): the
-    TMA producer issues the partial last K tile of both 256-row A
-    subtiles and of B as whole boxes, zero-filled past K. bf16
-    4096x2048x50264 RR (transposed: 2048 x 4096, K = 785 x 64 + 24):
-    the M-paired 2x2 tile reads B once per two subtiles and A once per
-    two pairs. N may end in a partial last tile too
-    (``_m_pair_n_edge_is_valid``). Aux kernels and a partial last M tile
-    keep block_m=256.
+    512-row M tiles (M divisible by 512 with the canonical 256-wide N tile;
+    the fix pass projects bn to 256 and validates bk), or a partial last M
+    tile with an even 256-row tile count (M > 512 and M % 512 > 256, whole
+    256-wide N, and whole 64-deep K, where 512-row tiles add zero padding
+    over 256-row tiles and every subtile starts inside M). Over whole 512-row
+    M tiles, K may end in a tail (the edge K-tail family's K,
+    ``cluster_m2_bk_is_valid``): the TMA producer issues the partial last K
+    tile of both 256-row A subtiles and of B as whole boxes, zero-filled past
+    K (bf16 4096x2048x50264 RR transposed: 2048 x 4096, K = 785 x 64 + 24),
+    and N may end in a partial last tile too (``_m_pair_n_edge_is_valid``).
+    Aux kernels, a single partial M tile (M < 512), M tails <= 256 rows, and
+    M-edge + K-tail shapes keep block_m=256.
     """
     if state.aux_kernel_detected or state.matmul_has_leading_passthrough:
         return False
     constraints = state.cluster_m2_search_constraints
     if constraints is None or constraints.one_wave_only:
         return False
+    m_pair = 2 * TCGEN05_TWO_CTA_BLOCK_M
     for fact in state.config_spec.matmul_facts:
         if (
             fact.static_m is not None
-            and fact.static_m % (2 * TCGEN05_TWO_CTA_BLOCK_M) == 0
             and fact.static_n is not None
-            and (
-                fact.static_n % TCGEN05_TWO_CTA_BLOCK_N == 0
-                or _m_pair_n_edge_is_valid(state, fact.static_m, fact.static_n)
-            )
             and fact.lhs_dtype in (torch.float16, torch.bfloat16)
+            and (
+                (
+                    fact.static_m % m_pair == 0
+                    and (
+                        fact.static_n % TCGEN05_TWO_CTA_BLOCK_N == 0
+                        or _m_pair_n_edge_is_valid(state, fact.static_m, fact.static_n)
+                    )
+                )
+                # Partial last M tile with an even 256-row tile count
+                # (``M > 512`` and ``M % 512 > 256``), whole 256-wide N and
+                # whole 64-deep K: 512-row tiles add zero padding over
+                # 256-row tiles and every subtile starts inside M, while
+                # halving B's L2 traffic (bf16 1000x28672x4096: 1.76 -> 1.23 GB).
+                or (
+                    fact.static_m > m_pair
+                    and fact.static_m % m_pair > TCGEN05_TWO_CTA_BLOCK_M
+                    and fact.static_n % TCGEN05_TWO_CTA_BLOCK_N == 0
+                    and fact.static_k is not None
+                    and fact.static_k % TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K == 0
+                )
+            )
         ):
             return True
     return False
@@ -1719,8 +1740,9 @@ def _fallback_cluster_refusal(
     """What a ``tcgen05_fallback_cluster`` config lacks, judged from its keys
     and the bind-time facts, or ``None``: a CtaGroup.TWO 4-CTA cluster whose
     pairs take two N tiles, on the persistent pipeline of the static or CLC
-    scheduler, over a plain unbatched GEMM whose epilogue loads no auxiliary
-    tensor (``cute_mma._fallback_cluster_refusal`` judges the rendered plan)."""
+    scheduler, over an unbatched GEMM whose epilogue loads no exact-shape 2-D
+    auxiliary tensor (``cute_mma._fallback_cluster_refusal`` judges the
+    rendered plan)."""
     if not (
         config.get("tcgen05_cluster_m", 1) == 2
         and config.get("tcgen05_cluster_n", 1) == 2
@@ -1743,12 +1765,174 @@ def _fallback_cluster_refusal(
         not surface.fallback_cluster_search_enabled(state)
         or config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) != 0
     ):
-        return "a plain unbatched GEMM whose epilogue loads no auxiliary tensor"
+        return (
+            "an unbatched GEMM whose epilogue loads no exact-shape 2-D auxiliary tensor"
+        )
     view = facts._matmul_config_view(state, config)
-    if view is None or view[0][view[1]] != TCGEN05_TWO_CTA_BLOCK_M:
-        # (not the M-paired 512-row tile: two A subtiles per stage)
-        return "the 256-row CTA pair tile (block_m=256)"
+    if view is None or view[0][view[1]] not in (
+        TCGEN05_TWO_CTA_BLOCK_M,
+        2 * TCGEN05_TWO_CTA_BLOCK_M,
+    ):
+        return "the 256- or 512-row CTA pair tile (block_m in (256, 512))"
     return None
+
+
+def _standalone_clc_launched_clusters(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> int | None:
+    """Launched CLC cluster count on grid z for a standalone GEMM (unbatched or
+    batched), matching ``scheduler_pids._tcgen05_num_work_clusters_expr(...,
+    pad_to_swizzle=True)``: only scheduler dim 1 rounds up to
+    ``tcgen05_l2_swizzle_size``. Exact for ``CtaGroup.TWO`` pairs and 1-CTA
+    ``(1, 1)`` grids (conservative upper bound for 1-CTA ``cluster_m=2``).
+    Returns ``None`` when not applicable."""
+    if (
+        config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        != Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        or state.grouped_worklist_smem_facts is not None
+        or _is_grouped_runtime_direct_clc_config(config)
+        or state.matmul_compile_time_static_extents is None
+    ):
+        return None
+    view = facts._matmul_config_view(state, config)
+    if view is None:
+        return None
+    m, n, _k = state.matmul_compile_time_static_extents
+    bm = view[0][view[1]]
+    tile_n = config.get(TILE_N_KEY, 0)
+    bn = (
+        tile_n
+        if isinstance(tile_n, int) and not isinstance(tile_n, bool) and tile_n > 0
+        else view[0][view[2]]
+    )
+    cm = config.get("tcgen05_cluster_m", 1)
+    cn = config.get("tcgen05_cluster_n", 1)
+    if not (
+        isinstance(m, int)
+        and isinstance(n, int)
+        and isinstance(bm, int)
+        and not isinstance(bm, bool)
+        and bm > 0
+        and isinstance(bn, int)
+        and not isinstance(bn, bool)
+        and bn > 0
+        and isinstance(cm, int)
+        and not isinstance(cm, bool)
+        and cm > 0
+        and isinstance(cn, int)
+        and not isinstance(cn, bool)
+        and cn > 0
+    ):
+        return None
+    m_clusters = -(-m // bm)
+    n_tiles = -(-n // bn)
+    swizzle = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
+    pad = (
+        swizzle
+        if isinstance(swizzle, int) and not isinstance(swizzle, bool) and swizzle > 1
+        else 1
+    )
+    if state.matmul_block_ids is None:
+        return None
+    m_id, n_id, _k_id = state.matmul_block_ids
+    axis_extents: dict[int, int] = {m_id: m_clusters, n_id: n_tiles}
+    default_ids: list[int] = [m_id, n_id]
+    if state.matmul_has_leading_passthrough:
+        batch = state.matmul_leading_work_multiplier
+        if not isinstance(batch, int) or isinstance(batch, bool) or batch <= 0:
+            return None
+        block_b = 1
+        lead_id = state.matmul_leading_block_id
+        if lead_id is not None:
+            lead_idx = facts._config_block_index(state, lead_id)
+            if lead_idx is not None and lead_idx < len(view[0]):
+                cand_b = view[0][lead_idx]
+                if (
+                    isinstance(cand_b, int)
+                    and not isinstance(cand_b, bool)
+                    and cand_b > 0
+                ):
+                    block_b = cand_b
+            axis_extents[lead_id] = -(-batch // block_b)
+            default_ids = [lead_id, m_id, n_id]
+        else:
+            axis_extents[-1] = batch
+            default_ids = [-1, m_id, n_id]
+    # Build the PID axis order from the matching LoopOrderSpec permuted by its
+    # effective loop_order (exactly as ``tile_strategy`` lays out ``pid_info``).
+    pid_ids = default_ids
+    expected_set = set(default_ids)
+    loop_orders = config.get("loop_orders")
+    for idx, lo_spec in enumerate(state.config_spec.loop_orders):
+        if set(lo_spec.block_ids) == expected_set:
+            base_ids = list(lo_spec.block_ids)
+            if (
+                isinstance(loop_orders, list)
+                and idx < len(loop_orders)
+                and isinstance(loop_orders[idx], list)
+                and len(loop_orders[idx]) == len(base_ids)
+            ):
+                order = loop_orders[idx]
+                if all(
+                    isinstance(pos, int)
+                    and not isinstance(pos, bool)
+                    and 0 <= pos < len(base_ids)
+                    for pos in order
+                ):
+                    pid_ids = [base_ids[pos] for pos in order]
+                else:
+                    pid_ids = base_ids
+            else:
+                pid_ids = base_ids
+            break
+    dims = [axis_extents[axis_id] for axis_id in pid_ids]
+    if state.matmul_has_leading_passthrough and len(dims) == 3:
+        raster = config.get(TCGEN05_BATCH_RASTER_CONFIG_KEY)
+        if raster == TCGEN05_BATCH_RASTER_SLOWEST:
+            dims = [dims[1], dims[2], dims[0]]
+        elif cn == 2:
+            dims = [dims[0], dims[2], dims[1]]
+    if cn > 1:
+        dims[1] = -(-dims[1] // cn)
+    dims[1] = -(-dims[1] // pad) * pad
+    launched = dims[0] * dims[1]
+    if len(dims) == 3:
+        launched *= dims[2]
+    return launched
+
+
+def _normalize_standalone_clc_grid_z(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Enforce CUDA's 65,535 grid-z cap (``TCGEN05_CLC_MAX_GRID_CLUSTERS``)
+    for standalone CLC launches (unbatched or batched, plain or aux, fallback
+    or non-fallback): repair to ``static_persistent`` in search, refuse
+    explicit configs."""
+    launched = _standalone_clc_launched_clusters(state, config)
+    if launched is None or launched <= TCGEN05_CLC_MAX_GRID_CLUSTERS:
+        return
+    if fix_invalid:
+        config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+            Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+        )
+        if (
+            config.get(TCGEN05_STRATEGY_CONFIG_KEY)
+            == Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+            and config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) == 0
+            and config.get(TCGEN05_WARP_SPEC_STORE_WARPS_KEY, 0) == 0
+        ):
+            config[TCGEN05_STRATEGY_CONFIG_KEY] = (
+                Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+            )
+            config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 0
+        config.pop(TCGEN05_CLC_QUERY_PACING_CONFIG_KEY, None)
+        config.pop(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, None)
+        return
+    raise InvalidConfig(
+        f"tcgen05_persistence_model='clc_persistent' needs at most "
+        f"{TCGEN05_CLC_MAX_GRID_CLUSTERS} launched clusters on grid z "
+        f"(got {launched})"
+    )
 
 
 def _normalize_fallback_cluster(
@@ -1935,6 +2119,8 @@ def _persistent_split_k_refusal(
     ):
         return reason + f"whole tiles and at least {split} K tiles"
     cluster_m = config.get("tcgen05_cluster_m", 1)
+    if cluster_m == 4:
+        return reason + "tcgen05_cluster_m in (1, 2)"
     if cluster_m == 2 and not facts._config_is_two_cta_mma(
         state, config, bm=bm, cluster_m=cluster_m
     ):
@@ -3540,11 +3726,12 @@ def _normalize_dense_aligned_n(
             # auxiliary operand or applies an elementwise op, store through
             # the D ring only, dense_aligned_n_plan)
             store_mode = "normal"
-        # The 16-bit pair admits its own L2 grouping and N pairing; keep a
-        # sampled value the plan accepts instead of the family default.
+        # The 16-bit pair admits its own L2 grouping, N pairing, and M pairing
+        # (cluster_m=4 B-multicast); keep a sampled value the plan accepts
+        # instead of the family default.
         sampled = {
             key: config[key]
-            for key in ("l2_groupings", "tcgen05_cluster_n")
+            for key in ("tcgen05_cluster_m", "tcgen05_cluster_n", "l2_groupings")
             if key in config
         }
         # ... and the epilogue-issued residual ring with its depth, where the
@@ -3552,7 +3739,19 @@ def _normalize_dense_aligned_n(
         # family's default is the register reads.
         sampled_aux = {
             key: config[key]
-            for key in (TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, TCGEN05_AUX_STAGES_CONFIG_KEY)
+            for key in (
+                TCGEN05_AUX_LOAD_MODE_CONFIG_KEY,
+                TCGEN05_AUX_STAGES_CONFIG_KEY,
+            )
+            if key in config
+        }
+        sampled_clc = {
+            key: config[key]
+            for key in (
+                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY,
+                TCGEN05_STRATEGY_CONFIG_KEY,
+                TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY,
+            )
             if key in config
         }
         # The family's producer runs one or two A/B-load warps (the plan
@@ -3580,6 +3779,13 @@ def _normalize_dense_aligned_n(
                 trial = {**config, key: value}
                 if facts._dense_aligned_n_plan(state, trial) is not None:
                     config[key] = value
+            if (
+                sampled_clc.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+                == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+                and facts._dense_aligned_n_plan(state, {**config, **sampled_clc})
+                is not None
+            ):
+                config.update(sampled_clc)
             if (
                 sampled_aux.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
                 == TCGEN05_AUX_LOAD_MODE_EPI_TMA
@@ -4556,6 +4762,7 @@ def aux_fragment_hoist_admissible(
             cluster_m=cluster_m,
             stage_rows=smem._store_lowering_stages_rows(config),
             epi_subtile_n=epi_subtile_n_knob(config),
+            c_stages=non_bool_int_knob(config, "tcgen05_c_stages", 2),
         )
         return (
             tcgen05_aux_prefetch_bytes_per_thread(
@@ -6524,16 +6731,27 @@ def _is_validated_cluster_m2_edge_search_candidate(
     if constraints is None or not constraints.allow_edge_k_tail_family:
         return False
     # The M-paired 512-row 2x2 tile keeps its static projection over a K
-    # tail as over a whole K (``_is_validated_cluster_m2_full_tile_search_candidate``):
-    # its CLC run is not part of the validated surface, and on the K-tail
-    # GEMM it reaches (bf16 4096x2048x50264 RR, transposed) the CLC 2x2
-    # measured 0.963 of cuBLAS against the static 2x2's 0.996.
+    # tail (bf16 4096x2048x50264 RR transposed: CLC 2x2 measured 0.963 of
+    # cuBLAS vs static 2x2's 0.996) and without fallback clusters; with a
+    # fallback cluster over whole K (e.g. M-edge 1000x28672x4096), CLC adds
+    # a dynamic-scheduling candidate alongside static (GB300: 123.52/146.10
+    # vs static 123.26/146.36 us).
     config_view = facts._matmul_config_view(state, config)
-    return not (
+    if (
         config.get("tcgen05_cluster_n", 1) == 2
         and config_view is not None
         and config_view[0][config_view[1]] == 2 * TCGEN05_TWO_CTA_BLOCK_M
-    )
+    ):
+        bk = config_view[0][config_view[3]]
+        extents = state.matmul_compile_time_static_extents
+        return (
+            config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is True
+            and type(bk) is int
+            and extents is not None
+            and isinstance(extents[2], int)
+            and extents[2] % bk == 0
+        )
+    return True
 
 
 def _is_validated_cluster_m2_full_tile_search_candidate(
@@ -6552,9 +6770,9 @@ def _is_validated_cluster_m2_full_tile_search_candidate(
     # (``_is_validated_clc_persistence_search_candidate``) also takes the
     # 4-CTA cluster of 256-row pairs (``allow_cluster_n2``), whose CLC seed
     # this gate otherwise projected onto the static schedule.  The M-paired
-    # 512-row 2x2 tile keeps that static projection (no CLC run of it on a
-    # GPU), here and over a K tail
-    # (``_is_validated_cluster_m2_edge_search_candidate``).
+    # 512-row 2x2 tile keeps its static projection without a fallback cluster
+    # (and over a K tail, ``_is_validated_cluster_m2_edge_search_candidate``),
+    # while admitting CLC with ``tcgen05_fallback_cluster=True`` over whole K.
     if config.get("tcgen05_cluster_m") != 2:
         return False
     constraints = state.cluster_m2_search_constraints
@@ -6581,6 +6799,7 @@ def _is_validated_cluster_m2_full_tile_search_candidate(
     if (
         config.get("tcgen05_cluster_n", 1) == 2
         and block_sizes[m_index] != TCGEN05_TWO_CTA_BLOCK_M
+        and config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is not True
     ):
         return False
     if block_sizes[n_index] != TCGEN05_TWO_CTA_BLOCK_N:
@@ -6923,6 +7142,8 @@ def epi_tma_refusal(
             "tcgen05_warp_spec_c_input_warps=0 and tcgen05_warp_spec_store_warps=0"
         )
     cluster_m = config.get("tcgen05_cluster_m", 1)
+    if cluster_m == 4:
+        return "is not validated with tcgen05_cluster_m=4"
     if cluster_m == 2:
         if not facts._config_is_two_cta_mma(state, config, bm=bm, cluster_m=2):
             return "requires the CtaGroup.TWO pair when tcgen05_cluster_m=2"
@@ -7288,7 +7509,7 @@ def _normalize_swap_ab_clusters(
     mma_bm = view[0][view[1]] if view is not None else None
     if config.get("tcgen05_cluster_m", 1) != 1 and not (
         config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
-        or mma_bm == TCGEN05_TWO_CTA_BLOCK_M
+        or mma_bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
     ):
         fixes["tcgen05_cluster_m"] = 1
     if not fixes:
@@ -7297,8 +7518,8 @@ def _normalize_swap_ab_clusters(
         raise InvalidConfig(
             "a swapped GEMM (its few rows of A on the MMA's N side) runs no "
             "cluster whose CTAs share an operand tile: tcgen05_cluster_n=1, "
-            "and tcgen05_cluster_m=2 only on the CTA pair (a 256-row MMA "
-            f"tile); the config differs in {sorted(fixes)}"
+            "and tcgen05_cluster_m in (2, 4) only on the CTA pair (a 256- or "
+            f"512-row MMA tile); the config differs in {sorted(fixes)}"
         )
     config.update(fixes)
 
@@ -8691,6 +8912,30 @@ def normalize_strategy(
             raise InvalidConfig(
                 "non-default loop_orders require tcgen05 cluster shape (1, 1)"
             )
+    if cluster_shape[0] == 4:
+        # 4x1 B-multicast clusters pair two consecutive M tiles in scheduler
+        # order (using vertical raster_along_m=False inside the scheduler);
+        # non-trivial L2 grouping or swizzling can split a pair across N tiles.
+        l2_groupings = config.get("l2_groupings")
+        if (
+            isinstance(l2_groupings, list)
+            and l2_groupings
+            and any(g != 1 for g in l2_groupings)
+        ):
+            if fix_invalid:
+                config["l2_groupings"] = [1] * len(l2_groupings)
+            else:
+                raise InvalidConfig(
+                    "tcgen05_cluster_m=4 requires l2_groupings=[1] (vertical "
+                    "raster runs inside the cluster scheduler)"
+                )
+        if config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1) != 1:
+            if fix_invalid:
+                config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = 1
+            else:
+                raise InvalidConfig(
+                    "tcgen05_cluster_m=4 requires tcgen05_l2_swizzle_size=1"
+                )
     pid_type_for_default = config.get("pid_type")
     strategy_validation_fragments = surface.strategy_validation_fragments(state)
     for key, fragment in strategy_validation_fragments.items():
@@ -8793,6 +9038,7 @@ def normalize_strategy(
     # the strict pass judges an explicit one here, on the same facts.
     _normalize_split_k(state, config, fix_invalid=fix_invalid)
     _normalize_split_k_exchange(state, config, fix_invalid=fix_invalid)
+    _normalize_standalone_clc_grid_z(state, config, fix_invalid=fix_invalid)
     _normalize_fallback_cluster(state, config, fix_invalid=fix_invalid)
     if fix_invalid:
         # ``_validate_cluster_n_pairs_n_tiles`` above may have dropped a

@@ -999,6 +999,11 @@ def _dense_aligned_n_plan(
             if rowvec_facts is None
             else tuple(row.itemsize for row in rowvec_facts.rows)
         ),
+        row_stage_promoted_count=(
+            0
+            if rowvec_facts is None
+            else sum(row.promoted for row in rowvec_facts.rows)
+        ),
         partial_output_row_slots=partial_output_row_slots,
     )
 
@@ -1019,6 +1024,11 @@ def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
     )
 
 
+TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM = 7
+TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN = 8
+TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH = 192
+
+
 def m_pair_grid_outnumbers_pairs(state: CuteTcgen05Config, m: int, n: int) -> bool:
     """Whether an ``m x n`` grid of 512x256 M-paired tiles holds more tiles
     than one wave of CTA pairs (``_sm_pairs``)."""
@@ -1026,21 +1036,76 @@ def m_pair_grid_outnumbers_pairs(state: CuteTcgen05Config, m: int, n: int) -> bo
     return tiles > _sm_pairs(state)
 
 
-def _dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
-    """Whether the aligned-N family's search samples and seeds the M-paired
-    tile here (``dense_aligned_n_block_ms``): the kernel admits ``block_m=512``
-    and its 512x256 tiles outnumber the CTA pairs, so a narrower width can fill
-    the grid's last wave (bf16 512x30528: 120 tiles on 76 pairs). A grid of
-    fewer tiles than pairs keeps the 256-row pairs' widths, where the M-paired
-    tile's narrow widths would re-read 512 rows of A per few columns of B
-    (bf16 512x5632x2048: 22 tiles)."""
+def m_pair_aligned_n_one_wave_valid(state: CuteTcgen05Config, m: int, n: int) -> bool:
+    """Whether a one-wave M-paired (block_m=512) aligned-N tile fits an N-edge
+    ``m x n`` grid with high SM fill and low padding: ``m`` is divisible by
+    512, ``n`` is not divisible by 256, 512x256 fits within one wave, and some
+    aligned width in ``[192, 256)`` runs within one wave filling at least 7/8
+    of ``_sm_pairs`` with at most ``TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION``
+    (1/16) padded N columns.
+
+    bf16 4096x2112x7168 on GB300 (76 SM pairs): 512x256 pads 192 of 2304
+    columns (8.3%) across 72 pairs, while 512x240 runs the same 72 pairs
+    (94.7% of one wave) with 48 padded columns (2.2%) and fits ab_stages=4
+    (cold autotune: 65.77 burst / 76.86 sustained us vs cuBLASLt 68.09 / 79.24;
+    same-process A/B: 66.07 / 77.10 vs cuBLASLt 68.28 / 78.79)."""
     from . import repair
 
-    facts = state.dense_gemm_facts
-    if facts is None or not repair._m_pair_block_m_is_valid(state):
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    sm_pairs = _sm_pairs(state)
+    if m % pair_bm != 0 or n <= 0 or n % TCGEN05_TWO_CTA_BLOCK_N == 0:
         return False
+    m_tiles = m // pair_bm
+    if m_tiles * -(-n // TCGEN05_TWO_CTA_BLOCK_N) > sm_pairs:
+        return False
+    for width in ALIGNED_N_CHOICES:
+        if (
+            width < TCGEN05_M_PAIR_ONE_WAVE_MIN_WIDTH
+            or width >= TCGEN05_TWO_CTA_BLOCK_N
+            or width > n
+        ):
+            continue
+        n_tiles = -(-n // width)
+        tiles = m_tiles * n_tiles
+        padded = n_tiles * width
+        if (
+            tiles <= sm_pairs
+            and tiles * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_DEN
+            >= sm_pairs * TCGEN05_M_PAIR_ONE_WAVE_MIN_FILL_NUM
+            and padded - n <= padded * repair.TCGEN05_M_PAIR_N_EDGE_MAX_PAD_FRACTION
+        ):
+            return True
+    return False
+
+
+def _dense_aligned_n_m_paired(state: CuteTcgen05Config) -> bool:
+    """Whether the aligned-N family's search samples and seeds the M-paired
+    tile here (``dense_aligned_n_block_ms``): either the kernel admits
+    ``block_m=512`` and its 512x256 tiles outnumber the CTA pairs so a narrower
+    width can fill the last wave (bf16 512x30528: 120 tiles on 76 pairs), or
+    the M-paired aligned-N envelope holds on a one-wave N-edge grid whose wide
+    aligned width fills at least 7/8 of one wave with at most 1/16 padding
+    (``m_pair_aligned_n_one_wave_valid``, e.g. bf16 4096x2112x7168 at 512x240,
+    72 tiles on 76 pairs). Lower-fill one-wave grids keep the 256-row pairs'
+    widths, where narrow M-paired tiles would re-read 512 rows of A per few
+    columns of B (bf16 512x5632x2048: 22 tiles)."""
+    from . import repair
+
+    if not _dense_aligned_n_m_pair_envelope(state):
+        return False
+    facts = state.dense_gemm_facts
+    assert facts is not None
     m, n, _k = facts.shape
-    return m_pair_grid_outnumbers_pairs(state, m, n)
+    if repair._m_pair_block_m_is_valid(state) and m_pair_grid_outnumbers_pairs(
+        state, m, n
+    ):
+        return True
+    constraints = state.cluster_m2_search_constraints
+    return (
+        constraints is not None
+        and not constraints.one_wave_only
+        and m_pair_aligned_n_one_wave_valid(state, m, n)
+    )
 
 
 def _dense_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
@@ -1240,8 +1305,10 @@ def _dense_aligned_n_width_plans(
     its wave fill pays for the clipped columns by
     ``TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN``. The search (``search=True``),
     which measures its samples, also tries the widths in between (144, 176:
-    nvjet's 2-CTA tiles on GB300) and every clipped width the model ranks
-    ahead of the references (``TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN``).
+    nvjet's 2-CTA tiles on GB300), every clipped width the model ranks ahead
+    of the references (``TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN``), and
+    the rounded-up width of a single-tile odd-16 N
+    (``_dense_aligned_n_odd16_roundup``).
     """
     facts = state.dense_gemm_facts
     if not (search or _dense_aligned_n_seedable(state, width)):
@@ -1250,6 +1317,7 @@ def _dense_aligned_n_width_plans(
         facts is not None
         and facts.shape[1] % width
         and width not in _dense_aligned_n_clipped_widths(state, search=search)
+        and not (search and width == _dense_aligned_n_odd16_roundup(state))
     ):
         return
     yield from _dense_aligned_n_proved_plans(state, width)
@@ -1276,8 +1344,50 @@ def _dense_aligned_n_seedable(state: CuteTcgen05Config, width: int) -> bool:
     return width % 32 == 0 or not _dense_aligned_n_sixteen_bit(state)
 
 
+def _dense_aligned_n_odd16_roundup(state: CuteTcgen05Config) -> int | None:
+    """The next multiple of 32 above a single-tile odd-16 N width, when it is
+    an aligned-N width the family proves: a plain row-major 16-bit rank-2
+    GEMM whose N fits in one pair tile (64 < N < 256) and is divisible by
+    neither 32 nor 48 (80, 176, 208 -> 96, 192, 224; 144 and 240 already get
+    (128, 48) subtiles on 256-row pairs, and 144 -> 160 on 128-row pairs was
+    not measured).
+
+    At N = 176 (11 x 16), the exact-fit width forces CuTe's epilogue tile
+    down to 16-column TMA subtiles (11 subtiles per tile), whereas rounding up
+    to 192 (3 x 64) widens the subtiles to (128, 64) on 256-row pairs and
+    (64, 64) on 128-row pairs (3 subtiles each), with the pair's TMA store
+    clipping the 16 extra columns (``cute_mma``'s
+    ``tcgen05_use_output_edge_tma_store_for_full_tiles``). GB300, bf16
+    39200x176x192 (CUDA graphs over rotating inputs, burst / sustained,
+    QuACK 7.27 / 6.65 us): 256x176 c2 ab8 7.59 / 7.07, 128x176 c2 ab8
+    9.13 / 8.60, 128x192 c4 ab9 6.80 / 6.23 us.
+    """
+    dense = state.dense_gemm_facts
+    if (
+        dense is None
+        or not _dense_aligned_n_sixteen_bit(state)
+        or not dense.plain_epilogue
+        or dense.batch is not None
+        or dense.output_column_major
+    ):
+        return None
+    n = dense.shape[1]
+    if not (64 < n < TCGEN05_TWO_CTA_BLOCK_N and n % 32 == 16 and n % 48 != 0):
+        return None
+    rounded = n + 16
+    if rounded not in ALIGNED_N_CHOICES:
+        return None
+    if not _dense_aligned_n_proved(state, rounded):
+        return None
+    return rounded
+
+
 def _dense_aligned_n_proved_plans(
-    state: CuteTcgen05Config, width: int, *, block_m: int | None = None
+    state: CuteTcgen05Config,
+    width: int,
+    *,
+    block_m: int | None = None,
+    c_stages: int = 2,
 ) -> Iterator[tuple[dict[str, Any], DenseAlignedNPlan]]:
     """``_dense_aligned_n_width_plans`` without the clipped-width choice, on
     the family's default pair M or ``block_m``."""
@@ -1328,7 +1438,7 @@ def _dense_aligned_n_proved_plans(
                     state, bm=block_m, bn=carrier_n(width), bk=bk
                 ),
                 "pid_type": pid,
-                "tcgen05_c_stages": 2,
+                "tcgen05_c_stages": c_stages,
             }
             if facts.batch is not None:
                 # A matrix's tiles run together, sharing its narrow
@@ -1576,9 +1686,9 @@ def _dense_aligned_n_proved(
 def _dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     """Physical widths the search samples, in seed order: every seeded width
     (``_dense_aligned_n_width_plans``) and the search's own
-    (``search=True``: the 16-multiples and the clipped widths the model ranks
-    ahead of every proved width), and the single-CTA tile's
-    (``_one_cta_aligned_n_widths``)."""
+    (``search=True``: the 16-multiples, the clipped widths the model ranks
+    ahead of every proved width, and ``_dense_aligned_n_odd16_roundup``), and
+    the single-CTA tile's (``_one_cta_aligned_n_widths``)."""
     one_cta = _one_cta_aligned_n_widths(state)
     return tuple(
         width
@@ -1679,14 +1789,17 @@ def _config_is_two_cta_mma(
     an explicit ``tcgen05_cta_group='two'``. Any other clustered config is
     the clustered single-CTA (CtaGroup.ONE) family.
     """
-    if cluster_m != 2:
+    if cluster_m not in (2, 4):
         return False
     if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") == "two":
         return True
-    if bm == TCGEN05_TWO_CTA_BLOCK_M:
+    if bm == TCGEN05_TWO_CTA_BLOCK_M or (
+        cluster_m == 4 and bm == 2 * TCGEN05_TWO_CTA_BLOCK_M
+    ):
         return True
     return (
-        bm == TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
+        cluster_m == 2
+        and bm == TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
         and state.matmul_input_dtype == torch.float8_e4m3fn
     )
 
@@ -1753,7 +1866,7 @@ def _plain_narrow_subtile_facts(
         and facts.output_count == 1
         and not state.aux_kernel_detected
         and constraints.dtype_bytes == 2
-        and cluster_m == 2
+        and cluster_m in (2, 4)
         and bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
         and not facts.exact_aux_itemsizes
         and tcgen05_explicit_epilogue_tile_supported(

@@ -2479,6 +2479,33 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             expected = (a.float() @ b.float()).to(out.dtype)
             torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
+    def test_odd16_single_tile_n_rounded_up_pair128_c4_matches_torch(self) -> None:
+        # bf16 10000x176x192: rounding single-tile N = 176 up to width 192 on
+        # the 128-row pair with four C stages widens the TMA subtiles from
+        # eleven (64, 16) boxes to three (64, 64) ones; TMA clips both edges.
+        torch.manual_seed(0)
+        m, k, n = 10000, 192, 176
+        a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+        out = torch.full((m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16)
+        bound = plain_mm_into.bind((a, b, out))
+        config = helion.Config(
+            **dense_aligned_n_defaults(),
+            tcgen05_tile_n=192,
+            block_sizes=[128, 256, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_ab_stages=9,
+            tcgen05_c_stages=4,
+        )
+        code = bound.to_code(config)
+        self.assertIn("CtaGroup.TWO, (128, 192)", code)
+        self.assertIn("tcgen05_tma_store_atom", code)
+        self.assertNotIn("tcgen05_simt_atom", code)
+        bound.set_config(config)
+        bound(a, b, out)
+        expected = (a.float() @ b.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _fp8_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

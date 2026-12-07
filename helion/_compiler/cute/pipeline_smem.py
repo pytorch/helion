@@ -511,7 +511,9 @@ def pipeline_smem_bytes(
     accumulator alone, nothing beside the AB and C rings), whose arena is
     priced as ptxas lays its allocations out
     (``tcgen05_fixed_smem_overhead_bytes``, measured from the cubins)
-    rather than with the flat reserve. ``bm=512`` is the M-paired tile: two
+    rather than with the flat reserve; callers pricing an aux row stage
+    beside it (``dense_aligned_n_plan``'s odd-width check) add that stage's
+    1024-byte-aligned footprint explicitly. ``bm=512`` is the M-paired tile: two
     256-row subtiles, each CTA staging an A ring per subtile beside the one
     B ring, its epilogue draining both subtiles through the 256-row pair's
     C ring:

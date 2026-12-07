@@ -124,38 +124,53 @@ def _m_pair_seeds(spec: object) -> list[dict[str, object]]:
 
 @onlyBackends(["cute"])
 class TestCuteTcgen05MPairSeeds(TestCase):
-    def _assert_deep_m_pair_seeds(self, args: tuple[torch.Tensor, ...]) -> None:
+    def _assert_deep_m_pair_seeds(
+        self, args: tuple[torch.Tensor, ...], *, multi_wave: bool = False
+    ) -> None:
         spec = _bind(_make_plain_gemm(), args).config_spec
         tcgen05 = spec._cute_tcgen05_config
         self.assertTrue(repair._m_pair_block_m_is_valid(tcgen05))
         m_pair = _m_pair_seeds(spec)
         deep = [seed for seed in m_pair if seed["block_sizes"][2] == 64]
         shallow = [seed for seed in m_pair if seed["block_sizes"][2] == 128]
+        non_fb_shallow = [
+            seed for seed in shallow if not seed.get("tcgen05_fallback_cluster")
+        ]
+        non_fb_deep = [
+            seed for seed in deep if not seed.get("tcgen05_fallback_cluster")
+        ]
         # The bk=128 pair seeds (2x1 and the 2x2 super-tile) come first and
         # keep their shallow ring; the deep ring follows on both clusters.
-        self.assertEqual(len(shallow), 2)
+        # Multi-wave 512x256 grids (>= 1 slot per 4 SMs) also emit the
+        # complete-arena ab=4 c=2 l2=[4] pair and fallback-cluster twins.
+        self.assertEqual(len(non_fb_shallow), 2)
+        self.assertEqual(len(shallow), 3 if multi_wave else 2)
         self.assertEqual(
-            [seed["tcgen05_cluster_n"] for seed in deep],
-            [2, 1],
+            [seed["tcgen05_cluster_n"] for seed in non_fb_deep],
+            [2, 1, 2, 1] if multi_wave else [2, 1],
         )
+        self.assertEqual(len(deep), 7 if multi_wave else 2)
         all_seeds = [dict(seed.config) for seed in spec.autotune_seed_configs()]
         self.assertLess(
-            max(all_seeds.index(seed) for seed in shallow),
-            min(all_seeds.index(seed) for seed in deep),
+            max(all_seeds.index(seed) for seed in non_fb_shallow),
+            min(all_seeds.index(seed) for seed in non_fb_deep),
         )
-        for seed in deep:
+        for seed in non_fb_deep:
             self.assertEqual(
                 seed["block_sizes"], [PAIR_BM, TCGEN05_TWO_CTA_BLOCK_N, 64]
             )
             self.assertEqual(seed["pid_type"], "persistent_interleaved")
             self.assertEqual(seed["tcgen05_cluster_m"], 2)
-            # Three 48 KiB stages plus the four-deep (128, 32) C ring fit
-            # the 199 KiB AB budget; four stages do not fit even a two-deep
-            # ring.
-            self.assertEqual(seed["tcgen05_ab_stages"], 3)
+            expected_shapes = {(3, 4, 1), (4, 2, 4)} if multi_wave else {(3, 4, 1)}
+            self.assertIn(
+                (
+                    seed["tcgen05_ab_stages"],
+                    seed["tcgen05_c_stages"],
+                    seed["l2_groupings"][0],
+                ),
+                expected_shapes,
+            )
             self.assertEqual(seed["tcgen05_acc_stages"], 2)
-            self.assertEqual(seed["tcgen05_c_stages"], 4)
-            self.assertEqual(seed["l2_groupings"], [1])
             self.assertEqual(seed["indexing"], ["tensor_descriptor"] * 3)
             # Like every tcgen05 seed where the knob is searched (sm_100).
             self.assertIs(seed["cute_pdl"], True)
@@ -280,7 +295,10 @@ class TestCuteTcgen05MPairSeeds(TestCase):
     ) -> None:
         x = torch.empty([4096, 4096], dtype=torch.bfloat16)
         y = torch.empty([4096, 4096], dtype=torch.bfloat16)
-        self._assert_deep_m_pair_seeds((x, y))
+        # 4096^3 has 64 2x2 512x256 slots (>= 37 on 148-SM B200), so it is
+        # multi-wave and also receives the ab=4 c=2 l2=[4] pair and fallback
+        # twins.
+        self._assert_deep_m_pair_seeds((x, y), multi_wave=True)
 
     def test_a_k_tail_seeds_the_deep_pair_ring(self) -> None:
         """K = 31 x 64 + 32: the TMA producer issues the partial last K tile

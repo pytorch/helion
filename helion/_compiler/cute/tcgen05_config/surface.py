@@ -683,13 +683,15 @@ def split_k_exchange_search_enabled(state: CuteTcgen05Config) -> bool:
 
 def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     """``tcgen05_fallback_cluster`` on the search surface (beside a
-    searched ``tcgen05_cluster_n=2``): a plain unbatched GEMM whose epilogue
-    loads no auxiliary tensor; ``repair._normalize_fallback_cluster`` keeps
-    it on the 4-CTA pair cluster of the persistent pipelines only."""
+    searched ``tcgen05_cluster_n=2``): an unbatched GEMM whose analyzed stores
+    (adopted aux-only stores included) load no non-broadcast auxiliary tensor
+    (plain epilogue, or 1-D broadcast SIMT auxiliary loads such as bias/scale);
+    ``repair._normalize_fallback_cluster`` keeps it on the 4-CTA pair cluster
+    of the persistent pipelines only."""
     return (
         not state.matmul_has_leading_passthrough
         and state.grouped_worklist_smem_facts is None
-        and not state.aux_kernel_detected
+        and not state.non_broadcast_aux_kernel_detected
     )
 
 
@@ -1491,8 +1493,10 @@ def optional_fragments(
 ) -> dict[str, ConfigSpecFragment]:
     if for_search and state.cluster_m_search_choices is not None:
         cluster_m_choices = state.cluster_m_search_choices
-    else:
+    elif for_search:
         cluster_m_choices = (1, 2)
+    else:
+        cluster_m_choices = (1, 2, 4)
     paired_search = paired_pipeline_search_enabled(state) or bool(
         state.materialized_matmul_block_ids
     )

@@ -408,6 +408,10 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # it through the destination's transposed view, whose (rows, columns)
     # are the MMA's (M, N), the program's (N, M).
     transposed_output: bool = False
+    # Hybrid ``(128, 32) x 2 + (128, 16) x 1`` column-major TMA-store epilogue
+    # for 16-bit CtaGroup.TWO tiles with ``bn % 32 == 16`` (``bn >= 48``).
+    col_major_hybrid_32_16: bool = False
+    mma_slice_tidx: str = ""
 
     @property
     def source_tile_n(self) -> int:
@@ -569,6 +573,9 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # (block_m // mma tile M). 2 stages B once per K stage and shares it
     # across both subtiles, with one TMEM accumulator stage per subtile.
     m_subtile_count: int = 1
+    # Swapped operand orientation (``tcgen05_swap_ab=True``): logical N is the
+    # MMA's physical M axis and logical M is its physical N axis.
+    swap_ab: bool = False
     flat_role_launch_warp_count: int | None = None
     grouped: CuteTcgen05GroupedPlan | None = None
     row_union: GroupedRowUnionPlan | None = None

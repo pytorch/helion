@@ -352,16 +352,18 @@ class _RowvecAuxStageRecord:
     copy_elems: int
     aux_extent: int
     warp_private: bool
-    # SMEM element type of the stage. It differs from the source only for the
-    # promoted 16-bit row vector (``promote``): the row is converted to FP32
-    # once, cooperatively, by the epilogue warps (one 128-thread copy plus one
-    # epilogue barrier before the accumulator wait), so the per-subtile reads
-    # skip the 64 per-thread fp16->fp32 converts the FP32 carrier op would
-    # otherwise repeat for every subtile.
+    # Element type read by the epilogue subtiles from the stage. It differs
+    # from the source only for a promoted 16-bit row vector (``promote``): the
+    # row is converted to FP32 once cooperatively by the epilogue warps (for
+    # ``prefetch`` rows, from the raw 16-bit lookahead ring into a separate
+    # 1-slot ``_f32`` SMEM buffer between ``cp_async_wait_group(1)`` and the
+    # existing epilogue barrier), so the per-subtile reads skip redundant
+    # 16-bit->FP32 conversion across rows.
     stage_dtype: str = ""
     promote: bool = False
-    # Threads of the one cooperative copy filling a promoted stage (a
-    # multiple of 32, at most the epilogue warps' threads).
+    # Threads of the one cooperative copy filling a promoted stage (at most
+    # the epilogue warps' threads; e.g. 18 for 128-bit copies of a 144-wide
+    # 16-bit row).
     copy_threads: int = 0
     # The epilogue role loads the row one tile ahead into the other of two
     # SMEM slots (``Tcgen05EpiRowPrefetch``): the per-tile staging only
@@ -1370,7 +1372,15 @@ def _codegen_cute_store_tcgen05_tile(
         tile_coord_m = f"({m_index}) // cutlass.Int32({tcgen05_source_bm})"
         static_tile_coord_m = tile_coord_m
     elif tcgen05_m_subtile_count > 1:
-        static_tile_coord_m = f"({tile_coord_m} + cutlass.Int32(_tcgen05_msub))"
+        # Advance ``m_index`` and ``tile_coord_m`` per subtile so both the TMA
+        # store and any SIMT / direct-store bounds check address subtile 1's
+        # rows (``tile_offset_0 + 256``) rather than subtile 0's.
+        m_index = (
+            f"({m_index} + cutlass.Int32(_tcgen05_msub) * "
+            f"cutlass.Int32({tcgen05_source_bm}))"
+        )
+        tile_coord_m = f"({tile_coord_m} + cutlass.Int32(_tcgen05_msub))"
+        static_tile_coord_m = tile_coord_m
     full_tile = df.new_var("tcgen05_full_tile")
 
     gmem_tile = df.new_var("tcgen05_gC")
@@ -2395,6 +2405,8 @@ def _codegen_cute_store_tcgen05_tile(
     # per-subtile (the generic ``ttr_aux_subtile.load()`` path below, placed
     # after the c_pipeline acquire / acc ``consumer_wait`` / T2R prefix per the
     # cycle-69 placement).
+    from ..cute_epilogue import aux_leaf_promoted_by_f32_root
+
     # local: ``..memory_ops`` imports this module
     from ..memory_ops import cute_tensor_base_is_aligned
 
@@ -2470,6 +2482,15 @@ def _codegen_cute_store_tcgen05_tile(
             prefetch_row = cute_tensor_base_is_aligned(
                 env, aux_row_tensor.meta["val"], copy_bits // 8
             )
+        promote_prefetched_f32 = (
+            prefetch_row
+            and epilogue_chain is not None
+            and rec.aux_dtype_bits == 16
+            and rec.broadcast_axis == 1
+            and copy_elems is not None
+            and tcgen05_aux_bn % copy_elems == 0
+            and aux_leaf_promoted_by_f32_root(epilogue_chain, rec.expr)
+        )
         if stage_partial_tma_rowvec or stage_rowvec_per_warp or stage_rowvec_shared_f32:
             assert rec.aux_extent is not None
             assert copy_elems is not None
@@ -2490,10 +2511,20 @@ def _codegen_cute_store_tcgen05_tile(
                 aux_extent=rec.aux_extent,
                 warp_private=stage_rowvec_per_warp,
                 stage_dtype=(
-                    "cutlass.Float32" if stage_rowvec_shared_f32 else rec.aux_dtype
+                    "cutlass.Float32"
+                    if (stage_rowvec_shared_f32 or promote_prefetched_f32)
+                    else rec.aux_dtype
                 ),
-                promote=stage_rowvec_shared_f32,
-                copy_threads=shared_copy_threads if stage_rowvec_shared_f32 else 0,
+                promote=stage_rowvec_shared_f32 or promote_prefetched_f32,
+                copy_threads=(
+                    shared_copy_threads
+                    if stage_rowvec_shared_f32
+                    else (
+                        _rowvec_copy_threads(tcgen05_aux_bn, copy_elems)
+                        if promote_prefetched_f32
+                        else 0
+                    )
+                ),
                 prefetch=prefetch_row,
             )
             rowvec_aux_stage_records.append(stage_record)
@@ -2644,9 +2675,14 @@ def _codegen_cute_store_tcgen05_tile(
         """Emit compact per-tile SMEM allocation for staged row-vector aux."""
 
         lines: list[str] = []
-        for stage in rowvec_aux_stage_records:
+        for rec, stage in zip(aux_step_records, rowvec_aux_stage_records, strict=True):
             if stage is None:
                 continue
+            ring_dtype = (
+                rec.aux_dtype
+                if (stage.prefetch and stage.promote)
+                else stage.stage_dtype
+            )
             lines.extend(
                 [
                     (
@@ -2663,12 +2699,31 @@ def _codegen_cute_store_tcgen05_tile(
                     ),
                     (
                         f"{stage.smem_ptr} = cute.arch.alloc_smem("
-                        f"{stage.stage_dtype}, cute.cosize({stage.smem_layout}), "
+                        f"{ring_dtype}, cute.cosize({stage.smem_layout}), "
                         "alignment=128)"
                     ),
                     (
                         f"{stage.smem} = cute.make_tensor("
                         f"{stage.smem_ptr}, {stage.smem_layout})"
+                    ),
+                    *(
+                        [
+                            (
+                                f"{stage.smem}_f32_layout = "
+                                f"cute.make_layout(({tcgen05_aux_bn},), stride=(1,))"
+                            ),
+                            (
+                                f"{stage.smem}_f32_ptr = cute.arch.alloc_smem("
+                                f"cutlass.Float32, cute.cosize({stage.smem}_f32_layout), "
+                                "alignment=128)"
+                            ),
+                            (
+                                f"{stage.smem}_f32 = cute.make_tensor("
+                                f"{stage.smem}_f32_ptr, {stage.smem}_f32_layout)"
+                            ),
+                        ]
+                        if (stage.prefetch and stage.promote)
+                        else []
                     ),
                 ]
             )
@@ -2685,7 +2740,7 @@ def _codegen_cute_store_tcgen05_tile(
             stage = rowvec_aux_stage_records[aux_idx]
             if stage is None:
                 continue
-            if stage.promote:
+            if stage.promote and not stage.prefetch:
                 # One cooperative copy by the epilogue warps: each thread loads
                 # its ``copy_elems`` source elements, converts them once, and
                 # stores FP32; the epilogue barrier publishes the row before
@@ -2802,10 +2857,59 @@ def _codegen_cute_store_tcgen05_tile(
             # ``cute.arch.fence_acq_rel_cta()`` ahead of it, which held each
             # tile about 0.45 us of its 2.3 us (4096x30000x128 + bias: 0.95
             # of the ATen GEMM with the fence, 1.04 without).
+            promote_lines = ""
+            for p_rec, p_stage in zip(
+                aux_step_records, rowvec_aux_stage_records, strict=True
+            ):
+                if p_stage is None or not (p_stage.prefetch and p_stage.promote):
+                    continue
+                # Promote the prefetched 16-bit row to FP32 once per tile
+                # between ``cp_async_wait_group(1)`` and the existing epilogue
+                # barrier (zero extra barriers), so every epilogue warp and
+                # subtile reads FP32 directly instead of reconverting 16-bit
+                # values 128x across rows.
+                p_threads = p_stage.copy_threads
+                p_elems = p_stage.copy_elems
+                slot_expr = (
+                    f"{tcgen05_value.role_local_tile_counter} "
+                    f"% cutlass.Int32({TCGEN05_ROW_LOOKAHEAD_SLOTS})"
+                )
+                p_guard = ""
+                p_ind = "    "
+                if p_threads < tcgen05_aux_epi_warp_count * 32:
+                    p_guard = (
+                        f"    if {tcgen05_aux_epi_tidx} < cutlass.Int32({p_threads}):\n"
+                    )
+                    p_ind = "        "
+                promote_lines += (
+                    p_guard + f"{p_ind}{p_stage.smem}_p_src = cute.make_tiled_copy_tv("
+                    f"cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), "
+                    f"{p_rec.aux_dtype}, num_bits_per_copy={p_stage.copy_bits}), "
+                    f"cute.make_layout({p_threads}), "
+                    f"cute.make_layout({p_elems})).get_slice({tcgen05_aux_epi_tidx})"
+                    f".partition_S({p_stage.smem}[{slot_expr}, None])\n"
+                    + f"{p_ind}{p_stage.smem}_p_dst = cute.make_tiled_copy_tv("
+                    f"cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), "
+                    f"cutlass.Float32, num_bits_per_copy={32 * p_elems}), "
+                    f"cute.make_layout({p_threads}), "
+                    f"cute.make_layout({p_elems})).get_slice({tcgen05_aux_epi_tidx})"
+                    f".partition_D({p_stage.smem}_f32)\n"
+                    + f"{p_ind}{p_stage.smem}_r16 = cute.make_rmem_tensor("
+                    f"{p_stage.smem}_p_src.shape, {p_rec.aux_dtype})\n"
+                    + f"{p_ind}cute.autovec_copy({p_stage.smem}_p_src, "
+                    f"{p_stage.smem}_r16)\n"
+                    + f"{p_ind}{p_stage.smem}_r32 = cute.make_rmem_tensor("
+                    f"{p_stage.smem}_p_src.shape, cutlass.Float32)\n"
+                    + f"{p_ind}{p_stage.smem}_r32.store("
+                    f"{p_stage.smem}_r16.load().to(cutlass.Float32))\n"
+                    + f"{p_ind}cute.autovec_copy({p_stage.smem}_r32, "
+                    f"{p_stage.smem}_p_dst)\n"
+                )
             lines.append(
                 f"if {tcgen05_aux_epi_active}:\n"
                 "    cute.arch.cp_async_wait_group(1)\n"
-                f"    {epilog_sync_barrier}.arrive_and_wait()"
+                + promote_lines
+                + f"    {epilog_sync_barrier}.arrive_and_wait()"
             )
         return lines
 
@@ -3176,6 +3280,8 @@ def _codegen_cute_store_tcgen05_tile(
                     f"{rowvec_stage.smem}[{tcgen05_aux_epi_tidx} // "
                     "cutlass.Int32(32), None].iterator"
                     if rowvec_stage.warp_private
+                    else f"{rowvec_stage.smem}_f32.iterator"
+                    if (rowvec_stage.prefetch and rowvec_stage.promote)
                     else f"{rowvec_stage.smem}[{tcgen05_value.role_local_tile_counter} "
                     f"% cutlass.Int32({TCGEN05_ROW_LOOKAHEAD_SLOTS}), None].iterator"
                     if rowvec_stage.prefetch
@@ -3924,6 +4030,42 @@ def _codegen_cute_store_tcgen05_tile(
         and bool(tcgen05_value.tail_tma_store_atom)
         and bool(tcgen05_value.tail_tma_store_tensor)
     )
+    use_col_major_hybrid_32_16 = (
+        tcgen05_value.col_major_hybrid_32_16
+        and tcgen05_value.use_tma_store_epilogue
+        and tcgen05_value.use_role_local_epi
+        and not tcgen05_value.tma_store_full_tiles_only
+        and tcgen05_value.output_column_major
+        and d_tma_uses_rank3_mnl_tensor
+        and tcgen05_lifecycle.is_two_cta
+        and tcgen05_value.bm == 256
+        and tcgen05_value.bn >= 80
+        and tcgen05_value.bn % 32 == 16
+        and tcgen05_value.c_stage_count == 2
+        and tcgen05_value.epi_warp_groups == 1
+        and df.config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) == 1
+        and not has_store_fanout
+        and not tcgen05_value.split_k_exchange
+        and not leading_passthrough_output
+        and not aux_step_records
+        and fragment_epilogue is None
+        and radix_layout is None
+        and gemm_extents is None
+        and row_union is None
+        and grouped_tma is None
+        and not tcgen05_nm_store
+        and not member_c_ring_shared
+        and target_dtype in ("cutlass.BFloat16", "cutlass.Float16")
+        and epi_tile_dtype == target_dtype
+        and bool(tcgen05_value.mma_slice_tidx)
+        and bool(tcgen05_value.role_local_tile_counter)
+    )
+    hybrid_tma_store_atom32 = (
+        df.new_var("tcgen05_tma_store_atom32") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_tma_store_tensor32 = (
+        df.new_var("tcgen05_tma_store_tensor32") if use_col_major_hybrid_32_16 else ""
+    )
     if tcgen05_value.use_tma_store_epilogue:
         _check_tcgen05_tma_store_destination(
             tensor,
@@ -3949,6 +4091,11 @@ def _codegen_cute_store_tcgen05_tile(
                         tcgen05_value.tail_tma_store_tensor,
                     ]
                     if d_tma_uses_tail_rank3_mnl_tensor
+                    else []
+                ),
+                *(
+                    [hybrid_tma_store_atom32, hybrid_tma_store_tensor32]
+                    if use_col_major_hybrid_32_16
                     else []
                 ),
             ]
@@ -4039,7 +4186,27 @@ def _codegen_cute_store_tcgen05_tile(
                 )
             ]
         wrapper_plans = cute_codegen_state(state.codegen).wrapper_plans
-        wrapper_plans.append(d_tma_plan)
+        if use_col_major_hybrid_32_16:
+            d_tma_plan_tail16 = {
+                **d_tma_plan,
+                "c_stage_count": 1,
+                "epi_tile_m": 128,
+                "epi_tile_n": 16,
+                "d_store_box_n": 16,
+            }
+            d_tma_plan_main32 = {
+                **d_tma_plan,
+                "bn": tcgen05_tma_store_bn - 16,
+                "c_stage_count": 2,
+                "kernel_args": [hybrid_tma_store_atom32, hybrid_tma_store_tensor32],
+                "epi_tile_m": 128,
+                "epi_tile_n": 32,
+                "d_store_box_n": 32,
+            }
+            wrapper_plans.append(d_tma_plan_tail16)
+            wrapper_plans.append(d_tma_plan_main32)
+        else:
+            wrapper_plans.append(d_tma_plan)
         if d_tma_uses_tail_rank3_mnl_tensor:
             tail_d_tma_plan = {
                 **d_tma_plan,
@@ -6870,32 +7037,106 @@ def _codegen_cute_store_tcgen05_tile(
         if grouped_dynamic_d_tensormap_edge_only
         else ""
     )
-    tma_store_smem_setup = [
-        *(
-            ()
-            if member_c_ring_shared
-            else (
-                # Must match the wrapper-side `tcgen05_d_tma` TMA atom layout
-                # in `helion/runtime/cute/host_wrappers/tcgen05.py`; both
-                # describe one D SMEM stage.
-                (
-                    f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
-                    f"{target_dtype}, {tcgen05_d_store_layout}, "
-                    f"{epi_tile}, {tcgen05_value.c_stage_count})"
-                ),
-                (
-                    f"{smem_d_ptr} = cute.arch.alloc_smem("
-                    f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
-                ),
-                (
-                    f"{smem_d} = cute.make_tensor("
-                    f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
-                    f"{smem_d_layout}.outer)"
-                ),
-            )
-        ),
-        *_rowvec_aux_smem_setup_lines(),
-    ]
+    hybrid_tiled_mma32 = (
+        df.new_var("tcgen05_hybrid_tiled_mma32") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_thr_mma32 = (
+        df.new_var("tcgen05_hybrid_thr_mma32") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_acc32_frag_tmpl = (
+        df.new_var("tcgen05_hybrid_acc32_tmpl") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_epi_tile32 = (
+        df.new_var("tcgen05_store_epi_tile32") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_sd32_layout = (
+        df.new_var("tcgen05_sD32_layout") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_sd32_ptr = (
+        df.new_var("tcgen05_sD32_ptr") if use_col_major_hybrid_32_16 else ""
+    )
+    hybrid_sd32 = df.new_var("tcgen05_sD32") if use_col_major_hybrid_32_16 else ""
+    if use_col_major_hybrid_32_16:
+        hybrid_main_bn = tcgen05_bn - 16
+        tma_store_smem_setup = [
+            (
+                f"{hybrid_tiled_mma32} = "
+                "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                f"{target_dtype}, {target_dtype}, "
+                "cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K, "
+                f"cutlass.Float32, cute.nvgpu.tcgen05.CtaGroup.TWO, "
+                f"(256, {hybrid_main_bn}), cute.nvgpu.tcgen05.OperandSource.SMEM)"
+            ),
+            (
+                f"{hybrid_thr_mma32} = {hybrid_tiled_mma32}.get_slice("
+                f"{tcgen05_value.mma_slice_tidx})"
+            ),
+            (
+                f"{hybrid_acc32_frag_tmpl} = {hybrid_tiled_mma32}.make_fragment_C("
+                f"cute.append({hybrid_tiled_mma32}.partition_shape_C((256, {hybrid_main_bn})), 1))"
+            ),
+            f"{epi_tile} = (cute.make_layout(128), cute.make_layout(16))",
+            f"{hybrid_epi_tile32} = (cute.make_layout(128), cute.make_layout(32))",
+            (
+                f"{hybrid_sd32_layout} = "
+                "cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                f"{target_dtype}, {tcgen05_d_store_layout}, {hybrid_epi_tile32}, 2)"
+            ),
+            (
+                f"{hybrid_sd32_ptr} = cute.arch.alloc_smem("
+                f"{target_dtype}, cute.cosize({hybrid_sd32_layout}.outer), alignment=1024)"
+            ),
+            (
+                f"{hybrid_sd32} = cute.make_tensor("
+                f"cute.recast_ptr({hybrid_sd32_ptr}, {hybrid_sd32_layout}.inner, dtype={target_dtype}), "
+                f"{hybrid_sd32_layout}.outer)"
+            ),
+            (
+                f"{smem_d_layout} = "
+                "cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                f"{target_dtype}, {tcgen05_d_store_layout}, {epi_tile}, 1)"
+            ),
+            (
+                f"{smem_d_ptr} = cute.arch.alloc_smem("
+                f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
+            ),
+            (
+                f"{smem_d} = cute.make_tensor("
+                f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
+                f"{smem_d_layout}.outer)"
+            ),
+            (
+                f"if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
+                f"    cute.nvgpu.cpasync.prefetch_descriptor({hybrid_tma_store_atom32})"
+            ),
+        ]
+    else:
+        tma_store_smem_setup = [
+            *(
+                ()
+                if member_c_ring_shared
+                else (
+                    # Must match the wrapper-side `tcgen05_d_tma` TMA atom layout
+                    # in `helion/runtime/cute/host_wrappers/tcgen05.py`; both
+                    # describe one D SMEM stage.
+                    (
+                        f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                        f"{target_dtype}, {tcgen05_d_store_layout}, "
+                        f"{epi_tile}, {tcgen05_value.c_stage_count})"
+                    ),
+                    (
+                        f"{smem_d_ptr} = cute.arch.alloc_smem("
+                        f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
+                    ),
+                    (
+                        f"{smem_d} = cute.make_tensor("
+                        f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
+                        f"{smem_d_layout}.outer)"
+                    ),
+                )
+            ),
+            *_rowvec_aux_smem_setup_lines(),
+        ]
     tma_store_acc_layout_setup = [
         (
             f"{tacc} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout("
@@ -6957,6 +7198,7 @@ def _codegen_cute_store_tcgen05_tile(
         # full/edge split below requires the scheduler warp to publish two
         # static streams with a sentinel between them.
         and not aux_matmul_plan.is_clc_persistent
+        and tcgen05_m_subtile_count == 1
         and not diagnose_skip_epilogue_store
     )
     hoist_tma_store_resources = (
@@ -7224,6 +7466,231 @@ def _codegen_cute_store_tcgen05_tile(
             *(tma_store_smem_setup if not hoist_tma_store_resources else []),
             *(tma_store_acc_layout_setup if not hoist_tma_store_resources else []),
             *compact_tma_per_tile_setup,
+            *tma_store_pipeline_tail_lines,
+        ]
+    elif use_col_major_hybrid_32_16:
+        hybrid_main_bn = tcgen05_bn - 16
+        hybrid_main_subtiles = hybrid_main_bn // 32
+        assert hybrid_main_subtiles >= 2
+        hybrid_tail_idx = tcgen05_bn // 16 - 1
+        hybrid_kernel_desc32 = df.new_var("tcgen05_hybrid_kernel_desc32")
+        hybrid_gc32_off = df.new_var("tcgen05_gC32_off")
+        hybrid_gc32 = df.new_var("tcgen05_gC32")
+        hybrid_tcgc32_base = df.new_var("tcgen05_tCgC32_base")
+        hybrid_tcgc32 = df.new_var("tcgen05_tCgC32")
+        hybrid_tcgc32_planned = df.new_var("tcgen05_tCgC32_planned")
+        hybrid_acc32_ptr = df.new_var("tcgen05_acc32_ptr")
+        hybrid_acc32_stage = df.new_var("tcgen05_acc32_stage")
+        hybrid_tacc32 = df.new_var("tcgen05_tAcc32")
+        hybrid_t2r32 = df.new_var("tcgen05_t2r32")
+        hybrid_ttr_tacc32_base = df.new_var("tcgen05_tTR_tAcc32_base")
+        hybrid_ttr_racc32 = df.new_var("tcgen05_tTR_rAcc32")
+        hybrid_ttr_rd32 = df.new_var("tcgen05_tTR_rD32")
+        hybrid_r2s32 = df.new_var("tcgen05_r2s32")
+        hybrid_trs_rd32 = df.new_var("tcgen05_tRS_rD32")
+        hybrid_trs_sd32 = df.new_var("tcgen05_tRS_sD32")
+        hybrid_trs_racc32 = df.new_var("tcgen05_tRS_rAcc32")
+        hybrid_tcgc32_epi = df.new_var("tcgen05_tCgC32_epi")
+        hybrid_bsg_sd32 = df.new_var("tcgen05_bSG_sD32")
+        hybrid_bsg_gd32_part = df.new_var("tcgen05_bSG_gD32_part")
+        hybrid_bsg_gd32 = df.new_var("tcgen05_bSG_gD32")
+        hybrid_ttr_tacc32_stage = df.new_var("tcgen05_tTR_tAcc32_stage")
+        hybrid_ttr_tacc32 = df.new_var("tcgen05_tTR_tAcc32")
+        hybrid_ttr_tacc32_mn = df.new_var("tcgen05_tTR_tAcc32_mn")
+        hybrid_ttr_tacc16_mn = df.new_var("tcgen05_tTR_tAcc16_mn")
+        hybrid_cb = df.new_var("tcgen05_hybrid_cb")
+        role_tile = tcgen05_value.role_local_tile_counter
+        msub_factor = (
+            f"cutlass.Int32(_tcgen05_msub) * cutlass.Int32({hybrid_main_subtiles}) + "
+            if tcgen05_m_subtile_count > 1
+            else ""
+        )
+        if hybrid_main_subtiles % 2 == 0:
+            cb_expr = "cutlass.Int32(_tcgen05_s32 % 2)"
+        else:
+            cb_expr = (
+                f"({role_tile} * cutlass.Int32("
+                f"{tcgen05_m_subtile_count * hybrid_main_subtiles}) + "
+                f"{msub_factor}cutlass.Int32(_tcgen05_s32)) % cutlass.Int32(2)"
+            )
+        # First two 32-col stores of tile 0 (msub 0) fill the empty 2-stage
+        # sD32 ring without waiting; every later store (or any tile > 0) drains
+        # the oldest in-flight TMA store before overwriting its sD32 slot.
+        if tcgen05_m_subtile_count > 1:
+            s32_needs_acquire_static = (
+                f"_tcgen05_msub * {hybrid_main_subtiles} + _tcgen05_s32 >= 2"
+            )
+        else:
+            s32_needs_acquire_static = "_tcgen05_s32 >= 2"
+        s32_acquire_block = (
+            f"        if {s32_needs_acquire_static} or {role_tile} > cutlass.Int32(0):\n"
+            f"            if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
+            f"                {c_pipeline}.producer_acquire()\n"
+            f"            {epilog_sync_barrier}.arrive_and_wait()\n"
+        )
+        # Since main_subtiles >= 2 (bn >= 80), at least two 32-col stores run
+        # between any two 16-col tails, so the 2nd 32-col store's wait_group 1
+        # has already drained the dedicated 1-stage sD16 buffer.
+        s16_acquire_block = ""
+        # Release TMEM right after the final 16-col t2r load completes (before
+        # converting/storing sD16) so the next tile's MMA overlaps the tail store.
+        tail_acc_release = (
+            ""
+            if not is_final_store
+            else (
+                "    cute.arch.fence_view_async_tmem_load()\n"
+                "    with cute.arch.elect_one():\n"
+                f"        {tcgen05_lifecycle.acc_pipeline}.consumer_release("
+                f"{tcgen05_lifecycle.acc_consumer_state})\n"
+            )
+        )
+        # PTX ISA §8.9.5 / Mixed-Proxy ISCA '22 §5.4: a CTA-scoped barrier
+        # between generic STSM and warp 0's proxy fence establishes causality
+        # from every epilogue warp's STSM to warp 0's UTMASTG, avoiding 3
+        # redundant warp-local fences per subtile.
+        hybrid_loop_src = (
+            f"for _tcgen05_s32 in cutlass.range({hybrid_main_subtiles}, unroll_full=True):\n"
+            f"    if {tcgen05_lifecycle.epi_active}:\n"
+            f"        if _tcgen05_s32 == 0:\n"
+            f"            {tcgen05_lifecycle.acc_pipeline}.consumer_wait("
+            f"{tcgen05_lifecycle.acc_consumer_state})\n"
+            f"        {hybrid_ttr_tacc32_mn} = {hybrid_ttr_tacc32}[(None, None, None, cutlass.Int32(_tcgen05_s32))]\n"
+            f"        cute.copy({hybrid_t2r32}, {hybrid_ttr_tacc32_mn}, {hybrid_ttr_racc32})\n"
+            f"        {hybrid_trs_rd32}.store({hybrid_trs_racc32}.load().to({target_dtype}))\n"
+            f"{s32_acquire_block}"
+            f"        {hybrid_cb} = {cb_expr}\n"
+            f"        cute.copy({hybrid_r2s32}, {hybrid_trs_rd32}, {hybrid_trs_sd32}[(None, None, None, {hybrid_cb})])\n"
+            f"        {epilog_sync_barrier}.arrive_and_wait()\n"
+            f"        if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
+            f"            cute.arch.fence_view_async_shared()\n"
+            f"            cute.copy({hybrid_tma_store_atom32}, {hybrid_bsg_sd32}[(None, {hybrid_cb})], {hybrid_bsg_gd32}[(None, cutlass.Int32(_tcgen05_s32))])\n"
+            f"            {c_pipeline}.producer_commit()\n"
+            f"if {tcgen05_lifecycle.epi_active}:\n"
+            f"    {hybrid_ttr_tacc16_mn} = {ttr_tacc}[(None, None, None, cutlass.Int32({hybrid_tail_idx}))]\n"
+            f"    cute.copy({tiled_copy_t2r}, {hybrid_ttr_tacc16_mn}, {ttr_racc})\n"
+            f"{tail_acc_release}"
+            f"    {trs_rd}.store({trs_racc}.load().to({target_dtype}))\n"
+            f"{s16_acquire_block}"
+            f"    cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, cutlass.Int32(0))])\n"
+            f"    {epilog_sync_barrier}.arrive_and_wait()\n"
+            f"    if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
+            f"        cute.arch.fence_view_async_shared()\n"
+            f"        cute.copy({tcgen05_value.tma_store_atom}, {bsg_sd}[(None, cutlass.Int32(0))], {bsg_gd}[(None, cutlass.Int32({hybrid_tail_idx}))])\n"
+            f"        {c_pipeline}.producer_commit()\n"
+        )
+        hybrid_setup_lines = [
+            *(tma_static_store_setup if not hoist_tma_store_resources else []),
+            *(
+                tma_store_pipeline_setup
+                if not (hoist_tma_store_resources or hoist_hybrid_tma_store_pipeline)
+                else []
+            ),
+            *(tma_store_smem_setup if not hoist_tma_store_resources else []),
+            *tma_tile_store_setup,
+            (
+                f"{tcgc} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout("
+                f"{tcgc_base})"
+            ),
+            (
+                f"{tcgc_planned} = cute.make_tensor("
+                f"{tcgc}.iterator, "
+                f"cute.append(cute.append(cute.append({tcgc}.layout, {tcgen05_aux_epilogue_rest_mode}), {tcgen05_aux_epilogue_rest_mode}), {tcgen05_aux_epilogue_rest_mode}))"
+            ),
+            *(tma_store_acc_layout_setup if not hoist_tma_store_resources else []),
+            *default_store_wave_setup_lines(),
+            (
+                f"{bsg_sd}, {bsg_gd_partitioned} = cute.nvgpu.cpasync.tma_partition("
+                f"{tcgen05_value.tma_store_atom}, 0, cute.make_layout(1), "
+                f"cute.group_modes({smem_d}, 0, 2), "
+                f"cute.group_modes({tcgc_epi}, 0, 2))"
+            ),
+            (
+                f"{bsg_gd} = {bsg_gd_partitioned}["
+                f"(None, None, None, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0))]"
+            ),
+            f"{bsg_gd} = cute.group_modes({bsg_gd}, 1, cute.rank({bsg_gd}))",
+            (
+                f"{ttr_tacc_stage} = {ttr_tacc_base}["
+                f"(None, None, None, None, None, {tcgen05_acc_stage_index_expr})]"
+            ),
+            f"{ttr_tacc} = cute.group_modes({ttr_tacc_stage}, 3, cute.rank({ttr_tacc_stage}))",
+            (
+                f"{hybrid_kernel_desc32} = type('Tcgen05KernelDesc', (), {{"
+                f"'cta_tile_shape_mnk': (256, {hybrid_main_bn}, {tcgen05_bk}), "
+                f"'c_layout': {tcgen05_d_store_layout}, "
+                f"'c_dtype': {target_dtype}, "
+                "'acc_dtype': cutlass.Float32, "
+                f"'epilog_sync_bar_id': cutlass.Int32({tcgen05_epilog_sync_barrier_id}), "
+                f"'epilogue_warp_id': ({epi_warp_ids}), "
+                "'num_c_stage': cutlass.Int32(2), "
+                "'use_2cta_instrs': True"
+                "})()"
+            ),
+            (
+                f"{hybrid_gc32_off} = cute.domain_offset("
+                f"({m_index}, {n_index}, cutlass.Int32(0)), {hybrid_tma_store_tensor32})"
+            ),
+            (
+                f"{hybrid_gc32} = cute.local_tile("
+                f"{hybrid_gc32_off}, (256, {hybrid_main_bn}), (0, 0, 0))"
+            ),
+            f"{hybrid_tcgc32_base} = {hybrid_thr_mma32}.partition_C({hybrid_gc32})",
+            (
+                f"{hybrid_tcgc32} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout("
+                f"{hybrid_tcgc32_base})"
+            ),
+            (
+                f"{hybrid_tcgc32_planned} = cute.make_tensor("
+                f"{hybrid_tcgc32}.iterator, "
+                f"cute.append(cute.append(cute.append({hybrid_tcgc32}.layout, {tcgen05_aux_epilogue_rest_mode}), {tcgen05_aux_epilogue_rest_mode}), {tcgen05_aux_epilogue_rest_mode}))"
+            ),
+            (
+                f"{hybrid_acc32_ptr} = {tcgen05_value.epi_acc_frag_base}["
+                f"(None, None, None, {tcgen05_acc_stage_index_expr})].iterator"
+            ),
+            (
+                f"{hybrid_acc32_stage} = cute.make_tensor("
+                f"{hybrid_acc32_ptr}, {hybrid_acc32_frag_tmpl}.layout)"
+            ),
+            (
+                f"{hybrid_tacc32} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout("
+                f"{hybrid_acc32_stage})"
+            ),
+            (
+                f"{hybrid_t2r32}, {hybrid_ttr_tacc32_base}, {hybrid_ttr_racc32} = "
+                "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
+                f"{hybrid_kernel_desc32}, {tcgen05_aux_epi_tidx}, {hybrid_tacc32}, "
+                f"{hybrid_tcgc32_planned}, {hybrid_epi_tile32}, True)"
+            ),
+            f"{hybrid_ttr_rd32} = cute.make_rmem_tensor({hybrid_ttr_racc32}.shape, {target_dtype})",
+            (
+                f"{hybrid_r2s32}, {hybrid_trs_rd32}, {hybrid_trs_sd32} = "
+                "cutlass.utils.gemm.sm100.epilogue_smem_copy_and_partition("
+                f"{hybrid_kernel_desc32}, {hybrid_t2r32}, {hybrid_ttr_rd32}, "
+                f"{tcgen05_aux_epi_tidx}, {hybrid_sd32})"
+            ),
+            f"{hybrid_trs_racc32} = {hybrid_r2s32}.retile({hybrid_ttr_racc32})",
+            f"{hybrid_tcgc32_epi} = cute.flat_divide({hybrid_tcgc32_planned}, {hybrid_epi_tile32})",
+            (
+                f"{hybrid_bsg_sd32}, {hybrid_bsg_gd32_part} = cute.nvgpu.cpasync.tma_partition("
+                f"{hybrid_tma_store_atom32}, 0, cute.make_layout(1), "
+                f"cute.group_modes({hybrid_sd32}, 0, 2), "
+                f"cute.group_modes({hybrid_tcgc32_epi}, 0, 2))"
+            ),
+            (
+                f"{hybrid_bsg_gd32} = {hybrid_bsg_gd32_part}["
+                f"(None, None, None, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0))]"
+            ),
+            f"{hybrid_bsg_gd32} = cute.group_modes({hybrid_bsg_gd32}, 1, cute.rank({hybrid_bsg_gd32}))",
+            (
+                f"{hybrid_ttr_tacc32_stage} = {hybrid_ttr_tacc32_base}["
+                f"(None, None, None, None, None, cutlass.Int32(0))]"
+            ),
+            f"{hybrid_ttr_tacc32} = cute.group_modes({hybrid_ttr_tacc32_stage}, 3, cute.rank({hybrid_ttr_tacc32_stage}))",
+        ]
+        tma_store_body_core = [
+            *hybrid_setup_lines,
+            with_epilogue_tmem_free(hybrid_loop_src + tma_store_acc_advance),
             *tma_store_pipeline_tail_lines,
         ]
     tma_store_full_tile_body_core = list(tma_store_body_core)

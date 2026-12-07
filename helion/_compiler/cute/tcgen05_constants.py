@@ -188,6 +188,12 @@ TCGEN05_PLAIN_NARROW_SUBTILE_N = 32
 TCGEN05_ODD_WIDTH_SUBTILE_N = 48
 
 
+def tcgen05_m_pair_keeps_wide_epilogue_subtile(*, bm: int, c_stages: int) -> bool:
+    """Whether an M-paired 512-row tile skips the narrow (128, 32) subtile
+    and keeps CuTe's default (128, 64) epilogue subtile."""
+    return bm == 2 * TCGEN05_TWO_CTA_BLOCK_M and c_stages <= 2
+
+
 def tcgen05_odd_width_subtile(width: int) -> bool:
     """Whether a plain 16-bit pair of physical ``width`` stores (128, 48)
     subtiles: 144 = 3 x 48, 240 = 5 x 48 (a width 32 divides keeps CuTe's
@@ -882,12 +888,13 @@ def tcgen05_ab_smem_bytes_per_cta(
     CtaGroup.ONE ab=3 = 294 912 bytes / overflows the 232 KB optin cap).
     """
     assert ab_stages >= 1
-    assert cluster_m in (1, 2)
+    assert cluster_m in (1, 2, 4)
     a_per_stage = bm * bk * dtype_bytes
     b_per_stage = bn * bk * dtype_bytes
-    if cluster_m == 2:
+    if cluster_m in (2, 4):
         # CtaGroup.TWO: tiled MMA partitions both operands across the two
-        # cluster CTAs. Each CTA's SMEM holds half of A and half of B.
+        # pair CTAs (at cluster_m=4 two pairs share B by TMA multicast, keeping
+        # each CTA's per-stage A/B SMEM unchanged).
         a_per_stage //= 2
         b_per_stage //= 2
     return ab_stages * (a_per_stage + b_per_stage)
@@ -915,13 +922,15 @@ def tcgen05_fixed_smem_overhead_bytes(
     its alignment padding stay under one KiB, so an arena that fits holds it.
     """
     assert ab_stages > 0 and acc_stages > 0
-    assert cluster_m in (1, 2)
+    assert cluster_m in (1, 2, 4)
     ab_mbarriers = tcgen05_round_up_smem_bytes(
         2 * ab_stages * TCGEN05_SMEM_MBARRIER_BYTES,
         TCGEN05_SMEM_AB_MBARRIER_CHUNK_BYTES,
     )
     acc_mbarriers = 2 * acc_stages * TCGEN05_SMEM_MBARRIER_BYTES
-    dealloc = TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES if cluster_m == 2 else 0
+    dealloc = (
+        TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES if cluster_m in (2, 4) else 0
+    )
     return (
         ab_mbarriers + acc_mbarriers + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES + dealloc
     )
@@ -1139,6 +1148,15 @@ TCGEN05_REGION_PID_TYPE_CHOICES: tuple[str, ...] = (
     "persistent_blocked",
     "persistent_interleaved",
 )
+# A CLC launch starts one cluster per tile on grid z, which CUDA caps at
+# 65535; launches above that grid limit keep static persistence.
+TCGEN05_CLC_MAX_GRID_CLUSTERS = 65535
+# The CLC pipeline's own SMEM beside the rings: on the mailbox path, the 16 B
+# mailbox, 16 B query response, 8 B query mbarrier, and two 8 B scheduler
+# mbarriers; on direct-multicast (``PipelineClcFetchAsync``), two 16 B
+# ``Uint128`` response slots and four 8 B mbarriers (64 B total), bounded
+# above by this 128 B allowance.
+TCGEN05_CLC_SCHEDULER_SMEM_BYTES = 128
 # The monolithic role-local schedule the proved tcgen05 families start from:
 # one AB-load (TMA) warp, one MMA warp, four epilogue warps and no scheduler,
 # C-input, epilogue-load or store warps, static persistent, the default
@@ -1388,6 +1406,15 @@ TCGEN05_SPLIT_K_EXCHANGE_CHOICES: tuple[str, ...] = (
 #             _helion_mm_body(..., tma_atom_a_fb, ..., True)
 #     ...launch(grid=..., cluster=[2, 2, 1], fallback_cluster=[2, 1, 1], smem_merge_branch_allocs=True)
 TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY = "tcgen05_fallback_cluster"
+# Upper wave bound (in 2x2 cluster slots) where static_persistent twins of 2x2
+# seeds are also emitted under ``tcgen05_fallback_cluster``: on moderate grids
+# (1..8 waves of 2x2 slots, e.g. bf16 1000x28672x4096: 224 slots = 5.89 waves
+# on GB300's 38 slots), static_persistent beats CLC (122.69 / 146.53 us vs
+# 123.68 / 147.01 us; QuACK 123.48 / 145.36) because the 4 fallback pairs take
+# only 5-6 tiles while CLC pays a larger cluster grid launch and scheduler warp.
+# On deep grids (>8 waves, e.g. 50264x4096: 1576 slots = 41.5 waves), CLC load
+# balancing wins (0.994 vs 0.976) and only CLC twins are seeded.
+TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES = 8
 
 
 def tcgen05_fallback_cluster_shape(
@@ -1526,15 +1553,23 @@ def tcgen05_rowvec_stage_smem_bytes(
 
 
 def tcgen05_partial_output_row_stage_smem_bytes(
-    *, rows: tuple[Tcgen05RowvecAuxRow, ...], bn: int
+    *, rows: tuple[Tcgen05RowvecAuxRow, ...], bn: int, slots: int = 1
 ) -> int:
     """An upper bound on the per-CTA SMEM of the partial-output TMA store's row
-    stages for an N tile of ``bn``: each row-vector operand at its own dtype
-    (``store_epilogue``'s ``stage_partial_tma_rowvec`` stages those its predicated
-    copy covers, promoted or not; boolean masks and rows off the 128-bit copy
-    width read behind the full-tile guard instead, and the facts count every
-    tcgen05 matmul's rows)."""
-    return sum(bn * row.itemsize for row in rows)
+    stages for an N tile of ``bn`` across ``slots`` slots: each row-vector
+    operand at its own dtype (``store_epilogue``'s ``stage_partial_tma_rowvec``
+    stages those its predicated copy covers, promoted or not; boolean masks and
+    rows off the 128-bit copy width read behind the full-tile guard instead,
+    and the facts count every tcgen05 matmul's rows), plus one 128-byte-aligned
+    FP32 promotion buffer per promoted 16-bit row when lookahead prefetching is
+    active (``slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS``)."""
+    raw = slots * sum(bn * row.itemsize for row in rows)
+    promoted = (
+        sum(tcgen05_round_up_smem_bytes(bn * 4, 128) for row in rows if row.promoted)
+        if slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
+        else 0
+    )
+    return raw + promoted
 
 
 def tcgen05_two_cta_edge_k_tail_seed_overrides() -> dict[str, object]:
