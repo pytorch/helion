@@ -1146,6 +1146,25 @@ def acc_put(tm, value, _semantic: Any = None):
 
 @gluon.jit
 def acc_get(tm):
+    if (
+        tm.dtype == gl.float32
+        and tm.shape[0] == 128
+        and tm.shape[1] == 128
+        and gl.num_warps() == 4
+    ):
+        # A single tcgen05.ld.x128 needs 128 simultaneous destination
+        # registers. Two independent accumulator reads can then fail PTXAS
+        # allocation. PTXAS can allocate the two x64 reads separately.
+        # An eight-warp partition already uses x64 with the direct load.
+        left = tm.slice(0, 64)
+        right = tm.slice(64, 64)
+        halves = gl.join(
+            left.load(left.get_reg_layout()), right.load(right.get_reg_layout())
+        )
+        # join interleaves the halves on its new last axis. Place that
+        # axis before the columns to restore their original order.
+        row = gl.reshape(gl.permute(halves, (0, 2, 1)), (128, 128))
+        return gl.convert_layout(row, tm.get_reg_layout())
     return tm.load(tm.get_reg_layout())
 
 
