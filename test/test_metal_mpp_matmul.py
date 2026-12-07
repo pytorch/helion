@@ -11551,6 +11551,51 @@ def nibble_int8_fold(
 
 
 @helion.kernel(**S)
+def nibble_int8_steps_fold(
+    xq: torch.Tensor, wks: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """nibble_int8_fold over K-step-major bytes wks [K / 64, N, 32], each
+    64-code K step's rows contiguous: one K tile a step."""
+    m, k = xq.size()
+    n = wks.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wks[tk.begin // 64, tn, (tk.index - tk.begin) // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=torch.int32
+            )
+            acc = acc + d.to(torch.float32) * s[tk.begin // 64, tn][None, :]
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_half_steps_acc(x: torch.Tensor, wks: torch.Tensor) -> torch.Tensor:
+    """nibble_half_acc over K-step-major bytes wks [K / 64, N, 32]."""
+    m, k = x.size()
+    n = wks.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wks[tk.begin // 64, tn, (tk.index - tk.begin) // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+def _k_steps(wpt: torch.Tensor, step: int) -> torch.Tensor:
+    """``wpt`` [N, K / 2]'s bytes K-step-major: [K / step, N, step / 2], each
+    step's rows contiguous."""
+    n, half = wpt.size()
+    return wpt.reshape(n, half // (step // 2), step // 2).permute(1, 0, 2).contiguous()
+
+
+@helion.kernel(**S)
 def nibble_half_acc(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
     """half x unsigned 4-bit codes, accumulated by the op: a uint4b view."""
     m, k = x.size()
@@ -11734,6 +11779,52 @@ class TestMppNibbles(_MppCase):
                 torch.testing.assert_close(
                     out.cpu().double(), ref, atol=1e-6 * ref.abs().max().item(), rtol=0
                 )
+
+    @_mpp_4bit_formats
+    @_float_bits_fold
+    def test_k_step_major_codes(self) -> None:
+        """Bytes K-step-major ([K / 64, N, 32], each 64-code step's rows
+        contiguous) give the 4-bit view of one step per K tile: bit for bit
+        the row-major view's results on the same codes, int8 x int4b folded
+        into a float carry and half x uint4b accumulated by the op, each
+        against float64 exact math."""
+        torch.manual_seed(0)
+        for (m, k, n), block in (
+            ((64, 256, 128), [32, 128]),
+            ((50, 192, 200), [16, 64]),
+        ):
+            with self.subTest(shape=(m, k, n), block=block):
+                xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+                x = torch.randn(m, k, device=DEVICE).half()
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                s = torch.rand(k // 64, n, device=DEVICE) + 0.5
+                wks = _k_steps(wpt, 64)
+                config = helion.Config(block_sizes=block, num_warps=4)
+                out, _, msl = _run(nibble_int8_steps_fold, (xq, wks, s), config)
+                self._viewed(msl, "int4b_format")
+                row_major, _, _ = _run(nibble_int8_fold, (xq, wpt, s), config)
+                torch.testing.assert_close(out, row_major, atol=0, rtol=0)
+                q = _nibble_codes(wpt, signed=True)
+                ref = torch.zeros(m, n, dtype=torch.float64)
+                for g in range(k // 64):
+                    part = (
+                        _d(xq)[:, g * 64 : (g + 1) * 64] @ q[:, g * 64 : (g + 1) * 64].T
+                    )
+                    ref += part * _d(s)[g][None, :]
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-6 * ref.abs().max().item(), rtol=0
+                )
+                out, _, msl = _run(nibble_half_steps_acc, (x, wks), config)
+                self._viewed(msl, "uint4b_format")
+                row_major, _, _ = _run(
+                    nibble_half_acc,
+                    (x, wpt),
+                    helion.Config(block_sizes=[*block, 64], num_warps=4),
+                )
+                torch.testing.assert_close(out, row_major, atol=0, rtol=0)
+                _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
 
     @_mpp_4bit_formats
     def test_half_by_unsigned_codes(self) -> None:

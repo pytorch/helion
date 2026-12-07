@@ -96,6 +96,7 @@ from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.memory_ops import load
 from ...language.memory_ops import store
+from ...language.tile_ops import tile_begin
 from ...language.tile_ops import tile_index
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
@@ -424,7 +425,8 @@ class Dim:
     #: A widened ``hl.arange`` (``factored_dims.widened_iota``): the dim has
     #: length ``factor * block`` from ``factor * tile_begin(block)``.
     factor: int = 1
-    #: A ``:`` slice: origin 0, extent the size.
+    #: Origin 0, extent the size: a ``:`` slice, or a 4-bit view's whole K
+    #: step (:func:`_nibble_view`).
     full: bool = False
 
 
@@ -446,7 +448,8 @@ class View:
     #: or ``uint4b_format`` (unsigned) element type, read from the bytes of
     #: ``tensor``, two elements to a byte along its unit-stride dim, the low
     #: nibble first.  ``positions`` name the byte tensor's dims; ``strides``
-    #: count elements (a byte stride of ``s`` across the bytes is ``2 s``).
+    #: count elements (a byte stride of ``s`` across the bytes is ``2 s``),
+    #: as the outer dims' strides do at codegen (``view_args``).
     nibbles: str | None = None
 
 
@@ -1374,7 +1377,13 @@ def _nibble_view(
     ``((c ^ 8) - 8)`` (``int4b_format``), where ``byte`` loads element ``k
     // 2`` of a uint8 or int8 tensor dim of unit stride, ``w[n, k.index //
     2]`` (optionally through an integer ``.to``), with no mask, ``k`` the K
-    tile's index, and the shift broadcast along K.  MPP pairs an int8 left
+    tile's index, and the shift broadcast along K.  A 3-D tensor holds the
+    bytes one K step at a time, ``w[s, n, b]`` for step ``s`` (a K-step-major
+    layout, each step's rows contiguous): its leading dim takes a uniform
+    index, ``w[s, n, (k.index - k.begin) // 2]``, and each K tile is one
+    whole step (a fixed ``block_size`` of the step's codes, over a loop of
+    whole steps), its codes read from the step's start; the step index
+    moves the view's base (an outer dim).  MPP pairs an int8 left
     operand with signed codes only and a 16-bit float with either; it reads
     the bytes itself, two codes to a byte with the even k in the low nibble,
     as the expression unpacks them, so the codes need no unpacking or
@@ -1450,12 +1459,17 @@ def _nibble_view(
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.dtype not in (torch.uint8, torch.int8)
-        or tensor.ndim != 2
-        or len(index) != 2
+        or tensor.ndim not in (2, 3)
+        or len(index) != tensor.ndim
         or not _parity_shift(_node(shifted.args[1]), k_block, k_axis, graphs)
     ):
         return None
-    k_pos, n_pos = k_axis, 1 - k_axis
+    # A 3-D tensor's leading dim is the K step, the same for every thread.
+    steps = tensor.ndim == 3
+    if steps and not _scalar_index(index[0], graphs):
+        return None
+    lead = int(steps)
+    k_pos, n_pos = lead + k_axis, lead + 1 - k_axis
     half = index[k_pos]
     if not isinstance(half, Node):
         return None
@@ -1464,11 +1478,15 @@ def _nibble_view(
         half.target is torch.ops.aten.div.Tensor_mode
         and half.kwargs.get("rounding_mode") == "floor"
         and half.args[1] == 2
-        and _is_tile_index(half.args[0], k_block, graphs)
+        and (
+            _local_tile_index(half.args[0], k_block, graphs)
+            if steps
+            else _is_tile_index(half.args[0], k_block, graphs)
+        )
     ):
         return None
     try:
-        n_dim = _view_dim(index[n_pos], byte.meta["val"].size(n_pos), graphs)
+        n_dim = _view_dim(index[n_pos], byte.meta["val"].size(n_pos - lead), graphs)
     except _NotAView:
         return None
     if n_dim.block_id != n_block or n_dim.factor != 1:
@@ -1497,13 +1515,47 @@ def _nibble_view(
         or not _even_begin(byte, k_block, graphs)
     ):
         return None
+    k_dim, outer = Dim(k_block), ()
+    if steps:
+        # The tile's local codes are [0, tile) of its step, which the view
+        # reads whole: so the tile is the step, a fixed ``block_size``, and
+        # every tile of the loop is whole.
+        tile = _static_tile(k_block)
+        extent = static_extent(env.block_sizes[k_block].size)
+        if tile is None or tile != 2 * k_size or extent is None or extent % tile:
+            return None
+        step = index[0]
+        assert isinstance(step, (Node, int))
+        k_dim, outer = Dim(k_block, full=True), ((0, step),)
     return View(
         tensor,
-        (Dim(k_block), n_dim),
+        (k_dim, n_dim),
         (k_pos, n_pos),
         (1, 2 * n_stride),
-        (),
+        outer,
         nibbles=fmt,
+    )
+
+
+def _local_tile_index(node: object, block: int, graphs: Graphs) -> bool:
+    """Whether ``node`` is a tile's index from its own start, ``tile.index -
+    tile.begin``, of the tile over ``block``."""
+    if not isinstance(node, Node):
+        return False
+    node = graphs.origin(node)
+    if (
+        node.target is not torch.ops.aten.sub.Tensor
+        or node.kwargs.get("alpha", 1) != 1
+        or not _is_tile_index(node.args[0], block, graphs)
+    ):
+        return False
+    begin = node.args[1]
+    if not isinstance(begin, Node):
+        return False
+    begin = graphs.origin(begin)
+    return (
+        begin.target is tile_begin
+        and block_id_of(_node(begin.args[0]).meta["val"]) == block
     )
 
 
@@ -5240,8 +5292,15 @@ def view_args(
         return size, str(size) if size is not None else fn.literal_expr(t.size(i))
 
     def stride_text(i: int) -> str:
-        # Read at run time unless the kernel fixes it.
-        return fn.tensor_stride(t, i).name
+        # Read at run time unless the kernel fixes it.  A 4-bit view counts
+        # its offsets in elements, two to a byte (``View.nibbles``): a fixed
+        # stride doubles here, as an MSL product of two ``int`` literals
+        # could overflow, and a run-time one, bound as ``long``, at run time.
+        stride = fn.tensor_stride(t, i).name
+        if view.nibbles is None:
+            return stride
+        known = CompileEnvironment.current().known_stride(t, i)
+        return repr(2 * known) if known is not None else f"2 * {stride}"
 
     parts = [fn.tensor_arg(t).name]
     anchors: list[tuple[int, str | None]] = []
