@@ -37,6 +37,7 @@ import ast
 import keyword
 import re
 from typing import Callable
+from typing import TypeGuard
 
 from ... import exc
 
@@ -99,6 +100,19 @@ MATH_CALLS = frozenset(
 #: A statement ``helion_device_barrier()`` emits a threadgroup barrier over
 #: device memory (``multi_root.write_updates_once``).
 DEVICE_BARRIER = "helion_device_barrier"
+
+#: A masked device float32 RMW; its last two arguments are writer axes and lanes.
+ATOMIC_ADD = "_metal_atomic_add"
+
+
+def is_atomic_add(node: ast.AST) -> TypeGuard[ast.Call]:
+    """Whether ``node`` is an ``ATOMIC_ADD(ptr, value, mask, axes, lanes)``."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == ATOMIC_ADD
+    )
+
 
 _TOKEN = re.compile(
     r"""

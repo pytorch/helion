@@ -84,6 +84,7 @@ from .mpp_registers import register_split_runs
 from .msl_expr import DEVICE_BARRIER
 from .msl_expr import GLOBAL_SCOPE
 from .msl_expr import TEMPLATE_CALLS
+from .msl_expr import is_atomic_add
 from .msl_phases import PHASE_NAMESPACE
 from .msl_reduction import REDUCTION_NAMESPACE
 from .operand_elements import SIMDGROUP
@@ -574,6 +575,20 @@ def _emit_stmts(
             if tl_store(call) is not None:
                 assert isinstance(call, ast.Call)
                 _emit_tl_store(call, parts, indent, subs, state.split)
+            elif is_atomic_add(call):
+                ptr, value, mask, _axes, _lanes = call.args
+                access = _ptr_access_expr(ptr, subs=subs)
+                val = _ast_expr_to_msl(value, subs=subs)
+                add = (
+                    "::metal::atomic_fetch_add_explicit("
+                    f"(device ::metal::atomic<float>*)&{access}, "
+                    f"static_cast<float>({val}), ::metal::memory_order_relaxed);"
+                )
+                if isinstance(mask, ast.Constant) and mask.value is None:
+                    parts.append(f"{pad}{add}")
+                else:
+                    pred = _ast_expr_to_msl(mask, subs=subs)
+                    parts.append(f"{pad}if ({pred}) {{ {add} }}")
             elif _is_call_to(call, LANE_PUT):
                 assert isinstance(call, ast.Call)
                 array, lane, value = (_ast_expr_to_msl(a, subs=subs) for a in call.args)

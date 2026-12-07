@@ -81,6 +81,7 @@ from .lane_fold import LANE_FOLD
 from .lane_fold import LANE_PUT
 from .lane_fold import LaneArrayBudget
 from .lane_fold import subscript_read
+from .msl_expr import is_atomic_add
 from .msl_reduction import SUPPORTED_REDUCTIONS
 from .reduction import reduction_combine_expr
 
@@ -471,7 +472,9 @@ def _tl_call(node: ast.AST, name: str) -> ast.Call | None:
 
 
 def _is_store(stmt: ast.AST) -> bool:
-    return isinstance(stmt, ast.Expr) and _tl_call(stmt.value, "store") is not None
+    return isinstance(stmt, ast.Expr) and (
+        _tl_call(stmt.value, "store") is not None or is_atomic_add(stmt.value)
+    )
 
 
 def _is_name_assign(stmt: ast.AST) -> bool:
