@@ -6,6 +6,7 @@ from collections import Counter
 import contextlib
 import dataclasses
 import functools
+import inspect
 import itertools
 import types
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from ..language._decorators import is_api_func
 from ..runtime.kernel import Kernel
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
+from .ast_extension import checked_call_keyword
 from .ast_extension import create
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
@@ -941,16 +943,19 @@ class TypePropagation(ast.NodeVisitor):
                 "in host code: pass its arguments directly in the call instead."
             )
 
-        if (
-            isinstance(func, CallableType)
-            and self.origin().is_device()
-            and (replacement := get_device_func_replacement(func.value))
-        ):
-            func = CallableType(func.origin, replacement)
-
         unhandled = []
         args = []
-        kwargs = {}
+        kwargs: dict[int | str, TypeInfo] = {}
+        exact_keywords: set[str] = set()
+        signature = None
+        if (
+            self.device_loop_depth
+            and isinstance(func, CallableType)
+            and any(k.arg is None for k in node.keywords)
+        ):
+            target = get_device_func_replacement(func.value) or func.value
+            if is_api_func(target):
+                signature = target._signature
         approximate_expansion = False
         for arg in node.args:
             if isinstance(arg, ast.Starred):
@@ -962,21 +967,98 @@ class TypePropagation(ast.NodeVisitor):
                     unhandled.append(arg_type)
             else:
                 args.append(self.visit(arg))
+        declared_keywords = None
+        occupied: set[str] = set()
+        if signature is not None:
+            params = signature.parameters.values()
+            positional = [
+                p
+                for p in params
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            occupied = {
+                p.name
+                for p in positional[: len(args)]
+                if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            }
+            if all(p.kind != inspect.Parameter.VAR_KEYWORD for p in params):
+                declared_keywords = {
+                    p.name
+                    for p in params
+                    if p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                }
         for kwarg in node.keywords:
             if kwarg.arg is None:
                 kwarg_type = self.visit(kwarg.value)
                 if isinstance(kwarg_type, DictType):
                     approximate_expansion |= kwarg_type.contains_approximate_contents()
-                    kwargs.update(kwarg_type.element_types)
+                    # A symbolic index in a static loop can select a different
+                    # dict on every iteration, even when its representative
+                    # DictType is marked exact. Only a literal here establishes
+                    # its keys. The device walk checks evaluated mappings.
+                    literal_keys = set()
+                    if self.device_loop_depth and isinstance(kwarg.value, ast.Dict):
+                        literal_keys = {
+                            key.value
+                            for key in kwarg.value.keys
+                            if isinstance(key, ast.Constant)
+                        }
+                        exact_keywords.update(
+                            checked_call_keyword(name, exact_keywords)
+                            for name in literal_keys
+                        )
+                    if self.device_loop_depth:
+                        # Other mappings may be represented by a different
+                        # static iteration. Python cannot pass a non-string
+                        # name during typing; the walk checks the actual keys.
+                        kwargs.update(
+                            (k, v)
+                            for k, v in kwarg_type.element_types.items()
+                            if isinstance(k, str)
+                            and (
+                                k in literal_keys
+                                or (
+                                    k not in exact_keywords
+                                    and k not in occupied
+                                    and (
+                                        declared_keywords is None
+                                        or k in declared_keywords
+                                    )
+                                )
+                            )
+                        )
+                    else:
+                        kwargs.update(kwarg_type.element_types)
                 else:
                     unhandled.append(kwarg_type)
             else:
                 kwargs[kwarg.arg] = self.visit(kwarg.value)
+                if self.device_loop_depth:
+                    exact_keywords.add(checked_call_keyword(kwarg.arg, exact_keywords))
         if unhandled:
             raise exc.TypeInferenceError(
                 "Failed to unpack */** args to function, got: "
                 + ", ".join(map(str, unhandled))
             )
+        if (
+            isinstance(func, CallableType)
+            and self.origin().is_device()
+            and (replacement := get_device_func_replacement(func.value))
+        ):
+            if func.value is print and "prefix" in kwargs:
+                raise exc.TypeInferenceError(
+                    "'prefix' is an invalid keyword argument for print()"
+                )
+            func = CallableType(func.origin, replacement)
+
         if isinstance(func, NestedFunctionType):
             result = self._call_nested_function(func, args, kwargs)  # pyrefly: ignore [bad-argument-type]
         else:

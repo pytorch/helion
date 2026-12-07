@@ -885,6 +885,8 @@ class Tcgen05GroupedWorklistAnalysis:
     # (``_grouped_worklist_has_fresh_sink``) and the refusal of an M,N
     # worklist over weights stored along N.
     index_reach_proven: bool = True
+    # Only reopening a masked offset row tile may use this extra scalar key.
+    scalar_offset_pair: bool = False
     retire_idle_supported: bool = False
     # True when the worklist's root loop holds nothing but the contraction
     # and its store (``_shared_rhs_region_is_exclusive``) and its output is
@@ -7124,7 +7126,9 @@ def launch_index_reach(env: CompileEnvironment) -> int | None:
     return _index_reach_limit(env)
 
 
-def _index_reach_proven(env: CompileEnvironment) -> bool:
+def _index_reach_proven(
+    env: CompileEnvironment, *, scalar_worklist: bool = False
+) -> bool:
     """Whether every tensor of the kernel (``_reach_tensors``) is proven to
     lie within the reach of the row indices (``_index_reach_limit``) in every
     call that the bind's code serves. A bind has one of three answers:
@@ -7180,12 +7184,23 @@ def _index_reach_proven(env: CompileEnvironment) -> bool:
     among tensors of several layouts are symbols too."""
     from .host_values import has_static_worklist_call_guard
 
+    # A scalar-dependent search may check the same reach for the offered
+    # row pair. That fact never turns the general bind into a held bind.
     limit = _index_reach_limit(env)
     return limit is None or (
         env.settings.static_shapes
         and HostFunction.has_current()
-        and cute_env_state(env).unheld_host_value is None
-        and (env.per_call_facts_enforced or has_static_worklist_call_guard(env))
+        and (
+            (
+                cute_env_state(env).unheld_host_value is None
+                and (env.per_call_facts_enforced or has_static_worklist_call_guard(env))
+            )
+            or (
+                scalar_worklist
+                and cute_env_state(env).scalar_worklist_eligible
+                and env.per_call_facts_enforced
+            )
+        )
         and all(
             (span := _proven_span(env, tensor)) is not None and span <= limit
             for tensor in _reach_tensors(env)
@@ -8476,6 +8491,16 @@ def analyze_tcgen05_grouped_worklist(
                         is not None
                     ),
                     index_reach_proven=_held_bind_proven(env),
+                    scalar_offset_pair=(
+                        owns_every_write
+                        and not row_placement
+                        and not program
+                        and proof.rhs.rhs_row_view is None
+                        and proof.packed_split is not None
+                        and proof.packed_split.layout_kind == "offsets"
+                        and cute_env_state(env).scalar_worklist_eligible
+                        and _index_reach_proven(env, scalar_worklist=True)
+                    ),
                 )
     return None
 
@@ -13080,7 +13105,7 @@ def _placed_rows_on_one_device(
 
     A kernel's key holds the type and the capability of one device of a
     call and no tensor's device index, so the answer is made a fact of the
-    key (``PlacedRowsOneDevice``): a call with a destination on another
+    key (``placed_rows_one_device``): a call with a destination on another
     device then has a bind of its own.  The fact reads the call's
     arguments, so the five tensors are arguments of the kernel: a table or
     a destination that the kernel's host code allocates is on a device the
@@ -13094,7 +13119,7 @@ def _placed_rows_on_one_device(
     (``standalone._input_specializations``,
     ``_standalone_validate_one_device``), whatever config is exported."""
     from .grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
-    from .grouped_row_placement import PlacedRowsOneDevice
+    from .grouped_row_placement import placed_rows_one_device
 
     tensors = (packed, placement.routes, placement.owners, *placement.destinations)
     sources = [env.tensor_input_source(tensor) for tensor in tensors]
@@ -13105,10 +13130,11 @@ def _placed_rows_on_one_device(
         RuntimeInputSpecialization(
             sources=tuple(source for source in sources if source is not None),
             classifier_identity=PLACED_ROWS_ONE_DEVICE_KEY,
-            classifier=PlacedRowsOneDevice(),
+            classifier=placed_rows_one_device,
+            export_metadata_properties=frozenset(("device",)),
         ),
     )
-    return all(tensor.device == packed.device for tensor in tensors[1:])
+    return placed_rows_one_device(tensors)
 
 
 def _placed_destinations_lie_apart(
@@ -18807,7 +18833,9 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
       (``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``);
     - a row tile above 128 rows on a buffer whose tile the heuristic
       reopened to the CTA pair
-      (``CuteTcgen05Config.grouped_offset_m_pair_reopened``);
+      (``CuteTcgen05Config.grouped_offset_m_pair_reopened``). On a scalar-
+      keyed bind this applies only to the checked search config
+      (``tcgen05_grouped_specialized_int``);
     - an M,N worklist of a bind that is seeded with M,N worklists beyond
       the fresh-output proof (``CuteTcgen05Config.grouped_d_shift_supported``):
       a held bind with static shapes whose worklist owns every effect of
@@ -18849,7 +18877,17 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
     ):
         return True
     state = CompileEnvironment.current().config_spec.tcgen05
-    if state.grouped_offset_m_pair_reopened and plan.bm > 128:
+    from ..device_function import DeviceFunction
+
+    if (
+        state.grouped_offset_m_pair_reopened
+        and plan.bm > 128
+        and (
+            not state.grouped_scalar_offset_pair_reopened
+            or DeviceFunction.current().config.get(knobs.GROUPED_SPECIALIZED_INT)
+            is True
+        )
+    ):
         return True
     if plan.rhs_operand.rhs_row_view is not None:
         return True
@@ -18858,8 +18896,6 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
         and not plan.tcgen05_mma_b_k_major
     ):
         return True
-    from ..device_function import DeviceFunction
-
     if DeviceFunction.current().config.get(GROUPED_MIXED_ROWS_KEY) is True:
         return True
     if plan.requested_schedule is Tcgen05Orientation.NM:

@@ -611,7 +611,10 @@ these labelled lines.
   another integer type than the one their bind had. Two launches reach it:
   the function that a bind compiled, called with other tensors than the
   bind's (`BoundKernel.compile_config` returns it), and host code that
-  retypes the layout at the launch alone. A call of the kernel or of a
+  retypes the layout at the launch alone. A masked 256-row offset pair
+  offered with `tcgen05_grouped_specialized_int=True` also checks the type of every
+  tensor before the raw compiled function runs any host code.
+  A call of the kernel or of a
   bound kernel binds for the tensors of the call and does not reach it: a
   bind for a layout of another type than int32 gets neither row union, and
   the generic lowering reads each entry in its type. Three kinds of
@@ -638,7 +641,9 @@ these labelled lines.
   bound layouts instead, as the kind above), an N,M ring past seven
   stages, a row tile
   above 128 rows on a buffer whose row tile the worklist heuristic
-  reopened, and an M,N worklist of a held bind with static shapes whose
+  reopened (on a scalar-keyed bind only a checked search config names
+  the type; explicit unmarked configs preserve the original route), and an
+  M,N worklist of a held bind with static shapes whose
   worklist owns its root loop and has no fresh-output proof, an M,N
   worklist over weights stored along N and a worklist whose panels hold
   mixed rows (`tcgen05_grouped_mixed_rows`), each with that proof too
@@ -5169,7 +5174,12 @@ these labelled lines.
 - Area: the CuTe launcher, for a launch through the host function of a
   bind (what `BoundKernel.compile_config` returns) on a tensor of another
   element type than the bind's. A call of the kernel binds the other type
-  anew and does not reach it. The launcher compares a tensor with the
+  anew and does not reach it. A masked 256-row offset pair opened by a
+  separately keyed plain integer checks every tensor argument at entry to
+  the raw compiled host function when its config carries
+  `tcgen05_grouped_specialized_int=True`. Explicit unmarked configs keep
+  their earlier launch treatment.
+  The launcher compares a tensor with the
   type its kernel was compiled for where the kernel names the tensor and
   the type (`launcher._validate_compiled_dtypes`): in the operand, output
   and auxiliary plans of the tcgen05 matmul family, in seven attention
@@ -5858,42 +5868,6 @@ these labelled lines.
   under load.
 - Pinned by: none; the test above fails when a trace comes back short.
 
-## cute-placed-rows-fact-refused-by-structural-export
-
-- Area: the structural AOT exporter
-  (`export_runtime_guards`, `helion/autotuner/aot_structural_export.py`)
-  over a CuTe bind whose worklist stores placed rows
-  (`helion/_compiler/cute/grouped_row_placement.py`).
-- What is wrong: a placed bind's key holds whether its packed rows, its
-  tables and its destinations are on one device (`PlacedRowsOneDevice`,
-  registered by `cute_mma._placed_rows_on_one_device`). The exporter
-  relocates a key fact that declares the tensor properties it reads and
-  whose classifier is an importable function; this fact declares none
-  and its classifier is an instance, so the exporter raises
-  `StructuralPolicyError` ("Standalone AOT cannot relocate
-  tensor-content specialization classifiers; retain runtime AOT for
-  this kernel") for the bind, under every config, its generic ones too.
-  Without the placement the same kernel has the generic lowering, two
-  key facts, and an export. What was measured, on a CPU under the GB300
-  model: `export_runtime_guards` raises for the placed bind of the
-  stored order (`_kernel()` of `test/test_cute_grouped_row_placement.py`
-  under `"idiom"`) and for the placed bind of a view of the weights'
-  rows (`_placed_view` of `test/test_cute_operand_row_view.py`), and
-  returns two guards for the view's kernel where the view is not
-  recognized. The export without Helion
-  (`helion/_compiler/cute/standalone.py`) writes the fact as a check
-  and is not refused.
-- Since: the commit that stores a grouped worklist's rows at
-  owner-checked destinations, for the stored order; the commit that
-  reads a worklist's weights through a view of their rows, for a view.
-- Why deferred: by the user's decision on this change's last review
-  round. The exporter's contract names three tensor properties
-  (`data_ptr`, `storage_span`, `int_value`), and a tensor's device is
-  none of them: a fix adds the property and its export, or keys the
-  device agreement by other means.
-- Pinned by: `test/test_cute_operand_row_view.py`,
-  `test_a_placed_view_is_refused_by_the_structural_exporter`.
-
 ## pallas-nested-dma-scratch-binds-outer
 
 - Area: Pallas backend (`helion/_compiler/pallas/codegen.py`,
@@ -5969,3 +5943,25 @@ these labelled lines.
   `g - s1 / n` as `(g - p) - sum(g - p) / n`, which is 0 here in any
   rounding.
 - Pinned by: none.
+
+## unrolled-sequence-index-types-a-library-call-with-an-unselected-mapping
+
+- Area: shared type inference on all backends for a device library call
+  with a keyword mapping selected by an index from `hl.static_range`.
+- What is wrong: `options = ({"unused_keyword": 1}, {}, {})` followed by
+  `torch.sum(x[t], **options[i])` in `for i in hl.static_range(1, 3)`
+  receives an empty mapping on both iterations. The type pass instead
+  models `options[i]` using the first mapping and raises
+  `TorchOpTracingError` for an unexpected keyword before the device walk.
+  On a CPU, binding the reproducer under Triton and CuTe reports that error.
+- Since: reproduced on main at `64b6f8405` before checked keyword expansion.
+- Why deferred: registered language APIs have a signature that can
+  exclude impossible names from a representative call. Arbitrary library
+  calls can dispatch on their argument types and keyword values. Dropping
+  representative keywords from those calls can infer a different output
+  shape (for example a reduction's `dim` or `keepdim`). Correcting this
+  requires typing the selected iterations or modelling their alternative
+  configurations instead of executing a single representative call. This
+  would change compile-time specialization and shapes of working kernels.
+- Pinned by: `test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop`
+  in `test/test_cartesian_grid_codegen.py` (expected failure).

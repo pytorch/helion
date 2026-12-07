@@ -70,7 +70,7 @@ A destination or a table on another device than the packed rows is not
 placed (the launch takes none): the supported form of peer memory is a
 tensor of the launch's device that maps it.  Whether the packed rows, the
 tables and the destinations of a call are on one device is a fact of the
-kernel's key (``PlacedRowsOneDevice``), so a call of either kind has a
+kernel's key (``placed_rows_one_device``), so a call of either kind has a
 bind of its own; the fact reads the call's arguments, and a bind with a
 table or a destination that the kernel's host code allocates is not
 placed.
@@ -121,8 +121,7 @@ PLACED_DTYPES = (torch.bfloat16, torch.float16)
 PLACED_ROWS_ONE_DEVICE_KEY = "cute_placed_rows_one_device_v1"
 
 
-@dataclass(frozen=True)
-class PlacedRowsOneDevice:
+def placed_rows_one_device(values: Sequence[object]) -> bool:
     """Whether a call's packed rows, tables and destinations are on one
     device, the first of the values being the packed rows.
 
@@ -134,9 +133,8 @@ class PlacedRowsOneDevice:
     own: the placed worklist on one device, the generic lowering
     otherwise."""
 
-    def __call__(self, values: Sequence[object]) -> bool:
-        devices = {value.device for value in values if isinstance(value, torch.Tensor)}
-        return len(devices) <= 1
+    devices = {value.device for value in values if isinstance(value, torch.Tensor)}
+    return len(devices) <= 1
 
 
 @dataclass(frozen=True)
