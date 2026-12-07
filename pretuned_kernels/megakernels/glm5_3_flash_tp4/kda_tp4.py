@@ -146,6 +146,7 @@ def _win3(iconv, row, okt, col, x0, x1, x2, cmask):
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glmf_kda_tp4(
+    # T: the rows (several requests: ``_common.window_rows``); L: lanes(T)
     x4,  # [T, 4, 1024] bf16: the layer's mHC pre output (4 K splits)
     w_qkv,  # [48, 128, 4, 1024] bf16: fused_qkvbfg_a_proj rows q k v (head tiles of 128)
     x8,  # [T, 8, 512] bf16: the same hidden states (8 K splits)
@@ -160,21 +161,21 @@ def glmf_kda_tp4(
     dt_bias,  # [2048] fp32
     conv_state,  # [P, 3, 6144] bf16 (read only)
     rec_state,  # [P, 16, 128, 128] fp32 (read only)
-    state_idx,  # [1] int32: the request's mamba slot (-1: padding)
+    state_idx,  # [B] int32: each request's mamba slot (-1: padding)
     issm,  # [R, T, 16, 128, 128] fp32: per-token recurrent states (written)
     iconv,  # [R, T, 3, 6144] bf16: per-token conv windows (written)
-    iconv_idx,  # [1] int32: the request's intermediate row
+    iconv_idx,  # [B] int32: each request's intermediate row
     norm_w,  # [128] fp32: the gated norm's weight
     w_out,  # [4096, 2, 1024] bf16: o_proj (2 K splits)
     # scratch (fp32 but ob)
-    pq,  # [3, 4, 8, 16, 128] q/k/v projection's split-K partials (q/k/v, split, lane, head, row)
-    pfa,  # [8, 8, 128] f_a projection's split-K partials
-    pga,  # [8, 8, 128] g_a projection's split-K partials
-    pbeta,  # [8, 8, 16] beta projection's split-K partials
+    pq,  # [3, 4, L, 16, 128] q/k/v projection's split-K partials (q/k/v, split, lane, head, row)
+    pfa,  # [8, L, 128] f_a projection's split-K partials
+    pga,  # [8, L, 128] g_a projection's split-K partials
+    pbeta,  # [8, L, 16] beta projection's split-K partials
     stg,  # [128, 3, 8, 128] per recurrence task q, k (normalized), v
     sdec,  # [128, 8, 128] per recurrence task decay
     sbeta,  # [128, 8] per recurrence task beta
-    opre,  # [8, 2048] recurrence output before the gated norm
+    opre,  # [L, 2048] recurrence output before the gated norm
     ob,  # [T, 2, 1024] bf16: the gated norm's output (o_proj's 2 K splits)
     symmetric_partial,  # [2, T, 4096] bf16 symmetric memory: this rank's o_proj K-split partials
     # the mHC boundary after the attention (``_mhc``): its residual streams and
