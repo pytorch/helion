@@ -991,9 +991,8 @@ class TritonBackend(Backend):
                     )
                     if box.lane_bits is not None
                 )
-                out.append(
-                    f"_persistent_state_rank_digest={graph.rank_digest(lamport)!r}"
-                )
+                digest = graph.rank_digest(lamport, device_fn.peer_counter_facts)
+                out.append(f"_persistent_state_rank_digest={digest!r}")
                 # And that their tagged pushes cover each tensor once (T7).
                 if peer is not None and peer.mirrors:
                     shares = tuple(peer.mirrors[i].share for i in sorted(peer.mirrors))

@@ -595,6 +595,9 @@ class DeviceFunction:
         # awaiting their first use, the inband accesses emitted so far, and the
         # done-word asm of each root with inband scatter stores.
         self.peer_state: PeerState | None = None
+        # The peer edges, done roots and keyed peer counters' relations of the
+        # schedule (TileDependencyGraph.rank_digest).
+        self.peer_counter_facts: tuple[object, ...] = ()
         self.inband_polls: list[InbandPoll] = []
         self.inband_access_ids: set[int] = set()
         self.inband_scatter_done: dict[int, str] = {}
