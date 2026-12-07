@@ -50,9 +50,15 @@ TEMPLATE_CALLS = frozenset(
     {"static_cast", "reinterpret_cast", "const_cast", "bit_cast", "as_type"}
 )
 
-#: The calls ``parse_msl_expression`` builds that compute a register from
-#: registers: the casts and ``decltype``.  (``MetalBackend.pure_device_calls``)
-PURE_CALLS = TEMPLATE_CALLS | {"decltype"}
+#: The preamble's uniform Philox draw, ``helion_philox_uniform(seed, counter)``
+#: (``random_ops``): register arithmetic standing in for the casts and
+#: integer ops of the generic lowering.
+PHILOX_UNIFORM = "helion_philox_uniform"
+
+#: The calls that compute a register from registers: the casts and
+#: ``decltype`` that ``parse_msl_expression`` builds, and the uniform draw.
+#: (``MetalBackend.pure_device_calls``)
+PURE_CALLS = TEMPLATE_CALLS | {"decltype", PHILOX_UNIFORM}
 
 #: The elementwise math the Metal standard library and torch's c10 Metal
 #: headers define for Inductor's and Helion's op overrides: each computes a

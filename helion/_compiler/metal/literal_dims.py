@@ -64,6 +64,7 @@ from ..rebound_dims import operand_positions
 from ..rebound_dims import rebound_consumer_dims
 from ..rebound_dims import rebound_operands
 from ..variable_origin import BlockSizeOrigin
+from .random_ops import _philox_uniform
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -160,6 +161,11 @@ class _MetalLiteralDims(LiteralDimAnalysis):
             value = self.value(node)
             return None if value is None else self.default(value, SIZE)
         return super().compute(info, node)
+
+    def pointwise(self, node: Node) -> bool:
+        # The uniform draw is element-wise over its offsets, with a 0-d seed
+        # (``random_ops``), like the pointwise ops it replaces.
+        return node.target is _philox_uniform or super().pointwise(node)
 
     def kind(self, node: Node, dim: int, holder: Holder) -> str:
         if isinstance(holder, int):
