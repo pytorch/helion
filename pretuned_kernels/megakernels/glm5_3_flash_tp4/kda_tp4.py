@@ -18,7 +18,8 @@ Roots, in launch order (one persistent CTA per SM, TMA ring):
      rows) in 4 K splits of 1024 (12 tasks a head, 192 tasks, head-major), each
      split's partial into ``pq`` at the task's head. Every projection takes all
      rows in one task per weight tile: the weights stream once a step.
-  4. recurrence per (request, head, 16 value rows a request) (128 tasks): the
+  4. recurrence per (request, head, 16 value rows a request) (128 tasks; 3
+     requests: 64 rows, 96 tasks): the
      decay (the F_B projection of f_a), the causal conv of q, k (all 128
      channels) and v (the task's rows), the q/k L2 norm and the delta rule over
      the request's T tokens in order; each token's conv window and recurrent
@@ -317,7 +318,9 @@ def glmf_kda_tp4(
     win = tokens - 8 * (reqs - 1)  # window_of
     rl = max(8 * reqs, 32 * (reqs // 3))  # lanes (<= 4 requests): one request 8
     tn = max(16, rl)  # the projections' token tile
-    vt = 16 * reqs  # value rows a recurrence task: 128 tasks at any request count
+    # value rows a recurrence task (a power of two): 16 a request, 128 tasks (3
+    # requests: 64, 96 tasks)
+    vt = 2 * rl
     assert (
         w_qkv.size(0) == 3 * heads
         and w_qkv.size(1) == head
@@ -407,13 +410,13 @@ def glmf_kda_tp4(
             )
         pq[kind, sp, tile_n, tile_h.begin, :] = acc.T
 
-    # 4. per (request, head, value rows: 16 a request): the F_B decay and beta,
-    # the conv (q, k all channels; v this task's rows), q/k L2 norm, then the
-    # delta rule over the window's tokens in order. The operands go through
-    # task-private scratch (the compiler places the CTA barriers between) so the
-    # chain runs in the state's layout: key vectors [1, 128], value columns
-    # [vt, 1]. Several requests: the request is a tile of 8 rows (its lanes), so
-    # a task still waits for its head's projection tasks only.
+    # 4. per (request, head, value rows: 16 a request, a power of two): the F_B
+    # decay and beta, the conv (q, k all channels; v this task's rows), q/k L2
+    # norm, then the delta rule over the window's tokens in order. The operands
+    # go through task-private scratch (the compiler places the CTA barriers
+    # between) so the chain runs in the state's layout: key vectors [1, 128],
+    # value columns [vt, 1]. Several requests: the request is a tile of 8 rows
+    # (its lanes), so a task still waits for its head's projection tasks only.
     for rec in hl.tile(
         [heads, head] if reqs == 1 else [tokens, heads, head],
         block_size=[1, 16] if reqs == 1 else [8, 1, vt],
@@ -733,16 +736,26 @@ def mk_config(bound) -> helion.Config:
     lanes: the shared memory), every other access by pointer; one persistent CTA
     per SM claiming the tasks root by root; every projection's K loop
     warp-specialized (``k_loops``: each projection is a 3-D root, the output
-    projection with a unit split dimension)."""
+    projection with a unit split dimension); several requests' all-reduce in
+    band as Lamport words."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="k_loops")
+    rows = bound.fake_args[0].size(0)
+    several = {}
+    if rows > 8:
+        # several requests: the all-reduce in band as Lamport words (half the
+        # epoch-tagged words' bytes: at 4 requests the tagged push costs 6.5 us)
+        default = bound.config_spec.default_config().config
+        protocols = default.get("cross_loop_inband_protocol", [])
+        several["cross_loop_inband_protocol"] = ["lamport"] * len(protocols)
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=8 if lanes(bound.fake_args[0].size(0)) <= 16 else 6,
+        num_stages=8 if lanes(rows) <= 16 else 6,
         num_warps=8,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
+        **several,
     )
 
 
@@ -753,7 +766,7 @@ def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
     f32 = torch.float32
     S, D, H = _setup.SEGMENT, _setup.KDA_HEAD_DIM, _setup.KDA_HEADS
     rows = lanes(tokens)  # the projections' row lanes (one request: LANES)
-    tasks = H * D // V_TILE  # recurrence tasks (V_TILE value rows a request)
+    tasks = H * D // V_TILE  # recurrence tasks (at most: V_TILE value rows a request)
 
     def z(*shape: int, dtype=f32):
         return torch.zeros(*shape, device=device, dtype=dtype)
