@@ -211,6 +211,40 @@ class TestIndexing(RefEagerTestBase, TestCase):
             _, result = code_and_output(tile_meta_1d, (x1, begin, end), block_sizes=[8])
             torch.testing.assert_close(result, expected[:, 0])
 
+    @skipUnlessBackends(["triton"])
+    @skipIfRefEager("eager has no uint64 arange implementation")
+    @patch("triton.knobs.runtime.debug", True)
+    @patch.dict("os.environ", {"TRITON_DEBUG": "1"})
+    def test_affine_iota_keeps_wider_values_and_unsigned_strides(self) -> None:
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4]))
+        def make(out: torch.Tensor, start: hl.constexpr, step: hl.constexpr):
+            for tile in hl.tile(4):
+                out[tile] = torch.ops.prims.iota.default(
+                    4,
+                    start=start,
+                    step=step,
+                    dtype=out.dtype,
+                    device=out.device,
+                    requires_grad=False,
+                )
+            return out
+
+        for dtype, start, step in (
+            (torch.int64, 2**31 - 1, 1),
+            (torch.int64, 0, 2**30),
+            (torch.uint64, 0, 2**30),
+            (torch.uint64, 6, -2),
+            (torch.uint64, -2, 1),
+            (torch.uint32, 2**31 + 1, 1),
+            (torch.uint32, 6, -2),
+            (torch.uint32, -2, 1),
+        ):
+            out = torch.empty(4, device=DEVICE, dtype=dtype)
+            expected = [start + step * i for i in range(4)]
+            if dtype in (torch.uint32, torch.uint64):
+                expected = [v % (torch.iinfo(dtype).max + 1) for v in expected]
+            self.assertEqual(make(out, start, step).tolist(), expected)
+
     def test_arange(self):
         @helion.kernel
         def arange(length: int, device: torch.device) -> torch.Tensor:
