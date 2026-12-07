@@ -525,8 +525,11 @@ def glmf_mla_out_tp4(
 
     # 4. o_proj per (128 rows, K chunk): BF16 partials (stock's AR dtype) into
     # this rank's symmetric buffer (the boundary's all-reduce sums every rank's
-    # chunks: no publish hop).
-    for o_n, o_c, o_t in hl.tile([hidden, o_chunks, rows], block_size=[128, 1, tn]):
+    # chunks: no publish hop). Past 4 requests 64 rows a task (2 K chunks,
+    # ``o_chunks_for``: 128 tasks, a 64-lane partial pushed in band in smaller tiles).
+    for o_n, o_c, o_t in hl.tile(
+        [hidden, o_chunks, rows], block_size=[128 // (1 + reqs // 5), 1, tn]
+    ):
         o_acc = hl.zeros([o_n, o_t], dtype=torch.float32)
         for o_kk in hl.tile(o_k, block_size=64):
             o_acc = hl.dot(
@@ -591,6 +594,13 @@ def glmf_mla_out_tp4(
 
 RING_LOADS = frozenset(["w_uv", "attn", "w_o", "attn_v_chunks"])
 O_CHUNKS = 4  # o_proj's K chunks (BF16 partials each: the all-reduce sums them)
+
+
+def o_chunks_for(tokens: int) -> int:
+    """o_proj's K chunks at ``tokens`` rows: ``O_CHUNKS``, 2 past 32 lanes (the
+    boundary's in-band all-reduce pushes every chunk's partial to every rank: at 64
+    lanes half the bytes, -21 us a launch at 8 requests)."""
+    return O_CHUNKS if lanes(tokens) <= 32 else 2
 
 
 def _sparse_mla_loops(bound) -> list[int]:
@@ -707,7 +717,11 @@ def kernel_args(
         sc["lse_ws"],
         sc["attn"],
         sc["attn_v"],
-        o_proj.view(o_proj.shape[0], O_CHUNKS, o_proj.shape[1] // O_CHUNKS),
+        o_proj.view(
+            o_proj.shape[0],
+            o_chunks_for(tokens),
+            o_proj.shape[1] // o_chunks_for(tokens),
+        ),
         symmetric_partial,
         r,
         post,
@@ -732,9 +746,9 @@ def kernel_args(
 
 def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
     """The (shape, dtype) of the symmetric buffer the kernel's o_proj writes: BF16
-    partials of its O_CHUNKS K chunks (the boundary's all-reduce sums every rank's
-    chunks)."""
-    return (O_CHUNKS, tokens, _setup.HIDDEN), torch.bfloat16
+    partials of its K chunks (``o_chunks_for``; the boundary's all-reduce sums every
+    rank's chunks)."""
+    return (o_chunks_for(tokens), tokens, _setup.HIDDEN), torch.bfloat16
 
 
 def compile_kernel(args: tuple):
