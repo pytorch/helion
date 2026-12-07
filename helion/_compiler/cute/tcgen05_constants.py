@@ -2973,3 +2973,9 @@ def tcgen05_grouped_worklist_smem_bytes(
 # of the CTA's 64 rows: one FP32 value per row
 # (``tcgen05.row_reduction_epilogue``).
 TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES = 64 * 4
+
+# Shared memory a column-reduction sink (axis=0 over 128 rows on one CTA) hands
+# warp partials through across the 4 epilogue warps: 4 warps x up to 64 columns
+# per epilogue subtile x 4 bytes (``tcgen05.row_reduction_epilogue``). One buffer
+# is allocated per kernel and reused across subtiles and column-reduction sinks.
+TCGEN05_COL_REDUCTION_EXCHANGE_BYTES = 4 * 64 * 4

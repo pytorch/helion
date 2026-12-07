@@ -179,8 +179,8 @@ def row_reduction_exchange_bytes(
     through on the bm=128 CTA pair (``Tcgen05PipelineSmemFacts``)."""
     from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
-    return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(
-        tcgen05_row_reduction_sinks(graphs, matmul)
+    return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * sum(
+        1 for sink in tcgen05_row_reduction_sinks(graphs, matmul) if sink.axis == 1
     )
 
 

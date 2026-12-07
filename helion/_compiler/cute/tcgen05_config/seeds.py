@@ -5749,10 +5749,95 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Single-CTA 128-row deep-AB persistent seeds for column-reduction sinks.
+
+    Column-reduction sinks (``axis == 0``, e.g. ``headmergecs`` / ``col_stats``)
+    reduce 128 rows inside a single CTA, so ``cluster_m == 1, bm == 128`` is
+    required; pairing that with deep AB staging (``bk=64`` up to 8 stages and
+    ``bk=128`` up to 4 stages) keeps the narrow 1-CTA matmul pipe saturated.
+    """
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    dtype = state.matmul_input_dtype
+    if (
+        not state.search_enabled
+        or not state.has_col_reduction_sink
+        or state.kernel_has_atomics
+        or extents is None
+        or fragments is None
+        or dtype not in (torch.float16, torch.bfloat16)
+        or any(value is None or value <= 0 for value in extents)
+        or "persistent_interleaved" not in state.allowed_pid_types
+    ):
+        return []
+    _m, n, k = cast("tuple[int, int, int]", extents)
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    bm = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    if not (bm_fragment.low <= bm <= bm_fragment.high):
+        return []
+    bn_candidates = [
+        w
+        for w in (128, 64)
+        if bn_fragment.low <= w <= bn_fragment.high and (n >= w or w == 64)
+    ]
+    if not bn_candidates:
+        return []
+    bn = next((w for w in bn_candidates if n % w == 0), bn_candidates[0])
+    seeds: list[Config] = []
+    for bk, max_ab in ((64, 8), (128, 4)):
+        if k < bk or k % bk or not (bk_fragment.low <= bk <= bk_fragment.high):
+            continue
+        ab_stages = next(
+            (
+                depth
+                for depth in range(max_ab, 1, -1)
+                if smem.default_layout_smem_fits(
+                    state,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    cluster_m=1,
+                    ab_stages=depth,
+                    c_stages=2,
+                    stage_rows=False,
+                )
+            ),
+            None,
+        )
+        if ab_stages is None:
+            continue
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        if block_sizes is None:
+            continue
+        cand: dict[str, object] = {
+            "block_sizes": block_sizes,
+            "pid_type": "persistent_interleaved",
+            "tcgen05_cta_group": "auto",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": ab_stages,
+            "tcgen05_c_stages": 2,
+            "tcgen05_acc_stages": 2,
+            "l2_groupings": [1],
+            TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_layout_strategy": "default",
+            **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+        }
+        if state.matmul_has_leading_passthrough:
+            cand[TCGEN05_BATCH_RASTER_CONFIG_KEY] = TCGEN05_BATCH_RASTER_SLOWEST
+        seeds.append(Config.from_dict(cand))
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
         return _member_seed_configs(state)
+    if state.has_col_reduction_sink:
+        return _col_reduction_seed_configs(state)
     seeds: list[Config] = _batched_aux_clc_seed_configs(state)
     paired_pipeline_seeds = _paired_pipeline_seed_configs(state)
     deferred_seeds: list[Config] = []

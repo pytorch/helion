@@ -271,6 +271,7 @@ class CuteTcgen05Config:
         # Row-vector aux rows of the analyzed stores (``aux_tensor``): the SMEM
         # model of the ``pre_acc_wait`` row stages the seeds request.
         self.rowvec_aux_facts: Tcgen05RowvecAuxFacts | None = None
+        self.has_col_reduction_sink: bool = False
         # True when the kernel feeds a matmul an operand sourced from a load
         # whose dtype is not a tcgen05-native MMA dtype (e.g. an int16 tensor
         # cast to bf16, ``w.to(bfloat16)``). Such an operand cannot be TMA-staged

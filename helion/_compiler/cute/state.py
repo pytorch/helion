@@ -500,6 +500,9 @@ class CuteTcgen05State:
         default_factory=dict
     )
     emitted_row_scatter_stores: set[Node] = dataclasses.field(default_factory=set)
+    # Shared SMEM exchange buffer reused across all axis=0 column-reduction
+    # sinks and subtiles of a kernel (TCGEN05_COL_REDUCTION_EXCHANGE_BYTES).
+    col_reduction_exchange_var: str | None = None
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None

@@ -462,7 +462,8 @@ def _analyze_native_gemm_in(
         chain,
         output,
         owns_output_ring,
-        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(sinks),
+        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+        * sum(1 for sink in sinks if sink.axis == 1),
         row_reduction_partials=partials,
         node=node,
         transposed_output_ring=transposed_output_ring,

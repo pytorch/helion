@@ -691,6 +691,19 @@ def host_function_tcgen05_exact_shape_aux_tensors(
     return tuple(tensors.values())
 
 
+def host_function_has_tcgen05_col_reduction_sink(
+    host_function: HostFunction,
+) -> bool:
+    """Whether any tcgen05 matmul in ``host_function`` carries a column-reduction
+    sink (``axis == 0``, e.g. ``torch.sum(y.to(torch.float32), 0)``)."""
+    graphs = host_function.device_ir.graphs
+    return any(
+        sink.axis == 0
+        for mma_node in _tcgen05_aux_detector_mma_nodes(graphs)
+        for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
+    )
+
+
 def host_function_tcgen05_rowvec_aux_facts(
     host_function: HostFunction,
 ) -> Tcgen05RowvecAuxFacts | None:

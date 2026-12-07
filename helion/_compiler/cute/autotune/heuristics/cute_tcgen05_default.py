@@ -1344,6 +1344,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # tile per CTA), as the FFI direct-entry seed does
             # (``full_tile_direct_entry_seed_eligible``).
             return None
+        if state.has_col_reduction_sink:
+            col_seeds = seeds._col_reduction_seed_configs(state)
+            return col_seeds[0] if col_seeds else None
         extents = state.matmul_compile_time_static_extents
         if extents is None or not all(isinstance(v, int) and v > 0 for v in extents):
             return None
