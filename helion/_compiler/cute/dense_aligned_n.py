@@ -841,6 +841,7 @@ def dense_aligned_n_plan(
     batched_partial_tiles: bool = True,
     smem_facts: Tcgen05PipelineSmemFacts | None = None,
     row_stage_itemsizes: tuple[int, ...] = (),
+    partial_output_row_slots: int = 0,
 ) -> DenseAlignedNPlan | None:
     """Reuse the strict ordinary native epilogue facts (scales, a residual,
     a bias row, an elementwise op of the accumulator: ``DenseGemmFacts``).
@@ -863,6 +864,11 @@ def dense_aligned_n_plan(
     ``row_stage_itemsizes``: the element sizes of the epilogue's row-vector
     operands, each of which the staged ring over a clipped last N tile
     stages beside its rings (below).
+    ``partial_output_row_slots``: how many physical-width rows of each such
+    operand, in total, the partial-output store stages beside the rings
+    (``smem.partial_output_row_stage_fits``, for register loads; the staged
+    ring's own row counts as one). The CTA pair's plan prices them; the
+    single-CTA tile runs a plain epilogue, which has no rows.
     """
     width = config.get(TILE_N_KEY, 0)
     if (
@@ -1171,11 +1177,13 @@ def dense_aligned_n_plan(
     #     tcgen05_aux_rowvec_smem_ptr_0 = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(tcgen05_aux_rowvec_smem_layout_0), alignment=128)
     #
     # (512 bytes priced beside six AB, two C and two aux stages).
-    row_stage_bytes = (
-        sum(-(-width * size // 128) * 128 for size in row_stage_itemsizes)
-        if staged_aux and n % width
-        else 0
-    )
+    row_bytes = sum(-(-width * size // 128) * 128 for size in row_stage_itemsizes)
+    # Register (SIMT) auxiliary loads stage the same rows when every tile of
+    # an output-edge pair takes the partial-output TMA store (``cute_mma``'s
+    # ``tcgen05_partial_output_tma_store``): one slot per tile, or two when
+    # the next tile's rows load ahead; the caller names the slots in total.
+    row_slots = max(1 if staged_aux and n % width else 0, partial_output_row_slots)
+    row_stage_bytes = row_slots * row_bytes
     maximum = deepest_fitting_ab_stages(
         lambda stages: (
             ring_bytes(ab_stages=stages, epi_subtile_n=store_subtile_n)

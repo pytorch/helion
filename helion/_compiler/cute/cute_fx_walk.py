@@ -223,8 +223,9 @@ def aux_tensor_load_kind(
       rowvec broadcast against the trailing axis (BM == BN). A
       user wanting M-axis (column-vector) broadcasting via a bare
       rank-1 operand must write it explicitly (``bias[tile_m][:,
-      None]`` / ``.unsqueeze(-1)``); that is a separate, deferred
-      pattern. See :class:`Tcgen05UnaryEpilogueChain`
+      None]`` / ``.unsqueeze(-1)``), which
+      ``cute_epilogue._rank1_column_vector_load`` takes as the colvec
+      form. See :class:`Tcgen05UnaryEpilogueChain`
       (``cute_epilogue.py``) for the splice-side broadcast-view
       contract.
     - ``("broadcast", 0)``: a rank-2 leading-axis broadcast aux
@@ -446,9 +447,9 @@ def _matches_broadcast(
     so ``acc + bias[tile_m]`` is not a column-vector broadcast — it
     is a shape error (BM ≠ BN) or trailing-axis broadcast (BM == BN).
     Users wanting an explicit M-axis broadcast must write it
-    explicitly (``bias[tile_m][:, None]`` / ``.unsqueeze(-1)`` /
-    ``.expand(...)``); that is a separate pattern handler not yet
-    wired up.
+    explicitly: ``bias[tile_m][:, None]`` / ``.unsqueeze(-1)``
+    (``cute_epilogue._rank1_column_vector_load``) or a host
+    ``.unsqueeze(1).expand(m, n)`` view (``_matches_colvec_broadcast``).
 
     The splice site emits ``cute.make_layout((m, n),
     stride=(0, 1))`` with stride 1 hard-coded on the data axis,

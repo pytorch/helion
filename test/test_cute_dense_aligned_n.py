@@ -1679,20 +1679,94 @@ def test_fp8_argument_output_owns_its_ring():
     )
 
 
-def test_sixteen_bit_pair_row_operands_keep_the_split_store():
+def test_sixteen_bit_pair_row_operands_take_the_partial_output_store():
     # The partial-output TMA store stages each row-vector operand per tile;
-    # its arena model prices power-of-two tiles, not an aligned-N pair's own
-    # ring (the 160-wide pair at eight AB stages leaves 864 B of the opt-in),
-    # so any row operand -- an FP32 column scale here -- keeps the split
-    # store over a partial last N tile (no staged row).
+    # an aligned-N pair's arena is its own plan's, judged with those rows
+    # priced. The 160-wide pair at eight AB stages leaves 864 B of the
+    # opt-in: one slot of an FP32 column scale (640 B) fits, so every tile
+    # stores through TMA and copies its row at the top of the tile, but not
+    # the two slots of the one-tile-ahead copy. Before the rows were priced
+    # the pair kept the split store: TMA for full tiles, and for the partial
+    # last N tile (2000 = 12 x 160 + 80)
+    #
+    #     tcgen05_simt_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), ...)
+    #     ...
+    #     cute.copy(tcgen05_simt_atom, tcgen05_edge_src, tcgen05_edge_dst, pred=tcgen05_edge_pred)
     x, y, out = bf16_mm_args(8192, 2000, 768)
     scale = torch.empty((2000,), dtype=torch.float32)
     bound = column_scale_mm_into._bind_isolated((x, y, scale, out))
+    config = aligned_n_bf16_config(tcgen05_tile_n=160, tcgen05_ab_stages=8)
+    state = bound.config_spec._cute_tcgen05_config
+    fits = [
+        smem.partial_output_row_stage_fits(
+            state,
+            dict(config.config),
+            bm=256,
+            bn=160,
+            bk=64,
+            cluster_m=2,
+            ab_stages=8,
+            c_stages=2,
+            slots=slots,
+        )
+        for slots in (1, 2)
+    ]
+    source = bound.to_code(config)
+    assert fits == [True, False]
+    assert "_BLOCK_SIZE_1 = 160" in source
+    assert "tcgen05_aux_rowvec_smem" in source
+    assert "row_lookahead" not in source
+    assert "cute.nvgpu.CopyR2GOp()" not in source
+
+
+@pytest.mark.parametrize(
+    ("m", "n"),
+    (
+        # whole N tiles (32 x 160) over an M edge (1000 rows on 256-row pairs)
+        (1000, 5120),
+        # whole M tiles over a clipped last N tile (2000 = 12 x 160 + 80)
+        (1024, 2000),
+    ),
+)
+def test_sixteen_bit_pair_bias_stores_every_tile_through_tma(m, n):
+    # A bias row on an output-edge pair stores every tile through TMA (the
+    # partial-output store, which clips at M and N) with the row staged one
+    # tile ahead, where the split store wrote the edge tiles one predicated
+    # vector at a time. shared_a_bias 7's prepacked GEMM (bf16
+    # 1000x5120x2880 + bias, the 160-wide pair at five AB stages) ran the
+    # split store at 3.8x the time of the same pair without the bias.
+    x, y, out = bf16_mm_args(m, n, 512)
+    bias = torch.empty((n,), dtype=torch.bfloat16)
+    bound = bias_mm_into._bind_isolated((x, y, bias, out))
     source = bound.to_code(
-        aligned_n_bf16_config(tcgen05_tile_n=160, tcgen05_ab_stages=8)
+        aligned_n_bf16_config(tcgen05_tile_n=160, tcgen05_ab_stages=5)
     )
     assert "_BLOCK_SIZE_1 = 160" in source
-    assert "tcgen05_aux_rowvec_smem" not in source
+    assert "tcgen05_tma_store_atom" in source
+    assert "make_layout((2, 160), stride=(160, 1))" in source
+    assert "row_lookahead" in source
+    assert "cute.nvgpu.CopyR2GOp()" not in source
+
+
+def test_epi_tma_ring_keeps_its_per_tile_row_copy():
+    # The epilogue-issued ring (``epi_tma``) prices its bias row's one slot
+    # in its own plan and copies the row at the top of each tile; only
+    # register loads stage rows one tile ahead. bf16 4096^3 + bias + residual
+    # on the 224-wide pair, a clipped last N tile (4096 = 18 x 224 + 64).
+    x, y, out = bf16_mm_args(4096, 4096, 4096)
+    bias = torch.empty((4096,), dtype=torch.bfloat16)
+    residual = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    bound = bias_residual_mm_into._bind_isolated((x, y, bias, residual, out))
+    source = bound.to_code(
+        aligned_n_bf16_config(
+            tcgen05_tile_n=224,
+            tcgen05_ab_stages=6,
+            pid_type="persistent_interleaved",
+            tcgen05_aux_load_mode="epi_tma",
+        )
+    )
+    assert "tcgen05_aux_rowvec_smem_0 = " in source
+    assert "row_lookahead" not in source
 
 
 def test_a_short_k_loop_keeps_the_product_as_written() -> None:

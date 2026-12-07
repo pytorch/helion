@@ -1695,10 +1695,14 @@ def _codegen_cute_store_tcgen05_tile(
         df.placeholder_args.add(aux_tensor_name)
         # Broadcast axes 0/1 build a stride-0 2-D view of a rank-1 tensor.
         # An exact rank-3 input uses a view of its selected leading coordinate.
-        # The colvec form (2) already carries an (M, N) stride-(1, 0) view.
+        # The colvec form (2) carries an (M, N) stride-(1, 0) view from the
+        # host (``bias.unsqueeze(1).expand(m, n)``), or builds it over a
+        # rank-1 tensor (``bias[tile_m][:, None]``).
         aux_view2d = (
             df.new_var(f"tcgen05_aux_view2d_{aux_idx}")
-            if aux_step.broadcast_axis in (0, 1) or aux_torch_tensor.ndim == 3
+            if aux_step.broadcast_axis in (0, 1)
+            or aux_torch_tensor.ndim == 3
+            or (aux_step.broadcast_axis == 2 and aux_torch_tensor.ndim == 1)
             else None
         )
         aux_step_records.append(
@@ -3003,6 +3007,17 @@ def _codegen_cute_store_tcgen05_tile(
                             rec.aux_tensor_name,
                             leading_index,
                         )
+                    )
+                    source_for_local_tile = rec.aux_view2d
+                elif rec.broadcast_axis == 2 and rec.aux_view2d is not None:
+                    # A rank-1 column vector (``bias[tile_m][:, None]``):
+                    # the host-expanded form's stride-(1, 0) view, so row m
+                    # reads element m for every column.
+                    lines.append(
+                        f"{rec.aux_view2d} = cute.make_tensor("
+                        f"{rec.aux_tensor_name}.iterator, "
+                        f"cute.make_layout(({m_size}, {n_size}), "
+                        f"stride=(1, 0)))"
                     )
                     source_for_local_tile = rec.aux_view2d
                 else:
