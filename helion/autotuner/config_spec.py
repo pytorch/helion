@@ -816,6 +816,8 @@ class DsmemSlabFacts(NamedTuple):
     tiles: tuple[tuple[object, ...], ...]
     axes: tuple[tuple[object, object], ...] | None = None
     refusal: str | None = None
+    # The candidate's load, which a refusal names.
+    name: str | None = None
 
     def evaluate(self, config: dict[str, object]) -> tuple[int, int] | None:
         """``(cluster size, slab bytes)`` under ``config``, or None when a
@@ -2847,7 +2849,8 @@ class ConfigSpec:
             else:
                 refusal = f"C1: {refusal}"
             if refusal is not None:
-                raise InvalidConfig(f"cross_loop_dsmem[{index}]: {refusal}")
+                load = f"{facts.name}: " if facts is not None and facts.name else ""
+                raise InvalidConfig(f"cross_loop_dsmem[{index}]: {load}{refusal}")
 
     def normalize(
         self,
@@ -3292,12 +3295,18 @@ class ConfigSpec:
             if not (self.supports_config_key(key) and flags.length > 0):
                 requested = config.pop(key, None)
                 # A request is an entry other than the default ("tagged" asks
-                # for nothing a kernel without candidates drops).
+                # for nothing a kernel without candidates drops; a dsmem entry
+                # without a candidate refuses the config).
                 if (
                     self.supports_config_key(key)
                     and isinstance(requested, (list, tuple))
                     and any(value != flags.inner.default() for value in requested)
                 ):
+                    if key == "cross_loop_dsmem":
+                        raise InvalidConfig(
+                            f"cross_loop_dsmem={list(requested)!r}: this kernel has "
+                            f"no {candidate}"
+                        )
                     _warn_dropped(key, requested, f"this kernel has no {candidate}")
                 continue
             values = config.setdefault(key, flags.default())
@@ -3383,8 +3392,14 @@ class ConfigSpec:
                 reason = f"C2: cross_loop_pipeline={pipeline!r}" + (
                     " without a Gluon ring" if pipeline == "dynamic" else ""
                 )
+                slabs = self.cross_loop_dsmem_slabs
                 entries = ", ".join(
                     f"cross_loop_dsmem[{index}]"
+                    + (
+                        f" ({slabs[index].name})"
+                        if index < len(slabs) and getattr(slabs[index], "name", None)
+                        else ""
+                    )
                     for index, flag in enumerate(dsmem)
                     if flag
                 )
@@ -4523,14 +4538,14 @@ class ConfigSpec:
             and self.store_cache_modifiers.length > 0
         ):
             fields["store_cache_modifiers"] = self.store_cache_modifiers
-        fields.update(
-            (key, flags)
-            for key, flags in (
-                ("cross_loop_dsmem", self.cross_loop_dsmem),
-                ("cross_loop_inband_protocol", self.cross_loop_inband_protocol),
-            )
-            if self.supports_config_key(key) and flags.length > 0
-        )
+        # ``cross_loop_dsmem`` is a hand override the search never proposes:
+        # a transport is the author's structural choice, and an entry a rule
+        # rejects refuses the config.
+        if (
+            self.supports_config_key("cross_loop_inband_protocol")
+            and self.cross_loop_inband_protocol.length > 0
+        ):
+            fields["cross_loop_inband_protocol"] = self.cross_loop_inband_protocol
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:

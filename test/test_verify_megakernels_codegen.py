@@ -594,6 +594,23 @@ def test_qwen3_5_pinned_slots(name: str) -> None:
     assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
 
 
+@_needs_gluon
+def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
+    """The search never proposes ``cross_loop_dsmem`` (a hand override): the
+    GDN mixer's 18 candidates, most of which a rule refuses under every
+    config, leave its random configs valid."""
+    from helion.autotuner.config_generation import ConfigGeneration
+
+    name = "qwen3_5_gdn_mixer_tp4"
+    package, _ = _QWEN3_5_KERNELS[name]
+    module = importlib.import_module(f"pretuned_kernels.megakernels.{package}.{name}")
+    with _modelled_ranks(4) as group:
+        bound = getattr(module, name).bind(_qwen3_5_args(name, group.group_name))
+        generation = ConfigGeneration(bound.config_spec)
+        generation.random_config()
+        assert len(generation.random_population(20)) == 20
+
+
 # The GLM-5.3 TP4 kernels (``glm5_3_tp4/``) bound at their served windows: the
 # target's verify window (EAGLE 5/1/6), the MTP draft's decode step (one row:
 # the attention, eh and LM head kernels) and its extend (6 rows). The MoE pins

@@ -744,9 +744,9 @@ def dsmem_slab_facts(
 
     facts: list[DsmemSlabFacts | None] = []
     for stores, load in graph.dsmem_candidates:
+        name = load.tensor_name or f"allocation {load.allocation_id}"
         if (refusal := _static_refusal(stores, load, root_ids)) is not None:
-            name = load.tensor_name or f"allocation {load.allocation_id}"
-            facts.append(DsmemSlabFacts((), (), refusal=f"{name}: C1: {refusal}"))
+            facts.append(DsmemSlabFacts((), (), refusal=f"C1: {refusal}", name=name))
             continue
         numel, tiles = factors(load), tuple(map(factors, stores))
         # A load of the whole allocation is replicated or not by its consumer
@@ -767,6 +767,7 @@ def dsmem_slab_facts(
                 numel=cast("tuple[object, ...]", numel),
                 tiles=cast("tuple[tuple[object, ...], ...]", tiles),
                 axes=axes,
+                name=name,
             )
         )
     return tuple(facts)

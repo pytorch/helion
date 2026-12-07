@@ -4306,10 +4306,14 @@ def emit_cross_loop_schedule(
         if extent is not None:
             guarded_extents[root] = extent
     if clusters and (uses_packet_dispatch or static_pipeline_plan.continuation_roots):
-        # Of the whole config: every enabled entry is refused at once.
+        # Of the whole config: every enabled entry is refused at once (with
+        # the reason a ring that fell back to packets gave).
+        ring = CompileEnvironment.current().ring_disabled
         raise config_refusal(
             clusters,
-            "C2: packet dispatch" if uses_packet_dispatch else "C2: continuations",
+            ("C2: packet dispatch" + (f" (the ring fell back: {ring})" if ring else ""))
+            if uses_packet_dispatch
+            else "C2: continuations",
         )
     for transport in clusters.values():
         if transport.replicated:

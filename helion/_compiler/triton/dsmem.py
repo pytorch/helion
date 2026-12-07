@@ -158,7 +158,7 @@ def dsmem_store_codegen(
         cache_modifier: ast.AST | None,
     ) -> ast.AST:
         if extra_mask is not None:
-            # Off for every load it feeds.
+            # Refused for every entry it feeds.
             raise DsmemRefusal(
                 (transport.index for transport, _ in transports),
                 f"{transports[0][0].name}: C1: a masked store",

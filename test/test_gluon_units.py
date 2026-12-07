@@ -667,6 +667,15 @@ def _gemv_inputs(
     )
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _add_one_gluon(x: torch.Tensor) -> torch.Tensor:
+    """A kernel without dsmem candidates."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + 1.0
+    return out
+
+
 _DSMEM_RING = {
     **_RING,
     "num_warps": 4,
@@ -929,7 +938,7 @@ class TestDsmem(TestCase):
                     if refused is not None:
                         with self.assertRaisesRegex(
                             helion.exc.InvalidConfig,
-                            rf"^cross_loop_dsmem\[{refused}\]: C1: ",
+                            rf"^cross_loop_dsmem\[{refused}\]: \w+: C1: ",
                         ):
                             bound.config_spec.normalize(config)
                         continue
@@ -1206,6 +1215,40 @@ class TestDsmem(TestCase):
                 return_value=capacity,
             ):
                 self.assertIn(reason, self._refusal(split_k_parts, args, _DSMEM_RING))
+
+    def test_search_never_proposes_entries(self) -> None:
+        """``cross_loop_dsmem`` is a hand override: the search's random configs
+        never set an entry (a refused entry would make most of them invalid),
+        so all of them are valid; a pinned config keeps its entries."""
+        from helion.autotuner.config_generation import ConfigGeneration
+
+        with gluon_cpu_codegen():
+            bound = split_k_parts.bind(_split_k_inputs())
+            spec = bound.config_spec
+            self.assertEqual(spec.cross_loop_dsmem.length, 1)
+            generation = ConfigGeneration(spec)
+            self.assertNotIn("cross_loop_dsmem", spec._flat_fields())
+            for _ in range(50):
+                config = generation.unflatten(generation.random_flat())
+                self.assertFalse(any(config.config.get("cross_loop_dsmem") or []))
+            self.assertEqual(len(generation.random_population(20)), 20)
+            pinned = helion.Config(**_DSMEM_RING)
+            spec.normalize(pinned)
+            self.assertEqual(pinned["cross_loop_dsmem"], [True])
+
+    def test_entry_without_a_candidate_refused(self) -> None:
+        """An entry set on a kernel with no cluster candidate refuses the
+        config."""
+        x = torch.empty([64, 64])
+        with gluon_cpu_codegen():
+            bound = _add_one_gluon.bind((x,))
+            self.assertEqual(bound.config_spec.cross_loop_dsmem.length, 0)
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "this kernel has no cluster candidate"
+            ):
+                bound.to_triton_code(
+                    helion.Config(block_sizes=[32, 32], cross_loop_dsmem=[True])
+                )
 
     def test_check_runs_on_the_host(self) -> None:
         """C2's element check builds host tensors whatever the default device
