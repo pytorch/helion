@@ -247,6 +247,18 @@ _BANK_CYCLE_RETIMING_SHIFT_LOGGED = 0.02
 # share of the lower one, are counted in the sweep's debug line: the median
 # of a sweep's shifts does not see a single window that sits apart.
 _BANK_CYCLE_RETIMING_WINDOWS_APART = 0.01
+# Rested burst tie-break for power-capped sustained ties in rotating-bank
+# searches (``_input_bank_count > 1``, ``regime_label == "off"``, no second L2
+# regime). Under a device power cap, two finalists with equal energy per call
+# tie within ``tie_tolerance`` in 500+500 ms steady windows while one runs
+# several percent faster at unthrottled boost clocks (for example a 3.79-wave
+# 256x256 tile vs a 1.89-wave 512x256 tile on GB300 4096x4608x3584: tied
+# 81.17 vs 80.66 us sustained while 256x256 wins 69.29 vs 70.87 us burst).
+# Sleeping before each short burst window lets the power limiter recover to
+# boost clocks before taking the burst reading.
+_BURST_TIEBREAK_IDLE_S = 0.25
+_BURST_TIEBREAK_WARMUP_MS = 0
+_BURST_TIEBREAK_REP_MS = 5
 # The only env override of the harness-grade final selection (full effort):
 # the number of steady-window rounds, for A/B runs against the profile.
 # HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0 restores the single-pass final
@@ -2608,30 +2620,71 @@ class PopulationBasedSearch(BaseSearch):
         names none, which disables the final selection's family quota."""
         return tuple(self.config_spec.final_selection_family_keys)
 
+    def _final_selection_burst_tiebreak_eligible(
+        self,
+        regime: str,
+        second: str | None,
+        policy: FinalSelectionConfig,
+    ) -> bool:
+        """Whether ``policy`` in ``regime`` (with second L2 regime ``second``)
+        can run the rotating-bank rested burst tie-break column."""
+        return (
+            second is None
+            and policy.tiebreak_rounds > 0
+            and regime == "off"
+            and self._input_bank_count > 1
+            and (
+                policy.warmup_ms > _BURST_TIEBREAK_WARMUP_MS
+                or policy.rep_ms > _BURST_TIEBREAK_REP_MS
+            )
+        )
+
+    def _final_selection_tiebreak_window_s(
+        self, policy: FinalSelectionConfig
+    ) -> float | None:
+        """Per-window duration of the second column for budget sizing, or
+        ``None`` when the second column uses full steady windows."""
+        backend_regime = self._backend_final_regime()
+        regime = final_selection_l2_flush_mode(backend_regime)
+        second = final_selection_second_regime(regime, backend_regime)
+        if not self._final_selection_burst_tiebreak_eligible(regime, second, policy):
+            return None
+        burst_ms = _BURST_TIEBREAK_WARMUP_MS + min(
+            policy.rep_ms, _BURST_TIEBREAK_REP_MS
+        )
+        return _BURST_TIEBREAK_IDLE_S + burst_ms / 1000.0 + policy.WINDOW_OVERHEAD_S
+
     def _final_selection_sizing_policy(self) -> FinalSelectionConfig:
         """The policy the phase is sized by under a budget: the profile's,
-        less the second regime's column when the regimes call for none
-        (``final_selection_second_regime``), so a per-call flushed selection
-        (the default) neither reserves search time for a column it never
-        takes nor sheds rounds to fit one, and less the family quota where
-        the spec names no family knob. The cache policy keeps the
-        profile's fields (``_final_rebenchmark_cache_policy``), so the key
-        ignores the regime environment variables. The regimes are read from
-        the environment and the backend here, a superset of what the
-        measurer will honour (an upper bound): a timer without regimes (a
-        backend's own bench) still reserves the column under ``replay``, and
-        ``kernel`` and ``call`` reserve a second column for each other
-        without asking the worker whether it can trace (``_traceable``: the
-        probe is a profiling session in the worker that times the search, so
-        only the selection itself and the timer choice of a search that
-        would move, ``_settle_candidate_timer``, ask).
+        less the second column when neither a second L2 regime
+        (``final_selection_second_regime``) nor rotating-bank rested burst
+        tie-breaking applies, so a per-call flushed selection (the default)
+        neither reserves search time for a column it never takes nor sheds
+        rounds to fit one, and less the family quota where the spec names no
+        family knob. The cache policy keeps the profile's fields
+        (``_final_rebenchmark_cache_policy``), so the key ignores the regime
+        environment variables. The regimes are read from the environment and
+        the backend here, a superset of what the measurer will honour (an
+        upper bound): a timer without regimes (a backend's own bench) still
+        reserves the column under ``replay``, and ``kernel`` and ``call``
+        reserve a second column for each other without asking the worker
+        whether it can trace (``_traceable``: the probe is a profiling session
+        in the worker that times the search, so only the selection itself and
+        the timer choice of a search that would move,
+        ``_settle_candidate_timer``, ask).
         """
         policy = self.final_selection
         assert policy is not None
         backend_regime = self._backend_final_regime()
         regime = final_selection_l2_flush_mode(backend_regime)
         second = final_selection_second_regime(regime, backend_regime)
-        if policy.tiebreak_rounds > 0 and second is None:
+        if (
+            policy.tiebreak_rounds > 0
+            and second is None
+            and not self._final_selection_burst_tiebreak_eligible(
+                regime, second, policy
+            )
+        ):
             policy = dataclasses.replace(policy, tiebreak_rounds=0)
         # the family quota admits nothing where the spec names no family knob
         if policy.family_finalists > 0 and not self._final_selection_family_keys():
@@ -2648,6 +2701,7 @@ class PopulationBasedSearch(BaseSearch):
                 self._final_selection_shortlist_estimate(),
                 self._defending_finalists(),
                 twins=self._twin_survivors(),
+                tiebreak_window_s=self._final_selection_tiebreak_window_s(policy),
             ),
             _FINAL_SELECTION_RESERVE_FRACTION * budget,
         )
@@ -2655,11 +2709,13 @@ class PopulationBasedSearch(BaseSearch):
     def _minimum_final_selection_seconds(self) -> float:
         if not self._final_selection_enabled():
             return 0.0
-        smallest = self._final_selection_sizing_policy().budget_ladder()[-1]
+        sizing = self._final_selection_sizing_policy()
+        smallest = sizing.budget_ladder()[-1]
         return smallest.estimated_seconds(
             self._final_selection_shortlist_estimate(),
             self._defending_finalists(),
             twins=self._twin_survivors(),
+            tiebreak_window_s=self._final_selection_tiebreak_window_s(sizing),
         )
 
     def _final_selection_plan(self, shortlist: int) -> FinalSelectionConfig | None:
@@ -2676,10 +2732,20 @@ class PopulationBasedSearch(BaseSearch):
             sizing = self._final_selection_sizing_policy()
             defending = self._defending_finalists()
             twins = self._twin_survivors()
-            plan = sizing.fit_to_seconds(remaining, shortlist, defending, twins=twins)
+            tb_window_s = self._final_selection_tiebreak_window_s(sizing)
+            plan = sizing.fit_to_seconds(
+                remaining,
+                shortlist,
+                defending,
+                twins=twins,
+                tiebreak_window_s=tb_window_s,
+            )
             if plan is None:
                 smallest = sizing.budget_ladder()[-1].estimated_seconds(
-                    shortlist, defending, twins=twins
+                    shortlist,
+                    defending,
+                    twins=twins,
+                    tiebreak_window_s=tb_window_s,
                 )
                 self.log(
                     f"Final selection skipped: {remaining:.0f}s of the "
@@ -2688,6 +2754,9 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 policy = None
             elif plan != sizing:
+                dropped_second = (
+                    ", no burst tiebreak" if tb_window_s is not None else ", one regime"
+                )
                 self.log(
                     f"Final selection sized to the {remaining:.0f}s left of the "
                     f"{budget}s budget: up to "
@@ -2695,7 +2764,7 @@ class PopulationBasedSearch(BaseSearch):
                     f"{plan.rounds} rounds"
                     + (", no screen" if sizing.screens(shortlist) else "")
                     + (
-                        ", one regime"
+                        dropped_second
                         if plan.tiebreak_rounds == 0 < sizing.tiebreak_rounds
                         else ""
                     )
@@ -2706,8 +2775,9 @@ class PopulationBasedSearch(BaseSearch):
                     )
                 )
                 policy = plan
-            # else the whole plan fits: the profile's policy runs as is (the
-            # column the sizing left out cannot run in this regime anyway)
+            # else the whole plan fits: the profile's policy runs as is (any
+            # second column the sizing left out cannot run in this regime or
+            # bank mode anyway)
         return sync_object(
             policy, process_group_name=self.kernel.env.process_group_name
         )
@@ -5889,6 +5959,12 @@ class PopulationBasedSearch(BaseSearch):
         under an explicit target regime) run ``policy.tiebreak_rounds`` more
         rounds in it, and that column breaks the tie (selects outright under
         the explicit target, whose medians then become the finalists' perf).
+        In a rotating-bank ``off`` selection with no second L2 regime,
+        finalists tied within ``policy.tie_tolerance`` at sustained clocks
+        whose settled search readings diverge by more than
+        ``policy.tie_tolerance`` instead run ``policy.tiebreak_rounds``
+        alternating rested burst rounds to break the tie without altering the
+        recorded sustained perf.
         Every decision that depends on a reading is taken by rank 0 and
         broadcast, so distributed ranks time the same finalist in every
         window. ``seed_cut`` is what the caller records of a backend's cut
@@ -5900,6 +5976,13 @@ class PopulationBasedSearch(BaseSearch):
         # source aliases that the screen drops. Keep the original readings.
         search_perfs = [
             member.perfs[0] if member.perfs else None for member in finalists
+        ]
+        # Latest settled search reading (``member.perf``, not the low-water
+        # ``_finalist_history_perf``): bank-cycle re-timing updates ``perf`` to
+        # the median of its search windows, so an optimistic first sample that
+        # later settled higher still reflects its settled search latency.
+        settled_search_perfs = [
+            member.perf if math.isfinite(member.perf) else inf for member in finalists
         ]
         screen: list[float | None] = [None] * count
         screen_attempted = [False] * count
@@ -5916,6 +5999,7 @@ class PopulationBasedSearch(BaseSearch):
         second: list[list[float]] = [[] for _ in range(count)]
         second_failures: list[Literal["error", "timeout"] | None] = [None] * count
         second_regime: str | None = None
+        burst_tiebreak = False
         select_by_second = False
         group: list[int] = []
         family_survivors: list[int] = []
@@ -6010,6 +6094,10 @@ class PopulationBasedSearch(BaseSearch):
             samples: list[list[float]],
             failed: list[Literal["error", "timeout"] | None],
             regime: str | None,
+            *,
+            warmup_ms: int = policy.warmup_ms,
+            rep_ms: int = policy.rep_ms,
+            idle_s: float = 0.0,
         ) -> None:
             for round_index in range(rounds):
                 # A finalist that failed, timed out or missed a reading in
@@ -6029,9 +6117,9 @@ class PopulationBasedSearch(BaseSearch):
                 for index in order:
                     if index in disqualified:
                         continue
-                    reading = take(
-                        index, policy.warmup_ms, policy.rep_ms, regime, failed
-                    )
+                    if idle_s > 0.0:
+                        time.sleep(idle_s)
+                    reading = take(index, warmup_ms, rep_ms, regime, failed)
                     if reading is not None:
                         samples[index].append(reading)
 
@@ -6092,8 +6180,20 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 # All ranks report the evidence that rank 0 used for the cut,
                 # even if another rank saw a different reading or failure.
-                search_perfs, screen, screen_failures, rank_perfs = sync_object(
-                    (search_perfs, screen, screen_failures, rank_perfs),
+                (
+                    search_perfs,
+                    settled_search_perfs,
+                    screen,
+                    screen_failures,
+                    rank_perfs,
+                ) = sync_object(
+                    (
+                        search_perfs,
+                        settled_search_perfs,
+                        screen,
+                        screen_failures,
+                        rank_perfs,
+                    ),
                     process_group_name=process_group_name,
                 )
                 # Failed warmups were not screened, so these observations are
@@ -6197,20 +6297,23 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 run_rounds(survivors, policy.rounds, readings, failures, None)
 
+                def eligible_medians() -> dict[int, float]:
+                    round_quarantined = quarantine_targets(failures)
+                    return {
+                        index: median
+                        for index, median in complete_medians(
+                            readings, failures, policy.rounds
+                        ).items()
+                        if id(finalists[index]) not in round_quarantined
+                    }
+
                 if policy.tiebreak_rounds > 0:
                     second_regime = self._final_selection_second_regime(regime_label)
                 if second_regime is not None:
                     select_by_second = final_selection_target_regime() != "auto"
-                    round_quarantined = quarantine_targets(failures)
                     group = sync_object(
                         self._final_selection_second_group(
-                            {
-                                index: median
-                                for index, median in complete_medians(
-                                    readings, failures, policy.rounds
-                                ).items()
-                                if id(finalists[index]) not in round_quarantined
-                            },
+                            eligible_medians(),
                             policy,
                             select_by_second=select_by_second,
                         ),
@@ -6223,6 +6326,35 @@ class PopulationBasedSearch(BaseSearch):
                         second_failures,
                         second_regime,
                     )
+                elif self._final_selection_burst_tiebreak_eligible(
+                    regime_label, second_regime, policy
+                ):
+                    tied = self._final_selection_second_group(
+                        eligible_medians(),
+                        policy,
+                        select_by_second=False,
+                    )
+                    group = sync_object(
+                        tied
+                        if self._burst_tiebreak_warranted(
+                            tied, settled_search_perfs, policy
+                        )
+                        else [],
+                        process_group_name=process_group_name,
+                    )
+                    if len(group) > 1:
+                        burst_tiebreak = True
+                        second_regime = "burst"
+                        run_rounds(
+                            group,
+                            policy.tiebreak_rounds,
+                            second,
+                            second_failures,
+                            None,
+                            warmup_ms=_BURST_TIEBREAK_WARMUP_MS,
+                            rep_ms=min(policy.rep_ms, _BURST_TIEBREAK_REP_MS),
+                            idle_s=_BURST_TIEBREAK_IDLE_S,
+                        )
         except BenchmarkWorkerUnkillable as error:
             self._record_unkillable(finalists, error)
             # Worker benchmarks are local: the provider disables them when
@@ -6309,6 +6441,7 @@ class PopulationBasedSearch(BaseSearch):
                 second_results=second_results,
                 second_group=group,
                 second_regime=second_regime,
+                burst_tiebreak=burst_tiebreak,
                 select_by_second=select_by_second,
                 selected_by=selected_by if selected is not None else None,
                 family_indices=family_survivors,
@@ -6463,6 +6596,32 @@ class PopulationBasedSearch(BaseSearch):
         ]
         return tied if len(tied) > 1 else []
 
+    @staticmethod
+    def _burst_tiebreak_warranted(
+        tied: Sequence[int],
+        settled_search_perfs: Sequence[float],
+        policy: FinalSelectionConfig,
+    ) -> bool:
+        """Whether finalists tied in sustained bank-cycle windows diverge enough
+        in their settled search readings (``member.perf``) to warrant rested
+        burst tie-break rounds.
+
+        Requires at least two tied finalists with finite positive settled
+        search readings whose spread exceeds ``policy.tie_tolerance``; when
+        search timings already agree (or the sustained winner stands alone), no
+        burst rounds run.
+        """
+        if len(tied) < 2:
+            return False
+        readings = [
+            reading
+            for index in tied
+            if math.isfinite(reading := settled_search_perfs[index]) and reading > 0
+        ]
+        if len(readings) < 2:
+            return False
+        return max(readings) > min(readings) * (1.0 + policy.tie_tolerance)
+
     def _break_tie_by_second_column(
         self,
         after: PopulationMember,
@@ -6529,6 +6688,7 @@ class PopulationBasedSearch(BaseSearch):
         second_results: Sequence[IsolatedBenchmarkTiming] | None = None,
         second_group: Sequence[int] = (),
         second_regime: str | None = None,
+        burst_tiebreak: bool = False,
         select_by_second: bool = False,
         selected_by: str | None = None,
         family_indices: Sequence[int] = (),
@@ -6682,40 +6842,43 @@ class PopulationBasedSearch(BaseSearch):
                 f"screen={screen_text} search={search_text}{family_text}"
                 f"{quarantine_text} {config_id}"
             )
+        second_window_desc = (
+            "rested burst windows" if burst_tiebreak else f"L2 {second_regime} windows"
+        )
         if second_regime is None:
             second_clause = ""
         elif select_by_second and selected_by == second_regime:
             second_clause = (
-                f" by {policy.tiebreak_rounds} rounds of L2 {second_regime} windows"
+                f" by {policy.tiebreak_rounds} rounds of {second_window_desc}"
             )
         elif select_by_second:
             second_clause = (
                 f" by the L2 {regime_label} column (no eligible complete reading in "
-                f"{policy.tiebreak_rounds} rounds of L2 {second_regime} windows)"
+                f"{policy.tiebreak_rounds} rounds of {second_window_desc})"
             )
         elif len(second_eligible) > 1 and any(
             finalists[index] is selected for index in second_eligible
         ):
             second_clause = (
                 f", the tie within {policy.tie_tolerance:.1%} broken by "
-                f"{policy.tiebreak_rounds} rounds of L2 {second_regime} windows"
+                f"{policy.tiebreak_rounds} rounds of {second_window_desc}"
             )
         elif second_eligible:
             second_clause = (
                 f", the tie within {policy.tie_tolerance:.1%} unresolved: no "
                 f"eligible complete comparison in {policy.tiebreak_rounds} rounds "
-                f"of L2 {second_regime} windows"
+                f"of {second_window_desc}"
             )
         elif second_timed:
             second_clause = (
                 f", the tie within {policy.tie_tolerance:.1%} unresolved: no "
-                f"complete reading in {policy.tiebreak_rounds} rounds of L2 "
-                f"{second_regime} windows"
+                f"complete reading in {policy.tiebreak_rounds} rounds of "
+                f"{second_window_desc}"
             )
         else:
             second_clause = (
-                f", no tie within {policy.tie_tolerance:.1%} for L2 "
-                f"{second_regime} windows to break"
+                f", no tie within {policy.tie_tolerance:.1%} for "
+                f"{second_window_desc} to break"
             )
         selected_text = (
             self.format_performance(selected.perf)
@@ -6744,7 +6907,8 @@ class PopulationBasedSearch(BaseSearch):
                 else {"prelude_steps": len(self._benchmark_prelude.steps)}
             ),
             "l2_flush_mode": regime_label,
-            "second_l2_flush_mode": second_regime,
+            "second_l2_flush_mode": None if burst_tiebreak else second_regime,
+            "burst_tiebreak": burst_tiebreak,
             "target_regime": final_selection_target_regime(),
             "selected_by": selected_by,
             "shortlisted": len(finalists),
