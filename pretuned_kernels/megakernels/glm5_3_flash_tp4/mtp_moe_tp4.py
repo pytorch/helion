@@ -579,12 +579,16 @@ def glmf_mtp_moe_rows_tp4(
             sd_acc = hl.dot(sw2[sd_n, sd_k], shared_act[sd_t, sd_k].T, acc=sd_acc)
         shared_output[sd_t, sd_n] = sd_acc.T.to(torch.bfloat16)
 
-    # 6. routed W13 per (128-row tile, K chunk, distinct-expert slot j): the rows'
+    # 6. routed W13 per (128-row tile, distinct-expert slot j, K chunk): the rows'
     # j-th distinct expert (ascending ids), FP32 partials of the physical rows for
     # every row (a row that did not pick the expert is never read); slots past the
-    # distinct count find none. Tiles and chunks first: the live slots lead.
-    for pa_tile, pa_c, pa_j, pa_t in hl.tile(
-        [w13_tiles, w13_chunks, slots, tokens], block_size=[1, 1, 1, 16]
+    # distinct count find none. The slot between the tile and the chunk: a
+    # worker's tasks (every SM count-th) step through the slots, so the tasks of
+    # slots past the distinct count (each a bitmap read) interleave with live ones
+    # in every worker's sequence instead of trailing it (live slots first, tiles and
+    # chunks fastest: -1.0..-3.1 us a launch at 16-48 of 32-64 slots, world 1).
+    for pa_tile, pa_j, pa_c, pa_t in hl.tile(
+        [w13_tiles, slots, w13_chunks, tokens], block_size=[1, 1, 1, 16]
     ):
         pa_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         pa_counts = popcount(pa_words)
@@ -627,8 +631,11 @@ def glmf_mtp_moe_rows_tp4(
     # 8. routed W2 per (128-row tile, slot): the full K, BF16, each row that
     # picked the expert stored in its pick's row at the hidden columns of the
     # tile's physical rows (physical row 32 b + 8 c + m holds hidden 32 b + 4 m +
-    # c), part-major
-    for qa_n, qa_j, qa_t in hl.tile([w2_tiles, slots, tokens], block_size=[1, 1, 16]):
+    # c), part-major. The slot between the tile's low and high bits (as W13's).
+    for qa_lo, qa_j, qa_hi, qa_t in hl.tile(
+        [8, slots, w2_tiles // 8, tokens], block_size=[1, 1, 1, 16]
+    ):
+        qa_n = qa_lo.begin + 8 * qa_hi.begin
         qa_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         qa_counts = popcount(qa_words)
         qa_before = hl.cumsum(qa_counts, dim=0) - qa_counts
@@ -644,7 +651,7 @@ def glmf_mtp_moe_rows_tp4(
             qa_acc = hl.zeros([128, qa_t], dtype=torch.float32)
             for qa_kb in hl.tile(w2_blocks, block_size=1):
                 qa_acc = hl.dot(
-                    w2[qa_expert, qa_kb.begin, qa_n.begin, :, :],
+                    w2[qa_expert, qa_kb.begin, qa_n, :, :],
                     act_blocks[qa_j.begin, qa_t, qa_kb.begin, :].T,
                     acc=qa_acc,
                 )
@@ -653,9 +660,9 @@ def glmf_mtp_moe_rows_tp4(
             hl.store(
                 routed_rows,
                 [
-                    qa_n.begin // part_tiles,
+                    qa_n // part_tiles,
                     (qa_where * tokens + qa_t.index)[:, None],
-                    ((qa_n.begin % part_tiles) * 128 + qa_hidden)[None, :],
+                    ((qa_n % part_tiles) * 128 + qa_hidden)[None, :],
                 ],
                 qa_acc.T.to(torch.bfloat16),
                 extra_mask=qa_used[:, None],
@@ -974,13 +981,13 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
 def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     """Cold-weight timing at ``ROWS`` rows: ``LAYERS`` distinct weight copies (default
     2, 3.6 GB each) back to back, ``REPS`` times (default 8) in one CUDA graph; rows
-    routed to every distinct-expert count of ``GLMF_D`` (default: 8 a row, all
-    distinct, and 6 a row; one row: its 8)."""
+    routed to every distinct-expert count of ``GLMF_D`` (default: 8, 6 and 4 a row, at
+    least 8; one row: its 8)."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "2"))
     reps = int(os.environ.get("REPS", "8"))
-    counts = os.environ.get("GLMF_D", f"{8 * ROWS} {max(8, 6 * ROWS)}").split()
+    counts = os.environ.get("GLMF_D", f"{8 * ROWS} {6 * ROWS} {4 * ROWS}").split()
     counts = sorted({min(8 * ROWS, max(8, int(d))) for d in counts}, reverse=True)
     partial = symmetric_buffer(*symmetric_partial_spec(ROWS), group.group_name, device)
     weights = []
