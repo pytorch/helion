@@ -1118,7 +1118,7 @@ def test_a_scatter_into_unsigned_words_stores_packets() -> None:
 def test_the_knob_is_a_boolean() -> None:
     bound = cpu_bind(_peer_rows, _peer_args(False))
     spec = bound.config_spec
-    base = spec.default_config().config
+    base = spec.default_config().config | _LANES
     with pytest.raises(exc.InvalidConfig, match=f"{_KNOB} must be a boolean"):
         spec.normalize(helion.Config.from_dict(base | {_KNOB: 1}))
     for value in (False, True):
@@ -1175,6 +1175,32 @@ def test_search_configs_open_pointer_packets() -> None:
     # The search times the packets; the saved config keeps its code.
     assert f"cute.arch.load({_DEVICE_ROW}" in bound.to_code(decoded)
     assert f"cute.arch.load({_DEVICE_ROW}" not in bound.to_code(saved)
+
+
+def test_register_run_without_vector_lanes_drops_the_pointer_packet_knob() -> None:
+    bound = cpu_bind(_peer_rows, _peer_args(False))
+    spec = bound.config_spec
+    with bound.env:
+        generation = ConfigGeneration(spec)
+        saved = spec.normalized_config(
+            helion.Config.from_dict(_LANES | {"num_threads": [0, 1]})
+        )
+        flat = generation.flatten(saved)
+        assert generation.unflatten(flat).config[_KNOB] is True
+        # The search decodes widths first. A one-thread register run then
+        # normalizes the last vector width to one.
+        spec.cute_register_run_blocks[1] = 1
+        scalar = generation.unflatten(flat)
+        assert scalar.config["cute_vector_widths"] == [1, 1]
+        assert _KNOB not in scalar.config
+        assert generation.unflatten(generation.flatten(scalar)) == scalar
+        explicit_off = spec.normalized_config(
+            helion.Config.from_dict(saved.config | {_KNOB: False})
+        )
+        assert explicit_off.config[_KNOB] is False
+        pinned = helion.Config.from_dict(scalar.config | {_KNOB: True})
+        assert spec.normalized_config(pinned) == scalar
+    assert bound.to_code(pinned) == bound.to_code(scalar)
 
 
 class _Lanes(enum.IntEnum):
