@@ -2,7 +2,9 @@
 # pyrefly: ignore-errors
 """Device helpers of the GLM-5.3 Flash MoE megakernels (``moe_tp4``, ``dense_tp4``,
 ``mtp_moe_tp4``): the noaux_tc routing, the trtllm-gen W13 tile's up / gate halves,
-SGLang's clamped SwiGLU and the NVFP4 rounding of the activations."""
+SGLang's clamped SwiGLU and the NVFP4 rounding of the activations. Also the verify
+kernels' row layout of several requests (``window_rows``): host sizes and the device
+index maps."""
 
 from __future__ import annotations
 
@@ -121,3 +123,45 @@ def swiglu_nvfp4(up, gate, global_scale):
     low, high = hl.split(act)
     amax = torch.amax(torch.abs(act.reshape(tokens, groups, 16)), dim=-1)
     return nvfp4_pairs(low, high, amax, global_scale)
+
+
+# The verify kernels' rows. A verify step of ``requests`` windows of ``tokens`` (<= 8)
+# each lays its residual streams and layer inputs out per request: request b's token t
+# at row 8 b + t, its lanes past ``tokens`` dead (zero at entry; every kernel writes
+# them finite and keeps them out of routing, recurrences, attention and the caches).
+# One request is ``tokens`` rows, the dense window. SGLang's per-row tensors stay
+# dense (request b's token t at row b * tokens + t: ``dense_row``).
+
+
+def window_rows(requests, tokens):
+    """The rows of ``requests`` verify windows of ``tokens`` (<= 8) tokens."""
+    return 8 * (requests - 1) + tokens
+
+
+def requests_of(rows):
+    """The requests of a verify step of ``rows`` (``window_rows``) rows."""
+    return (rows + 7) // 8
+
+
+def window_of(rows):
+    """The tokens a request of a verify step of ``rows`` rows."""
+    return rows - 8 * (requests_of(rows) - 1)
+
+
+def lanes(rows):
+    """The token lanes of one task over every row: the smallest power of two >= rows,
+    at least 8 (the MMA's token width: each weight tile streams once a step)."""
+    width = 8
+    while width < rows:
+        width *= 2
+    return width
+
+
+def live(rows_index, tokens):
+    """Which rows (an index tensor of ``window_rows`` rows) hold a token."""
+    return rows_index % 8 < tokens
+
+
+def dense_row(rows_index, tokens):
+    """SGLang's row of each row (an index tensor): request-major, ``tokens`` a request."""
+    return (rows_index // 8) * tokens + rows_index % 8

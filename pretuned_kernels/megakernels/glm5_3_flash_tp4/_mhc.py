@@ -273,17 +273,23 @@ def sinkhorn_step(c):
 CHUNK = 128  # ``chunk``'s hidden columns per task (also set in the kernels' bodies)
 
 
+def scratch(
+    device: torch.device, hidden: int, rows: int = 8
+) -> dict[str, torch.Tensor]:
+    """The tails' scratch on ``device`` (the split sums) for ``rows`` token rows, one
+    set for every kernel and call of a width (tiles of 8 rows: one set up to 8)."""
+    return _scratch(device, hidden, 8 * ((rows + 7) // 8))
+
+
 @functools.cache
-def scratch(device: torch.device, hidden: int) -> dict[str, torch.Tensor]:
-    """The tails' scratch on ``device`` (the split sums), one set for every kernel
-    and call."""
+def _scratch(device: torch.device, hidden: int, rows: int) -> dict[str, torch.Tensor]:
     s = hidden // CHUNK
     f32 = torch.float32
     return {
-        "mix_part": torch.zeros(s, 8, 32, device=device, dtype=f32),
-        "mix_t": torch.zeros(8, 32, s, device=device, dtype=f32),
-        "gram_t": torch.zeros(8, 4, 4, s, device=device, dtype=f32),
-        "sq_t": torch.zeros(8, s, device=device, dtype=f32),
+        "mix_part": torch.zeros(s, rows, 32, device=device, dtype=f32),
+        "mix_t": torch.zeros(rows, 32, s, device=device, dtype=f32),
+        "gram_t": torch.zeros(rows, 4, 4, s, device=device, dtype=f32),
+        "sq_t": torch.zeros(rows, s, device=device, dtype=f32),
     }
 
 
@@ -308,7 +314,7 @@ def tail_args(mhc, device, hidden) -> tuple:
     """The tail's kernel arguments: ``mhc`` (``boundary_operands``) with the base
     split per mix, and the scratch."""
     r, post, comb, fpad, hc_scale, base, norm_w = mhc
-    sc = scratch(device, hidden)
+    sc = scratch(device, hidden, r.shape[0])
     return (
         r,
         post,

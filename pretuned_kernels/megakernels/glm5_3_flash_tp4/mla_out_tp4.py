@@ -438,7 +438,7 @@ def kernel_args(
     tokens = q8.shape[0]
     sc = scratch(q8.device, tokens)
     r, post, comb, fpad, hc_scale, base, norm_w = mhc
-    ms = _mhc.scratch(q8.device, o_proj.shape[0])
+    ms = _mhc.scratch(q8.device, o_proj.shape[0], tokens)
     return (
         q8,
         kv_cache,

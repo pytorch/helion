@@ -23,6 +23,7 @@ import os
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import same
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_rows
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._mhc import HC_EPS
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._mhc import ITERS
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._mhc import POST_MULT
@@ -43,6 +44,11 @@ HIDDEN = 4096
 # The verify window (EAGLE 5/1/6). GLMF_T checks and times the verify kernels at another
 # request width (the SGLang binding serves 4..8 tokens a request).
 T = int(os.environ.get("GLMF_T", "6"))
+# GLMF_B checks and times them at that many requests: the residual streams and layer
+# inputs in the per-request row layout (``_common.window_rows``: ROWS rows, dead lanes
+# zero), SGLang's per-row tensors dense (B * T rows).
+B = int(os.environ.get("GLMF_B", "1"))
+ROWS = window_rows(B, T)
 NORM_EPS = 1e-5
 SWIGLU_LIMIT = 10.0
 MOE_SHAPE = MoeShape(hidden=HIDDEN, num_experts=288)
@@ -128,32 +134,64 @@ def hc_pre(r, fn, scale, base, norm_w):
     return li, post, comb
 
 
-def boundary_inputs(seed: int = 0, tokens: int = T, device="cuda") -> dict:
+def live_rows(requests: int = B, tokens: int = T, device="cuda") -> torch.Tensor:
+    """The rows holding a token in the per-request layout (``_common.window_rows``),
+    request-major: int64 [requests * tokens] (SGLang's dense row order)."""
+    lane = torch.arange(tokens, device=device)
+    return (8 * torch.arange(requests, device=device)[:, None] + lane).reshape(-1)
+
+
+def pad_rows(dense: torch.Tensor, requests: int = B, tokens: int = T) -> torch.Tensor:
+    """SGLang's dense rows [requests * tokens, ...] in the per-request layout
+    [window_rows, ...], dead lanes zero (one request: a copy)."""
+    out = dense.new_zeros(window_rows(requests, tokens), *dense.shape[1:])
+    out[live_rows(requests, tokens, dense.device)] = dense
+    return out
+
+
+def unpad_rows(rows: torch.Tensor, requests: int = B, tokens: int = T) -> torch.Tensor:
+    """The live rows of the per-request layout as SGLang's dense rows."""
+    return rows[live_rows(requests, tokens, rows.device)]
+
+
+def boundary_inputs(
+    seed: int = 0, tokens: int = T, device="cuda", requests: int = B
+) -> dict:
     """A layer boundary's inputs: the next sublayer's hc fn [24, 4H] (BF16), scale,
     base and input norm weight, residual streams of unequal scale, an all-reduced
-    sublayer output ``x`` and the sublayer's post / comb."""
+    sublayer output ``x`` and the sublayer's post / comb; ``requests`` windows of
+    ``tokens`` in the per-request row layout (dead lanes zero)."""
     g = torch.Generator(device=device).manual_seed(seed)
 
     def randn(*shape, scale=1.0):
         return torch.randn(shape, device=device, generator=g) * scale
 
     streams = torch.tensor([1.0, 0.7, 1.3, 0.5], device=device)[None, :, None]
-    return {
+    rows = requests * tokens
+    t = {
         "fn": randn(24, HC * HIDDEN, scale=0.02).to(torch.bfloat16),
         "base": randn(24, scale=0.5),
         "scale": 0.5 + randn(3, scale=0.05),
         "norm_w": (1.0 + randn(HIDDEN, scale=0.05)).to(torch.bfloat16),
-        "r": (randn(tokens, HC, HIDDEN) * streams * 2).to(torch.bfloat16),
-        "x": randn(tokens, HIDDEN, scale=0.8).to(torch.bfloat16),
-        "post": POST_MULT * torch.sigmoid(randn(tokens, HC)),
-        "comb": sinkhorn(randn(tokens, HC, HC)),
+        "r": (randn(rows, HC, HIDDEN) * streams * 2).to(torch.bfloat16),
+        "x": randn(rows, HIDDEN, scale=0.8).to(torch.bfloat16),
+        "post": POST_MULT * torch.sigmoid(randn(rows, HC)),
+        "comb": sinkhorn(randn(rows, HC, HC)),
     }
+    if requests > 1:
+        for k in ("r", "x", "post", "comb"):
+            t[k] = pad_rows(t[k], requests, tokens)
+    return t
 
 
-def comb_logits(seed: int, tokens: int = T, device="cuda") -> torch.Tensor:
-    """Random comb logits [T, 4, 4] (a raw comb: ``sinkhorn`` makes it final)."""
+def comb_logits(
+    seed: int, tokens: int = T, device="cuda", requests: int = B
+) -> torch.Tensor:
+    """Random comb logits [rows, 4, 4] (a raw comb: ``sinkhorn`` makes it final), dead
+    lanes zero."""
     g = torch.Generator(device=device).manual_seed(seed)
-    return torch.randn(tokens, HC, HC, generator=g, device=device)
+    c = torch.randn(requests * tokens, HC, HC, generator=g, device=device)
+    return pad_rows(c, requests, tokens) if requests > 1 else c
 
 
 def boundary(x, t: dict, comb=None):
