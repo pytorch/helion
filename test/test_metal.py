@@ -47,7 +47,11 @@ from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
+from helion._testing.metal_multi_root import lane_rows_3
 from helion._testing.metal_multi_root import scale_beside_update_then_read
+from helion._testing.metal_multi_root import sums_after_two_roots
+from helion._testing.metal_multi_root import tile2d_then_rows
+from helion._testing.metal_multi_root import two_matmuls
 from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
 from helion._testing.metal_multi_root import update_then_scale
@@ -4013,28 +4017,6 @@ def sum_after_loop(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
-def sums_after_two_roots(
-    x: torch.Tensor, y: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """sum_after_loop over x and over y, in two roots sharing one block."""
-    m, n = x.shape
-    a = torch.empty([m], dtype=torch.float32, device=x.device)
-    b = torch.empty([m], dtype=torch.float32, device=x.device)
-    block_n = hl.register_block_size(16, 64)
-    for tile_m in hl.tile(m):
-        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
-        for tile_n in hl.tile(n, block_size=block_n):
-            acc += x[tile_m, tile_n]
-        a[tile_m] = acc.sum(-1)
-    for tile_m in hl.tile(m):
-        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
-        for tile_n in hl.tile(n, block_size=block_n):
-            acc += y[tile_m, tile_n]
-        b[tile_m] = acc.sum(-1)
-    return a, b
-
-
-@helion.kernel(backend="metal", static_shapes=True)
 def colsum_then_rowsum(
     x: torch.Tensor, y: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4054,28 +4036,6 @@ def colsum_then_rowsum(
             acc += y[tile_m, tile_n]
         b[tile_m] = acc.sum(-1)
     return a, b
-
-
-@helion.kernel(backend="metal", static_shapes=True)
-def tile2d_then_rows(
-    x: torch.Tensor, y: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """A 2-D tile over two host blocks, then a root that loops over only one
-    of them: that loop is the second root's alone."""
-    b, m, n = x.shape
-    out0 = torch.empty_like(x)
-    out1 = torch.empty([b], dtype=torch.float32, device=y.device)
-    block_m = hl.register_block_size(4, 32)
-    block_n = hl.register_block_size(4, 32)
-    for tile_b in hl.tile(b):
-        for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
-            out0[tile_b, tile_m, tile_n] = x[tile_b, tile_m, tile_n] + 1
-    for tile_b in hl.tile(b):
-        acc = hl.zeros([tile_b, block_m], dtype=torch.float32)
-        for tile_m in hl.tile(m, block_size=block_m):
-            acc += y[tile_b, tile_m, 0]
-        out1[tile_b] = acc.sum(-1)
-    return out0, out1
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -16832,6 +16792,32 @@ class TestMetalMultiRoot(unittest.TestCase):
                 out, _, _ = run_with_msl(kernel, (*extra, c, y), config)
                 torch.testing.assert_close(c, torch.ones_like(c), rtol=0, atol=0)
                 torch.testing.assert_close(out, y + 1.0, rtol=0, atol=0)
+
+    def test_roots_with_their_own_thread_counts(self) -> None:
+        """Roots that each fit their automatic thread counts alone: three
+        products whose K tiles run on 64 threads beside each other, and two
+        fragment matmuls whose automatic K counts take a SIMD group each."""
+        x = torch.randn(2, 512, device=DEVICE)
+        ws = [torch.randn(256, 512, device=DEVICE) for _ in range(3)]
+        outs, code, _ = run_with_msl(
+            lane_rows_3,
+            (x, *ws),
+            helion.Config(block_sizes=[64, 64, 64, 1, 2, 1, 2, 1, 2], num_warps=4),
+        )
+        self.assertIn("_block_dims=(64, 2, 1)", code)
+        for out, w in zip(outs, ws, strict=True):
+            torch.testing.assert_close(out, x @ w.T, rtol=1e-4, atol=1e-4)
+        x = torch.randn(8, 512, device=DEVICE)
+        config = helion.Config(
+            block_sizes=[16, 32, 128] * 2,
+            num_threads=[1, 1, 0] * 2,
+            num_warps=8,
+            metal_matmul="fragment",
+        )
+        outs, _, msl = run_with_msl(two_matmuls, (x, ws[0], ws[1]), config)
+        self.assertIn("simdgroup_multiply_accumulate", msl)
+        for out, w in zip(outs, ws[:2], strict=True):
+            torch.testing.assert_close(out, x @ w.T, rtol=1e-4, atol=1e-4)
 
     def test_tested_alias_refused_at_the_call(self) -> None:
         """A guarded update's barriers sit under its test, which every thread

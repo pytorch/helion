@@ -1380,15 +1380,24 @@ these labelled lines.
 
 - Area: a loop over several dimensions inside another device loop
   (`hl.grid` or `hl.tile`) whose begin or end is written as a tuple or is a
-  tensor's size, under Triton and under CuTe. The trace hands the loop's
+  tensor's size, under Triton, CuTe and Metal. The trace hands the loop's
   operands to its call as the program wrote them
   (`WalkDeviceAST.visit_For`, `helion/_compiler/device_ir.py`), and the
   shared code generation of a device loop reads them
-  (`codegen_device_loop`, `helion/_compiler/tile_strategy.py`).
+  (`codegen_device_loop`, `helion/_compiler/tile_strategy.py`), as does,
+  under Metal, the search surface of a kernel whose matmuls lower on
+  fragments (`_loop_bounds`, `helion/_compiler/metal/backend.py`).
 - What is wrong: the kernel binds, and its default config ends in an
   internal error: `InductorLoweringError`, "Error in codegen for node
   _for_loop", over the `AssertionError` of `assert isinstance(ends, list)`
-  (of `assert isinstance(begins, list)` where the begin is a tuple).
+  (of `assert isinstance(begins, list)` where the begin is a tuple). Under
+  Metal a kernel whose matmuls lower on fragments (the fragment plan of
+  `_register_search_surface`) fails at the bind already, while its search
+  surface is registered: the bare
+  `AssertionError` of `assert isinstance(begins, list) and
+  isinstance(ends, list)` in `_loop_bounds`, for example a root of
+  `x @ w.T` beside `hl.tile(c.shape, block_size=[2, 2])` under
+  `hl.grid(1)`.
 
   ```python
   @helion.kernel(static_shapes=True)
@@ -1411,7 +1420,9 @@ these labelled lines.
   returns the expected tensor.
   Measured on a CPU, for a 4 x 6 x 5 fp32 `x` and a 6 x 5 `y`: the bind and
   the default config's compile under `backend="triton"` and under
-  `backend="cute"`, and the calls in reference mode. Nothing was launched.
+  `backend="cute"`, and the calls in reference mode; under
+  `backend="metal"`, the kernel above and the matmul kernel's bind, with an
+  8 x 64 `x`, a 32 x 64 `w` and a 4 x 4 `c`. Nothing was launched.
 - Since: on `main` when the entry was added.
 - Why deferred: too large by the third meaning in `AGENTS.md` (Fix What You
   Find): a project of its own, a change of the loop forms the language
