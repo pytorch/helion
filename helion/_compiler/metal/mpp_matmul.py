@@ -104,6 +104,7 @@ from ..ast_extension import statement_from_string
 from ..aten_lowering import addmm_lowering
 from ..aten_lowering import baddbmm_lowering
 from ..aten_lowering import bmm_lowering
+from ..aten_lowering import is_full_slice
 from ..aten_lowering import mm_lowering
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
@@ -1719,16 +1720,14 @@ def _is_tile_index(node: object, block: int, graphs: Graphs) -> bool:
 def _parity_shift(node: Node, k_block: int, k_axis: int, graphs: Graphs) -> bool:
     """Whether ``node`` is ``(k % 2) * 4`` of the K tile's index ``k``,
     broadcast along the value's K axis ``k_axis`` (``[None, :]`` for 1,
-    ``[:, None]`` for 0; a 1-D value broadcasts along the last axis)."""
-    node = graphs.origin(node)
-    val = node.meta["val"]
-    if node.target is view_ops.subscript:
-        entries = list(_seq(node.args[1]))
-        k_entry = [None, slice(None)] if k_axis == 1 else [slice(None), None]
-        if entries != k_entry or not isinstance(node.args[0], Node):
-            return False
-        node = graphs.origin(node.args[0])
-    elif not (isinstance(val, torch.Tensor) and val.ndim == 1 and k_axis == 1):
+    ``[:, None]`` for 0, as :func:`_broadcast_source` reads them; a 1-D
+    value broadcasts along the last axis)."""
+    node, entries = _broadcast_source(node, graphs)
+    if k_axis == 1:
+        k_entries: tuple[list[object], ...] = ([None, slice(None)], [slice(None)])
+    else:
+        k_entries = ([slice(None), None],)
+    if entries not in k_entries:
         return False
     if node.target is not torch.ops.aten.mul.Tensor:
         return False
@@ -1757,9 +1756,11 @@ def _few_rows(view: View) -> bool:
 def _view_mask(extra_mask: object, dims: Sequence[Dim], graphs: Graphs) -> None:
     assert isinstance(extra_mask, Node)
     mask = graphs.origin(extra_mask)
-    if mask.target is not view_ops.subscript:
+    if not _broadcast_view(mask):
         raise _NotAView("an MPP view mask that is not a broadcast of a 1-D mask")
-    inner, sub = _node(mask.args[0]), _seq(mask.args[1])
+    inner, sub = _broadcast_source(mask, graphs)
+    if len(sub) != len(dims):
+        raise _NotAView("an MPP view mask whose dims are not the load's")
     positions = [i for i, s in enumerate(sub) if s is not None]
     if len(positions) != 1:
         raise _NotAView("an MPP view mask over more than one dim")
@@ -3268,10 +3269,11 @@ def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
 
 
 _CONVERT = torch.ops.prims.convert_element_type.default
-#: Nodes that pass bfloat values on without computing new ones.  The other
+#: Nodes that pass bfloat values on without computing new ones, besides the
+#: views that only add size-1 dims (:func:`_broadcast_view`).  The other
 #: value of a ``_mask_to`` is a Python constant (its signature), emitted as a
 #: bfloat literal: no conversion runs, and it is the same as a float.
-_BF16_MOVES = (_tracing_ops._new_var, _tracing_ops._mask_to, view_ops.subscript)
+_BF16_MOVES = (_tracing_ops._new_var, _tracing_ops._mask_to)
 #: Inputs that can't hold a bfloat value or a conversion: sizes, block
 #: sizes, offsets, indices and scalar kernel arguments.  Following a size of
 #: the acc would reach its carry.
@@ -3362,7 +3364,7 @@ def _round_conversions(matmul: Node, node: Node, plan: MppPlan, graphs: Graphs) 
                         "the loop, in the matmul's own block"
                     )
                 converts.append(n)
-            elif n.target not in _BF16_MOVES:
+            elif n.target not in _BF16_MOVES and not _broadcast_view(n):
                 raise metal_unsupported(
                     "a bfloat MPP operand staged inside a loop from a bfloat value "
                     f"computed by {_op_name(n)} that the loop does not reload, which "
@@ -3666,10 +3668,57 @@ def _storage(group: MppGroup, acc: Node | None, result: Node | None = None) -> N
         plumbing |= {(node, u) for u in node.users if u.target is _tracing_ops._new_var}
 
 
+def _broadcast_view(node: Node) -> bool:
+    """Whether ``node`` only adds size-1 dims to its input: an
+    ``hl.subscript`` of ``None`` and ``:`` entries, as ``x[None, :]`` lowers
+    in the kernel body, or one of the ops the same subscript traces as in a
+    helper function the kernel calls, an ``aten.unsqueeze`` and a full
+    ``aten.slice.Tensor`` (``aten_lowering.is_full_slice``, which lowers as
+    an alias)."""
+    if node.target is view_ops.subscript:
+        return all(x is None or x == slice(None) for x in _seq(node.args[1]))
+    return node.target is torch.ops.aten.unsqueeze.default or is_full_slice(node)
+
+
+def _broadcast_source(node: Node, graphs: Graphs) -> tuple[Node, list[object]]:
+    """``node`` as a subscript of the value a chain of :func:`_broadcast_view`
+    ops starts from: that value and the entries, one per dim of ``node``,
+    ``None`` for a size-1 dim the chain added and ``slice(None)`` for each
+    of the value's dims, in order.  A helper function's ``x[None, :]`` is
+    an unsqueeze then a full slice, the kernel body's one subscript.  A node
+    that is no such view is its own value, under ``slice(None)`` entries."""
+    node = graphs.origin(node)
+    entries: list[object] | None = None
+    while _broadcast_view(node) and isinstance(node.args[0], Node):
+        source = node.args[0]
+        rank = source.meta["val"].ndim
+        if node.target is view_ops.subscript:
+            own = list(_seq(node.args[1]))
+        elif node.target is torch.ops.aten.unsqueeze.default:
+            dim = cast("int", node.args[1])
+            dim = dim + rank + 1 if dim < 0 else dim
+            own = [slice(None)] * dim + [None] + [slice(None)] * (rank - dim)
+        else:
+            own = [slice(None)] * rank
+        if entries is None:
+            entries = own
+        else:
+            # Compose with the outer view: each dim the outer view keeps is,
+            # in order, one dim of this view's result, which this view's own
+            # entry says it adds (``None``) or keeps from its source (``:``).
+            kept = iter(own)
+            entries = [None if e is None else next(kept) for e in entries]
+        node = graphs.origin(source)
+    if entries is None:
+        val = node.meta.get("val")
+        entries = [slice(None)] * (val.ndim if isinstance(val, torch.Tensor) else 0)
+    return node, entries
+
+
 def _pointwise(node: Node) -> bool:
     target = node.target
-    if target is view_ops.subscript:
-        return all(x is None or x == slice(None) for x in _seq(node.args[1]))
+    if _broadcast_view(node):
+        return True
     if target is _philox_uniform:
         # Element-wise over its offsets, with a 0-d seed (``random_ops``).
         return True

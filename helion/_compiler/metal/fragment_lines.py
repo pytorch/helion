@@ -146,13 +146,13 @@ FAST_LANE_COMBINE = {
     "min": "({a} == {b} ? as_type<float>(as_type<uint>({a}) | as_type<uint>({b})) "
     ": ::metal::min({a}, {b}))",
 }
-#: Views that move a line's values as they are, adding or dropping size-1
-#: dims (a subscript with ``None`` is ``mpp_matmul._pointwise``).
+#: Views that move a line's values as they are, dropping size-1 dims (the
+#: views that add them, a subscript of ``None`` and ``:`` entries, an
+#: unsqueeze and a full slice, are ``mpp_matmul._pointwise``).
 _LINE_MOVES = (
     _tracing_ops._new_var,
     torch.ops.aten.squeeze.dim,
     torch.ops.aten.squeeze.dims,
-    torch.ops.aten.unsqueeze.default,
 )
 
 
