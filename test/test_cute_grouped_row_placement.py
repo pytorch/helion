@@ -418,10 +418,9 @@ def test_placed_rows_are_staged_and_stored_as_row_runs(form: str, width: int) ->
     assert (
         "_helion_tc_place.staged_row_addresses(tcgen05_place_addresses, "
         "tcgen05_tiled_copy_t2r, tcgen05_place_coordinates, tcgen05_epi_tidx, 128, "
-        "tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(128) + "
-        "tcgen05_place_row_shift, routes, owners, first, second, "
-        "tcgen05_grouped_group_idx, tcgen05_grouped_problem_m + "
-        "tcgen05_place_row_shift, 320, 256, 1024)"
+        "tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(128), "
+        "routes, owners, first, second, tcgen05_grouped_group_idx, "
+        "tcgen05_grouped_problem_m, 320, 256, 1024)"
     ) in source
     assert (
         "assert _helion_tc_place.lanes_own_rows(tiled_mma, tcgen05_tiled_copy_t2r, "
@@ -529,7 +528,7 @@ def test_placement_tables_are_typed(operands: dict[str, object], placed: bool) -
         assert bound.config_spec.tcgen05.grouped_row_placement is placed
         if placed:
             source = bound.to_code(bound.config_spec.normalized_config(_config()))
-            assert "tcgen05_place_row_shift, 320, 320, 1024)" in source
+            assert "tcgen05_grouped_problem_m, 320, 320, 1024)" in source
         else:
             default = bound.config_spec.default_config()
             assert default.get("tcgen05_grouped_mode") is None
@@ -1307,17 +1306,12 @@ def _sizes_ahead(low: int, high: int) -> str:
 
 
 @pytest.mark.parametrize("groups", [256, pytest.param(1025, marks=pytest.mark.slow)])
-def test_a_placed_worklist_of_many_groups_reads_one_size_a_tile(
+def test_a_placed_worklist_of_many_groups_uses_its_prologue_count(
     groups: int, tmp_path: Path
 ) -> None:
-    """The epilogue of a placed worklist over split sizes takes the rows
-    ahead of a group from one entry of the layout, the group's own size,
-    whatever the number of groups. The sizes ahead of the group added again,
-    one term a group, are an expression as deep as the kernel has groups:
-    from about 250 groups the code generator cannot take it at the
-    interpreter's default recursion limit, and the kernel's generic lowering
-    compiles there. (The bind and the render of 1,025 groups take a minute:
-    the slow tier.)"""
+    """Table rows come directly from the prologue's row count. The
+    epilogue does not rebuild the split-sizes prefix (which could exceed
+    Python's recursion limit for a large number of groups)."""
     require_cute_codegen()
     path = tmp_path / f"many_groups_{groups}.py"
     path.write_text(_MANY_GROUPS.replace("PREFIX", _sizes_ahead(0, groups - 1)))
@@ -1348,10 +1342,8 @@ def test_a_placed_worklist_of_many_groups_reads_one_size_a_tile(
     finally:
         sys.setrecursionlimit(limit)
     assert "_helion_tc_place.store_staged_rows(" in code
-    (rows_ahead,) = re.findall(
-        r"^ *tcgen05_place_row_shift = (.+)$", code, re.MULTILINE
-    )
-    assert rows_ahead.count(".load()") == 1
+    assert "tcgen05_place_row_shift" not in code
+    assert "_helion_tc_place.staged_row_addresses(" in code
 
 
 def test_a_kernel_without_static_shapes_is_not_placed() -> None:
@@ -1455,38 +1447,11 @@ def test_route_table_has_a_row_for_every_group() -> None:
         assert short.config_spec.default_config().get("tcgen05_grouped_mode") is None
 
 
-class _Layout:
-    """A layout tensor as the rendered kernel reads it:
-    ``(layout.iterator + index * layout.layout.stride[0]).load()``, an
-    integer of the layout's type."""
-
-    def __init__(self, values: list[int], dtype: torch.dtype) -> None:
-        integer = np.int64 if dtype is torch.int64 else np.int32
-        self.values = [integer(value) for value in values]
-        self.iterator = self
-        self.layout = SimpleNamespace(stride=(1,))
-
-    def __add__(self, index: int) -> SimpleNamespace:
-        return SimpleNamespace(load=lambda: self.values[index])
-
-
-def _raced_entries(count: int, dtype: torch.dtype) -> list[int]:
-    """Values a group's layout entry may hold when the epilogue reads it
-    again after a store into the layout: sizes and starts below and above
-    the ``count`` rows the prologue kept, at the ends of 32 bits and, for an
-    int64 layout, beyond them."""
-    values = [0, 1, count // 2, count - 1, count + 1, 255, 257, -1, -5]
-    values += [2**31 - 1, -(2**31)]
-    if dtype is torch.int64:
-        values += [2**31, 2**32 + 5, -(2**32) - 2, 2**62, -(2**62)]
-    return values
-
-
 # The statements that give a group its rows, in the order of the rendered
 # kernel: the prologue's, and the row map's of each tile.
 _GROUP_ROWS = re.compile(
     r"^ *(tcgen05_grouped_(?:raw_start|raw_end|raw_extent|raw_split_value|"
-    r"running_start|source_start|source_extent|visible_start|visible_extent)) = "
+    r"running_start|source_start|source_extent|kept_start|visible_start|visible_extent)) = "
     r"(.+)$",
     re.MULTILINE,
 )
@@ -1621,32 +1586,12 @@ def test_placed_rows_are_the_rows_of_the_source(
     the source's masked gather gives them, and reads the tables at the
     source's row of the group.
 
-    The source's row loop has the rows of ``a``; row ``m`` of a group reads
-    row ``start + m``, as zeros where that is behind the last row of ``a``.
-    The worklist keeps those rows (the prologue clips a group in front
-    only) and reads them through a row map that ends at the last row of
-    ``a``: the map of a group holds the rows it has inside ``a`` and starts
-    far enough in front of them to hold the fetch window (256 rows of 256
-    elements here), so every box behind it loads zeros.
-
-    A row ahead of ``a`` is an index out of range in the source's gather
-    (KNOWN_GAPS.md, ``index-tensor-out-of-bounds``): the compiled source
-    bounds a gathered row from above only and reads the memory in front of
-    ``a`` there, and reference mode's masked load reads zeros. The worklist
-    neither reads nor stores such a row. It counts a group's rows from the
-    first one inside ``a``, and the epilogue adds the source rows ahead of
-    it (from the group's offset read again, or from its split size read
-    again: the clipped size less the rows the group kept) to the rows it
-    hands the table reads. A source that clamps its start counts from the
-    clamped row itself: nothing is added, unless its row indices are narrower
-    than the layout. The source narrows a start and a size where they meet
-    the indices, and so do the prologue and the epilogue's second read; a
-    clamped start that is negative once narrowed has rows ahead of ``a``
-    like any other.
-
-    Both reads load an entry in the type of the bind, the one type of
-    layout that a placed worklist is launched on
-    (``test_a_placed_worklist_holds_its_layout_to_the_type_of_its_bind``)."""
+    The worklist retains all live iterations. A group crossing row zero
+    uses signed TMA coordinates with its map based inside A. A group
+    entirely outside A starts behind it. The routes always use the
+    original group-relative row. The typed offset or split-size
+    arithmetic follows the source, including int32 narrowing and clamps.
+    """
     require_cute_codegen()
     a, weights, _, *rest = _operands()
     ends = torch.tensor(layouts[-1], dtype=dtype)
@@ -1654,26 +1599,12 @@ def test_placed_rows_are_the_rows_of_the_source(
         bound = _placed.bind((a, weights, ends, *rest, form, *_ALONE))
         assert bound.config_spec.tcgen05.grouped_row_placement
         source = bound.to_code(bound.config_spec.normalized_config(_config()))
-    shifted = (
-        "tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(128) + "
-        "tcgen05_place_row_shift, routes, owners, first, second, "
-        "tcgen05_grouped_group_idx, tcgen05_grouped_problem_m + "
-        "tcgen05_place_row_shift, 320, 256, 1024)"
-    )
-    rows_ahead = None
-    if form == "clamped_start" and dtype is torch.int32:
-        assert "tcgen05_place_row_shift" not in source
-        assert (
-            "tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(128), routes, owners, "
-            "first, second, tcgen05_grouped_group_idx, tcgen05_grouped_problem_m, "
-            "320, 256, 1024)"
-        ) in source
-    else:
-        (rows_ahead,) = re.findall(
-            r"^ *tcgen05_place_row_shift = (.+)$", source, re.MULTILINE
-        )
-        assert source.index(rows_ahead) < source.index(shifted)
-    prologue = _GROUP_ROWS.findall(source)
+    assert "tcgen05_place_row_shift" not in source
+    assert (
+        "tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(128), routes, owners, "
+        "first, second, tcgen05_grouped_group_idx, tcgen05_grouped_problem_m, "
+        "320, 256, 1024)"
+    ) in source
     row_map = _ROW_MAP.findall(source)
     assert [name for name, _ in row_map] == [
         "tcgen05_grouped_tensormap_map_rows",
@@ -1686,82 +1617,17 @@ def test_placed_rows_are_the_rows_of_the_source(
     rows, window_rows = a.size(0), 256
     integers = SimpleNamespace(Int32=np.int32, Int64=np.int64)
     for layout in layouts:
-        names: dict[str, object] = {
-            "cutlass": integers,
-            "ends": _Layout(layout, dtype),
-        }
-        found = []
-        # the offsets are read by a loop over the groups, the split sizes by
-        # the statements of one group after the other
-        looped = "tcgen05_grouped_metadata_group" in source
-        with np.errstate(over="ignore"):
-            for group in range(4) if looped else [None]:
-                names["tcgen05_grouped_metadata_group"] = group
-                for name, expression in prologue:
-                    names[name] = eval(expression, names)
-                    if name == "tcgen05_grouped_visible_extent":
-                        found.append(
-                            (
-                                int(names["tcgen05_grouped_visible_start"]),  # type: ignore[call-overload]
-                                int(names[name]),  # type: ignore[call-overload]
-                            )
-                        )
         entries = torch.tensor(layout, dtype=dtype)
+        found = device_layout_table(source, "ends", entries, orientation="mn")
         assert len(found) == 4
         for group, (first, count) in enumerate(found):
-            # the rows the source stores, without those ahead of ``a``
-            stored = [
-                (m, row)
-                for m, row in _source_rows(form, entries, group, rows)
-                if row >= 0
-            ]
-            assert count == len(stored) and 0 <= first <= rows, (layout, group)
-            ahead = 0
-            if rows_ahead is not None:
-                with np.errstate(over="ignore"):
-                    ahead = int(
-                        eval(
-                            rows_ahead,
-                            {
-                                "cutlass": integers,
-                                "ends": _Layout(layout, dtype),
-                                "tcgen05_grouped_group_idx": group,
-                                "tcgen05_grouped_problem_m": count,
-                            },
-                        )
-                    )
-            assert 0 <= ahead <= rows - count, (layout, group)
-            # The second read is of one entry, the group's own, and a launch
-            # without the guard can store into the layout between the
-            # prologue and that read: whatever the entry holds by then (a
-            # size below the rows the group kept among them), the rows ahead
-            # stay in the range that keeps the table reads inside the tables.
-            if rows_ahead is not None:
-                for raced in _raced_entries(count, dtype):
-                    changed = [*layout]
-                    changed[group] = raced
-                    with np.errstate(over="ignore"):
-                        again = int(
-                            eval(
-                                rows_ahead,
-                                {
-                                    "cutlass": integers,
-                                    "ends": _Layout(changed, dtype),
-                                    "tcgen05_grouped_group_idx": group,
-                                    "tcgen05_grouped_problem_m": count,
-                                },
-                            )
-                        )
-                    assert 0 <= again <= rows - count, (layout, group, raced)
-            # the table rows and the rows of ``a`` (the first row behind it
-            # for every row behind its last one) are the source's
+            stored = _source_rows(form, entries, group, rows)
+            assert count == len(stored) and -rows < first <= rows, (layout, group)
+            reference = [row if 0 <= row < rows else None for _, row in stored]
+            # The same signed coordinate indexes the immutable map over A.
             assert [
-                (index + ahead, min(first + index, rows)) for index in range(count)
-            ] == [(m, min(row, rows)) for m, row in stored], (layout, group)
-            # the map of the group's tiles (a group without rows has none):
-            # inside ``a``, never empty, with the group's rows inside ``a``
-            # at its end, and the window's rows or everything of ``a`` in
-            # front of them
+                first + i if 0 <= first + i < rows else None for i in range(count)
+            ] == reference, (layout, group)
             if not count:
                 continue
             tile = {
@@ -1773,10 +1639,14 @@ def test_placed_rows_are_the_rows_of_the_source(
                 tile[name] = eval(expression, tile)
             inside = int(tile["tcgen05_grouped_tensormap_map_rows"])  # type: ignore[call-overload]
             shift = int(tile["tcgen05_grouped_tensormap_row_shift"])  # type: ignore[call-overload]
-            assert inside == len([m for m, row in stored if row < rows])
-            assert first - shift >= 0 and first + inside <= rows
-            assert inside + shift >= min(window_rows, first + inside), (layout, group)
-            assert inside + shift > 0
+            base = first - shift
+            extent = inside + shift
+            assert 0 <= base <= rows - window_rows
+            assert 0 < extent <= rows - base
+            assert [
+                base + shift + i if 0 <= shift + i < extent else None
+                for i in range(count)
+            ] == reference, (layout, group)
 
 
 def test_the_immutable_row_map_keeps_the_rows_behind_the_operand() -> None:
@@ -1792,7 +1662,7 @@ def test_the_immutable_row_map_keeps_the_rows_behind_the_operand() -> None:
             for override in ({}, {"tcgen05_grouped_full_allocation_a": True})
         ]
     group_maps, immutable = (_GROUP_ROWS.findall(source) for source in sources)
-    assert group_maps == immutable and len(immutable) == 5
+    assert group_maps == immutable and len(immutable) == 6
     assert not _ROW_MAP.findall(sources[1])
     assert (
         "cute.local_tile(cute.domain_offset((tcgen05_grouped_global_m_start, "
@@ -2307,9 +2177,8 @@ def test_placed_rows_without_the_guard_check_their_tensors_at_launch() -> None:
 def test_a_placed_worklist_holds_its_layout_to_the_type_of_its_bind(
     bound_type: torch.dtype, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A placed worklist reads its layout on the device: the prologue's
-    starts and extents, and the rows ahead of the packed operand that its
-    epilogue adds. The kernel loads each entry by the width of the launch's
+    """A placed worklist computes its starts and extents from the layout
+    on the device. The kernel loads each entry by the width of the launch's
     type and converts it to the type of its bind, so its plan names the
     bind's type (``device_layout_dtype``) at the layout's argument
     (``layout_idx``), and the launcher refuses a layout of any other
@@ -2407,12 +2276,13 @@ def test_placed_rows_contract_the_transposed_view_of_stored_weights() -> None:
         assert source.count("update_tensormap(") == 1
         # Offsets beyond 32 bits: 2**32 is row 0 and 2**32 + 5 row 5, a
         # difference of 2**31 - 5 is every row of the loop, and those of -5
-        # and of -(2**32) are no row.
+        # and of -(2**32) are no row. The last empty group, wholly before
+        # A, has the same end-of-A coordinate as every wholly outside group.
         beyond = torch.tensor([2**32, 2**32 + 10, 2**32 + 5, 2**32 + 2**31, 2**31])
         assert (
             device_layout_table(source, "ends", beyond, orientation="mn")
             == device_layout_table(reference, "ends", beyond, orientation="mn")
-            == [(0, 10), (10, 0), (5, 256), (0, 0)]
+            == [(0, 10), (10, 0), (5, 256), (256, 0)]
         )
         seeds = bound.config_spec.compiler_seed_configs
         assert seeds and all(
@@ -3261,9 +3131,9 @@ _SIZES = (
 # ``a``, and two layouts that leave 32 bits. The clamps run on the 64 bits
 # and their results are narrowed where they meet the 32-bit row indices: a
 # start of 2**32 - 3 is positive, so it is not clamped, and lies three rows
-# ahead of ``a`` (bit 31 of the narrowed start is set), which the placed
-# store's row shift counts; a start of -(2**32) + 5 is clamped to row 0; one
-# of 2**32 + 2**31 lies wholly ahead of ``a``.
+# ahead of ``a`` after narrowing. The prologue keeps this signed start and
+# the store uses each row's original route. A start of -(2**32) + 5 is
+# clamped to row 0. One of 2**32 + 2**31 lies wholly ahead of ``a``.
 _CLAMPED = (
     _ENDS,
     [-5, 60, 60, 61, 256],
@@ -3289,21 +3159,13 @@ def _owned_rows(
     expected = torch.full(
         (2, slots, weights.size(1)), _SENTINEL, dtype=a.dtype, device=a.device
     )
+    zero_row = a.new_zeros((a.size(1),), dtype=torch.float32)
+    reference_weights = weights.float()
     for (g, m), code in stored.items():
         row = groups[g][0] + m
-        if row < 0:
-            # ahead of ``a``: an index out of range in the source
-            # (KNOWN_GAPS.md, ``index-tensor-out-of-bounds``: the compiled
-            # source reads the memory in front of ``a`` there, reference
-            # mode's masked load reads zeros); the worklist does not store
-            # the row
-            continue
-        # behind the last row of ``a`` the source's masked gather reads
-        # zeros, and their result is stored
-        expected[code // slots, code % slots] = (
-            (a[row].float() @ weights[g].float().T).to(a.dtype)
-            if row < a.size(0)
-            else 0.0
+        source = a[row].float() if 0 <= row < a.size(0) else zero_row
+        expected[code // slots, code % slots] = (source @ reference_weights[g].T).to(
+            a.dtype
         )
     return expected
 
@@ -3321,8 +3183,8 @@ def _blackwell_device() -> None:
 # a 64-column last tile), two column tiles to a cluster, the immutable
 # inputs on whole column tiles (flat weights) and with a feature tail (the
 # rank-3 weights), a layout of split sizes (the others read offsets),
-# offsets whose start the source clamps (the placed store then counts rows
-# ahead of ``a`` only where the layout is wider than the row indices), the
+# offsets whose start the source clamps (narrowing a wider layout can
+# still give the prologue a signed start before ``a``), the
 # tiles in panels (two of the four column tiles a panel, and one panel of
 # every column tile with the immutable inputs), and the deepest operand ring
 # beside the staged subtile (ten stages of 128 rows by 224 columns, 2,304
@@ -3531,29 +3393,31 @@ _BEHIND_CASES: dict[str, tuple[int, dict[str, object], bool]] = {
 
 @pytest.mark.cuda
 @pytest.mark.parametrize("case", sorted(_BEHIND_CASES))
-def test_cuda_rows_behind_the_operand_are_stored_from_zeros(
+def test_cuda_rows_outside_the_operand_are_stored_from_zeros(
     case: str, record_property: Callable[[str, object], None]
 ) -> None:
-    """``a`` (16 MiB) ends where a block of managed memory ends, and a page
-    behind it that a launch touches is seen. Each layout has a group inside
-    ``a``, a group that runs past its last row and a group wholly behind it,
-    short ones and ones of four row tiles; a row behind the last row of ``a``
-    is stored as the result of zeros, and no launch touches a page there.
-    The pages the launches took are recorded with the test's result."""
+    """Groups cross either end of the 16 MiB packed operand or lie entirely
+    outside it. Their owner-checked destinations receive the contraction of
+    the masked rows. A nonfinite weight distinguishes that from storing a
+    literal zero. Managed pages on both sides record any stray fetches."""
     _blackwell_device()
     width, override, transposed = _BEHIND_CASES[case]
     rows, slots, n = 32768, 1024, 512
     packed = torch.randint(-2, 3, (rows, 256)).bfloat16()
     weights = torch.randint(-2, 3, (4, n, 256), device=DEVICE).bfloat16()
+    weights[:, :3, 0] = torch.tensor(
+        [float("inf"), -float("inf"), float("nan")], device=DEVICE, dtype=weights.dtype
+    )
     if transposed:
         weights = _transposed(weights)
     layouts = (
         [rows - 300, rows - 100, rows + 60, rows + 60, rows + 200],
         [rows - 700, rows - 300, rows + 200, rows + 200, rows + 700],
         [rows - 1, rows, rows + 1, rows + 129, rows + 385],
+        [-133, -130, 5, 9, 10],
+        [-5, 2, 2, 2, 2],
     )
-    tail = rows - 1024
-    host_rows, host_weights = packed[tail:].float(), weights.cpu().float()
+    host_weights = weights.cpu().float()
     ends = torch.tensor([0, 1, 2, 3, 4], device=DEVICE)
     routes = torch.full((4, rows), -1, dtype=torch.int32, device=DEVICE)
     owners = torch.full((2, slots), -1, dtype=torch.int32, device=DEVICE)
@@ -3580,35 +3444,26 @@ def test_cuda_rows_behind_the_operand_are_stored_from_zeros(
             new_routes, new_owners, stored = _tables(
                 groups, slots=slots, route_rows=rows, seed=seed
             )
-            expected = torch.full((2, slots, n), _SENTINEL, dtype=packed.dtype)
-            for (g, m), code in stored.items():
-                row = groups[g][0] + m
-                expected[code // slots, code % slots] = (
-                    (host_rows[row - tail] @ host_weights[g].T).to(packed.dtype)
-                    if row < rows
-                    else 0.0
-                )
-            assert any(groups[g][0] + m >= rows for g, m in stored)
+            expected = _owned_rows(packed, host_weights, groups, stored, slots)
+            assert any(not 0 <= groups[g][0] + m < rows for g, m in stored)
             ends.copy_(torch.tensor(offsets))
             routes.copy_(new_routes)
             owners.copy_(new_owners)
             first.fill_(_SENTINEL)
             second.fill_(_SENTINEL)
             kernel(a, weights, ends, routes, owners, first, second, "idiom", *_ALONE)
-            assert torch.equal(first.cpu(), expected[0]), (case, offsets)
-            assert torch.equal(second.cpu(), expected[1]), (case, offsets)
+            torch.testing.assert_close(
+                first.cpu(), expected[0], rtol=0, atol=0, equal_nan=True
+            )
+            torch.testing.assert_close(
+                second.cpu(), expected[1], rtol=0, atol=0, equal_nan=True
+            )
         touches = block.touches()
     record_property("operand_pages_touched", touches.tensor_pages)
     record_property("pages_touched_behind_operand", touches.past_end_pages)
     record_property("bytes_reached_behind_operand", touches.past_end_reach)
-    # The launches ran and their rows are right. A page touched behind the
-    # operand fails wherever it is seen; that none was touched is proved
-    # only where the launches' reads of the operand were seen.
-    assert touches.past_end_pages == 0, (
-        f"read up to {touches.past_end_reach} bytes behind the packed operand"
-    )
-    if not touches.observable:
-        pytest.skip("the kernel's page touches are not observable here")
+    record_property("pages_touched_before_operand", touches.front_pages)
+    touches.require_inside("the packed operand")
 
 
 # The words of the N,M worklist on the transposed weights of
