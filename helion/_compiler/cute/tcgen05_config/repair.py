@@ -206,6 +206,7 @@ from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CLUSTER_M
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PID_TYPE
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_STAGE_CONFIGS
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -264,6 +265,7 @@ from . import seeds
 from . import smem
 from . import surface
 from .knobs import _stored_block_n
+from .knobs import _tcgen05_mma_impl_allowed
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -2221,6 +2223,15 @@ def _fix_cluster_m2_search_config(
     # block_n=128; other candidates use the canonical block_n=256.
     if is_narrow_clc_aux_tma:
         block_sizes[n_index] = TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_N
+    elif state.member_count > 1 and not state.member_major:
+        # A members loop's pair stacks the members' tiles into its 256
+        # columns: the canonical member tile is the widest that fits.
+        member_cap = 1 << (
+            (TCGEN05_TWO_CTA_BLOCK_N // state.member_count).bit_length() - 1
+        )
+        member_bn = block_sizes[n_index]
+        if not (isinstance(member_bn, int) and 64 <= member_bn <= member_cap):
+            block_sizes[n_index] = member_cap
     else:
         block_sizes[n_index] = TCGEN05_TWO_CTA_BLOCK_N
     _fix_batched_cluster_n2_search_config(state, config, block_sizes[n_index])
@@ -7182,6 +7193,199 @@ def _clamp_l2_swizzle_size_to_shape(
     config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = clamped
 
 
+def _normalize_member_group(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Keep a members loop's config on the schedule its lowering renders
+    (``cute_mma._mma_member_chains``): the members' stacked B tiles in one
+    MMA of at most 256 columns, or member-major tiles (one member's tile
+    each, ``CuteTcgen05Config.member_major``); one 256-row tile at most (no
+    M-paired subtile; a CTA pair runs the 256-row tile), the monolithic
+    role-local producer with its static persistent schedule (the member
+    loads hoist their partitions there), one N cluster, no split-K, and one
+    epilogue warp group (the member stores share one C ring). Search
+    samples are repaired; explicit configs are told."""
+    members = state.member_count
+    if (
+        config.get(TCGEN05_MEMBER_MAJOR_CONFIG_KEY) is True
+        and not state.member_major_offered
+        and not state.member_major
+    ):
+        # The knob picks member-major tiles for a members loop that may run
+        # either form (``CuteTcgen05Config.member_major_offered``).
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{TCGEN05_MEMBER_MAJOR_CONFIG_KEY}=True runs a members loop on "
+                "member-major tiles; this kernel has no members loop that may "
+                "run them (disjoint fresh outputs, a grid over the MMA's (m, n))"
+            )
+        config[TCGEN05_MEMBER_MAJOR_CONFIG_KEY] = False
+    # A forced universal or warp MMA, and a flat launch (the only pid type
+    # where K tails keep the search off the persistent pipeline), lower the
+    # loop as it was lowered before members loops were admitted.
+    if (
+        members <= 1
+        or not _tcgen05_mma_impl_allowed()
+        or config.get("pid_type") == "flat"
+    ):
+        return
+    member_major = state.member_major_tiles(config)
+    fixes: dict[str, object] = {}
+    view = facts._matmul_config_view(state, config)
+    # (a members loop's block sizes are static ints)
+    if view is not None and all(isinstance(size, int) for size in view[0]):
+        blocks, m_index, n_index, _k_index = view
+        block_sizes = cast("list[int]", list(blocks))
+        # member-major tiles are one member's (``CuteTcgen05Config.member_major``)
+        cap = (
+            TCGEN05_TWO_CTA_BLOCK_N
+            if state.member_major
+            else 1 << ((TCGEN05_TWO_CTA_BLOCK_N // members).bit_length() - 1)
+        )
+        if isinstance(block_sizes[n_index], int) and block_sizes[n_index] > cap:
+            block_sizes[n_index] = cap
+        if isinstance(block_sizes[m_index], int) and (
+            block_sizes[m_index] > TCGEN05_TWO_CTA_BLOCK_M
+            # the pair runs the 256-row tile (no 128-row pair)
+            or config.get("tcgen05_cluster_m", 1) == 2
+        ):
+            block_sizes[m_index] = TCGEN05_TWO_CTA_BLOCK_M
+        if (
+            not state.member_major
+            and not state.member_b_k_major
+            and config.get("tcgen05_cluster_m", 1) == 2
+            and isinstance(block_sizes[n_index], int)
+            and block_sizes[n_index] < 128
+        ):
+            # a pair's N-major member shares are whole 64-column atoms
+            if cap >= 128:
+                block_sizes[n_index] = 128
+            else:
+                fixes["tcgen05_cluster_m"] = 1
+                fixes[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+                block_sizes[m_index] = min(
+                    cast("int", block_sizes[m_index]), TCGEN05_ONE_CTA_MAX_BLOCK_M
+                )
+        extents = state.matmul_compile_time_static_extents
+        if (
+            extents is not None
+            and config.get("tcgen05_cluster_m", 1) == 1
+            and not fixes.get("tcgen05_cluster_m")
+            and isinstance(block_sizes[m_index], int)
+            and isinstance(block_sizes[n_index], int)
+            and any(
+                isinstance(extent, int) and extent % block != 0
+                for extent, block in (
+                    (extents[0], block_sizes[m_index]),
+                    (extents[1], block_sizes[n_index]),
+                )
+            )
+        ):
+            # The one-CTA persistent launch runs whole tiles only.
+            whole = list(block_sizes)
+            # the MMA's narrowest N: tf32 32, fp8 16, 16-bit types 8
+            # (``cute_mma._mma_impl_matches_problem_shape``)
+            n_floor = {torch.float32: 32, torch.float8_e4m3fn: 16}.get(
+                cast("torch.dtype", state.matmul_input_dtype), 8
+            )
+            # and no narrower than the search's bounds, which the block
+            # sizes' own normalization keeps (an 8000-row loop's 64-row tile
+            # would go back to 128 rows, the M bound)
+            bounds = facts._matmul_search_bounds(state)
+            m_floor = 64 if bounds is None else max(64, bounds[0][0])
+            if bounds is not None:
+                n_floor = max(n_floor, bounds[1][0])
+            for index, extent, floor in (
+                (m_index, extents[0], m_floor),
+                (n_index, extents[1], n_floor),
+            ):
+                while (
+                    isinstance(extent, int)
+                    and whole[index] > floor
+                    and extent % whole[index]
+                ):
+                    whole[index] //= 2
+            if member_major and all(
+                not isinstance(extent, int) or extent % block == 0
+                for extent, block in (
+                    (extents[0], whole[m_index]),
+                    (extents[1], whole[n_index]),
+                )
+            ):
+                # member-major tiles are plain GEMM tiles: narrow them to
+                # whole tiles (a decode's 32 tokens take 32 columns)
+                block_sizes = whole
+            else:
+                # An output edge runs on the pair, whose TMA stores clip it.
+                fixes["tcgen05_cluster_m"] = 2
+                block_sizes[m_index] = TCGEN05_TWO_CTA_BLOCK_M
+                # a cluster runs the default loop orders
+                default_loop_orders = [
+                    spec._fill_missing() for spec in state.config_spec.loop_orders
+                ]
+                if (
+                    config.get("loop_orders", default_loop_orders)
+                    != default_loop_orders
+                ):
+                    fixes["loop_orders"] = default_loop_orders
+                if (
+                    not state.member_major
+                    and not state.member_b_k_major
+                    and block_sizes[n_index] < 128 <= cap
+                ):
+                    block_sizes[n_index] = 128
+        if block_sizes != list(blocks):
+            fixes["block_sizes"] = block_sizes
+    # (a config without one takes the default, a persistent pid type: flat
+    # and xyz are disallowed for members)
+    if "pid_type" in config and config["pid_type"] not in (
+        "persistent_blocked",
+        "persistent_interleaved",
+    ):
+        fixes["pid_type"] = "persistent_interleaved"
+    required: dict[str, object] = {
+        TCGEN05_STRATEGY_CONFIG_KEY: "role_local_monolithic",
+        TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "static_persistent",
+        TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 0,
+        "tcgen05_cluster_n": 1,
+        TCGEN05_SPLIT_K_CONFIG_KEY: 1,
+        TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 1,
+        # the member views and atoms take the default layouts
+        # (``cute_mma._tcgen05_member_group_refusal``)
+        "tcgen05_layout_strategy": "default",
+        # (the TVM-FFI launch and its flat role coordinates are a plain
+        # GEMM's default, ``seeds``)
+        "tcgen05_tvm_ffi_launch": False,
+        "tcgen05_flat_role_coordinates": False,
+        "tcgen05_layout_overrides_epi_tile_m": None,
+        "tcgen05_layout_overrides_epi_tile_n": None,
+        "tcgen05_layout_overrides_smem_swizzle_a": None,
+        "tcgen05_layout_overrides_smem_swizzle_b": None,
+        "tcgen05_layout_overrides_d_store_box_n": None,
+    }
+    fixes.update(
+        {
+            key: value
+            for key, value in required.items()
+            if key in config and config[key] != value
+        }
+    )
+    if not fixes:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(
+            (
+                f"a members loop runs its {members} members on member-major whole tiles"
+                if member_major
+                else f"a members loop stacks its {members} members' B tiles into "
+                "one MMA of at most 256 columns"
+            )
+            + " on the monolithic role-local persistent pipeline; the config "
+            f"differs in {sorted(fixes)}"
+        )
+    config.update(fixes)
+
+
 def normalize_pre_pid_type(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -7197,6 +7401,7 @@ def normalize_pre_pid_type(
     optional_fragments = surface.optional_fragments(state)
     optional_search_fragments = surface.optional_fragments(state, for_search=True)
     if state.search_enabled:
+        _normalize_member_group(state, config, fix_invalid=fix_invalid)
         for key, fragment in optional_fragments.items():
             if key in config:
                 if key == "tcgen05_ab_stages" and (
@@ -7564,6 +7769,8 @@ def normalize_pre_pid_type(
             other_protocol = (
                 f"{GROUPED_ROW_UNION_KEY}={config[GROUPED_ROW_UNION_KEY]!r}"
             )
+        elif state.member_count > 1:
+            other_protocol = "a members loop (stores sharing one C ring)"
         if other_protocol is not None:
             if fix_invalid:
                 config[TCGEN05_C_STORE_MODE_CONFIG_KEY] = TCGEN05_C_STORE_MODE_NORMAL
@@ -8468,3 +8675,5 @@ def normalize_strategy(
         # is re-judged here, after the split and the fallback it reads
         # (same fixed-point rule as the hoist above).
         _fix_persistent_grid_cap_search_config(state, config)
+    # the repairs above may move a members loop's config off its schedule
+    _normalize_member_group(state, config, fix_invalid=fix_invalid)

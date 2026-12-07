@@ -388,6 +388,14 @@ def _resolve_plan_arg_positions(
                     arg_name in host_arg_positions
                 ):
                     resolved[key[:-5] + "_bind_idx"] = host_arg_positions[arg_name]
+        # A members loop's B tensors, or its A tensors under one B
+        # (``cute_mma._mma_member_chains``).
+        for side in ("rhs", "lhs"):
+            member_names = resolved.pop(f"{side}_member_names", None)
+            if isinstance(member_names, list):
+                resolved[f"{side}_member_idxs"] = [
+                    launcher_arg_positions[str(name)] for name in member_names
+                ]
         # The cute_mma_dag alias guard names every tensor argument of its
         # program (the names stay for the launcher's error message).
         tensor_names = resolved.get("tensor_names")

@@ -24,6 +24,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -126,6 +128,23 @@ class CuteTcgen05Config:
         # (``cute_mma._batched_tf32_tma_operands``).
         self.search_planned: bool = False
         self.matmul_block_ids: tuple[int, int, int] | None = None
+        # A members loop (``cute_mma._mma_member_chains``) stacks this many
+        # members' B tiles into one MMA: its B stage and its epilogue tile are
+        # ``member_count`` times the tile N wide (``smem.stacked_bn``).
+        self.member_count: int = 1
+        # its B operands' majorness: an N-major member share per CTA is
+        # whole 64-column swizzle atoms
+        self.member_b_k_major: bool = True
+        # Too many members for one MMA (``cute_mma.tcgen05_member_major``):
+        # each tile is one member's, so the stage and the epilogue tile are
+        # a plain GEMM's.
+        self.member_major: bool = False
+        # Members that stack into one MMA and may run member-major tiles
+        # instead (``cute_mma.tcgen05_member_major_offered``): the
+        # ``tcgen05_member_major`` knob picks the form.  The SMEM, TMEM and
+        # tile caps stay the stacked form's, which bound a member-major
+        # tile's (one member's B stage and epilogue tile are narrower).
+        self.member_major_offered: bool = False
         # Separate device launches may own independent native contractions.
         # They share pipeline knobs, but never a single matrix-axis projection.
         self.materialized_matmul_block_ids: tuple[tuple[int, int, int], ...] = ()
@@ -528,6 +547,16 @@ class CuteTcgen05Config:
         return (
             " (the thread-local epilogue planner declined this kernel: "
             f"{self.epilogue_decline})"
+        )
+
+    def member_major_tiles(self, config: Mapping[str, object]) -> bool:
+        """Whether ``config`` runs this members loop on member-major tiles:
+        its members do not stack into one MMA (``member_major``), or they
+        may and the ``tcgen05_member_major`` knob asks for it
+        (``member_major_offered``)."""
+        return self.member_major or (
+            self.member_major_offered
+            and config.get(TCGEN05_MEMBER_MAJOR_CONFIG_KEY) is True
         )
 
     @property

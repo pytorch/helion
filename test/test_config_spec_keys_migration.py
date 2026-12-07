@@ -228,7 +228,8 @@ _BASE_VALID_KEYS = """
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
     tcgen05_layout_overrides_smem_swizzle_b tcgen05_layout_strategy
-    tcgen05_materialized_pdl tcgen05_num_epi_warps tcgen05_persistence_model
+    tcgen05_materialized_pdl tcgen05_member_major tcgen05_num_epi_warps
+    tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_exchange
@@ -436,7 +437,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
     tcgen05_layout_overrides_smem_swizzle_b tcgen05_layout_strategy
-    tcgen05_materialized_pdl tcgen05_num_epi_warps tcgen05_persistence_model
+    tcgen05_materialized_pdl tcgen05_member_major tcgen05_num_epi_warps
+    tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_exchange
@@ -719,7 +721,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
     tcgen05_layout_overrides_smem_swizzle_b tcgen05_layout_strategy
-    tcgen05_materialized_pdl tcgen05_num_epi_warps tcgen05_persistence_model
+    tcgen05_materialized_pdl tcgen05_member_major tcgen05_num_epi_warps
+    tcgen05_persistence_model
     tcgen05_persistent_grid_cap tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_exchange

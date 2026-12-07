@@ -387,6 +387,48 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # ``tcgen05_split_k``: CTA-uniform predicate naming the tile's last
     # arriving split (the only CTA that runs the output stores).
     split_k_last: str = ""
+    # A members loop's store (``cute_mma._mma_member_chains``): the member
+    # whose columns it drains, the member count and the member tile's N.
+    # The accumulator holds ``member_count * member_bn`` columns (``bn``).
+    member_index: int = 0
+    member_count: int = 1
+    member_bn: int = 0
+    # Whether a CTA pair splits every member's rows in halves, one per CTA
+    # (the accumulator's columns then run half 0 of each member, then half 1).
+    member_halves: bool = False
+    # Member-major tiles (``cute_mma._tcgen05_member_major_tiles``: required,
+    # ``cute_mma.tcgen05_member_major``, or picked by the
+    # ``tcgen05_member_major`` knob): the accumulator is one member's tile,
+    # and only the store of the tile's member runs
+    # (``if <member_index_var> == member_index``).
+    member_major: bool = False
+    member_index_var: str | None = None
+
+    @property
+    def source_tile_n(self) -> int:
+        # a member store's destination tile is its member's
+        if self.member_count > 1:
+            return self.member_bn
+        return super().source_tile_n
+
+    def member_acc_subtile(self, subtile: str, count: str) -> str:
+        """The accumulator subtile that destination subtile ``subtile`` of a
+        member store reads, of the ``count`` its member owns (a members
+        loop, ``cute_mma._mma_member_chains``); ``subtile`` itself
+        otherwise. On a CTA pair each CTA's B stage stacks half of every
+        member, so member ``g``'s columns are ``[v * G * h + g * h, ... + h)``
+        for halves ``v = 0, 1`` of ``h = count // 2`` subtiles each.
+        """
+        if self.member_count <= 1 or self.member_major:
+            return f"cutlass.Int32({subtile})"
+        g, members = self.member_index, self.member_count
+        if self.member_halves:
+            half = f"({count} // 2)"
+            return (
+                f"cutlass.Int32(({subtile} // {half}) * ({members} * {half}) "
+                f"+ {g} * {half} + {subtile} % {half})"
+            )
+        return f"cutlass.Int32({g} * {count} + {subtile})"
 
     # The persistent split's partial exchange (rendered source,
     # ``split_k_exchange.render_split_k_exchange_persistent``): the epilogue
@@ -428,6 +470,13 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     @property
     def has_explicit_epilogue_tile(self) -> bool:
         return self.explicit_epi_tile_m is not None
+
+
+def tcgen05_store_site_key(value: CuteTcgen05StoreValue) -> int:
+    """The key of an accumulator's store sites: its pipeline's lifecycle,
+    which the store values of one accumulator share (the members loop's
+    per-member values, ``cute_mma._mma_member_chains``)."""
+    return id(value.lifecycle_context)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1049,8 +1098,9 @@ class CuteDeviceFunctionState:
         scope. Releasing before its final store would let an independent MMA
         role reuse TMEM while a later epilogue still reads the old tile.
         """
-        value_id = id(value)
-        emitted = self.tcgen05.emitted_store_nodes.setdefault(value_id, set())
+        emitted = self.tcgen05.emitted_store_nodes.setdefault(
+            tcgen05_store_site_key(value), set()
+        )
         expected = value.output_stores
         if expected is None:
             if emitted:

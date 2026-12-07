@@ -144,6 +144,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
@@ -1643,6 +1644,10 @@ def optional_fragments(
         fragments[TCGEN05_SPLIT_K_CONFIG_KEY] = EnumFragment(
             TCGEN05_SPLIT_K_SEARCH_CHOICES
         )
+    if not for_search or state.member_major_offered:
+        # A members loop that stacks its members into one MMA may run
+        # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).
+        fragments[TCGEN05_MEMBER_MAJOR_CONFIG_KEY] = BooleanFragment()
     if not for_search or split_k_exchange_search_enabled(state):
         # The K-split cluster's partials in fp32 or rounded to the 16-bit
         # output (``_normalize_split_k_exchange`` keeps "output" on a
@@ -1805,6 +1810,8 @@ def optional_fragments(
     # mode on the plain protocol.
     direct_store_inert = (
         state.epilogue_fanout_search_enabled
+        # a members loop's stores share one TMA-store C ring
+        or state.member_count > 1
         or state.grouped_full_coverage_eligible
         or state.grouped_row_union_eligible
         or state.grouped_row_union_cluster4_eligible

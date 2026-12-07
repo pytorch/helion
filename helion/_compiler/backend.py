@@ -28,6 +28,7 @@ from .utils import is_full_slice
 if TYPE_CHECKING:
     import ast
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     import sympy
     from torch._inductor.ops_handler import OpsHandler
@@ -1108,6 +1109,14 @@ class Backend(abc.ABC):
     ) -> str:
         """Generate backend-specific grid index expression from an offset."""
         raise exc.BackendUnsupported(self.name, "grid index")
+
+    def leading_virtual_pid_axis(
+        self, device_function: DeviceFunction, block_ids: Sequence[int]
+    ) -> tuple[str, int] | None:
+        """A PID axis the backend runs ahead of a root grid's own axes, as
+        ``(pid variable, extent)``, or None. It has no block size, offset or
+        index of its own: the backend's codegen reads its pid variable."""
+        return None
 
     def loop_index_expr(
         self, offset_var: str, block_size_var: str, dtype: str, *, axis: int

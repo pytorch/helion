@@ -113,6 +113,13 @@ if TYPE_CHECKING:
     from . import CuteTcgen05Config
 
 
+def stacked_bn(state: CuteTcgen05Config, bn: int) -> int:
+    """The MMA N of a tile N ``bn``: a members loop stacks its members' B
+    tiles into one MMA (``CuteTcgen05Config.member_count``), so its B stage
+    and its epilogue tile are that many tiles wide."""
+    return bn * (1 if state.member_major else state.member_count)
+
+
 def _one_cta_pipeline_stage_limit(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> int | None:
@@ -464,7 +471,7 @@ def ab_stages_three_fits(
     return _ab_stages_fit_constraints(
         constraints=state.ab_stages_three_search_constraints,
         bm=bm,
-        bn=bn,
+        bn=stacked_bn(state, bn),
         bk=bk,
         cluster_m=cluster_m,
         ab_stages=ab_stages,
@@ -589,6 +596,7 @@ def default_layout_smem_bytes(
     stages past the ones the small-allocation allowance covers
     (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``).
     """
+    bn = stacked_bn(state, bn)
     constraints = state.ab_stages_three_search_constraints
     facts = state.rowvec_aux_facts
     if constraints is None or cluster_m not in (1, 2):
@@ -650,9 +658,14 @@ def default_layout_smem_bytes(
     # analyzed stores; without them the constraints' store count (the
     # traced stores, all ``default_layout_smem_fits`` has) prices the
     # rings.
-    c_bytes *= max(
-        1,
-        facts.output_count if facts is not None else constraints.output_stores,
+    # A members loop's stores share one C ring (``store_epilogue``).
+    c_bytes *= (
+        1
+        if state.member_count > 1
+        else max(
+            1,
+            facts.output_count if facts is not None else constraints.output_stores,
+        )
     )
     # The staged aux rings take the plan's with-source subtile whatever
     # the C ring's tile is (``cute_mma``: ``tcgen05_epi_tile``).
@@ -795,6 +808,7 @@ def c_stages_fits(
     c_stages: int,
     has_source_c: bool,
 ) -> bool:
+    bn = stacked_bn(state, bn)
     # Invariant: a deeper C-store ring (``tcgen05_c_stages=4``) is admitted
     # only when AB + C fit the ``tcgen05_ab_stages=3`` SMEM envelope (same
     # dtype bytes and per-CTA budget after the non-AB reservation); otherwise
@@ -1831,6 +1845,7 @@ def max_ab_stages_that_fit(
         >>> smem.max_ab_stages_that_fit(state, bm=256, bn=256, bk=64, cluster_m=2)
         6  # BF16 fits 6 stages, as FP32 does at bk=32
     """
+    bn = stacked_bn(state, bn)
     constraints = state.ab_stages_three_search_constraints
     if constraints is None or bm <= 0 or bn <= 0 or bk <= 0:
         return 0

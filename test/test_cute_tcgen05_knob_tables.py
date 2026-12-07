@@ -106,6 +106,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_l2_swizzle_size",
         "tcgen05_large_bn_proof",
         "tcgen05_materialized_pdl",
+        "tcgen05_member_major",
         "tcgen05_num_epi_warps",
         "tcgen05_persistent_grid_cap",
         "tcgen05_region_ab_stages",

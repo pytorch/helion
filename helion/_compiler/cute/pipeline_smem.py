@@ -197,11 +197,17 @@ def row_reduction_partials_take(
 
 
 def has_other_store(
-    graphs: Sequence[GraphInfo], store: torch.fx.Node, matmul: torch.fx.Node
+    graphs: Sequence[GraphInfo],
+    store: torch.fx.Node,
+    matmul: torch.fx.Node,
+    *,
+    ring_sharing: frozenset[torch.fx.Node] = frozenset(),
 ) -> bool:
     """Whether any graph stores to memory other than through ``store`` or the
     row-reduction sinks of ``matmul`` (``tcgen05.row_reduction``), which own
-    no C ring; their hand-off is the facts' ``exchange_bytes``."""
+    no C ring; their hand-off is the facts' ``exchange_bytes``.
+    ``ring_sharing``: stores that drain through ``store``'s C ring (a
+    members loop's other members, ``cute_mma._mma_member_chains``)."""
     from ...language import memory_ops
     from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
@@ -211,6 +217,7 @@ def has_other_store(
         and other.target is memory_ops.store
         and other is not store
         and other not in sinks
+        and other not in ring_sharing
         for graph in graphs
         for other in graph.graph.nodes
     )
@@ -335,8 +342,15 @@ def analyze_pipeline_smem_facts(
             ):
                 return None
     # A second output can introduce another store ring, even when it does not
-    # consume this MMA. Do not borrow its memory for the AB pipeline.
-    if has_other_store(graphs, store, node):
+    # consume this MMA. Do not borrow its memory for the AB pipeline. A
+    # members loop's other members store through this store's ring.
+    member_stores: set[torch.fx.Node] = set()
+    for chain_node in candidate.member_chains[1:]:
+        member_chain_stores = analyze_tcgen05_matmul_store_chains(graphs, chain_node)
+        if member_chain_stores is None or len(member_chain_stores) != 1:
+            return None
+        member_stores.add(member_chain_stores[0][0])
+    if has_other_store(graphs, store, node, ring_sharing=frozenset(member_stores)):
         return None
     output_node = store.args[0]
     if not isinstance(output_node, torch.fx.Node):
