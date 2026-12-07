@@ -3237,6 +3237,16 @@ def _supports_emitted_counter_plan_lowering(
     )
 
 
+def _kept_continuation(
+    plan: ReadinessCounterPlan, kept: Iterable[tuple[int, ReadinessConsumer]]
+) -> int | None:
+    """The index of ``plan``'s continuation among the ``(index, consumer)``
+    pairs it keeps."""
+    index = plan.continuation_consumer_index
+    indices = [old for old, _consumer in kept]
+    return None if index is None or index not in indices else indices.index(index)
+
+
 def _finalize_emitted_synchronization(
     *,
     readiness_graph: ReadinessGraph,
@@ -3313,14 +3323,7 @@ def _finalize_emitted_synchronization(
                 plan,
                 producers=producers,
                 consumers=consumers,
-                continuation_consumer_index=next(
-                    (
-                        new
-                        for new, (old, _consumer) in enumerate(kept)
-                        if old == plan.continuation_consumer_index
-                    ),
-                    None,
-                ),
+                continuation_consumer_index=_kept_continuation(plan, kept),
             )
         )
     retained_counters = _without_counter_ordered_waits(
@@ -3458,14 +3461,7 @@ def _without_counter_ordered_waits(
                     )
                     for index, consumer in kept
                 ),
-                continuation_consumer_index=next(
-                    (
-                        new
-                        for new, (old, _consumer) in enumerate(kept)
-                        if old == plan.continuation_consumer_index
-                    ),
-                    None,
-                ),
+                continuation_consumer_index=_kept_continuation(plan, kept),
             )
         )
     return tuple(result)
