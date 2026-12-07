@@ -68,13 +68,13 @@ def chunk(
     ranks' symmetric partials in rank order, or one AR'd output). ``fn_pad`` [32, 4, H]
     BF16: the hc fn rows (pre 0:4, post 4:8, comb 8:24, zero 24:32) per stream; the 24
     mixes are 4 MMAs (BF16 x BF16 products are exact, FP32 sums) into ``mix_part``
-    [S, 8, 32]. ``ksplit`` > 1: each part is [ksplit, T, H] (a K-split producer's
-    partials), summed split-major over the ranks (a fixed order). ``mix_t`` [8, 32, S]:
+    [S, 8, 32]. Parts of 3 dims, [ksplit, T, H] (a K-split producer's partials; any
+    ``ksplit``, 1 included), are summed split-major over the ranks (a fixed order). ``mix_t`` [8, 32, S]:
     the mixes token-major too (``finalize`` reads them), ``gram_part`` [8, 4, 4, S]
     and ``sq_part`` [8, S] token-major. ``comb_tile``: ``comb`` is the
     tile's final comb itself, an [8, 4, 4] value (the caller's), else the [T, 4, 4]
     tensor. Every load is issued before any arithmetic or store."""
-    if ksplit > 1:
+    if parts[0].ndim == 3:
         xs = [p[s, tt, tc] for s in range(ksplit) for p in parts]
     else:
         xs = [p[tt, tc] for p in parts]

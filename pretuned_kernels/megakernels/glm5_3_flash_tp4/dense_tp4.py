@@ -68,9 +68,13 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-# K splits of the down GEMM (6 K steps of 512; the symmetric buffer's shape
-# carries it into the kernel)
-DOWN_SPLITS = 2
+
+def down_splits(tokens: int) -> int:
+    """K splits of the down GEMM (6 K steps of 512; the symmetric buffer's shape
+    carries it into the kernel): two for one request (64 down tasks), one over 8
+    rows, where the all-reduce's bytes (it moves every split's partial to every
+    rank in band) outweigh the split's parallelism (30 rows: -4.6 us a launch)."""
+    return 2 if tokens <= 8 else 1
 
 
 @helion.kernel(
@@ -92,7 +96,7 @@ def glmf_dense_tp4(
     input_scale,  # [T, 8, 32] e4m3
     act_q,  # [T, I / 2] uint8: the NVFP4 activation
     act_scale,  # [T, I / 16] e4m3
-    symmetric_partial,  # [DOWN_SPLITS, T, 4096] bf16 symmetric memory: this rank's down partials
+    symmetric_partial,  # [down_splits(T), T, 4096] bf16 symmetric memory: this rank's down partials
     # the mHC boundary after the FFN (``_mhc``, as ``moe_tp4``)
     r,  # [T, 4, 4096] bf16
     post,  # [T, 4] fp32
@@ -318,7 +322,7 @@ SCRATCH_ORDER = ("input_q", "input_scale", "act_q", "act_scale")
 def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
     """The (shape, dtype) of the symmetric buffer (rendezvoused on the TP group) the
     kernel writes this rank's down split partials into and reads the peers' from."""
-    return (DOWN_SPLITS, tokens, _setup.HIDDEN), torch.bfloat16
+    return (down_splits(tokens), tokens, _setup.HIDDEN), torch.bfloat16
 
 
 def prepared_weights(w: dict) -> dict:
