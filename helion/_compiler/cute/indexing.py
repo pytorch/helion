@@ -16,6 +16,8 @@ from ...language.view_ops import subscript
 if TYPE_CHECKING:
     import ast
 
+    from ..compile_environment import CompileEnvironment
+
 
 @dataclasses.dataclass(frozen=True)
 class CuteAffineRangeIndex:
@@ -189,6 +191,121 @@ def is_cute_unit_stride_iota_index(node: object) -> bool:
             or (is_scalar(lhs) and is_cute_unit_stride_iota_index(rhs))
         )
     return is_cute_unit_stride_iota_index(lhs) and is_scalar(rhs)
+
+
+def _tile_index_block_id(env: CompileEnvironment, tile_index_node: Node) -> int | None:
+    tile_symbol = tile_index_node.args[0]
+    if isinstance(tile_symbol, Node):
+        tile_symbol = tile_symbol.meta.get("val")
+    if isinstance(tile_symbol, torch.SymInt):
+        sym = tile_symbol._sympy_()
+        for block in env.block_sizes:
+            if block.symbol() == sym:
+                return block.block_id
+    if isinstance(tile_symbol, (int, torch.SymInt)):
+        return env.resolve_block_id(tile_symbol)
+    return None
+
+
+def match_cute_flat_row_tile_index(
+    env: CompileEnvironment,
+    node: object,
+) -> tuple[Node, tuple[int | torch.SymInt, ...]] | None:
+    """Match a 1-D flat index ``row_offset(outer_tiles) + tile.index`` whose
+    non-lane terms are independent of ``tile`` and carry explicit integer/SymInt
+    factors: ``(tile_index node, factors)``, or ``None``.
+
+    Used for flattened scatter/shuffle stores (e.g. ``out0[tile_x.index +
+    784 * (tile_y.index // 2) + 45472 * (tile_y.index % 2) + 90944 *
+    tile_z.index + 22736]``) where every outer term is a multiple of V so the
+    V lanes along ``tile_x`` address V consecutive aligned elements of ``out0``.
+    """
+
+    def _scalar(value: object) -> int | torch.SymInt | None:
+        if isinstance(value, Node):
+            value = value.meta.get("val")
+        return value if isinstance(value, (int, torch.SymInt)) else None
+
+    summands: list[tuple[object, int]] = []
+
+    def _collect(term: object, sign: int) -> bool:
+        unwrapped = unwrap_cute_broadcast_index(term)
+        if unwrapped is None:
+            summands.append((term, sign))
+            return True
+        if unwrapped.op == "call_function" and unwrapped.kwargs.get("alpha", 1) == 1:
+            if unwrapped.target in (operator.add, torch.ops.aten.add.Tensor):
+                if len(unwrapped.args) < 2:
+                    return False
+                return _collect(unwrapped.args[0], sign) and _collect(
+                    unwrapped.args[1], sign
+                )
+            if unwrapped.target in (operator.sub, torch.ops.aten.sub.Tensor):
+                if len(unwrapped.args) < 2:
+                    return False
+                return _collect(unwrapped.args[0], sign) and _collect(
+                    unwrapped.args[1], -sign
+                )
+        summands.append((unwrapped, sign))
+        return True
+
+    if not _collect(node, 1) or len(summands) < 2:
+        return None
+    tile_nodes = [
+        (idx, term)
+        for idx, (term, sign) in enumerate(summands)
+        if sign == 1
+        and isinstance(term, Node)
+        and term.op == "call_function"
+        and term.target is tile_index
+    ]
+    if len(tile_nodes) != 1:
+        return None
+    tile_pos, tile_node = tile_nodes[0]
+    bid = _tile_index_block_id(env, tile_node)
+    if bid is None:
+        return None
+
+    depends_memo: dict[Node, bool] = {}
+
+    def _depends_on_bid(n: object) -> bool:
+        if not isinstance(n, Node):
+            return False
+        if n in depends_memo:
+            return depends_memo[n]
+        if n.op == "call_function" and n.target is tile_index:
+            res = _tile_index_block_id(env, n) == bid
+        else:
+            res = any(_depends_on_bid(inp) for inp in n.all_input_nodes)
+        depends_memo[n] = res
+        return res
+
+    factors: list[int | torch.SymInt] = []
+    for idx, (term, _sign) in enumerate(summands):
+        if idx == tile_pos:
+            continue
+        if _depends_on_bid(term):
+            return None
+        if (s := _scalar(term)) is not None:
+            factors.append(s)
+            continue
+        unwrapped = unwrap_cute_broadcast_index(term)
+        if (
+            unwrapped is not None
+            and unwrapped.op == "call_function"
+            and unwrapped.target
+            in (operator.mul, torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar)
+            and len(unwrapped.args) == 2
+        ):
+            lhs, rhs = unwrapped.args
+            if (s := _scalar(lhs)) is not None:
+                factors.append(s)
+                continue
+            if (s := _scalar(rhs)) is not None:
+                factors.append(s)
+                continue
+        return None
+    return tile_node, tuple(factors)
 
 
 def match_cute_shifted_tile_index(

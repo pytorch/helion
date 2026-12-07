@@ -223,3 +223,128 @@ def test_masked_sub16b_and_batch_loop_staging_match_eager(case: str) -> None:
     assert code.count("alloc_smem(") == want_smem, code
     kernel(*args)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def _dual_layout_add_cuda(
+    a: torch.Tensor, b: torch.Tensor, out_nchw: torch.Tensor, out_nhwc: torch.Tensor
+) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out_nchw.size()):
+        val = (
+            a[tile_z, tile_y, tile_x].to(torch.float32)
+            + b[tile_z, tile_y, tile_x].to(torch.float32)
+        ).to(out_nchw.dtype)
+        out_nchw[tile_z, tile_y, tile_x] = val
+        out_nhwc[tile_z, tile_y, tile_x] = val
+
+
+def _flat_shuffle_two_outputs_cuda(
+    a: torch.Tensor, b_nhwc: torch.Tensor, out: torch.Tensor
+) -> None:
+    n, c, hw = a.size()
+    for tile_z, tile_y, tile_x in hl.tile([n, c, hw]):
+        v0 = a[tile_z, tile_y, tile_x]
+        v1 = b_nhwc[tile_z, tile_y, tile_x]
+        base = (
+            tile_x.index
+            + hw * (tile_y.index.reshape([tile_y, 1]) // 2)
+            + (hw * c) * (tile_y.index.reshape([tile_y, 1]) % 2)
+            + (2 * hw * c) * tile_z.index.reshape([tile_z, 1, 1])
+        )
+        out[base] = v0
+        out[(hw * (c // 2)) + base] = v1
+
+
+def test_staged_transposed_store_and_flat_shuffle_cuda() -> None:
+    """GPU numerics for dual-layout staged loads+stores (single-slice and
+    batch-loop with masked non-pow2 C=40), 1-D flat-row shifted vectorized
+    stores beside a staged NHWC load against an independent eager reference,
+    and partial-packet shifted stores staying scalar."""
+    torch.manual_seed(0)
+    a = torch.randn(8, 196, 40, device=DEVICE, dtype=torch.bfloat16).transpose(1, 2)
+    b = torch.randn(8, 196, 40, device=DEVICE, dtype=torch.bfloat16).transpose(1, 2)
+    expected = (a.float() + b.float()).to(torch.bfloat16)
+    for z_block in (1, 2):
+        out_nchw = torch.full(
+            (8, 40, 196), 12345.0, device=DEVICE, dtype=torch.bfloat16
+        )
+        out_nhwc = torch.full(
+            (8, 196, 40), 12345.0, device=DEVICE, dtype=torch.bfloat16
+        ).transpose(1, 2)
+        k_dual = helion.kernel(
+            _dual_layout_add_cuda,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config.from_dict(
+                {
+                    "block_sizes": [z_block, 32, 32],
+                    "num_threads": [1, 16, 8],
+                    "cute_vector_widths": [1, 1, 4],
+                    "cute_staged_load": True,
+                }
+            ),
+        )
+        bound_dual = k_dual.bind((a, b, out_nchw, out_nhwc))
+        code_dual = bound_dual.to_code(
+            bound_dual.config_spec.normalized_config(k_dual.configs[0])
+        )
+        assert "_cta_store = cute.arch.alloc_smem(" in code_dual
+        k_dual(a, b, out_nchw, out_nhwc)
+        torch.testing.assert_close(out_nchw, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out_nhwc, expected, rtol=0, atol=0)
+
+    n, c, hw = 8, 58, 196
+    x0 = torch.randn(n, c, hw, device=DEVICE, dtype=torch.bfloat16)
+    x1 = torch.randn(n, hw, c, device=DEVICE, dtype=torch.bfloat16).transpose(1, 2)
+    out_stg = torch.full(
+        (n * (2 * c) * hw,), 12345.0, device=DEVICE, dtype=torch.bfloat16
+    )
+    k_shuf_stg = helion.kernel(
+        _flat_shuffle_two_outputs_cuda,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config.from_dict(
+            {
+                "block_sizes": [1, 32, 32],
+                "num_threads": [1, 16, 8],
+                "cute_vector_widths": [1, 1, 4],
+                "cute_staged_load": True,
+            }
+        ),
+    )
+    bound_shuf = k_shuf_stg.bind((x0, x1, out_stg))
+    code_shuf = bound_shuf.to_code(
+        bound_shuf.config_spec.normalized_config(k_shuf_stg.configs[0])
+    )
+    assert code_shuf.count("_cute_store_u16_vec(") == 2
+    assert "_cta_image = cute.arch.alloc_smem(" in code_shuf
+    k_shuf_stg(x0, x1, out_stg)
+    # Independent eager PyTorch scatter reference.
+    z_idx = torch.arange(n, device=DEVICE).view(n, 1, 1)
+    y_idx = torch.arange(c, device=DEVICE).view(1, c, 1)
+    x_idx = torch.arange(hw, device=DEVICE).view(1, 1, hw)
+    base_idx = x_idx + hw * (y_idx // 2) + (hw * c) * (y_idx % 2) + (2 * hw * c) * z_idx
+    out_eager = torch.full_like(out_stg, 12345.0)
+    out_eager.scatter_(0, base_idx.reshape(-1), x0.reshape(-1))
+    out_eager.scatter_(
+        0, (base_idx + hw * (c // 2)).reshape(-1), x1.contiguous().reshape(-1)
+    )
+    torch.testing.assert_close(out_stg, out_eager, rtol=0, atol=0)
+
+    # Shifted 1-D store with partial trailing packet (133 % 4 != 0) keeps
+    # scalar stores and writes index 132 without dropping it.
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config.from_dict(
+            {"block_sizes": [128], "num_threads": [32], "cute_vector_widths": [4]}
+        ),
+    )
+    def _shifted_partial(src: torch.Tensor, dst: torch.Tensor) -> None:
+        (m,) = src.size()
+        for t in hl.tile(m):
+            dst[t.index + 8] = src[t]
+
+    src128 = torch.randn(128, device=DEVICE, dtype=torch.float32)
+    dst133 = torch.zeros(133, device=DEVICE, dtype=torch.float32)
+    _shifted_partial(src128, dst133)
+    torch.testing.assert_close(dst133[8:133], src128[:125], rtol=0, atol=0)
