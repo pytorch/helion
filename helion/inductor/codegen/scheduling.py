@@ -45,6 +45,7 @@ from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
 from .kernel import HelionKernel
 from .kernel import masked_parts
+from .kernel import partials_sum_source
 from .overrides import HelionOverrides
 from .sequence import module_key
 from .sequence import predecessor
@@ -212,6 +213,32 @@ def check_supported(nodes: Iterable[BaseSchedulerNode]) -> None:
         name for node in nodes for name in unsupported(cast("SchedulerNode", node))
     ):
         raise Unsupported(", ".join(missing))
+
+
+def define_partials_sum(splits: int, rnumel: int) -> str:
+    """The name of the wrapper's Helion kernel that sums a mix-order
+    reduction's float32 [splits, rnumel] partials over the splits
+    (HelionKernel.mix_order_partial_finishes()), defined once per shape and
+    tuned on its first call alone."""
+    source = partials_sum_source(splits, rnumel)
+    wrapper = V.graph.wrapper_code
+    if source in wrapper.src_to_kernel:
+        return wrapper.src_to_kernel[source]
+    name = f"helion_partials_sum_{wrapper.next_kernel_suffix()}"
+    wrapper.src_to_kernel[source] = name
+    wrapper.add_import_once("from torch._inductor.codecache import PyCodeCache")
+    if helion_config.tune_in_sequence:
+        wrapper.add_import_once(
+            "from helion.inductor.kernel_sequence import "
+            "in_sequence as helion_in_sequence"
+        )
+    wrapper.define_kernel(
+        name,
+        HelionScheduling.format_kernel_definition(name, source),
+        gpu=False,
+        standalone=True,
+    )
+    return name
 
 
 class HelionScheduling(SIMDScheduling):
@@ -440,7 +467,11 @@ class HelionScheduling(SIMDScheduling):
                     out0[tile_y, tile_x, :] = tmp20.to(torch.bfloat16)
                     part0 = part0 + torch.sum(tmp25, 1)
                 ws[0, tile_y, :] = part0
-        and then
+        and then (see ``HelionKernel.mix_order_partial_finishes()``)
+            buf3 = helion_partials_sum_1(
+                workspace_0[0 : 4608000].view(9000, 512)
+            ).view([512])
+        or, at ``autotune_effort="none"`` or with dynamic extents,
             buf3 = workspace_0[0 : 4608000].view(9000, 512).sum(dim=0).view([512])"""
         check_supported(node.get_nodes())
         numel, _ = MixOrderReduction.get_numel_rnumel(node.node1)

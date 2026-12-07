@@ -215,22 +215,29 @@ def helion_sources(
     fn: Callable[..., Any],
     *args: torch.Tensor,
     backend: str = "cute",
+    autotune_effort: str = "none",
     **options: object,
 ) -> list[str]:
     """The Helion kernels helion.inductor writes for `fn` over the fake CUDA
-    tensors `args` (cuda_tensor()), at autotune effort none, with Inductor's
-    `options`."""
-    return SOURCE_RE.findall(helion_output_code(fn, *args, backend=backend, **options))
+    tensors `args` (cuda_tensor()), at `autotune_effort` (none by default),
+    with Inductor's `options`."""
+    return SOURCE_RE.findall(
+        helion_output_code(
+            fn, *args, backend=backend, autotune_effort=autotune_effort, **options
+        )
+    )
 
 
 def helion_output_code(
     fn: Callable[..., Any],
     *args: torch.Tensor,
     backend: str = "cute",
+    autotune_effort: str = "none",
     **options: object,
 ) -> str:
     """The output code (the kernels and the wrapper that calls them)
-    helion.inductor writes for `fn`, as helion_sources() compiles it."""
+    helion.inductor writes for `fn`, as helion_sources() compiles it, its
+    kernels at `autotune_effort` (rendered only: the kernels never run)."""
     from torch._inductor import config as inductor_config
     from torch._inductor.compile_fx import compile_fx
     from torch._inductor.graph import GraphLowering
@@ -245,7 +252,7 @@ def helion_output_code(
         fresh_cache(),
         mock.patch.object(GraphLowering, "save_output_code", codes.append),
         inductor_config.patch({"cuda_backend": "helion", **options}),
-        helion.inductor.config.patch(backend=backend, autotune_effort="none"),
+        helion.inductor.config.patch(backend=backend, autotune_effort=autotune_effort),
         torch.no_grad(),
     ):
         with detect_fake_mode(args) or FAKE_MODE:

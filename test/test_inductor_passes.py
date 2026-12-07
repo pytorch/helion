@@ -22,6 +22,7 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
@@ -66,10 +67,15 @@ import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor import tuner
 from helion.inductor.choices import HelionChoices
+from helion.inductor.choices import gradient_sum_of_normalize
+from helion.inductor.choices import gradient_sums_stay_whole
 from helion.inductor.choices import memory_order
+from helion.inductor.choices import normalize_region
 from helion.inductor.choices import normalized_by
 from helion.inductor.choices import rdim_operand_bytes
 from helion.inductor.choices import reads_masked_parts
+from helion.inductor.choices import sums_16bit_reads
+from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -2604,6 +2610,501 @@ class TestEmulatePrecisionCasts(TestCase):
         self.assertEqual(len(rounded), 2, source)
         for *_, product in rounded:
             self.assertRegex(source, rf"= {product} - tmp\d+\n")
+
+
+class TestMixOrderPartialsSum(TestCase):
+    """HelionKernel.mix_order_partial_finishes(): a mix-order reduction's sum
+    over x reduces its workspace partials in a Helion kernel of its own, not
+    with the wrapper's torch.sum, when its kernels are searched."""
+
+    @staticmethod
+    def rms_norm_backward(g0, w, rstd, x):
+        # RMSNorm's backward over an upstream gradient expanded from a scalar:
+        # dx and the weight's gradient, a sum over the outer extent (x).
+        m, d = x.shape
+        g = g0.expand(m, d).float()
+        xf = x.float()
+        s = (g * w * xf).sum(1, keepdim=True)
+        dx = g * w * rstd + (s * -0.5 * rstd.pow(3) / d) * (xf * 2.0)
+        return dx.to(torch.bfloat16), (xf * rstd * g).sum(0)
+
+    def args(self, m=16384, d=512):
+        return [
+            cuda_tensor(1).reshape(()).to(torch.bfloat16),
+            cuda_tensor(d),
+            cuda_tensor(m, 1),
+            cuda_tensor(m, d, dtype=torch.bfloat16),
+        ]
+
+    @unittest.skipUnless(
+        hasattr(SIMDKernel, "mix_order_partial_finishes"),
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
+    def test_partials_are_summed_by_a_helion_kernel(self):
+        # [16384, 512] (8.4M values, rnumel=512) takes the mix-order kernel:
+        # 1024 splits of 16 on the GB300 stand-in. Searched, the weight's
+        # gradient is helion_partials_sum_N of the workspace's [1024, 512]
+        # slice, pre-summing 8 splits at a time in a float32 tree before
+        # float64 accumulation over 128 groups.
+        searched = helion_output_code(
+            self.rms_norm_backward, *self.args(), autotune_effort="quick"
+        )
+        self.assertRegex(
+            searched,
+            r"= helion_partials_sum_\d+\(workspace_0\[[^\]]*\]\.view\(1024, 512\)\)",
+        )
+        self.assertNotIn(".sum(dim=0)", searched)
+        self.assertIn("head = in0[:1024].view(128, 8, 512)", searched)
+        self.assertIn("for tile_r in hl.tile(128):", searched)
+        self.assertIn("for tile_x in hl.tile(512):", searched)
+        self.assertIn("dtype=torch.float64", searched)
+
+    def test_unsearched_kernels_keep_torch_sum(self):
+        # Unsearched (autotune effort none), or on a PyTorch whose mix-order
+        # codegen asks no kernel for its finishes, the wrapper keeps torch.sum.
+        unsearched = helion_output_code(self.rms_norm_backward, *self.args())
+        self.assertIn(".view(1024, 512).sum(dim=0)", unsearched)
+        self.assertNotIn("helion_partials_sum", unsearched)
+
+    def test_partials_sum_source_tail_and_small_splits(self):
+        with helion_config.patch(backend="cute", autotune_effort="quick"):
+            rem4 = partials_sum_source(4500, 512)
+            small = partials_sum_source(12, 256)
+        self.assertIn("head = in0[:4496].view(562, 8, 512)", rem4)
+        self.assertIn("for tile_r in hl.tile(562):", rem4)
+        for j in range(4496, 4500):
+            self.assertIn(f"in0[{j}, tile_x].to(torch.float64)", rem4)
+        self.assertNotIn(".view(", small)
+        self.assertIn("for tile_r in hl.tile(12):", small)
+        self.assertIn("in0[tile_r, tile_x].to(torch.float64)", small)
+
+    def test_partials_sum_source_honors_emulate_precision_casts(self):
+        with (
+            config.patch({"emulate_precision_casts": True}),
+            helion_config.patch(backend="triton", autotune_effort="quick"),
+        ):
+            triton_src = partials_sum_source(64, 128)
+        with (
+            config.patch({"emulate_precision_casts": True}),
+            helion_config.patch(backend="cute", autotune_effort="quick"),
+        ):
+            cute_src = partials_sum_source(64, 128)
+        self.assertIn("fp_contraction=False", triton_src)
+        self.assertIn("link_toolkit_libdevice()", triton_src)
+        self.assertIn("fp_contraction=False", cute_src)
+        self.assertNotIn("link_toolkit_libdevice()", cute_src)
+
+
+class TestFusedReadRounding(TestCase):
+    """HelionKernel.round_fused_reads(): a node that compares what it reads of
+    a 16-bit float buffer that an earlier node of its kernel stores compares
+    the value the buffer holds, as an unfused kernel reading it back would."""
+
+    @staticmethod
+    def hardtanh_grad_sums(x, g):
+        # y in the buffer's dtype, masked where y <= 0 or y >= 6 (hardtanh's
+        # backward), the masked gradient summed over dim 0.
+        y = (x * 2.0 + 1.0).to(g.dtype)
+        masked = torch.where((y <= 0) | (y >= 6), 0.0, g.float())
+        return y, masked.sum(0)
+
+    def test_a_comparison_reads_the_stored_value_rounded(self):
+        # The kernel that stores y and sums the masked gradient rounds y
+        # before its comparisons: a split's first kernel (256 x 64), a
+        # persistent block over a size that divides no block (97 x 61), bf16
+        # and fp16, a transposed x and a 3-d graph.
+        cases = [
+            (cuda_tensor(256, 64), torch.bfloat16),
+            (cuda_tensor(97, 61), torch.bfloat16),
+            (cuda_tensor(97, 61), torch.float16),
+            (cuda_tensor(64, 256).t(), torch.bfloat16),
+            (cuda_tensor(8, 32, 61), torch.bfloat16),
+        ]
+        for x, dtype in cases:
+            g = cuda_tensor(*x.shape, dtype=dtype)
+            with self.subTest(shape=list(x.shape), dtype=dtype):
+                first, *_ = helion_sources(self.hardtanh_grad_sums, x, g)
+                found = re.search(
+                    rf"(tmp\d+) = (tmp\d+)\.to\({dtype}\)\.to\(torch\.float32\)",
+                    first,
+                )
+                self.assertIsNotNone(found, first)
+                rounded, value = found.groups()
+                self.assertIn(f"= {value}.to({dtype})\n", first)
+                self.assertRegex(first, rf"= {rounded} <= tmp\d+")
+                self.assertRegex(first, rf"= {rounded} >= tmp\d+")
+                self.assertNotRegex(first, rf"= {value} [<>]= ")
+
+    @staticmethod
+    def stored_and_read(reader, dtype):
+        """y = 2x + 1 rounded to `dtype`, returned with `reader(y)`."""
+
+        def fn(x):
+            y = (x * 2.0 + 1.0).to(dtype)
+            return y, reader(y)
+
+        return fn
+
+    def test_every_discontinuous_reader_reads_the_stored_value_rounded(self):
+        # The readers whose result jumps where the rounding moves the value
+        # across a threshold: an equality, a conversion to an integer, a
+        # floor, a sign, the key of an argmax, a comparison after arithmetic
+        # (which moves the threshold, not the jump), in bf16, and a finiteness
+        # test in fp16 (an fp32 70000 is finite, its fp16 store inf).
+        readers = {
+            "eq": (lambda y: (y == 6).float(), torch.bfloat16),
+            "to_int": (lambda y: y.to(torch.int32), torch.bfloat16),
+            "floor": (lambda y: torch.floor(y), torch.bfloat16),
+            "sign": (lambda y: torch.sign(y), torch.bfloat16),
+            "argmax": (lambda y: torch.argmax(y, -1), torch.bfloat16),
+            "shifted": (lambda y: ((y.float() - 6) >= 0).float(), torch.bfloat16),
+            "isinf": (lambda y: torch.isinf(y).float(), torch.float16),
+        }
+        x = cuda_tensor(97, 61)
+        for name, (reader, dtype) in readers.items():
+            with self.subTest(reader=name, dtype=dtype):
+                code = "\n".join(helion_sources(self.stored_and_read(reader, dtype), x))
+                self.assertIn(f".to({dtype}).to(torch.float32)", code)
+
+    def test_a_result_stored_after_its_loop_is_rounded_after_it(self):
+        # A value a loop over tile_r computes and the kernel stores after the
+        # loop is rounded after it, beside its store, not in the loop: a sum
+        # over runs (the q tiles of [3, 16, 12] summed over dims 0 and 2)
+        # compared in the same kernel, and a bf16 matmul's result read by
+        # leaky_relu's comparison, on both backends.
+        def runs_sum(x):
+            y = x.sum((0, 2))
+            return y, y >= 0
+
+        def mm_leaky(a, b):
+            return F.leaky_relu(a @ b)
+
+        cases = {
+            "runs_sum": (runs_sum, (cuda_tensor(3, 16, 12, dtype=torch.bfloat16),)),
+            "mm_leaky": (
+                mm_leaky,
+                (
+                    cuda_tensor(40, 72, dtype=torch.bfloat16),
+                    cuda_tensor(72, 136, dtype=torch.bfloat16),
+                ),
+            ),
+        }
+        for name, (fn, args) in cases.items():
+            for backend in ("triton", "cute"):
+                with self.subTest(name, backend=backend):
+                    (code,) = helion_sources(fn, *args, backend=backend)
+                    lines = code.splitlines()
+                    loop = next(
+                        i
+                        for i, line in enumerate(lines)
+                        if "in hl.tile(" in line and "tile_r" in line
+                    )
+                    rounding = next(
+                        i
+                        for i, line in enumerate(lines)
+                        if ".to(torch.bfloat16).to(torch.float32)" in line
+                    )
+                    indent = len(lines[loop]) - len(lines[loop].lstrip())
+                    self.assertGreater(rounding, loop, code)
+                    self.assertEqual(
+                        len(lines[rounding]) - len(lines[rounding].lstrip()),
+                        indent,
+                        code,
+                    )
+
+    def test_other_readers_and_buffers_keep_the_value(self):
+        # A reader that only computes with y sums the float32 value, as
+        # Inductor's fused kernels do (test_split_reduction_sums_its_producer_
+        # unrounded); a float32 y holds what the kernel computes; a kernel that
+        # only stores y has no reader.
+        def scaled_sums(x, g):
+            y = (x * 2.0 + 1.0).to(g.dtype)
+            return y, (y.float() * g.float()).sum(0)
+
+        def float32_masks(x, g):
+            y = x * 2.0 + 1.0
+            masked = torch.where((y <= 0) | (y >= 6), 0.0, g.float())
+            return y, masked.sum(0)
+
+        def stores_only(x, g):
+            return (x * 2.0 + 1.0).to(g.dtype), g.float().sum(0)
+
+        x = cuda_tensor(97, 61)
+        g = cuda_tensor(97, 61, dtype=torch.bfloat16)
+        for fn in (scaled_sums, float32_masks, stores_only):
+            with self.subTest(fn.__name__):
+                for source in helion_sources(fn, x, g):
+                    self.assertNotIn(".to(torch.bfloat16).to(torch.float32)", source)
+
+
+class TestBatchNormBackwardStaysWhole(TestCase):
+    """HelionChoices.batch_norm_stays_whole() for the two sums of a BatchNorm
+    backward (gradient_sum_of_normalize()), compiled on the CPU."""
+
+    @staticmethod
+    def batch_norm_backward(g, x, mean, invstd, w):
+        # The input gradient of a BatchNorm in training and its two channel
+        # sums, sum(g) and sum(g * (x - mean)).
+        c = (1, -1, 1, 1)
+        gf = g.float()
+        xc = x.float() - mean.view(c)
+        s1 = gf.sum([0, 2, 3])
+        s2 = (gf * xc).sum([0, 2, 3])
+        n = x.numel() // x.shape[1]
+        dx = (gf - s1.view(c) / n - xc * (s2 * invstd * invstd / n).view(c)) * (
+            invstd * w
+        ).view(c)
+        return s1, s2 * invstd, dx.to(x.dtype)
+
+    @staticmethod
+    def bias_gradient(g, x, mean, invstd, w):
+        # A channel sum that nothing computes again with g.
+        return g.float().sum([0, 2, 3]), (g.float() * 2).to(g.dtype)
+
+    def test_gradient_sum_of_normalize(self):
+        # Both sums of the BatchNorm backward feed its dx with g and x; the
+        # bias gradient's sum and a var_mean (normalized_by()'s) do not, nor
+        # does a sum whose result only scales a per-channel weight it shares
+        # with its input.
+        shape = (4, 8, 6, 6)
+        args = [torch.empty(shape), torch.empty(shape)]
+        args += [torch.empty(8), torch.empty(8), torch.empty(8)]
+
+        def shared_weight(g, x, mean, invstd, w):
+            s = (g.float() * w.view(1, -1, 1, 1)).sum([0, 2, 3])
+            return x.float() * w.view(1, -1, 1, 1) * s.view(1, -1, 1, 1)
+
+        targets = (torch.ops.aten.sum.dim_IntList, torch.ops.aten.var_mean.correction)
+        for fn, expected in (
+            (self.batch_norm_backward, [True, True]),
+            (self.bias_gradient, [False]),
+            (shared_weight, [False]),
+            (lambda g, *rest: torch.var_mean(g, [0, 2, 3]), [False]),
+        ):
+            gm = make_fx(fn, tracing_mode="fake")(*args)
+            reductions = [n for n in gm.graph.nodes if n.target in targets]
+            self.assertEqual(
+                [gradient_sum_of_normalize(n) for n in reductions], expected
+            )
+
+    @staticmethod
+    def f32(t):
+        # The graphs convert with prims.convert_element_type, as post-grad
+        # graphs do.
+        return torch.ops.prims.convert_element_type.default(t, torch.float32)
+
+    @classmethod
+    def sums(cls, g, x, mean, chain=0, scales=0):
+        # A BatchNorm backward's two sums and its dx, which combines them;
+        # `chain` multiplies x that many times before the mean's subtraction,
+        # `scales` the second sum before dx reads it.
+        c = (1, -1, 1, 1)
+        q = cls.f32(x)
+        for _ in range(chain):
+            q = q * 1.0001
+        xc = q - mean.view(c)
+        s1, s2 = cls.f32(g).sum([0, 2, 3]), (cls.f32(g) * xc).sum([0, 2, 3])
+        scaled = s2
+        for _ in range(scales):
+            scaled = scaled * 1.0001
+        return s1, s2, cls.f32(g) - s1.view(c) / 144 - xc * scaled.view(c) / 144
+
+    @classmethod
+    def scaled_sums(cls, scales):
+        def sums(g, x, mean):
+            return cls.sums(g, x, mean, scales=scales)
+
+        return sums
+
+    def test_sums_16bit_reads(self):
+        # The region of a bf16 BatchNorm backward reads 16-bit values, however
+        # long x's chain; float32 inputs, a float32 x beside a bf16 g, a
+        # float64 operand behind a long chain, a cat among the reads and a
+        # region past REGION_NODES nodes do not pass, for both sums alike.
+        f32 = self.f32
+
+        def sums(g, x, mean):
+            return self.sums(g, x, mean)
+
+        def sums_over_cat(g, a, b, mean):
+            return sums(g, torch.cat([a, b], 1), mean)
+
+        def long_chain(g, h):
+            for _ in range(80):
+                h = h * 1.0001
+            return (f32(g) + h).sum([0, 2, 3])
+
+        def long_x_chain(g, x, mean):
+            return self.sums(g, x, mean, chain=56)
+
+        def over_cat(g, a, b):
+            return (f32(g) * f32(torch.cat([a, b], 1))).sum([0, 2, 3])
+
+        shape = (4, 8, 6, 6)
+        bf16 = functools.partial(torch.empty, dtype=torch.bfloat16)
+        float64 = functools.partial(torch.empty, dtype=torch.float64)
+        for fn, args, expected in (
+            (sums, (bf16(shape), bf16(shape), torch.empty(8)), [True, True]),
+            (
+                sums,
+                (torch.empty(shape), torch.empty(shape), torch.empty(8)),
+                [False] * 2,
+            ),
+            # dx's read of x decides for sum(g) too: a float32 x, or x a cat.
+            (sums, (bf16(shape), torch.empty(shape), torch.empty(8)), [False] * 2),
+            (
+                sums_over_cat,
+                (bf16(shape), bf16(4, 4, 6, 6), bf16(4, 4, 6, 6), torch.empty(8)),
+                [False] * 2,
+            ),
+            (long_chain, (bf16(shape), float64(shape)), [False]),
+            (long_x_chain, (bf16(shape), bf16(shape), torch.empty(8)), [True] * 2),
+            (over_cat, (bf16(shape), bf16(4, 4, 6, 6), bf16(4, 4, 6, 6)), [False]),
+        ):
+            gm = make_fx(fn, tracing_mode="fake")(*args)
+            reductions = [
+                n for n in gm.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+            ]
+            self.assertEqual(
+                [sums_16bit_reads(n) for n in reductions], expected, fn.__name__
+            )
+        # Past a cap of 64 nodes, the 56 multiplications of x take the region
+        # of both sums, the same region, past it.
+        with patch("helion.inductor.choices.REGION_NODES", 64):
+            gm = make_fx(long_x_chain, tracing_mode="fake")(
+                bf16(shape), bf16(shape), torch.empty(8)
+            )
+            reductions = [
+                n for n in gm.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+            ]
+            self.assertEqual([sums_16bit_reads(n) for n in reductions], [False] * 2)
+
+    def test_a_symbolic_read(self):
+        # A static backward whose mean is computed in the graph from a
+        # tensor of symbolic size: that read is no full-size read, and the
+        # sums stay whole.
+        def from_stats(g, x, stats):
+            return self.sums(g, x, stats.sum(0))
+
+        mode, s0 = symbolic_size(5)
+        with mode:
+            args = (
+                torch.empty(4, 8, 6, 6, dtype=torch.bfloat16),
+                torch.empty(4, 8, 6, 6, dtype=torch.bfloat16),
+                torch.empty(s0, 8),
+            )
+            gm = make_fx(from_stats, tracing_mode="real")(*args)
+        reductions = [
+            n for n in gm.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+        ]
+        self.assertIsInstance(
+            reductions[0].all_input_nodes[0].meta["val"].numel(), torch.SymInt
+        )
+        self.assertEqual(
+            [gradient_sums_stay_whole(n) for n in reductions], [False, True, True]
+        )
+
+    def test_residual_backwards_keep_their_regions(self):
+        # Two BatchNorm backwards on a residual path, as a whole ResNet's
+        # backward chains them: the second one's gradient adds the first
+        # one's (a shortcut), which reads it but computes nothing from its
+        # sums. Each backward keeps a region of its own, and all four sums
+        # stay whole.
+        def residual(h1, h2, o1, o2, x1, x2, mean):
+            zero = torch.zeros((), dtype=h1.dtype)
+            r2 = torch.where(o2 <= 0, zero, h2)
+            first = self.sums(r2, x2, mean)
+            r1 = torch.where(o1 <= 0, zero, r2 + h1)
+            return *first, *self.sums(r1, x1, mean)
+
+        shape = (4, 8, 6, 6)
+        bf16 = functools.partial(torch.empty, dtype=torch.bfloat16)
+        gm = make_fx(residual, tracing_mode="fake")(
+            *[bf16(shape) for _ in range(6)], torch.empty(8)
+        )
+        reductions = [
+            n for n in gm.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+        ]
+        self.assertEqual([gradient_sums_stay_whole(n) for n in reductions], [True] * 4)
+        regions = [normalize_region(n) for n in reductions]
+        self.assertIs(regions[0], regions[1])
+        self.assertIs(regions[2], regions[3])
+        first, second = regions[0], regions[2]
+        assert first is not None and second is not None
+        self.assertFalse(any(n in first.nodes for n in reductions[2:]))
+        self.assertFalse(any(n in second.nodes for n in reductions[:2]))
+
+    def test_gradient_sums_stay_whole(self):
+        # Both sums of a backward answer alike: the second sum's scales put
+        # its normalize past NORMALIZED_BY_NODES nodes, where the first sum's
+        # normalize answers for it; float32 reads keep both split.
+        shape = (4, 8, 6, 6)
+        bf16 = functools.partial(torch.empty, dtype=torch.bfloat16)
+        for args, scales, normalize, expected in (
+            ((bf16(shape), bf16(shape), torch.empty(8)), 0, [True, True], [True] * 2),
+            ((bf16(shape), bf16(shape), torch.empty(8)), 20, [True, False], [True] * 2),
+            (
+                (torch.empty(shape), torch.empty(shape), torch.empty(8)),
+                0,
+                [True, True],
+                [False] * 2,
+            ),
+        ):
+            gm = make_fx(self.scaled_sums(scales), tracing_mode="fake")(*args)
+            reductions = [
+                n for n in gm.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+            ]
+            self.assertEqual(
+                [gradient_sum_of_normalize(n) for n in reductions], normalize
+            )
+            self.assertEqual(
+                [gradient_sums_stay_whole(n) for n in reductions], expected
+            )
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("whole_batch_norm_fits() is CuTe's")
+    def test_a_batch_norm_backward_keeps_its_one_kernel(self):
+        # An NCHW bf16 [128, 96, 16, 16] (3.1M values over 96 channels, rdims
+        # of 32768 that Inductor does not split) keeps one kernel, the sums in
+        # a loop over the rdim and dx in a second one; the layout split took
+        # four kernels. 16.8M values ([128, 512, 16, 16], past
+        # WHOLE_BATCH_NORM_VALUES), a channels-last input (Inductor splits it),
+        # float32 and float64 inputs (sums_16bit_reads()), x a cat of two
+        # parts and the bias gradient keep their split.
+        def args(*shape, memory_format=torch.contiguous_format, dtype=torch.bfloat16):
+            c = shape[1]
+            g, x = (
+                cuda_tensor(*shape, dtype=dtype).to(memory_format=memory_format)
+                for _ in range(2)
+            )
+            return [g, x, cuda_tensor(c), cuda_tensor(c), cuda_tensor(c)]
+
+        def over_cat(g, a, b, mean, invstd, w):
+            return self.batch_norm_backward(g, torch.cat([a, b], 1), mean, invstd, w)
+
+        (source,) = helion_sources(self.batch_norm_backward, *args(128, 96, 16, 16))
+        self.assertEqual(source.count("for tile_r in hl.tile(32768):"), 2)
+        self.assertGreater(
+            len(helion_sources(self.batch_norm_backward, *args(128, 512, 16, 16))), 1
+        )
+        cl = args(128, 96, 16, 16, memory_format=torch.channels_last)
+        self.assertGreater(len(helion_sources(self.batch_norm_backward, *cl)), 1)
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                wide = args(128, 96, 16, 16, dtype=dtype)
+                self.assertGreater(
+                    len(helion_sources(self.batch_norm_backward, *wide)), 1
+                )
+        g, _, mean, invstd, w = args(128, 96, 16, 16)
+        parts = [cuda_tensor(128, 48, 16, 16, dtype=torch.bfloat16) for _ in range(2)]
+        # Both sums keep the split: no kernel loops over the whole rdim.
+        split = helion_sources(over_cat, g, *parts, mean, invstd, w)
+        self.assertFalse(
+            any("for tile_r in hl.tile(32768):" in source for source in split), split
+        )
+        self.assertGreater(
+            len(helion_sources(self.bias_gradient, *args(128, 96, 16, 16))), 1
+        )
 
 
 if __name__ == "__main__":
