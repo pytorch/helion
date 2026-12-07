@@ -3392,12 +3392,15 @@ class ConfigSpec:
                 reason = f"C2: cross_loop_pipeline={pipeline!r}" + (
                     " without a Gluon ring" if pipeline == "dynamic" else ""
                 )
-                slabs = self.cross_loop_dsmem_slabs
+                names = [
+                    facts.name if facts is not None else None
+                    for facts in self.cross_loop_dsmem_slabs
+                ]
                 entries = ", ".join(
                     f"cross_loop_dsmem[{index}]"
                     + (
-                        f" ({slabs[index].name})"
-                        if index < len(slabs) and getattr(slabs[index], "name", None)
+                        f" ({names[index]})"
+                        if index < len(names) and names[index]
                         else ""
                     )
                     for index, flag in enumerate(dsmem)
