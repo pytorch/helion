@@ -68,6 +68,15 @@ import helion
 import helion.language as hl
 
 O_CHUNKS = 4  # o_proj's K chunks (FP32 partials each: the all-reduce sums them)
+
+
+def o_chunks_for(tokens: int) -> int:
+    """o_proj's K chunks at ``tokens`` rows: ``O_CHUNKS``, 2 at 8 rows (the in-band
+    all-reduce pushes every chunk's partial to every rank: -3.1 us at 8 rows, +0.2..0.4
+    at 5-7)."""
+    return O_CHUNKS if tokens < 8 else 2
+
+
 RING_LOADS = frozenset(["w_uv", "attn", "w_o", "attn_v_chunks"])
 
 
@@ -297,7 +306,7 @@ def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
 
 def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
     """The (shape, dtype) of the symmetric buffer the kernel's o_proj writes."""
-    return (O_CHUNKS, tokens, _setup.HIDDEN), torch.float32
+    return (o_chunks_for(tokens), tokens, _setup.HIDDEN), torch.float32
 
 
 def kernel_args(
@@ -329,7 +338,11 @@ def kernel_args(
         sc["lse_ws"],
         sc["attn"],
         sc["attn_v"],
-        o_proj.view(o_proj.shape[0], O_CHUNKS, o_proj.shape[1] // O_CHUNKS),
+        o_proj.view(
+            o_proj.shape[0],
+            o_chunks_for(tokens),
+            o_proj.shape[1] // o_chunks_for(tokens),
+        ),
         symmetric_partial,
         residual,
         norm_w,
