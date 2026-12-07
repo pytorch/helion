@@ -4,12 +4,12 @@ The kernels are those of ``benchmarks/cute/dist_moe/kernels``: the routing and
 peer movers, the BF16 grouped projections and SwiGLU / SiTU-GLU gates, and the
 MXFP8 and NVFP4 block-scaled projections, quantizers and gates of Dist-MoE's
 expert-parallel MoE layer.  This entry does not define them again.  It compiles
-each with the settings and the config that Dist-MoE's benchmark cells ran a
-binding with (``_dist_moe_bindings.py``, ``bindings/``), and calls it:
+each binding with its captured settings and current stored config
+(``_dist_moe_bindings.py``, ``bindings/``). An example call is
 
     pretuned("helion_grouped._project_mma")(a, weight, offsets, out)
 
-looks the call's binding up by the layout of its arguments, on the GPU that
+This call finds its binding by the layout of its arguments on the GPU that
 holds them.  A call without a stored binding raises ``LookupError``: the
 kernels' own modules hold them with their declared configs.
 

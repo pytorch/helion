@@ -4,13 +4,14 @@ expert-parallel MoE layer (``benchmarks/cute/dist_moe/kernels``) on the Helion
 CuTe backend.
 Backend: explicit per-binding tables (``bindings/<module>.json``)
 
-Tuned on an NVIDIA GB300 (sm103).  Each config is the one that Dist-MoE's
-benchmark cells (two ranks; BF16, MXFP8 and NVFP4; inference and training)
-ran one binding of a kernel with.  For 282 of the 362 bindings that is the
-config a search selected, timed in the cache regime of the cell.  The cells
-ran the other 80 without a search: 52 with the kernel's declared config and
-28 with Helion's default config for the binding.  ``_dist_moe_bindings.py``
-says what a binding is and what the tables hold.
+The 362 bindings were captured on an NVIDIA GB300 (sm103) in two-rank
+BF16, MXFP8 and NVFP4 inference and training runs. Searches selected the configs
+for 282 bindings in their benchmark cells' cache regimes. Of these, 281
+bindings still use their original selections. The BF16 decode W2 weight-gradient binding now uses two
+A/B stages following a later comparison of balanced and concentrated
+two-rank training. The other 80 bindings still use their original
+unsearched configs, 52 declared by the kernel and 28 selected by
+Helion's default. ``_dist_moe_bindings.py`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment
 of an argument, another scalar) has no config here: ``autotune_dist_moe``
