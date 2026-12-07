@@ -14,11 +14,11 @@ from .test_cute_flash_exp2 import _emit_dense_resident_value_graph_source
 from .test_cute_flash_resident_choice import _emit as _emit_dense
 from .test_cute_flash_stateful_choice import _emit
 from .test_cute_flash_stateful_choice import _resolve
-from .test_cute_flash_stateful_choice import _spec
 import helion
 from helion._compiler.cute import cute_flash as flash
 from helion._compiler.cute.autotune.flash_surface import _cute_flash_autotune_fragments
 from helion._testing import cpu_render_target
+from helion._testing.cute_flash import causal_stateful_spec as _spec
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig

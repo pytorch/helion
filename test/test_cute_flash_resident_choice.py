@@ -23,6 +23,7 @@ from helion._compiler.cute.autotune.flash_surface import (
 )
 from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
 from helion._compiler.cute.backend import CuteBackend
+from helion._testing.cute_flash import dense_resident_spec as _spec
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
@@ -359,33 +360,6 @@ def test_auto_preserves_existing_resident_lowerings(
         config_overrides={cute_flash.FLASH_SOFTMAX_LOWERING_KEY: "standard"}
     )
     assert marker not in standard
-
-
-def _spec(
-    head_dim: int,
-    num_kv: int,
-    dtype: torch.dtype = torch.float16,
-    *,
-    fast_math: bool = False,
-) -> ConfigSpec:
-    spec = ConfigSpec(
-        backend=CuteBackend(),
-        target_device_capability=(10, 3),
-        device=torch.device("cpu"),
-        num_sm=152,
-    )
-    for block_id, size_hint in enumerate((1, 128, 128)):
-        spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=size_hint))
-    enable_cute_flash_search(
-        spec,
-        head_dim=head_dim,
-        num_kv=num_kv,
-        dtype=dtype,
-        block_size_targets={0: 1, 1: 128, 2: 128},
-        standard_dense_output=True,
-        fast_math=fast_math,
-    )
-    return spec
 
 
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
