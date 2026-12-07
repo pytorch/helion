@@ -28,7 +28,8 @@ Roots, in launch order (one persistent CTA per SM, TMA ring):
      G_B(g_a) (past 4 requests after the head's delta rule, which the
      recurrence task leaves to it), the BF16 operand of
   6. the output projection [rows, 2048] x [4096, 2048]^T in 2 K splits (128
-     tasks), BF16 partials into this rank's symmetric buffer; then the
+     tasks; past 4 requests one K split, 32 output rows a task), BF16 partials
+     into this rank's symmetric buffer; then the
      boundary's comb (raw: the previous boundary's logits, their Sinkhorn here;
      the scratch ``_mhc.comb_scratch``);
   7-9. the mHC boundary (``_mhc``): the ranks' partials summed split-major in
@@ -92,6 +93,12 @@ LANES = 8  # window token lanes (T <= 8)
 V_TILE = 16  # value rows per recurrence task
 QKV_SPLITS = 4
 GATE_SPLITS = 8
+
+
+def _out_splits(tokens):
+    """The output projection's K splits: 2, past 4 requests (32 rows) 1: each
+    rank's partial goes to its peers once (the all-reduce's in-band bytes)."""
+    return 2 if tokens <= 32 else 1
 
 
 def _psum(p, live):
@@ -183,7 +190,7 @@ def glmf_kda_tp4(
     iconv,  # [R, T, 3, 6144] bf16: per-token conv windows (written)
     iconv_idx,  # [B] int32: each request's intermediate row
     norm_w,  # [128] fp32: the gated norm's weight
-    w_out,  # [4096, 2, 1024] bf16: o_proj (2 K splits)
+    w_out,  # [4096, 2, 1024] bf16: o_proj's K splits (past 4 requests [4096, 1, 2048])
     # scratch (fp32 but ob)
     pq,  # [3, 4, L, 16, 128] q/k/v projection's split-K partials (q/k/v, split, lane, head, row)
     pfa,  # [8, L, 128] f_a projection's split-K partials
@@ -193,8 +200,8 @@ def glmf_kda_tp4(
     sdec,  # [128, 8, 128] per recurrence task decay
     sbeta,  # [128, 8] per recurrence task beta
     opre,  # [L, 2048] recurrence output before the gated norm
-    ob,  # [T, 2, 1024] bf16: the gated norm's output (o_proj's 2 K splits)
-    symmetric_partial,  # [2, T, 4096] bf16 symmetric memory: this rank's o_proj K-split partials
+    ob,  # [T, splits, 2048 / splits] bf16: the gated norm's output (o_proj's K splits)
+    symmetric_partial,  # [splits, T, 4096] bf16 symmetric memory: this rank's o_proj K-split partials
     # the mHC boundary after the attention (``_mhc``): its residual streams and
     # mixes in, the FFN's hc fn / base / scale and norm, the FFN input and next
     # mixes out
@@ -325,6 +332,8 @@ def glmf_kda_tp4(
     gate_k = w_fa.size(2)
     qkv_splits = w_qkv.size(2)
     out_k = w_out.size(2)  # (host code: a size read in a device loop stays symbolic)
+    out_splits = w_out.size(1)
+    hs = heads // out_splits  # heads an output projection K split
     # Several requests: request b's window token t at row 8 b + t (lanes past the
     # window dead). The projections take every row in one task per weight tile
     # (token tile ``tn``: the weights stream once a step); the recurrence and the
@@ -353,7 +362,7 @@ def glmf_kda_tp4(
         and heads * 8 == stg.size(0)
     )
     assert li.size() == (tokens, hidden) and symmetric_partial.size() == (
-        2,
+        out_splits,
         tokens,
         hidden,
     )
@@ -688,7 +697,7 @@ def glmf_kda_tp4(
         if reqs == 1:
             hl.store(
                 ob,
-                [lane[:, None], tt[:, None] * 0 + h // 8, (h % 8) * 128 + d[None, :]],
+                [lane[:, None], tt[:, None] * 0 + h // hs, (h % hs) * 128 + d[None, :]],
                 torch.where((tt[:, None] * 0 + slot) >= 0, on, 0.0).to(torch.bfloat16),
                 extra_mask=live[:, None],
             )
@@ -699,8 +708,8 @@ def glmf_kda_tp4(
                 ob,
                 [
                     tile_r.index[:, None],
-                    tt[:, None] * 0 + h // 8,
-                    (h % 8) * 128 + d[None, :],
+                    tt[:, None] * 0 + h // hs,
+                    (h % hs) * 128 + d[None, :],
                 ],
                 torch.where(
                     ((tt[:, None] * 0 + slot) >= 0) & live[:, None], on, 0.0
@@ -710,17 +719,30 @@ def glmf_kda_tp4(
     # 6. output projection in 2 K splits (128 tasks of 128 KB: the ring holds
     # most of a task's weights before its input is ready), BF16 into this rank's
     # symmetric partial (stock's AR dtype: the all-reduce's in-band bytes, not
-    # its sum, set its latency). Past 4 requests K steps of 64: the ring's stage
-    # (the q/k/v step's 24 KB) fits 6 deep at 64 token lanes
-    for tile_m, tile_n, tile_s in hl.tile([hidden, tokens, 2], block_size=[64, tn, 1]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(out_k, block_size=128 if reqs <= 4 else 64):
-            acc = hl.dot(
-                w_out[tile_m, tile_s.begin, tile_k],
-                ob[tile_n, tile_s.begin, tile_k].T,
-                acc=acc,
-            )
-        symmetric_partial[tile_s.begin, tile_n, tile_m] = acc.T.to(torch.bfloat16)
+    # its sum, set its latency). Past 4 requests one K split (the in-band bytes
+    # halved: 2 splits at 64 rows end the projection ~8 us later), the token
+    # lanes the MMA's M (64) and 32 output rows a task, 128 tasks
+    for tile_m, tile_n, tile_s in hl.tile(
+        [hidden, tokens, out_splits], block_size=[64 if reqs <= 4 else 32, tn, 1]
+    ):
+        if reqs <= 4:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(out_k, block_size=128):
+                acc = hl.dot(
+                    w_out[tile_m, tile_s.begin, tile_k],
+                    ob[tile_n, tile_s.begin, tile_k].T,
+                    acc=acc,
+                )
+            symmetric_partial[tile_s.begin, tile_n, tile_m] = acc.T.to(torch.bfloat16)
+        else:
+            acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+            for tile_k in hl.tile(out_k, block_size=128):
+                acc = hl.dot(
+                    ob[tile_n, tile_s.begin, tile_k],
+                    w_out[tile_m, tile_s.begin, tile_k].T,
+                    acc=acc,
+                )
+            symmetric_partial[tile_s.begin, tile_n, tile_m] = acc.to(torch.bfloat16)
 
     # 6b. the boundary's comb (raw: the previous boundary's logits, their
     # Sinkhorn here, before the chunk root reads it; final: copied). Last of the
@@ -752,7 +774,7 @@ def glmf_kda_tp4(
             mix_part,
             gram_part,
             sq_part,
-            ksplit=2,
+            ksplit=out_splits,
             mix_t=mix_t,
         )
     for tb, tn in hl.tile([tokens, hidden], block_size=[8, 512]):
@@ -841,7 +863,9 @@ def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
         "sdec": z(tasks, LANES, D),
         "sbeta": z(tasks, LANES),
         "opre": z(rows, S),
-        "ob": z(tokens, 2, S // 2, dtype=torch.bfloat16),
+        "ob": z(
+            tokens, _out_splits(tokens), S // _out_splits(tokens), dtype=torch.bfloat16
+        ),
         "comb_s": _mhc.comb_scratch(device, tokens),
     }
 
@@ -922,7 +946,7 @@ def kernel_args(
         iconv,
         iconv_idx,
         pw["norm_w"],
-        pw["w_out"],
+        pw["w_out"].reshape(pw["w_out"].size(0), _out_splits(tokens), -1),
         sc["pq"],
         sc["pfa"],
         sc["pga"],
@@ -944,8 +968,8 @@ def kernel_args(
 
 def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
     """The (shape, dtype) of the symmetric buffer the kernel's o_proj writes: BF16
-    partials of its two K splits."""
-    return (2, tokens, _setup.HIDDEN), torch.bfloat16
+    partials of its K splits (two; past 4 requests one)."""
+    return (_out_splits(tokens), tokens, _setup.HIDDEN), torch.bfloat16
 
 
 def compile_kernel(args: tuple):
