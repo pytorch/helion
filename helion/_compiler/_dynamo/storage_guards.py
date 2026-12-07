@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NamedTuple
@@ -234,23 +235,46 @@ def _other_backing_use(
         return True
     storage = example.untyped_storage()
     for node in graph.graph.nodes:
-        if node is hop or node.op not in {"call_method", "call_function"}:
-            continue
-        op = (
-            str(node.target)
-            if node.op == "call_method"
-            else getattr(node.target, "__name__", "")
-        )
-        if op.split(".")[0] not in {
-            "as_strided",
-            "as_strided_",
-            "as_strided_copy",
-            "set_",
-            "storage",
-            "untyped_storage",
-            "data_ptr",
-            "helion_kernel_wrapper_mutation",
+        if node is hop or node.op not in {
+            "call_method",
+            "call_function",
+            "call_module",
         }:
+            continue
+        # Only operations whose reads stay within a supplied tensor's
+        # logical coordinates can reuse the argument-level storage proof.
+        # Check the full allocation for an unknown operator or another HOP.
+        if node.op == "call_method" and node.target in {
+            "sum",
+            "mean",
+            "amin",
+            "amax",
+            "all",
+            "any",
+            "numel",
+            "size",
+            "stride",
+            "dim",
+        }:
+            continue
+        if node.op == "call_function" and any(
+            node.target is f
+            for f in (
+                operator.add,
+                operator.sub,
+                operator.mul,
+                operator.truediv,
+                operator.neg,
+                torch.add,
+                torch.sub,
+                torch.mul,
+                torch.div,
+                torch.sum,
+                torch.mean,
+                torch.amin,
+                torch.amax,
+            )
+        ):
             continue
         if any(
             isinstance(t := arg.meta.get("example_value"), torch.Tensor)
