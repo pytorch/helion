@@ -248,13 +248,13 @@ def test_qwen3_decode_layer_has_explicit_runtime_metadata_contract() -> None:
 
 
 @pytest.mark.cpu_only
-def test_runner_registers_b200_flash_mla_cute() -> None:
+def test_runner_registers_flash_mla_cute() -> None:
     from pretuned_kernels.megakernels.flash_mla import flash_mla as mla
 
     runner = _import_pretuned_runner()
     name = "flash_mla_cute"
     assert {"flash_mla", name} <= set(runner.KERNELS)
-    assert runner._supported_hardware(name) == {"b200"}
+    assert runner._supported_hardware(name) == {"b200", "gb300"}
     assert "skipped" in runner.run_kernel(name, "h100")
     metrics = {
         "helion_wins": 1,
@@ -265,14 +265,14 @@ def test_runner_registers_b200_flash_mla_cute() -> None:
             name: {"wins": 1, "total": 1, "geomean": speedup, "best_speedup": speedup}
             for name, speedup in (
                 ("helion_triton", 1.25),
-                ("flashinfer_trtllm_gen", 1.5),
+                ("flashinfer_mla_auto", 1.5),
             )
         },
     }
     with patch.object(mla, "main", return_value=metrics) as compare:
         assert runner.run_kernel(name, "b200") == {
             "kernel": name,
-            "pretuned_hardware": ["b200"],
+            "pretuned_hardware": ["b200", "gb300"],
             "cudagraph": True,
             **metrics,
         }
@@ -282,6 +282,116 @@ def test_runner_registers_b200_flash_mla_cute() -> None:
             "pretuned_kernels.megakernels.flash_mla.flash_mla_cute", run_name="__main__"
         )
         compare.assert_called_once_with(verbose=True, include_cute=True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.slow
+@onlyBackends(["cute"])
+def test_flash_mla_fresh_b200_import_defers_conflicting_gb300_policy() -> None:
+    # Exercise both registry import paths in a genuinely fresh interpreter.
+    script = """
+from unittest.mock import patch
+import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from helion.runtime.structural_policy import StructuralPolicyError
+from pretuned_kernels import run
+
+triton_entry = run._import_kernel_module("flash_mla")
+b200 = run._import_kernel_module("flash_mla_cute").mla
+assert triton_entry.flash_mla.settings.backend == "triton"
+assert b200.flash_mla_cute.settings.backend == "cute"
+assert "flash_mla_cute_gb300" in dir(b200)
+with FakeTensorMode(), patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)), patch.object(b200, "_cute_grid_available", return_value=True):
+    device = torch.device("cuda", 0)
+    q = torch.empty((1, 1, 16, 576), dtype=torch.bfloat16, device=device)
+    kv = torch.empty((16, 1, 64, 576), dtype=q.dtype, device=device)
+    table = torch.empty((1, 1024), dtype=torch.int32, device=device)
+    lens = torch.empty((1,), dtype=table.dtype, device=device)
+    args = (q, kv, table, lens, b200.MLA_SCALE)
+    assert b200._cute_key(*args) == 1
+    with pytest.raises(ValueError, match="requires SM103"):
+        b200._cute_key_gb300(*args)
+assert b200._gb300_preset.cache_info().currsize == 0
+with pytest.raises(StructuralPolicyError, match="conflicts with cute_region_fission"):
+    from pretuned_kernels.megakernels.flash_mla.flash_mla import flash_mla_cute_gb300
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=PRETUNED_KERNELS_DIR.parent,
+        env={
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "HELION_BACKEND": "triton",
+            "HELION_CUTE_REGION_FISSION": "0",
+        },
+        check=True,
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_flash_mla_gb300_sweep_compiles_its_recorded_controls() -> None:
+    module = _import_pretuned_kernel_module("flash_mla")
+    seen = []
+
+    def bind(kernel: helion.Kernel, args: tuple) -> SimpleNamespace:
+        backend = kernel.settings.backend
+        declared = (
+            module._GB300_CUTE_CONFIG
+            if backend == "cute"
+            else module._GB300_TRITON_CONFIG
+        )
+
+        def compile_config(config: object):
+            assert config == declared
+            seen.append((int(args[0]), backend))
+            return lambda value: value
+
+        return SimpleNamespace(compile_config=compile_config)
+
+    def sweep(contexts: tuple, make_calls, **kwargs) -> dict:
+        assert contexts == (1024, 4096)
+        assert kwargs["pre_captured_cudagraph"]
+        for context in contexts:
+            selected, baselines, _ = make_calls(context)
+            assert [label for label, _ in baselines] == [
+                "helion_triton_gb300",
+                "flashinfer_mla_auto",
+            ]
+            selected()
+            for _, base in baselines:
+                base()
+        return {}
+
+    fake_bench = SimpleNamespace(
+        run_sweep=sweep,
+        capture_cuda_graph=lambda call: (SimpleNamespace(replay=call), call()),
+    )
+    cute_settings = module.flash_mla_cute_gb300.settings
+    with (
+        patch.dict(sys.modules, {"pretuned_kernels._bench": fake_bench}),
+        patch.dict(os.environ, {"HELION_FORCE_AUTOTUNE": "1"}),
+        patch.object(cute_settings, "force_autotune", True),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+        patch.object(module, "_cute_grid_available", return_value=True),
+        patch.object(module, "has_flashinfer", return_value=True),
+        patch.object(
+            module, "_make_inputs", side_effect=lambda n, seed: torch.tensor(float(n))
+        ),
+        patch.object(module, "_kernel_args", side_effect=lambda t: (t,)),
+        patch.object(module, "_make_flashinfer_call", side_effect=lambda t: lambda: t),
+        patch.object(module, "reference", side_effect=lambda t: t),
+        patch.object(helion.Kernel, "bind", bind),
+        patch.object(
+            helion.Kernel, "__call__", side_effect=AssertionError("implicit dispatch")
+        ),
+    ):
+        assert module.main(verbose=False, include_cute=True) == {}
+    assert seen == [
+        (n, backend) for n in (1024, 4096) for backend in ("triton", "cute")
+    ]
 
 
 def _norm_bwd_arguments(
@@ -1191,7 +1301,20 @@ def test_flash_mla_key_keeps_context_and_pool_runtime() -> None:
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 @pytest.mark.parametrize("cpp", [False, True])
-def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None:
+@pytest.mark.parametrize(
+    ("capability", "key_name", "kernel_name", "compute"),
+    [
+        ((10, 0), "_cute_key", "flash_mla_cute", "sm100"),
+        ((10, 3), "_cute_key_gb300", "flash_mla_cute_gb300", "sm103"),
+    ],
+)
+def test_flash_mla_key_infers_metadata_without_a_fake_pointer(
+    cpp: bool,
+    capability: tuple[int, int],
+    key_name: str,
+    kernel_name: str,
+    compute: str,
+) -> None:
     # Exercise the preset key itself; the separate compiler-wide C++ fake
     # issue is documented in KNOWN_GAPS.md (cpp-fake-mode-tile-provenance).
     module = _import_pretuned_kernel_module("flash_mla")
@@ -1202,7 +1325,7 @@ def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None
         dynamo_config.patch(use_cpp_fake_tensor=cpp) if supports_cpp else nullcontext(),
         functorch_config.patch(fake_tensor_allow_unsafe_data_ptr_access=False),
         FakeTensorMode(),
-        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+        patch.object(torch.cuda, "get_device_capability", return_value=capability),
         patch.object(
             cooperative_grid_ptx, "grid_sync_asm", return_value="ret;"
         ) as leaf,
@@ -1212,38 +1335,51 @@ def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None
         kv = torch.empty((16, 1, 64, 576), dtype=q.dtype, device=cuda)
         table = torch.empty((1, 1024), dtype=torch.int32, device=cuda)
         seq = torch.empty((1,), dtype=table.dtype, device=cuda)
+        key = getattr(module, key_name)
+        preset_kernel = getattr(module, kernel_name)
         fake_args = (q, kv, table, seq, module.MLA_SCALE)
-        assert module._cute_key(*fake_args) == 1
-        preset = _import_pretuned_heuristic("flash_mla_cute")
+        assert key(*fake_args) == 1
+        preset = _import_pretuned_heuristic("flash_mla_cute", compute)
         assert preset.key_flash_mla_cute(*fake_args) == 1
         config = preset.autotune_flash_mla_cute(*fake_args)
-        assert config == dict(module.flash_mla_cute.configs[0])
+        assert config == dict(preset_kernel.configs[0])
+        if compute == "sm103":
+            assert preset_kernel.cute_structural_policy == preset.CONFIG.policy
+            assert preset.CONFIG.config.config == config
+            assert config["block_sizes"] == [16, 1, 256, 2, 32]
+            assert config["cute_gathered_page_direct_store"] is True
+            assert config["cute_parallel_split_merge"] is True
+            config["block_sizes"][0] = -1
+            assert (
+                preset.autotune_flash_mla_cute(*fake_args)
+                == preset.CONFIG.config.config
+            )
         # Fake tensors exercise the actual automatic index transition without
         # allocating a multi-gigabyte KV pool on device.
         limit = torch.iinfo(torch.int32).max // (64 * 576)
         for pages in (limit, limit + 1):
             pool = kv.new_empty((pages, 1, 64, 576))
             if pages == limit:
-                assert module._cute_key(q, pool, table, seq, module.MLA_SCALE) == 1
+                assert key(q, pool, table, seq, module.MLA_SCALE) == 1
             else:
                 with pytest.raises(ValueError, match="int32 indexing"):
-                    module._cute_key(q, pool, table, seq, module.MLA_SCALE)
+                    key(q, pool, table, seq, module.MLA_SCALE)
         with (
-            patch.object(module.flash_mla_cute.settings, "index_dtype", torch.int64),
+            patch.object(preset_kernel.settings, "index_dtype", torch.int64),
             pytest.raises(ValueError, match="int32 indexing"),
         ):
-            module._cute_key(*fake_args)
+            key(*fake_args)
         with pytest.raises(ValueError, match="single-query"):
-            module._cute_key(q[..., :512], kv, table, seq, module.MLA_SCALE)
+            key(q[..., :512], kv, table, seq, module.MLA_SCALE)
         inputs = (q, kv, table, seq)
         for i, arg in enumerate(inputs):
             args = [*inputs]
             args[i] = torch._neg_view(arg)
             with pytest.raises(ValueError, match="resolved negative views"):
-                module._cute_key(*args, module.MLA_SCALE)
+                key(*args, module.MLA_SCALE)
         leaf.return_value = None
         with pytest.raises(RuntimeError, match="cooperative-groups"):
-            module._cute_key(q, kv, table, seq, module.MLA_SCALE)
+            key(q, kv, table, seq, module.MLA_SCALE)
 
 
 @pytest.mark.cpu_only
@@ -2157,15 +2293,22 @@ class TestPretunedKernelsCorrectness(TestCase):
 
     @onlyBackends(["cute"])
     def test_flash_mla_cute_pretuned(self) -> None:
-        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("requires an SM100 device")
+        capability = torch.cuda.get_device_capability() if is_cuda() else None
+        if capability not in ((10, 0), (10, 3)):
+            self.skipTest("requires an SM100/SM103 device")
         module = _import_pretuned_kernel_module("flash_mla")
-        kernel = module.flash_mla_cute
+        kernel = (
+            module.flash_mla_cute_gb300
+            if capability == (10, 3)
+            else module.flash_mla_cute
+        )
         self.assertIs(kernel.fn, module.flash_mla.fn)
-        if not module._cute_grid_available():
-            requirement = cooperative_grid_ptx.grid_sync_requirement((10, 0))
+        if not module._cute_grid_available(capability):
+            requirement = cooperative_grid_ptx.grid_sync_requirement(capability)
             if os.environ.get("GITHUB_ACTIONS") == "true":
-                self.fail(f"SM100 CuTe CI must run the MLA preset: {requirement}")
+                self.fail(
+                    f"SM{capability[0]}{capability[1]} CuTe CI must run the MLA preset: {requirement}"
+                )
             self.skipTest(requirement)
         # 513 pages require repeated softmax updates within a split. Within
         # each page, the nine 64-column QK panels wrap the eight-stage ring.
@@ -2174,6 +2317,7 @@ class TestPretunedKernelsCorrectness(TestCase):
         # The same graph and pointers must observe new page IDs and the new
         # live length. The CuTe preset must never cache them in the config key.
         kernel(*args)
+        original_bound = kernel.bind(args)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = kernel(*args)
@@ -2181,6 +2325,15 @@ class TestPretunedKernelsCorrectness(TestCase):
         torch.testing.assert_close(
             output.float(), module.reference(data).float(), atol=0.02, rtol=0.05
         )
+        if capability == (10, 3):
+            self.assertEqual(original_bound._config, module._GB300_CUTE_CONFIG.config)
+            for context in (*module._GB300_CUTE_CONTEXTS, 1024):
+                data["seq_lens"].fill_(context)
+                graph.replay()
+                torch.testing.assert_close(
+                    output.float(), module.reference(data).float(), atol=0.02, rtol=0.05
+                )
+                self.assertIs(kernel.bind(args), original_bound)
         table = data["block_tables"]
         table.copy_(table.roll(1, 1))
         table[0, 0] = -1
@@ -2210,19 +2363,23 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @onlyBackends(["cute"])
     def test_flash_mla_cute_compiled_alignment(self) -> None:
-        if (
-            not is_cuda()
-            or torch.cuda.get_device_capability() != (10, 0)
-            or not supports_torch_compile_template_lowering()
+        capability = torch.cuda.get_device_capability() if is_cuda() else None
+        if capability not in ((10, 0), (10, 3)) or (
+            not supports_torch_compile_template_lowering()
         ):
-            self.skipTest("requires SM100 and torch.compile template lowering")
+            self.skipTest("requires SM100/SM103 and torch.compile template lowering")
         module = _import_pretuned_kernel_module("flash_mla")
-        if not module._cute_grid_available():
+        if not module._cute_grid_available(capability):
             self.skipTest("requires matching NVRTC and cooperative-groups headers")
         data = module._make_inputs(65, seed=41)
         args = module._kernel_args(data)
         expected = module.reference(data).float()
-        eager = torch.compile(module.flash_mla_cute, backend="eager", fullgraph=True)
+        preset = (
+            module.flash_mla_cute_gb300
+            if capability == (10, 3)
+            else module.flash_mla_cute
+        )
+        eager = torch.compile(preset, backend="eager", fullgraph=True)
         # Exercise the copying policy even if this installation normally asks
         # Inductor to assert alignment instead. Older versions always copy.
         options = (
@@ -2230,7 +2387,7 @@ class TestPretunedKernelsCorrectness(TestCase):
             if hasattr(inductor_config, "alignment_asserts_inputs")
             else {}
         )
-        compiled = torch.compile(module.flash_mla_cute, fullgraph=True, options=options)
+        compiled = torch.compile(preset, fullgraph=True, options=options)
         for run in (eager, compiled):
             torch.testing.assert_close(
                 run(*args).float(), expected, atol=0.02, rtol=0.05
@@ -2255,7 +2412,12 @@ class TestPretunedKernelsCorrectness(TestCase):
             mixed = list(actual_args)
             mixed[counterpart] = FakeTensorMode().from_tensor(args[counterpart])
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-                module._cute_key(*mixed)
+                key = (
+                    module._cute_key_gb300
+                    if capability == (10, 3)
+                    else module._cute_key
+                )
+                key(*mixed)
             # Eager dispatch checks the caller's pointer. The default
             # Inductor graph realigns its input before the generated launch.
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
