@@ -4165,12 +4165,17 @@ these labelled lines.
   signed in one select (`torch.stack` of a `uint8` stack load with an
   ordinary `int8` load, whose operands are not converted to the result
   type; `hl.join` of such a load with a half that `hl.split` read back
-  from shared memory); and masked loads that compile for the first time
-  reach `cute-store-exchange-takes-unequal-extents` (`out[:, tile] =
-  members[:, tile] + 1` through one address with a `[3, 3]` member reads
-  the member's fourth row) and `cute-pointer-table-load-read-at-its-store`
-  (a `2 x 8` `uint8` member loaded under an `extra_mask` and stored:
-  both rows go to one row of the destination).
+  from shared memory). Multidimensional pointer-table replay can still
+  load the member again at the store and discard an explicit load mask
+  (see `cute-pointer-table-load-read-at-its-store`). A load through a
+  scalar-selected source with a type-preserving device-pointer load masks
+  its literal partial slice on the addressing block, including for an
+  arithmetic consumer. Pointers spelled `cutlass.Uint8` or
+  `cutlass.Uint32` retain the mask selection that preserves their
+  typed-join admission. The uint64 pointer uses `cutlass.Int64` and
+  retains the addressing block's row mask. A direct copy uses the
+  destination coordinates. The ordinary literal partial-slice mask is
+  still recorded in `cute-store-exchange-takes-unequal-extents`.
 - Pinned by: none holds the signed value. The refusals beside a masked
   store through a stack tensor and beside a scan of unsigned elements
   across warps are held by cells of `test_the_forms_and_what_decides_them`
@@ -4359,114 +4364,46 @@ these labelled lines.
 
 ## cute-store-exchange-takes-unequal-extents
 
-- Area: CuTe stores of a value with a full-slice dim whose extent is not the
-  destination's, where the two extents launch with the same number of threads
-  (3 and 4 elements, or 5 and 8); and, for valid shapes, CuTe stores along a
-  slice and stores and loads along a part of a dim, where a tile of the kernel
-  has the slice's extent too: the stores write behind the slice, and the load
-  of a part, and the load of a full slice through a stack tensor, read behind
-  it. A tensor's own load of a full slice does not.
-- What is wrong: The store compiles where PyTorch refuses the shapes. A
-  full slice over 3 elements and one over 4 are two dims of the launch with
-  four threads each. For a value on another dim of the launch than its
-  slot, the store's check (`store_rebound_dims`) compares the extents that
-  the two dims launch with, not the extents of the tensors. It finds them
-  equal, and the value is exchanged between its threads and stored.
+- Area: CuTe store exchanges whose logical full-slice sizes depend on
+  runtime inputs or whose render omits dispatch guards. A literal partial
+  slice can also share its extent with a different launch axis.
+- What is wrong: a three-row source and a four-row destination can both
+  launch four lanes. The unguarded code exchanges values using that padded
+  width, although PyTorch refuses the assignment. For example:
 
   ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+  @helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
   def rows(x, out):
-      for tile in hl.tile(x.size(1), block_size=4):
-          out[:, tile] = x[:, tile]
-      return out
-
-  x = torch.arange(1.0, 13.0, device="cuda").reshape(3, 4)
-  out = torch.full((4, 4), -1.0, device="cuda")
-  print(rows(x, out))
-  ```
-
-  PyTorch raises `The expanded size of the tensor (4) must match the existing
-  size (3) at non-singleton dimension 0`. Launched on a GB300 at `6972d8c3b`,
-  the kernel stored the three rows of `x` and a fourth row of zeros. With `x`
-  of 4 rows and `out` of 3 rows it stored the first three rows. Extents of 2
-  and 3 launch with two and four threads and raise `ShapeMismatch`. The rest
-  is rendered on a CPU, not launched: a store of a load through a pointer
-  table of three addresses into four rows, of 1 x 3 addresses into a
-  destination of (1, 4, 4), or of 3 x 1 into (4, 1, 4), takes the same
-  exchange, and so do all of these stores under dynamic shapes, where the
-  extents are sizes of the call.
-
-  Shapes that PyTorch accepts are stored behind the destination. A slice of a
-  subscript is addressed by a block of its own, which launches with the next
-  power of two of its extent (three rows on four threads). A store masks its
-  slice, and a store and a load mask a part of a dim, by the first masked
-  block of that extent: where a tile of the kernel has the extent too, that is
-  the tile's block, and the slice's threads behind its extent run under the
-  tile's mask. A tensor's own load of a full slice is masked by the block that
-  supplies its address (`_cute_resolved_load_mask` in
-  `helion/_compiler/cute/memory_ops.py`) and reads nothing behind its slice; a
-  load through a stack tensor takes its mask as a store does
-  (`_cute_stack_tensor_mask_expr` there).
-
-  ```python
-  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-  def column(x, out):
-      for entries in hl.tile(x.size(0)):
-          out[:, 0] = x[entries]
+      for col in hl.tile(x.size(1), block_size=4):
+          out[:, col] = x[:, col]
       return out
   ```
 
-  With `x` of 3 elements and `out` of `[3, 8]` the store takes the exchange
-  and is launched with four threads on each of two dims; the store's condition
-  is the mask of the value's tile, and its row is the thread's number on the
-  other dim. Rendered on a CPU, 3 of its stores go to row 3, one row behind
-  the destination, each a zero that a masked-off thread staged (launch it only
-  with the destination inside a larger allocation); with 5 elements and `[5,
-  8]`, eight threads on each dim, 15
-  stores go to the rows 5 to 7, and with 4 elements and `[4, 8]`, a power of
-  two, none goes behind. Launched on a GB300 at `6972d8c3b` with the
-  destination inside a larger allocation, the first of them left PyTorch's 24
-  elements in the destination and a zero one row behind it, at row 3 of the
-  first column. The plain copy does it without an exchange: `for tile in
-  hl.tile(x.size(1)): out[:, tile] = x[:, tile]`, `x` and `out` of `[3, 3]`,
-  stores a fourth row of zeros, three elements behind the destination; the
-  load of `x`'s full slice is masked by its own block and reads nothing there.
-  Through a stack tensor the load reads there too: `out[:, tile] = members[:,
-  tile] + 1` through one address (`hl.stacktensor_like(example, ptrs[0])`),
-  the member and `out` of `[3, 3]`, loads the member's fourth row under the
-  tile's mask, three elements behind the member, and stores them behind the
-  destination; with `[5, 5]` it loads 15 elements behind the member, and with
-  `[4, 4]`, with `[3, 8]` and under dynamic shapes none. A
-  part is masked by the tile's block on both sides: `out[:, tile] = x[1:4,
-  tile]` loads `x` of `[4, 3]` at its fifth row, one row behind `x`, and
-  stores it behind the destination, and `out[1:4, tile] = x[:, tile]` stores
-  zeros into the fifth row of a destination of five. The copy, the load
-  through a stack tensor and the parts are rendered and run thread by thread
-  on a CPU, not launched. Five rows beside three columns take the masks of two
-  blocks and stay inside.
-- Since: On `main` at `6972d8c3b` when this entry was added.
-- Why deferred: The check (`store_rebound_dims` in
-  `helion/_compiler/cute/cute_reshape.py`) stands in the store of every CuTe
-  tensor, so a comparison of the tensors' extents there changes which programs
-  compile for every CuTe store, and under dynamic shapes it has to run at
-  launch. Judging that takes the CuTe lanes and sweeps of store shapes of its
-  own. The stores of valid shapes, the loads of a part and the loads through a
-  stack tensor have a repair of their own, in the mask that every CuTe store
-  with a slice, every load of a part and every access through a stack tensor
-  builds (`_cute_combined_mask` in
-  `helion/_compiler/cute/emitters/memory_access.py`: a slice takes the mask of
-  the block that addresses it, as a tensor's own load of a full slice does
-  already): it changes the conditions in the generated code of kernels that
-  are right today, so judging it takes the CuTe lanes too, with these forms as
-  its tests.
-- Pinned by: `test_extents_that_launch_alike_are_exchanged_in_front_of_the_loop`
-  in `test/test_cute_second_reads.py` holds the pointer table's store of 1 x 3
-  addresses into (1, 4, 4) as it renders; no test launches one, and none holds
-  a store of valid shapes behind its destination.
+  On main at `64b6f8405`, the static version with a three-row source
+  and a four-row output produced three data rows and a fourth row of
+  zeros on GB300. Guarded static stores now compare the reduction axes'
+  logical sizes and raise `ShapeMismatch` for this assignment. Rendering
+  a 1×3 pointer table into four rows without dispatch guards still emits
+  the exchange.
+
+  On main at `112115f4c`, the literal store `out[1:4, col] = x[:, col]`
+  can use a three-column tile's mask for a separate three-row slice.
+  The fourth row lane writes a sentinel. A reduction over
+  `x[1:4, col]` can similarly include the fourth row. This includes
+  otherwise valid shapes with a backed source and destination. The
+  literal partial slice of a scalar-selected source with a type-preserving
+  pointer load now uses its own row axis, for stores and arithmetic. Ordinary
+  literal partial-slice loads and stores retain the earlier mask selection.
+- Since: reproduced on `6972d8c3b`, before the pointer-table changes.
+- Why deferred: validating independently supplied symbolic sizes requires
+  comparing them in the launch path or establishing a binding guard.
+  Equal sizes at one trace do not cover every call to a dynamic kernel.
+  Applying the address-axis mask to every literal partial slice changes
+  ordinary loads, stores and reductions. The independent fix in #5164
+  is covered by its own CPU and device tests.
+- Pinned by: `test_static_logical_extents_must_match_before_a_store_exchange`
+  in `test/test_cute_second_reads.py` covers the guarded refusal and the
+  remaining unguarded code.
 
 ## cute-pointer-table-load-read-at-its-store
 
@@ -4618,8 +4555,26 @@ these labelled lines.
   64 buffers were written, none with its own values. A 4 x 5 table was written
   right. (Each launched on a GB300.)
 
-  A load through any other selection of a table, which the loop does not take,
-  is stored by a walk that pairs the entries of the table's subscript with the
+  A scalar pointer-table selection contributes no dimension to its member.
+  Compatible source and destination shapes use the ordinary store at the
+  destination coordinates. Leading singleton dimensions can be squeezed
+  or broadcast. A configured one-element tile is safe on repeated axes.
+  An exchange refuses a read that separates coordinates its writer
+  used together, including a load-mask exchange. Independent full-slice
+  slots remain valid. A type-preserving scalar-selected load guards its
+  literal source rows independently of its consumers. A direct copy uses the destination coordinates.
+  The row and broadcast checks cover scalar selections with static
+  member coordinates. Destination parts and tensor-valued indices
+  keep their prior copy route. A nominally complete source cannot prove
+  which lanes of a partial destination may be stored. Device-dependent
+  clipped source dimensions also use the prior lowering. On a five-element member with values 201
+  through 205, copying `member[4*i:4*i+4]` to `out[i, :]` for two
+  rows should repeat 205 in every column of the second row. On main,
+  the unmasked signed copy wrote 205 followed by three zeros. The
+  explicit-mask example read the following three backing elements.
+
+  Remaining selections outside the two-dimensional loop use a walk that
+  pairs the entries of the table's subscript with the
   destination's dims by position: a full dim of the destination takes the
   index that the table has at its place. One comparison stands in the walk, of
   a number that a full dim takes with that dim's extent where it is a number
@@ -4644,38 +4599,13 @@ these labelled lines.
   the first tile alone the store was PyTorch's. What follows is rendered, not
   launched, where nothing else is said. A table of one entry under a longer
   destination dim, which PyTorch broadcasts, stores one row: launched into
-  three rows, it left 16 of 24 elements. Through a selection that leaves no
-  dim of the table (`dev_ptrs[1]`: a number at every dim of it) the walk pairs
-  as through every other: the destination's entry at the number's place meets
-  the number. Where that entry is a number of the destination's own (`out[1,
-  :, tile] = tensors[:, tile]`), it stays, the first full dim keeps the
-  member's row, and the store is PyTorch's. Where it is a full dim, the full
-  dim takes the number, and a number of the destination's own behind it stands
-  where the member's row would: `out[:, 1, tile] = tensors[:, tile]` through
-  `dev_ptrs[1]`, a member of `[2, 8]` into `[2, 3, 8]`, shapes that PyTorch
-  stores, stores both rows at `out[1, 1]`, two threads an element, and never
-  writes `out[0, 1]` (run thread by thread on a CPU, never launched: 8 of the
-  48 elements written, none outside the destination). `out[:, tile] =
-  tensors[:, tile]` through `dev_ptrs[1]`, the plain copy of one member,
-  stores both rows of a member of `[2, 8]` at `out[1]`, by two threads an
-  element, and never writes row 0 (8 of 16 elements, whatever the order).
-  Which row stays at `out[1]` is the order of the two stores: the launches,
-  under static and under dynamic shapes, left the first (16 of 16 elements
-  were not PyTorch's), and run thread by thread on a CPU the second lands last
-  (8 of 16). Into one row, shapes that PyTorch refuses, the two rows are
-  stored at row 1, behind the destination (launched under static and under
-  dynamic shapes: none of the row's 8 elements and 8 outside the destination).
-  The number is the row whatever the destination's extent (at or past the
-  extent the copy is refused under static shapes, unless the destination's
-  stride at that dim is zero: below). Rendered and run
-  thread by thread on a CPU, each tensor inside a larger one, never launched:
-  through `dev_ptrs[0]` of a table of three the copy wrote row 0 alone (8 of
-  16 elements), and through `dev_ptrs[2]`, the destination's own first extent
-  and shapes that PyTorch stores, it wrote none of the destination's 16
-  elements and 8 elements outside it, at row 2.
-  A member of one row under two rows, which PyTorch broadcasts, is stored at
-  `out[1]` alone (launched: it left 8 of 16 elements). A member of no rows is
-  loaded under a mask that never holds and stored without it, a zero at each
+  three rows, it left 16 of 24 elements. For a scalar table selection and an incompatible
+  value shape, the old walk still substitutes the table coordinate for the
+  first full row. A two-row member stored through `dev_ptrs[1]` into one
+  row under dynamic shapes wrote eight elements past it. Under static
+  shapes the extent check below refuses this case.
+  A singleton source row now broadcasts to both destination rows. A member
+  of no rows is loaded under a mask that never holds and stored without it, a zero at each
   element of the number's row: launched under static and under dynamic shapes,
   shapes that PyTorch refuses, into two rows 8 of the 16 elements were
   written, and into one row none of its 8 and 8 outside the destination; a
@@ -4687,37 +4617,17 @@ these labelled lines.
   1]` into `[3, 2, 8]`, which PyTorch broadcasts, left 32 of 48, and
   `dev_ptrs[None, 1, 2]` of a 3 x 5 table gives the destination's first two
   dims the two numbers (launched into `[1, 2, 8]`: none of the 16 elements and
-  8 outside the destination). Members of `[2, 3, 8]` copied by `out[:, :,
-  tile] = tensors[:, :, tile]` are stored the same way, both halves of a
-  member at `out[1]` by two threads an element: 24 of the 48 elements are
-  never written, and the launch left the first half there (48 of 48 elements
-  were not PyTorch's); members of `[2, 2, 8]` reach `out[1, j]` from the
-  member's `[j, j]` alone, their two dims of one length on one axis (launched:
-  24 of 32), and a member of `[1, 2, 8]` under two rows leaves `out[0]`
-  (launched: 16 of 32). A tile over a selection dim of one, `hl.store(out,
-  [slice(None), slice(0, 1)], tensors[:, tile])`, stores every element of
-  every tile at one element of the number's row: launched with tiles of four,
-  shapes that PyTorch refuses, 1 of 16 elements was written; with tiles of one
-  element, valid shapes, the 16 stores of the member's 16 elements meet at
-  `out[1, 0]`, and `out[0, 0]`, the other of the two elements that PyTorch
-  writes, is never written, whatever the order. What stays at `out[1, 0]` is
-  the order of the 16 stores: the launch left a value that is not PyTorch's.
-  A value of another rank than its selection is stored the same way:
-  `hl.store(out, [slice(None), tile], tensors[tile])`, a member of eight
-  elements into two rows, stores it at `out[1]` alone (launched: it left 8 of
-  16 elements); `hl.store(out,
-  [slice(None), slice(None), tile], tensors[tile])` into `[2, 2, 8]` stores it
-  at the two rows of `out[1]`, where PyTorch stores it at all four (launched,
-  it left 16 of 32 elements), and a value of `[2, 1, 8]` stored at
-  `[slice(None), tile]` of one row, shapes that PyTorch refuses, is stored at
-  row 1, behind the destination (launched: none of the row's 8 elements and 8
-  outside the destination). A value of one dim fewer under a leading dim of
-  one, `hl.store(out, [slice(None), slice(None), tile], tensors[:, tile])` of
-  a member of `[2, 8]` into `[1, 2, 8]`, shapes that PyTorch stores, gives
-  that dim the number: run thread by thread on a CPU, never launched, it wrote
-  none of the 16 elements and 16 elements outside the destination; into `[3,
-  2, 8]` it wrote 16 of the 48 elements. Beside a number the place is the
-  number's:
+  8 outside the destination). Equal-length member axes can share a launch
+  axis (see below). Incompatible scalar-selected shapes and selections that
+  retain a table dimension still reach the positional walk.
+  A scalar-selected member of eight elements broadcasts to a destination
+  of two rows. A `[2, 8]` member also broadcasts into `[1, 2, 8]`
+  or `[3, 2, 8]`, and a leading unit member dimension can be squeezed.
+  A destination of `[2, 2, 8]` with the same full-slice block on both
+  non-singleton axes is refused. A fixed one-element tile may appear on
+  two axes: its single element is the requested diagonal coordinate.
+  A table selection retaining an actual table axis still follows the
+  positional walk. For example,
   `hl.stacktensor_like(example, dev_ptrs[1, :])` of a 3 x 5 table, copied by
   `out[:, tile] = tensors[tile]`, stores the five members at `out[1]`
   (launched into one row, shapes that PyTorch refuses, it wrote none of the
@@ -4829,17 +4739,15 @@ these labelled lines.
   stores goes to that index, which the dim does not have. The refusal judges
   that alone, and not which memory the store would then reach. A
   destination whose stride there is the number zero in the trace is not
-  refused: every index of such a dim is one memory. Rendered, the store
-  multiplies the index by the stride that the launch reads from the layout,
-  and through `dev_ptrs[1]` one row of an expanded tensor
-  (`torch.zeros(8).expand(3, 8)[1:2]`) takes its eight elements where PyTorch
-  stores them. Of the stores above, under static shapes, the refused ones are
-  the plain copy through `dev_ptrs[1]` into one row and through `dev_ptrs[2]`
-  into two rows, the member of no rows into one row, `dev_ptrs[None, 1]`,
+  refused: every index of such a dim is one memory. A shape-preserving one-row
+  copy through `dev_ptrs[1]` uses row zero with both zero and nonzero
+  destination strides. Of the stores above, under static shapes, the
+  refused ones include the two-row copy through `dev_ptrs[1]` into one
+  row, the member of no rows into one row, `dev_ptrs[None, 1]`,
   `dev_ptrs[1, None]` and `dev_ptrs[None, 1, 2]` into `[1, 2, 8]`, the value
-  of `[2, 1, 8]` into one row, the value of one dim fewer into `[1, 2, 8]`,
-  and `dev_ptrs[1, :]` into one row; their counts above are what they stored
-  before the refusals. Nothing else of this entry is refused. Under dynamic
+  of `[2, 1, 8]` into one row, and `dev_ptrs[1, :]` into one row; their counts above are what they stored
+  before the refusals. Scalar-selected copies also check for independent
+  coordinates on non-singleton axes. Under dynamic
   shapes an argument's extent is a symbol of the trace, also where
   `hl.specialize` fixes it, and these copies are written as they were: the
   1 x 2 table into `[1, 1, 4]`, the plain copy through `dev_ptrs[1]` into one
@@ -4924,13 +4832,13 @@ these labelled lines.
   gives the destination (a 1 x 2 table into `[1, 1, 4]` under the sizes of a
   call, a 2 x 1 table into `[2, 2, 4]`, a 1 x 2 table into `[1, 2, 4]` and a 1
   x 1 table into `[1, 0, 4]`), and
-  `test_a_store_through_one_entry_takes_the_number_at_its_first_full_dim`
-  holds the number's place in the plain copy through one entry, as it renders
-  (into two rows under static and under dynamic shapes, into one row under
-  dynamic shapes, and into no rows);
+  `test_copy_of_one_table_entry_preserves_the_destination_row` checks rows
+  under static and dynamic shapes. The incompatible one-row destination and
+  the empty mask remain covered by
+  `test_incompatible_single_member_copy_keeps_its_coordinate_or_empty_mask`.
   `test_a_table_longer_than_the_destinations_second_dim_is_refused` and
-  `test_a_number_at_or_past_the_full_dim_that_takes_it_is_refused` hold the
-  two refusals and the renders without the dispatch guards that they leave; the
+  `test_incompatible_member_copy_past_the_destination_is_refused` cover
+  the checked and unguarded renders of incompatible extents. The
   cells "a table's rows as they are loaded, by the subscript", "a table's rows
   as they are loaded, under a mask" and "the store of a load through a stack
   tensor of a loaded address, as it is loaded" of

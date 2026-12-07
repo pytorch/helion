@@ -73,11 +73,9 @@ taken, and each cell renders one kernel on the CPU.
 ``test_without_a_mask_the_call_is_the_subscripts_kernel`` renders the forms
 beside a store without a mask in both spellings.  The tests behind it are of
 main's copy of a load through a pointer table into a tensor, which no kernel
-of a masked store holds: three hold the copy as it renders
-(``KNOWN_GAPS.md``), and four the three refusals that it is given: of an
-inserted axis in the destination's subscript, of a table of two dims that is
-longer than the destination's second dim, and of a number of the table's
-subscript at or past the full dim that takes it.
+of a masked store holds. They cover copies of one selected member, the
+multi-entry behavior in ``KNOWN_GAPS.md`` and the refusals for incompatible
+layouts, inserted axes and tables longer than the destination.
 """
 
 from __future__ import annotations
@@ -3016,15 +3014,10 @@ def test_without_a_mask_the_call_is_the_subscripts_kernel(
 # without an extra_mask" refuses "a table's rows as they are loaded, by the
 # subscript"; and the third is the cell "the store of a load through a stack
 # tensor of a loaded address, as it is loaded".  The copy
-# is main's but for three refusals: of an inserted axis in the destination's
-# subscript, where its walk begins; of a table of two dims that is longer
-# than the destination's second dim; and of a number of the table's
-# subscript at or past the full dim that takes it.  Three tests hold what
-# the copy renders, right or not, for the forms that ``KNOWN_GAPS.md``
-# records (cute-pointer-table-load-read-at-its-store,
-# cute-store-exchange-takes-unequal-extents): a change of the copy fails
-# them.  Four hold the refusals, and one the destination of one memory that
-# the number's refusal leaves.
+# uses the destination coordinates when a single member and the selected
+# output have the same shape. The remaining cases include inserted axes,
+# incompatible extents, and multi-entry copies. KNOWN_GAPS.md documents
+# their existing refusals and replay behavior.
 
 
 def _a_whole_table_into(
@@ -3069,6 +3062,15 @@ def _the_last_entry_into(
     for tile in hl.tile(example.size(-1), block_size=4):
         tensors = hl.stacktensor_like(example, dev_ptrs[-1])
         out[:, tile] = tensors[:, tile]
+    return out
+
+
+def _two_full_member_axes(
+    dev_ptrs: torch.Tensor, example: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for col in hl.tile(example.size(-1), block_size=4):
+        members = hl.stacktensor_like(example, dev_ptrs[2])
+        out[:, :, col] = members[:, :, col]
     return out
 
 
@@ -3217,14 +3219,13 @@ def test_a_table_longer_than_the_destinations_second_dim_is_refused() -> None:
     assert re.findall(_THE_TABLES_LOOP, aligned) == ["2"]
 
 
-def test_extents_that_launch_alike_are_exchanged_in_front_of_the_loop() -> None:
-    """A table of 1 x 3 addresses into a destination of (1, 4, 4): PyTorch
-    refuses the shapes and the store compiles.  Extents of 3 and 4 launch
-    with four threads each; the store finds its value on another dim of the
-    launch with its slot's extent and exchanges it between its threads, and
-    no loop is written.  A gap of every CuTe store, held here as it renders
-    (``KNOWN_GAPS.md``, cute-store-exchange-takes-unequal-extents)."""
-    code = _render_copy(_a_whole_table_into, (1, 3), (4,), (1, 4, 4))
+def test_static_logical_extents_must_match_before_a_store_exchange() -> None:
+    """Three entries and four destination rows can both launch four lanes."""
+    with pytest.raises(exc.ShapeMismatch, match="logical extent 3.*logical extent 4"):
+        _render_copy(_a_whole_table_into, (1, 3), (4,), (1, 4, 4))
+    code = _render_copy_without_dispatch_guards(
+        _a_whole_table_into, (1, 3), (4,), (1, 4, 4)
+    )
     assert "for stack_dim" not in code
     # The destination's one store takes the value that the exchange read
     # back from shared memory, where the thread that loaded it staged it.
@@ -3237,21 +3238,31 @@ def test_extents_that_launch_alike_are_exchanged_in_front_of_the_loop() -> None:
     assert re.fullmatch(r"rebind_smem\[.*\] = load\w*", staged)
 
 
-# Through one entry of a table (``dev_ptrs[1]``) the destination's first full
-# dim takes the number for its index: the plain copy of a member of ``[2,
-# 8]``, ``out[:, tile] = tensors[:, tile]``, stores both of its rows at
-# ``out[1]``, under static shapes and under the sizes of a call.  The number
-# is compared with the dim's extent in one case alone
-# (``test_a_number_at_or_past_the_full_dim_that_takes_it_is_refused``).  Into
-# one row under the sizes of a call, shapes that PyTorch refuses, the store
-# is written as it was, at row 1, behind the destination, and so it is into
-# a destination of no rows, where it stands under the mask of the dim
-# without elements, which never holds.
+@pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize(
-    ("out", "static"),
-    [((2, 8), True), ((2, 8), False), ((1, 8), False), ((0, 8), True)],
+    "copy", [_one_entry_into, _the_third_entry_into, _the_last_entry_into]
 )
-def test_a_store_through_one_entry_takes_the_number_at_its_first_full_dim(
+def test_copy_of_one_table_entry_preserves_the_destination_row(
+    copy: Any, static: bool
+) -> None:
+    """A scalar table selector selects a member. Each row of its [2, 8]
+    value goes to the corresponding destination row, also for a negative
+    index or an index beyond the number of destination rows."""
+    code = _render_copy(copy, (3,), (2, 8), (2, 8), static)
+    (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
+    (row,) = re.findall(_THE_STORES_FIRST_INDEX, store)
+    assert re.fullmatch(r"indices_\d+", row)
+
+
+def test_a_selected_member_cannot_store_two_axes_on_the_same_thread_coordinate() -> (
+    None
+):
+    with pytest.raises(exc.BackendUnsupported, match="independent coordinates"):
+        _render_copy(_two_full_member_axes, (3,), (2, 2, 8), (2, 2, 8))
+
+
+@pytest.mark.parametrize(("out", "static"), [((1, 8), False), ((0, 8), True)])
+def test_incompatible_single_member_copy_keeps_its_coordinate_or_empty_mask(
     out: tuple[int, ...], static: bool
 ) -> None:
     code = _render_copy(_one_entry_into, (3,), (2, 8), out, static)
@@ -3263,68 +3274,31 @@ def test_a_store_through_one_entry_takes_the_number_at_its_first_full_dim(
         )
 
 
-@pytest.mark.parametrize(
-    ("copy", "out", "index"),
-    [
-        (_one_entry_into, (1, 8), 1),
-        (_the_third_entry_into, (2, 8), 2),
-        (_the_last_entry_into, (2, 8), 2),
-    ],
-)
-def test_a_number_at_or_past_the_full_dim_that_takes_it_is_refused(
-    copy: Any, out: tuple[int, int], index: int
-) -> None:
-    """The plain copy of a member of ``[2, 8]`` through one entry of a table
-    of three under static shapes: through ``dev_ptrs[1]`` into one row,
-    shapes that PyTorch refuses, and through ``dev_ptrs[2]`` and
-    ``dev_ptrs[-1]`` into two rows, shapes that PyTorch stores.  The
-    destination's first full dim takes the number, the last entry's counted
-    from the table's end, and the number is at or past the dim's extent:
-    every element that the copy stores would go to an index that the dim
-    does not have, and the copy is refused.  Rendered without the binding's
-    dispatch guards, as Inductor renders a kernel into a dynamic-shape
-    graph, the extent is no size of every call, and the store is written as
-    it was, at the number's row."""
-    words = (
-        f"gives dim 0 of the destination, of extent {out[0]}, the index {index} "
-        "of the table's subscript"
-    )
-    with pytest.raises(exc.BackendUnsupported, match=words):
-        _render_copy(copy, (3,), (2, 8), out)
-    unguarded = _render_copy_without_dispatch_guards(copy, (3,), (2, 8), out)
-    (store,) = (line for line in unguarded.splitlines() if "(out.iterator" in line)
-    assert re.findall(_THE_STORES_FIRST_INDEX, store) == [str(index)]
-
-
-def test_a_number_past_a_dim_of_zero_stride_is_stored_as_before() -> None:
-    """The refusal of a number at or past its full dim leaves a destination
-    whose stride at the dim is the number zero in the trace: every index of
-    such a dim is one memory.  Through ``dev_ptrs[1]``, a member of ``[1,
-    8]`` into one row of an expanded tensor (``torch.zeros(8).expand(3,
-    8)[1:2]``) and into one row laid out by hand (``as_strided``), both of
-    strides ``(0, 1)``: the store is written as it was, the number times the
-    stride that the launch reads from the layout, so its eight elements land
-    where PyTorch stores them.  One row in a memory of its own
-    (``torch.zeros(8).expand(1, 8)``, strides ``(8, 1)``) is refused: its
-    elements would land one row behind it."""
-    table, member = torch.zeros(3, dtype=torch.uint64), torch.zeros(1, 8)
-    kernel = helion.kernel(_one_entry_into, **_KERNEL)
-    for of_one_memory in (
-        torch.zeros(8).expand(3, 8)[1:2],
-        torch.zeros(8).as_strided((1, 8), (0, 1)),
-    ):
-        assert of_one_memory.shape == (1, 8)
-        assert of_one_memory.stride() == (0, 1)
-        code = _render(kernel, (table, member, of_one_memory))
-        (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
-        assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["1"]
-    of_its_own = torch.zeros(8).expand(1, 8)
-    assert of_its_own.stride() == (8, 1)
+def test_incompatible_member_copy_past_the_destination_is_refused() -> None:
+    """The two member rows do not fit into one. Under static dispatch
+    guards the existing refusal applies. The unguarded render retains the
+    behavior documented in cute-pointer-table-load-read-at-its-store."""
     with pytest.raises(
         exc.BackendUnsupported,
         match="gives dim 0 of the destination, of extent 1, the index 1",
     ):
-        _render(kernel, (table, member, of_its_own))
+        _render_copy(_one_entry_into, (3,), (2, 8), (1, 8))
+    code = _render_copy_without_dispatch_guards(_one_entry_into, (3,), (2, 8), (1, 8))
+    (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
+    assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["1"]
+
+
+def test_one_member_row_uses_destination_row_zero_for_any_stride() -> None:
+    table, member = torch.zeros(3, dtype=torch.uint64), torch.zeros(1, 8)
+    kernel = helion.kernel(_one_entry_into, **_KERNEL)
+    for dest in (
+        torch.zeros(8).expand(3, 8)[1:2],
+        torch.zeros(8).as_strided((1, 8), (0, 1)),
+        torch.zeros(8).expand(1, 8),
+    ):
+        code = _render(kernel, (table, member, dest))
+        (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
+        assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["0"]
 
 
 @pytest.mark.parametrize(
@@ -3391,20 +3365,13 @@ def test_a_dim_that_a_compiled_graph_keeps_static_is_a_number_of_the_trace(
         assert re.findall(_THE_TABLES_LOOP, code) == ["2"]
 
 
-# An inserted axis (``None``) in the destination's subscript is no dim of the
-# destination and takes no coordinate, and the walk, which reads the
-# subscript's entries by position, has no place for it: the store is refused
-# by name where the walk begins, where it ended in an internal error (``zip()
-# argument 2 is shorter than argument 1``).  One row a place of the axis and
-# a kind of the table's subscript: in front of the whole of a table, in front
-# of and behind a full dim through one entry, under dynamic shapes, beside an
-# inserted axis of the table's subscript, and behind a full dim of a table of
-# 3 x 1 into one row.
+# The positional pointer-table copy refuses an inserted destination axis.
+# The compatible scalar-member case takes the ordinary store instead. Its
+# leading unit axis is covered by the native broadcast test.
 @pytest.mark.parametrize(
     ("form", "table", "members", "out", "static"),
     [
         ("in front of the whole of a table", (3,), (8,), (3, 8), True),
-        ("in front of a full dim, one entry", (3,), (2, 8), (2, 8), True),
         ("behind a full dim, one entry", (3,), (2, 8), (2, 8), True),
         ("behind a full dim, one entry", (3,), (2, 8), (2, 8), False),
         ("beside an inserted axis of the table", (3,), (2, 8), (2, 8), True),
@@ -3426,14 +3393,7 @@ def test_an_inserted_axis_of_the_destinations_subscript_is_refused_by_name(
         _render_copy(_a_copy_at_an_inserted_axis, table, members, out, static, form)
 
 
-def test_an_inserted_axis_that_the_exchange_takes_compiles_as_before() -> None:
-    """``hl.store(out, [None, slice(None), tile], tensors[:, tile])``
-    through ``dev_ptrs[1]``, a member of three rows into four: PyTorch
-    refuses the shapes.  Extents of 3 and 4 launch alike, and the exchange
-    takes the store before it reaches the table's own lowering
-    (``test_extents_that_launch_alike_are_exchanged_in_front_of_the_loop``),
-    so the refusal of the inserted axis, which stands where that lowering
-    failed, does not see it.  Held as it renders."""
+def test_static_store_with_an_inserted_axis_rejects_unequal_logical_rows() -> None:
     form = "in front of a full dim, one entry"
-    code = _render_copy(_a_copy_at_an_inserted_axis, (3,), (3, 8), (4, 8), True, form)
-    assert "rebind_smem[" in code
+    with pytest.raises(exc.ShapeMismatch, match="logical extent 3.*logical extent 4"):
+        _render_copy(_a_copy_at_an_inserted_axis, (3,), (3, 8), (4, 8), True, form)
