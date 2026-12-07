@@ -2,13 +2,9 @@
 Pretuned configs for ``int4_int8_gate_up_cute`` (Helion CuTe backend) on RTX 50-series (sm120).
 Backend: explicit per-shape table (exact (M, F, K, gs) -> config; tuned at gs = 256, M = 4096)
 
-Measured on an RTX 5090 (575 W board limit). At M = 4096 each config is the
-fastest of a sweep of the register-MMA program's tile (128x128 / 128x64 /
-64x128), warps (4 / 8), ring stages (1 / 2), slot release (CTA barrier /
-per-slot mbarriers) and group-loop unroll (1 / 2 / 4); at M = 1024 it is
-Helion's default config.  Timed with ``triton.testing.do_bench`` (L2 flushed,
-median, two passes in separate processes) and checked against the exact result
-within the BF16 bound.
+At gs = 256 and M = 4096 each config is tuned over the register-MMA program's
+tile, warps, ring stages, slot release and group-loop unroll; at M = 1024 it is
+Helion's default config.
 
 Each tuned (M, F, K, gs) maps to its own config; an unseen shape takes the config of
 the nearest listed shape of its group size (smallest sum of absolute
@@ -208,7 +204,7 @@ _CONFIGS_int4_int8_gate_up_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, F, K, gs) = (4096, 19968, 6656, 256): 3796.9 us on an RTX 5090
+    # (M, F, K, gs) = (4096, 19968, 6656, 256)
     {'block_sizes': [128, 64],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', '', '', '', '', ''],
@@ -248,7 +244,7 @@ _CONFIGS_int4_int8_gate_up_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, F, K, gs) = (1024, 19968, 6656, 256): 955.3 us on an RTX 5090
+    # (M, F, K, gs) = (1024, 19968, 6656, 256)
     {'block_sizes': [64, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', '', '', '', '', ''],

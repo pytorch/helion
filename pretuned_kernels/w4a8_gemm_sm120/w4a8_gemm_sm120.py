@@ -5,22 +5,6 @@
 codes packed two per byte, low nibble first, ``qdata [N, K / 2]``; E4M3 scale bytes ``scale [N, K / 16]``)
 decoded to MXFP8 in the kernel by ``helion.experimental._w4a8_decode.decode_nvfp4_weight``: the W4A8 linear of
 ExecuTorch's NVFP4 LLM (its ``_w4a8_mx`` Triton kernel). ``per_row_scale [N]`` is FP32.
-
-On SM120 the CuTe backend proves the kernel, its weight decode op for op, and lowers it to its native plan
-(``helion._compiler.cute.w4a8_sm120``): a pre-pass decodes the weight into an MXFP8 workspace and copies the scales
-into the blocked layout, and a warp-level block-scaled ``mma.sync`` GEMM reads them, launched as a programmatic
-dependent of the pre-pass with ``cute_pdl``. The checked-in heuristic (``_helion_aot_w4a8_gemm_sm120_cuda_sm120.py``)
-holds the pre-pass and the GEMM tile schedule that a sweep on an RTX 5080 selected. The entry ships no heuristic for another GPU, so
-``pretuned_kernels/run.py`` runs it on SM120 alone. (A model that keeps its weights can decode them once instead:
-``helion.experimental.sm120_prepared``.)
-
-The shapes are the attention projections of an ExecuTorch NVFP4 LLM (hidden 6656, 32 q / 2 kv heads of 128,
-q | k | v | gate projection N = 8704; o projection K = 4096) at 16, 512 and 4096 tokens. The baseline is
-``torch._scaled_mm`` (cuBLASLt MXFP8) on the weight decoded to MXFP8 beforehand
-(``helion.experimental.sm120_prepared.nvfp4_weight_to_mxfp8``, the same E4M3 values and E8M0 scales the kernel's
-decode gives), followed by an in-place multiply of its BF16 output by ``per_row_scale``: it skips the decode the
-kernel does per call, and keeps a second copy of the weight at twice its size.  Its scales are blocked once per
-shape, outside the timed region.
 """
 
 from __future__ import annotations
@@ -139,12 +123,7 @@ def baselines(args: tuple[torch.Tensor, ...]) -> list[tuple[str, Callable[[], ob
 
 
 def use_cudagraph() -> bool:
-    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py).
-
-    True: main() captures each implementation's call in a CUDA graph once per shape and times the replays
-    (``_bench.bench_pre_captured_cudagraphs``: the L2 cleared before each replay, the implementations in a balanced
-    order), as a serving engine replays its decode step; the small shapes would otherwise include the host's
-    launch time."""
+    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py)."""
     return True
 
 

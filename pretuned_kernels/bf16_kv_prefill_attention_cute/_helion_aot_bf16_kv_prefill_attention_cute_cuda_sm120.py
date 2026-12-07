@@ -2,14 +2,11 @@
 Pretuned configs for the BF16-KV pool prefill attention ``bf16_kv_prefill_attention_cute`` (Helion CuTe backend).
 Backend: explicit per-shape table (tuned (layer kind, Lq, rows, H_kv) -> config)
 
-Tuned on an NVIDIA RTX 5090 (sm120, 170 SMs).  Every config takes the whole-root SM120 BF16-KV attention plan
-(``bf16_kv_attention_sm120``), which picks its own launch from its knobs: the other entries (block sizes, the generic
-CuTe lowering's keys) only size the lowering it displaces.  The configs are stored normalized on the modelled RTX 5090.
-The plan's knobs are at their defaults (32 keys per block, newest keys first, 4 warps and 3 CTAs per SM) except
-``cute_bf16_kv_attn_tail``, the position groups per kv head whose keys are split across a CTA's 4 warps: the value
-with the best mean of two passes of a sweep over 0, 16, 32 and 64, timed with ``triton.testing.do_bench`` (L2 flushed)
-and checked against the fp32 reference.  The sliding layer's best is 16 (kv_end 8192: 640.5 us against 642.6 at 32;
-kv_end 4096 ties), the global layer's 32 (kv_end 4096, 8192 and 16384: 622.1, 1821.1 and 4249.1 us).
+Every config takes the whole-root SM120 BF16-KV attention plan (``bf16_kv_attention_sm120``), which picks its own
+launch from its knobs: the other entries (block sizes, the generic CuTe lowering's keys) only size the lowering it
+displaces.  The configs are stored normalized on the modelled RTX 5090.  The plan's knobs are at their defaults (32
+keys per block, newest keys first, 4 warps and 3 CTAs per SM) except ``cute_bf16_kv_attn_tail``, the position groups
+per kv head whose keys are split across a CTA's 4 warps: 16 on the sliding layer, 32 on the global one.
 
 ``kv_end`` is read at run time, so one config serves every chunk of a layer kind.  An unseen shape falls back to the
 nearest tuned one of the same layer kind (smallest sum of absolute log-ratios over Lq, rows and H_kv).

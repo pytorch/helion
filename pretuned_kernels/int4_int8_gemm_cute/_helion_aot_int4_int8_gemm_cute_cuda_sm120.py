@@ -2,13 +2,9 @@
 Pretuned configs for ``int4_int8_gemm_cute`` (Helion CuTe backend) on RTX 50-series (sm120).
 Backend: explicit per-shape table (exact (M, N, K, gs) -> config; tuned at gs = 256, M = 4096)
 
-Measured on an RTX 5090 (575 W board limit). At M = 4096 each config is the
-fastest of a sweep of the register-MMA program's tile (128x128 / 128x64 /
-64x128), warps (4 / 8), ring stages (1 / 2), slot release (CTA barrier /
-per-slot mbarriers) and group-loop unroll (1 / 2 / 4); at M = 1024 it is
-Helion's default config.  Timed with ``triton.testing.do_bench`` (L2 flushed,
-median, two passes in separate processes) and checked against the exact result
-within the BF16 bound.
+At gs = 256 and M = 4096 each config is tuned over the register-MMA program's
+tile, warps, ring stages, slot release and group-loop unroll; at M = 1024 it is
+Helion's default config.
 
 Each tuned (M, N, K, gs) maps to its own config; an unseen shape takes the config of
 the nearest listed shape of its group size (smallest sum of absolute
@@ -179,7 +175,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (4096, 8704, 6656, 256): 756.7 us on an RTX 5090
+    # (M, N, K, gs) = (4096, 8704, 6656, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -219,7 +215,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (4096, 6656, 4096, 256): 354.3 us on an RTX 5090
+    # (M, N, K, gs) = (4096, 6656, 4096, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -259,7 +255,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (4096, 6656, 19968, 256): 1775.5 us on an RTX 5090
+    # (M, N, K, gs) = (4096, 6656, 19968, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -299,7 +295,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (4096, 202048, 6656, 256): 18166.8 us on an RTX 5090
+    # (M, N, K, gs) = (4096, 202048, 6656, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -339,7 +335,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (1024, 8704, 6656, 256): 223.2 us on an RTX 5090
+    # (M, N, K, gs) = (1024, 8704, 6656, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -379,7 +375,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (1024, 6656, 4096, 256): 104.4 us on an RTX 5090
+    # (M, N, K, gs) = (1024, 6656, 4096, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -419,7 +415,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (1024, 6656, 19968, 256): 488.9 us on an RTX 5090
+    # (M, N, K, gs) = (1024, 6656, 19968, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],
@@ -459,7 +455,7 @@ _CONFIGS_int4_int8_gemm_cute = [
      'cute_mma_dag_persistent': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
-    # (M, N, K, gs) = (1024, 202048, 6656, 256): 4720.8 us on an RTX 5090
+    # (M, N, K, gs) = (1024, 202048, 6656, 256)
     {'block_sizes': [128, 128],
      'loop_orders': [[0, 1]],
      'load_eviction_policies': ['', '', '', '', '', '', '', ''],

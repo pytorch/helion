@@ -8,20 +8,10 @@ output tile and the epilogue
 
     out[m, f] = bf16(bf16(silu(bf16(gate[m, f]))) * bf16(up[m, f]))
 
-(``silu`` computed in FP32).  At ``gs = 256`` the CuTe backend lowers it to its
-register-MMA program on sm120 with two INT32 accumulators per tile, and at
-``gs = 128`` (a one-trip sub-group loop) Helion's default config is that program
-too (untuned); the ``gs = 32`` and ``64`` branches run Helion's default lowering,
-slowly.  The tuned configs and the benchmark sweep cover ``gs = 256``.  The
-kernel takes a weight of at least one row per projection (``F >= 1``): the
-register-MMA program matches no axis of extent 0.
-``int4_int8_gate_up_cute_dynamic`` (M a runtime size) returns an empty output
-for an empty weight or an empty activation (M = 0).
-
-Benchmarked against the same kernel source on Helion's Triton backend (the fixed
-config ``block_sizes=[64, 64]``, 4 warps, 3 stages) and against BF16 cuBLAS:
-``F.linear`` of the dequantized activations and weights, then ``F.silu(gate) * up``
-(dequantized once per shape, outside the timed region).
+(``silu`` computed in FP32).  The weight must have at least one row per
+projection (``F >= 1``).  ``int4_int8_gate_up_cute_dynamic`` takes M at run
+time, at the config of M's range for the weight (Helion's default config below
+``gs = 256``), and returns an empty output for an empty weight or activation.
 """
 
 from __future__ import annotations

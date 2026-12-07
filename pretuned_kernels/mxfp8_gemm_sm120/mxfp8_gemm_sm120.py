@@ -3,18 +3,6 @@
 ``out = dequant(a) @ dequant(b).T`` in BF16 with FP32 accumulation: E4M3 operands ``a [M, K]`` and ``b [N, K]``,
 both K-major, each 32 consecutive K values sharing one E8M0 exponent byte (``scale_a [M, K / 32]``,
 ``scale_b [N, K / 32]``, ``uint8``).
-
-SM120 has no tcgen05 or TMEM. On SM120 the CuTe backend proves this kernel's full-K ``hl.dot_scaled`` and lowers
-the whole kernel to its native plan (``helion._compiler.cute.mxfp8_sm120``): a warp-level block-scaled
-``mma.sync`` GEMM with TMA operand loads, fed by a kernel that copies the scales into the GEMM's blocked
-layout. The plan's CTA tile is fixed (128x128x128), so the checked-in heuristic
-(``_helion_aot_mxfp8_gemm_sm120_cuda_sm120.py``) has one config. The entry ships no heuristic for another GPU, so
-``pretuned_kernels/run.py`` runs it on SM120 alone.
-
-The shapes are the attention projections of an ExecuTorch NVFP4 LLM (hidden 6656, 32 q / 2 kv heads of 128,
-q | k | v | gate projection N = 8704; o projection K = 4096) at 16, 512 and 4096 tokens. The baseline is
-``torch._scaled_mm`` with ``BlockWise1x32`` scales (cuBLASLt MXFP8); its scales are blocked once per shape,
-outside the timed region.
 """
 
 from __future__ import annotations
@@ -120,12 +108,7 @@ def baselines(
 
 
 def use_cudagraph() -> bool:
-    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py).
-
-    True: main() captures each implementation's call in a CUDA graph once per shape and times the replays
-    (``_bench.bench_pre_captured_cudagraphs``: the L2 cleared before each replay, the implementations in a balanced
-    order), as a serving engine replays its decode step; the small shapes would otherwise include the host's
-    launch time."""
+    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py)."""
     return True
 
 

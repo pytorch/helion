@@ -1,34 +1,17 @@
 """GQA-packed prefill attention over a BF16 KV pool for RTX 50-series GPUs (sm120) -- Helion CuTe backend.
 
-The kernel computes the prefill attention of one sequence over a KV pool in the batched-sequence layout of
-ExecuTorch's off-graph KV cache: each sequence keeps its keys and values in its own column of a
-``[rows, columns, H_kv, D]`` BF16 storage, at row ``position % rows`` on a sliding-window layer (a ring) and at row
-``position`` on a global layer (a flat history).  The step's segment comes at run time from ``seq_info``, the int32
-``[S, 4]`` table of ``(q_start, q_len, col, kv_end)`` rows; the kernel serves the first (``q_start`` 0): query row
-``r < q_len`` is position ``kv_end - q_len + r`` and attends column ``col``, rows past ``q_len`` give zeros.  One
-compiled kernel serves every chunk of a chunked prefill; the window is a compile-time constant (one kernel per layer
-kind).  The source is ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, op for op.
+The prefill attention of one sequence over a KV pool in the batched-sequence layout of ExecuTorch's off-graph KV
+cache: each sequence keeps its keys and values in its own column of a ``[rows, columns, H_kv, D]`` BF16 storage, at
+row ``position % rows`` on a sliding-window layer (a ring) and at row ``position`` on a global layer (a flat
+history).  The step's segment comes at run time from ``seq_info``, the int32 ``[S, 4]`` table of
+``(q_start, q_len, col, kv_end)`` rows; the kernel serves the first (``q_start`` 0): query row ``r < q_len`` is
+position ``kv_end - q_len + r`` and attends column ``col``, rows past ``q_len`` give zeros.  One compiled kernel
+serves every chunk of a chunked prefill at a fixed ``Lq`` (the static kernel compiles once per ``Lq``); the window
+is a compile-time constant (one kernel per layer kind).  The source is
+``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, op for op.
 
-On sm120 the CuTe backend proves the kernel and lowers it to its whole-root BF16-KV attention plan
-(``bf16_kv_attention_sm120``): one warp per query position and the 16 q heads of a kv head, bf16 m16n8k16 MMAs, K/V
-blocks staged through shared memory with cp.async, and the last position groups' keys split across a CTA's warps
-(``cute_bf16_kv_attn_tail``).  The checked-in configs are the best of a sweep of that knob on an RTX 5090 (other knobs
-at their defaults), per layer kind.
-
-Shapes: prefill chunks of 4096 query rows of one sequence, 32 q / 2 kv heads, head dim 128, a two-column pool; a
-sliding layer (window 2048 over a 6143-row ring) at kv_end 4096 and 8192, and a global layer (a flat history of 16384
-rows) at kv_end 4096, 8192 and 16384.  Baselines, both over the visible keys gathered into contiguous
-``[1, H_kv, L, D]`` tensors outside the timed region: PyTorch SDPA (flash or memory-efficient attention with the
-causal mask aligned to the last key where the mask is causal only, memory-efficient attention with a boolean mask built
-once where the window cuts keys; K/V repeated per q head, once, if the backend refuses grouped-query attention) and
-compiled flex attention.  main() checks each baseline's result against the fp32 reference before it times it.
-
-``bf16_kv_prefill_attention_cute_dynamic`` takes the query length T at run time: the same kernel with
-``static_shapes=False`` (it specializes every other size and every stride the plan's launch bakes in), whose one
-compiled launch serves every T of an alignment class, at the config of T's range for the pool
-(``_t_ranges_bf16_kv_prefill_attention_cute_cuda_<arch>.py``, measured on an RTX 5080).  ``main(dynamic=True)``, or
-``--dynamic``, benchmarks it at T = 256 to 4096 beside the static kernel (``helion_static``, compiled per T) and
-the baselines.
+``bf16_kv_prefill_attention_cute_dynamic`` takes the query length T at run time, at the config of T's range for the
+pool.
 """
 
 from __future__ import annotations
@@ -60,7 +43,8 @@ SHAPES = [
 ]
 Q_HEADS, KV_HEADS, HEAD_DIM = 32, 2, 128
 TOLERANCE = 5e-3
-# The runtime-length kernel's benchmark: chunks of T over the sliding ring and the global history.
+# The runtime-length kernel's benchmark (``main(dynamic=True)``, ``--dynamic``): chunks of T over the sliding ring
+# and the global history.
 DYNAMIC_SHAPES = [
     *(("sliding", t, 4096 + t, 2048, 6143) for t in (256, 512, 1024, 2048, 4096)),
     *(("global", t, 8192 + t, 0, 16384) for t in (256, 512, 1024, 2048, 4096)),

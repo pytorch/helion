@@ -15,22 +15,11 @@ The kernel computes
                                  + sum_g scale[n, g] * dot_g(16 * (q - 8), codes))
 
 with the offset term a 3xTF32 dot over chunks of 16 groups into the initial
-accumulator and each group's code dot an INT8 ``hl.dot`` into INT32.  At
-``gs = 256`` Helion's CuTe backend lowers it to its register-MMA program on
-sm120: ``mma.sync`` INT8 MMAs on TMA-fed tiles, the nibbles unpacked four at a
-time in registers, the ring's slots released through per-slot mbarriers.  At
-``gs = 128`` the sub-group loop is one trip, and Helion's default config is that
-program too (untuned); the ``gs = 32`` and ``64`` branches (sub-group loops over
-offset ranges) are not matched by it and run Helion's default lowering, slowly.
-The tuned configs and the benchmark sweep cover ``gs = 256``.  The kernel takes
-a weight of at least one row: the register-MMA program matches no axis of
-extent 0.  ``int4_int8_gemm_cute_dynamic`` (M a runtime size) returns an empty
-output for an empty weight or an empty activation (M = 0).
-
-Benchmarked against the same kernel source on Helion's Triton backend (the
-fixed config ``block_sizes=[64, 128]``, 4 warps, 3 stages) and against a BF16
-cuBLAS ``F.linear`` of the dequantized activations and weights (dequantized
-once per shape, outside the timed region).
+accumulator and each group's code dot an INT8 ``hl.dot`` into INT32.  The
+weight must have at least one row.  ``int4_int8_gemm_cute_dynamic`` takes M at
+run time, at the config of M's range for the weight (Helion's default config
+below ``gs = 256``), and returns an empty output for an empty weight or
+activation.
 """
 
 from __future__ import annotations
