@@ -26,7 +26,6 @@ from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .compile_environment import CompileEnvironment
-from .compile_environment import warn_dropped
 from .cross_loop_dsmem import CLUSTER_FLAG
 from .cross_loop_dsmem import CLUSTER_READY
 from .cross_loop_dsmem import check_dispatch
@@ -1923,11 +1922,10 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         itemsize = store.dtype.itemsize
         lamport = allocation_id in enabled and row % (8 // itemsize) == 0
         if allocation_id in enabled and not lamport:
-            warn_dropped(
-                f"cross_loop_inband_protocol[{enabled[allocation_id]}]",
-                "lamport",
-                f"{store.tensor_name} keeps epoch words: its tiles' rows of "
-                f"{row} elements do not fill 8-byte words",
+            raise exc.InvalidConfig(
+                f"cross_loop_inband_protocol[{enabled[allocation_id]}]='lamport': "
+                f"{store.tensor_name}'s tiles' rows of {row} elements do not fill "
+                "8-byte words"
             )
         lanes = (8 if lamport else 4) // itemsize
         lanes = lanes if row % lanes == 0 else 1
