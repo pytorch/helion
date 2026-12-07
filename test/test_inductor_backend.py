@@ -5749,8 +5749,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIsNone(alone)
         self.assertEqual(seeds, [12345] * 3)
         # The first kernel's search knows that the second runs right behind
-        # it (followed_in_sequence, which its final selection reads); the
-        # second's two do not.
+        # it (followed_in_sequence, which the final verification of
+        # LFBOTreeSearch reads: on CuTe such a kernel keeps that search at
+        # this effort, where the default is HeuristicSearch otherwise, in
+        # this process and in the tuner process alike); the second's two do
+        # not.
         self.assertEqual(followed, [True, False, False])
         # The tuner side's kernels hold their own settings again, and no
         # binding of a search's.
@@ -6727,7 +6730,10 @@ torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
 
 
 @pytest.mark.slow
-# (two runs of a script that searches two CuTe kernels: about 160 s alone)
+# (two runs of a script that searches two CuTe kernels, each by its default
+# search at this effort: two to three minutes alone. On CuTe that is
+# LFBOTreeSearch for the first kernel, which the second runs right behind,
+# and HeuristicSearch for the second.)
 @pytest.mark.timeout(900)
 @skipIfRefEager("reference mode searches no config")
 # The script compiles for Triton or CuTe and puts its input on a CUDA device,
@@ -6756,7 +6762,8 @@ class TestTunerProcessScript(TestCase):
                 **os.environ,
                 "TORCHINDUCTOR_CACHE_DIR": str(pathlib.Path(directory) / "cache"),
                 "HELION_AUTOTUNE_EFFORT": "quick",
-                # (a short search: the test is of where it runs)
+                # (a short search, one generation of each kernel's default
+                # search at this effort: the test is of where it runs)
                 "HELION_AUTOTUNE_MAX_GENERATIONS": "1",
                 "HELION_LOGS": "+helion.inductor.tuner",
             }

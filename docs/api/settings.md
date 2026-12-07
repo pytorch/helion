@@ -455,11 +455,14 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
    Lower values result in faster autotuning but may find less optimal configurations.
 
-   ``HeuristicSearch`` times a fixed number of configs unless this is set (10 at ``quick`` effort, 100 at ``full``). With it, the search runs until it converges, at most ``N`` generations of 40 timed configs each.
+   ``HeuristicSearch`` times a fixed number of configs unless this is set (10 at ``quick`` effort, 100 at ``full``). With it, the search runs until it converges, at most ``N`` generations of 40 timed configs each and at least one: ``N=0``, which gives the other searches no generation, gives it one generation.
+
+   On the CuTe backend the default search at ``quick`` effort is ``HeuristicSearch`` with 100 timed configs (see :doc:`autotuner`), so there this setting asks for a search until convergence where it capped the generations of ``LFBOTreeSearch`` before: at most 40 timed configs with ``N=1`` (and with ``N=0``, which ran ``LFBOTreeSearch`` without a generation), and more than the default's 100 where ``N`` is 3 or more and the search keeps improving. ``autotune_budget_seconds`` bounds it as before. A kernel that keeps ``LFBOTreeSearch`` as its default search there (the kernel of a ``torch.distributed`` process group, and a kernel of a ``helion.inductor`` graph that another kernel runs right behind) has its generations capped as before.
 
 .. autoattribute:: Settings.autotune_budget_seconds
 
    Wall-clock budget in seconds for autotuning. When the budget is exceeded, Helion returns the best configuration found so far. Controlled by ``HELION_AUTOTUNE_BUDGET_SECONDS``.
+   Default is ``None`` (no budget). While this is unset, a search at an effort below ``full`` runs under a default budget on the CuTe backend (600 seconds) and on the Metal backend (300 seconds).
 
 .. autoattribute:: Settings.autotune_handoff
 
@@ -540,7 +543,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    Select the autotuning effort preset. Available values:
 
    - ``"none"`` – skip autotuning and run the default configuration.
-   - ``"quick"`` – limited search for faster runs with decent performance. Uses ``from_best_available`` initial population strategy (no random padding).
+   - ``"quick"`` – limited search for faster runs with decent performance. Uses ``from_best_available`` initial population strategy (no random padding). On the CuTe backend the default search at this effort is ``HeuristicSearch`` with a budget of 100 timed configs, which has no initial population (see :doc:`autotuner`: what keeps ``LFBOTreeSearch`` there, which includes a kernel of a ``helion.inductor`` graph that another kernel runs right behind, and which settings do not apply).
    - ``"full"`` – exhaustive autotuning (current default behavior). Uses ``from_random`` initial population strategy.
 
    Each preset also sets a default initial population strategy (see :doc:`../deployment_autotuning` for details).
@@ -663,7 +666,7 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
    Pass a replacement callable via ``@helion.kernel(..., autotune_benchmark_fn=...)`` at definition time.
 ```
 
-Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default), ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, and ``"RandomSearch"``.
+Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; on the CuTe backend at ``quick`` effort the default is ``"HeuristicSearch"`` with the budget of ``full`` effort, see {doc}`autotuner`), ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, and ``"RandomSearch"``.
 
 ## Environment Variable Reference
 
@@ -697,13 +700,13 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_CUTE_PTXAS_OPT_LEVEL`` | ``cute_ptxas_opt_level`` | CuTe only. Set to ``0``-``3`` to assemble every CuTe kernel at that ptxas ``-O`` level. Default unset: ptxas's own ``-O3``. helion.inductor sets ``2`` on kernels that store the parts of a complex output. |
 | ``HELION_CUTE_PROMOTE_HALF_ATOMIC_OUTPUTS`` | ``cute_promote_half_atomic_outputs`` | Set to ``1`` to accumulate a fresh float16 ``hl.atomic_add`` output in float32 and cast once on return (more accurate, one extra kernel per call, differs from the Triton backend). Default ``0``: add into the float16 storage with native packed half reductions. |
 | ``HELION_AUTOTUNE_RANDOM_SEED`` | ``autotune_random_seed`` | Seed used for randomized autotuning searches. |
-| ``HELION_AUTOTUNE_MAX_GENERATIONS`` | ``autotune_max_generations`` | Upper bound on generations for Pattern Search and Differential Evolution. ``HeuristicSearch`` runs until it converges when this is set, at most that many generations of 40 timed configs. |
+| ``HELION_AUTOTUNE_MAX_GENERATIONS`` | ``autotune_max_generations`` | Upper bound on generations for Pattern Search and Differential Evolution. ``HeuristicSearch`` runs until it converges when this is set, at most that many generations of 40 timed configs and at least one (also for ``0``); it is the default search on the CuTe backend at ``quick`` effort, but for the kernels that keep ``LFBOTreeSearch`` there, whose generations this caps (see {doc}`autotuner`). |
 | ``HELION_AUTOTUNE_BENCHMARK_INPUT_BANKS`` | ``autotune_benchmark_input_banks`` | Independent argument banks per benchmark graph cycle (default ``1``). Multiple banks require the built-in isolated CUDA provider and matching replay/off search and final timing regimes; reported latency is per kernel call. |
 | ``HELION_AUTOTUNE_BUDGET_SECONDS`` | ``autotune_budget_seconds`` | Wall-clock budget for an autotune run. |
 | ``HELION_AUTOTUNE_ACCURACY_CHECK`` | ``autotune_accuracy_check`` | Toggle baseline validation for candidate configs. |
-| ``HELION_AUTOTUNE_EFFORT`` | ``autotune_effort`` | Select autotuning preset (``"none"``, ``"quick"``, ``"full"``). |
+| ``HELION_AUTOTUNE_EFFORT`` | ``autotune_effort`` | Select autotuning preset (``"none"``, ``"quick"``, ``"full"``). On the CuTe backend ``"quick"`` runs ``HeuristicSearch`` with 100 timed configs where ``HELION_AUTOTUNER`` names no search (not for the kernel of a process group, nor for a kernel that another kernel of its sequence runs right behind: they keep ``LFBOTreeSearch``; see {doc}`autotuner`). |
 | ``HELION_AUTOTUNE_SEARCH_ACF`` | ``autotune_search_acf`` | Comma-separated list of PTXAS config file paths to search during autotuning. |
-| ``HELION_AUTOTUNER_INITIAL_POPULATION`` | (effort profile) | Override the initial population strategy (``"from_random"``, ``"from_best_available"``). |
+| ``HELION_AUTOTUNER_INITIAL_POPULATION`` | (effort profile) | Override the initial population strategy (``"from_random"``, ``"from_best_available"``). A kernel that sets it (or ``autotune_initial_population_strategy``) keeps ``LFBOTreeSearch`` as its default search on the CuTe backend at ``quick`` effort. |
 | ``HELION_BEST_AVAILABLE_MAX_CONFIGS`` | ``autotune_best_available_max_configs`` | Maximum cached configs to seed when using ``from_best_available`` strategy. |
 | ``HELION_BEST_AVAILABLE_MAX_CACHE_SCAN`` | ``autotune_best_available_max_cache_scan`` | Maximum cache files to scan when using ``from_best_available`` strategy. |
 | ``HELION_REBENCHMARK_THRESHOLD`` | ``autotune_rebenchmark_threshold`` | Re-run configs whose performance is within a multiplier of the current best. |
@@ -730,7 +733,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_ALLOW_WARP_SPECIALIZE`` | ``allow_warp_specialize`` | Permit warp-specialized code generation for ``tl.range``. |
 | ``HELION_DEBUG_DTYPE_ASSERTS`` | ``debug_dtype_asserts`` | Inject dtype assertions after each lowering step. |
 | ``HELION_INTERPRET`` | ``ref_mode`` | Run kernels through the reference interpreter when set to ``1`` (maps to ``RefMode.EAGER``). |
-| ``HELION_AUTOTUNER`` | ``default_autotuner_fn`` | Select which autotuner implementation to instantiate. Default is ``"LFBOTreeSearch"``. Other options: ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, ``"RandomSearch"``, ``"LLMGuidedSearch"``, ``"LLMSeededSearch"``, ``"LLMSeededLFBOTreeSearch"``. See :doc:`autotuner` for LLM configuration. |
+| ``HELION_AUTOTUNER`` | ``default_autotuner_fn`` | Select which autotuner implementation to instantiate. Default is ``"LFBOTreeSearch"``; on the CuTe backend at ``quick`` effort it is ``"HeuristicSearch"`` with the 100 timed configs of ``full`` effort (not for the kernel of a process group, nor for a kernel that another kernel of its sequence runs right behind: they keep ``"LFBOTreeSearch"``), and ``HELION_AUTOTUNER=LFBOTreeSearch`` selects the search that ran there before. A search named here is built from the effort profile: ``"HeuristicSearch"`` at ``quick`` effort times 10 configs. Other options: ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, ``"RandomSearch"``, ``"LLMGuidedSearch"``, ``"LLMSeededSearch"``, ``"LLMSeededLFBOTreeSearch"``. See :doc:`autotuner` for LLM configuration. |
 
 ## See Also
 

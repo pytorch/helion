@@ -831,9 +831,22 @@ _followed: contextvars.ContextVar[bool] = contextvars.ContextVar(
 def followed_in_sequence(followed: bool = True) -> Iterator[None]:
     """Mark the searches started inside the block as those of a kernel that
     another kernel of its sequence runs right behind (``KernelSequence``'s
-    harnesses know it), whose final selection then lets the backend's
-    preference break ties down to the trace clock's resolution
-    (``PopulationBasedSearch._prefer_backend_preference_within_tolerance``)."""
+    harnesses know it). The final verification of a search that ends in it
+    (``PopulationBasedSearch.final_rebenchmark_best``, reached through
+    ``_finalize``: LFBOTreeSearch and the searches that share that tail)
+    then times the releasing twin of its fastest finalist
+    (``_releasing_twins``) and lets the backend's preference break ties
+    down to the trace clock's resolution
+    (``_prefer_backend_preference_within_tolerance``). Beyond that
+    verification, the mark is read only where a search under a time budget
+    sizes the share it keeps back for it (``_twin_survivors``, at an effort
+    with a final selection). No step of HeuristicSearch reads it: that
+    search ends in a confirmation of its own, holds the mark and does
+    neither where it is named for such a kernel.
+    So the mark also decides the default search on CuTe at "quick" effort:
+    a kernel inside the block keeps LFBOTreeSearch, where a kernel outside
+    it gets HeuristicSearch (``CuteBackend.default_autotuner``, which
+    ``default_autotuner_fn`` asks inside the block)."""
     token = _followed.set(followed)
     try:
         yield

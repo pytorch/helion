@@ -1160,7 +1160,9 @@ class TestAutotunerSearch(AutotunerTestCase):
             torch.randn([8, 32], device=DEVICE),
         )
 
-        # Test 1: Default quick mode values from effort profile (LFBOTreeSearch is default)
+        # Test 1: LFBOTreeSearch's quick mode values from the effort profile.
+        # (The search is named: it is the default at quick effort except on
+        # CuTe, whose default there is HeuristicSearch.)
         with patch.dict(os.environ, {"HELION_AUTOTUNER": "LFBOTreeSearch"}):
 
             @helion.kernel(autotune_effort="quick")

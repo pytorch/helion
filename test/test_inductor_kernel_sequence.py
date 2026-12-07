@@ -118,9 +118,11 @@ def test_a_first_call_is_timed_behind_the_call_before() -> None:
     module["second"](buffer, out)  # pyrefly: ignore [not-callable]
     assert torch.equal(out, torch.full([4], 6.0))
     assert first.kernel.preludes == [None]  # pyrefly: ignore [missing-attribute]
-    # The first kernel's search knows a kernel runs right behind it (its
-    # final selection prefers a release of its dependents); the last's does
-    # not, and neither does a search outside the sequence.
+    # The first kernel's search knows a kernel runs right behind it (the
+    # final verification of LFBOTreeSearch then prefers a release of its
+    # dependents, and on CuTe the kernel keeps that search as its default at
+    # quick effort: test_default_autotuner.py); the last's does not, and
+    # neither does a search outside the sequence.
     assert first.kernel.followed == [True]  # pyrefly: ignore [missing-attribute]
     assert second.kernel.followed == [False]  # pyrefly: ignore [missing-attribute]
     assert not is_followed_in_sequence()

@@ -31,7 +31,17 @@ search there goes:
 3. there, in that environment, the kernel is loaded from its module, bound
    to the arguments and searched as BoundKernel.autotune searches it here:
    by ``default_autotuner_fn``'s autotuner, behind the prelude
-   (``read_prelude``) and under the mark, which its final selection reads.
+   (``read_prelude``) and under the mark. The mark is read by the final
+   verification of a search that ends in it (``final_rebenchmark_best``:
+   LFBOTreeSearch and the other searches whose tail is ``_finalize``), and
+   by no step of HeuristicSearch. On CuTe at "quick" effort it therefore
+   decides the default search (``Backend.default_autotuner``): a kernel
+   under the mark keeps LFBOTreeSearch, and a kernel without it gets
+   HeuristicSearch (the last or only kernel of a graph, and also a kernel
+   whose successor's first call the wrapper code tunes alone, not behind
+   it: ``codegen.sequence``). The mark is set around
+   ``default_autotuner_fn`` here as in the tuner process, so both build
+   the same search, which a flash kernel's key names.
    The autotuner's cache layer writes the winner under the key that a later
    process computes here, the prelude's fingerprint included (a kernel whose
    config space differs there is searched here instead);
@@ -615,9 +625,14 @@ def _search(search: _Search) -> _Found | _Declined:
             # As BoundKernel.autotune searches in the parent: in the
             # temporary compile-cache directories of the candidates, with the
             # backend's search defaults (CuTe's budget for efforts other than
-            # "full"), by the hook, which is default_autotuner_fn's autotuner
-            # here, its key the parent's (_KeyMismatch). Its cache layer
-            # writes the winner's entry; the parent compiles the winner.
+            # "full"; its search at "quick" effort, the effort of these
+            # kernels unless the config says another, which
+            # default_autotuner_fn asks the backend for here as in the
+            # parent, under the same mark: LFBOTreeSearch for a kernel that
+            # another runs right behind, else HeuristicSearch), by the hook,
+            # which is default_autotuner_fn's autotuner here, its key the
+            # parent's (_KeyMismatch). Its cache layer writes the winner's
+            # entry; the parent compiles the winner.
             ephemeral = bound_kernel.env.backend.make_ephemeral_cache()
             with ephemeral if ephemeral is not None else contextlib.nullcontext():
                 config = bound_kernel.env.backend.autotune(

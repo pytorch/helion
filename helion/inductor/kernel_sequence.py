@@ -183,7 +183,16 @@ class GraphKernels:
         del last
         # A kernel that a later kernel's first call is timed behind has a
         # successor in the graph, whose launch the kernel's release of its
-        # dependents brings forward (followed_in_sequence).
+        # dependents brings forward (followed_in_sequence). The mark is read
+        # by the final verification of the searches that end in it
+        # (final_rebenchmark_best: LFBOTreeSearch), not by HeuristicSearch.
+        # So on CuTe at "quick" effort the kernel under the mark keeps
+        # LFBOTreeSearch as its default search, and a kernel without it, one
+        # that no kernel names as ``after``, gets HeuristicSearch
+        # (CuteBackend.default_autotuner): the last or only kernel of a
+        # graph, and also a kernel whose successor's first call the wrapper
+        # code tunes alone (codegen.sequence; codegen.scheduling for a
+        # successor that zeroes a workspace first).
         wanted = name in self.wanted
         followed = followed_in_sequence(wanted)
         try:
