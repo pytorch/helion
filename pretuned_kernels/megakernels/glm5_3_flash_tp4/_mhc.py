@@ -220,13 +220,24 @@ def comb_logits(
     base_post,
     base_comb,
     post_out,
+    *,
+    mix_t=None,
 ):
     """Root body (first part) for the tokens ``ts``: stores post' = 2 sigmoid(mix_post s1 +
     b) of the next boundary and returns comb' as its logits, an [8, 4, 4] tile (mix_comb
     s2 + b, before the row softmax). A boundary may hand these on as its *raw* comb':
     the next boundary's megakernel makes them final (``sinkhorn_init``, then
     ``sinkhorn_step`` ITERS - 1 times) off its critical path (module docstring); the
-    stored FP32 logits give the same bits as the fused form."""
+    stored FP32 logits give the same bits as the fused form.
+
+    Over 8 rows (several requests) with ``mix_t``: the mixes read token-major, one
+    [rows, S] tile per mix (as ``finalize``), so each task waits only on its token
+    tile's chunk tasks (a gather of ``mix_part`` by ``ts.index`` relates every task
+    to every chunk task: a root barrier)."""
+    if mix_t is not None and mix_t.size(0) > 8:
+        return _comb_logits_rows(
+            ts, hidden, mix_t, sq_part, scale, base_post, base_comb, post_out
+        )
     sp = hl.arange(mix_part.size(0))
     i4 = hl.arange(4)
     sq_l = sq_part[ts, :]
@@ -249,6 +260,29 @@ def comb_logits(
     qraw = torch.sum(q_l, dim=0)  # [8, 4]
     craw = torch.sum(c_l, dim=0)  # [8, 4, 4]
     rs = torch.rsqrt(sq / (4 * hidden) + RMS_EPS)
+    post_out[ts, :] = POST_MULT * torch.sigmoid(qraw * rs[:, None] * s1 + bq)
+    return craw * rs[:, None, None] * s2 + bc
+
+
+def _comb_logits_rows(
+    ts, hidden, mix_t, sq_part, scale, base_post, base_comb, post_out
+):
+    """``comb_logits`` from the token-major mixes ``mix_t`` [rows, 32, S]: the split
+    sums of post' (mixes 4:8) and comb' (8:24) as per-entry token vectors."""
+    sq_l = sq_part[ts, :]
+    q_l = [mix_t[ts, 4 + i, :] for i in range(4)]
+    c_l = [mix_t[ts, 8 + k, :] for k in range(16)]
+    bq = hl.load(base_post, [hl.arange(4)])
+    bc = hl.load(base_comb, [hl.arange(4)[:, None], hl.arange(4)[None, :]])
+    s1 = hl.load(scale, [1])
+    s2 = hl.load(scale, [2])
+    rs = torch.rsqrt(torch.sum(sq_l, dim=1) / (4 * hidden) + RMS_EPS)
+    q = [torch.sum(x, dim=1) for x in q_l]
+    c = [torch.sum(x, dim=1) for x in c_l]
+    qraw = torch.stack(q, dim=-1)  # [rows, 4]
+    craw = torch.stack(
+        [torch.stack(c[4 * i : 4 * i + 4], dim=-1) for i in range(4)], dim=-2
+    )  # [rows, 4, 4], [i, o] row-major
     post_out[ts, :] = POST_MULT * torch.sigmoid(qraw * rs[:, None] * s1 + bq)
     return craw * rs[:, None, None] * s2 + bc
 

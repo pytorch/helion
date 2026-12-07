@@ -478,7 +478,7 @@ def glmf_moe_tp4(
             li,
             mix_t=mix_t,
         )
-    for ts in hl.tile(tokens, block_size=2):
+    for ts in hl.tile(tokens, block_size=2 if tokens <= 8 else 8):
         c = _mhc.comb_logits(
             ts,
             hidden,
@@ -488,6 +488,7 @@ def glmf_moe_tp4(
             base_post,
             base_comb,
             post_out,
+            mix_t=mix_t,
         )
         if not comb_out_raw:
             c = _mhc.sinkhorn_init(c)
