@@ -3955,23 +3955,12 @@ def emit_cross_loop_schedule(
                 consumer.consumer_root, set()
             ).update(consumer.covered_obligations)
     # The producer roots of counters that carry other roots' obligations
-    # (their waits order those roots transitively,
-    # ``_without_counter_ordered_waits``): every arrival they make releases,
-    # after their barrier waits.
-    producer_root_of = {
-        dependency.dependency_id: edge.producer_root
-        for edge in dependency_graph.edges
-        for dependency in edge.access_dependencies
-    }
+    # (their waits order those roots transitively: carries_ordered_roots):
+    # every arrival they make releases, after their barrier waits.
     carrying_producers = frozenset(
         producer.producer_root
         for plan in all_readiness_counter_plans
-        if any(
-            producer_root_of[obligation[0]]
-            not in {producer.producer_root for producer in plan.producers}
-            for consumer in plan.consumers
-            for obligation in consumer.covered_obligations
-        )
+        if plan.carries_ordered_roots
         for producer in plan.producers
     )
 
