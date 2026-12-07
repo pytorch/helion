@@ -702,13 +702,157 @@ def test_int4_int8_m_range_sweep_picks_and_renders_the_tables(tmp_path: Path) ->
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+def test_bf16_kv_prefill_attention_t_range_sweep_keeps_and_renders_the_table(
+    tmp_path: Path,
+) -> None:
+    """``t_range_sweep.py`` picks each range's config by its geometric mean
+    regret over the GPUs, never a config without a time at one of the range's
+    points, and keeps the checked-in config unless another is more than
+    ``MARGIN`` better and at most ``POINT_LIMIT`` slower at every point; a
+    later sweep of a GPU replaces its earlier results only for the candidates
+    and points it measured; ``pick --write`` refuses (writing nothing) sweeps
+    that leave a candidate unmeasured at a point of a range on a GPU; the
+    regrets render in the GPUs' order, however their files interleave; and
+    the checked-in table is what ``pick`` renders from the checked-in sweeps,
+    byte for byte."""
+    directory = _pretuned_kernel_directory("bf16_kv_prefill_attention_cute")
+    sweep = _import_pretuned_kernel_module(
+        "bf16_kv_t_range_sweep", directory / "t_range_sweep.py"
+    )
+    a, b, c, d = list(sweep.CANDIDATES)[:4]
+    points = [(256, 0), (256, 4096)]
+
+    def gpu(times: dict) -> object:
+        return sweep.Measurement(
+            {name: set(points) for name in times},
+            {
+                name: dict(zip(points, values, strict=True))
+                for name, values in times.items()
+            },
+        )
+
+    # a is the best on one GPU, b on the other; c is close to both.
+    gpu0 = gpu({a: (1.0, 1.0), b: (2.0, 2.0), c: (1.1, 1.1)})
+    gpu1 = gpu({a: (2.0, 2.0), b: (1.0, 1.0), c: (1.1, 1.1)})
+    assert sweep.pick_config([gpu0], points) == a
+    assert sweep.pick_config([gpu1], points) == b
+    assert sweep.pick_config([gpu0, gpu1], points) == c
+    assert sweep.regret(gpu0.times, c, points) == pytest.approx(1.1)
+    # The checked-in config d stays within the margin, and where the better
+    # config is more than POINT_LIMIT slower at one point (here a's geometric
+    # mean regret is 2.4% smaller, but it is 6% slower at the second point).
+    close = gpu({a: (1.0, 1.0), d: (1.005, 1.005)})
+    assert sweep.pick_config([close], points, d) == d
+    far = gpu({a: (1.0, 1.0), d: (1.03, 1.03)})
+    assert sweep.pick_config([far], points, d) == a
+    uneven = gpu({a: (0.9, 1.06), d: (1.0, 1.0)})
+    assert sweep.pick_config([uneven], points, d) == d
+    # A config without a time at one point (its output failed there) is not
+    # picked, and does not stay; where none has a time at every point, none is.
+    del gpu0.times[a][points[1]]
+    assert sweep.regret(gpu0.times, a, points) == math.inf
+    assert sweep.pick_config([gpu0], points) == c
+    assert sweep.pick_config([gpu0], points, a) == c
+    split = sweep.Measurement(
+        {a: set(points), b: set(points)}, {a: {points[0]: 1.0}, b: {points[1]: 1.0}}
+    )
+    with pytest.raises(ValueError, match="no candidate has a time"):
+        sweep.pick_config([split], points)
+    with pytest.raises(ValueError, match="no sweep measured"):
+        sweep.pick_config([gpu1], [(4096, 0)])
+
+    every_knobs = list(sweep.CANDIDATES.values())
+
+    def sweep_file(
+        name: str, device: str, times: dict, knobs: list = every_knobs[:2]
+    ) -> str:
+        data = {"device": device, "candidates": knobs, "times": times}
+        (tmp_path / name).write_text(json.dumps(data))
+        return str(tmp_path / name)
+
+    # Two sweeps of one GPU: the second measures (256, 0) again, where a fails.
+    first = sweep_file(
+        "first.json",
+        "GPU",
+        {"global|256|0|0": 1.0, "global|256|8192|0": 1.0, "global|256|0|1": 2.0},
+    )
+    second = sweep_file(
+        "second.json", "GPU", {"global|256|0|0": None, "global|256|0|1": 2.0}
+    )
+    devices, kinds = sweep.load_sweeps([first, second])
+    merged = kinds["global"]["GPU"]
+    assert devices == ["GPU"] and merged.points == {(256, 0), (256, 8192)}
+    assert merged.times == {a: {(256, 8192): 1.0}, b: {(256, 0): 2.0}}
+    # A third sweep re-measures only b at (256, 8192): a keeps its time there.
+    third = sweep_file("third.json", "GPU", {"global|256|8192|1": 3.0})
+    _, kinds = sweep.load_sweeps([first, second, third])
+    assert kinds["global"]["GPU"].times == {
+        a: {(256, 8192): 1.0},
+        b: {(256, 0): 2.0, (256, 8192): 3.0},
+    }
+
+    def every(kind: str, ts: tuple[int, ...], count: int) -> dict:
+        return {
+            f"{kind}|{t}|{h}|{index}": 1.0 + index
+            for t, h in sweep.range_points(kind, ts)
+            for index in range(count)
+        }
+
+    all_ts = tuple(t for _, ts in sweep.RANGES for t in ts)
+    n = len(every_knobs)
+    full = sweep_file(
+        "full.json",
+        "GPU0",
+        {**every("sliding", all_ts, n), **every("global", all_ts, n)},
+        every_knobs,
+    )
+    # One GPU missing the last range of the global layer; one that measured a
+    # single candidate everywhere.
+    short = sweep_file(
+        "short.json",
+        "GPU1",
+        {**every("sliding", all_ts, n), **every("global", sweep.RANGES[0][1], n)},
+        every_knobs,
+    )
+    subset = sweep_file(
+        "subset.json",
+        "GPU1",
+        {**every("sliding", all_ts, 1), **every("global", all_ts, 1)},
+        every_knobs,
+    )
+    table = sweep.TABLE.read_text()
+    for files in ([full, short], [full, subset]):
+        with pytest.raises(SystemExit, match="not writing the table"):
+            sweep.pick(files, write=True)
+        assert sweep.pick(files, write=False) is None
+    assert sweep.TABLE.read_text() == table
+    assert sweep.pick([full], write=False) is not None
+
+    checked_in = [
+        directory / "t_range_sweeps" / f"{name}.json" for name in ("rtx5080", "rtx5090")
+    ]
+    sweeps = [str(path) for path in checked_in]
+    assert sweep.pick(sweeps, write=False) == table
+    # The RTX 5080's sweep split by layer kind around the RTX 5090's.
+    rtx5080 = json.loads(checked_in[0].read_text())
+    parts = []
+    for kind in ("sliding", "global"):
+        times = {k: v for k, v in rtx5080["times"].items() if k.startswith(kind)}
+        parts.append(tmp_path / f"rtx5080_{kind}.json")
+        parts[-1].write_text(json.dumps({**rtx5080, "times": times}))
+    assert sweep.pick([str(parts[0]), sweeps[1], str(parts[1])], write=False) == table
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 def test_bf16_kv_prefill_attention_t_range_table_holds_normalized_sm120_configs() -> (
     None
 ):
-    """The BF16-KV attention entry's runtime-length table (RTX 5080 configs) has two ascending ranges of T for each
-    layer kind, the last one open, and the modelled sm120 target normalizes each config, on a binding whose T is a
-    runtime size, with the attention plan's five knobs kept.  An unseen pool takes the ranges of the nearest listed one
-    of its layer kind, and an empty query gives an empty output before any binding or device query."""
+    """The BF16-KV attention entry's runtime-length table (picked on an RTX 5080, checked on an RTX 5090) has two
+    ascending ranges of T for each layer kind, the last one open, and the modelled sm120 target normalizes each
+    config, on a binding whose T is a runtime size, with the attention plan's five knobs kept.  An unseen pool takes
+    the ranges of the nearest listed one of its layer kind, and an empty query gives an empty output before any
+    binding or device query."""
     pytest.importorskip("cutlass")
     from helion._testing.cute_sm120 import sm120_render_target
 

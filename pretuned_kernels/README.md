@@ -237,9 +237,18 @@ relative error.
 length T a runtime size (`static_shapes=False`; every other size and every
 stride the plan's launch bakes in specialized), whose one compiled launch serves
 every T of an alignment class. Each layer kind has two ranges of T, each with a
-config (`_t_ranges_bf16_kv_prefill_attention_cute_cuda_sm120.py`), measured on
-an RTX 5080. `python bf16_kv_prefill_attention_cute.py --dynamic` benchmarks it
-at T = 256 to 4096 beside the static kernel (`helion_static`) and the baselines.
+config (`_t_ranges_bf16_kv_prefill_attention_cute_cuda_sm120.py`), picked on an
+RTX 5080 and checked on an RTX 5090
+(`bf16_kv_prefill_attention_cute/t_range_sweep.py` measures and picks them from
+the sweeps in `t_range_sweeps/`): a range keeps its config unless another of
+the twelve has a geometric mean over both GPUs of its regret (its time over the
+best config's at each point of the range) more than 1% smaller, and is at most
+5% slower at every point. All four ranges keep the RTX 5080's configs; their
+regret on the RTX 5080 / RTX 5090 (geometric mean): sliding layers 1.030 /
+1.046 (1.038) up to T = 1023 and 1.004 / 1.021 (1.012) above, global layers
+1.032 / 1.077 (1.054) and 1.003 / 1.023 (1.013).
+`python bf16_kv_prefill_attention_cute.py --dynamic` benchmarks it at T = 256 to
+4096 beside the static kernel (`helion_static`) and the baselines.
 
 `grouped_gemm` compares Helion with the same pinned CUTLASS kernel. Required
 device pointer tables are initialized before graph capture, and both
