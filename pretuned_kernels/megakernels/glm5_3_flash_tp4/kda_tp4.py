@@ -1,7 +1,7 @@
 # ruff: noqa: ANN001, ANN201, ANN202
 # pyrefly: ignore-errors
 """GLM-5.3 Flash KDA speculative verification as one Gluon megakernel: a KDA
-layer's TP4 shard (16 heads of 128) for up to 4 requests of T <= 8 draft tokens
+layer's TP4 shard (16 heads of 128) for up to 8 requests of T <= 8 draft tokens
 each, from the layer's mHC pre output to the FFN's input (the attention -> FFN
 mHC boundary folded into its tail), writing the per-token recurrent states
 (``intermediate_ssm``) and conv windows that SGLang's commit reads
@@ -19,19 +19,22 @@ Roots, in launch order (one persistent CTA per SM, TMA ring):
      split's partial into ``pq`` at the task's head. Every projection takes all
      rows in one task per weight tile: the weights stream once a step.
   4. recurrence per (request, head, 16 value rows a request) (128 tasks; 3
-     requests: 64 rows, 96 tasks): the
-     decay (the F_B projection of f_a), the causal conv of q, k (all 128
-     channels) and v (the task's rows), the q/k L2 norm and the delta rule over
-     the request's T tokens in order; each token's conv window and recurrent
-     state (a padding request's slot, -1: zero state, no writes).
+     requests: 64 rows, 96 tasks; past 4 requests the whole head, 128 rows, a
+     task): the decay (the F_B projection of f_a), the causal conv of q, k (all
+     128 channels) and v (the task's rows), the q/k L2 norm and the delta rule
+     over the request's T tokens in order; each token's conv window and
+     recurrent state (a padding request's slot, -1: zero state, no writes).
   5. gated RMSNorm per (request, head) (16 tasks a request) with the gate
-     G_B(g_a), the BF16 operand of
+     G_B(g_a) (past 4 requests after the head's delta rule, which the
+     recurrence task leaves to it), the BF16 operand of
   6. the output projection [rows, 2048] x [4096, 2048]^T in 2 K splits (128
      tasks), BF16 partials into this rank's symmetric buffer; then the
-     boundary's comb (raw: the previous boundary's logits, their Sinkhorn here);
+     boundary's comb (raw: the previous boundary's logits, their Sinkhorn here;
+     the scratch ``_mhc.comb_scratch``);
   7-9. the mHC boundary (``_mhc``): the ranks' partials summed split-major in
      rank order (FP32, BF16), hc_post, the FFN's hc_pre and
-     post_attention_layernorm -> the FFN input, R', the FFN's post / comb.
+     post_attention_layernorm -> the FFN input, R', the FFN's post / comb
+     (chunk tasks of 8 token rows; past 4 requests 16, one wave at 64 lanes).
 
 Split-K partials are summed by their readers in split order and the all-reduce
 in rank order (no atomics): the kernel is deterministic run to run. Lanes past
@@ -110,6 +113,20 @@ def _token_operands(stg, sdec, sbeta, task, d, t, vt):
     k = hl.load(stg, [task + zd, zd + 1, zd + t, d[None, :]])
     e = hl.load(sdec, [task + zd, zd + t, d[None, :]])
     v = hl.load(stg, [task + zj, zj + 2, zj + t, j])
+    b = hl.load(sbeta, [task, t])
+    return q, k, e, v, b
+
+
+def _rows_operands(stg, sdec, sbeta, task, d, t, vr, j):
+    """Token ``t``'s recurrence operands (``t`` a device value) for the value rows
+    ``vr`` of a head's task slot (its stg v columns ``j``): q, k, decay [1, 128],
+    v [len(vr), 1], beta."""
+    zd = d[None, :] * 0
+    zj = vr[:, None] * 0
+    q = hl.load(stg, [task + zd, zd, zd + t, d[None, :]])
+    k = hl.load(stg, [task + zd, zd + 1, zd + t, d[None, :]])
+    e = hl.load(sdec, [task + zd, zd + t, d[None, :]])
+    v = hl.load(stg, [task + zj, zj + 2, zj + t, j[:, None]])
     b = hl.load(sbeta, [task, t])
     return q, k, e, v, b
 
@@ -317,10 +334,10 @@ def glmf_kda_tp4(
     # generated host code.)
     reqs = (tokens + 7) // 8  # requests_of
     win = tokens - 8 * (reqs - 1)  # window_of
-    rl = max(8 * reqs, 32 * (reqs // 3))  # lanes (<= 4 requests): one request 8
+    rl = max(8 * reqs, 32 * (reqs // 3), 64 * (reqs // 5))  # lanes (<= 8 requests)
     tn = max(16, rl)  # the projections' token tile
     # value rows a recurrence task (a power of two): 16 a request, 128 tasks (3
-    # requests: 64, 96 tasks)
+    # requests: 64, 96 tasks; past 4 requests the head, 128 tasks)
     vt = 2 * rl
     assert (
         w_qkv.size(0) == 3 * heads
@@ -328,10 +345,9 @@ def glmf_kda_tp4(
         and w_fa.size(1) == 8
         and pq.size(1) == qkv_splits
     )
-    # up to 4 requests (32 rows; 8 requests need a recurrence that fits its value
-    # rows in registers), a slot and scratch row each
+    # up to 8 requests (64 rows), a slot and scratch row each
     assert (
-        tokens <= 32
+        tokens <= 64
         and state_idx.size(0) == (tokens + 7) // 8
         and head == 128
         and heads * 8 == stg.size(0)
@@ -554,19 +570,24 @@ def glmf_kda_tp4(
         )
         hl.store(stg, [task + zt, zt + 2, tt[:, None], (vr - v0)[None, :]], yv)
         okv = (z2 + ok) != 0
-        for t in hl.static_range(win):
-            q_t, k_t, e_t, v_t, b_t = _token_operands(stg, sdec, sbeta, task, d, t, vt)
-            st, o_t = delta_step(st, q_t, k_t, e_t, v_t, b_t)
-            hl.store(
-                issm,
-                [row + z2, t + z2, h + z2, vr[:, None], d[None, :]],
-                st,
-                extra_mask=okv,
-            )
-            if reqs == 1:
-                hl.store(opre, [t + z2, h * 128 + vr[:, None]], o_t)
-            else:
-                hl.store(opre, [tile_r.begin + t + z2, h * 128 + vr[:, None]], o_t)
+        # (past 4 requests the norm root runs the delta rule: this task's
+        # operands stay in its stg / sdec / sbeta slot)
+        if reqs <= 4:
+            for t in hl.static_range(win):
+                q_t, k_t, e_t, v_t, b_t = _token_operands(
+                    stg, sdec, sbeta, task, d, t, vt
+                )
+                st, o_t = delta_step(st, q_t, k_t, e_t, v_t, b_t)
+                hl.store(
+                    issm,
+                    [row + z2, t + z2, h + z2, vr[:, None], d[None, :]],
+                    st,
+                    extra_mask=okv,
+                )
+                if reqs == 1:
+                    hl.store(opre, [t + z2, h * 128 + vr[:, None]], o_t)
+                else:
+                    hl.store(opre, [tile_r.begin + t + z2, h * 128 + vr[:, None]], o_t)
     # 5. per (request, head): gated RMSNorm (gate = sigmoid(G_B(g_a))) -> bf16
     # operand of the output projection
     for nrm in hl.tile(
@@ -609,6 +630,42 @@ def glmf_kda_tp4(
         g = torch.sigmoid(
             hl.dot(ga.to(torch.bfloat16), gb.T).to(torch.bfloat16).to(torch.float32)
         )
+        if reqs > 4:
+            # Past 4 requests this task runs the (request, head)'s delta rule
+            # first, all 128 value rows (the recurrence task left the operands
+            # in its slot): the recurrence tasks stay short, and every task of
+            # this root starts the rule at once after them, so its token loop is
+            # rolled (one step's code, fetched cold once instead of a window's
+            # by every SM together: 13 vs 6 us a 6-step rule at 8 requests)
+            row = hl.load(iconv_idx, [tile_r.id])
+            ok = slot >= 0
+            sl = torch.where(ok, slot, 0)
+            task = tile_r.id * heads + h + slot * 0
+            vs = hl.arange(128)
+            zs = vs[:, None] * 0
+            okv = (zs + ok) != 0
+            st = hl.load(
+                rec_state,
+                [sl + zs, h + zs, vs[:, None], d[None, :]],
+                extra_mask=okv,
+            )  # [128 v, 128 k]
+            for tok in hl.tile(win, block_size=1):
+                q_t, k_t, e_t, v_t, b_t = _rows_operands(
+                    stg, sdec, sbeta, task, d, tok.begin, vs, vs
+                )
+                st = st * e_t
+                r_t = v_t - torch.sum(st * k_t, dim=1)[:, None]
+                st = st + (b_t * r_t) * k_t
+                o_t = torch.sum(st * q_t, dim=1, keepdim=True)
+                hl.store(
+                    issm,
+                    [row + zs, tok.begin + zs, h + zs, vs[:, None], d[None, :]],
+                    st,
+                    extra_mask=okv,
+                )
+                hl.store(
+                    opre, [tile_r.begin + tok.begin + zs, h * 128 + vs[:, None]], o_t
+                )
         # SGLang's verify rounds the recurrence output to BF16 before the norm
         if reqs == 1:
             o = (
@@ -653,10 +710,11 @@ def glmf_kda_tp4(
     # 6. output projection in 2 K splits (128 tasks of 128 KB: the ring holds
     # most of a task's weights before its input is ready), BF16 into this rank's
     # symmetric partial (stock's AR dtype: the all-reduce's in-band bytes, not
-    # its sum, set its latency)
+    # its sum, set its latency). Past 4 requests K steps of 64: the ring's stage
+    # (the q/k/v step's 24 KB) fits 6 deep at 64 token lanes
     for tile_m, tile_n, tile_s in hl.tile([hidden, tokens, 2], block_size=[64, tn, 1]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(out_k, block_size=128):
+        for tile_k in hl.tile(out_k, block_size=128 if reqs <= 4 else 64):
             acc = hl.dot(
                 w_out[tile_m, tile_s.begin, tile_k],
                 ob[tile_n, tile_s.begin, tile_k].T,
@@ -666,9 +724,11 @@ def glmf_kda_tp4(
 
     # 6b. the boundary's comb (raw: the previous boundary's logits, their
     # Sinkhorn here, before the chunk root reads it; final: copied). Last of the
-    # body's roots: its 3 tasks take workers the others leave idle (as the first
-    # root they shift the static placement of every later root: +4 us)
-    for cs_t in hl.tile(tokens, block_size=2):
+    # body's roots: its tasks take workers the others leave idle (as the first
+    # root they shift the static placement of every later root: +4 us); past 4
+    # requests one a request (8 rows), few enough to fit beside the output
+    # projection's 128 tasks
+    for cs_t in hl.tile(tokens, block_size=2 if reqs <= 4 else 8):
         cs_c = comb[cs_t, :, :]
         if comb_in_raw:
             cs_c = _mhc.sinkhorn_init(cs_c)
@@ -679,7 +739,7 @@ def glmf_kda_tp4(
     # 7-9. the mHC boundary (``_mhc``): the all-reduce of the ranks' o_proj
     # partials, hc_post, the FFN's hc_pre -> the FFN input, R', the FFN's post /
     # comb
-    for tt, tc in hl.tile([tokens, hidden], block_size=[8, 128]):
+    for tt, tc in hl.tile([tokens, hidden], block_size=[8 if reqs <= 4 else 16, 128]):
         _mhc.chunk(
             remote_partials,
             tt,
@@ -733,8 +793,8 @@ RING_LOADS = frozenset(["w_qkv", "x4", "w_fa", "w_ga", "x8", "w_out", "ob"])
 
 
 def mk_config(bound) -> helion.Config:
-    """The loads of ``RING_LOADS`` through the TMA ring (8 deep; 6 at 32 token
-    lanes: the shared memory), every other access by pointer; one persistent CTA
+    """The loads of ``RING_LOADS`` through the TMA ring (8 deep; 6 at 32 and 64
+    token lanes: the shared memory), every other access by pointer; one persistent CTA
     per SM claiming the tasks root by root; every projection's K loop
     warp-specialized (``k_loops``: each projection is a 3-D root, the output
     projection with a unit split dimension); several requests' all-reduce in
@@ -782,7 +842,7 @@ def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
         "sbeta": z(tasks, LANES),
         "opre": z(rows, S),
         "ob": z(tokens, 2, S // 2, dtype=torch.bfloat16),
-        "comb_s": z(tokens, 4, 4),
+        "comb_s": _mhc.comb_scratch(device, tokens),
     }
 
 
