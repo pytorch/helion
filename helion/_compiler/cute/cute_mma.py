@@ -13080,7 +13080,7 @@ def _placed_rows_on_one_device(
 
     A kernel's key holds the type and the capability of one device of a
     call and no tensor's device index, so the answer is made a fact of the
-    key (``PlacedRowsOneDevice``): a call with a destination on another
+    key (``placed_rows_one_device``): a call with a destination on another
     device then has a bind of its own.  The fact reads the call's
     arguments, so the five tensors are arguments of the kernel: a table or
     a destination that the kernel's host code allocates is on a device the
@@ -13094,7 +13094,7 @@ def _placed_rows_on_one_device(
     (``standalone._input_specializations``,
     ``_standalone_validate_one_device``), whatever config is exported."""
     from .grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
-    from .grouped_row_placement import PlacedRowsOneDevice
+    from .grouped_row_placement import placed_rows_one_device
 
     tensors = (packed, placement.routes, placement.owners, *placement.destinations)
     sources = [env.tensor_input_source(tensor) for tensor in tensors]
@@ -13105,10 +13105,11 @@ def _placed_rows_on_one_device(
         RuntimeInputSpecialization(
             sources=tuple(source for source in sources if source is not None),
             classifier_identity=PLACED_ROWS_ONE_DEVICE_KEY,
-            classifier=PlacedRowsOneDevice(),
+            classifier=placed_rows_one_device,
+            export_metadata_properties=frozenset(("device",)),
         ),
     )
-    return all(tensor.device == packed.device for tensor in tensors[1:])
+    return placed_rows_one_device(tensors)
 
 
 def _placed_destinations_lie_apart(
