@@ -57,13 +57,25 @@ class TestCapabilityHooks(unittest.TestCase):
             # The gluon backend answers as Triton, whose lowering it compiles.
             name = "triton" if registered == "gluon" else registered
             with self.subTest(backend=registered):
-                self.assertEqual(
-                    backend.reserved_device_names(),
-                    {
-                        "cute": frozenset({"_"}),
-                        "metal": frozenset({"helion_phase"}),
-                    }.get(name, frozenset()),
-                )
+                reserved = backend.reserved_device_names()
+                if name == "metal":
+                    # A sample of each kind: the phase and reduction
+                    # namespaces, a helper the body calls by name, a vector
+                    # type name and a word of the MSL.
+                    self.assertLessEqual(
+                        {
+                            "helion_phase",
+                            "helion_red",
+                            "helion_bf16_cast",
+                            "uint4",
+                            "threadgroup",
+                        },
+                        reserved,
+                    )
+                else:
+                    self.assertEqual(
+                        reserved, {"cute": frozenset({"_"})}.get(name, frozenset())
+                    )
                 self.assertEqual(backend.output_only_names(), [])
                 # An MPS kernel takes no part in a process group.
                 self.assertEqual(backend.kernels_sync_across_ranks, name != "metal")

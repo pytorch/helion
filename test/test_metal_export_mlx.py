@@ -26,6 +26,7 @@ import helion
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import addmm_k_loop
+from helion._testing.metal import lane_copy
 from helion._testing.metal import mpp_only
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal_export import add_one
@@ -110,6 +111,12 @@ class TestRunUnderMLX(unittest.TestCase):
 
     def test_elementwise(self) -> None:
         self._check(add_one, (torch.randn(40, 72, device=DEVICE),))
+
+    def test_vector_copy_of_constant_input(self) -> None:
+        # MLX binds the seven-element input as constant, the output as device.
+        x = torch.arange(7, dtype=torch.float32, device=DEVICE)
+        config = helion.Config(block_sizes=[8], num_threads=[2])
+        torch.testing.assert_close(self._check(lane_copy, (x,), config), x.cpu())
 
     def test_baked_scalar(self) -> None:
         self._check(shift, (torch.randn(1000, device=DEVICE), 3.0))

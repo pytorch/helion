@@ -736,6 +736,7 @@ def _generate_msl_kernel(
             tensor_types,
             unshared,
             read_only_buffers(body_stmts, loadable),
+            reserved={*param_names, *fn_globals, *LAUNCH_DIM_VARS},
         )
     body_stmts = branch_masked_steps(body_stmts)
     body_stmts = select_masked_loads(body_stmts, loadable)
