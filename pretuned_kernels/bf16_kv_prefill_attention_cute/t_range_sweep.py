@@ -16,17 +16,22 @@ directory::
 
 ``pick`` takes the sweeps of one or more GPUs (those of one GPU merge: where a
 later file measured a candidate at a point, its result replaces the earlier
-files') and, for each layer kind and range of T (``RANGES``), keeps the
-checked-in table's config unless another candidate's geometric mean over the
-GPUs of its regret is more than ``MARGIN`` smaller and it is no more than
-``POINT_LIMIT`` slower than the checked-in config at any point on any GPU
-(``pick_config``). ``--write`` rewrites the table once every GPU has measured
-every candidate at every point of every range::
+files') and picks each layer kind's ranges of T (``RANGES``) on one of them,
+``PICK_GPU`` (an RTX 5090) unless ``--gpu`` names another: it ranks the
+candidates by their worst regret over the range's points, then by their
+geometric mean regret, and keeps the checked-in table's config unless its
+worst regret is more than ``MARGIN`` times a candidate's, the candidate's
+geometric mean regret is no larger than its own, and the candidate is at most
+``POINT_LIMIT`` slower than it at every point (``pick_config``). A candidate
+whose output failed the check at a point on any GPU of the sweeps is never
+picked. The other GPUs' geometric mean regrets are printed, and written in the
+table, for reference. ``--write`` rewrites the table once every GPU has
+measured every candidate at every point of every range::
 
     python t_range_sweep.py pick t_range_sweeps/rtx5080.json t_range_sweeps/rtx5090.json --write
 
 ``t_range_sweeps/`` holds the sweeps the checked-in table is picked from: an
-RTX 5080's and an RTX 5090's, one pass each.
+RTX 5090's, and an RTX 5080's kept for reference, one pass each.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ import torch
 from helion._testing import import_path
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Sequence
     from types import ModuleType
 
@@ -69,10 +75,13 @@ RANGES: tuple[tuple[int | None, tuple[int, ...]], ...] = (
     (1023, (256, 320, 512, 768)),
     (None, (1024, 1536, 2048, 3072, 4096)),
 )
-# A candidate replaces the checked-in config only where its geometric mean
-# regret over the GPUs is more than this factor smaller, and where it is at
-# most POINT_LIMIT slower than the checked-in config at every point.
-MARGIN = 1.01
+# The GPU whose sweep picks the table; the others are kept for reference.
+PICK_GPU = "NVIDIA GeForce RTX 5090"
+# A candidate replaces the checked-in config only where the checked-in config's
+# worst regret is more than this factor times the candidate's, the candidate's
+# geometric mean regret is no larger, and it is at most POINT_LIMIT slower than
+# the checked-in config at every point.
+MARGIN = 1.02
 POINT_LIMIT = 1.05
 Q_HEADS, HEAD_DIM = 32, 128
 
@@ -155,63 +164,79 @@ class Measurement:
         )
 
 
-def regret(times: Times, candidate: str, points: Sequence[Point]) -> float:
-    """The geometric mean over ``points`` of the candidate's time over the best
-    candidate's at each point; inf where the candidate has no time at one of
-    them (its output failed the check there)."""
+def scores(
+    times: Times, candidate: str, points: Sequence[Point]
+) -> tuple[float, float]:
+    """The candidate's regret over ``points`` (its time over the best
+    candidate's at each point): the worst and the geometric mean; both inf
+    where it has no time at one of them (its output failed the check there)."""
     logs = []
     for point in points:
         if point not in times.get(candidate, {}):
-            return math.inf
+            return math.inf, math.inf
         best = min(per[point] for per in times.values() if point in per)
         logs.append(math.log(times[candidate][point] / best))
-    return math.exp(sum(logs) / len(logs))
+    return math.exp(max(logs)), math.exp(sum(logs) / len(logs))
+
+
+def failed(measurement: Measurement, points: Sequence[Point]) -> set[str]:
+    """The candidates whose output failed the check at one of ``points`` in
+    ``measurement`` (measured there, with no time)."""
+    return {
+        name
+        for name, attempted in measurement.attempted.items()
+        if any(
+            point in attempted and point not in measurement.times.get(name, {})
+            for point in points
+        )
+    }
 
 
 def pick_config(
-    measurements: Sequence[Measurement],
+    measurement: Measurement,
     points: Sequence[Point],
     incumbent: str | None = None,
+    excluded: Collection[str] = (),
 ) -> str:
-    """The candidate with the smallest geometric mean over ``measurements``
-    (one per GPU) of its regret over the points of ``points`` each measured
-    (one that measured none of them does not vote); the first in
-    ``CANDIDATES`` on a tie.  Where ``incumbent`` (the checked-in config) has a
-    time at every point measured, it stays unless another candidate's score is
-    more than ``MARGIN`` smaller than its own and that candidate is at most
-    ``POINT_LIMIT`` slower than it at every point where both have a time; then
-    the best-scoring such candidate replaces it.  A ValueError where no GPU
-    measured any of the points, or no candidate has a time at every point
-    measured."""
-    votes = [
-        (measurement.times, at)
-        for measurement in measurements
-        if (at := [point for point in points if point in measurement.points])
-    ]
-    if not votes:
+    """The candidate of the smallest worst regret over the points of
+    ``points`` ``measurement`` (one GPU's) has, then of the smallest geometric
+    mean regret; the first in ``CANDIDATES`` on a tie.  Where ``incumbent``
+    (the checked-in config) has a time at every one of them, it stays unless
+    its worst regret is more than ``MARGIN`` times a candidate's, that
+    candidate's geometric mean regret is no larger than its own, and the
+    candidate is at most ``POINT_LIMIT`` slower than it at every point; then
+    the best-ranked such candidate replaces it.  A candidate without a time at
+    one of the points, or one of ``excluded`` (its output failed on another
+    GPU), is neither picked nor kept.  A ValueError where the GPU measured none
+    of the points, or no candidate is left."""
+    at = [point for point in points if point in measurement.points]
+    if not at:
         raise ValueError(f"no sweep measured any of the points {list(points)}")
+    times = measurement.times
 
-    def score(candidate: str) -> float:
-        regrets = [regret(times, candidate, at) for times, at in votes]
-        return math.exp(sum(map(math.log, regrets)) / len(regrets))
+    def score(candidate: str) -> tuple[float, float]:
+        if candidate in excluded:
+            return math.inf, math.inf
+        return scores(times, candidate, at)
 
     ranked = sorted(CANDIDATES, key=score)
-    if math.isinf(score(ranked[0])):
+    if math.isinf(score(ranked[0])[0]):
         raise ValueError(
             f"no candidate has a time at every measured point of {list(points)}"
         )
-    if incumbent is None or math.isinf(score(incumbent)):
+    if incumbent is None or math.isinf(score(incumbent)[0]):
         return ranked[0]
-
-    def replaces(candidate: str) -> bool:
-        return score(incumbent) > MARGIN * score(candidate) and all(
+    worst, mean = score(incumbent)
+    for candidate in ranked:
+        if not worst > MARGIN * score(candidate)[0]:
+            # ranked by worst regret: no later candidate clears the margin
+            break
+        if score(candidate)[1] <= mean and all(
             times[candidate][point] <= POINT_LIMIT * times[incumbent][point]
-            for times, at in votes
             for point in at
-            if point in times[incumbent]
-        )
-
-    return next((candidate for candidate in ranked if replaces(candidate)), incumbent)
+        ):
+            return candidate
+    return incumbent
 
 
 def load_sweeps(
@@ -263,29 +288,45 @@ def _gpu(device: str) -> str:
     return "the " + device.removeprefix("NVIDIA ").removeprefix("GeForce ")
 
 
+def _short(device: str) -> str:
+    return _gpu(device).removeprefix("the ")
+
+
+# A range's pick: its worst and geometric mean regret on the picking GPU, and its
+# geometric mean regret on each other GPU (for reference).
+Stats = tuple[float, float, list[tuple[str, float]]]
+
+
 def render(
     table: dict[str, Sequence[str]],
-    devices: Sequence[str],
-    regrets: dict[str, Sequence[Sequence[float]]],
+    device: str,
+    others: Sequence[str],
+    stats: dict[str, Sequence[Stats]],
 ) -> str:
     """The source of the T-range table: for each layer kind, the candidate of
-    each range of ``RANGES``, with its regret on each of ``devices``."""
-    gpus = [_gpu(device) for device in devices]
+    each range of ``RANGES``, with its regrets (``Stats``) on ``device``, the
+    GPU it was picked on, and on the ``others``, the other GPUs of the
+    sweeps."""
     first = [str(t) for t in RANGES[0][1]]
     rest = [str(t) for t in RANGES[1][1]]
     sliding, global_ = HISTORIES["sliding"], HISTORIES["global"]
+    kept = (
+        f", with a sweep of {_series([_gpu(o) for o in others])} kept for reference"
+        if others
+        else ""
+    )
     about = (
         f"T-range configs of the runtime-length ``{ENTRY}`` (Helion CuTe backend,"
         " ``static_shapes=False``: the query length T a runtime size) on RTX"
-        f" 50-series (sm120), checked across {_series(gpus)}."
+        f" 50-series (sm120), picked on {_gpu(device)}{kept}."
     )
     method = (
         "the config of each range of T, ranges in ascending T. The block sizes are"
         " ignored while the plan is taken: they size the lowering it displaces."
         f" Each config is one of {len(CANDIDATES)} sets of the SM120 BF16-KV attention plan's"
         " knobs (keys per block, newest keys first, warps, CTAs per SM, tail"
-        " split). A config's regret on a GPU is its time over the best candidate's"
-        " at each point of the range, geometric mean over the points: T ="
+        " split). A config's regret at a point is its time over the best"
+        " candidate's there; the points of a range are T ="
         f" {_series(first)} (the first range) and {_series(rest)} (the second),"
         " each at several histories, a sliding layer at kv_end ="
         f" {_series(['T'] + [f'{h} + T' for h in sliding[1:]])} over a"
@@ -293,13 +334,17 @@ def render(
         f" {POOLS['sliding'][2]}), a global layer at kv_end ="
         f" {_series(['T'] + [f'{h} + T' for h in global_[1:]])} over a"
         f" {POOLS['global'][0][1]}-row one-column flat history (the BF16 scratch a"
-        " q4_gs32_zpf16 layer decodes into). A range keeps its config unless"
-        " another's geometric mean regret over the GPUs is more than"
-        f" {round((MARGIN - 1) * 100)}% smaller and it is at most"
-        f" {round((POINT_LIMIT - 1) * 100)}% slower at every point on every GPU."
-        f" ``t_range_sweep.py`` measures and picks them from the sweeps in"
-        " ``t_range_sweeps/``. An unlisted pool takes the ranges of the nearest"
-        " listed one of its layer kind (``nearest_t_ranges``)."
+        " q4_gs32_zpf16 layer decodes into). A range keeps its config unless its"
+        f" worst regret over the range's points on {_gpu(device)} is more than"
+        f" {round((MARGIN - 1) * 100)}% above another's whose geometric mean regret"
+        f" there is no larger and which is at most {round((POINT_LIMIT - 1) * 100)}%"
+        " slower there at every point; a config whose output failed the check on"
+        " any GPU is never picked. ``t_range_sweep.py`` measures and picks them from"
+        " the sweeps in ``t_range_sweeps/``. An unlisted pool takes the ranges of"
+        " the nearest listed one of its layer kind (``nearest_t_ranges``)."
+    )
+    reference = (
+        f"; geometric mean on {_series([_short(o) for o in others])}" if others else ""
     )
     lines = [
         '"""',
@@ -308,16 +353,19 @@ def render(
         "Maps a pool (sliding, rows, H_kv) to ((last T, config), ..., (None, config)):",
         *textwrap.wrap(method, 79, break_on_hyphens=False),
         "",
-        "Regret of each config on "
-        + " / ".join(gpu.removeprefix("the ") for gpu in gpus)
-        + ":",
+        *textwrap.wrap(
+            f"Regret of each config, worst / geometric mean on {_short(device)}{reference}:",
+            79,
+            break_on_hyphens=False,
+        ),
     ]
     for kind, picks in table.items():
-        for (last, _), pick, per in zip(RANGES, picks, regrets[kind], strict=True):
-            values = " / ".join(f"{value:.3f}" for value in per)
-            joint = math.exp(sum(map(math.log, per)) / len(per))
+        for (last, _), pick, (worst, mean, refs) in zip(
+            RANGES, picks, stats[kind], strict=True
+        ):
+            values = "".join(f"; {value:.3f}" for _, value in refs)
             lines.append(
-                f"- {kind} {_bound(last)}: {pick}, {values} (geometric mean {joint:.3f})"
+                f"- {kind} {_bound(last)}: {pick}, {worst:.3f} / {mean:.3f}{values}"
             )
     lines += [
         '"""',
@@ -346,37 +394,50 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-def _regrets(
-    measurements: Sequence[Measurement], candidate: str, points: Sequence[Point]
-) -> list[float]:
-    """The candidate's regret on each GPU that measured some of ``points``."""
-    return [
-        regret(measurement.times, candidate, at)
-        for measurement in measurements
-        if (at := [point for point in points if point in measurement.points])
+def _stats(
+    by_device: dict[str, Measurement],
+    devices: Sequence[str],
+    device: str,
+    candidate: str,
+    points: Sequence[Point],
+) -> Stats:
+    """The candidate's ``Stats`` over the points of ``points`` each GPU
+    measured: its regrets on ``device``, and its geometric mean regret on the
+    other GPUs of ``by_device`` that measured some of them, in the order of
+    ``devices``."""
+
+    def measured(measurement: Measurement) -> list[Point]:
+        return [point for point in points if point in measurement.points]
+
+    worst, mean = scores(
+        by_device[device].times, candidate, measured(by_device[device])
+    )
+    refs = [
+        (other, scores(by_device[other].times, candidate, at)[1])
+        for other in devices
+        if other != device and other in by_device and (at := measured(by_device[other]))
     ]
+    return worst, mean, refs
 
 
-def _describe(
-    measurements: Sequence[Measurement], candidate: str, points: Sequence[Point]
-) -> str:
-    values = _regrets(measurements, candidate, points)
-    joint = math.exp(sum(map(math.log, values)) / len(values))
-    per_gpu = " / ".join(f"{value:.3f}" for value in values)
-    return f"{candidate} ({per_gpu}; joint {joint:.3f})"
+def _describe(device: str, candidate: str, stats: Stats) -> str:
+    worst, mean, refs = stats
+    values = "".join(f"; {_short(other)} {value:.3f}" for other, value in refs)
+    return f"{candidate} ({_short(device)} worst {worst:.3f}, geometric mean {mean:.3f}{values})"
 
 
-def pick(paths: Sequence[str], write: bool) -> str | None:
-    """Print each layer kind's ranges: the pick, its regret on each GPU and
-    their geometric mean, and the best candidate where the checked-in config
-    stays; return the table's source rendered from them, or None where a range
-    was not picked from every GPU's measurements of every candidate.  With
-    ``write``, rewrite the table, which needs every GPU to have measured every
-    candidate at every point of every range."""
+def pick(paths: Sequence[str], write: bool, gpu: str = PICK_GPU) -> str | None:
+    """Print each layer kind's ranges: the pick on ``gpu``'s sweeps, its
+    regrets there and its geometric mean regret on the other GPUs, and the
+    best-ranked candidate where the checked-in config stays; return the table's
+    source rendered from them, or None where a range was not picked from
+    every GPU's measurements of every candidate.  With ``write``, rewrite the
+    table, which needs every GPU to have measured every candidate at every
+    point of every range."""
     devices, kinds = load_sweeps(paths)
     current = import_path(TABLE).T_RANGES if TABLE.exists() else {}
     table: dict[str, list[str]] = {}
-    regrets: dict[str, list[list[float]]] = {}
+    stats: dict[str, list[Stats]] = {}
     incomplete = []
     for kind, (pool, _, _) in POOLS.items():
         by_device = kinds.get(kind, {})
@@ -384,43 +445,50 @@ def pick(paths: Sequence[str], write: bool) -> str | None:
             points = range_points(kind, ts)
             label = f"{kind} {_bound(last)}"
             missing = [
-                device
-                for device in devices
-                if device not in by_device or not by_device[device].complete(points)
+                other
+                for other in devices
+                if other not in by_device or not by_device[other].complete(points)
             ]
             incumbent = (
                 candidate_name(current[pool][index][1]) if pool in current else None
             )
-            # In the order of devices, which render labels the regrets in.
-            measurements = [
-                by_device[device] for device in devices if device in by_device
-            ]
+            if gpu not in by_device:
+                incomplete.append(label)
+                print(f"{label}: not picked (no sweep of {gpu} measured it)")
+                continue
+            measurement = by_device[gpu]
+            # a config whose output failed the check on any GPU
+            excluded = set().union(*(failed(m, points) for m in by_device.values()))
             try:
-                choice = pick_config(measurements, points, incumbent)
-                best = pick_config(measurements, points)
+                choice = pick_config(measurement, points, incumbent, excluded)
+                best = pick_config(measurement, points, excluded=excluded)
             except ValueError as error:
                 incomplete.append(label)
                 print(f"{label}: not picked ({error})")
                 continue
             if missing:
                 incomplete.append(label)
+
+            picked = _stats(by_device, devices, gpu, choice, points)
             table.setdefault(kind, []).append(choice)
-            regrets.setdefault(kind, []).append(_regrets(measurements, choice, points))
+            stats.setdefault(kind, []).append(picked)
             note = ""
             if best != choice:
-                note = f"; best {_describe(measurements, best, points)}"
+                best_stats = _stats(by_device, devices, gpu, best, points)
+                note = f"; best {_describe(gpu, best, best_stats)}"
             if incumbent is not None and choice != incumbent:
-                note += f"; was {_describe(measurements, incumbent, points)}"
+                was = _stats(by_device, devices, gpu, incumbent, points)
+                note += f"; was {_describe(gpu, incumbent, was)}"
             if missing:
                 note += f"; not every candidate measured at every point on {', '.join(missing)}"
-            print(f"{label}: {_describe(measurements, choice, points)}{note}")
+            print(f"{label}: {_describe(gpu, choice, picked)}{note}")
     if write and incomplete:
         raise SystemExit(
             f"not writing the table: {len(incomplete)} ranges not picked from every GPU's measurements"
         )
     if incomplete:
         return None
-    source = render(table, devices, regrets)
+    source = render(table, gpu, [other for other in devices if other != gpu], stats)
     if write:
         TABLE.write_text(source)
     return source
@@ -538,6 +606,7 @@ def main() -> None:
     picking = commands.add_parser("pick", help="pick each range's config")
     picking.add_argument("sweeps", nargs="+")
     picking.add_argument("--write", action="store_true")
+    picking.add_argument("--gpu", default=PICK_GPU)
     args = parser.parse_args()
     if args.command == "sweep":
         sweep(
@@ -547,7 +616,7 @@ def main() -> None:
             [int(t) for t in args.ts.split(",")],
         )
     else:
-        pick(args.sweeps, args.write)
+        pick(args.sweeps, args.write, args.gpu)
 
 
 if __name__ == "__main__":

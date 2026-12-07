@@ -703,18 +703,21 @@ def test_int4_int8_m_range_sweep_picks_and_renders_the_tables(tmp_path: Path) ->
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 def test_bf16_kv_prefill_attention_t_range_sweep_keeps_and_renders_the_table(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``t_range_sweep.py`` picks each range's config by its geometric mean
-    regret over the GPUs, never a config without a time at one of the range's
-    points, and keeps the checked-in config unless another is more than
-    ``MARGIN`` better and at most ``POINT_LIMIT`` slower at every point; a
-    later sweep of a GPU replaces its earlier results only for the candidates
-    and points it measured; ``pick --write`` refuses (writing nothing) sweeps
-    that leave a candidate unmeasured at a point of a range on a GPU; the
-    regrets render in the GPUs' order, however their files interleave; and
-    the checked-in table is what ``pick`` renders from the checked-in sweeps,
-    byte for byte."""
+    """``t_range_sweep.py`` ranks a range's candidates on one GPU by their worst
+    regret, then their geometric mean regret, never a config without a time at
+    one of the range's points or whose output failed on another GPU, and keeps
+    the checked-in config unless its worst regret is more than ``MARGIN`` times
+    a candidate's whose geometric mean regret is no larger and which is at most
+    ``POINT_LIMIT`` slower at every point (the best-ranked such candidate
+    replaces it); a later sweep of a GPU replaces its earlier results only for
+    the candidates and points it measured; ``pick --write`` refuses (writing
+    nothing) sweeps that leave a candidate unmeasured at a point of a range on
+    a GPU, or that lack the GPU that picks; the reference GPU's regrets render
+    however its sweep files interleave with the picking GPU's; and the
+    checked-in table is what ``pick`` renders from the checked-in sweeps, byte
+    for byte."""
     directory = _pretuned_kernel_directory("bf16_kv_prefill_attention_cute")
     sweep = _import_pretuned_kernel_module(
         "bf16_kv_t_range_sweep", directory / "t_range_sweep.py"
@@ -722,44 +725,56 @@ def test_bf16_kv_prefill_attention_t_range_sweep_keeps_and_renders_the_table(
     a, b, c, d = list(sweep.CANDIDATES)[:4]
     points = [(256, 0), (256, 4096)]
 
-    def gpu(times: dict) -> object:
+    def gpu(times: dict, at: list = points) -> object:
         return sweep.Measurement(
-            {name: set(points) for name in times},
+            {name: set(at) for name in times},
             {
-                name: dict(zip(points, values, strict=True))
+                name: dict(zip(at, values, strict=True))
                 for name, values in times.items()
             },
         )
 
-    # a is the best on one GPU, b on the other; c is close to both.
-    gpu0 = gpu({a: (1.0, 1.0), b: (2.0, 2.0), c: (1.1, 1.1)})
-    gpu1 = gpu({a: (2.0, 2.0), b: (1.0, 1.0), c: (1.1, 1.1)})
-    assert sweep.pick_config([gpu0], points) == a
-    assert sweep.pick_config([gpu1], points) == b
-    assert sweep.pick_config([gpu0, gpu1], points) == c
-    assert sweep.regret(gpu0.times, c, points) == pytest.approx(1.1)
-    # The checked-in config d stays within the margin, and where the better
-    # config is more than POINT_LIMIT slower at one point (here a's geometric
-    # mean regret is 2.4% smaller, but it is 6% slower at the second point).
-    close = gpu({a: (1.0, 1.0), d: (1.005, 1.005)})
-    assert sweep.pick_config([close], points, d) == d
+    # Ranked by the worst regret (a 1.25, b and c 1.2), then by the geometric
+    # mean (c's 1.095 below b's 1.140, though b comes first in CANDIDATES).
+    ranking = gpu({a: (1.0, 1.5), b: (1.2, 1.3), c: (1.2, 1.2)})
+    assert sweep.scores(ranking.times, a, points) == pytest.approx((1.25, 1.25**0.5))
+    assert sweep.pick_config(ranking, points) == c
+    # The checked-in config d stays within the margin ...
+    close = gpu({a: (1.0, 1.0), d: (1.015, 1.015)})
+    assert sweep.pick_config(close, points, d) == d
     far = gpu({a: (1.0, 1.0), d: (1.03, 1.03)})
-    assert sweep.pick_config([far], points, d) == a
+    assert sweep.pick_config(far, points, d) == a
+    # (a candidate whose output failed on another GPU is not picked, and does
+    # not stay)
+    assert sweep.pick_config(far, points, d, excluded={a}) == d
+    assert sweep.pick_config(far, points, a, excluded={a}) == d
+    # ... where the better config's geometric mean regret is larger (a's worst
+    # regret is 2.8% smaller than d's, its geometric mean 0.4% larger) ...
+    points3 = [*points, (320, 0)]
+    skewed = gpu({a: (1.0, 1.04, 1.04), d: (1.07, 1.0, 1.0)}, points3)
+    assert sweep.pick_config(skewed, points3) == a
+    assert sweep.pick_config(skewed, points3, d) == d
+    # ... and where it is more than POINT_LIMIT slower at one point; the
+    # best-ranked candidate that clears all three replaces it.
     uneven = gpu({a: (0.9, 1.06), d: (1.0, 1.0)})
-    assert sweep.pick_config([uneven], points, d) == d
+    assert sweep.pick_config(uneven, points, d) == d
+    uneven = gpu({a: (0.9, 1.06), b: (0.97, 1.0), d: (1.0, 1.0)})
+    assert sweep.pick_config(uneven, points) == a
+    assert sweep.pick_config(uneven, points, d) == b
     # A config without a time at one point (its output failed there) is not
     # picked, and does not stay; where none has a time at every point, none is.
-    del gpu0.times[a][points[1]]
-    assert sweep.regret(gpu0.times, a, points) == math.inf
-    assert sweep.pick_config([gpu0], points) == c
-    assert sweep.pick_config([gpu0], points, a) == c
+    del ranking.times[c][points[1]]
+    assert sweep.scores(ranking.times, c, points) == (math.inf, math.inf)
+    assert sweep.failed(ranking, points) == {c}
+    assert sweep.pick_config(ranking, points) == a
+    assert sweep.pick_config(ranking, points, c) == a
     split = sweep.Measurement(
         {a: set(points), b: set(points)}, {a: {points[0]: 1.0}, b: {points[1]: 1.0}}
     )
     with pytest.raises(ValueError, match="no candidate has a time"):
-        sweep.pick_config([split], points)
+        sweep.pick_config(split, points)
     with pytest.raises(ValueError, match="no sweep measured"):
-        sweep.pick_config([gpu1], [(4096, 0)])
+        sweep.pick_config(far, [(4096, 0)])
 
     every_knobs = list(sweep.CANDIDATES.values())
 
@@ -821,12 +836,30 @@ def test_bf16_kv_prefill_attention_t_range_sweep_keeps_and_renders_the_table(
         every_knobs,
     )
     table = sweep.TABLE.read_text()
+    # (write into a scratch copy of the table, should the refusal fail)
+    monkeypatch.setattr(sweep, "TABLE", tmp_path / "t_ranges.py")
+    sweep.TABLE.write_text(table)
     for files in ([full, short], [full, subset]):
         with pytest.raises(SystemExit, match="not writing the table"):
-            sweep.pick(files, write=True)
-        assert sweep.pick(files, write=False) is None
+            sweep.pick(files, write=True, gpu="GPU0")
+        assert sweep.pick(files, write=False, gpu="GPU0") is None
+    # without a sweep of the GPU that picks
+    with pytest.raises(SystemExit, match="not writing the table"):
+        sweep.pick([full], write=True, gpu="GPU1")
     assert sweep.TABLE.read_text() == table
-    assert sweep.pick([full], write=False) is not None
+    assert sweep.pick([full], write=False, gpu="GPU0") is not None
+    # The fastest candidate on the picking GPU failed its check at one point on
+    # the reference GPU: the next one is picked.
+    reference = json.loads((tmp_path / "full.json").read_text())
+    reference["device"] = "GPU1"
+    reference["times"]["global|1024|0|0"] = None
+    (tmp_path / "reference.json").write_text(json.dumps(reference))
+    source = sweep.pick(
+        [full, str(tmp_path / "reference.json")], write=False, gpu="GPU0"
+    )
+    first, second = list(sweep.CANDIDATES)[:2]
+    assert f"- global T > 1023: {second}," in source
+    assert f"- global T <= 1023: {first}," in source
 
     checked_in = [
         directory / "t_range_sweeps" / f"{name}.json" for name in ("rtx5080", "rtx5090")
@@ -848,11 +881,10 @@ def test_bf16_kv_prefill_attention_t_range_sweep_keeps_and_renders_the_table(
 def test_bf16_kv_prefill_attention_t_range_table_holds_normalized_sm120_configs() -> (
     None
 ):
-    """The BF16-KV attention entry's runtime-length table (picked on an RTX 5080, checked on an RTX 5090) has two
-    ascending ranges of T for each layer kind, the last one open, and the modelled sm120 target normalizes each
-    config, on a binding whose T is a runtime size, with the attention plan's five knobs kept.  An unseen pool takes
-    the ranges of the nearest listed one of its layer kind, and an empty query gives an empty output before any
-    binding or device query."""
+    """The BF16-KV attention entry's runtime-length table (picked on an RTX 5090) has two ascending ranges of T for
+    each layer kind, the last one open, and the modelled sm120 target normalizes each config, on a binding whose T
+    is a runtime size, with the attention plan's five knobs kept.  An unseen pool takes the ranges of the nearest
+    listed one of its layer kind, and an empty query gives an empty output before any binding or device query."""
     pytest.importorskip("cutlass")
     from helion._testing.cute_sm120 import sm120_render_target
 

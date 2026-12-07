@@ -26,8 +26,8 @@ compiled flex attention.  main() checks each baseline's result against the fp32 
 ``bf16_kv_prefill_attention_cute_dynamic`` takes the query length T at run time: the same kernel with
 ``static_shapes=False`` (it specializes every other size and every stride the plan's launch bakes in), whose one
 compiled launch serves every T of an alignment class, at the config of T's range for the pool
-(``_t_ranges_bf16_kv_prefill_attention_cute_cuda_<arch>.py``, picked on an RTX 5080 and checked on an RTX 5090
-by ``t_range_sweep.py``).  ``main(dynamic=True)``, or
+(``_t_ranges_bf16_kv_prefill_attention_cute_cuda_<arch>.py``, picked on an RTX 5090 by ``t_range_sweep.py``, an
+RTX 5080's sweep kept for reference).  ``main(dynamic=True)``, or
 ``--dynamic``, benchmarks it at T = 256 to 4096 beside the static kernel (``helion_static``, compiled per T) and
 the baselines.
 """
