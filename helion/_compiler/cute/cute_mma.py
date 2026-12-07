@@ -86,6 +86,9 @@ from .cutedsl_compat import CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION
 from .cutedsl_compat import emit_pipeline_advance
 from .cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from .cutedsl_compat import warn_tcgen05_runtime_n_ptx_fallback
+from .dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
+from .dense_aligned_n import SWAP_AB_KEY
+from .dense_gemm import is_single_rowvec_bias_epilogue
 from .device_state import CuteDeviceFunctionState
 from .device_state import CuteTcgen05GroupedPlan
 from .device_state import CuteTcgen05MatmulPlan
@@ -287,6 +290,7 @@ from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
 from .tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from .tcgen05_constants import TCGEN05_SPLIT_K_BARRIER_ID
+from .tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
@@ -297,6 +301,10 @@ from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
 from .tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 from .tcgen05_constants import tcgen05_c_smem_bytes_per_cta
+from .tcgen05_constants import (
+    tcgen05_cluster_split_k_one_cta as tcgen05_cluster_split_k_one_cta_config,
+)
+from .tcgen05_constants import tcgen05_cluster_split_k_recv_elements
 from .tcgen05_constants import tcgen05_default_epilogue_tile_size
 from .tcgen05_constants import tcgen05_fallback_cluster_shape
 from .tcgen05_constants import tcgen05_flat_pdl_wait_before_tmem_applies
@@ -306,6 +314,8 @@ from .tcgen05_constants import tcgen05_grouped_worklist_block_sizes
 from .tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from .tcgen05_constants import tcgen05_grouped_worklist_store_shape
 from .tcgen05_constants import tcgen05_m_pair_keeps_wide_epilogue_subtile
+from .tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
+from .tcgen05_constants import tcgen05_one_cta_cluster_split_k_thread_owned
 from .tcgen05_constants import tcgen05_one_cta_l2_prefetch_max_lines
 from .tcgen05_constants import tcgen05_operand_l2_prefetch_lines
 from .tcgen05_constants import tcgen05_pdl_l2_warmup_cta_rows
@@ -6968,6 +6978,7 @@ def analyze_cute_mma_node(
     device_ir: DeviceIR | None = None,
     graphs: Sequence[GraphInfo] | None = None,
     allow_integer_casts: bool = False,
+    config: Config | Mapping[str, object] | None = None,
 ) -> _CuteMmaNode | None:
     """Match a codegen-able MMA and analyze its matrix operand structure.
 
@@ -6975,6 +6986,12 @@ def analyze_cute_mma_node(
     ``load.to(bf16 | fp16)`` of an int16 tile (``_MmaOperandInfo.cast_dtype``);
     only the register-MMA family lowers such an operand, so the tcgen05
     callers keep the default and never see one.
+
+    ``config`` supplies the active kernel config for the per-config
+    ``tcgen05_swap_ab`` option when ``analyze_cute_mma_node`` runs before
+    ``DeviceFunction`` enters its context (loop/strategy detection); when
+    omitted, the active ``DeviceFunction.current().config`` is consulted if
+    present.
     """
     target = _decode_cute_mma_target(node, device_ir=device_ir, graphs=graphs)
     if target is None:
@@ -7191,13 +7208,29 @@ def analyze_cute_mma_node(
         member_chains=member_chains,
         member_major_admissible=member_major_admissible,
     )
-    swap_ab_nodes = CompileEnvironment.current().config_spec.tcgen05.swap_ab_nodes
-    if node.name in swap_ab_nodes and _tcgen05_swap_ab_admissible(
-        candidate,
-        node,
-        list(device_ir.graphs) if device_ir is not None else list(graphs or ()),
+    tcgen05 = CompileEnvironment.current().config_spec.tcgen05
+    graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+    if node.name in tcgen05.swap_ab_nodes and _tcgen05_swap_ab_admissible(
+        candidate, node, graph_list
     ):
         return _tcgen05_swapped_candidate(candidate)
+    if node.name == tcgen05.swap_ab_option_node:
+        active_config = config
+        if active_config is None:
+            from ..device_function import DeviceFunction
+            from ..device_function import NoCurrentFunction
+
+            try:
+                active_config = DeviceFunction.current().config
+            except NoCurrentFunction:
+                active_config = None
+        if active_config is not None and active_config.get(SWAP_AB_KEY) is True:
+            if not _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_swap_ab=True requires an admissible plain 16-bit GEMM",
+                )
+            return _tcgen05_swapped_candidate(candidate)
     return candidate
 
 
@@ -7223,26 +7256,31 @@ TCGEN05_SWAP_AB_MIN_M = 8
 TCGEN05_SWAP_AB_MIN_N = 128
 
 
-def _tcgen05_swap_ab_admissible(
-    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+def _tcgen05_swap_ab_common_admissible(
+    candidate: _CuteMmaNode,
+    node: Node,
+    graphs: Sequence[GraphInfo],
+    *,
+    allow_members: bool,
+    lhs_majors: tuple[str, ...],
+    output_dtypes: tuple[torch.dtype, ...] | None = None,
+    allow_single_rowvec_bias: bool = False,
 ) -> bool:
-    """Whether ``candidate`` may run swapped, C^T = B^T A^T: a plain
-    rank-2 16-bit GEMM, or a shared-A members loop that may run member-major
-    tiles (disjoint fresh unread outputs, MN grid; each member's weights
-    then land on the MMA's M side over the shared tokens on B), with no
-    batch or operand cast, whose output tiles are stored as is, through at
-    most a dtype conversion, into row-major destinations of exactly (M, N),
-    and whose swapped operands are both K-major: B's columns read along K as
-    the MMA's A (``w[tile_n, tile_k].T`` over a row-major [N, K] weight) and
-    A's rows read along K as its B. The swapped epilogue stores the
-    accumulator, the program's tile transposed, through each destination's
-    transposed view."""
+    """Shared structural admissibility check for ``C^T = B^T A^T`` swapping:
+    a rank-2 16-bit GEMM (optionally a shared-A members loop) without batch,
+    grouped operands, or operand casts, stored plainly (or with a single 1-D
+    rowvec bias when ``allow_single_rowvec_bias`` is set) into row-major
+    destination(s) of exact shape ``(M, N)``, with swapped B (``A^T``) K-major
+    and swapped A (``B^T``) in ``lhs_majors``."""
     operands = candidate.operands
     if (
         operands.swapped
         or operands.has_leading_passthrough
+        or operands.lhs.source_fake.ndim != 2
+        or operands.rhs.source_fake.ndim != 2
         or operands.lhs.logical_fake.ndim != 2
         or operands.rhs.logical_fake.ndim != 2
+        or operands.rhs.rhs_is_grouped
         or operands.lhs.cast_dtype is not None
         or operands.rhs.cast_dtype is not None
         or operands.lhs.mma_dtype not in (torch.float16, torch.bfloat16)
@@ -7254,14 +7292,70 @@ def _tcgen05_swap_ab_admissible(
         or candidate.requires_accumulator_seed
     ):
         return False
-    if candidate.member_chains and (
-        _member_shared_operand(candidate.member_chains) != 1
-        or not candidate.member_major_admissible
+    if candidate.member_chains:
+        if (
+            not allow_members
+            or _member_shared_operand(candidate.member_chains) != 1
+            or not candidate.member_major_admissible
+        ):
+            return False
+    swapped = operands.swapped_view()
+    if swapped.lhs.matrix_major not in lhs_majors or swapped.rhs.matrix_major != "col":
+        return False
+    chains = candidate.member_chains or (node,)
+    graph_list = list(graphs)
+    if not graph_list:
+        return False
+    if not _member_chains_store_plainly(chains, graph_list):
+        if not (allow_single_rowvec_bias and len(chains) == 1):
+            return False
+        store_chains = analyze_tcgen05_matmul_store_chains(graph_list, chains[0])
+        m_ext = operands.lhs.matrix_rows
+        n_ext = operands.rhs.matrix_cols
+        k_ext = operands.lhs.matrix_cols
+        if not (
+            store_chains is not None
+            and len(store_chains) == 1
+            and type(m_ext) is int
+            and type(n_ext) is int
+            and type(k_ext) is int
+            and is_single_rowvec_bias_epilogue(
+                store_chains[0][1], (m_ext, n_ext, k_ext)
+            )
+        ):
+            return False
+    # every destination is row-major and of exactly the GEMM's (M, N): its
+    # transposed view is the TensorMap's whole tensor
+    extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
+    for chain in chains:
+        stores = _trace_mma_to_stores(chain, graph_list)
+        if stores is None or len(stores) != 1:
+            return False
+        destination = stores[0].args[0]
+        output = destination.meta.get("val") if isinstance(destination, Node) else None
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.ndim != 2
+            or tuple(output.shape) != extents
+            or _tcgen05_tma_matrix_major(output) != "row"
+            or (output_dtypes is not None and output.dtype not in output_dtypes)
+        ):
+            return False
+    return True
+
+
+def _tcgen05_swap_ab_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped at bind time
+    (``CuteTcgen05Config.swap_ab_nodes``): a plain rank-2 16-bit GEMM or
+    shared-A members loop over few tokens whose swapped operands are both
+    K-major."""
+    if not _tcgen05_swap_ab_common_admissible(
+        candidate, node, graphs, allow_members=True, lhs_majors=("row",)
     ):
         return False
-    swapped = operands.swapped_view()
-    if swapped.lhs.matrix_major != "row" or swapped.rhs.matrix_major != "col":
-        return False
+    operands = candidate.operands
     # An 8-column K-major B stage needs block_k * itemsize >= 64 (``cute_mma``:
     # "tcgen05 K-major B TMA with block_n=8 needs block_k * itemsize >= 64"):
     # keep the plain orientation when K is pinned below that depth and the
@@ -7278,26 +7372,30 @@ def _tcgen05_swap_ab_admissible(
             CompileEnvironment.current(), lhs_val.shape[-1], min_k
         ):
             return False
-    chains = candidate.member_chains or (node,)
-    graph_list = list(graphs)
-    if not graph_list or not _member_chains_store_plainly(chains, graph_list):
-        return False
-    # every destination is row-major and of exactly the GEMM's (M, N): its
-    # transposed view is the TensorMap's whole tensor
-    extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
-    for chain in chains:
-        stores = _trace_mma_to_stores(chain, graph_list)
-        assert stores is not None
-        destination = stores[0].args[0]
-        output = destination.meta.get("val") if isinstance(destination, Node) else None
-        if (
-            not isinstance(output, torch.Tensor)
-            or output.ndim != 2
-            or tuple(output.shape) != extents
-            or _tcgen05_tma_matrix_major(output) != "row"
-        ):
-            return False
     return True
+
+
+def _tcgen05_swap_ab_pair_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped under the per-config aligned-N
+    knob ``tcgen05_swap_ab=True``: a plain single rank-2 16-bit GEMM with
+    K-major A and either N-major or K-major B, whose swapped operands are
+    M-major or K-major A' (``B^T``, 128B swizzle atoms) and K-major B'
+    (``A^T``, 128B atoms), stored plainly into a 16-bit row-major
+    destination of exact shape ``(M, N)``."""
+    return (
+        candidate.operands.lhs.matrix_major == "row"
+        and _tcgen05_swap_ab_common_admissible(
+            candidate,
+            node,
+            graphs,
+            allow_members=False,
+            lhs_majors=("row", "col"),
+            output_dtypes=(torch.float16, torch.bfloat16),
+            allow_single_rowvec_bias=True,
+        )
+    )
 
 
 def _tcgen05_swapped_candidate(candidate: _CuteMmaNode) -> _CuteMmaNode:
@@ -10054,6 +10152,10 @@ class _InitialPrefetchTmaArgs:
     # Empty strings when m_subtile_count == 1.
     tma_gA2: str = ""
     tma_sA2: str = ""
+    # N-paired tiles: second B staging buffer's (gmem, smem) TMA partitions.
+    # Empty strings when n_subtile_count == 1.
+    tma_gB2: str = ""
+    tma_sB2: str = ""
     a_producer_predicate: str | None = None
     # The epilogue warps copy A with ``cp.async`` (``cp_async_operand``):
     # no A TMA copy.
@@ -10120,7 +10222,14 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
         return ""
     mcast = f", mcast_mask={args.tma_b_mcast_mask}" if args.use_tma_b_mcast_mask else ""
     desc = f", tma_desc_ptr={args.tma_desc_ptr_b}" if args.tma_desc_ptr_b else ""
-    copies = args.member_b or ((args.tma_atom_b, args.tma_gB, args.tma_sB),)
+    copies = args.member_b or (
+        (
+            (args.tma_atom_b, args.tma_gB, args.tma_sB),
+            (args.tma_atom_b, args.tma_gB2, args.tma_sB2),
+        )
+        if args.tma_gB2
+        else ((args.tma_atom_b, args.tma_gB, args.tma_sB),)
+    )
     srcs = [
         f"    cute.copy({atom}, "
         f"{gmem}[None, {k_offset}], "
@@ -10550,11 +10659,26 @@ def _build_tcgen05_mma_issue_stmt(
     runtime_mma_n: str | None = None,
     runtime_instr_desc: str | None = None,
     static_mma_n: int | None = None,
+    paired_subtile: tuple[str, str, str, str] | None = None,
 ) -> ast.stmt:
     runtime_args = (runtime_mma_n, runtime_instr_desc, static_mma_n)
     assert all(arg is None for arg in runtime_args) or all(
         arg is not None for arg in runtime_args
     )
+    paired_src = ""
+    if paired_subtile is not None:
+        tiled_mma2, acc_frag2, frag_a2, frag_b2 = paired_subtile
+        paired_src = (
+            "\n"
+            "    cute.gemm(\n"
+            f"        {tiled_mma2},\n"
+            f"        {acc_frag2},\n"
+            f"        [{frag_a2}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
+            f"        [{frag_b2}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
+            f"        {acc_frag2},\n"
+            "    )\n"
+            f"    {tiled_mma2}.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, True)"
+        )
     full_issue_src = (
         f"for _tcgen05_kblk_idx in range(cute.size({tcgen05_frag_a}, mode=[2])):\n"
         f"    cute.gemm(\n"
@@ -10565,6 +10689,7 @@ def _build_tcgen05_mma_issue_stmt(
         f"        {acc_frag},\n"
         "    )\n"
         f"    {tiled_mma}.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, True)"
+        f"{paired_src}"
     )
     issue_src = full_issue_src
     if runtime_mma_n is not None:
@@ -11105,7 +11230,13 @@ def _build_tma_l2_prefetch(
     b_boxes = [
         (atom, (gmem,), f"{args.member_select} == cutlass.Int32({g})")
         for g, (atom, gmem, _smem) in enumerate(args.member_b)
-    ] or [(args.tma_atom_b, (args.tma_gB,), "")]
+    ] or [
+        (
+            args.tma_atom_b,
+            (args.tma_gB, args.tma_gB2) if args.tma_gB2 else (args.tma_gB,),
+            "",
+        )
+    ]
     if not args.member_select:
         b_boxes = [(atom, views, "") for atom, views, _guard in b_boxes]
     a_boxes = [
@@ -15139,6 +15270,11 @@ class Tcgen05PipelinePlan:
     tcgen05_mma_bn: int
     tcgen05_source_bn: int
     tcgen05_m_subtile_count: int
+    # N-paired tiles: UMMA subtiles per work tile along N
+    # (block_n // mma tile N); 2 shares each A stage across both subtiles.
+    # At most one of the two subtile counts exceeds 1.
+    tcgen05_n_subtile_count: int
+    tcgen05_swapped_colvec_bias: bool = False
     # A members loop's member count and its members' own operands
     # (``_mma_member_chains``: each member's B, or each member's A under a
     # shared B). The stacked MMA's N is ``tcgen05_member_count * bn``;
@@ -15169,8 +15305,17 @@ class Tcgen05PipelinePlan:
     tcgen05_is_two_cta: bool
     tcgen05_cluster_n: int
     # ``tcgen05_cluster_split_k``: K splits of one output tile on the
-    # cluster's N lanes (2 or 1).
+    # cluster's N lanes (1, 2, or a one-CTA tile's ``tcgen05_split_k``).
     tcgen05_cluster_split_k: int
+    # ``tcgen05_split_k_cluster`` on a one-CTA tile: the K splits run on the
+    # S CTAs of a ``(1, S, 1)`` cluster whose pipelines stay CTA-local
+    # (``tcgen05_cluster_split_k_one_cta``).
+    tcgen05_cluster_split_k_one_cta: bool
+    # Thread-owned direct-store variant of ``tcgen05_cluster_split_k_one_cta``
+    # (``tcgen05_one_cta_cluster_split_k_thread_owned``): partitions the 128
+    # epilogue threads across the S CTAs and stores via ``CopyR2GOp`` with no
+    # C staging ring in SMEM.
+    tcgen05_cluster_split_k_thread_owned: bool
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # (2, 1, 1) as the fallback (``fallback_cluster``).
     tcgen05_fallback_cluster: bool
@@ -15271,6 +15416,12 @@ class Tcgen05PipelinePlan:
             static_output_tiles=self.tcgen05_static_output_tiles,
             partial_output_tma_store=partial_output_tma_store,
         )
+
+    @property
+    def tcgen05_subtile_count(self) -> int:
+        """UMMA subtiles per work tile (M- or N-paired: 2; else 1), each with
+        its own TMEM accumulator stage."""
+        return self.tcgen05_m_subtile_count * self.tcgen05_n_subtile_count
 
 
 def _tma_store_full_tiles_only_for(
@@ -16650,6 +16801,16 @@ def plan_tcgen05_pipeline(
             # Full eligibility (plain full-tile static family) is enforced
             # after the family flags are derived below.
             tcgen05_mma_bm = TCGEN05_TWO_CTA_BLOCK_M
+        elif _tcgen05_n_paired_block(
+            input_dtype, bm=bm, bn=bn, tcgen05_cluster_m=tcgen05_cluster_m
+        ):
+            # N-paired tiles (A-reuse design): block_n in {512} or
+            # N_PAIRED_ALIGNED_N_CHOICES (e.g. 352 = 2 x 176) lowers as TWO
+            # CtaGroup.TWO UMMA subtiles per work tile along N sharing each A
+            # stage, halving A's SMEM/L2 traffic; each subtile owns one TMEM
+            # accumulator (the two acc stages) and the epilogue drains both.
+            # Eligibility is enforced with M-paired tiles' below.
+            tcgen05_mma_bn = bn // 2
         elif (
             bm == 2 * TCGEN05_ONE_CTA_MAX_BLOCK_M
             and tcgen05_cluster_m == 1
@@ -16666,6 +16827,11 @@ def plan_tcgen05_pipeline(
     # when they do not request a grouped orientation through the config.
     tcgen05_m_subtile_count = (
         bm // tcgen05_mma_bm
+        if requested_schedule is None and not tcgen05_nm_orientation
+        else 1
+    )
+    tcgen05_n_subtile_count = (
+        bn // tcgen05_mma_bn
         if requested_schedule is None and not tcgen05_nm_orientation
         else 1
     )
@@ -16696,7 +16862,8 @@ def plan_tcgen05_pipeline(
             mma_impl_requested=row_profile is None
             and requested_schedule is None
             and not tcgen05_nm_orientation
-            and tcgen05_m_subtile_count == 1,
+            and tcgen05_m_subtile_count == 1
+            and tcgen05_n_subtile_count == 1,
             bm=tcgen05_mma_bm,
             bn=bn,
         )
@@ -17405,6 +17572,27 @@ def plan_tcgen05_pipeline(
         and knobs.int_or(knobs.split_k, 1) == 2
         else 1
     )
+    # ``tcgen05_split_k_cluster``: a one-CTA tile's S K splits on the S CTAs
+    # of a ``(1, S, 1)`` cluster (``tcgen05_cluster_split_k_one_cta``); the
+    # envelope is checked with the pair's.
+    tcgen05_cluster_split_k_one_cta = (
+        mma_impl == "tcgen05"
+        and not tcgen05_is_two_cta
+        and tcgen05_cluster_m == 1
+        and tcgen05_cluster_n == 1
+        and tcgen05_cluster_split_k_one_cta_config(cg.device_function.config)
+    )
+    if tcgen05_cluster_split_k_one_cta:
+        tcgen05_cluster_split_k = knobs.int_or(knobs.split_k, 1)
+    tcgen05_cluster_split_k_thread_owned = (
+        tcgen05_cluster_split_k_one_cta
+        and tcgen05_one_cta_cluster_split_k_thread_owned(
+            bm=tcgen05_mma_bm,
+            bn=tcgen05_mma_bn,
+            splits=tcgen05_cluster_split_k,
+            direct_store=knobs.c_store_mode == TCGEN05_C_STORE_MODE_DIRECT,
+        )
+    )
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # as the fallback; the envelope is checked where the plan's facts are
     # complete (``_fallback_cluster_refusal``).
@@ -17418,11 +17606,16 @@ def plan_tcgen05_pipeline(
     # partials rounded to the 16-bit output dtype (repair admits it under
     # ``split_k_reduction="output"`` on a 16-bit output only).
     tcgen05_split_k_exchange_dtype = None
-    if tcgen05_cluster_split_k > 1 and (
-        cg.device_function.config.get(
-            TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY, TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
+    if (
+        tcgen05_cluster_split_k > 1
+        and not tcgen05_cluster_split_k_one_cta
+        and (
+            cg.device_function.config.get(
+                TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY,
+                TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR,
+            )
+            == TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
         )
-        == TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
     ):
         if epi_elem_dtype not in (torch.bfloat16, torch.float16):
             return refused(
@@ -17461,6 +17654,17 @@ def plan_tcgen05_pipeline(
                 "gives an even N tile count.",
             )
         )
+    # Swapped 1-D rowvec bias (``tcgen05_swap_ab=True`` on a single-rowvec-bias
+    # GEMM): in the transposed MMA frame the bias vector indexes physical M, so
+    # each epilogue thread hoists its 4 scalar elements per 256-row subtile
+    # before ``acc_pipeline.consumer_wait`` with zero bias SMEM and no aux-TMA
+    # warp or rowvec staging ring.
+    tcgen05_swapped_colvec_bias = bool(
+        analysis is not None
+        and analysis.swapped
+        and env.config_spec.tcgen05.swapped_dense_gemm_facts is not None
+        and env.config_spec.tcgen05.swapped_dense_gemm_facts.swapped_colvec_bias
+    )
     if mma_impl == "tcgen05" and tcgen05_cluster_m == 4:
         # 4x1 cluster: two CtaGroup.TWO pairs along M multicasting B. Each pair
         # owns one logical M tile (2 CTA slots); the scheduler groups pairs of
@@ -17482,7 +17686,10 @@ def plan_tcgen05_pipeline(
             == Tcgen05PersistenceModel.STATIC_PERSISTENT.value
             and df.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is None
             and row_profile is None
-            and not env.config_spec.tcgen05.aux_kernel_detected
+            and (
+                not env.config_spec.tcgen05.aux_kernel_detected
+                or tcgen05_swapped_colvec_bias
+            )
             and (analysis is None or not analysis.has_leading_passthrough)
             and cluster_m_tiles % 2 == 0
             and l2_swizzle_size_from_config(df.config) == 1
@@ -17638,7 +17845,10 @@ def plan_tcgen05_pipeline(
             or tcgen05_flat_edge_tma
             or (
                 tcgen05_is_two_cta
-                and not env.config_spec.tcgen05.aux_kernel_detected
+                and (
+                    not env.config_spec.tcgen05.aux_kernel_detected
+                    or tcgen05_swapped_colvec_bias
+                )
                 and (
                     tcgen05_role_local_k_tail_tma
                     or tcgen05_role_local_m_edge_tma
@@ -17694,6 +17904,8 @@ def plan_tcgen05_pipeline(
             and tcgen05_cluster_m in (2, 4)
             and tcgen05_cluster_n in (1, 2)
             and (tcgen05_cluster_m != 4 or tcgen05_cluster_n == 1)
+            and tcgen05_mma_bn <= TCGEN05_TWO_CTA_BLOCK_N
+            and tcgen05_n_subtile_count == 1
             and (
                 tcgen05_static_full_tiles
                 # Whole output tiles over a K tail run the 256-row pair's
@@ -17734,7 +17946,10 @@ def plan_tcgen05_pipeline(
             )
             and tcgen05_use_tma_pipeline
             and tcgen05_pid_is_persistent
-            and not env.config_spec.tcgen05.aux_kernel_detected
+            and (
+                not env.config_spec.tcgen05.aux_kernel_detected
+                or tcgen05_swapped_colvec_bias
+            )
             and (analysis is None or not analysis.has_leading_passthrough)
             and tcgen05_acc_stage_count_value == 2
             and input_dtype in (torch.float16, torch.bfloat16)
@@ -17755,6 +17970,46 @@ def plan_tcgen05_pipeline(
                     "otherwise.",
                 )
             )
+    if tcgen05_n_subtile_count > 1 and not (
+        # N-paired tiles (256 x 2*subtile_n, e.g. 256x512 or 256x352 = 2x176):
+        # the plain 16-bit persistent CtaGroup.TWO family of one pair per
+        # cluster, both acc stages repurposed as the two subtiles'
+        # accumulators, over whole M and K tiles and either whole N tiles or a
+        # partial last N tile where both subtiles start inside N
+        # (``N % bn > mma_bn``).
+        mma_impl == "tcgen05"
+        and tcgen05_is_two_cta
+        and tcgen05_cluster_m == 2
+        and tcgen05_cluster_n == 1
+        and tcgen05_m_subtile_count == 1
+        and (
+            tcgen05_static_full_tiles
+            or (
+                tcgen05_role_local_n_edge_tma
+                and isinstance(n_size, int)
+                and n_size % bn > tcgen05_mma_bn
+                and k_total_size % bk == 0
+            )
+        )
+        and not tcgen05_cp_async_a
+        and tcgen05_use_tma_pipeline
+        and tcgen05_pid_is_persistent
+        and not env.config_spec.tcgen05.aux_kernel_detected
+        and (analysis is None or not analysis.has_leading_passthrough)
+        and tcgen05_acc_stage_count_value == 2
+        and input_dtype in (torch.float16, torch.bfloat16)
+    ):
+        return refused(
+            exc.BackendUnsupported(
+                "cute",
+                f"block_n={bn} (tcgen05 N-paired tiles) requires the plain "
+                "16-bit persistent CtaGroup.TWO family: tcgen05_cluster_m=2, "
+                "tcgen05_cluster_n=1, tcgen05_acc_stages=2, whole M and K "
+                "tiles, N divisible by block_n or a partial last N tile with "
+                "N % block_n > block_n // 2, TMA pipeline, and no aux/batch "
+                "operands. Use block_n <= 256 otherwise.",
+            )
+        )
     # Budget-driven admission for the output-edge TMA-store epilogue's extra
     # C ring: the flat <=2 AB-stage cap was calibrated for the residual
     # (source-C) family's (128, 64) epilogue tile; plain kernels stage a
@@ -17862,7 +18117,11 @@ def plan_tcgen05_pipeline(
         or (
             tcgen05_role_local_n_edge_tma
             and tcgen05_is_two_cta
-            and (n_size >= bn or not env.config_spec.tcgen05.aux_kernel_detected)
+            and (
+                n_size >= bn
+                or not env.config_spec.tcgen05.aux_kernel_detected
+                or tcgen05_swapped_colvec_bias
+            )
         )
         or tcgen05_one_cta_n_edge_tma_store
         or tcgen05_role_local_double_edge_tma
@@ -17963,6 +18222,7 @@ def plan_tcgen05_pipeline(
         and tcgen05_use_tma_pipeline
         and not prefer_simt_narrow_store
         and not tcgen05_direct_store_requested
+        and not tcgen05_cluster_split_k_thread_owned
         and tcgen05_output_tma_store_proven
         and (
             tcgen05_static_full_tiles
@@ -19977,6 +20237,8 @@ def plan_tcgen05_pipeline(
         tcgen05_member_major=member_major_tiles,
         tcgen05_member_varies_a=member_varies_a,
         tcgen05_m_subtile_count=tcgen05_m_subtile_count,
+        tcgen05_n_subtile_count=tcgen05_n_subtile_count,
+        tcgen05_swapped_colvec_bias=tcgen05_swapped_colvec_bias,
         mma_impl=mma_impl,
         acc_expr=acc_expr,
         k_offset_var=k_offset_var,
@@ -19991,6 +20253,8 @@ def plan_tcgen05_pipeline(
         tcgen05_is_two_cta=tcgen05_is_two_cta,
         tcgen05_cluster_n=tcgen05_cluster_n,
         tcgen05_cluster_split_k=tcgen05_cluster_split_k,
+        tcgen05_cluster_split_k_one_cta=tcgen05_cluster_split_k_one_cta,
+        tcgen05_cluster_split_k_thread_owned=tcgen05_cluster_split_k_thread_owned,
         tcgen05_fallback_cluster=tcgen05_fallback_cluster,
         tcgen05_split_k_exchange_dtype=tcgen05_split_k_exchange_dtype,
         tcgen05_role_local_m_edge_tma=tcgen05_role_local_m_edge_tma,
@@ -20741,9 +21005,10 @@ def _fallback_cluster_refusal(
     if (
         plan.tcgen05_cp_async_a
         or matmul_plan.m_subtile_count not in (1, 2)
+        or matmul_plan.n_subtile_count != 1
         or plan.tcgen05_mma_bm != TCGEN05_TWO_CTA_BLOCK_M
     ):
-        return "TMA loads of 256-row A subtiles per stage"
+        return "TMA loads of 256-row A subtiles and one B box per stage"
     if matmul_plan.c_input_warp_count or any(
         d.broadcast_axis is None for d in matmul_plan.aux_tensor_descriptors
     ):
@@ -20781,8 +21046,13 @@ def _ab_tma_wrapper_plan(
         "bk": plan.bk,
         "cluster_m": plan.tcgen05_cluster_m,
         # The A multicast width: a K-split cluster's pairs load their own A
-        # (the launch keeps the (2, 2, 1) cluster, ``cluster_shape``).
-        "cluster_n": plan.tcgen05_cluster_n // plan.tcgen05_cluster_split_k,
+        # (the launch keeps the (2, 2, 1) cluster, ``cluster_shape``); a
+        # one-CTA K-split cluster's CTAs multicast nothing (``(1, S, 1)``).
+        "cluster_n": (
+            plan.tcgen05_cluster_n
+            if plan.tcgen05_cluster_split_k_one_cta
+            else plan.tcgen05_cluster_n // plan.tcgen05_cluster_split_k
+        ),
         "ab_stage_count": plan.tcgen05_ab_stage_count_value,
         "input_dtype": plan.input_dtype_str,
         "acc_dtype": plan.acc_dtype_str,
@@ -21352,6 +21622,16 @@ def _emit_mma_pipeline(
                 "cute.arch.mbarrier_init_fence()"
             )
             prefix.append(tcgen05_init_fence)
+            if plan.tcgen05_cluster_split_k_one_cta:
+                # The one-CTA K-split cluster publishes the partial
+                # exchange's receive barrier to its peers: every thread
+                # arrives here (a hoisted TMA-load role, inserted right after
+                # the fence, after issuing its K slice's loads), and the
+                # epilogue waits for the whole cluster ahead of its first
+                # store into a peer (``render_split_k_cluster_exchange``).
+                prefix.append(
+                    statement_from_string("cute.arch.cluster_arrive_relaxed()")
+                )
             tcgen05_init_waiters = f"not {epi_active}"
             if tcgen05_hoist_tma_role:
                 # The TMA-load warp's role block is moved right after the
@@ -21487,7 +21767,7 @@ def _emit_mma_pipeline(
             f"{plan.tcgen05_plan.acc_producer_state}.index]",
             mma_exec=plan.tcgen05_use_role_local_mma_exec,
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             emitted.per_tile_stmt(
                 f"{plan.acc_frag2} = "
                 f"{plan.tcgen05_exec_acc_frag_base}[None, None, None, "
@@ -21534,7 +21814,7 @@ def _emit_mma_pipeline(
             ),
             mma_exec=plan.tcgen05_use_role_local_mma_exec,
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             # Acquire the paired subtile's acc stage up front: both subtiles
             # accumulate across the same K loop, so both stages must be free
             # (the epilogue drained the previous pair) before UMMAs issue.
@@ -21576,7 +21856,7 @@ def _emit_mma_pipeline(
         emitted.per_tile.extend(reset_accumulate_stmts)
         if plan.tcgen05_use_role_local_mma_exec:
             emitted.mma_exec_role.extend(reset_accumulate_stmts)
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             reset_accumulate_stmts2 = _build_tcgen05_mma_accumulate_reset_stmt(
                 plan.tcgen05_plan.exec_active,
                 tiled_mma=plan.tiled_mma2,
@@ -21650,6 +21930,11 @@ def _emit_mma_pipeline(
             plan.tcgen05_cluster_n,
             1,
         )
+    elif plan.tcgen05_cluster_split_k_one_cta:
+        # The one-CTA K-split cluster: its S CTAs run one output tile's K
+        # splits (``tcgen05_cluster_split_k_one_cta``); everything but the
+        # launch, the scheduler and the partial exchange stays CTA-local.
+        df.cute_state.tcgen05.cluster_shape = (1, plan.tcgen05_cluster_split_k, 1)
     # PipelineTmaUmma empty barriers are released by the leader CTA with the
     # pipeline's multicast mask. Peer CTAs still advance local consumer state,
     # but they must not add a second empty-barrier arrival: doing so lets the
@@ -21703,6 +21988,16 @@ def _emit_mma_pipeline(
         and plan.row_union_plan is None
         and plan.tcgen05_grouped_plan is None
     )
+    # The one-CTA K-split cluster's receive barrier is published by the
+    # cluster arrive the merged init emits after its fence; the exchange's
+    # cluster wait would hang without it.
+    if plan.tcgen05_cluster_split_k_one_cta and not tcgen05_use_merged_pipeline_init:
+        raise exc.InvalidConfig(
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY}={plan.tcgen05_cluster_split_k} on a "
+            f"one-CTA {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster requires the "
+            "plain one-CTA TMA pipeline (no row-union or grouped plan), whose "
+            "merged pipeline init publishes the exchange's receive barrier"
+        )
     tcgen05_defer_pipeline_sync_arg = (
         ", defer_sync=True"
         if plan.tcgen05_use_cluster_deferred_pipelines
@@ -22025,7 +22320,7 @@ def _emit_mma_pipeline(
             or plan.tcgen05_grouped_plan is not None
             or plan.row_union_plan is not None
             or plan.tcgen05_requested_flat_role_coordinates
-            or plan.tcgen05_m_subtile_count != 1
+            or plan.tcgen05_subtile_count != 1
             or tcgen05_warp_spec.scheduler_warps != 0
             or tcgen05_warp_spec.c_input_warps != 0
             or tcgen05_warp_spec.store_warps != 0
@@ -22162,8 +22457,10 @@ def _emit_mma_pipeline(
                 *(tcgen05_output_stores_value or ()),
                 *(sink.store for sink in sinks),
             )
-        aux_tensor_descriptors_value = discover_tcgen05_aux_tensor_descriptors(
-            cg, fx_node
+        aux_tensor_descriptors_value = (
+            ()
+            if plan.tcgen05_swapped_colvec_bias
+            else discover_tcgen05_aux_tensor_descriptors(cg, fx_node)
         )
         c_input_aux_tensor_descriptors_value = tuple(
             d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring
@@ -22662,6 +22959,47 @@ def _emit_mma_pipeline(
         tcgen05_narrow_subtile_nounroll_k_loop = (
             tcgen05_promoted_rowvec_subtile or tcgen05_plain_narrow_subtile
         )
+        if (
+            plan.tcgen05_cluster_split_k_one_cta
+            and not plan.tcgen05_cluster_split_k_thread_owned
+        ):
+            # The subtile-owned one-CTA K-split cluster's S CTAs each store
+            # ``1 / S`` of the tile's epilogue subtiles
+            # (``render_split_k_cluster_exchange``), so the subtile count must
+            # be a multiple of S (``tcgen05_one_cta_cluster_split_k_subtile``):
+            # 128x64 tiles in 4 splits store four (128, 16) subtiles, 128x128
+            # tiles in 8 eight:
+            #
+            #     tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(16))
+            subtile = tcgen05_one_cta_cluster_split_k_subtile(
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                splits=plan.tcgen05_cluster_split_k,
+            )
+            if tcgen05_explicit_epi_tile_n is not None or subtile is None:
+                # (a configured subtile or a layout override, which the
+                # normalizer refuses beside the split:
+                # ``_one_cta_cluster_split_k_refusal``)
+                raise exc.InvalidConfig(
+                    f"{TCGEN05_SPLIT_K_CONFIG_KEY}={plan.tcgen05_cluster_split_k} "
+                    f"on a one-CTA {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster "
+                    "picks its own epilogue subtile, a multiple of the split in "
+                    f"count, which a {plan.tcgen05_mma_bm}x{plan.tcgen05_mma_bn} "
+                    "tile beside this config's subtile does not have"
+                )
+            tcgen05_explicit_epi_tile_m, tcgen05_explicit_epi_tile_n = subtile
+            tcgen05_explicit_d_store_box_n = tcgen05_explicit_epi_tile_n
+        elif plan.tcgen05_cluster_split_k_thread_owned and (
+            tcgen05_explicit_epi_tile_m is not None
+            or tcgen05_explicit_epi_tile_n is not None
+            or tcgen05_explicit_d_store_box_n is not None
+        ):
+            raise exc.InvalidConfig(
+                f"{TCGEN05_SPLIT_K_CONFIG_KEY}={plan.tcgen05_cluster_split_k} "
+                f"on a one-CTA {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster "
+                "uses its default direct-store epilogue subtile and refuses "
+                "explicit subtile or layout overrides"
+            )
         explicit_epi_tile_requested = any(
             value is not None
             for value in (
@@ -22906,7 +23244,7 @@ def _emit_mma_pipeline(
             and tcgen05_persistent_split_k_value == 1
             and plan.tcgen05_static_full_tiles
             and plan.tcgen05_use_tma_store_epilogue
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_subtile_count == 1
             # one tile store; the accumulator's last site frees TMEM, whether
             # that store or a row-reduction sinks' walk
             and (
@@ -23017,7 +23355,7 @@ def _emit_mma_pipeline(
             and not plan.tcgen05_nm_orientation
             and not plan.knobs.ab_startup_prefill
             and not plan.knobs.materialized_pdl
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_subtile_count == 1
             and not plan.tcgen05_cp_async_a
             and df.config.get(
                 TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY,
@@ -23126,7 +23464,7 @@ def _emit_mma_pipeline(
                     )
                 )
             )
-            and plan.tcgen05_m_subtile_count in (1, 2)
+            and plan.tcgen05_subtile_count in (1, 2)
             and not plan.tcgen05_cp_async_a
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
@@ -23149,7 +23487,7 @@ def _emit_mma_pipeline(
             )
             if tcgen05_prefetch_shape
             and tcgen05_2d_operand_prefetch
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_subtile_count == 1
             and not tcgen05_use_direct_clc_multicast
             and tcgen05_one_tile_per_cta
             else 0
@@ -23171,7 +23509,7 @@ def _emit_mma_pipeline(
                 and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
                 and plan.tcgen05_cluster_m == 1
                 and plan.tcgen05_cluster_n == 1
-                and plan.tcgen05_m_subtile_count == 1
+                and plan.tcgen05_subtile_count == 1
                 and not plan.tcgen05_cp_async_a
                 and plan.row_union_plan is None
                 and plan.tcgen05_grouped_plan is None
@@ -23277,7 +23615,7 @@ def _emit_mma_pipeline(
             )
             if tcgen05_prefetch_shape
             and tcgen05_2d_operand_prefetch
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_subtile_count == 1
             and plan.tcgen05_pid_is_persistent
             and one_shot_work_ctas is not None
             and plan.tcgen05_is_two_cta
@@ -23353,7 +23691,7 @@ def _emit_mma_pipeline(
         ):
             tcgen05_tma_stage_bytes = tcgen05_ab_smem_bytes_per_cta(
                 bm=plan.bm,
-                bn=plan.tcgen05_mma_bn,
+                bn=plan.tcgen05_mma_bn * plan.tcgen05_n_subtile_count,
                 bk=plan.bk,
                 dtype_bytes=plan.input_dtype.itemsize,
                 ab_stages=1,
@@ -23414,7 +23752,7 @@ def _emit_mma_pipeline(
                 and plan.tcgen05_use_tma_pipeline
                 and tcgen05_effective_scheduler_warps == 0
                 and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
-                and plan.tcgen05_m_subtile_count == 1
+                and plan.tcgen05_subtile_count == 1
                 and not plan.tcgen05_cp_async_a
                 and plan.row_union_plan is None
                 and plan.tcgen05_grouped_plan is None
@@ -23556,10 +23894,12 @@ def _emit_mma_pipeline(
             )
             if tcgen05_persistent_split_k_value > 1
             else None,
+            cluster_split_k_one_cta=plan.tcgen05_cluster_split_k_one_cta,
             fallback_cluster=plan.tcgen05_fallback_cluster,
             l2_swizzle_size=tcgen05_plan_l2_swizzle_size,
             tma_store_full_tiles_only=tcgen05_tma_store_full_tiles_only,
             m_subtile_count=plan.tcgen05_m_subtile_count,
+            n_subtile_count=plan.tcgen05_n_subtile_count,
             swap_ab=bool(plan.analysis is not None and plan.analysis.swapped),
             aux_tensor_descriptors=aux_tensor_descriptors_value,
             flat_role_launch_warp_count=8
@@ -23908,8 +24248,8 @@ def _emit_mma_pipeline(
                     tcgen05_use_2cta_instrs=plan.tcgen05_is_two_cta,
                 )
             )
-            if plan.tcgen05_m_subtile_count > 1:
-                # Second tiled MMA object for the M-paired subtile so each
+            if plan.tcgen05_subtile_count > 1:
+                # Second tiled MMA object for the paired subtile so each
                 # subtile's ACCUMULATE flag is tracked independently.
                 prefix.append(
                     statement_from_string(
@@ -24176,15 +24516,33 @@ def _emit_mma_pipeline(
                         if plan.tcgen05_split_k_exchange_dtype is None
                         else env.backend.dtype_str(plan.tcgen05_split_k_exchange_dtype)
                     )
-                    + f", {(plan.tcgen05_mma_bm // 2) * plan.tcgen05_mma_bn // 2}, alignment=128)"
+                    + ", "
+                    + str(
+                        tcgen05_cluster_split_k_recv_elements(
+                            bm=plan.tcgen05_mma_bm,
+                            bn=plan.tcgen05_mma_bn,
+                            splits=plan.tcgen05_cluster_split_k,
+                            one_cta=plan.tcgen05_cluster_split_k_one_cta,
+                        )
+                    )
+                    + ", alignment=128)"
                 )
             )
-            tcgen05_deferred_barrier_inits.append(
+            tcgen05_recv_bar_init = (
                 f"if {warp_idx} == cutlass.Int32(0):\n"
                 "    with cute.arch.elect_one():\n"
                 f"        cute.arch.mbarrier_init({tcgen05_split_k_recv_bar}, 1)"
             )
-            tcgen05_deferred_init_warps.add(0)
+            if plan.tcgen05_cluster_split_k_one_cta:
+                # The one-CTA cluster's pipelines are CTA-local (the merged
+                # init's fence publishes this init too); the cluster arrive
+                # after that fence and the epilogue's cluster wait ahead of
+                # the first peer store publish it to the peers
+                # (``render_split_k_cluster_exchange``).
+                prefix.append(statement_from_string(tcgen05_recv_bar_init))
+            else:
+                tcgen05_deferred_barrier_inits.append(tcgen05_recv_bar_init)
+                tcgen05_deferred_init_warps.add(0)
         prefix.append(
             statement_from_string(
                 f"{plan.tcgen05_plan.acc_pipeline_barriers} = cute.arch.alloc_smem("
@@ -24242,7 +24600,7 @@ def _emit_mma_pipeline(
                 f"cutlass.pipeline.PipelineUserType.Producer, {plan.tcgen05_acc_stage_count_value})"
             )
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             prefix.append(
                 statement_from_string(
                     f"{plan.tcgen05_plan.acc_producer_state2} = cutlass.pipeline.make_pipeline_state("
@@ -24826,6 +25184,13 @@ def _emit_mma_pipeline(
     tma_sA2 = df.new_var("tcgen05_msub_tma_sA")
     tcgen05_frag_a2 = df.new_var("tcgen05_msub_tCrA")
     tcgen05_frag_b2 = df.new_var("tcgen05_msub_tCrB")
+    tcgen05_nsub_frag_b2 = df.new_var("tcgen05_nsub_tCrB")
+    smem_b2_ptr = df.new_var("tcgen05_nsub_smem_b")
+    smem_b2 = df.new_var("tcgen05_nsub_sB")
+    gmem_b2_tma = df.new_var("tcgen05_nsub_gB_tma")
+    gmem_b2_tma_part = df.new_var("tcgen05_nsub_gB_tma_part")
+    tma_gB2 = df.new_var("tcgen05_nsub_tma_gB")
+    tma_sB2 = df.new_var("tcgen05_nsub_tma_sB")
     smem_b_ptr = df.new_var("smem_b")
     smem_a = df.new_var("sA")
     smem_b = df.new_var("sB")
@@ -25017,7 +25382,7 @@ def _emit_mma_pipeline(
         and not plan.tcgen05_nm_orientation
         and (plan.tcgen05_static_full_tiles or plan.tcgen05_flat_edge_tma)
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
-        and plan.tcgen05_m_subtile_count == 1
+        and plan.tcgen05_subtile_count == 1
         and tcgen05_epi_warp_groups_value == 1
         and tcgen05_epi_warps_per_group_value > 0
         and tcgen05_split_k_tiles_total >= tcgen05_split_k_value
@@ -25058,7 +25423,7 @@ def _emit_mma_pipeline(
         and not plan.tcgen05_nm_orientation
         and plan.tcgen05_static_full_tiles
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
-        and plan.tcgen05_m_subtile_count == 1
+        and plan.tcgen05_subtile_count == 1
         and not plan.tcgen05_cp_async_a
         and not plan.knobs.ab_startup_prefill
         and not plan.knobs.materialized_pdl
@@ -25098,7 +25463,7 @@ def _emit_mma_pipeline(
     if tcgen05_cluster_split_k and not (
         plan.mma_impl == "tcgen05"
         and plan.tcgen05_use_tma_pipeline
-        and plan.tcgen05_is_two_cta
+        and (plan.tcgen05_is_two_cta or plan.tcgen05_cluster_split_k_one_cta)
         and plan.tcgen05_use_role_local_persistent_body
         and plan.tcgen05_use_role_local_tma_producer
         and plan.tcgen05_use_role_local_epi
@@ -25115,22 +25480,40 @@ def _emit_mma_pipeline(
         and not plan.tcgen05_nm_orientation
         and plan.tcgen05_static_full_tiles
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
-        and plan.tcgen05_m_subtile_count == 1
+        and plan.tcgen05_subtile_count == 1
         and not plan.tcgen05_cp_async_a
         and not plan.knobs.ab_startup_prefill
         and not plan.knobs.materialized_pdl
         and tcgen05_epi_warp_groups_value == 1
-        and plan.tcgen05_use_tma_store_epilogue
-        and plan.k_total_size % (2 * plan.bk) == 0
+        and tcgen05_epi_warps_per_group_value == 4
+        and (
+            (
+                plan.tcgen05_use_tma_store_epilogue
+                and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
+            )
+            or (
+                plan.tcgen05_cluster_split_k_thread_owned
+                and plan.knobs.c_store_mode
+                in (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)
+            )
+        )
+        and plan.k_total_size % (plan.tcgen05_cluster_split_k * plan.bk) == 0
     ):
+        splits = plan.tcgen05_cluster_split_k
         raise exc.InvalidConfig(
-            f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 cluster "
-            "requires the role-local persistent CtaGroup.TWO pipeline over a "
-            "plain rank-2 GEMM of whole tiles whose K is a multiple of "
-            "2 * block_k, on the static scheduler (no scheduler warp, CLC or "
-            "tcgen05_l2_swizzle_size) with one epilogue warp group and the "
-            "TMA-store epilogue (tcgen05_c_store_mode='normal', an output a "
-            "TensorMap addresses)"
+            (
+                f"{TCGEN05_SPLIT_K_CONFIG_KEY}={splits} on a one-CTA "
+                f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster requires the "
+                "role-local persistent one-CTA pipeline"
+                if plan.tcgen05_cluster_split_k_one_cta
+                else f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 "
+                "cluster requires the role-local persistent CtaGroup.TWO pipeline"
+            )
+            + " over a plain rank-2 GEMM of whole tiles whose K is a multiple "
+            f"of {splits} * block_k, on the static scheduler (no scheduler "
+            "warp, CLC or tcgen05_l2_swizzle_size) with one 4-warp epilogue "
+            "group and either the TMA-store epilogue or (on one-CTA narrow "
+            "tiles) the thread-owned direct store"
         )
     tcgen05_k_slice = (
         tcgen05_split_k or tcgen05_cluster_split_k or tcgen05_persistent_split_k
@@ -25539,14 +25922,21 @@ def _emit_mma_pipeline(
         and tcgen05_matmul_plan.c_input_warp_count == 0
         and tcgen05_matmul_plan.cluster_n == 1
         and tcgen05_matmul_plan.m_subtile_count == 1
+        and tcgen05_matmul_plan.n_subtile_count in (1, 2)
         and not tcgen05_matmul_plan.is_clc_persistent
         and tcgen05_epi_warp_groups_value == 1
         and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
         and df.config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) == 1
-        # the A ring holds the CTA's C tile (128 x bn against 128 x bk per
-        # stage; 64 rows of each on the 128-row pair); a shorter ring would
-        # spill the staged tile past it
-        and plan.tcgen05_ab_stage_count_value * plan.bk >= plan.tcgen05_mma_bn
+        # the A ring holds subtile 0's C tile (128 x mma_bn against 128 x bk per
+        # stage; 64 rows of each on the 128-row pair), and for N-paired tiles
+        # the drained B ring holds subtile 1's C tile (128 x mma_bn against
+        # (mma_bn // 2) x bk per stage -> ab_stages * bk >= 256)
+        and plan.tcgen05_ab_stage_count_value * plan.bk
+        >= (
+            max(plan.tcgen05_mma_bn, 256)
+            if tcgen05_matmul_plan.n_subtile_count > 1
+            else plan.tcgen05_mma_bn
+        )
     )
     tcgen05_last_tile_next_work = (
         df.new_var("tcgen05_epi_next_work") if tcgen05_last_tile_staging else ""
@@ -25956,10 +26346,15 @@ def _emit_mma_pipeline(
             fused_alias_plan = _fused_epilogue_alias_plan(cg, fused_plan)
             if fused_alias_plan is not None:
                 _add_alias_plan(cute_codegen_state(cg).wrapper_plans, fused_alias_plan)
+        smem_ab_align = (
+            1024
+            if tcgen05_last_tile_staging and plan.tcgen05_n_subtile_count > 1
+            else 128
+        )
         prefix.append(
             statement_from_string(
                 f"{smem_a_ptr} = cute.arch.alloc_smem("
-                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_a_layout}.outer), alignment=128)"
+                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_a_layout}.outer), alignment={smem_ab_align})"
             )
         )
         prefix.append(
@@ -25972,7 +26367,7 @@ def _emit_mma_pipeline(
         prefix.append(
             statement_from_string(
                 f"{smem_b_ptr} = cute.arch.alloc_smem("
-                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_b_layout}.outer), alignment=128)"
+                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_b_layout}.outer), alignment={smem_ab_align})"
             )
         )
         prefix.append(
@@ -26008,6 +26403,22 @@ def _emit_mma_pipeline(
                     f"{plan.tcgen05_plan.smem_a_layout}.outer)"
                 )
             )
+        if plan.tcgen05_n_subtile_count > 1:
+            # Second B staging buffer for the N-paired subtile; A is staged
+            # once per K stage and shared by both subtiles.
+            prefix.append(
+                statement_from_string(
+                    f"{smem_b2_ptr} = cute.arch.alloc_smem("
+                    f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_b_layout}.outer), alignment=128)"
+                )
+            )
+            prefix.append(
+                statement_from_string(
+                    f"{smem_b2} = cute.make_tensor("
+                    f"cute.recast_ptr({smem_b2_ptr}, {plan.tcgen05_plan.smem_b_layout}.inner, dtype={plan.input_dtype_str}), "
+                    f"{plan.tcgen05_plan.smem_b_layout}.outer)"
+                )
+            )
         prefix.append(
             statement_from_string(
                 f"{tcgen05_frag_a} = {plan.tiled_mma}.make_fragment_A({smem_a})"
@@ -26024,6 +26435,12 @@ def _emit_mma_pipeline(
                 f"{tcgen05_frag_b} = {plan.tiled_mma}.make_fragment_B({smem_b})"
             )
         )
+        if plan.tcgen05_n_subtile_count > 1:
+            prefix.append(
+                statement_from_string(
+                    f"{tcgen05_nsub_frag_b2} = {plan.tiled_mma2}.make_fragment_B({smem_b2})"
+                )
+            )
         if plan.tcgen05_m_subtile_count > 1 and plan.tcgen05_cp_async_a:
             # The paired subtile's UMMAs read B through a fragment of their own:
             # on one fragment, the barrier pass would order the two subtiles'
@@ -26347,7 +26764,11 @@ def _emit_mma_pipeline(
                     df, plan.m_offset_var, plan.tcgen05_mma_bm
                 )
                 a_tile_coord = f"({a_tile_index_expr}, None)"
-                b_index = floordiv_nonneg_expr(df, plan.n_offset_var, plan.bn)
+                # (N-paired tiles index B by subtile width: the paired
+                # subtile's B box is the next one, below)
+                b_index = floordiv_nonneg_expr(
+                    df, plan.n_offset_var, plan.bn // plan.tcgen05_n_subtile_count
+                )
                 if plan.rhs_rank3_tma_group_expr is not None:
                     b_tile_coord = f"({b_index}, None, {plan.rhs_rank3_tma_group_expr})"
                 else:
@@ -26494,6 +26915,7 @@ def _emit_mma_pipeline(
                 )
                 and not plan.tcgen05_grouped_static_persistent
                 and plan.tcgen05_m_subtile_count == 1
+                and plan.tcgen05_n_subtile_count in (1, 2)
                 and not plan.tcgen05_cp_async_a
                 and gmem_a_tma_tensor == tma_tensor_a
                 and gmem_b_tma_tensor == tma_tensor_b
@@ -26538,6 +26960,14 @@ def _emit_mma_pipeline(
                         f"{gmem_a_tma_part} = {tma_thr_mma}.partition_A({gmem_a_tma})",
                         tma_load=plan.tcgen05_use_role_local_tma_producer,
                     )
+            if plan.tcgen05_n_subtile_count > 1 and not tcgen05_hoist_tma_partitions:
+                assert b_tile_index_expr is not None
+                emitted.per_tile_stmt(
+                    f"{gmem_b2_tma} = cute.local_tile("
+                    f"{gmem_b_tma_tensor}, {gmem_b_tma_tiler}, "
+                    f"({b_tile_index_expr} + cutlass.Int32(1), None))",
+                    tma_load=plan.tcgen05_use_role_local_tma_producer,
+                )
             if plan.tcgen05_m_subtile_count > 1 and not plan.tcgen05_cp_async_a:
                 emitted.per_tile_stmt(
                     f"{gmem_a2_tma_part} = {tma_thr_mma}.partition_A({gmem_a2_tma})",
@@ -26546,6 +26976,11 @@ def _emit_mma_pipeline(
             if not tcgen05_hoist_tma_partitions:
                 emitted.per_tile_stmt(
                     f"{gmem_b_tma_part} = {tma_thr_mma}.partition_B({gmem_b_tma})",
+                    tma_load=plan.tcgen05_use_role_local_tma_producer,
+                )
+            if plan.tcgen05_n_subtile_count > 1 and not tcgen05_hoist_tma_partitions:
+                emitted.per_tile_stmt(
+                    f"{gmem_b2_tma_part} = {tma_thr_mma}.partition_B({gmem_b2_tma})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
             tcgen05_use_tma_b_mcast_mask = (
@@ -26589,6 +27024,41 @@ def _emit_mma_pipeline(
             else:
                 prefix.append(
                     statement_from_string(f"{tma_cta_layout} = cute.make_layout(1)")
+                )
+            if plan.tcgen05_cluster_split_k_one_cta:
+                # The one-CTA K-split cluster's CTA ``s`` (its rank in the
+                # ``(1, S, 1)`` cluster, fixed for the CTA: the grid runs one
+                # cluster per tile) runs K tiles ``[s * K / S, (s + 1) * K /
+                # S)``; every role reads them.  K = 32768 on 64-wide k-blocks
+                # in 8 splits:
+                #
+                #     tcgen05_split_k_idx = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+                #     tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(64)
+                #     tcgen05_split_k_begin = tcgen05_split_k_tile_begin * cutlass.Int32(64)
+                #     tcgen05_split_k_end = tcgen05_split_k_begin + cutlass.Int32(4096)
+                tcgen05_cluster_split_k_tiles = (
+                    tcgen05_split_k_tiles_total // plan.tcgen05_cluster_split_k
+                )
+                prefix.extend(
+                    statement_from_string(line)
+                    for line in (
+                        (
+                            f"{tcgen05_split_k_idx} = cute.arch.make_warp_uniform("
+                            "cute.arch.block_idx_in_cluster())"
+                        ),
+                        (
+                            f"{tcgen05_split_k_tile_begin} = {tcgen05_split_k_idx} * "
+                            f"cutlass.Int32({tcgen05_cluster_split_k_tiles})"
+                        ),
+                        (
+                            f"{tcgen05_split_k_begin} = {tcgen05_split_k_tile_begin} * "
+                            f"cutlass.Int32({plan.bk})"
+                        ),
+                        (
+                            f"{tcgen05_split_k_end} = {tcgen05_split_k_begin} + "
+                            f"cutlass.Int32({tcgen05_cluster_split_k_tiles * plan.bk})"
+                        ),
+                    )
                 )
             if plan.tcgen05_cluster_m > 1 or plan.tcgen05_is_two_cta:
                 prefix.append(
@@ -26687,6 +27157,7 @@ def _emit_mma_pipeline(
                 tma_gB_tiles_part = df.new_var("tma_gB_tiles_part")
                 tma_gA_all = df.new_var("tma_gA_all")
                 tma_gB_all = df.new_var("tma_gB_all")
+                tma_gB2_all = df.new_var("tcgen05_nsub_tma_gB_all")
                 # members over their own A operands (``tcgen05_member_varies_a``)
                 # partition each member's A; the others each member's B
                 member_a_names = (
@@ -26727,6 +27198,18 @@ def _emit_mma_pipeline(
                                     f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
                                     f"cute.group_modes({tma_gB_tiles_part}, 0, cute.rank({tma_gB_tiles_part}) - 2))"
                                 ),
+                                *(
+                                    (
+                                        (
+                                            f"{tma_sB2}, {tma_gB2_all} = cute.nvgpu.cpasync.tma_partition("
+                                            f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                                            f"cute.group_modes({smem_b2}, 0, cute.rank({smem_b2}) - 1), "
+                                            f"cute.group_modes({tma_gB_tiles_part}, 0, cute.rank({tma_gB_tiles_part}) - 2))"
+                                        ),
+                                    )
+                                    if plan.tcgen05_n_subtile_count > 1
+                                    else ()
+                                ),
                             )
                             if member_b_names is None
                             else _tcgen05_member_partition_lines(
@@ -26760,6 +27243,11 @@ def _emit_mma_pipeline(
                         f"{tma_gB} = {tma_gB_all}[(None, {b_tile_index_expr}, None)]",
                         tma_load=True,
                     )
+                    if plan.tcgen05_n_subtile_count > 1:
+                        emitted.per_tile_stmt(
+                            f"{tma_gB2} = {tma_gB2_all}[(None, {b_tile_index_expr} + cutlass.Int32(1), None)]",
+                            tma_load=True,
+                        )
                 else:
                     for member_g, member_g_all in zip(
                         member_b_names.tma_g, member_b_names.tma_g_all, strict=True
@@ -26795,6 +27283,15 @@ def _emit_mma_pipeline(
                     f"cute.rank({gmem_b_tma_part}) - 1))",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
+            if plan.tcgen05_n_subtile_count > 1 and not tcgen05_hoist_tma_partitions:
+                emitted.per_tile_stmt(
+                    f"{tma_sB2}, {tma_gB2} = cute.nvgpu.cpasync.tma_partition("
+                    f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                    f"cute.group_modes({smem_b2}, 0, cute.rank({smem_b2}) - 1), "
+                    f"cute.group_modes({gmem_b2_tma_part}, 0, "
+                    f"cute.rank({gmem_b2_tma_part}) - 1))",
+                    tma_load=plan.tcgen05_use_role_local_tma_producer,
+                )
             prefix.append(
                 statement_from_string(
                     f"{tma_pipeline_mbars} = cute.arch.alloc_smem("
@@ -26823,7 +27320,7 @@ def _emit_mma_pipeline(
                 statement_from_string(
                     f"{tma_pipeline_tx_count} = "
                     f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(plan.tcgen05_m_subtile_count) if plan.tcgen05_m_subtile_count > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a else '0'} + "
-                    f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' if plan.tcgen05_use_tma_b else '0'})"
+                    f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b else '0'})"
                     + (
                         f" * cute.size({plan.tiled_mma}.thr_id.shape)"
                         if plan.tcgen05_is_two_cta
@@ -26838,7 +27335,9 @@ def _emit_mma_pipeline(
             # pair 0's MMA would also arrive on pair 1's empty barriers and
             # release stages pair 1 has not consumed.
             tcgen05_ab_mcast_mode_arg = (
-                ", mcast_mode_mn=(0, 1)" if plan.tcgen05_cluster_split_k > 1 else ""
+                ", mcast_mode_mn=(0, 1)"
+                if plan.tcgen05_cluster_split_k > 1 and plan.tcgen05_is_two_cta
+                else ""
             )
             if tcgen05_split_barrier_init:
                 prefix.append(
@@ -26982,6 +27481,8 @@ def _emit_mma_pipeline(
                         ),
                         tma_gA2=tma_gA2 if plan.tcgen05_m_subtile_count > 1 else "",
                         tma_sA2=tma_sA2 if plan.tcgen05_m_subtile_count > 1 else "",
+                        tma_gB2=tma_gB2 if plan.tcgen05_n_subtile_count > 1 else "",
+                        tma_sB2=tma_sB2 if plan.tcgen05_n_subtile_count > 1 else "",
                         cp_async_a=plan.tcgen05_cp_async_a,
                         member_b=_tcgen05_member_copies(
                             None if plan.tcgen05_member_varies_a else tcgen05_members
@@ -27811,6 +28312,8 @@ def _emit_mma_pipeline(
                 static_full_tiles=plan.tcgen05_static_full_tma_fast_path,
                 tma_gA2=tma_gA2 if plan.tcgen05_m_subtile_count > 1 else "",
                 tma_sA2=tma_sA2 if plan.tcgen05_m_subtile_count > 1 else "",
+                tma_gB2=tma_gB2 if plan.tcgen05_n_subtile_count > 1 else "",
+                tma_sB2=tma_sB2 if plan.tcgen05_n_subtile_count > 1 else "",
                 tma_desc_ptr_a=(
                     grouped_tensormap_a_desc_ptr
                     if plan.tcgen05_grouped_dynamic_ab_tensormaps
@@ -28053,12 +28556,24 @@ def _emit_mma_pipeline(
                                     if plan.tcgen05_runtime_n_specialization
                                     else None
                                 ),
+                                paired_subtile=(
+                                    (
+                                        plan.tiled_mma2,
+                                        plan.acc_frag2,
+                                        tcgen05_frag_a,
+                                        tcgen05_nsub_frag_b2,
+                                    )
+                                    if plan.tcgen05_n_subtile_count > 1
+                                    else None
+                                ),
                             ),
                         ]
                     )
                     if plan.tcgen05_m_subtile_count > 1:
-                        # Paired subtile: same B stage, second A buffer,
-                        # second accumulator/tiled-mma.
+                        # Paired M subtile: same B stage, second A buffer,
+                        # second accumulator/tiled-mma. (N-paired subtiles
+                        # interleave inside the single K-block loop above to
+                        # alternate TMEM accumulators and reuse sA[k].)
                         exec_loop_body.append(
                             _build_tcgen05_mma_issue_stmt(
                                 exec_active=plan.tcgen05_plan.exec_active,
@@ -28263,6 +28778,7 @@ def _emit_mma_pipeline(
                         else None
                     ),
                 )
+                assert plan.tcgen05_n_subtile_count == 1
                 if plan.tcgen05_m_subtile_count > 1:
                     # Only the cp.async kernel pairs subtiles in the shared K
                     # loop (the CtaGroup.TWO pair's MMA warp runs role-local),
@@ -28379,7 +28895,7 @@ def _emit_mma_pipeline(
                         )
                     )
                 )
-            if plan.tcgen05_m_subtile_count > 1:
+            if plan.tcgen05_subtile_count > 1:
                 suffix_stmt2 = statement_from_string(
                     _tcgen05_emit_optional_gate(
                         f"{plan.tcgen05_plan.acc_pipeline}.producer_commit("
@@ -28393,10 +28909,10 @@ def _emit_mma_pipeline(
                 if plan.tcgen05_use_role_local_mma_exec:
                     emitted.mma_exec_role.append(suffix_stmt2)
             advance_states = [plan.tcgen05_plan.acc_producer_state]
-            if plan.tcgen05_m_subtile_count > 1:
+            if plan.tcgen05_subtile_count > 1:
                 advance_states.append(plan.tcgen05_plan.acc_producer_state2)
             for advance_state in advance_states:
-                for _ in range(plan.tcgen05_m_subtile_count):
+                for _ in range(plan.tcgen05_subtile_count):
                     advance_stmt = statement_from_string(
                         emit_pipeline_advance(advance_state)
                     )
@@ -28802,6 +29318,11 @@ def _emit_mma_pipeline(
                 tail_tma_store_tensor=tail_tma_store_tensor,
                 role_local_tile_counter=tma_store_role_tile_counter,
                 last_tile_smem=smem_a_ptr if tcgen05_last_tile_staging else "",
+                last_tile_smem_sub1=(
+                    smem_b_ptr
+                    if tcgen05_last_tile_staging and plan.tcgen05_n_subtile_count > 1
+                    else ""
+                ),
                 last_tile_next_work=tcgen05_last_tile_next_work,
                 split_k_cluster_idx=(
                     tcgen05_split_k_idx if tcgen05_cluster_split_k else ""
@@ -28809,6 +29330,8 @@ def _emit_mma_pipeline(
                 split_k_cluster_recv=tcgen05_split_k_recv,
                 split_k_cluster_recv_bar=tcgen05_split_k_recv_bar,
                 split_k_cluster_exchange_dtype=plan.tcgen05_split_k_exchange_dtype,
+                split_k_cluster_splits=plan.tcgen05_cluster_split_k,
+                split_k_cluster_one_cta=plan.tcgen05_cluster_split_k_one_cta,
                 use_role_local_epi=plan.tcgen05_use_role_local_epi,
                 use_tma_store_epilogue=plan.tcgen05_use_tma_store_epilogue,
                 tma_store_full_tiles_only=tcgen05_tma_store_full_tiles_only,
@@ -29040,14 +29563,23 @@ def _mma_impl_matches_problem_shape(
         or bn % n_multiple != 0
     ):
         return False
-    if bn > 256 and (
-        mma_impl != "tcgen05"
-        or not tcgen05_large_bn_proof
-        or not _tcgen05_large_bn_proof_shape(
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            tcgen05_cluster_m=tcgen05_cluster_m,
+    # (block_n=512 or N_PAIRED_ALIGNED_N_CHOICES on a pair: the work tile of
+    # two N-paired UMMA subtiles, ``tcgen05_n_subtile_count``)
+    n_paired = mma_impl == "tcgen05" and _tcgen05_n_paired_block(
+        input_dtype, bm=bm, bn=bn, tcgen05_cluster_m=tcgen05_cluster_m
+    )
+    if (
+        bn > 256
+        and not n_paired
+        and (
+            mma_impl != "tcgen05"
+            or not tcgen05_large_bn_proof
+            or not _tcgen05_large_bn_proof_shape(
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                tcgen05_cluster_m=tcgen05_cluster_m,
+            )
         )
     ):
         return False
@@ -29063,9 +29595,10 @@ def _mma_impl_matches_problem_shape(
         # but the tile's K can be any positive multiple of that (the inner
         # cute.gemm loop just runs more instructions per K iteration). Larger
         # tile_k roughly halves the per-K-iter overhead per doubling.
-        # Production remains capped at block_n=256 to keep AB SMEM staging
-        # budget sane; the explicit G4 proof key admits only the smallest
-        # 512-N candidate.
+        # Production single-subtile UMMAs stay at block_n <= 256 to keep AB
+        # SMEM staging budget sane; N-paired CTA pairs admit block_n=512 and
+        # N_PAIRED_ALIGNED_N_CHOICES (two subtiles sharing A), and the explicit
+        # G4 proof key admits the smallest one-CTA 512-N candidate.
         mma_k = 32 if is_fp8 else (8 if is_tf32 else 16)
         if bk < mma_k or bk > 256 or bk % mma_k != 0:
             return False
@@ -29082,6 +29615,22 @@ def _mma_impl_matches_problem_shape(
             and input_dtype in (torch.float16, torch.bfloat16)
         )
     return False
+
+
+def _tcgen05_n_paired_block(
+    input_dtype: torch.dtype, *, bm: int, bn: int, tcgen05_cluster_m: int
+) -> bool:
+    """N-paired tile on a 256-row CTA pair: ``block_n=512`` or an aligned-N
+    N-paired width (``N_PAIRED_ALIGNED_N_CHOICES``, e.g. 352 = 2 x 176) lowers
+    as two CtaGroup.TWO UMMA subtiles per work tile sharing each A stage
+    (``tcgen05_n_subtile_count``); the codegen envelope gate rejects ineligible
+    families loudly."""
+    return (
+        bm == TCGEN05_TWO_CTA_BLOCK_M
+        and tcgen05_cluster_m == 2
+        and input_dtype in (torch.float16, torch.bfloat16)
+        and (bn == 2 * TCGEN05_TWO_CTA_BLOCK_N or bn in N_PAIRED_ALIGNED_N_CHOICES)
+    )
 
 
 def _is_zero_acc_expr(acc_expr: ast.AST) -> bool:
@@ -29260,6 +29809,15 @@ def _choose_mma_impl(
             #     tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 224), ...)
             #     tcgen05_msub_tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 224), ...)
             bm = 2 * bm
+        elif (
+            aligned_n is not None
+            and aligned_n.physical_tile[1] in N_PAIRED_ALIGNED_N_CHOICES
+            and (bm, 2 * bn, bk) == aligned_n.physical_tile
+        ):
+            # The N-paired tile's MMA runs its ``width // 2`` subtile (``bn``
+            # here, ``tcgen05_mma_bn`` in ``plan_tcgen05_pipeline``), while the
+            # plan's physical tile holds both subtiles (e.g. (256, 352, 64)).
+            bn = 2 * bn
     tcgen05_cluster_m = 1
     if config is not None:
         tcgen05_cluster_m = cluster_m_knob(config)

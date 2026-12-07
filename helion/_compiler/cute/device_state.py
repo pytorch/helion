@@ -344,6 +344,9 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # role's scheduler lookahead binds (the tile is the last when that one is
     # not valid); "" on every other store.
     last_tile_smem: str = ""
+    # Second drained staging ring (``smem_b``) for N-paired last-tile staging
+    # (subtile 0 stages in ``smem_a``, subtile 1 in ``smem_b``); "" otherwise.
+    last_tile_smem_sub1: str = ""
     last_tile_next_work: str = ""
     # The K-split cluster's partial exchange (``tcgen05_cluster_split_k``):
     # the pair's split index, the receive buffer and its transaction mbarrier
@@ -354,6 +357,11 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     split_k_cluster_recv: str = ""
     split_k_cluster_recv_bar: str = ""
     split_k_cluster_exchange_dtype: torch.dtype | None = None
+    # The cluster's K splits (lanes) and whether they are the CTAs of a
+    # one-CTA tile's ``(1, S, 1)`` cluster (``tcgen05_split_k_cluster``)
+    # rather than the 4-CTA cluster's two pairs.
+    split_k_cluster_splits: int = 2
+    split_k_cluster_one_cta: bool = False
     use_role_local_epi: bool = False
     use_tma_store_epilogue: bool = False
     tma_store_full_tiles_only: bool = False
@@ -562,6 +570,10 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     persistent_split_k: int = 1
     persistent_split_k_names: tuple[str, ...] = ()
     persistent_split_k_geometry: tuple[int, int, int] | None = None
+    # ``tcgen05_split_k_cluster`` on a one-CTA tile: the ``cluster_split_k``
+    # splits run on a ``(1, S, 1)`` cluster of CTA-local pipelines, whose N
+    # extent the scheduler reads (``_tcgen05_cluster_n``).
+    cluster_split_k_one_cta: bool = False
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # as the fallback; both bodies walk this (2, 2, 1) schedule, and a
     # static grid launches a slot per four SMs instead of per co-resident
@@ -573,6 +585,10 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # (block_m // mma tile M). 2 stages B once per K stage and shares it
     # across both subtiles, with one TMEM accumulator stage per subtile.
     m_subtile_count: int = 1
+    # N-paired tiles: number of UMMA subtiles per work tile along N
+    # (block_n // mma tile N). 2 stages A once per K stage and shares it
+    # across both subtiles, with one TMEM accumulator stage per subtile.
+    n_subtile_count: int = 1
     # Swapped operand orientation (``tcgen05_swap_ab=True``): logical N is the
     # MMA's physical M axis and logical M is its physical N axis.
     swap_ab: bool = False

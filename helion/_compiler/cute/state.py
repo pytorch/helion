@@ -539,6 +539,10 @@ class CuteTcgen05State:
     # preferred body's (the A/B TMA atoms built without the multicast across
     # the cluster's N lanes): preferred name -> fallback name.
     fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Device tensor name -> Cutlass dtype string for direct-store kernels that
+    # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
+    # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
+    compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``

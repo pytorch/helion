@@ -237,6 +237,22 @@ FOUR_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
     ((10, 3), 152): 36,
 }
 
+# Co-resident cluster counts for larger clusters (8 and 16 one-CTA-per-SM CTAs)
+# by capability and SM count. Measured via ``cuOccupancyMaxActiveClusters`` on
+# the 148-SM B200 and 152-SM GB200/GB300 (``helion.runtime.cute.occupancy``):
+# seven full GPCs hold 2 eight-CTA clusters or 1 sixteen-CTA cluster each, and
+# the eighth floorswept GPC holds 1 eight-CTA cluster and 0 sixteen-CTA ones.
+EIGHT_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 0), 148): 15,
+    ((10, 0), 152): 15,
+    ((10, 3), 152): 15,
+}
+SIXTEEN_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 0), 148): 7,
+    ((10, 0), 152): 7,
+    ((10, 3), 152): 7,
+}
+
 
 def resident_four_cta_clusters(
     capability: tuple[int, int] | None, num_sm: int, reserved_sms: int = 0
@@ -254,6 +270,40 @@ def resident_four_cta_clusters(
     if capability is not None:
         modelled = FOUR_CTA_CLUSTERS.get((capability, total), modelled)
     return min(modelled, num_sm // 4)
+
+
+def resident_clusters(
+    capability: tuple[int, int] | None,
+    num_sm: int,
+    cluster_size: int,
+    reserved_sms: int = 0,
+) -> int:
+    """Co-resident ``cluster_size``-CTA clusters (one CTA per SM) on the device
+    of ``capability`` with ``num_sm`` SMs left after ``reserved_sms``.
+
+    Pairs (``cluster_size <= 2``) pack into TPCs without GPC loss
+    (``num_sm // cluster_size``). Larger clusters (4, 8, 16) live inside one
+    GPC and lose slots to floorsweeping: on a 152-SM Blackwell die, 16 clusters
+    of 8 CTAs (128 CTAs) exceed ``EIGHT_CTA_CLUSTERS`` (15) by one cluster and
+    spill that cluster into a second hardware wave (~1.8x slower).
+    """
+    assert cluster_size >= 1
+    if cluster_size <= 2:
+        return num_sm // cluster_size
+    if cluster_size == 4:
+        return resident_four_cta_clusters(capability, num_sm, reserved_sms)
+    total = num_sm + reserved_sms
+    if cluster_size == 8:
+        modelled = total * 15 // 148
+        if capability is not None:
+            modelled = EIGHT_CTA_CLUSTERS.get((capability, total), modelled)
+        return min(modelled, num_sm // 8)
+    if cluster_size == 16:
+        modelled = total * 7 // 148
+        if capability is not None:
+            modelled = SIXTEEN_CTA_CLUSTERS.get((capability, total), modelled)
+        return min(modelled, num_sm // 16)
+    return num_sm // cluster_size
 
 
 # The CPU test models.  ``B200`` is what ``test/_cute_binding.py`` /

@@ -26,6 +26,7 @@ from ..cute_warp_mma_gemm import warp_mma_k_step
 from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import carrier_n
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..one_cta_pipeline import one_cta_pipeline_supported
@@ -53,6 +54,7 @@ from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
 from ..strategies import Tcgen05LayoutStrategy
 from ..strategies import Tcgen05PersistenceModel
 from ..strategies import Tcgen05Strategy
+from ..target_facts import resident_clusters
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_L2_GROUPINGS
@@ -83,6 +85,7 @@ from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
@@ -127,6 +130,8 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
+from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
+from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_thread_owned
 from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
@@ -4184,6 +4189,137 @@ def odd_row_tall_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """One-CTA K-split cluster seeds (``tcgen05_split_k_cluster``) for a
+    plain 16-bit GEMM of few output tiles and a long K loop: the S CTAs of a
+    ``(1, S, 1)`` cluster each run K / S of one tile and reduce-scatter their
+    fp32 partials through DSMEM, so a GEMM whose tiles leave most SMs idle
+    fills them without a second launch or an L2 round trip.
+
+    Per one-CTA tile of whole tiles (64 or 128 rows; 64 or 128 columns, plus
+    the widest narrow width in (32, 16, 8) dividing N when 64 does not;
+    64-deep K) whose T tiles fit in one resident wave at the widest split S in
+    (16, 8, 4, 2) admitted by either the subtile-owned TMA store
+    (``tcgen05_one_cta_cluster_split_k_subtile``) or the thread-owned direct
+    store (``tcgen05_one_cta_cluster_split_k_thread_owned``), with K slices of
+    at least ``TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES`` K
+    tiles and ``T <= resident_clusters(..., S)`` so GPC floorsweeping never
+    spills a cluster into a second wave.
+    """
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    pid = facts._preferred_persistent_pid_type(state)
+    pipeline_facts = state.pipeline_smem_facts
+    if (
+        not state.search_enabled
+        or state.device_sm_count <= 0
+        or extents is None
+        or fragments is None
+        or pid is None
+        or pipeline_facts is None
+        or any(not isinstance(value, int) or value <= 0 for value in extents)
+        or pipeline_facts.input_dtype_bytes != 2
+        or (pipeline_facts.output_column_major and not state.swap_ab)
+        or pipeline_facts.has_auxiliary_loads
+        or state.aux_kernel_detected
+        or not state.split_k_plain_body
+        or state.matmul_has_leading_passthrough
+        or state.matmul_leading_work_multiplier != 1
+        or state.persistent_reserved_sms > 0
+        or not state.matmul_inputs_tma_provable
+        or state.split_k_reduction == "none"
+        or state.matmul_radix_store
+        or not surface.split_k_search_choices(state)
+    ):
+        return []
+    m, n, k = cast("tuple[int, int, int]", extents)
+    bk = 64
+    capability = state.config_spec.target_device_capability
+    candidate_bns: list[int] = [64, 128]
+    if n % 64 != 0:
+        narrow_bn = next((width for width in (32, 16, 8) if n % width == 0), None)
+        if narrow_bn is not None:
+            candidate_bns.insert(0, narrow_bn)
+    seeds: list[Config] = []
+    for bm in (64, 128):
+        for bn in candidate_bns:
+            if not _tile_in_fragments(fragments, (bm, bn, bk)) or m % bm or n % bn:
+                continue
+            tiles = (m // bm) * (n // bn)
+            if 2 * tiles > state.device_sm_count:
+                continue
+            splits = next(
+                (
+                    split
+                    for split in (16, 8, 4, 2)
+                    if (
+                        (
+                            state.matmul_operands_tma_provable
+                            and tcgen05_one_cta_cluster_split_k_subtile(
+                                bm=bm, bn=bn, splits=split
+                            )
+                            is not None
+                        )
+                        or tcgen05_one_cta_cluster_split_k_thread_owned(
+                            bm=bm, bn=bn, splits=split
+                        )
+                    )
+                    and k % (split * bk) == 0
+                    and k // (split * bk)
+                    >= TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES
+                    and tiles
+                    <= resident_clusters(capability, state.device_sm_count, split)
+                ),
+                None,
+            )
+            if splits is None:
+                continue
+            thread_owned = tcgen05_one_cta_cluster_split_k_thread_owned(
+                bm=bm, bn=bn, splits=splits
+            )
+            subtile = (
+                None
+                if thread_owned
+                else tcgen05_one_cta_cluster_split_k_subtile(
+                    bm=bm, bn=bn, splits=splits
+                )
+            )
+            blocks = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+            assert blocks is not None
+            config = Config(
+                block_sizes=blocks,
+                pid_type=pid,
+                tcgen05_cluster_m=1,
+                tcgen05_cluster_n=1,
+                tcgen05_split_k=splits,
+                tcgen05_split_k_cluster=True,
+                tcgen05_ab_stages=2,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=2,
+            )
+            stages = min(
+                smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1),
+                k // (splits * bk),
+            )
+            while stages >= 2 and not smem._config_arena_fits(
+                state,
+                config.config,
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                cluster_m=1,
+                ab_stages=stages,
+                c_stages=0 if thread_owned else 2,
+                epi_subtile_n=None if subtile is None else subtile[1],
+            ):
+                stages -= 1
+            if stages < 2:
+                continue
+            config.config["tcgen05_ab_stages"] = stages
+            seeds.append(config)
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
@@ -4192,6 +4328,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     seeds.extend(_narrow_n_stream_pair128_seed_configs(state))
     seeds.extend(odd_row_tall_seed_configs(state))
     seeds.extend(_small_grid_seed_configs(state))
+    seeds.extend(_one_cta_cluster_split_k_seed_configs(state))
     seeds.extend(_split_k_seed_configs(state))
     seeds.extend(_persistent_split_k_seed_configs(state))
     seeds.extend(_warp_mma_seed_configs(state))
@@ -4588,6 +4725,162 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
                     )
                     if not any(existing.config == seed.config for existing in found):
                         found.append(seed)
+    return found
+
+
+# Eight or more idle SMs (four SM pairs) on the final wave trigger PDL L2 warm-up.
+TCGEN05_PDL_WARMUP_MIN_IDLE_SM_PAIRS = 4
+
+
+def swapped_dense_aligned_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Aligned-N CTA-pair seeds running the transposed orientation
+    (``tcgen05_swap_ab=True``) for a plain 16-bit GEMM (N-major or K-major B)
+    whose transposed wave model
+    beats the as-written one: swapping keeps 128B swizzle atoms on both
+    operands and unlocks finer N'-tiling (such as 256x224 and 256x240 on
+    4096x2048x4096) while keeping every as-written seed intact.
+
+    Also emits an ``l2_groupings=[4]`` twin when swapped N spans at least
+    eight tiles (PID axis 0 walks MMA N on a swapped GEMM; 8008x2560x4096
+    cold drops from 130.6 to 99.7 us on GB200), a same-wave runner-up width
+    leaving at least four SM pairs idle for PDL warm-up when the top width
+    leaves zero idle pairs, and the top swapped M-paired (``block_m'=512``)
+    aligned-N seed when ``_swapped_dense_aligned_n_m_paired`` holds."""
+    dense = state.swapped_dense_gemm_facts
+    if dense is None:
+        return []
+    found: list[Config] = []
+    seen: set[tuple[object, ...]] = set()
+
+    def _add(cfg: dict[str, Any]) -> None:
+        key = (
+            tuple(cfg["block_sizes"]),
+            cfg.get(TILE_N_KEY, 0),
+            cfg.get("tcgen05_ab_stages"),
+            cfg.get("tcgen05_cluster_m", 1),
+            tuple(cfg.get("l2_groupings") or ()),
+            cfg.get("cute_pdl_release"),
+        )
+        if key not in seen:
+            seen.add(key)
+            found.append(Config.from_dict(cfg))
+
+    block_ms = facts._swapped_dense_aligned_n_block_ms(state)
+    if not block_ms:
+        return []
+    block_m = block_ms[0]
+    ranking = facts._swapped_dense_aligned_n_ranked_widths(state, block_m)
+    sm_pairs = facts._sm_pairs(state)
+    widths: list[int] = [ranking[0][1]] if ranking else []
+    if len(ranking) > 1 and sm_pairs > 0:
+        # When the top-ranked width fills every SM pair on its final wave
+        # (leaving 0 idle SMs for dependent-launch L2 warm-up), also seed the
+        # next width if it runs in the same number of waves and leaves at least
+        # 4 SM pairs (8 SMs) idle: on 4096x2048x4096 swapped to 2048x4096 on
+        # GB300 (76 SM pairs), 256x224 fills all 152 tiles across 76 pairs (2.00
+        # waves, 38.30 b / 44.89 s us) while 256x240 runs 144 tiles (1.89 waves,
+        # 16 idle SMs, 39.20 b / 44.37 s us vs cuBLASLt 40.17 b / QuACK 44.60 s).
+        m_tiles = -(-dense.shape[0] // block_m)
+        t0 = m_tiles * -(-dense.shape[1] // ranking[0][1])
+        w0 = -(-t0 // sm_pairs)
+        idle0 = w0 * sm_pairs - t0
+        if idle0 == 0:
+            for _c1, w1 in ranking[1:]:
+                t1 = m_tiles * -(-dense.shape[1] // w1)
+                if (
+                    -(-t1 // sm_pairs) == w0
+                    and w0 * sm_pairs - t1 >= TCGEN05_PDL_WARMUP_MIN_IDLE_SM_PAIRS
+                ):
+                    widths.append(w1)
+                    break
+    for width in widths:
+        add_l2 = (
+            dense.shape[1] >= 8 * width
+            and dense.shape[0] > block_m
+            and "persistent_interleaved" in state.allowed_pid_types
+        )
+        for values, plan in facts._swapped_dense_aligned_n_proved_plans(
+            state, width, block_m=block_m
+        ):
+            depths = [plan.max_ab_stages]
+            if plan.odd_width_max_ab_stages is not None:
+                depths.append(plan.odd_width_max_ab_stages)
+            for depth in depths:
+                entry = values | {"tcgen05_ab_stages": depth}
+                _add(entry)
+                if add_l2:
+                    _add(
+                        entry
+                        | {
+                            "pid_type": "persistent_interleaved",
+                            "l2_groupings": [4],
+                        }
+                    )
+    m_pair = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if m_pair in block_ms:
+        mp_ranking = facts._swapped_dense_aligned_n_ranked_widths(state, m_pair)
+        if mp_ranking:
+            _mp_cost, mp_width = mp_ranking[0]
+            for values, plan in facts._swapped_dense_aligned_n_proved_plans(
+                state, mp_width, block_m=m_pair
+            ):
+                _add(values | {"tcgen05_ab_stages": plan.max_ab_stages})
+                cm4_values = values | {
+                    "tcgen05_cluster_m": 4,
+                    "tcgen05_cluster_n": 1,
+                    "l2_groupings": [1],
+                    "tcgen05_ab_stages": plan.max_ab_stages,
+                }
+                cm4_plan = facts._dense_aligned_n_plan(state, cm4_values)
+                if cm4_plan is not None:
+                    cm4_entry = cm4_values | {
+                        "tcgen05_ab_stages": cm4_plan.max_ab_stages
+                    }
+                    _add(cm4_entry)
+                    # On one-wave 4x1 grids with idle SMs (pairs < sm_pairs),
+                    # ``cute_pdl_release="auto"`` resolves to ``entry``, which
+                    # launches dependent CTAs onto the idle SMs at t=0 where
+                    # their L2 prefetches compete with the active wave's
+                    # K-loop and rotating HBM writeback. Also seed an
+                    # ``exit`` twin (releasing only at MMA exit) so the
+                    # autotuner picks the faster release under bank rotation
+                    # (GB300 1000x5120x2880+bias 512x144 4x1: 21.44 -> 21.28 us
+                    # sustained, 27.91 -> 27.64 mJ/call).
+                    if (
+                        surface._pdl_searched(state)
+                        and sm_pairs > 0
+                        and (dense.shape[0] // m_pair) * -(-dense.shape[1] // mp_width)
+                        < sm_pairs
+                    ):
+                        _add(
+                            cm4_entry
+                            | {
+                                "cute_pdl": True,
+                                "cute_pdl_release": "exit",
+                            }
+                        )
+    np_widths = facts._swapped_dense_aligned_n_n_paired_one_wave_widths(state)
+    if np_widths:
+        np_width = np_widths[0]
+        for values, plan in facts._swapped_dense_aligned_n_proved_plans(
+            state, np_width, block_m=TCGEN05_TWO_CTA_BLOCK_M
+        ):
+            np_entry = values | {"tcgen05_ab_stages": plan.max_ab_stages}
+            _add(np_entry)
+            if (
+                surface._pdl_searched(state)
+                and sm_pairs > 0
+                and (dense.shape[0] // TCGEN05_TWO_CTA_BLOCK_M)
+                * -(-dense.shape[1] // np_width)
+                < sm_pairs
+            ):
+                _add(
+                    np_entry
+                    | {
+                        "cute_pdl": True,
+                        "cute_pdl_release": "exit",
+                    }
+                )
     return found
 
 

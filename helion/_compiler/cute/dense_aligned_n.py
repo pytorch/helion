@@ -63,7 +63,23 @@ if TYPE_CHECKING:
 
 
 TILE_N_KEY = "tcgen05_tile_n"
+SWAP_AB_KEY = "tcgen05_swap_ab"
 ALIGNED_N_CHOICES = tuple(n for n in range(64, 257, 16) if n & (n - 1))
+# N-paired aligned-N CTA-pair tile widths: two identical ``width // 2``
+# CtaGroup.TWO UMMA subtiles sharing each A stage (e.g. 352 = 2 x 176 on
+# swapped 6144x1000x4096: 24x3 = 72 pairs = 1 wave, reading the 50 MB weight
+# matrix 3x instead of 4x). Carrier block_n is 512.
+N_PAIRED_ALIGNED_N_CHOICES: tuple[int, ...] = tuple(
+    2 * n for n in ALIGNED_N_CHOICES if n >= 144
+)
+ALL_PAIR_ALIGNED_N_CHOICES: tuple[int, ...] = (
+    *ALIGNED_N_CHOICES,
+    *N_PAIRED_ALIGNED_N_CHOICES,
+)
+ALL_ALIGNED_N_CHOICES: tuple[int, ...] = (
+    *ALIGNED_N_CHOICES,
+    *N_PAIRED_ALIGNED_N_CHOICES,
+)
 
 
 def carrier_n(physical_n: int) -> int:
@@ -87,6 +103,7 @@ def dense_aligned_n_block_ms(
     output_column_major: bool,
     plain_epilogue: bool,
     m_paired: bool = False,
+    swapped_colvec_bias: bool = False,
 ) -> tuple[int, ...]:
     """Every pair M of the family, the default (``dense_aligned_n_block_m``)
     first. A plain 16-bit pair over a row-major output whose N one pair tile
@@ -126,10 +143,11 @@ def dense_aligned_n_block_ms(
     if block_m is None:
         return ()
     block_ms = [block_m]
-    sixteen_bit_plain = dense_aligned_n_sixteen_bit(input_dtype) and plain_epilogue
+    sixteen_bit = dense_aligned_n_sixteen_bit(input_dtype)
+    sixteen_bit_plain = sixteen_bit and plain_epilogue
     if sixteen_bit_plain and (output_column_major or n <= TCGEN05_TWO_CTA_BLOCK_N):
         block_ms.append(TCGEN05_TWO_CTA_BLOCK_M // 2)
-    if sixteen_bit_plain and m_paired:
+    if sixteen_bit and m_paired and (plain_epilogue or swapped_colvec_bias):
         block_ms.append(2 * TCGEN05_TWO_CTA_BLOCK_M)
     return tuple(block_ms)
 
@@ -917,6 +935,7 @@ def dense_aligned_n_plan(
             output_column_major=facts.output_column_major,
             plain_epilogue=facts.plain_epilogue,
             m_paired=m_paired,
+            swapped_colvec_bias=facts.swapped_colvec_bias,
         )
     )
     if (
@@ -924,10 +943,12 @@ def dense_aligned_n_plan(
         or not block_ms
         or facts.capacity_bytes <= 0
         or type(width) is not int
-        or width not in ALIGNED_N_CHOICES
+        or width not in ALL_PAIR_ALIGNED_N_CHOICES
         or any(type(value) is not int for value in tile)
     ):
         return None
+    n_paired_tile = width in N_PAIRED_ALIGNED_N_CHOICES
+    mma_width = width // 2 if n_paired_tile else width
     bm, _bn, bk = tile
     if bm not in block_ms:
         return None
@@ -940,6 +961,27 @@ def dense_aligned_n_plan(
     store_mode = config.get("tcgen05_c_store_mode", "normal")
     sixteen_bit = dense_aligned_n_sixteen_bit(facts.input_dtype)
     if (
+        # N-paired aligned-N tiles (256 x 2*subtile_n, e.g. 256x352 = 2x176):
+        # plain 16-bit unbatched K-major-B CtaGroup.TWO pairs with whole M and
+        # K tiles, both acc stages repurposed as the two subtiles' accumulators,
+        # normal 2-stage C store, and every N-subtile starting inside N.
+        (
+            n_paired_tile
+            and not (
+                sixteen_bit
+                and facts.plain_epilogue
+                and facts.rhs_k_major
+                and facts.batch is None
+                and block_m == TCGEN05_TWO_CTA_BLOCK_M
+                and bk == DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+                and acc_stages == 2
+                and c_stages == 2
+                and store_mode == "normal"
+                and m % block_m == 0
+                and k % bk == 0
+                and (n % width == 0 or n % width > mma_width)
+            )
+        )
         # Over a K-major B the 16-bit pair's physical width may stage an odd
         # count of 8-row swizzle atoms per CTA (144 -> 72 B rows: the TMA box
         # is the stage-0 ``select`` of the SMEM layout,
@@ -947,7 +989,7 @@ def dense_aligned_n_plan(
         # (a multiple of 32). The output may be row- or column-major: the D
         # ring stages the tile in the destination's order either way (the
         # direct store, which skips the ring, row-major only).
-        (sixteen_bit and not facts.rhs_k_major and width % 32)
+        or (sixteen_bit and not facts.rhs_k_major and mma_width % 32)
         or (sixteen_bit and facts.output_column_major and store_mode == "direct")
         or bk not in (64, 128)
         or tile not in (public, physical)
@@ -1017,6 +1059,7 @@ def dense_aligned_n_plan(
         # (``seeds._paired_pipeline_parameters``).
         if (
             config.get("tcgen05_cluster_n") == 2
+            and not n_paired_tile
             and not facts.output_column_major
             # (a batch keeps one N tile per cluster: its N-paired clusters
             # take whole N-tile pairs without an L2 grouping or swizzle,
@@ -1029,12 +1072,13 @@ def dense_aligned_n_plan(
             pinned.pop("tcgen05_cluster_n")
         # M pairing (B multicast across two CTA pairs: cluster_m=4, cluster_n=1)
         # takes unbatched whole-K grids with an even M-tile count on the plain
-        # ungrouped static schedule (vertical raster walks N fast inside the
-        # scheduler without splitting a 4x1 cluster across an L2 group).
+        # ungrouped static schedule (or swapped column-major 1-D bias, which
+        # hoists 4 scalars per subtile with zero bias SMEM).
         if (
             config.get("tcgen05_cluster_m") == 4
+            and not n_paired_tile
             and config.get("tcgen05_cluster_n", 1) == 1
-            and facts.plain_epilogue
+            and (facts.plain_epilogue or facts.swapped_colvec_bias)
             and block_m in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
             and facts.batch is None
             and m % block_m == 0
@@ -1052,6 +1096,7 @@ def dense_aligned_n_plan(
         clc_clusters = -(-m // block_m) * -(-n_tiles // clc_cluster_n)
         if (
             block_m == TCGEN05_TWO_CTA_BLOCK_M
+            and not n_paired_tile
             and "tcgen05_cluster_m" in pinned
             and facts.batch is None
             and not facts.output_column_major
@@ -1144,10 +1189,12 @@ def dense_aligned_n_plan(
         or configured_subtile_n <= 0
     ):
         configured_subtile_n = None
-    elif width % configured_subtile_n or block_m != TCGEN05_TWO_CTA_BLOCK_M:
-        # (the 128-row pair stores CuTe's with-source tile only: an explicit
-        # subtile on its 64-row C tile fails codegen with "requires the
-        # 256-row CtaGroup.TWO pair tile")
+    elif (
+        n_paired_tile
+        or width % configured_subtile_n
+        or block_m != TCGEN05_TWO_CTA_BLOCK_M
+    ):
+        # (the 128-row pair and N-paired tiles keep CuTe's with-source tile)
         return None
     # Mirrors ``cute_mma``'s ``tcgen05_plain_narrow_subtile`` decision (and
     # ``_paired_pipeline_store_subtile_n`` for power-of-two pairs): pricing a
@@ -1167,6 +1214,7 @@ def dense_aligned_n_plan(
     #     # (128, 32): a 128-row box, rows contiguous in the destination
     plain_sixteen_bit_store = (
         sixteen_bit
+        and not n_paired_tile
         and facts.output_dtype in (torch.float16, torch.bfloat16)
         and facts.plain_epilogue
         and not facts.output_column_major
@@ -1230,7 +1278,8 @@ def dense_aligned_n_plan(
         c_stages=c_stages,
         acc_stages=acc_stages,
         epi_warp_groups=epi_warp_groups,
-        plain_layout=sixteen_bit and facts.plain_epilogue,
+        plain_layout=sixteen_bit
+        and (facts.plain_epilogue or facts.swapped_colvec_bias),
         **(
             {"aux_load_mode": TCGEN05_AUX_LOAD_MODE_EPI_TMA, "aux_stages": aux_stages}
             if staged_aux
@@ -1340,8 +1389,9 @@ def dense_aligned_n_plan(
     col_major_hybrid_32_16 = False
     if (
         store_subtile_n is None
+        and not n_paired_tile
         and facts.output_column_major
-        and facts.plain_epilogue
+        and (facts.plain_epilogue or facts.swapped_colvec_bias)
         and sixteen_bit
         and facts.output_dtype in (torch.float16, torch.bfloat16)
         and store_mode == "normal"

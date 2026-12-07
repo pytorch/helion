@@ -19,6 +19,7 @@ import torch
 
 import helion
 from helion._compiler.cute.mma_support import CuteMmaSupport
+from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import tcgen05_cluster_split_k
@@ -144,6 +145,46 @@ def test_sampled_splits_stay_on_the_split_envelopes(shape, dtype) -> None:
                 or tcgen05_cluster_split_k(dict(normalized.config)) > 1
                 or _is_persistent_split(dict(normalized.config))
             )
+
+
+def test_a_cluster_split_without_room_for_one_stage_drops_the_cluster() -> None:
+    # A sampled fp8 128x256x256 tile split over a cluster of 8 CTAs: its
+    # 112 KB receive buffer beside one 96 KB AB stage and four C stages
+    # leaves no stage in the CTA's shared memory. The fix pass drops the
+    # cluster and keeps the ring that fits without the buffer; the
+    # search's draw used to fail on InvalidConfig there.
+    with _sm100_target():
+        spec = _bind(512, 512, 16384, dtype=torch.float8_e4m3fn).config_spec
+        sampled = dict(spec.default_config().config) | {
+            "block_sizes": [128, 256, 256],
+            "pid_type": "persistent_blocked",
+            "tcgen05_cta_group": "auto",
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 3,
+            "tcgen05_c_stages": 4,
+            "tcgen05_split_k": 8,
+            "tcgen05_split_k_cluster": True,
+        }
+        with pytest.raises(InvalidConfig, match="maximum AB stages: 0"):
+            spec.normalize(dict(sampled))
+        # The fix pass, whose result is a fixed point of the strict pass, and
+        # the search's repair of a draw, which judges the one-CTA
+        # pipeline's ring first. One 96 KB AB stage fits beside the four C
+        # stages.
+        config = dict(sampled)
+        spec.normalize(config, _fix_invalid=True)
+        strict = dict(config)
+        spec.normalize(strict)
+        assert strict == config
+        drawn = dict(sampled)
+        repair.fix_search_config(spec._cute_tcgen05_config, drawn)
+        spec.normalize(dict(drawn))
+        for repaired in (config, drawn):
+            assert tcgen05_cluster_split_k(repaired) == 1
+            assert repaired["tcgen05_ab_stages"] == 1
+            assert repaired["tcgen05_c_stages"] == 4
 
 
 def test_split_k_seeds_take_the_deepest_one_wave_split() -> None:

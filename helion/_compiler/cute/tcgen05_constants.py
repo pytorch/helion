@@ -15,6 +15,7 @@ from __future__ import annotations
 from enum import IntEnum
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+from typing import cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -1319,12 +1320,29 @@ TCGEN05_SPLIT_K_CONFIG_KEY = "tcgen05_split_k"
 # concatenated weight, which a small launch fills more SMs with.  Searched
 # where both forms are admissible (``CuteTcgen05Config.member_major_offered``).
 TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
+# ``tcgen05_split_k_cluster``: on a one-CTA tile (``tcgen05_cluster_m=1,
+# tcgen05_cluster_n=1``), run ``tcgen05_split_k`` = S's K splits of one
+# output tile on the S CTAs of a ``(1, S, 1)`` cluster, reduced through DSMEM
+# (``tcgen05_cluster_split_k``), instead of the flat grid's split.  The
+# cluster is gang-scheduled, so a CTA that waits for its peers' partials
+# never waits on a CTA that has not started.
+TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+# The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to
+# SM100's 16-CTA cluster (non-portable above 8, enabled by the CuTe launcher).
+TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES: tuple[int, ...] = (2, 4, 8, 16)
+# K tiles (64 deep) a one-CTA K-split cluster seed's slices hold at least
+# (``seeds._one_cta_cluster_split_k_seed_configs``): the reduce-scatter costs
+# about a microsecond, which shorter slices would not amortize.
+TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES = 8
 
 
 def tcgen05_cluster_split_k(config: Mapping[str, object]) -> int:
-    """The K splits of one output tile a config runs on its 4-CTA cluster: 2
-    for ``tcgen05_split_k=2`` on ``tcgen05_cluster_m=2, tcgen05_cluster_n=2``,
-    else 1 (a ``tcgen05_split_k`` above 1 is then the flat grid's split).
+    """The K splits of one output tile a config runs on one cluster: 2 for
+    ``tcgen05_split_k=2`` on ``tcgen05_cluster_m=2, tcgen05_cluster_n=2`` (the
+    4-CTA cluster's two pairs), S for ``tcgen05_split_k=S`` with
+    ``tcgen05_split_k_cluster`` on a one-CTA tile (the ``(1, S, 1)`` cluster's
+    S CTAs, ``tcgen05_cluster_split_k_one_cta``), else 1 (a
+    ``tcgen05_split_k`` above 1 is then the flat grid's split).
 
     A cluster's two CTA pairs sit on the scheduler's N axis.  With
     ``tcgen05_cluster_n=2`` alone they take N tiles ``2j`` and ``2j + 1`` and
@@ -1344,7 +1362,32 @@ def tcgen05_cluster_split_k(config: Mapping[str, object]) -> int:
         and config.get("tcgen05_cluster_n", 1) == 2
     ):
         return 2
+    if tcgen05_cluster_split_k_one_cta(config):
+        return cast("int", config[TCGEN05_SPLIT_K_CONFIG_KEY])
     return 1
+
+
+def tcgen05_cluster_split_k_one_cta(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` splits a one-CTA tile's K over a ``(1, S, 1)``
+    cluster (``tcgen05_split_k_cluster``): CTA ``s`` of the cluster (its
+    rank) runs K tiles ``[s * K / S, (s + 1) * K / S)`` of the cluster's
+    output tile, then the S CTAs reduce-scatter their fp32 partials through
+    DSMEM, each storing either ``1 / S`` of the TMA-store epilogue subtiles
+    (``tcgen05_one_cta_cluster_split_k_subtile``) or ``1 / S`` of the 128
+    epilogue threads' direct-store fragments
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``).  bf16 128x512x32768 on
+    128x128 tiles in 8 splits, 4 tiles on 32 CTAs::
+
+        CTA s of cluster j -> tile (0, j), K [4096 s, 4096 (s + 1)),
+                              stores subtile s of 8 (128 x 16 each)
+    """
+    return (
+        config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY) is True
+        and config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
+        in TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
+        and config.get("tcgen05_cluster_m", 1) == 1
+        and config.get("tcgen05_cluster_n", 1) == 1
+    )
 
 
 # K tiles (64 deep) from which the one-wave seeds include the K-split
@@ -1359,16 +1402,113 @@ TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN_K_TILES = 32
 
 
 def tcgen05_cluster_split_k_exchange_smem_bytes(
-    *, bm: int, bn: int, itemsize: int = 4
+    *, bm: int, bn: int, itemsize: int = 4, splits: int = 2, one_cta: bool = False
 ) -> int:
     """Per-CTA shared memory of a K-split cluster's partial exchange: the
-    receive buffer of half the CTA's ``bm // 2 x bn`` tile (the partner's
-    half of the epilogue subtiles) in ``itemsize``-byte elements, 128-byte
-    aligned, and its transaction mbarrier.  The 128x128 pair: 64 x 128 / 2
-    x 4 B = 16 KiB of fp32 partials, 8 KiB of 16-bit ones
-    (``tcgen05_split_k_exchange="output"``).
+    receive buffer of the peers' partials of this CTA's ``1 / splits`` of
+    the epilogue subtiles (``(splits - 1) / splits`` of the CTA's tile, its
+    ``bm // 2 x bn`` half of a pair's or a one-CTA tile's ``bm x bn``) in
+    ``itemsize``-byte elements, 128-byte aligned, and its transaction
+    mbarrier.  The 128x128 pair: 64 x 128 / 2 x 4 B = 16 KiB of fp32
+    partials, 8 KiB of 16-bit ones (``tcgen05_split_k_exchange="output"``);
+    the one-CTA 128x128 tile in 8 splits: 128 x 128 x 7 / 8 x 4 B = 56 KiB.
     """
-    return (bm // 2) * bn * itemsize // 2 + 128
+    return (
+        tcgen05_cluster_split_k_recv_elements(
+            bm=bm, bn=bn, splits=splits, one_cta=one_cta
+        )
+        * itemsize
+        + 128
+    )
+
+
+def tcgen05_one_cta_cluster_split_k_subtile(
+    *, bm: int, bn: int, splits: int
+) -> tuple[int, int] | None:
+    """The epilogue subtile of a one-CTA K-split cluster's ``bm x bn`` tile
+    in ``splits`` lanes (``tcgen05_cluster_split_k_one_cta``), or None: each
+    CTA stores ``1 / splits`` of the subtiles, so their count must be a
+    multiple of ``splits``.  The tile's rows (at most 128: half-row subtiles,
+    (64, n) of a 128-row tile, fail to launch on the one-CTA TMA-store
+    epilogue) by the wider of 32 and 16 columns whose count is: 128x64 in 2
+    splits on (128, 32), in 4 on (128, 16); 128x128 in 8 on (128, 16).
+    Codegen renders it, the normalizer admits on it, and the SMEM models
+    price its C ring.  Narrow tiles with fewer subtiles than ``splits``
+    (e.g. ``bn in (8, 16)`` or ``64x64`` in 8/16 splits) return None and take
+    the thread-owned direct-store exchange instead
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``)."""
+    rows = min(bm, 128)
+    for columns in (32, 16):
+        if (
+            bm % rows == 0
+            and bn % columns == 0
+            and (bm // rows) * (bn // columns) % splits == 0
+        ):
+            return rows, columns
+    return None
+
+
+# Largest one-CTA tile area (elements) whose thread-owned cluster split-K
+# exchange keeps each thread's own partial fragment in registers across all
+# subtiles without spilling (64 * 128 / 128 = 64 fp32 values per thread;
+# measured on GB200: 64x128 S=16 and 128x64 S=16 compile with 0 STL spills,
+# while 128x128 S=16 holds 128 own floats and spills 35-40 registers).
+# Wider tiles (128x128 at S<=8, 128x256 at S<=16) have enough 16-column
+# subtiles for the subtile-owned TMA-store exchange.
+TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_THREAD_OWNED_MAX_ELEMS = 64 * 128
+
+
+def tcgen05_one_cta_cluster_split_k_thread_owned(
+    *, bm: int, bn: int, splits: int, direct_store: bool = False
+) -> bool:
+    """Whether a one-CTA K-split cluster partitions ownership across its 128
+    epilogue threads (``128 // splits`` threads per CTA) and stores directly
+    with ``CopyR2GOp`` (``split_k_exchange.render_split_k_cluster_thread_exchange``)
+    instead of partitioning TMA-store subtiles.
+
+    Selected automatically when ``tcgen05_one_cta_cluster_split_k_subtile``
+    has no subtile partition (``bn in (8, 16)``, ``bn=32`` at ``S>=4``,
+    ``bn=64`` at ``S>=8``, ``64x128`` at ``S=16``), or when the config
+    explicitly requests ``tcgen05_c_store_mode='direct'`` on a tile within the
+    per-thread register budget (``bm * bn <= 64 * 128``). Skipping the TMA
+    store also frees the C staging ring from SMEM.
+    """
+    if not (
+        bm in (64, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        and bn >= 8
+        and bn % 8 == 0
+        and bm * bn <= TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_THREAD_OWNED_MAX_ELEMS
+        and splits in TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
+    ):
+        return False
+    return (
+        direct_store
+        or tcgen05_one_cta_cluster_split_k_subtile(bm=bm, bn=bn, splits=splits) is None
+    )
+
+
+def tcgen05_one_cta_cluster_split_k_config_thread_owned(
+    config: Mapping[str, object], *, bm: int, bn: int, splits: int | None = None
+) -> bool:
+    """``tcgen05_one_cta_cluster_split_k_thread_owned`` with ``splits`` and
+    ``tcgen05_c_store_mode`` read from ``config``."""
+    return tcgen05_one_cta_cluster_split_k_thread_owned(
+        bm=bm,
+        bn=bn,
+        splits=tcgen05_cluster_split_k(config) if splits is None else splits,
+        direct_store=config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY)
+        == TCGEN05_C_STORE_MODE_DIRECT,
+    )
+
+
+def tcgen05_cluster_split_k_recv_elements(
+    *, bm: int, bn: int, splits: int, one_cta: bool
+) -> int:
+    """Elements of a K-split cluster CTA's receive buffer: each of its
+    ``splits - 1`` peers' partials of its ``1 / splits`` of the CTA's tile
+    (a pair's ``bm // 2 x bn`` half, a one-CTA ``bm x bn`` tile)."""
+    rows = bm if one_cta else bm // 2
+    return rows * bn * (splits - 1) // splits
 
 
 # ``tcgen05_split_k_exchange``: the element type a K-split cluster's pairs

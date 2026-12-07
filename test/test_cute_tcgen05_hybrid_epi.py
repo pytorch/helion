@@ -91,6 +91,23 @@ def test_hybrid_32_16_codegen_m_paired_single_and_swapped() -> None:
         assert "tcgen05_tTR_tAcc[None, None, None, cutlass.Int32(14)]" in code_240
         assert "tcgen05_tma_store_role_tile * cutlass.Int32(14)" in code_240
 
+        # Swapped (tcgen05_swap_ab=True, transposed_output=True) 256x144 ab=8 cm2
+        a_sw = torch.empty(4096, 1024, dtype=torch.bfloat16)
+        w_sw = torch.empty(2048, 1024, dtype=torch.bfloat16)
+        o_sw = torch.empty(4096, 2048, dtype=torch.bfloat16)
+        bound_sw = plain_mm_into._bind_isolated((a_sw, w_sw.t(), o_sw))
+        code_sw = bound_sw.to_code(
+            _cfg(
+                block_sizes=[256, 256, 64],
+                tile_n=144,
+                ab_stages=8,
+                cluster_m=2,
+                swap_ab=True,
+            )
+        )
+        assert "tcgen05_sD32" in code_sw
+        assert "for _tcgen05_s32 in cutlass.range(4, unroll_full=True):" in code_sw
+
 
 def test_hybrid_32_16_untouched_on_row_major_tight_smem_and_rounds() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
@@ -168,3 +185,20 @@ def test_hybrid_32_16_cuda_single_and_multi_tile_match_torch_mm() -> None:
     )
     fn3(w3, a3.t(), o3.t())
     torch.testing.assert_close(o3, torch.mm(a3, w3.t()), rtol=1e-2, atol=1e-2)
+
+    # 4) Swapped (tcgen05_swap_ab=True, transposed_output=True) 256x144 ab=8 cm2
+    a4 = torch.randn(3000, 1024, dtype=torch.bfloat16, device=DEVICE) * 0.05
+    w4 = torch.randn(2048, 1024, dtype=torch.bfloat16, device=DEVICE) * 0.05
+    o4 = torch.empty(3000, 2048, dtype=torch.bfloat16, device=DEVICE)
+    b4 = plain_mm_into._bind_isolated((a4, w4.t(), o4))
+    fn4 = b4.compile_config(
+        _cfg(
+            block_sizes=[256, 256, 64],
+            tile_n=144,
+            ab_stages=8,
+            cluster_m=2,
+            swap_ab=True,
+        )
+    )
+    fn4(a4, w4.t(), o4)
+    torch.testing.assert_close(o4, torch.mm(a4, w4.t()), rtol=1e-2, atol=1e-2)

@@ -228,6 +228,10 @@ class NativeGemm:
     # Each row-reduction sink's partial columns
     # (``tcgen05.row_reduction.row_reduction_sink_partials``).
     row_reduction_partials: tuple[int | None, ...] = ()
+    node: torch.fx.Node | None = None
+    # Whether the destination also passes TMA-store legality transposed
+    # (for the optional ``tcgen05_swap_ab`` aligned-N pair orientation).
+    transposed_output_ring: bool = False
 
 
 def _tensor_base(tensor: torch.Tensor) -> torch.Tensor:
@@ -320,6 +324,7 @@ def analyze_native_gemm(
                 )
             )
         )
+        transposed_output_ring = False
         if owns_output_ring:
             # An argument destination's alignment is the bound kernel's
             # specialization, recorded after seed registration: prove it as
@@ -329,6 +334,13 @@ def analyze_native_gemm(
                 owns_output_ring = _tcgen05_tma_destination_is_legal(
                     env, store, output_column_major=candidate.output_column_major
                 )
+                if owns_output_ring and not candidate.operands.swapped:
+                    transposed_output_ring = _tcgen05_tma_destination_is_legal(
+                        env,
+                        store,
+                        output_column_major=not candidate.output_column_major,
+                        transposed=True,
+                    )
         # The sinks as codegen finds them: inside the host function, whose
         # storage proofs decide them, and the environment, whose recorded
         # helper calls give their partial columns.
@@ -343,6 +355,8 @@ def analyze_native_gemm(
         owns_output_ring,
         exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(sinks),
         row_reduction_partials=partials,
+        node=node,
+        transposed_output_ring=transposed_output_ring,
     )
 
 

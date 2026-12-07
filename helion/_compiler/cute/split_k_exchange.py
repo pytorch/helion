@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import textwrap
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -667,37 +668,68 @@ def render_split_k_cluster_exchange(
     c_stage_count: int,
     epi_threads: int,
     half_exchange: str | None = None,
+    splits: int = 2,
+    one_cta: bool = False,
 ) -> str:
     """The TMA-store epilogue of a K-split cluster's output tile
     (``tcgen05_cluster_split_k``): a reduce-scatter of the two pairs' fp32
     partials, then the plain store of this pair's half of the subtiles.
 
-    Pair ``p`` (``names.split_idx``) owns subtiles ``[p * h, (p + 1) * h)``
-    of the ``2h`` epilogue subtiles.  Each epilogue thread loads the other
-    pair's subtiles from TMEM and stores its fragment into the partner CTA
-    (cluster rank ``rank ^ 2``: the other pair's CTA holding the same 64
-    rows, whose thread ``t`` owns the same output elements) with
-    ``st.async``, 16 bytes per store, laid out ``[subtile][vector][thread]``
-    so a warp's 32 stores fill 512 contiguous bytes (conflict-free); then it
-    loads its own subtiles, releases the accumulator, waits for the
-    partner's bytes on ``names.recv_bar`` (armed with the expected count
-    before the accumulator wait) and adds them before the identity
-    conversion and the TMA store.  bf16 1024x512x4096 on 128x128 pairs (two
-    64x64 subtiles per CTA, 32 values per thread)::
+    ``splits`` = S lanes generalize it (``one_cta``: the S CTAs of a one-CTA
+    tile's ``(1, S, 1)`` cluster, cluster rank = lane): lane ``p`` owns
+    subtiles ``[p * h, (p + 1) * h)`` of the ``S h``, sends each peer ``q``
+    its partial of ``q``'s subtiles into slot ``p - (p > q)`` of ``q``'s
+    receive buffer (``S - 1`` slots, one per peer in split order), and sums
+    its own partial and then the slots, in that order: each subtile is always
+    reduced by the same CTA in the same order, so the result is the same bits
+    every launch, whatever order the peers' bytes arrive in.  A one-CTA
+    cluster's pipelines are CTA-local: its epilogue first waits for the
+    cluster barrier every thread arrived on after the prologue's mbarrier
+    inits, so no peer store reaches an uninitialized receive barrier.  bf16
+    128x512x32768 on 128x64 tiles in 4 splits (four 128x16 subtiles, one per
+    CTA, 16 values per thread)::
+
+        cute.arch.cluster_wait()
+        for skc_d in cutlass.range_constexpr(1, 4):        # the 3 peers
+            skc_q = (tcgen05_split_k_idx + skc_d) % 4
+            skc_slot = tcgen05_split_k_idx - (tcgen05_split_k_idx + skc_d) // 4
+            skc_remote_recv = _helion_skc.peer_smem_address(recv, skc_q)
+            ...load subtile skc_q from TMEM, st.async it into slot skc_slot...
+        ...load own subtile; release the accumulator; wait for 3 x 16 x 128 x 4 bytes...
+        tTR_rAcc[e] = skc_own[0][e] + skc_recv_view[0, 0, j, tidx, e] + ... + skc_recv_view[2, 0, j, tidx, e]
+
+    On the 4-CTA cluster pair ``p`` (``names.split_idx``) owns subtiles
+    ``[p * h, (p + 1) * h)`` of the ``2h`` epilogue subtiles.  Each epilogue
+    thread loads the other pair's subtiles from TMEM and stores its fragment
+    into the partner CTA (cluster rank ``(rank & 1) + 2 q``: the other pair's
+    CTA holding the same 64 rows, whose thread ``t`` owns the same output
+    elements) with ``st.async``, 16 bytes per store, laid out
+    ``[slot][subtile][vector][thread]`` so a warp's 32 stores fill 512
+    contiguous bytes (conflict-free); then it loads its own subtiles,
+    releases the accumulator, waits for the partner's bytes on
+    ``names.recv_bar`` (armed with the expected count before the accumulator
+    wait) and adds them before the identity conversion and the TMA store.
+    bf16 1024x512x4096 on 128x128 pairs (two 64x64 subtiles per CTA, 32
+    values per thread)::
 
         if tcgen05_epi_tidx == cutlass.Int32(0):
-            cute.arch.mbarrier_arrive_and_expect_tx(skc_recv_bar, 1 * skc_frag * 128 * 4)
+            cute.arch.mbarrier_arrive_and_expect_tx(skc_recv_bar, 1 * 1 * skc_frag * 128 * 4)
         tcgen05_acc_pipeline.consumer_wait(tcgen05_acc_consumer_state)
-        for skc_s in cutlass.range_constexpr(1):       # the partner's subtile
-            cute.copy(t2r, tTR_tAcc[None, None, None, skc_theirs + skc_s], tTR_rAcc)
-            for skc_j in cutlass.range_constexpr(skc_frag // 4):
-                _helion_skc.st_async_f32x4(skc_remote_recv + ((skc_s * 8 + skc_j) * 128 + tidx) * 16,
-                                           skc_remote_bar, tTR_rAcc[4 * skc_j], ...)
+        for skc_d in cutlass.range_constexpr(1, 2):    # the partner
+            skc_q = (split + skc_d) % 2
+            skc_slot = split - (split + skc_d) // 2       # 0: one slot
+            skc_peer = (rank & 1) + 2 * skc_q
+            for skc_s in cutlass.range_constexpr(1):   # the partner's subtile
+                cute.copy(t2r, tTR_tAcc[None, None, None, skc_q * 1 + skc_s], tTR_rAcc)
+                for skc_j in cutlass.range_constexpr(skc_frag // 4):
+                    _helion_skc.st_async_f32x4(
+                        skc_remote_recv + (((skc_slot * 1 + skc_s) * 8 + skc_j) * 128 + tidx) * 16,
+                        skc_remote_bar, tTR_rAcc[4 * skc_j], ...)
         ...load own subtile; release the accumulator...
         cute.arch.mbarrier_wait(skc_recv_bar, 0)
-        for skc_s in cutlass.range_constexpr(1):       # own subtile: add, store
-            tTR_rAcc[4 * j + e] = skc_own[skc_s][4 * j + e] + skc_recv_view[skc_s, j, tidx, e]
-            ...convert, R2S into the C ring, TMA store of subtile skc_mine + skc_s...
+        # own subtile: add, store
+        tTR_rAcc[4 * j + e] = skc_own[0][4 * j + e] + skc_recv_view[0, 0, j, tidx, e]
+        ...convert, R2S into the C ring, TMA store of subtile skc_mine + 0...
 
     ``acc_rhs`` converts the carrier (``names.rounds.trs_racc``) once the
     partials are summed into it, after ``acc_prelude``: the epilogue chain's
@@ -714,15 +746,18 @@ def render_split_k_cluster_exchange(
 
         for skc_j in cutlass.range_constexpr(skc_frag // 8):
             _helion_skc.st_async_b32x4(
-                skc_remote_recv + ((skc_s * 4 + skc_j) * 128 + tidx) * 16,
+                skc_remote_recv
+                + (((skc_slot * 1 + skc_s) * 4 + skc_j) * 128 + tidx) * 16,
                 skc_remote_bar,
                 _helion_skc.pack_bf16x2(tTR_rAcc[8 * skc_j], tTR_rAcc[8 * skc_j + 1]),
                 ...,
             )
         ...
-        tTR_rAcc[8 * j + e] = skc_own[skc_s][8 * j + e] + cutlass.Float32(
-            skc_recv_view[skc_s, j, tidx, e]
+        tTR_rAcc[8 * j + e] = skc_own[0][8 * j + e] + cutlass.Float32(
+            skc_recv_view[0, 0, j, tidx, e]
         )
+
+    (The 4-CTA cluster's pairs only: the one-CTA cluster exchanges fp32.)
 
     No CTA leaves while the partner may still write into it: each one waits
     for all the bytes it expects, and the grid runs one tile per cluster
@@ -735,18 +770,34 @@ def render_split_k_cluster_exchange(
     # (the carrier the conversion reads: in the identity cast itself, or in
     # the chain's prelude, ``acc_loaded = carrier.load()``)
     assert r.trs_racc in acc_rhs + acc_prelude, (r.trs_racc, acc_rhs, acc_prelude)
-    if subtile_count % 2:
+    assert splits >= 2 and splits & (splits - 1) == 0, splits
+    if subtile_count % splits:
         raise exc.BackendUnsupported(
             "cute",
-            f"tcgen05_split_k=2 on a 4-CTA cluster splits the tile's {subtile_count} "
-            "epilogue subtiles between its two pairs: an even subtile count",
+            f"tcgen05_split_k={splits} on a K-split cluster splits the tile's "
+            f"{subtile_count} epilogue subtiles between its {splits} lanes: a "
+            f"subtile count that {splits} divides",
         )
-    half = subtile_count // 2
+    half = subtile_count // splits
+    peers = splits - 1
     rt = names.runtime
     tidx = names.epi_tidx
     # values per 16-byte store, and their bytes
     per, itemsize = (8, 2) if half_exchange else (4, 4)
     vec_stride = per * epi_threads
+    sub_stride = f"(skc_frag // {per}) * {vec_stride}"
+    split = names.split_idx
+
+    def peer_rank(lane: str) -> str:
+        # one-CTA: the cluster rank is the lane; pair: the lane's CTA that
+        # holds this CTA's rows (rank = m + 2 * lane in the (2, S, 1) cluster)
+        if one_cta:
+            return lane
+        return (
+            "(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+            f" & cutlass.Int32(1)) + cutlass.Int32(2) * ({lane})"
+        )
+
     body = [
         f"assert cutlass.const_expr({device_subtile_count} == {subtile_count})",
         f"skc_frag = cute.size({r.ttr_racc})",
@@ -756,33 +807,39 @@ def render_split_k_cluster_exchange(
         ),
         (
             f"skc_recv_view = cute.make_tensor({names.recv}, cute.make_layout("
-            f"({half}, skc_frag // {per}, {epi_threads}, {per}), "
-            f"stride=((skc_frag // {per}) * {vec_stride}, {vec_stride}, {per}, 1)))"
+            f"({peers}, {half}, skc_frag // {per}, {epi_threads}, {per}), "
+            f"stride=({half} * {sub_stride}, {sub_stride}, {vec_stride}, {per}, 1)))"
         ),
-        f"skc_mine = {names.split_idx} * cutlass.Int32({half})",
-        f"skc_theirs = (cutlass.Int32(1) - {names.split_idx}) * cutlass.Int32({half})",
+        f"skc_mine = {split} * cutlass.Int32({half})",
         f"if {tidx} == cutlass.Int32(0):",
         (
             f"    cute.arch.mbarrier_arrive_and_expect_tx({names.recv_bar}, "
-            f"{half} * skc_frag * {epi_threads} * {itemsize})"
+            f"{peers} * {half} * skc_frag * {epi_threads} * {itemsize})"
         ),
+        *(["cute.arch.cluster_wait()"] if one_cta else []),
         f"{r.acc_pipeline}.consumer_wait({r.acc_consumer_state})",
+        f"for skc_d in cutlass.range_constexpr(1, {splits}):",
+        f"    skc_q = ({split} + cutlass.Int32(skc_d)) % cutlass.Int32({splits})",
         (
-            "skc_peer = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
-            " ^ cutlass.Int32(2)"
+            f"    skc_slot = {split} - ({split} + cutlass.Int32(skc_d)) // "
+            f"cutlass.Int32({splits})"
         ),
-        f"skc_remote_recv = {rt}.peer_smem_address({names.recv}, skc_peer)",
-        f"skc_remote_bar = {rt}.peer_smem_address({names.recv_bar}, skc_peer)",
-        f"for skc_s in cutlass.range_constexpr({half}):",
-        f"    {r.ttr_tacc_mn} = {r.ttr_tacc}[(None, None, None, skc_theirs + cutlass.Int32(skc_s))]",
-        f"    cute.copy({r.tiled_copy_t2r}, {r.ttr_tacc_mn}, {r.ttr_racc})",
-        f"    for skc_j in cutlass.range_constexpr(skc_frag // {per}):",
+        f"    skc_peer = {peer_rank('skc_q')}",
+        f"    skc_remote_recv = {rt}.peer_smem_address({names.recv}, skc_peer)",
+        f"    skc_remote_bar = {rt}.peer_smem_address({names.recv_bar}, skc_peer)",
+        f"    for skc_s in cutlass.range_constexpr({half}):",
         (
-            f"        {rt}.{'st_async_b32x4' if half_exchange else 'st_async_f32x4'}("
-            f"skc_remote_recv + ((cutlass.Int32(skc_s) * "
-            f"cutlass.Int32(skc_frag // {per}) + cutlass.Int32(skc_j)) * "
-            f"cutlass.Int32({epi_threads}) + {tidx}) * cutlass.Int32(16), "
-            "skc_remote_bar, "
+            f"        {r.ttr_tacc_mn} = {r.ttr_tacc}[(None, None, None, skc_q * "
+            f"cutlass.Int32({half}) + cutlass.Int32(skc_s))]"
+        ),
+        f"        cute.copy({r.tiled_copy_t2r}, {r.ttr_tacc_mn}, {r.ttr_racc})",
+        f"        for skc_j in cutlass.range_constexpr(skc_frag // {per}):",
+        (
+            f"            {rt}.{'st_async_b32x4' if half_exchange else 'st_async_f32x4'}("
+            f"skc_remote_recv + (((skc_slot * cutlass.Int32({half}) + "
+            f"cutlass.Int32(skc_s)) * cutlass.Int32(skc_frag // {per}) + "
+            f"cutlass.Int32(skc_j)) * cutlass.Int32({epi_threads}) + {tidx}) * "
+            "cutlass.Int32(16), skc_remote_bar, "
             + ", ".join(
                 f"{rt}.pack_{half_exchange}x2({r.ttr_racc}[8 * skc_j + {2 * w}], "
                 f"{r.ttr_racc}[8 * skc_j + {2 * w + 1}])"
@@ -807,9 +864,14 @@ def render_split_k_cluster_exchange(
         f"cute.arch.mbarrier_wait({names.recv_bar}, 0)",
     ]
     for subtile in range(half):
-        recv = f"skc_recv_view[{subtile}, skc_j, {tidx}, skc_e]"
-        if half_exchange:
-            recv = f"cutlass.Float32({recv})"
+        recv = " + ".join(
+            (
+                f"cutlass.Float32(skc_recv_view[{slot}, {subtile}, skc_j, {tidx}, skc_e])"
+                if half_exchange
+                else f"skc_recv_view[{slot}, {subtile}, skc_j, {tidx}, skc_e]"
+            )
+            for slot in range(peers)
+        )
         if subtile >= c_stage_count:
             body.extend(
                 [
@@ -846,3 +908,178 @@ def render_split_k_cluster_exchange(
             ]
         )
     return f"if {r.epi_active}:\n" + "".join(f"    {line}\n" for line in body)
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05SplitKClusterThreadNames:
+    """Generated-source names for the thread-owned one-CTA K-split cluster
+    direct-store epilogue (``render_split_k_cluster_thread_exchange``)."""
+
+    epi_active: str
+    epi_tidx: str
+    split_idx: str
+    recv: str
+    recv_bar: str
+    runtime: str
+    acc_pipeline: str
+    acc_consumer_state: str
+    tiled_copy_t2r: str
+    ttr_tacc: str
+    ttr_racc: str
+    ttr_rd: str
+    ttr_gc_grouped: str
+    ttr_gc_subtile: str
+    simt_atom: str
+    acc_vec: str
+    tensor_name: str
+    target_dtype: str
+
+
+def render_split_k_cluster_thread_exchange(
+    names: Tcgen05SplitKClusterThreadNames,
+    *,
+    acc_rhs: str,
+    acc_prelude: str,
+    subtile_count: int,
+    device_subtile_count: str,
+    epi_threads: int,
+    splits: int,
+    direct_store_align_bytes: int | None,
+) -> str:
+    """Thread-owned DSMEM reduce-scatter and direct ``CopyR2GOp`` store for a
+    one-CTA K-split cluster (``tcgen05_one_cta_cluster_split_k_thread_owned``).
+
+    When the tile has fewer epilogue subtiles than ``splits`` (e.g. ``bn`` in
+    ``(8, 16)`` at any split, ``64x32`` at ``S=4/8``, ``64x64`` at ``S=8/16``),
+    the ``S`` CTAs cannot divide whole TMA-store subtiles. Instead, the 128
+    epilogue threads are partitioned into ``S`` disjoint contiguous groups of
+    ``T = 128 // S`` threads (``skc_owner = tidx // T``): because T2R assigns
+    every epilogue thread a disjoint set of output elements, CTA ``q`` owns
+    the output elements of threads ``[q * T, (q + 1) * T)`` across all
+    subtiles and stores them directly to GMEM with ``CopyR2GOp`` (allocating
+    no C staging ring in SMEM).
+
+    Correctness invariant — ``tcgen05.ld`` must run unconditionally before any
+    branch on ``skc_owner != split_idx``::
+
+        # WRONG (deadlocks for S >= 8 where T = 128 // S <= 16 splits a warp):
+        if skc_owner != tcgen05_split_k_idx:
+            cute.copy(tcgen05_tiled_copy_t2r, ..., tcgen05_tTR_rAcc)  # warp-sync!
+
+        # RIGHT (all 32 warp lanes converge on tcgen05.ld, then diverge):
+        for skc_s in cutlass.range_constexpr(subtile_count):
+            cute.copy(tcgen05_tiled_copy_t2r, tTR_tAcc[..., skc_s], tTR_rAcc)
+            if skc_owner != tcgen05_split_k_idx:
+                ...st_async_f32x4 into peer skc_owner's recv slot...
+            else:
+                skc_own[skc_s].store(tTR_rAcc.load())
+
+    Each peer ``p != q`` writes into slot ``p - (p > q)`` of ``q``'s receive
+    buffer, and ``q`` sums its own partial followed by slots ``0 .. S - 2`` in
+    fixed order, so the result is bitwise deterministic across launches.
+    """
+    assert names.ttr_racc in acc_rhs + acc_prelude, (
+        names.ttr_racc,
+        acc_rhs,
+        acc_prelude,
+    )
+    assert splits >= 2 and splits & (splits - 1) == 0, splits
+    assert epi_threads % splits == 0, (epi_threads, splits)
+    group_threads = epi_threads // splits
+    peers = splits - 1
+    rt = names.runtime
+    tidx = names.epi_tidx
+    split = names.split_idx
+    vec_stride = 4 * group_threads
+    sub_stride = f"(skc_frag // 4) * {vec_stride}"
+    align_lines = (
+        [
+            (
+                f"        {names.ttr_gc_subtile} = cute.make_tensor("
+                f"cute.make_ptr({names.target_dtype}, "
+                f"{names.ttr_gc_subtile}.iterator.toint(), "
+                f"cute.AddressSpace.gmem, "
+                f"assumed_align=min({names.tensor_name}.iterator.alignment, "
+                f"{direct_store_align_bytes})), {names.ttr_gc_subtile}.layout)"
+            )
+        ]
+        if direct_store_align_bytes is not None
+        else []
+    )
+    prelude_lines = [
+        f"        {line}"
+        for line in textwrap.dedent(acc_prelude).splitlines()
+        if line.strip()
+    ]
+    body = [
+        f"assert cutlass.const_expr({device_subtile_count} == {subtile_count})",
+        f"skc_frag = cute.size({names.ttr_racc})",
+        "assert cutlass.const_expr(skc_frag % 4 == 0)",
+        f"skc_owner = {tidx} // cutlass.Int32({group_threads})",
+        f"skc_local_t = {tidx} % cutlass.Int32({group_threads})",
+        (
+            f"skc_recv_view = cute.make_tensor({names.recv}, cute.make_layout("
+            f"({peers}, {subtile_count}, skc_frag // 4, {group_threads}, 4), "
+            f"stride=({subtile_count} * {sub_stride}, {sub_stride}, "
+            f"{vec_stride}, 4, 1)))"
+        ),
+        f"if {tidx} == cutlass.Int32(0):",
+        (
+            f"    cute.arch.mbarrier_arrive_and_expect_tx({names.recv_bar}, "
+            f"{peers} * {subtile_count} * skc_frag * {group_threads} * 4)"
+        ),
+        "cute.arch.cluster_wait()",
+        f"{names.acc_pipeline}.consumer_wait({names.acc_consumer_state})",
+        (
+            f"skc_own = [cute.make_rmem_tensor({names.ttr_racc}.shape, "
+            f"cutlass.Float32) for _ in range({subtile_count})]"
+        ),
+        (
+            f"skc_slot = {split} - (cutlass.Int32(1) if {split} > skc_owner "
+            "else cutlass.Int32(0))"
+        ),
+        f"skc_remote_recv = {rt}.peer_smem_address({names.recv}, skc_owner)",
+        f"skc_remote_bar = {rt}.peer_smem_address({names.recv_bar}, skc_owner)",
+        f"for skc_s in cutlass.range_constexpr({subtile_count}):",
+        (
+            f"    cute.copy({names.tiled_copy_t2r}, "
+            f"{names.ttr_tacc}[(None, None, None, cutlass.Int32(skc_s))], "
+            f"{names.ttr_racc})"
+        ),
+        f"    if skc_owner != {split}:",
+        "        for skc_j in cutlass.range_constexpr(skc_frag // 4):",
+        (
+            f"            {rt}.st_async_f32x4("
+            f"skc_remote_recv + (((skc_slot * cutlass.Int32({subtile_count}) + "
+            f"cutlass.Int32(skc_s)) * cutlass.Int32(skc_frag // 4) + "
+            f"cutlass.Int32(skc_j)) * cutlass.Int32({group_threads}) + "
+            f"skc_local_t) * cutlass.Int32(16), skc_remote_bar, "
+            f"{names.ttr_racc}[4 * skc_j + 0], {names.ttr_racc}[4 * skc_j + 1], "
+            f"{names.ttr_racc}[4 * skc_j + 2], {names.ttr_racc}[4 * skc_j + 3])"
+        ),
+        "    else:",
+        f"        skc_own[skc_s].store({names.ttr_racc}.load())",
+        "cute.arch.fence_view_async_tmem_load()",
+        "with cute.arch.elect_one():",
+        f"    {names.acc_pipeline}.consumer_release({names.acc_consumer_state})",
+        f"cute.arch.mbarrier_wait({names.recv_bar}, 0)",
+        f"if skc_owner == {split}:",
+        f"    for skc_s in cutlass.range_constexpr({subtile_count}):",
+        "        for skc_j in cutlass.range_constexpr(skc_frag // 4):",
+        "            for skc_e in cutlass.range_constexpr(4):",
+        "                skc_sum = skc_own[skc_s][4 * skc_j + skc_e]",
+        f"                for skc_p in cutlass.range_constexpr({peers}):",
+        "                    skc_sum = skc_sum + skc_recv_view[skc_p, skc_s, skc_j, skc_local_t, skc_e]",
+        f"                {names.ttr_racc}[4 * skc_j + skc_e] = skc_sum",
+        *prelude_lines,
+        f"        {names.acc_vec} = {acc_rhs}",
+        f"        {names.ttr_rd}.store({names.acc_vec})",
+        (
+            f"        {names.ttr_gc_subtile} = "
+            f"{names.ttr_gc_grouped}[(None, None, None, cutlass.Int32(skc_s))]"
+        ),
+        *align_lines,
+        f"        cute.copy({names.simt_atom}, {names.ttr_rd}, {names.ttr_gc_subtile})",
+        f"{names.acc_consumer_state}.advance()",
+    ]
+    return f"if {names.epi_active}:\n" + "".join(f"    {line}\n" for line in body)

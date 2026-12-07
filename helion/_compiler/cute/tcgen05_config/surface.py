@@ -31,7 +31,8 @@ from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARP_CHOICES
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
-from ..dense_aligned_n import ALIGNED_N_CHOICES
+from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import FANOUT_MODES
@@ -148,6 +149,7 @@ from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
@@ -367,6 +369,58 @@ def widen_one_cta_pipeline_k_search(
             state._native_k_widened_block = block
             return True
     return False
+
+
+def widen_swapped_m_pair_n_search(state: CuteTcgen05Config) -> bool:
+    """Widen program N's block-size upper bound from 256 to 512 when
+    ``tcgen05_swap_ab=True`` proves an M-paired (``block_m'=512``) swapped
+    aligned-N tile (``facts._swapped_dense_aligned_n_m_paired``). Respects any
+    user ``hl.register_block_size`` bound or structural pin; non-swapped
+    configs demote ``block_n > 256`` back to 256 in
+    ``repair._normalize_swap_ab_knob``."""
+    dense = state.swapped_dense_gemm_facts
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if dense is None or not facts._swapped_dense_aligned_n_m_paired(state):
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(dense.block_ids[0])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bm
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bm
+    block.default_size = old_default
+    return True
+
+
+def widen_swapped_n_pair_m_search(state: CuteTcgen05Config) -> bool:
+    """Widen program M's block-size upper bound from 256 to 512 when
+    ``tcgen05_swap_ab=True`` admits a one-wave N-paired aligned-N tile
+    (carrier 512 along swapped N' = program M, e.g. ``256x352 = 2x176``).
+    Respects any user ``hl.register_block_size`` bound or structural pin."""
+    dense = state.swapped_dense_gemm_facts
+    pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+    if dense is None or not facts._swapped_dense_aligned_n_n_paired_one_wave_widths(
+        state
+    ):
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(dense.block_ids[1])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bn
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bn
+    block.default_size = old_default
+    return True
 
 
 def widen_paired_pipeline_k_search(
@@ -1296,6 +1350,8 @@ def prepare_override_normalization(
                 "fixed block_sizes overrides cannot select a different physical N tile"
             )
         config[TILE_N_KEY] = 0
+        if SWAP_AB_KEY in config:
+            config[SWAP_AB_KEY] = False
     drop_stale_persistence_model(state, config, overrides)
 
 
@@ -1362,6 +1418,8 @@ def flatten_missing_field_default(
         return True, TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
     if key in (TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY, TILE_N_KEY):
         return True, 0
+    if key == SWAP_AB_KEY:
+        return True, False
     if key == TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY:
         # The autotuner search surface for this key is the collapsed
         # ``EnumFragment((True,))``; autotuner-generated configs always
@@ -1602,11 +1660,15 @@ def optional_fragments(
     # Physical N widths the search samples (the seeded ones and the
     # search's own; computed once).
     aligned_widths = facts._dense_aligned_n_widths(state)
+    swapped_aligned_widths = facts._swapped_dense_aligned_n_widths(state)
+    all_aligned_widths = tuple(
+        dict.fromkeys((*aligned_widths, *swapped_aligned_widths))
+    )
     if state.pipeline_smem_facts is not None and (not for_search or paired_search):
         ab_stages_max = max(
             ab_stages_max, paired_pipeline_max_ab_stages(state.pipeline_smem_facts)
         )
-    if aligned_widths:
+    if all_aligned_widths:
         ab_stages_max = max(
             ab_stages_max,
             TCGEN05_SMEM_AWARE_MAX_AB_STAGES
@@ -1665,6 +1727,10 @@ def optional_fragments(
         fragments[TCGEN05_SPLIT_K_CONFIG_KEY] = EnumFragment(
             TCGEN05_SPLIT_K_SEARCH_CHOICES
         )
+        # A one-CTA tile's split on the CTAs of a ``(1, S, 1)`` cluster,
+        # reduced through DSMEM, instead of the flat grid's
+        # (``tcgen05_cluster_split_k_one_cta``).
+        fragments[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.member_major_offered:
         # A members loop that stacks its members into one MMA may run
         # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).
@@ -1848,9 +1914,12 @@ def optional_fragments(
     )
     # Validation admits every aligned width; search admits the proved ones.
     if not for_search:
-        fragments[TILE_N_KEY] = EnumFragment((0, *ALIGNED_N_CHOICES))
-    elif aligned_widths:
-        fragments[TILE_N_KEY] = EnumFragment((0, *aligned_widths))
+        fragments[TILE_N_KEY] = EnumFragment((0, *ALL_ALIGNED_N_CHOICES))
+        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
+    elif all_aligned_widths:
+        fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
+    if for_search and swapped_aligned_widths:
+        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
     # tcgen05-enabled kernel validates the keys so an explicit request on

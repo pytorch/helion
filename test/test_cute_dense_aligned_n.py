@@ -216,7 +216,7 @@ def _seeded_widths(bound) -> set[int]:
     return {
         seed.config["tcgen05_tile_n"]
         for seed in bound.config_spec.compiler_seed_configs
-        if seed.config.get("tcgen05_tile_n")
+        if seed.config.get("tcgen05_tile_n") and not seed.config.get("tcgen05_swap_ab")
     } - _search_seed_widths(bound)
 
 
@@ -1040,7 +1040,7 @@ def test_sixteen_bit_pair_writes_physical_n_into_argument_output(rhs_k_major):
         seeds = {
             s.config["tcgen05_tile_n"]: s.config["tcgen05_ab_stages"]
             for s in bound.config_spec.compiler_seed_configs
-            if s.config.get("tcgen05_tile_n")
+            if s.config.get("tcgen05_tile_n") and not s.config.get("tcgen05_swap_ab")
         }
         assert set(seeds) == set(facts._dense_aligned_n_widths(state))
         assert set(seeds) == ({96, 192} if rhs_k_major else {192})

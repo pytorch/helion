@@ -189,3 +189,115 @@ def test_swapped_members_with_k_contiguous_weights_match_their_gemms():
     torch.testing.assert_close(
         y1.float(), x.float() @ w1.float().t(), atol=2e-2, rtol=2e-2
     )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_kn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(1)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        y[tile_m, tile_n] = acc.to(x.dtype)
+    return y
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize(
+    "m,n,k,width",
+    [
+        # Whole M', clipped N' (shared_a 62): runs 256x224 ab=7 at l2=[1] & [4]
+        (8192, 3072, 1024, 224),
+        # Non-multiple-of-256 original M (clipped N' = 8008)
+        (8008, 2560, 1024, 224),
+        # Non-multiple-of-256 original N (clipped M' = 960)
+        (8192, 960, 768, 224),
+    ],
+)
+def test_swapped_n_major_b_aligned_n_matches_the_product(m, n, k, width):
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16, generator=g)
+    w = torch.randn(k, n, device=DEVICE, dtype=torch.bfloat16, generator=g) / k**0.5
+    bound = mm_kn.bind((x, w))
+    assert bound.config_spec.tcgen05.swapped_dense_gemm_facts is not None
+    seeds = [
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_swap_ab") is True
+        and s.config.get("tcgen05_tile_n") == width
+        and s.config["block_sizes"] == [256, 256, 64]
+    ]
+    assert seeds
+    ref = torch.mm(x, w).float()
+    for seed in seeds[:2]:
+        y = bound.compile_config(seed)(x, w)
+        torch.testing.assert_close(y.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_swapped_n_major_b_odd16_width_matches_the_product():
+    # On 152-SM GB200/GB300 the swapped seed picks width 144; on 148-SM B200
+    # (74 pairs) it picks 160 (150 tiles = 3 waves vs 130 = 2 waves). Test
+    # both the device's swapped seed and an explicit 144-wide swapped config.
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    m, n, k = 2048, 2560, 1024
+    x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16, generator=g)
+    w = torch.randn(k, n, device=DEVICE, dtype=torch.bfloat16, generator=g) / k**0.5
+    bound = mm_kn.bind((x, w))
+    assert bound.config_spec.tcgen05.swapped_dense_gemm_facts is not None
+    sw_seeds = [
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_swap_ab") is True
+    ]
+    assert sw_seeds
+    explicit144 = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cta_group="two",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_swap_ab=True,
+        tcgen05_tile_n=144,
+        tcgen05_ab_stages=8,
+        tcgen05_c_stages=2,
+        tcgen05_acc_stages=2,
+    )
+    ref = torch.mm(x, w).float()
+    for cfg in (sw_seeds[0], explicit144):
+        y = bound.compile_config(cfg)(x, w)
+        torch.testing.assert_close(y.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_swapped_k_major_b_aligned_n_matches_the_product():
+    # 8192x2048x1024 K-major B swaps on both 148-SM B200 (74 pairs) and 152-SM
+    # GB200/GB300 (76 pairs), emitting both 256-row and swapped M-paired
+    # 512-row aligned-N seeds.
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    m, n, k = 8192, 2048, 1024
+    x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16, generator=g)
+    w = (
+        torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16, generator=g) / k**0.5
+    ).t()
+    bound = mm_kn.bind((x, w))
+    if bound.config_spec.tcgen05.swapped_dense_gemm_facts is None:
+        pytest.skip("device SM count declines swapped orientation for 8192x2048")
+    sw_seeds = [
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_swap_ab") is True
+    ]
+    row256_seeds = [s for s in sw_seeds if s.config["block_sizes"][1] == 256]
+    mp512_seeds = [s for s in sw_seeds if s.config["block_sizes"][1] == 512]
+    assert row256_seeds
+    assert mp512_seeds
+    ref = torch.mm(x, w).float()
+    for seed in (row256_seeds[0], mp512_seeds[0]):
+        y = bound.compile_config(seed)(x, w)
+        torch.testing.assert_close(y.float(), ref, atol=2e-2, rtol=2e-2)

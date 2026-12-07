@@ -439,6 +439,12 @@ class CuteTcgen05Config:
         self.deep_direct_entry_validation_enabled: bool = False
         self.pipeline_smem_facts: Tcgen05PipelineSmemFacts | None = None
         self.dense_gemm_facts: DenseGemmFacts | None = None
+        # Optional per-config swap (``tcgen05_swap_ab=True``) for a plain
+        # rank-2 16-bit GEMM (N-major or K-major B) whose transposed orientation
+        # unlocks K-major B' aligned-N CTA pairs (256x224, 256x144, ...): the
+        # search evaluates both orientations alongside plain cluster_n=2 seeds.
+        self.swap_ab_option_node: str | None = None
+        self.swapped_dense_gemm_facts: DenseGemmFacts | None = None
         self.one_cta_pipeline_facts: Tcgen05OneCtaPipelineFacts | None = None
         # (K block id, owned max_size revision, exact owning object) of the
         # native K128 search cap that a proved dense pipeline may widen.
@@ -476,6 +482,10 @@ class CuteTcgen05Config:
         self._dense_aligned_n_clipped_cache: dict[
             bool, tuple[object, frozenset[int]]
         ] = {}
+        # (key, widths) of ``_swapped_dense_aligned_n_widths``.
+        self._swapped_dense_aligned_n_widths_cache: (
+            tuple[object, tuple[int, ...]] | None
+        ) = None
         # The register-MMA GEMM family (``cute_matmul_family="warp_mma"``):
         # admitted by the search plan (static latency-bound problem, one
         # matmul, supported layouts); its 16x8 tiles widen the M / N block

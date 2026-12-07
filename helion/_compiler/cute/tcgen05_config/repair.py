@@ -43,9 +43,11 @@ from ..cute_warp_mma_gemm import warp_mma_k_step
 from ..cute_warp_mma_gemm import warp_mma_max_legal_warps
 from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..cute_warp_mma_gemm import warp_mma_warp_layout
-from ..dense_aligned_n import ALIGNED_N_CHOICES
+from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import one_cta_aligned_n_config
@@ -209,6 +211,7 @@ from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PID_TYPE
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_STAGE_CONFIGS
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -222,6 +225,7 @@ from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNTS
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
@@ -251,10 +255,13 @@ from ..tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from ..tcgen05_constants import tcgen05_aux_fragment_bytes_per_thread
 from ..tcgen05_constants import tcgen05_aux_prefetch_bytes_per_thread
 from ..tcgen05_constants import tcgen05_cluster_split_k
+from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
 from ..tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
+from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_config_thread_owned
+from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
 from ..tcgen05_constants import tcgen05_role_launch_n_width
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
@@ -1632,8 +1639,15 @@ def _normalize_split_k(
         return
     if tcgen05_cluster_split_k(config) > 1:
         # The 4-CTA cluster's pairs split the tile's K (``tcgen05_split_k=2``
-        # on ``tcgen05_cluster_m=2, tcgen05_cluster_n=2``).
-        reason = _cluster_split_k_refusal(state, config)
+        # on ``tcgen05_cluster_m=2, tcgen05_cluster_n=2``), or a one-CTA
+        # tile's ``(1, S, 1)`` cluster does (``tcgen05_split_k_cluster``,
+        # which ``_normalize_split_k_cluster`` has kept only where it is
+        # admitted).
+        reason = (
+            _one_cta_cluster_split_k_refusal(state, config, split)
+            if tcgen05_cluster_split_k_one_cta(config)
+            else _cluster_split_k_refusal(state, config)
+        )
         if reason is None:
             return
         if not fix_invalid:
@@ -1716,7 +1730,10 @@ def _normalize_split_k_exchange(
             "to the output dtype: it needs split_k_reduction='output' and a 16-bit "
             "output"
         )
-    elif tcgen05_cluster_split_k(config) == 1:
+    elif tcgen05_cluster_split_k(config) == 1 or tcgen05_cluster_split_k_one_cta(
+        config
+    ):
+        # (the one-CTA cluster's exchange takes fp32 partials only)
         reason = (
             f'{TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY}="output" applies to '
             f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on tcgen05_cluster_m=2, "
@@ -1956,19 +1973,200 @@ def _normalize_fallback_cluster(
         config.pop(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY, None)
 
 
-def _cluster_split_k_refusal(
+def _normalize_split_k_cluster(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Keep ``tcgen05_split_k_cluster`` (a one-CTA tile's K splits on the
+    S CTAs of a ``(1, S, 1)`` cluster, ``tcgen05_cluster_split_k_one_cta``)
+    only where ``_one_cta_cluster_split_k_refusal`` admits it.
+
+    The strict pass refuses it on the config's own terms: beside a split
+    other than 2, 4, 8 or 16, on a clustered tile, or where the refusal names
+    a reason.  The fix pass drops it there (the flat grid's split, which
+    ``_normalize_split_k`` judges next, may still keep the split) and
+    wherever no split is set, so the search times no duplicate of the
+    flat or unsplit kernel under the key.
+    """
+    if config.get(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY) is not True:
+        return
+    split = config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
+    reason: str | None
+    if not isinstance(split, int) or split <= 1:
+        reason = (
+            f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} needs "
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY} in "
+            f"{TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES!r}"
+        )
+    elif not tcgen05_cluster_split_k_one_cta(config):
+        reason = (
+            f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} splits a one-CTA tile "
+            "(tcgen05_cluster_m=1, tcgen05_cluster_n=1) over "
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY} in "
+            f"{TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES!r} CTAs"
+        )
+    elif state.split_k_reduction == "none":
+        reason = (
+            f"split_k_reduction='none' disallows {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY}"
+            " (it splits the K loop over CTAs)"
+        )
+    else:
+        reason = _one_cta_cluster_split_k_refusal(state, config, split)
+        if reason is None and not _one_cta_cluster_split_k_smem_fits(state, config):
+            # The receive buffer (up to 7/8 of the tile in fp32) shares the
+            # SMEM with the AB ring: the fix pass keeps the deepest ring that
+            # fits beside it.
+            stages = config.get("tcgen05_ab_stages", 2)
+            fitting = (
+                next(
+                    (
+                        depth
+                        for depth in range(stages - 1, 1, -1)
+                        if _one_cta_cluster_split_k_smem_fits(
+                            state, {**config, "tcgen05_ab_stages": depth}
+                        )
+                    ),
+                    None,
+                )
+                if fix_invalid and isinstance(stages, int)
+                else None
+            )
+            if fitting is not None:
+                config["tcgen05_ab_stages"] = fitting
+                return
+            reason = (
+                f"{TCGEN05_SPLIT_K_CONFIG_KEY}={split} on a one-CTA "
+                f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster needs its receive "
+                "buffer to fit the shared memory beside "
+                f"tcgen05_ab_stages={stages}"
+            )
+    if reason is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(reason)
+    _drop_split_k_cluster(state, config)
+
+
+def _drop_split_k_cluster(state: CuteTcgen05Config, config: dict[str, object]) -> None:
+    """Turn ``tcgen05_split_k_cluster`` off: set ``False`` where the search
+    samples splits (the key is part of its space), else removed."""
+    if state.search_enabled and bool(surface.split_k_search_choices(state)):
+        config[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = False
+    else:
+        config.pop(TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY, None)
+
+
+def _one_cta_cluster_split_k_smem_fits(
     state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether a one-CTA K-split cluster config's AB ring, C ring (if any) and
+    receive buffer fit the CTA's shared memory (``smem._config_arena_fits``,
+    which adds the buffer and drops the C ring for the thread-owned direct
+    store)."""
+    view = facts._matmul_config_view(state, config)
+    if view is None:
+        return False
+    blocks, m_index, n_index, k_index = view
+    bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
+    stages = config.get("tcgen05_ab_stages", 2)
+    c_stages = config.get("tcgen05_c_stages", 2)
+    if not all(type(value) is int for value in (bm, bn, bk, stages, c_stages)):
+        return False
+    splits = tcgen05_cluster_split_k(config)
+    thread_owned = tcgen05_one_cta_cluster_split_k_config_thread_owned(
+        config, bm=cast("int", bm), bn=cast("int", bn), splits=splits
+    )
+    subtile = (
+        None
+        if thread_owned
+        else tcgen05_one_cta_cluster_split_k_subtile(
+            bm=cast("int", bm),
+            bn=cast("int", bn),
+            splits=splits,
+        )
+    )
+    return smem._config_arena_fits(
+        state,
+        config,
+        bm=cast("int", bm),
+        bn=cast("int", bn),
+        bk=cast("int", bk),
+        cluster_m=1,
+        ab_stages=cast("int", stages),
+        c_stages=0 if thread_owned else cast("int", c_stages),
+        epi_subtile_n=None if subtile is None else subtile[1],
+    )
+
+
+def _one_cta_cluster_split_k_refusal(
+    state: CuteTcgen05Config, config: dict[str, object], split: int
 ) -> str | None:
-    """Why the 4-CTA cluster cannot split the tile's K
-    (``tcgen05_cluster_split_k``), judged from the config keys and the
-    bind-time facts ``cute_mma``'s envelope reads, or ``None``: the
-    role-local persistent CtaGroup.TWO pipeline on the static scheduler with
-    one A/B-load warp and one epilogue warp group storing through the
-    TMA-store epilogue, over a plain unbatched GEMM of whole tiles whose K
-    splits into whole halves."""
+    """Why a one-CTA tile cannot split its K over the ``split`` CTAs of a
+    ``(1, split, 1)`` cluster (``tcgen05_split_k_cluster``), judged from the
+    config keys and the bind-time facts ``cute_mma``'s envelope reads, or
+    ``None``: the cluster split's envelope (``_cluster_split_k_refusal``) on
+    the role-local persistent one-CTA pipeline, a K of whole
+    ``split * block_k`` slices, and either a subtile-owned TMA-store partition
+    (``tcgen05_one_cta_cluster_split_k_subtile``) or a thread-owned direct
+    store (``tcgen05_one_cta_cluster_split_k_thread_owned``)."""
+    reason = _cluster_split_k_refusal(state, config, split=split)
+    if reason is not None:
+        return reason
+    view = facts._matmul_config_view(state, config)
+    assert view is not None
+    blocks, m_index, n_index, _k_index = view
+    bm, bn = blocks[m_index], blocks[n_index]
+    prefix = (
+        f"{TCGEN05_SPLIT_K_CONFIG_KEY}={split} on a one-CTA "
+        f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster needs "
+    )
+    if bm not in (64, TCGEN05_ONE_CTA_MAX_BLOCK_M):
+        return prefix + "the one-CTA tcgen05 MMA (block_m 64 or 128)"
+    assert isinstance(bm, int) and isinstance(bn, int)
+    thread_owned = tcgen05_one_cta_cluster_split_k_config_thread_owned(
+        config, bm=bm, bn=bn, splits=split
+    )
+    if (
+        not thread_owned
+        and tcgen05_one_cta_cluster_split_k_subtile(bm=bm, bn=bn, splits=split) is None
+    ):
+        return prefix + (
+            "either 32- or 16-column epilogue subtiles in a multiple of "
+            f"{split} or a thread-owned direct-store tile (block_n a multiple "
+            f"of 8, block_m * block_n <= 64 * 128), not {bm}x{bn}"
+        )
+    if (
+        config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY) is not None
+        or any(config.get(key) is not None for key in TCGEN05_LAYOUT_OVERRIDES_KEYS)
+        # a hierarchical (radix) destination stores on its own subtile
+        or state.matmul_radix_store
+    ):
+        # codegen picks the subtile (``tcgen05_one_cta_cluster_split_k_subtile``
+        # or the default direct-store subtile)
+        return prefix + (
+            f"its own epilogue subtile: no {TCGEN05_EPI_SUBTILE_N_CONFIG_KEY}, "
+            "layout override or hierarchical destination"
+        )
+    return None
+
+
+def _cluster_split_k_refusal(
+    state: CuteTcgen05Config, config: dict[str, object], *, split: int = 2
+) -> str | None:
+    """Why a cluster cannot split the tile's K (``tcgen05_cluster_split_k``),
+    judged from the config keys and the bind-time facts ``cute_mma``'s
+    envelope reads, or ``None``: the role-local persistent pipeline on the
+    static scheduler with one A/B-load warp and one 4-warp epilogue group,
+    over a plain unbatched GEMM of whole tiles whose K splits into ``split``
+    whole slices of ``block_k``."""
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
-    reason = f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 cluster needs "
+    is_one_cta = tcgen05_cluster_split_k_one_cta(config)
+    reason = (
+        f"{TCGEN05_SPLIT_K_CONFIG_KEY}={split} on a one-CTA "
+        f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster needs "
+        if is_one_cta
+        else f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 cluster needs "
+    )
     if (
         config.get("pid_type") not in ("persistent_blocked", "persistent_interleaved")
         or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent")
@@ -1984,11 +2182,12 @@ def _cluster_split_k_refusal(
         )
         or config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
         or config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1) != 1
+        or epi_warps_knob(config) != 4
     ):
         return reason + (
             "the static persistent scheduler (a persistent pid_type, no "
             "scheduler, C-input or store warp, tcgen05_l2_swizzle_size=1) with "
-            "one A/B-load warp and one epilogue warp group"
+            "one A/B-load warp and one 4-warp epilogue group"
         )
     if state.persistent_reserved_sms > 0:
         # The grid runs one cluster per tile (``Tcgen05PersistentProgramIDs``),
@@ -2007,24 +2206,50 @@ def _cluster_split_k_refusal(
             "an epilogue over the accumulator alone (no auxiliary tensor) "
             "storing one subtile per round"
         )
-    # The exchange renders in the TMA-store epilogue only, which codegen
-    # takes for TMA-loaded operands and an output a TensorMap addresses
-    # (``matmul_operands_tma_provable``); the search samples the
-    # register-direct store on every plain tcgen05 kernel.
-    if config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY) == TCGEN05_C_STORE_MODE_DIRECT:
-        return reason + (
-            "the TMA-store epilogue its pairs exchange their partials in "
-            f"({TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_NORMAL!r})"
-        )
-    if not state.matmul_operands_tma_provable:
-        return reason + (
-            "TMA-loaded operands and an output a TensorMap addresses (16-byte "
-            "aligned bases and outer strides) for its TMA-store epilogue"
-        )
     if view is None or extents is None:
         return reason + "compile-time static extents"
     blocks, m_index, n_index, k_index = view
     bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
+    c_store_mode = config.get(
+        TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
+    )
+    thread_owned = (
+        is_one_cta
+        and type(bm) is int
+        and type(bn) is int
+        and tcgen05_one_cta_cluster_split_k_config_thread_owned(
+            config, bm=bm, bn=bn, splits=split
+        )
+    )
+    # The subtile-owned exchange renders in the TMA-store epilogue only
+    # (``normal`` + TMA-provable output); the thread-owned one-CTA exchange
+    # stores directly with ``CopyR2GOp`` (``normal`` or ``direct``, TMA inputs
+    # only). Diagnostic ``skip_epilogue_store`` drops the exchange and is
+    # refused for both.
+    if thread_owned:
+        if c_store_mode not in (
+            TCGEN05_C_STORE_MODE_NORMAL,
+            TCGEN05_C_STORE_MODE_DIRECT,
+        ):
+            return reason + (
+                "a non-suppressed store mode "
+                f"({TCGEN05_C_STORE_MODE_CONFIG_KEY} in "
+                f"({TCGEN05_C_STORE_MODE_NORMAL!r}, "
+                f"{TCGEN05_C_STORE_MODE_DIRECT!r}))"
+            )
+        if not state.matmul_inputs_tma_provable:
+            return reason + "TMA-loaded A and B operands"
+    else:
+        if c_store_mode != TCGEN05_C_STORE_MODE_NORMAL:
+            return reason + (
+                "the TMA-store epilogue its pairs exchange their partials in "
+                f"({TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_NORMAL!r})"
+            )
+        if not state.matmul_operands_tma_provable:
+            return reason + (
+                "TMA-loaded operands and an output a TensorMap addresses (16-byte "
+                "aligned bases and outer strides) for its TMA-store epilogue"
+            )
     k = cast("tuple[int, int, int]", extents)[2]
     if not (
         type(bm) is int
@@ -2032,9 +2257,11 @@ def _cluster_split_k_refusal(
         and type(bk) is int
         and isinstance(k, int)
         and facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
-        and k % (2 * bk) == 0
+        and k % (split * bk) == 0
     ):
-        return reason + "whole tiles and a K that splits into whole halves of block_k"
+        return reason + (
+            f"whole tiles and a K that splits into {split} whole slices of block_k"
+        )
     return None
 
 
@@ -3663,18 +3890,102 @@ def _normalize_warp_register_reallocation(
             )
 
 
-def _normalize_dense_aligned_n(
+def _normalize_swap_ab_knob(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    """Validate or repair the per-config ``tcgen05_swap_ab`` knob.
+
+    ``tcgen05_swap_ab=True`` runs a proved N-major or K-major B dense GEMM
+    transposed (``C^T = B^T A^T``) on a CTA-pair aligned-N tile
+    (``tcgen05_tile_n > 0``, ``tcgen05_cluster_n=1``), including swapped
+    M-paired tiles (``block_sizes[n_index] == 512``) when admitted. When
+    ``tcgen05_swap_ab`` is not True, any tcgen05 sample with ``block_n > 256``
+    is demoted back to 256."""
+    if config.get(SWAP_AB_KEY) is True:
+        if (
+            state.swapped_dense_gemm_facts is None
+            or config.get(TILE_N_KEY, 0) == 0
+            or one_cta_aligned_n_config(config)
+        ):
+            if fix_invalid:
+                config[SWAP_AB_KEY] = False
+            else:
+                raise InvalidConfig(
+                    "tcgen05_swap_ab=True requires a proved swappable dense "
+                    "GEMM with a CTA-pair tcgen05_tile_n"
+                )
+        elif config.get("tcgen05_cluster_n", 1) != 1:
+            if fix_invalid:
+                config["tcgen05_cluster_n"] = 1
+            else:
+                raise InvalidConfig(
+                    "tcgen05_swap_ab=True runs no N cluster (tcgen05_cluster_n=1)"
+                )
+    if config.get(SWAP_AB_KEY) is not True:
+        view = facts._matmul_config_view(state, config)
+        if view is not None:
+            block_m = view[0][view[1]]
+            block_n = view[0][view[2]]
+            tile_n = config.get(TILE_N_KEY, 0)
+            n_paired_explicit = (
+                block_m == TCGEN05_TWO_CTA_BLOCK_M
+                and block_n == 2 * TCGEN05_TWO_CTA_BLOCK_N
+                and config.get("tcgen05_cluster_m", 2) == 2
+                and config.get("tcgen05_cluster_n", 1) == 1
+                and config.get("tcgen05_acc_stages", 2) == 2
+                and config.get("pid_type")
+                in ("persistent_blocked", "persistent_interleaved")
+                and config.get(
+                    TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent"
+                )
+                == "static_persistent"
+                and (
+                    tile_n in N_PAIRED_ALIGNED_N_CHOICES
+                    or (not fix_invalid and tile_n in (0, None))
+                )
+            )
+            if (
+                config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+                == MATMUL_FAMILY_TCGEN05
+                and isinstance(block_n, int)
+                and not isinstance(block_n, bool)
+                and block_n > TCGEN05_TWO_CTA_BLOCK_N
+                and not n_paired_explicit
+            ):
+                if fix_invalid:
+                    blocks = list(view[0])
+                    blocks[view[2]] = TCGEN05_TWO_CTA_BLOCK_N
+                    config["block_sizes"] = blocks
+                elif state.swapped_dense_gemm_facts is not None:
+                    raise InvalidConfig(
+                        f"block_n={block_n} > {TCGEN05_TWO_CTA_BLOCK_N} "
+                        "requires tcgen05_swap_ab=True (swapped M-paired tiles)"
+                    )
+
+
+def _normalize_dense_aligned_n(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    fix_invalid: bool,
+    _allow_swap_flip: bool = True,
+) -> None:
+    _normalize_swap_ab_knob(state, config, fix_invalid=fix_invalid)
     width = config.get(TILE_N_KEY, 0)
     if type(width) is int and width == 0:
         return
-    if type(width) is not int or width not in ALIGNED_N_CHOICES:
+    if type(width) is not int or width not in ALL_ALIGNED_N_CHOICES:
         raise InvalidConfig(
             "tcgen05_tile_n requires an aligned non-power-of-two N width"
         )
+    n_paired_width = width in N_PAIRED_ALIGNED_N_CHOICES
+    swapped = (
+        config.get(SWAP_AB_KEY) is True and state.swapped_dense_gemm_facts is not None
+    )
     if (
         fix_invalid
+        and not swapped
+        and not n_paired_width
         and facts._one_cta_aligned_n_block_m(state) is not None
         and (
             one_cta_aligned_n_config(config)
@@ -3688,72 +3999,111 @@ def _normalize_dense_aligned_n(
         _fix_one_cta_aligned_n(state, config, width)
     elif fix_invalid:
         view = facts._matmul_config_view(state, config)
-        block_m = facts._dense_aligned_n_block_m(state)
+        block_ms = (
+            facts._swapped_dense_aligned_n_block_ms(state)
+            if swapped
+            else facts._dense_aligned_n_block_ms(state)
+        )
+        block_m = (
+            (block_ms[0] if block_ms else None)
+            if swapped
+            else facts._dense_aligned_n_block_m(state)
+        )
         m_paired = False
         if view is not None and block_m is not None:
             blocks, mi, ni, ki = view
+            if swapped:
+                mi, ni = ni, mi
             blocks = list(blocks)
-            # a sampled pair M the family runs stays (the 128-row pair where
-            # ``dense_aligned_n_block_ms`` admits it, the M-paired tile), any
-            # other takes the default
-            if blocks[mi] not in facts._dense_aligned_n_block_ms(state):
+            if n_paired_width:
+                # N-paired aligned-N tiles pair along N only (block_m=256).
+                blocks[mi] = TCGEN05_TWO_CTA_BLOCK_M
+            elif blocks[mi] not in block_ms:
+                # a sampled pair M the family runs stays (the 128-row pair where
+                # ``dense_aligned_n_block_ms`` admits it, the M-paired tile), any
+                # other takes the default
                 blocks[mi] = block_m
             m_paired = blocks[mi] == 2 * TCGEN05_TWO_CTA_BLOCK_M
             blocks[ni] = carrier_n(width)
-            if facts._dense_aligned_n_sixteen_bit(state):
+            if swapped or n_paired_width or facts._dense_aligned_n_sixteen_bit(state):
                 blocks[ki] = DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
             elif blocks[ki] not in (64, 128):
                 blocks[ki] = 64
             config["block_sizes"] = blocks
         acc_stages = config.get("tcgen05_acc_stages", 2)
-        # (the M-paired tile holds one subtile in each accumulator stage)
-        if type(acc_stages) is not int or acc_stages not in (1, 2) or m_paired:
+        # (M- or N-paired tiles hold one subtile in each accumulator stage)
+        if (
+            type(acc_stages) is not int
+            or acc_stages not in (1, 2)
+            or m_paired
+            or n_paired_width
+        ):
             acc_stages = 2
         store_mode = config.get("tcgen05_c_store_mode", "normal")
-        dense = state.dense_gemm_facts
-        if store_mode not in ("normal", "direct") or (
-            store_mode == "direct"
-            and dense is not None
-            and (
-                (
-                    dense.output_column_major
-                    and facts._dense_aligned_n_sixteen_bit(state)
+        dense = state.swapped_dense_gemm_facts if swapped else state.dense_gemm_facts
+        if (
+            n_paired_width
+            or store_mode not in ("normal", "direct")
+            or (
+                store_mode == "direct"
+                and dense is not None
+                and (
+                    (
+                        dense.output_column_major
+                        and (swapped or facts._dense_aligned_n_sixteen_bit(state))
+                    )
+                    or dense.extended_epilogue
                 )
-                or dense.extended_epilogue
             )
         ):
-            # (a 16-bit column-major output, and an epilogue that adds an
-            # auxiliary operand or applies an elementwise op, store through
-            # the D ring only, dense_aligned_n_plan)
+            # (a 16-bit column-major output, an N-paired tile, and an epilogue
+            # that adds an auxiliary operand or applies an elementwise op store
+            # through the D ring only, dense_aligned_n_plan)
             store_mode = "normal"
+        if n_paired_width:
+            config["tcgen05_c_stages"] = 2
         # The 16-bit pair admits its own L2 grouping, N pairing, and M pairing
         # (cluster_m=4 B-multicast); keep a sampled value the plan accepts
         # instead of the family default.
         sampled = {
             key: config[key]
-            for key in ("tcgen05_cluster_m", "tcgen05_cluster_n", "l2_groupings")
+            for key in (
+                ("l2_groupings",)
+                if n_paired_width
+                else ("tcgen05_cluster_m", "l2_groupings")
+                if swapped
+                else ("tcgen05_cluster_m", "tcgen05_cluster_n", "l2_groupings")
+            )
             if key in config
         }
         # ... and the epilogue-issued residual ring with its depth, where the
         # plan prices it (``dense_aligned_n_plan``'s staged aux rings); the
         # family's default is the register reads.
-        sampled_aux = {
-            key: config[key]
-            for key in (
-                TCGEN05_AUX_LOAD_MODE_CONFIG_KEY,
-                TCGEN05_AUX_STAGES_CONFIG_KEY,
-            )
-            if key in config
-        }
-        sampled_clc = {
-            key: config[key]
-            for key in (
-                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY,
-                TCGEN05_STRATEGY_CONFIG_KEY,
-                TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY,
-            )
-            if key in config
-        }
+        sampled_aux = (
+            {}
+            if swapped or n_paired_width
+            else {
+                key: config[key]
+                for key in (
+                    TCGEN05_AUX_LOAD_MODE_CONFIG_KEY,
+                    TCGEN05_AUX_STAGES_CONFIG_KEY,
+                )
+                if key in config
+            }
+        )
+        sampled_clc = (
+            {}
+            if swapped or n_paired_width
+            else {
+                key: config[key]
+                for key in (
+                    TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY,
+                    TCGEN05_STRATEGY_CONFIG_KEY,
+                    TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY,
+                )
+                if key in config
+            }
+        )
         # The family's producer runs one or two A/B-load warps (the plan
         # does not pin them, ``dense_aligned_n_plan``); the sample's count
         # stays, which ``_fix_ab_load_warps_search_config`` checks last.
@@ -3769,7 +4119,7 @@ def _normalize_dense_aligned_n(
             "pid_type"
         ) not in ("persistent_interleaved", "persistent_blocked"):
             config["pid_type"] = facts._preferred_persistent_pid_type(state)
-        if facts._dense_aligned_n_sixteen_bit(state):
+        if swapped or facts._dense_aligned_n_sixteen_bit(state):
             # A configured subtile that does not partition the physical
             # width is dropped rather than leaving the family.
             subtile = config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)
@@ -3794,6 +4144,16 @@ def _normalize_dense_aligned_n(
             ):
                 config.update(sampled_aux)
     plan = facts._dense_aligned_n_plan(state, config)
+    if plan is None and fix_invalid and state.swapped_dense_gemm_facts is not None:
+        if _allow_swap_flip:
+            config[SWAP_AB_KEY] = not swapped
+            _normalize_dense_aligned_n(
+                state, config, fix_invalid=True, _allow_swap_flip=False
+            )
+            return
+        config[TILE_N_KEY] = 0
+        config[SWAP_AB_KEY] = False
+        return
     if plan is None:
         raise InvalidConfig(
             "tcgen05_tile_n requires a proved dense paired GEMM (dense_aligned_n_plan): "
@@ -3805,7 +4165,10 @@ def _normalize_dense_aligned_n(
             "its epi_tma ring on the 256-row pair at 2-4 stages) or applies an "
             "elementwise op to the accumulator, for the "
             "M-paired tile (block_m=512) whole 512-row M tiles of a plain "
-            "GEMM and both accumulator stages, an "
+            "GEMM and both accumulator stages, for an N-paired tile "
+            "(288..480) block_m=256, bk=64, K-major B, plain epilogue, "
+            "acc_stages=2, c_stages=2, normal store, whole M/K, and "
+            "N % width == 0 or > width // 2, an "
             "epilogue subtile that divides the physical width, and a "
             "persistent pid type (FP32 outputs with a partial last K tile "
             "have none); or, with tcgen05_cluster_m=1, the single-CTA tile "
@@ -6117,6 +6480,20 @@ def _validate_direct_entry_ab_stage_envelope(
         return
     ab_stages = config.get("tcgen05_ab_stages")
     one_cta_limit = smem._one_cta_pipeline_stage_limit(state, config)
+    if fix_invalid and one_cta_limit == 0 and tcgen05_cluster_split_k_one_cta(config):
+        # A one-CTA K-split cluster whose receive buffer leaves no room for
+        # one AB stage drops the cluster, as ``_normalize_split_k_cluster``
+        # does where the buffer does not fit, and the tile's ring is judged
+        # without the buffer. This check can run first
+        # (``normalize_pre_pid_type``, and the one-CTA pipeline's early
+        # return in ``_fix_search_config_body``): without it, fp8
+        # 512x512x16384 sampled on a 128x256x256 tile split over 8 CTAs (a
+        # 96 KB AB stage beside a 112 KB receive buffer) raised
+        #     InvalidConfig: one-CTA FP8 pipeline and output store ring
+        #     exceed per-CTA shared memory (maximum AB stages: 0)
+        # from the fix pass, and the search's draw failed.
+        _drop_split_k_cluster(state, config)
+        one_cta_limit = smem._one_cta_pipeline_stage_limit(state, config)
     if one_cta_limit is not None and type(ab_stages) is int:
         if 0 < ab_stages <= one_cta_limit:
             return
@@ -7750,6 +8127,7 @@ def normalize_pre_pid_type(
     if state.search_enabled:
         _normalize_member_group(state, config, fix_invalid=fix_invalid)
         _normalize_swap_ab_clusters(state, config, fix_invalid=fix_invalid)
+        _normalize_swap_ab_knob(state, config, fix_invalid=fix_invalid)
         for key, fragment in optional_fragments.items():
             if key in config:
                 if key == "tcgen05_ab_stages" and (
@@ -8317,6 +8695,7 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     # be illegal on that pair.
     _normalize_warp_register_reallocation(state, config, fix_invalid=True)
     _normalize_grouped_grid_multiplier(config, fix_invalid=True)
+    _normalize_split_k_cluster(state, config, fix_invalid=True)
     _normalize_split_k(state, config, fix_invalid=True)
     _normalize_split_k_exchange(state, config, fix_invalid=True)
     _normalize_fallback_cluster(state, config, fix_invalid=True)
@@ -8366,10 +8745,14 @@ def _fix_ab_load_warps_search_config(
         # the flat 8-warp role layout keeps one A/B-load warp
         and config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY) is not True
         # codegen admits the shared producer on one MMA subtile per tile
-        # (``cute_mma``'s admission): a 512-row M-paired tile
-        # (``_m_pair_block_m_is_valid``) runs two 256-row subtiles
+        # (``cute_mma``'s admission): a 512-row M-paired tile or N-paired tile
+        # runs two subtiles
         and view is not None
-        and view[0][view[1]] != 2 * TCGEN05_TWO_CTA_BLOCK_M
+        and view[0][view[2] if config.get(SWAP_AB_KEY) is True else view[1]]
+        != 2 * TCGEN05_TWO_CTA_BLOCK_M
+        and view[0][view[1] if config.get(SWAP_AB_KEY) is True else view[2]]
+        != 2 * TCGEN05_TWO_CTA_BLOCK_N
+        and config.get(TILE_N_KEY, 0) not in N_PAIRED_ALIGNED_N_CHOICES
         # each warp's waits are ``load_warps`` ring slots apart, which the
         # ring must cover (``cute_mma``'s admission)
         and type(config.get("tcgen05_ab_stages")) is int
@@ -8467,11 +8850,14 @@ def one_tile_ab_stage_cap(
     ):
         return None
     block_sizes, m_index, n_index, k_index = view
+    m, n, k = cast("tuple[int, int, int]", extents)
+    if config.get(SWAP_AB_KEY) is True:
+        m_index, n_index = n_index, m_index
+        m, n = n, m
     bm, bn, bk = block_sizes[m_index], block_sizes[n_index], block_sizes[k_index]
     width = config.get(TILE_N_KEY) or bn
     if any(type(value) is not int or value <= 0 for value in (bm, width, bk)):
         return None
-    m, n, k = cast("tuple[int, int, int]", extents)
     cap = max(2, -(-k // cast("int", bk)))
     if stages <= cap:
         return None
@@ -9036,6 +9422,7 @@ def normalize_strategy(
         config[TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY] = False
     # ``fix_search_config`` judged a sampled split on the repaired tuple;
     # the strict pass judges an explicit one here, on the same facts.
+    _normalize_split_k_cluster(state, config, fix_invalid=fix_invalid)
     _normalize_split_k(state, config, fix_invalid=fix_invalid)
     _normalize_split_k_exchange(state, config, fix_invalid=fix_invalid)
     _normalize_standalone_clc_grid_z(state, config, fix_invalid=fix_invalid)
@@ -9052,3 +9439,4 @@ def normalize_strategy(
     # config off its schedule
     _normalize_member_group(state, config, fix_invalid=fix_invalid)
     _normalize_swap_ab_clusters(state, config, fix_invalid=fix_invalid)
+    _normalize_swap_ab_knob(state, config, fix_invalid=fix_invalid)
