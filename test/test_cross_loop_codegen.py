@@ -1273,6 +1273,25 @@ def guarded_wide_column_fanin(
     static_shapes=True,
     autotune_effort="none",
 )
+def counter_after_barrier(x: torch.Tensor) -> torch.Tensor:
+    """Root 1 reads all of root 0 (a root barrier); root 2 reads root 1's tile
+    and root 0's tile (each a counter, root 0's ordered by root 1's)."""
+    shifted = torch.empty_like(x)
+    scaled = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        shifted[tile] = x[tile] + 1
+    for tile in hl.tile(x.size(0), block_size=64):
+        scaled[tile] = x[tile] * shifted[:].sum()
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = scaled[tile] + shifted[tile]
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
 def wide_column_fanin(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """A producer with more tasks than workers read by column tiles over every
     row (each column tile's last task in the last row) and by its first row."""
@@ -4414,6 +4433,42 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
     @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+    def test_a_counter_orders_what_its_producer_waited_for(self) -> None:
+        # Root 1 waits on root 0's barrier before releasing its counter, so
+        # root 2's wait on that counter orders root 0 too: root 2 waits on no
+        # counter of root 0's, and root 0 publishes none.
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        original_build = cross_loop_codegen.build_static_pipeline_plan
+        plans = []
+
+        def record(**kwargs: Any):
+            plans.append(original_build(**kwargs))
+            return plans[-1]
+
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        with mock.patch.object(
+            cross_loop_codegen, "build_static_pipeline_plan", side_effect=record
+        ):
+            code_and_output(counter_after_barrier, (x,), **config)
+        shifted = x + 1
+        for _ in range(10):
+            out = output_only(counter_after_barrier, (x,), **config)
+            torch.testing.assert_close(
+                out, x * shifted.sum() + shifted, rtol=1e-4, atol=1e-3
+            )
+        for plan in plans:
+            self.assertIn((0, 1), plan.root_barrier_edges)
+            ((producer,),) = [counter.producers for counter in plan.readiness_counters]
+            self.assertEqual(producer.producer_root, 1)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
     def test_held_arrivals_carry_the_root_barrier_arrival(self) -> None:
         # Root 0 publishes two counters (column tiles, held to the last wave;
         # the first row's, released in the first) and, forced here, a root
@@ -5825,6 +5880,7 @@ _BOUNDS = (
 # CPU arguments for the oracle: the kernels of one tensor by its rank (1-D
 # and 3-D listed, the rest 2-D), every other kernel its own.
 _ORACLE_RANK = {
+    "counter_after_barrier": 1,
     "direct_nested_continuation": 1,
     "fixed_block_dense_span_chain": 1,
     "offset_affine_chain": 1,
