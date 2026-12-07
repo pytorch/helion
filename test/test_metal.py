@@ -42,6 +42,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
+from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
@@ -7500,30 +7501,67 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
             lane_store_twice, _LANE_CONFIG, "out stored twice in its lane loop", x
         )
 
-    def test_store_beside_an_argument_rejected(self) -> None:
-        """``kernel(x, x)`` stores each tile of x before summing it; the split
-        would load x in the fold pass, ahead of the final pass's store."""
+    @unittest.skipUnless(
+        hasattr(torch._C, "_mps_host_alias_storage"),
+        reason="needs MPS allocator ownership proof",
+    )
+    def test_store_beside_a_disjoint_argument_matches_torch(self) -> None:
         x = torch.randn(32, 40, device=DEVICE)
-        self._assert_rejected(
-            lane_store_beside_argument,
-            _LANE_CONFIG,
-            "out is stored in its lane loop and may share memory with x",
-            x,
-            x,
-        )
+        out = torch.empty_like(x)
+        sums, lane_loops = self._run(lane_store_beside_argument, _LANE_CONFIG, x, out)
+        self.assertEqual(lane_loops, 2)
+        torch.testing.assert_close(out, x * 2.0)
+        torch.testing.assert_close(sums, x.sum(-1))
 
-    def test_stores_into_two_arguments_rejected(self) -> None:
-        """``kernel(x, a, a)``: the split stores a, which needs no sum, in the
-        first pass and b in the final pass, so b's value would win."""
+    @unittest.skipUnless(
+        hasattr(torch._C, "_mps_host_alias_storage"),
+        reason="needs MPS allocator ownership proof",
+    )
+    def test_store_beside_an_aliasing_argument_rejected(self) -> None:
+        """The split would load x in the fold pass, before its per-lane stores."""
+        x = torch.randn(32, 40, device=DEVICE)
+        bound = lane_store_beside_argument.bind((x, torch.empty_like(x)))
+        run = bound.compile_config(_LANE_CONFIG)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "overlaps x in memory"):
+            run(x, x)
+
+    @unittest.skipUnless(
+        hasattr(torch._C, "_mps_host_alias_storage"),
+        reason="needs MPS allocator ownership proof",
+    )
+    def test_stores_into_aliasing_arguments_rejected(self) -> None:
+        """The split reorders the two stores, so b would incorrectly win."""
         x = torch.randn(16, 16, device=DEVICE)
-        self._assert_rejected(
-            lane_stores_into_two_arguments,
-            _LANE_CONFIG,
-            "a is stored in its lane loop and may share memory with b",
-            x,
-            torch.empty(16, device=DEVICE),
-            torch.empty(16, device=DEVICE),
-        )
+        out = torch.empty(16, device=DEVICE)
+        bound = lane_stores_into_two_arguments.bind((x, out, torch.empty_like(out)))
+        run = bound.compile_config(_LANE_CONFIG)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "overlaps b in memory"):
+            run(x, out, out)
+
+    def test_store_loop_repeated_per_lane_runs_without_ownership_check(self) -> None:
+        """With tile_m on lanes, placement repeats the tile_n loop, which
+        stores to out, once per lane.  That ran unchecked before; without the
+        MPS allocator's ownership check (Torch 2.9 to 2.11) it still runs on
+        separate tensors, and only a call whose tensors overlap is refused."""
+        x = torch.randn(32, 40, device=DEVICE)
+        out = torch.empty_like(x)
+        config = helion.Config(block_sizes=[4, 16], num_threads=[1, 16])
+        with patch.object(torch._C, "_mps_host_alias_storage", None, create=True):
+            sums, lane_loops = self._run(lane_store_beside_argument, config, x, out)
+            torch.testing.assert_close(out, x * 2.0)
+            torch.testing.assert_close(sums, x.sum(-1))
+            # A lane split is admitted only on a proof this Torch cannot give.
+            self._assert_rejected(
+                lane_store_beside_argument,
+                _LANE_CONFIG,
+                "out is stored in its lane loop and may share memory with x",
+                x,
+                out,
+            )
+        self.assertEqual(lane_loops, 1)
+        run = lane_store_beside_argument.bind((x, out)).compile_config(config)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "out overlaps x in memory"):
+            run(x, x)
 
     def test_enclosing_device_lane_loop_rejected(self) -> None:
         """k in lanes re-runs the n loop, carry updates included, per k lane."""
@@ -8692,6 +8730,27 @@ class TestMetalLaneFold(unittest.TestCase):
     Each thread walks its share of the dim in a lane loop, folds its lanes,
     then combines the folds across threads.
     """
+
+    def test_persistent_fold_beside_half_row_slices(self) -> None:
+        for width in (128, 256):
+            with self.subTest(width=width):
+                heads = 2048 // width
+                x = torch.randn(33, heads, width, dtype=torch.bfloat16)
+                angle = torch.randn(33, width, dtype=torch.bfloat16)
+                config = helion.Config(block_sizes=[32, heads], num_warps=4)
+                actual, _, _ = run_with_msl(
+                    folded_rms_rotary, (x.to(DEVICE), angle.to(DEVICE)), config
+                )
+
+                assert isinstance(actual, torch.Tensor)
+                row = x.float()
+                row = row * torch.rsqrt(row.square().mean(-1, keepdim=True) + 1e-6)
+                lo, hi = row.chunk(2, -1)
+                a, b = angle.float().unsqueeze(1).chunk(2, -1)
+                expected = torch.cat((lo * a - hi * b, lo * b + hi * a), -1)
+                torch.testing.assert_close(
+                    actual.cpu(), expected.to(x.dtype), atol=2e-3, rtol=1.6e-2
+                )
 
     def _run(
         self,

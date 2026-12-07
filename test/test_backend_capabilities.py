@@ -195,7 +195,9 @@ class TestCapabilityHooks(unittest.TestCase):
         nothing before a root was lowered.  Its ``finish_device_loop_body``
         records the thread axes a finished loop gave its blocks, for a
         reduction after the loop, which ``test_metal_exited_reduction.py``
-        tests."""
+        tests.  Its ``finalize_kernel_def`` records the alias checks of the
+        kernel's stores, which ``test_metal_repeated_loop.py`` tests, and its
+        ``new_device_state`` starts them empty."""
         arg = SimpleNamespace()
         ctx = SimpleNamespace(
             device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
@@ -221,7 +223,9 @@ class TestCapabilityHooks(unittest.TestCase):
                         backend.finish_device_loop_body(arg, arg, outputs, {})
                     )
                 self.assertEqual(outputs, [arg])
-                if name != "gluon":  # gluon finalizes its ring and pipelining
+                # gluon finalizes its ring and pipelining; Metal records the
+                # alias checks of the kernel's stores on its device function.
+                if name not in ("gluon", "metal"):
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
                 result = backend.finalize_host_statements(arg, arg, statements)
@@ -263,7 +267,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertFalse(backend.roots_fissioned(arg))
                 self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())
-                self.assertIsNone(backend.new_device_state(arg))
+                # Metal's holds the storage pairs its launch checks, none yet.
+                self.assertEqual(
+                    backend.new_device_state(arg), {} if name == "metal" else None
+                )
                 surface = backend.config_spec_extension()
                 self.assertIsNone(surface.explain_unavailable_key("block_sizes", arg))
                 self.assertIsNone(
