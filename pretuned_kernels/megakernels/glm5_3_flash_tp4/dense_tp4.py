@@ -178,11 +178,13 @@ def glmf_dense_tp4(
         act_q_groups[g_t, g_tile.begin, :, :] = g_packed
         act_scale_groups[g_t, g_tile.begin, :] = g_bs
 
-    # 3. down per (128-row tile, K split): BF16 partials into this rank's
-    # symmetric buffer (the boundary's all-reduce sums every rank's splits: no
-    # combine root)
+    # 3. down per (128-row tile, K split, up to 16 rows): BF16 partials into this
+    # rank's symmetric buffer (the boundary's all-reduce sums every rank's
+    # splits: no combine root). Over 16 rows each W2 tile streams once per 16
+    # rows: 64 tasks without a second K split's all-reduce bytes (4 requests:
+    # 29.1 -> 24.9 us a launch)
     for w_m, w_t, w_s in hl.tile(
-        [hidden, tokens, down_splits], block_size=[128, lanes(tokens), 1]
+        [hidden, tokens, down_splits], block_size=[128, min(16, lanes(tokens)), 1]
     ):
         w_alpha = hl.load(scales, [3])
         w_acc = hl.zeros([w_m, w_t], dtype=torch.float32)
