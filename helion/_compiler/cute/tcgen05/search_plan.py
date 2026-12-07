@@ -2199,6 +2199,10 @@ def enable_cute_tcgen05_search(
     output_stores: int = 1,
     plain_epilogue: bool = False,
     radix_store: bool = False,
+    member_count: int = 1,
+    member_b_k_major: bool = True,
+    member_major: bool = False,
+    member_major_offered: bool = False,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2207,10 +2211,18 @@ def enable_cute_tcgen05_search(
     ``plain_epilogue``: the epilogue stores the tile once and reads no other
     tensor (the 128-row pairs' plain GEMMs); ``radix_store``: it stores
     through a hierarchical (view/permute) destination layout
-    (``radix_store``), which the 128-row pairs do not render.
+    (``radix_store``), which the 128-row pairs do not render;
+    ``member_count``: a members loop stacking that many B tiles into one MMA
+    (``CuteTcgen05Config.member_count``); ``member_major``: on member-major
+    tiles instead, ``member_major_offered``: either, by the
+    ``tcgen05_member_major`` knob.
     """
     env = CompileEnvironment.current()
     spec = env.config_spec
+    spec.tcgen05.member_count = member_count
+    spec.tcgen05.member_b_k_major = member_b_k_major
+    spec.tcgen05.member_major = member_major
+    spec.tcgen05.member_major_offered = member_major_offered
     facts.register_mma_analysis(
         spec.tcgen05,
         m_block_id=m_block_id,
@@ -2417,6 +2429,10 @@ def enable_cute_tcgen05_search(
         allow_whole_k_persistent_pid_types = static_k % max_search_k == 0 and (
             output_edge_shape
             or (static_m % max_search_m == 0 and static_n % max_search_n == 0)
+            # a members loop runs on the persistent producer only, its edge
+            # tiles clipped by the TMA loads and stores (8000x1000x4096 and
+            # 4000x712x1024 exact on GB300)
+            or member_count > 1
         )
         allow_small_n_persistent_pid_types = (
             plan.is_small_n
@@ -2469,7 +2485,13 @@ def enable_cute_tcgen05_search(
             allow_whole_k_persistent_pid_types
             and max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
             and (
-                max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
+                # a members loop's pair stacks its members' B tiles: a
+                # 192-column stack (three 64-wide members) runs it as well
+                (
+                    max_search_n * member_count >= 192
+                    if member_count > 1 and not member_major
+                    else max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
+                )
                 # a GEMM one narrow N tile wide runs the 256 x N pair, unless
                 # a registered block size leaves its 256 x 128 tile out
                 or facts.narrow_n_pair_gemm(spec.tcgen05)
@@ -2731,6 +2753,17 @@ def enable_cute_tcgen05_search(
         ab_stages_three_output_stores=output_stores,
         reason="matmul kernel with CuTe tcgen05 backend",
     )
+    if member_count > 1 and any(
+        pid_type.startswith("persistent") for pid_type in spec.allowed_pid_types
+    ):
+        # A members loop's stacked B loads run on the persistent role-local
+        # producer (``cute_mma._tcgen05_member_partition_lines``).
+        spec.disallow_pid_type(
+            "flat", reason="a members loop runs on the persistent producer"
+        )
+        spec.disallow_pid_type(
+            "xyz", reason="a members loop runs on the persistent producer"
+        )
     if plan.small_n_requires_role_local_tma:
         spec.disallow_pid_type(
             "flat",

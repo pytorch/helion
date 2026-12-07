@@ -78,6 +78,7 @@ from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
@@ -384,6 +385,11 @@ def _paired_pipeline_parameters(
             for value, (low, high) in zip((bm, bn, bk), bounds, strict=True)
         ):
             return None
+    if state.member_count > 1 and not state.member_major:
+        # a members loop's pair stacks its members' B tiles into one MMA
+        if pipeline_facts.input_dtype_bytes != 2 or smem.stacked_bn(state, bn) > 256:
+            return None
+        bn = smem.stacked_bn(state, bn)
     if pipeline_facts.input_dtype_bytes == 1 and (
         not facts._fp8_paired_pipeline_tile_supported(state, bm, bn, bk)
         or config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY)
@@ -3682,7 +3688,152 @@ def _clc_aux_tma_narrow_n_seed_config(
     return Config(**seed_config)
 
 
+def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """A members loop's tiles (``cute_mma._mma_member_chains``): the widest
+    member tile whose stacked MMA is at most 256 columns (a plain 256-column
+    tile on member-major tiles), on the 256-row pair and on one CTA, at the
+    deepest AB ring that fits, with a TMEM accumulator ring of two stages
+    where the stacked columns allow.
+
+    A small launch takes narrower member tiles until its tiles fill the SMs
+    (or the member tile reaches the search's floor): two 64 x 1024 x 1024
+    members on 64 x 32 one-CTA tiles run 32 tiles in 3.4 us cold on GB300,
+    where the pair's widest member tiles, 128 columns, run 8 in 7.0 (its
+    64-column ones 16 in 4.7). A decode-sized M,
+    whose search bound is 64 rows, seeds whole 64-row one-CTA tiles where M
+    is a multiple of 64, and the pair otherwise (``repair`` runs a partial
+    M tile there, whose TMA clips it)."""
+    members = state.member_count
+    if members <= 1:
+        return []
+    base = dict(state.config_spec.default_config().config)
+    view = facts._matmul_config_view(state, base)
+    bounds = facts._matmul_search_bounds(state)
+    if view is None or bounds is None:
+        return []
+    blocks, m_index, n_index, k_index = view
+    n_low, n_high = bounds[1]
+    # Member-major tiles are one member's: a plain GEMM's widest tile where
+    # the members do not stack, the stacked form's caps where the
+    # ``tcgen05_member_major`` knob picks between the forms
+    # (``CuteTcgen05Config.member_major_offered``), whose SMEM model they
+    # share; such a loop seeds member-major tiles where its stacked tiles
+    # leave SMs idle.
+    widest = 256 if state.member_major else 1 << ((256 // members).bit_length() - 1)
+    while widest > n_high and widest > n_low:
+        widest //= 2
+    if not n_low <= widest <= n_high:
+        return []
+    forms = (
+        (True,)
+        if state.member_major
+        else (False, True)
+        if state.member_major_offered
+        else (False,)
+    )
+    extents = state.matmul_compile_time_static_extents
+    m_extent = extents[0] if extents is not None else None
+    n_extent = extents[1] if extents is not None else None
+    tiles = [
+        (bm, cluster_m)
+        for bm, cluster_m in ((256, 2), (128, 1))
+        if bounds[0][0] <= bm <= bounds[0][1]
+    ]
+    if not tiles and isinstance(m_extent, int):
+        tiles = [(64, 1)] if m_extent % 64 == 0 else [(256, 2)]
+    bk = seed_block_k(state, 64)
+
+    def narrowed(bm: int, cluster_m: int, member_major: bool) -> tuple[int, bool]:
+        """The member tile N narrowed while the launch's tiles (member-major
+        tiles one member's each) are fewer than its CTA slots, down to the
+        search's N floor (64 columns on the pair, whose paired pipeline
+        takes nothing narrower, ``_paired_pipeline_parameters``; 128 on the
+        pair for N-major members that may stack, whose shares the repair
+        keeps whole 64-column atoms), and whether its tiles then fill the
+        slots."""
+        bn = widest
+        if not (
+            isinstance(m_extent, int)
+            and isinstance(n_extent, int)
+            and state.device_sm_count > 0
+        ):
+            return bn, True
+        row_tiles = -(-m_extent // bm) * (members if member_major else 1)
+        slots = state.device_sm_count // cluster_m
+        floor = (
+            n_low
+            if cluster_m == 1
+            else 128
+            if not state.member_major and not state.member_b_k_major
+            else max(n_low, 64)
+        )
+        while bn // 2 >= floor and row_tiles * -(-n_extent // bn) < slots:
+            bn //= 2
+        return bn, row_tiles * -(-n_extent // bn) >= slots
+
+    seeds: list[Config] = []
+    for member_major in forms:
+        for bm, cluster_m in tiles:
+            bn = narrowed(bm, cluster_m, member_major)[0]
+            if (
+                member_major
+                and state.member_major_offered
+                and narrowed(bm, cluster_m, False)[1]
+            ):
+                # the stacked tiles already fill the SMs, reading the A tile
+                # once for every member
+                continue
+            # The deepest AB ring the validation admits: a narrow tile streams
+            # its K behind it (three 4096 x 4096 members over 16 tokens on
+            # 128x16 one-CTA tiles, GB300: 13.7 us at 6 stages, 11.1 at the 10
+            # that fit).
+            stages = smem.max_ab_stages_that_fit(
+                state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+            )
+            if stages < 2:
+                continue
+            block_sizes = list(blocks)
+            block_sizes[m_index], block_sizes[n_index], block_sizes[k_index] = (
+                bm,
+                bn,
+                bk,
+            )
+            config: dict[str, Any] = {
+                **base,
+                "block_sizes": block_sizes,
+                "pid_type": "persistent_interleaved",
+                "l2_groupings": [1]
+                * len(cast("list[int]", base.get("l2_groupings", [1]))),
+                "tcgen05_cluster_m": cluster_m,
+                "tcgen05_cluster_n": 1,
+                "tcgen05_cta_group": "two" if cluster_m == 2 else "auto",
+                "tcgen05_ab_stages": stages,
+                "tcgen05_acc_stages": 2 if 2 * smem.stacked_bn(state, bn) <= 512 else 1,
+                "tcgen05_c_stages": 2,
+                "tcgen05_num_epi_warps": 4,
+                # the members' default layouts and launch (``repair``)
+                "tcgen05_layout_strategy": "default",
+                "tcgen05_tvm_ffi_launch": False,
+                "tcgen05_flat_role_coordinates": False,
+                **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+            }
+            if state.member_major_offered:
+                config[TCGEN05_MEMBER_MAJOR_CONFIG_KEY] = member_major
+            # the pair prices its C ring beside the AB ring
+            # (``_validate_direct_entry_ab_stage_envelope``)
+            if cluster_m == 2:
+                limit = smem._paired_pipeline_stage_limit(state, config)
+                if limit is None or limit < 2:
+                    continue
+                config["tcgen05_ab_stages"] = min(stages, limit)
+            seeds.append(Config(**config))
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    if state.member_count > 1:
+        # the other families' tiles are not a members loop's
+        return _member_seed_configs(state)
     seeds = _paired_pipeline_seed_configs(state)
     seeds.extend(_small_grid_seed_configs(state))
     seeds.extend(_split_k_seed_configs(state))

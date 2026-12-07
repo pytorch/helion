@@ -411,6 +411,13 @@ def _compiled_dtypes(
             if operands == "cutlass.TFloat32":
                 operands = "cutlass.Float32"
             named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
+            # a members loop's own operands: its B tensors
+            # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``)
+            named += [
+                (index, operands)
+                for key in ("rhs_member_idxs", "lhs_member_idxs")
+                for index in cast("Sequence[int]", plan.get(key) or ())
+            ]
         elif kind == "tcgen05_d_tma":
             named = [(plan.get("d_idx"), plan.get("output_dtype"))]
         elif kind == "tcgen05_aux_tma":

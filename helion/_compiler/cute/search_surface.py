@@ -18,6 +18,7 @@ the core steps is part of the search-surface identity and must not move.
 from __future__ import annotations
 
 from collections import defaultdict
+import dataclasses
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -736,6 +737,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
+        from .cute_mma import tcgen05_member_major
+        from .cute_mma import tcgen05_member_major_offered
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
 
@@ -884,6 +887,26 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 candidate, search_plan, config_spec
             ):
                 continue
+            if candidate.member_chains and not tcgen05_member_major(candidate):
+                # A members loop stacks its members' B tiles into one MMA
+                # (``cute_mma._mma_member_chains``): its N is members x bn,
+                # at most one MMA's 256 columns. (Member-major tiles are one
+                # member's: a plain GEMM's N range.)
+                members = len(candidate.member_chains)
+                member_cap = 1 << ((256 // members).bit_length() - 1)
+                # an N-major member share is whole 64-column swizzle atoms
+                member_floor = (
+                    32 if candidate.operands.rhs.matrix_major == "col" else 64
+                )
+                member_max_n = min(search_plan.max_search_n, member_cap)
+                member_min_n = max(search_plan.min_search_n, member_floor)
+                if member_max_n < member_min_n:
+                    continue
+                search_plan = dataclasses.replace(
+                    search_plan,
+                    max_search_n=member_max_n,
+                    min_search_n=member_min_n,
+                )
             search_candidates.append((candidate, lhs, search_plan))
         analysis_keys = {
             (
@@ -949,9 +972,14 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 output_stores=output_store_facts[1],
                 plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),
                 radix_store=_cute_tcgen05_radix_store(device_ir, mma_node),
+                member_count=len(candidate.member_chains) or 1,
+                member_b_k_major=candidate.operands.rhs.matrix_major == "col",
+                member_major=tcgen05_member_major(candidate),
+                member_major_offered=tcgen05_member_major_offered(candidate),
             )
             if (
-                len(mma_candidates) == 1
+                # one GEMM, or the chains of one members loop
+                len(mma_candidates) == max(1, len(candidate.member_chains))
                 and not cast_candidates
                 and not (
                     config_spec.reduction_block_ids - {candidate.operands.k_block_id}

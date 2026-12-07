@@ -269,6 +269,7 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _ragged_batched_tcgen05_config
     from ..cute_mma import _tcgen05_cp_async_a_mma_bm
     from ..cute_mma import _tcgen05_fp32_lowering_blocked
+    from ..cute_mma import _tcgen05_member_group_planned
     from ..cute_mma import analyze_cute_mma_node
     from ..cute_mma import ensure_tcgen05_fragment_epilogue_plan
 
@@ -313,6 +314,12 @@ def _analyzed_specialized_mma_plan(
         input_device=lhs_val.device,
     )
     if mma_impl == "universal":
+        return None
+    if candidate.member_chains and not _tcgen05_member_group_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
+        # a members loop takes the tcgen05 root layout and scheduler only
+        # through its tcgen05 plan (``_detect_specialized_mma_loop``)
         return None
     if (
         mma_impl == "tcgen05"

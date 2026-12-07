@@ -1247,6 +1247,13 @@ TCGEN05_SPLIT_K_BARRIER_ID = 7
 # instead of two N tiles, reduced through DSMEM
 # (``tcgen05_cluster_split_k``).
 TCGEN05_SPLIT_K_CONFIG_KEY = "tcgen05_split_k"
+# ``tcgen05_member_major``: run a members loop whose members stack into one
+# MMA on member-major tiles instead (one member's tile each, on the
+# persistent scheduler's leading axis, ``cute_mma.tcgen05_member_major``):
+# twice the tiles at two members, the tiles of one GEMM over the
+# concatenated weight, which a small launch fills more SMs with.  Searched
+# where both forms are admissible (``CuteTcgen05Config.member_major_offered``).
+TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
 
 
 def tcgen05_cluster_split_k(config: Mapping[str, object]) -> int:

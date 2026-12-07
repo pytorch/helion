@@ -3306,6 +3306,21 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
     # pyrefly: ignore [bad-override]
     block_size: list[SymIntLike]
 
+    @staticmethod
+    def _leading_virtual_pid(
+        state: CodegenState, block_ids: list[int]
+    ) -> PIDInfo | None:
+        """A backend's pid axis ahead of the root's own
+        (``Backend.leading_virtual_pid_axis``): no offset or index of its
+        own, the backend reads its pid variable."""
+        axis = CompileEnvironment.current().backend.leading_virtual_pid_axis(
+            state.device_function, block_ids
+        )
+        if axis is None:
+            return None
+        var, extent = axis
+        return PIDInfo(var, "1", sympy.Integer(extent), block_ids[0])
+
     def __init__(
         self,
         fn: DeviceFunction,
@@ -3440,6 +3455,8 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         root_axes: list[PIDInfo] = []
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
+        if (virtual_pid := self._leading_virtual_pid(state, block_ids)) is not None:
+            pids.append(virtual_pid)
         for i, (block_idx, block_size, begin, end, step) in enumerate(
             reversed(
                 self._reorder(
@@ -4361,6 +4378,8 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         root_axes: list[PIDInfo] = []
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
+        if (virtual_pid := self._leading_virtual_pid(state, block_ids)) is not None:
+            pids.append(virtual_pid)
         for i, (block_idx, block_size, begin, end, step) in enumerate(
             reversed(
                 self._reorder(

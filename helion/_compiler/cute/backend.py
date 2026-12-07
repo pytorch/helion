@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from torch._inductor.ops_handler import OpsHandler
 
@@ -895,6 +896,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _ragged_batched_tcgen05_config
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
     from .cute_mma import _tcgen05_fp32_lowering_blocked
+    from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -1009,6 +1011,13 @@ def _detect_specialized_mma_loop(
             config=config,
             input_device=lhs_val.device,
         )
+        if candidate.member_chains and not _tcgen05_member_group_planned(
+            fn, candidate, bm=bm, bn=bn, bk=bk
+        ):
+            # A members loop runs lane-free only through its tcgen05 plan:
+            # declined, its chains take the lowering they had before, over
+            # the K loop's lanes.
+            continue
         if lhs_val.dtype == torch.int8 and (
             mma_impl != "warp" or candidate.requires_accumulator_seed
         ):
@@ -4983,6 +4992,62 @@ class CuteBackend(Backend):
             f"{offsets_var} = ({lid}) * ({block_size_var})"
             f" + {dtype}(cute.arch.thread_idx()[{axis}])"
         )
+
+    def leading_virtual_pid_axis(
+        self, device_function: DeviceFunction, block_ids: Sequence[int]
+    ) -> tuple[str, int] | None:
+        """A member-major members loop's member axis
+        (``cute_mma.tcgen05_member_major``, or the ``tcgen05_member_major``
+        knob where both forms are offered): each persistent tile is one
+        member's, the scheduler's leading (batch) axis naming it, so the
+        launch walks (member, m, n) as a batched GEMM's (batch, m, n)."""
+        from ..compile_environment import CompileEnvironment
+        from .cute_mma import _tcgen05_member_group_planned
+        from .cute_mma import _tcgen05_member_major_tiles
+        from .cute_mma import analyze_cute_mma_node
+
+        env = CompileEnvironment.current()
+        state = env.config_spec.tcgen05
+        if (
+            not state.member_major_tiles(device_function.config)
+            or state.member_count <= 1
+            or state.matmul_block_ids is None
+            or tuple(block_ids) != state.matmul_block_ids[:2]
+            or device_function.config.get("pid_type")
+            not in ("persistent_blocked", "persistent_interleaved")
+        ):
+            return None
+        sizes = [
+            env.block_sizes[block_id].from_config(device_function.config)
+            for block_id in state.matmul_block_ids
+        ]
+        if not all(isinstance(size, int) for size in sizes):
+            return None
+        bm, bn, bk = cast("list[int]", sizes)
+        graphs = device_function.codegen.codegen_graphs
+        # The axis exists exactly where the member-major plan runs: the
+        # predicate every gate asks (a declined loop keeps its lowering on
+        # the root's own grid, not on G copies of it).
+        for graph_info in graphs:
+            for node in graph_info.graph.nodes:
+                candidate = analyze_cute_mma_node(node, graphs=graphs)
+                if (
+                    candidate is None
+                    or not candidate.member_chains
+                    or node is not candidate.member_chains[0]
+                ):
+                    continue
+                # the candidate's own form, which the plan reads too
+                if not _tcgen05_member_major_tiles(
+                    candidate, device_function.config
+                ) or not _tcgen05_member_group_planned(
+                    device_function, candidate, bm=bm, bn=bn, bk=bk
+                ):
+                    return None
+                var = device_function.new_var("tcgen05_member_idx", dce=False)
+                device_function.cute_state.tcgen05.member_index_var = var
+                return var, state.member_count
+        return None
 
     def grid_index_expr(
         self, offset_var: str, block_size_var: str, dtype: str, *, axis: int

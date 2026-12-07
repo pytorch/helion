@@ -394,6 +394,9 @@ class CuteTcgen05State:
     # A same-graph fanout shares one accumulator pipeline transaction.
     # The first store waits; the final store releases/advances only after
     # every output has read TMEM. Each TMA store gets separate descriptors.
+    # A members loop's stores share one C ring (the first member store's
+    # ``(sD layout, sD)``), keyed like ``emitted_store_nodes``.
+    member_c_rings: dict[int, tuple[str, str]] = dataclasses.field(default_factory=dict)
     emitted_store_nodes: dict[int, set[Node | None]] = dataclasses.field(
         default_factory=dict
     )
@@ -404,6 +407,12 @@ class CuteTcgen05State:
     # path uses this to recognize fused epilogue chains that must use the
     # tcgen05 store splice instead of falling through to SIMT store codegen.
     matmul_fx_nodes: set[Node] = dataclasses.field(default_factory=set)
+    # A members loop's first chain -> its pipeline's result variable, which
+    # the later chains' store values alias (``cute_mma._mma_member_chains``).
+    member_owner_results: dict[Node, str] = dataclasses.field(default_factory=dict)
+    # A member-major members loop's member index: the pid variable of the
+    # persistent scheduler's leading axis (``CuteBackend.leading_virtual_pid_axis``).
+    member_index_var: str | None = None
     # Pointwise ops on a tcgen05 epilogue chain whose block-id re-binding
     # check waits for the store's epilogue classifier
     # (``cute_reshape.check_pointwise_rebound_block_ids``).

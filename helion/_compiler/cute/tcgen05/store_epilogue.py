@@ -32,6 +32,7 @@ from ..device_state import Tcgen05EpiAuxLookahead
 from ..device_state import Tcgen05EpiRowPrefetch
 from ..device_state import Tcgen05GroupedDMode
 from ..device_state import Tcgen05Orientation
+from ..device_state import tcgen05_store_site_key
 from ..emitters.memory_access import _cute_tensor_dim_size_expr
 from ..emitters.memory_access import _cute_tile_begin_expr
 from ..emitters.memory_access import _cute_wrap_negative_index
@@ -951,7 +952,9 @@ def _codegen_cute_store_tcgen05_tile(
         site is None
         or df.cute_state.tcgen05_row_reduction_sink(state.codegen.codegen_graphs, site)
         is None
-        for site in df.cute_state.tcgen05.emitted_store_nodes.get(id(tcgen05_value), ())
+        for site in df.cute_state.tcgen05.emitted_store_nodes.get(
+            tcgen05_store_site_key(tcgen05_value), ()
+        )
     )
     # The row-reduction sinks this store's walk folds as it passes: their
     # sites are claimed with it, so the store releases the accumulator when
@@ -988,6 +991,15 @@ def _codegen_cute_store_tcgen05_tile(
         df.cute_state.tcgen05.emitted_row_reduction_stores.update(
             sink.store for sink in riders
         )
+    # The first store of an accumulator owns the matmul's one-shot teardown
+    # (the drain and the TMEM free).
+    owns_matmul_teardown = not is_secondary_store
+    if tcgen05_value.member_major:
+        # Member-major tiles run one member's store per tile (guarded by the
+        # tile's member index), so each store waits for the accumulator and
+        # releases it.
+        is_secondary_store = False
+        is_final_store = True
     has_store_fanout = is_secondary_store or not is_final_store
     fanout_plan = None
     fanout_chain: RenderedChain | None = None
@@ -1306,6 +1318,17 @@ def _codegen_cute_store_tcgen05_tile(
     smem_d_layout = df.new_var("tcgen05_sD_layout")
     smem_d_ptr = df.new_var("tcgen05_sD_ptr")
     smem_d = df.new_var("tcgen05_sD")
+    # A members loop's stores run one after another on each tile, so they
+    # stage through one C ring: the first member store allocates it.
+    member_c_ring_shared = False
+    if tcgen05_value.member_count > 1:
+        member_c_rings = df.cute_state.tcgen05.member_c_rings
+        member_key = tcgen05_store_site_key(tcgen05_value)
+        if member_key in member_c_rings:
+            smem_d_layout, smem_d = member_c_rings[member_key]
+            member_c_ring_shared = True
+        else:
+            member_c_rings[member_key] = (smem_d_layout, smem_d)
     tiled_copy_r2s = df.new_var("tcgen05_tiled_copy_r2s")
     copy_atom_r2s = df.new_var("tcgen05_selected_nm_stsm_atom")
     thr_copy_r2s = df.new_var("tcgen05_thr_copy_r2s")
@@ -1343,6 +1366,14 @@ def _codegen_cute_store_tcgen05_tile(
     c_pipeline_producer_group = df.new_var("tcgen05_c_pipeline_producer_group")
     c_pipeline = df.new_var("tcgen05_c_pipeline")
     subtile_count = df.new_var("tcgen05_subtile_count")
+    # A members loop's store drains its member's share of the stacked
+    # accumulator's subtiles (``CuteTcgen05StoreValue.member_acc_subtile``).
+    member_share = (
+        f" // {tcgen05_value.member_count}"
+        if tcgen05_value.member_count > 1 and not tcgen05_value.member_major
+        else ""
+    )
+    acc_subtile = tcgen05_value.member_acc_subtile("_tcgen05_subtile", subtile_count)
     # Workstream A Stage 4 (cycle 93, Path B): the C-store producer->consumer
     # edge over the C-ring SMEM (``tRS_sD``, depth ``c_stage_count``). Producer
     # = the 4 epi warps (arrive after R2S + ``fence_view_async_shared``);
@@ -4709,6 +4740,11 @@ def _codegen_cute_store_tcgen05_tile(
         if grouped_epilogue
         else ""
     )
+    if grouped_epilogue and tcgen05_value.member_count > 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "a members loop's stores share one C ring on one epilogue warp group",
+        )
     if grouped_epilogue:
         tcgen05_group_owned_count = (
             f"((cutlass.Int32({tcgen05_static_subtile_count + tcgen05_epi_groups - 1}) - "
@@ -4733,6 +4769,26 @@ def _codegen_cute_store_tcgen05_tile(
                 f"cutlass.Int32({subtile_count}) + "
                 f"cutlass.Int32(_tcgen05_msub) * cutlass.Int32({subtile_count})"
                 " + cutlass.Int32(_tcgen05_subtile)"
+            )
+        elif tcgen05_value.member_count > 1 and not tcgen05_value.member_major:
+            # The members' stores share one C ring and drain one after
+            # another: number the ring stages across all of a tile's member
+            # stores, in the order they are emitted, so consecutive commits
+            # cycle the stages (``PipelineTmaStore.producer_acquire`` drains
+            # the commit ``c_stages`` back).
+            member_position = (
+                len(
+                    df.cute_state.tcgen05.emitted_store_nodes.get(
+                        tcgen05_store_site_key(tcgen05_value), ()
+                    )
+                )
+                - 1
+            )
+            tma_c_buffer_expr = (
+                f"({tcgen05_value.role_local_tile_counter} * "
+                f"cutlass.Int32({tcgen05_value.member_count}) + "
+                f"cutlass.Int32({member_position})) * "
+                f"cutlass.Int32({subtile_count}) + cutlass.Int32(_tcgen05_subtile)"
             )
         else:
             tma_c_buffer_expr = (
@@ -4896,7 +4952,7 @@ def _codegen_cute_store_tcgen05_tile(
             f"l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE)"
         ),
         *simt_edge_aux_atom_setup,
-        f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]))",
+        f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]){member_share})",
         *([simt_rider_setup.rstrip("\n")] if simt_rider_setup else []),
         (
             # Per-subtile loop: TMEM->reg (t2r) first, then reg->GMEM (SIMT
@@ -4915,7 +4971,7 @@ def _codegen_cute_store_tcgen05_tile(
             # iter_args and aborts during compile.
             f"for _tcgen05_subtile in cutlass.range({subtile_count}, unroll_full=True):\n"
             f"    if {tcgen05_lifecycle.epi_active}:\n"
-            f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
+            f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, {acc_subtile})]\n"
             f"        {ttr_gc_subtile} = {ttr_gc_grouped}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
             + (
                 f"        {ttr_gc_subtile} = cute.make_tensor(cute.make_ptr({target_dtype}, "
@@ -5906,7 +5962,7 @@ def _codegen_cute_store_tcgen05_tile(
             assert not worklist_nm_identity_store
             fanout_iteration = FanoutIteration(
                 tmem_read=(
-                    f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
+                    f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, {acc_subtile})]\n"
                     f"        cute.copy({tiled_copy_t2r}, {ttr_tacc_mn}, {ttr_racc})\n"
                 ),
                 auxiliary_loads=early_aux_prelude,
@@ -5927,7 +5983,7 @@ def _codegen_cute_store_tcgen05_tile(
                 pre_wait_aux=pre_wait_aux,
             )
         tmem_read = (
-            f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
+            f"        {ttr_tacc_mn} = {ttr_tacc}[(None, None, None, {acc_subtile})]\n"
             f"        cute.copy({tiled_copy_t2r}, {ttr_tacc_mn}, {ttr_racc})\n"
             if chain_reads_accumulator
             else ""
@@ -6680,22 +6736,28 @@ def _codegen_cute_store_tcgen05_tile(
         else ""
     )
     tma_store_smem_setup = [
-        # Must match the wrapper-side `tcgen05_d_tma` TMA atom layout in
-        # `helion/runtime/cute/host_wrappers/tcgen05.py`; both describe one D
-        # SMEM stage.
-        (
-            f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
-            f"{target_dtype}, {tcgen05_d_store_layout}, "
-            f"{epi_tile}, {tcgen05_value.c_stage_count})"
-        ),
-        (
-            f"{smem_d_ptr} = cute.arch.alloc_smem("
-            f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
-        ),
-        (
-            f"{smem_d} = cute.make_tensor("
-            f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
-            f"{smem_d_layout}.outer)"
+        *(
+            ()
+            if member_c_ring_shared
+            else (
+                # Must match the wrapper-side `tcgen05_d_tma` TMA atom layout
+                # in `helion/runtime/cute/host_wrappers/tcgen05.py`; both
+                # describe one D SMEM stage.
+                (
+                    f"{smem_d_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
+                    f"{target_dtype}, {tcgen05_d_store_layout}, "
+                    f"{epi_tile}, {tcgen05_value.c_stage_count})"
+                ),
+                (
+                    f"{smem_d_ptr} = cute.arch.alloc_smem("
+                    f"{target_dtype}, cute.cosize({smem_d_layout}.outer), alignment=1024)"
+                ),
+                (
+                    f"{smem_d} = cute.make_tensor("
+                    f"cute.recast_ptr({smem_d_ptr}, {smem_d_layout}.inner, dtype={target_dtype}), "
+                    f"{smem_d_layout}.outer)"
+                ),
+            )
         ),
         *_rowvec_aux_smem_setup_lines(),
     ]
@@ -6898,7 +6960,7 @@ def _codegen_cute_store_tcgen05_tile(
                 f"(None, None, None, None, None, {tcgen05_acc_stage_index_expr})]"
             ),
             f"{ttr_tacc} = cute.group_modes({ttr_tacc_stage}, 3, cute.rank({ttr_tacc_stage}))",
-            f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]))",
+            f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]){member_share})",
             # Epilogue-issued aux TMA: partition the tile's staged operands and
             # prefetch the first ring stages ahead of the accumulator wait.
             *_epi_tma_aux_tile_lines(),
@@ -7220,8 +7282,15 @@ def _codegen_cute_store_tcgen05_tile(
                     )
                 )
             else:
+                # a member-major tile runs its member's store only
+                store_guard = (
+                    f"if {tcgen05_value.member_index_var} == "
+                    f"cutlass.Int32({tcgen05_value.member_index}):\n"
+                    if tcgen05_value.member_major
+                    else "if True:\n"
+                )
                 main_stmt = statement_from_string(
-                    "if True:\n" + textwrap.indent("\n".join(store_body_core), "    ")
+                    store_guard + textwrap.indent("\n".join(store_body_core), "    ")
                 )
             df.cute_state.register_tcgen05_per_tile_stmts(
                 [sync_before_stmt, main_stmt, sync_after_stmt]
@@ -7263,7 +7332,7 @@ def _codegen_cute_store_tcgen05_tile(
         # serialize the next tile's epilogue against this tile's TMA stores.
         # The lifecycle teardown places the tail against the TMEM dealloc.
         tma_store_post_loop_tail = tma_store_pipeline_tail
-    if is_secondary_store:
+    if not owns_matmul_teardown:
         # The matmul drain + TMEM-free teardown is one-shot and owned by the
         # primary store. Each separately hoisted output pipeline still needs
         # its own drain before the kernel returns.
