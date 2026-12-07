@@ -25,8 +25,8 @@ class TestTritonDivisionSimplification(TestCase):
             x: torch.Tensor,
             w: torch.Tensor,
             out: torch.Tensor,
-            M_cols: int,
-            K_b: int,
+            M_cols: hl.constexpr,
+            K_b: hl.constexpr,
         ) -> None:
             M, N = out.size()
             K = w.size(0)
@@ -55,6 +55,7 @@ class TestTritonDivisionSimplification(TestCase):
         self.assertIn(" % ", code)
         self.assertNotIn("signbit", code)
         self.assertNotIn("bitwise_not", code)
+        self.assertNotIn("~", code)
 
         gather_kernel(x, w, out, M_cols, K_b)
         x_2d = x.view(M_rows, K)
@@ -73,15 +74,15 @@ class TestTritonDivisionSimplification(TestCase):
         def decompose_kernel(
             out_row: torch.Tensor,
             out_col: torch.Tensor,
-            W_out: int,
+            W_out: hl.constexpr,
         ) -> None:
             (N,) = out_row.size()
             for tile in hl.tile(N):
                 idx = tile.index
                 row = idx // W_out
                 col = idx % W_out
-                out_row[tile] = row
-                out_col[tile] = col
+                out_row[tile] = row // 2
+                out_col[tile] = col % 3
 
         H_out_val = 8
         W_out_val = 4
@@ -96,9 +97,95 @@ class TestTritonDivisionSimplification(TestCase):
         self.assertIn(" // ", code)
         self.assertIn(" % ", code)
         self.assertNotIn("signbit", code)
+        self.assertNotIn("~", code)
 
         decompose_kernel(out_row, out_col, W_out_val)
-        expected_row = torch.arange(total, device=DEVICE) // W_out_val
-        expected_col = torch.arange(total, device=DEVICE) % W_out_val
+        expected_row = (torch.arange(total, device=DEVICE) // W_out_val) // 2
+        expected_col = (torch.arange(total, device=DEVICE) % W_out_val) % 3
         torch.testing.assert_close(out_row, expected_row.to(torch.int32))
         torch.testing.assert_close(out_col, expected_col.to(torch.int32))
+
+    def test_dynamic_signed_divisors(self) -> None:
+        @helion.kernel(config=helion.Config(block_sizes=[8]), static_shapes=False)
+        def divmod_kernel(out: torch.Tensor, divisor: int) -> None:
+            for tile in hl.tile(out.size(1)):
+                index = tile.index
+                negative_extent = -out.size(1)
+                out[0, tile] = index // negative_extent
+                out[1, tile] = index % negative_extent
+                out[2, tile] = index // divisor
+                out[3, tile] = index % divisor
+                out[4, tile] = (index % divisor) // 3
+
+        out = torch.empty((5, 8), device=DEVICE, dtype=torch.int32)
+        index = torch.arange(out.size(1), device=DEVICE, dtype=torch.int32)
+        for divisor in (5, -5):
+            divmod_kernel(out, divisor)
+            expected = torch.stack(
+                (
+                    index // -out.size(1),
+                    index % -out.size(1),
+                    index // divisor,
+                    index % divisor,
+                    (index % divisor) // 3,
+                )
+            )
+            torch.testing.assert_close(out, expected)
+
+    def test_divmod_of_a_tile_with_negative_origin(self) -> None:
+        @helion.kernel(config=helion.Config(block_sizes=[8]), static_shapes=True)
+        def divide(out: torch.Tensor) -> None:
+            for tile in hl.tile(-4, 4):
+                index = tile.index
+                out[0, index + 4] = index // 3
+                out[1, index + 4] = index % 3
+
+        out = torch.empty((2, 8), device=DEVICE, dtype=torch.int32)
+        divide(out)
+        index = torch.arange(-4, 4, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(out, torch.stack((index // 3, index % 3)))
+
+    def test_divmod_of_signed_iotas(self) -> None:
+        @helion.kernel(config=helion.Config(block_sizes=[8]), static_shapes=True)
+        def divide(out: torch.Tensor, start: hl.constexpr, step: hl.constexpr) -> None:
+            for tile in hl.tile(8):
+                values = torch.ops.prims.iota.default(
+                    8,
+                    start=start,
+                    step=step,
+                    dtype=out.dtype,
+                    device=out.device,
+                    requires_grad=False,
+                )
+                out[0, tile] = values // 3
+                out[1, tile] = values % 3
+
+        out = torch.empty((2, 8), device=DEVICE, dtype=torch.int32)
+        for start, step in ((-4, 1), (3, -1), (7, -1)):
+            divide(out, start, step)
+            values = torch.arange(8, device=DEVICE, dtype=torch.int32) * step + start
+            torch.testing.assert_close(out, torch.stack((values // 3, values % 3)))
+
+    def test_signed_iota_in_a_rolled_reduction(self) -> None:
+        @helion.kernel(
+            config=helion.Config(block_sizes=[2], reduction_loops=[8]),
+            static_shapes=False,
+        )
+        def sum_rows(x: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                row = x[tile, :]
+                values = torch.ops.prims.iota.default(
+                    row.size(1),
+                    start=120,
+                    step=1,
+                    dtype=torch.int8,
+                    device=x.device,
+                    requires_grad=False,
+                )
+                out[tile] = (row + (values % 3).int()[None, :]).sum(1)
+
+        x = torch.arange(32, dtype=torch.int32, device=DEVICE).reshape(2, 16)
+        out = torch.empty(2, dtype=torch.int32, device=DEVICE)
+        sum_rows(x, out)
+        values = torch.arange(120, 136, dtype=torch.int8, device=DEVICE)
+        torch.testing.assert_close(out, (x + (values % 3).int()).sum(1).int())
