@@ -393,10 +393,30 @@ def test_opaque_binding_or_control_scope_declines_before_mutation(opaque: str) -
     assert _dump(before) == _dump(after)
 
 
+def test_boolean_analysis_budgets_expressions_instead_of_operator_markers(
+    monkeypatch,
+) -> None:
+    source = "result = cutlass.Int32(x) > 0 and cutlass.Int32(x) < 16 and cutlass.Int32(x) != 8"
+    tree = ast.parse(source)
+    # The 36 raw nodes include 14 grammar markers and three constants.
+    # Only 19 nodes can affect the binding analysis.
+    monkeypatch.setattr(boolean_guards, "_ANALYSIS_BUDGET", 20)
+    rewritten = reassociate_boolean_guards(tree.body)
+    assert len(_right_leaves(_value(rewritten))) == 3
+
+
 def test_oversized_analysis_declines_before_partial_rewrite(monkeypatch) -> None:
     monkeypatch.setattr(boolean_guards, "_ANALYSIS_BUDGET", 64)
     source = "mask = x > 0\nresult = mask and True and True\n"
     source += "\n".join(f"value{index} = {index}" for index in range(64))
+    before, after = _pair(source)
+    assert _dump(before) == _dump(after)
+
+
+def test_oversized_literal_list_still_limits_the_raw_walk(monkeypatch) -> None:
+    monkeypatch.setattr(boolean_guards, "_ANALYSIS_BUDGET", 32)
+    source = "result = x > 0 and x < 16 and x != 8\n"
+    source += f"values = {[1] * 100}"
     before, after = _pair(source)
     assert _dump(before) == _dump(after)
 
@@ -420,3 +440,16 @@ def test_boolean_dependency_dag_is_not_expanded() -> None:
             _run(_compile(body), x=x)["result"] for body in (before, after)
         )
         assert actual is expected
+
+
+def test_generated_nonboolean_rebinding_keeps_the_flat_guard() -> None:
+    body = ast.parse(
+        "mask = x > 0\n"
+        "mask = cutlass.Int32(7)\n"
+        "result = cutlass.Boolean(x) and False and mask"
+    ).body
+    rebind = body[1]
+    assert isinstance(rebind, ast.Assign) and isinstance(rebind.targets[0], ast.Name)
+    rebind.targets[0].ctx = ast.Load()
+    before = _dump(body)
+    assert _dump(reassociate_boolean_guards(body)) == before
