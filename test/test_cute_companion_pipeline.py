@@ -193,7 +193,10 @@ def _gather_through_copy_fn(
         address = hl.load(ptrs, [row], extra_mask=live)
         source = hl.stacktensor_like(template, address.to(torch.uint64))
         value = hl.load(source, [d], extra_mask=live & (address != 0))
-        rows_of_the_copy = dense
+        # A two-name chain deliberately keeps the device SSA copy for this
+        # companion-pipeline test, outside the single stable binding proof.
+        named_copy = dense
+        rows_of_the_copy = named_copy
         hl.store(rows_of_the_copy, [row, d], value, extra_mask=live)
     hl.barrier()
     for group, tm, tn in hl.tile(

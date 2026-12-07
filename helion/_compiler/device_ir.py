@@ -4829,6 +4829,15 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             remove_unnecessary_masking(graph.graph)
         mask_loop_carries(device_ir.graphs)
 
+        if (
+            func.stable_alias_sources
+            and (spec := CompileEnvironment.current().config_spec).range_num_stages
+            and "range_num_stages" in spec.supported_config_keys()
+        ):
+            from .loop_dependency_checker import pin_range_num_stages_for_host_aliases
+
+            pin_range_num_stages_for_host_aliases(device_ir)
+
         warp_specialize_specs = (
             CompileEnvironment.current().config_spec.range_warp_specialize
         )
@@ -5137,7 +5146,10 @@ def resolve_scalar_index_aliases(graph: torch.fx.Graph) -> None:
         if not isinstance(tensor, torch.Tensor) or tensor.ndim != 0:
             continue
         for user in tuple(alias.users):
-            if user.target in (hl.load, hl.store) or user.target in ATOMIC_OPS:
+            if (
+                user.target in (hl.load, hl.store, hl.prefetch)
+                or user.target in ATOMIC_OPS
+            ):
                 indices = user.args[1]
                 if isinstance(indices, (list, tuple)) and alias in indices:
                     user.update_arg(1, [source if i is alias else i for i in indices])

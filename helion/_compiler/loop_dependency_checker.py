@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Argument
 
     from .backend import Backend
+    from .device_ir import DeviceIR
     from .device_ir import GraphInfo
     from .inductor_lowering import CodegenState
 
@@ -380,6 +381,77 @@ def graph_memory_access_storage_ids(
     reads = {a.storage for a in accesses if a.kind != "write"}
     writes = {a.storage for a in accesses if a.kind != "read"}
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
+
+
+def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
+    """Apply triton#8259 to the storage actually read and written by a loop.
+
+    The AST pin recognizes the original host names. The device graph also
+    sees a host tensor accessed by a local name, normalized keyword calls
+    and the overlap partition in the binding's cache key.
+    """
+    from .compile_environment import CompileEnvironment
+    from .device_ir import ForLoopGraphInfo
+
+    env = CompileEnvironment.current()
+    specs = env.config_spec.range_num_stages
+    if not specs:
+        return
+    from ..language import _MEMORY_OPS
+    from .host_function import HostFunction
+
+    inputs = {_storage_id(tensor) for tensor in env.input_sources}
+    host = HostFunction.current()
+
+    def input_roots(value: torch.Tensor) -> set[int]:
+        provenance = env.tensor_storage_provenance(value)
+        if provenance is None:
+            return inputs if value in host.tensor_to_origin else set()
+        root_ids = (id(storage) for storage, _fresh in provenance)
+        return {env.input_storage_aliases.get(key, key) for key in root_ids} & inputs
+
+    regions = list(zip(ir.root_ids, ir.grid_block_ids, strict=True))
+    regions.extend(
+        (info.graph_id, info.block_ids)
+        for info in ir.graphs
+        if isinstance(info, ForLoopGraphInfo)
+    )
+    for graph_id, blocks in regions:
+        resolves_alias = bool(host.stable_alias_loop_blocks.intersection(blocks))
+        tensors: dict[int, torch.Tensor] = {}
+        accesses = graph_accesses(ir.graphs, graph_id, tensors=tensors).accesses
+        roots = {key: input_roots(value) for key, value in tensors.items()}
+        reads: set[int] = set()
+        writes: set[int] = set()
+        for access in accesses:
+            ids = roots.get(access.storage, ())
+            if access.kind != "write":
+                reads.update(ids)
+            if access.kind != "read":
+                writes.update(ids)
+            if access.node.target in _MEMORY_OPS:
+                indices = access.node.args[1]
+                for index in indices if isinstance(indices, (tuple, list)) else ():
+                    value = index.meta.get("val") if isinstance(index, Node) else None
+                    if (
+                        isinstance(value, torch.Tensor)
+                        and value.ndim == 0
+                        and value in host.tensor_to_origin
+                    ):
+                        # A rank-zero host tensor used as an index is loaded
+                        # by the backend even without an explicit load node.
+                        reads.update(input_roots(value))
+        # Distinct storage wrappers can overlap external bytes without
+        # participating in the eager specialization's storage partition.
+        # Apply that conservative pin only to a loop containing a rewritten
+        # access. A normalized same-input write matters in every sibling.
+        if reads & writes or (resolves_alias and reads and writes):
+            for spec in specs:
+                if not spec.pinned and set(blocks).intersection(spec.block_ids):
+                    # This slot was present in configs saved before the AST
+                    # pin kept a slot for every loop, even unsafe ones.
+                    spec.present_in_legacy_configs = True
+                    spec.pinned = True
 
 
 def _child_graph_ids(graphs: Sequence[GraphInfo], node: Node) -> list[int] | None:

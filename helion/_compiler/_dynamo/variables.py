@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import ast
+from functools import partial
+import operator
+import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Sequence
@@ -8,6 +11,7 @@ from typing import cast
 
 import torch
 from torch._dynamo import variables
+from torch._dynamo.guards import install_guard
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.builder import GuardBuilder
 from torch._dynamo.variables.builder import VariableBuilder
@@ -16,21 +20,31 @@ from torch._dynamo.variables.higher_order_ops import OutputSpec as _HopOutputSpe
 from torch._dynamo.variables.higher_order_ops import _call_function_and_unflatten_output
 from torch._dynamo.variables.lists import ListVariable
 from torch._dynamo.variables.lists import TupleVariable
+from torch._prims_common import make_contiguous_strides_for
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 import torch.utils._pytree as pytree
 
 from helion._compat import shape_env_size_hint
 from helion._compat import supports_torch_compile_fusion
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler._dynamo.storage_guards import guard_other_frame_inputs
+from helion._compiler._dynamo.storage_guards import guarded_spans_separate
+from helion._compiler._dynamo.storage_guards import tensor_argument_source
 from helion._compiler.ast_extension import ExtendedAST
+from helion._compiler.ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.backend_registry import get_backend
 from helion._compiler.type_info import CallableType
 from helion._compiler.type_info import DictType
 from helion._compiler.type_info import SequenceType
 from helion._compiler.type_info import StackTensorType
+from helion._compiler.type_info import TensorAttributeType
 from helion._compiler.type_info import TensorType
+from helion._compiler.type_info import TypeInfo
+from helion._compiler.variable_origin import GlobalOrigin
 import helion.exc as exc
+from helion.language.memory_ops import load
 from helion.language.memory_ops import store
 from helion.runtime.kernel import Kernel
 
@@ -41,12 +55,18 @@ _REQUIRES_ISOLATED_LOWERING = "_requires_isolated_lowering"
 # In the spec of a kernel that stores through a stack tensor and of which the
 # capture declares no effect, and in no other kernel's spec.
 _STACK_TENSOR_STORES_ALONE = "_stack_tensor_stores_alone"
+_DEVICE_HOST_ALIAS_MUTATION = "_device_host_alias_mutation"
+_DEVICE_HOST_ALIAS_FULL_STORAGE = "_device_host_alias_full_storage"
+
 
 if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslator
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+    from torch._guards import Guard
+    from torch._guards import Source
 
     from helion._compiler.host_function import HostFunction
+    from helion.runtime.kernel import BoundKernel
 
 
 def _detect_mutated_inputs(body: list[ast.stmt], param_names: set[str]) -> list[str]:
@@ -217,6 +237,450 @@ def _validate_return(
         seen_storages.add(sid)
 
 
+def _complete_host_alias_input(t: torch.Tensor) -> bool:
+    return (
+        statically_known_true(t.storage_offset() == 0)
+        and all(
+            statically_known_true(a == b)
+            for a, b in zip(
+                t.stride(), make_contiguous_strides_for(t.shape), strict=True
+            )
+        )
+        and statically_known_true(
+            t.numel() * t.element_size() == t.untyped_storage().nbytes()
+        )
+        and not t.is_conj()
+        and not t.is_neg()
+    )
+
+
+def _may_read_external_tensor(host: HostFunction) -> bool:
+    parents = {
+        child: parent
+        for stmt in host.body
+        for parent in ast.walk(stmt)
+        for child in ast.iter_child_nodes(parent)
+    }
+    for child, parent in parents.items():
+        if not (
+            isinstance(child, ExtendedAST)
+            and isinstance(child._type_info, TensorType)
+            and child._type_info.origin.base_type() is GlobalOrigin
+        ):
+            continue
+        if (
+            isinstance(parent, ast.Attribute)
+            and parent.value is child
+            and parent.attr in _TENSOR_METADATA_ATTRIBUTES | {"numel", "element_size"}
+        ):
+            continue
+        call = parents.get(parent) if isinstance(parent, ast.keyword) else parent
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ExtendedAST)
+            and isinstance(call.func._type_info, CallableType)
+            and any(
+                call.func._type_info.value is fn
+                for fn in (
+                    torch.empty_like,
+                    torch.zeros_like,
+                    torch.ones_like,
+                    torch.full_like,
+                )
+            )
+            and (
+                call.args
+                and call.args[0] is child
+                or isinstance(parent, ast.keyword)
+                and parent.arg == "input"
+            )
+        ):
+            continue
+        return True
+    return False
+
+
+def _tensor_inputs(inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
+    arguments = {}
+    for name, value in inputs.items():
+        if isinstance(value, torch.Tensor):
+            arguments[name] = value
+        elif isinstance(value, (list, tuple, dict)):
+            arguments.update(
+                (f"{name}.{i}", v)
+                for i, v in enumerate(pytree.tree_leaves(value))
+                if isinstance(v, torch.Tensor)
+            )
+    return arguments
+
+
+def _bound_memory_destinations(
+    bound: BoundKernel,
+) -> tuple[dict[str, torch.Tensor], set[str], bool, bool, set[str]]:
+    """FX exposes storage after Helion normalizes and inlines its memory calls."""
+    from ...language.inline_asm_ops import inline_asm_elementwise
+    from ...language.inline_triton_ops import inline_triton
+    from ...language.inline_triton_ops import triton_kernel
+    from ..device_ir import codegen_node_order
+    from ..fx_side_effects import is_impure_node
+    from ..loop_dependency_checker import memory_write_target
+    from ..loop_dependency_checker import opaque_access_target
+    from ..loop_dependency_checker import reaches_through_pointers
+
+    host = bound.host_function
+    assert host is not None
+    arguments = _tensor_inputs(dict(host.params.arguments))
+    actual = set()
+    unsafe = False
+    unknown_write = False
+    view_writes = set()
+    with bound.env, host:
+        for _, node in codegen_node_order(
+            host.device_ir.graphs,
+            host.device_ir.root_ids,
+            repeat_conditions=False,
+            unreached=False,
+        ):
+            target = memory_write_target(node)
+            if target is None:
+                # Opaque code can interpret a loaded integer as an address.
+                # Its write set cannot be reconstructed from tensor storage
+                # identity, even when all its operands are device values.
+                if (
+                    node.target in (inline_triton, triton_kernel)
+                    or (node.target is inline_asm_elementwise and is_impure_node(node))
+                    or (
+                        node.target is load
+                        and node.args
+                        and reaches_through_pointers(node.args[0])
+                        or opaque_access_target(node)
+                    )
+                ):
+                    unsafe = True
+                continue
+            if (
+                not isinstance(target, torch.fx.Node)
+                or reaches_through_pointers(target)
+                or not isinstance(value := target.meta.get("val"), torch.Tensor)
+            ):
+                unsafe = True
+                unknown_write = True
+                continue
+            direct = [name for name, v in arguments.items() if v is value]
+            if direct:
+                actual.update(direct)
+                continue
+            origins = bound.env.tensor_storage_provenance(value)
+            if origins is None:
+                unsafe = True
+                unknown_write = True
+                continue
+            for storage, fresh in origins:
+                matching = [
+                    n for n, v in arguments.items() if v.untyped_storage() == storage
+                ]
+                if matching:
+                    actual.update(matching)
+                    view_writes.update(matching)
+                elif not fresh:
+                    unsafe = True
+                    unknown_write = True
+    return arguments, actual, unsafe, unknown_write, view_writes
+
+
+def _host_mutates_caller(bound: BoundKernel, params: dict[str, torch.Tensor]) -> bool:
+    host = bound.host_function
+    assert host is not None
+    if bound.env.host_changed_tensor_storage and any(
+        bound.env.tensor_storage_provenance(t) is None for t in params.values()
+    ):
+        return True
+    # A value clone cannot implicitly publish a host-side mutation.
+    # Metadata-only uses are read-only; mutable receivers and out= operands
+    # can change storage before the newly admitted device loop even starts.
+    device_nodes = {n for root in host.device_ir.root_nodes for n in ast.walk(root)}
+    caller_storages = {t.untyped_storage() for t in params.values()}
+
+    def may_change_caller(operand: ast.AST, keyword: str | None = None) -> bool:
+        if isinstance(operand, ast.Starred):
+            operand = operand.value
+        if not isinstance(operand, ExtendedAST):
+            return False
+        info = operand._type_info
+        if keyword is not None and isinstance(info, DictType):
+            info = info.element_types.get(keyword)
+        return caller_type(info)
+
+    def caller_type(info: TypeInfo | None) -> bool:
+        pending = [info]
+        while pending:
+            info = pending.pop()
+            if isinstance(info, SequenceType):
+                pending.extend(info.element_types)
+            elif isinstance(info, DictType):
+                pending.extend(info.element_types.values())
+            elif isinstance(info, TensorType):
+                origins = bound.env.tensor_storage_provenance(info.fake_value)
+                if origins is None or any(
+                    storage in caller_storages or not fresh
+                    for storage, fresh in origins
+                ):
+                    return True
+        return False
+
+    host_nodes = tuple(
+        n
+        for statement in host.body
+        for n in ast.walk(statement)
+        if n not in device_nodes
+    )
+    # Type propagation sees the actual receiver selected by host loops,
+    # unpacking and branches. Untaken constexpr statements produce no effect.
+    for receiver in bound.env.host_augmented_tensors:
+        origins = bound.env.tensor_storage_provenance(receiver)
+        if origins is None or any(
+            storage in caller_storages or not fresh for storage, fresh in origins
+        ):
+            return True
+    for node in host_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr.endswith("_")
+            and not node.func.attr.endswith("__")
+            and may_change_caller(node.func.value)
+        ):
+            return True
+        callee = node.func._type_info if isinstance(node.func, ExtendedAST) else None
+        if (
+            isinstance(callee, TensorAttributeType)
+            and callee.attr().endswith("_")
+            and caller_type(callee.tensor)
+        ):
+            return True
+        fn = callee.value if isinstance(callee, CallableType) else None
+        if isinstance(fn, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
+            # A mutable schema names all modified operands, including
+            # custom operators and overloads whose Python name is default.
+            schemas = (
+                (fn._schema,)
+                if isinstance(fn, torch._ops.OpOverload)
+                else fn._schemas.values()
+            )
+            for schema in schemas:
+                args = schema.arguments
+                mutable = {
+                    p.name for p in args if p.alias_info and p.alias_info.is_write
+                }
+                if (
+                    any(
+                        p.name in mutable and may_change_caller(v)
+                        for p, v in zip(args, node.args, strict=False)
+                    )
+                    or any(
+                        isinstance(v, ast.Starred)
+                        and mutable
+                        and may_change_caller(v.value)
+                        for v in node.args
+                    )
+                    or any(
+                        k.arg in mutable
+                        and may_change_caller(k.value)
+                        or k.arg is None
+                        and any(may_change_caller(k.value, n) for n in mutable)
+                        for k in node.keywords
+                    )
+                ):
+                    return True
+        name = (
+            fn.__name__
+            if isinstance(
+                fn,
+                (
+                    types.BuiltinFunctionType,
+                    types.FunctionType,
+                    types.MethodType,
+                    types.MethodDescriptorType,
+                ),
+            )
+            else ""
+        )
+        # A Python host helper can mutate a tensor without an in-place
+        # suffix (for example functional.relu(x, inplace=True)).
+        if (
+            name.endswith("_")
+            and not name.endswith("__")
+            or isinstance(fn, types.FunctionType)
+            or any(
+                fn is f
+                for f in (
+                    operator.iadd,
+                    operator.isub,
+                    operator.imul,
+                    operator.imatmul,
+                    operator.itruediv,
+                    operator.ifloordiv,
+                    operator.imod,
+                    operator.ipow,
+                    operator.iand,
+                    operator.ior,
+                    operator.ixor,
+                    operator.ilshift,
+                    operator.irshift,
+                    operator.setitem,
+                    operator.delitem,
+                )
+            )
+        ) and any(
+            may_change_caller(v)
+            for v in (*node.args, *(k.value for k in node.keywords))
+        ):
+            return True
+        if any(
+            k.arg == "out"
+            and may_change_caller(k.value)
+            or k.arg is None
+            and may_change_caller(k.value, "out")
+            for k in node.keywords
+        ):
+            return True
+    return False
+
+
+def _capture_device_host_alias_writes(
+    bound: BoundKernel,
+    args: tuple[Any, ...],
+    declared: list[str],
+    *,
+    spec: dict[str, Any] | None = None,
+) -> bool:
+    """A newly admitted reference may expose an input write to AOT."""
+    host = bound.host_function
+    assert host is not None
+    if host.unresolved_storage_name is not None:
+        # A functional backend could otherwise discard the old HOP before
+        # regular lowering diagnoses the unresolved storage operand.
+        return True
+    if not host.stable_alias_sources:
+        return False
+    params, actual, unknown, unknown_write, _view_writes = _bound_memory_destinations(
+        bound
+    )
+    declared.extend(name for name in params if name in actual and name not in declared)
+    if _host_mutates_caller(bound, params):
+        return True
+    if not declared:
+        return unknown
+    # This path deliberately has no general functional backing-storage
+    # reconstruction. Require ordinary supplied tensors and a private
+    # clone with the original canonical geometry.
+    if any(
+        isinstance(v, (tuple, list, dict))
+        and any(isinstance(x, torch.Tensor) for x in pytree.tree_leaves(v))
+        for v in args
+    ):
+        return True
+    if any(
+        name not in params or not _complete_host_alias_input(params[name])
+        for name in declared
+    ):
+        return True
+    if _may_read_external_tensor(host) or any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node, ExtendedAST)
+        and node._type_info is not None
+        and node.attr in {"data_ptr", "_cdata", "storage", "untyped_storage"}
+        for stmt in host.body
+        for node in ast.walk(stmt)
+    ):
+        return True
+    if spec is not None:
+        spec[_DEVICE_HOST_ALIAS_FULL_STORAGE] = tuple(declared)
+    return unknown
+
+
+def _install_host_alias_guard(
+    builder: GuardBuilder, guard: Guard, *, expected: bool
+) -> None:
+    builder.get_guard_manager(guard).add_lambda_guard(
+        lambda value: _complete_host_alias_input(value) == expected,
+        ["Helion stable alias destination geometry"],
+        guard.user_stack,
+    )
+
+
+def _guard_accepted_host_alias(
+    spec: dict[str, Any],
+    args: dict[VariableTracker, VariableTracker],
+    tx: InstructionTranslatorBase,
+) -> tuple[dict[Source, tuple[torch.Tensor, bool]], set[Source]] | None:
+    writes = spec.get(_DEVICE_HOST_ALIAS_FULL_STORAGE)
+    if not writes:
+        return None
+    roots = []
+    supplied = set()
+    fresh_storages: dict[torch.UntypedStorage, bool] = {}
+    for key, value in args.items():
+        proxy = value.as_proxy()
+        if not isinstance(proxy, torch.fx.Proxy) or not isinstance(
+            _unwrap_arg(value), torch.Tensor
+        ):
+            continue
+        name = key.as_python_constant()
+        supplied.add(name)
+        actual = _unwrap_arg(value)
+        assert isinstance(actual, torch.Tensor)
+        root, direct, fresh = tensor_argument_source(
+            tx, proxy.node, actual, value.source
+        )
+        if root is None:
+            if (
+                not fresh
+                or (
+                    actual.untyped_storage() in fresh_storages
+                    and (fresh_storages[actual.untyped_storage()] or name in writes)
+                )
+                or (name in writes and not _complete_host_alias_input(actual))
+            ):
+                spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+                return None
+            fresh_storages[actual.untyped_storage()] = name in writes
+            continue
+        roots.append((name, root))
+        if name in writes:
+            if root.source is None:
+                # A tensor embedded as a Dynamo constant has no caller
+                # source on which to guard a functional copy-back.
+                spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+                return None
+            safe = _complete_host_alias_input(root.example)
+            if not _complete_host_alias_input(actual):
+                spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+            install_guard(
+                root.source.make_guard(
+                    partial(_install_host_alias_guard, expected=safe)
+                )
+            )
+            if not safe:
+                spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+    if not set(writes).issubset(supplied):
+        spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+        return None
+    for i, (name, a) in enumerate(roots):
+        for peer, b in roots[i + 1 :]:
+            if name in writes or peer in writes:
+                if not guarded_spans_separate(a, b, False, False):
+                    spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+    written = {
+        r.source: (r.example, False)
+        for n, r in roots
+        if n in writes and r.source is not None
+    }
+    known = {r.source for _, r in roots if r.source is not None}
+    return (written, known) if written else None
+
+
 def _writes_through_a_view(kernel: Kernel, args: tuple[Any, ...]) -> bool:
     """Whether a call of ``kernel`` with ``args`` writes a param through a view:
     the param it writes in place is itself a view, or its host code takes a
@@ -224,6 +688,8 @@ def _writes_through_a_view(kernel: Kernel, args: tuple[Any, ...]) -> bool:
     bound = kernel._bind_isolated(args)
     host_function = bound.host_function
     assert host_function, "kernel binding succeeded but host_function is None"
+    if host_function.stable_alias_sources:
+        return True
     bind_param_tensors = _bind_param_tensors(host_function)
     call_args = dict(zip(kernel.signature.parameters, args, strict=False))
     return any(
@@ -285,6 +751,233 @@ def _get_flat_output(
     return [], None, None
 
 
+def _host_result_metadata_is_unmodeled(host: HostFunction) -> bool:
+    """An isolated input preserves shape/type, but may lose view identity and offset."""
+    device_nodes = {n for root in host.device_ir.root_nodes for n in ast.walk(root)}
+    host_nodes = [
+        n for stmt in host.body for n in ast.walk(stmt) if n not in device_nodes
+    ]
+    assigned: dict[str, int] = {}
+    shadowed = {n.arg for n in host_nodes if isinstance(n, ast.arg)}
+    for node in host_nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            assigned[node.id] = assigned.get(node.id, 0) + 1
+    fields = {}
+    for stmt in host.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and type(stmt.value.value) is str
+        ):
+            name = stmt.targets[0].id
+            if (
+                assigned.get(name) == 1
+                and name not in host.params.arguments
+                and name not in shadowed
+            ):
+                fields[name] = stmt.value.value
+    fields.update(
+        {
+            n: v
+            for n, v in host.constexpr_args.items()
+            if n not in assigned and n not in shadowed and type(v) is str
+        }
+    )
+
+    def may_read_offset(node: ast.AST) -> bool:
+        if not isinstance(node, ExtendedAST) or node._type_info is None:
+            return False
+        if isinstance(node, ast.Attribute):
+            if node.attr in {
+                "storage_offset",
+                "_is_view",
+                "_base",
+                "_version",
+                "storage",
+                "untyped_storage",
+                "data_ptr",
+                "_cdata",
+            }:
+                return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ExtendedAST):
+            callee = node.func._type_info
+            safe_metadata = _TENSOR_METADATA_ATTRIBUTES | {"numel", "element_size"}
+            if (
+                isinstance(callee, TensorAttributeType)
+                and callee.attr() not in safe_metadata
+                and not isinstance(
+                    node._type_info, (TensorType, SequenceType, DictType)
+                )
+            ):
+                return True
+            fn = callee.value if isinstance(callee, CallableType) else None
+            if isinstance(fn, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
+                schemas = (
+                    (fn._schema,)
+                    if isinstance(fn, torch._ops.OpOverload)
+                    else fn._schemas.values()
+                )
+                for schema in schemas:
+                    qualified = schema.name
+                    safe_schema = (
+                        qualified
+                        in {
+                            "aten::size",
+                            "aten::sym_size",
+                            "aten::stride",
+                            "aten::sym_stride",
+                        }
+                        and schema.overload_name in {"", "int"}
+                        or qualified
+                        in {
+                            "aten::dim",
+                            "aten::numel",
+                            "aten::sym_numel",
+                            "aten::element_size",
+                            "aten::device",
+                        }
+                        and not schema.overload_name
+                    )
+                    if not safe_schema and any(
+                        "Tensor" in str(arg.type) for arg in schema.arguments
+                    ):
+                        return True
+            if (
+                isinstance(callee, TensorAttributeType)
+                and callee.attr() == "storage_offset"
+            ):
+                return True
+            if (
+                isinstance(callee, CallableType)
+                and callee.value is torch.Tensor.storage_offset
+            ):
+                return True
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ExtendedAST)
+            and isinstance(node.func._type_info, CallableType)
+            and node.func._type_info.value is getattr
+            and len(node.args) > 1
+        ):
+            return False
+        parameter = node.args[1]
+        key = (
+            parameter.value
+            if isinstance(parameter, ast.Constant)
+            else fields.get(parameter.id)
+            if isinstance(parameter, ast.Name)
+            else None
+        )
+        # Both bound methods and class descriptors can observe this offset.
+        return not isinstance(key, str) or key not in _TENSOR_METADATA_ATTRIBUTES | {
+            "numel",
+            "element_size",
+        }
+
+    return any(may_read_offset(n) for n in host_nodes)
+
+
+def _final_tensor_aliases(host: HostFunction) -> dict[str, str | int]:
+    """Local object bindings that still reach the final return."""
+    stores: list[tuple[ast.stmt, set[str]]] = []
+    mutable: set[str] = set()
+    for stmt in host.body:
+        names = set()
+        for n in ast.walk(stmt):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                names.add(n.id)
+            elif isinstance(n, (ast.Global, ast.Nonlocal)):
+                mutable.update(n.names)
+            elif isinstance(
+                n, (ast.FunctionDef, ast.ClassDef, ast.ExceptHandler)
+            ) and isinstance(n.name, str):
+                names.add(n.name)
+        # Unrolling can repeat the same AST object; every execution changes
+        # the reaching names and therefore has its own list entry.
+        stores.append((stmt, names))
+    assigned = set().union(*(names for _, names in stores))
+    constants = {
+        n: v
+        for n, v in host.constexpr_args.items()
+        if type(v) is bool and n not in assigned and n not in mutable
+    }
+    aliases: dict[str, str | int] = {}
+    serial = 0
+    for stmt, bindings in stores:
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+            continue
+        value = None
+        target = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target = stmt.targets[0].id
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target = stmt.target.id
+            value = stmt.value
+        if isinstance(value, ast.IfExp):
+            test = value.test
+            if isinstance(test, ast.Name) and test.id in constants:
+                value = value.body if constants[test.id] else value.orelse
+            elif isinstance(test, ast.Constant) and type(test.value) is bool:
+                value = value.body if test.value else value.orelse
+        if (
+            target is not None
+            and target not in mutable
+            and isinstance(value, ast.Name)
+            and value.id not in mutable
+        ):
+            aliases[target] = aliases.get(value.id, value.id)
+        else:
+            for n in bindings:
+                serial += 1
+                aliases[n] = serial
+    return aliases
+
+
+def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | None]:
+    """Names whose equality in the actual return implies object identity."""
+    if (
+        isinstance(result, (list, tuple))
+        and isinstance(node, (ast.List, ast.Tuple))
+        and len(result) == len(node.elts)
+    ):
+        return [
+            n
+            for expr, part in zip(node.elts, result, strict=True)
+            for n in _returned_tensor_names(expr, part)
+        ]
+    if (
+        isinstance(result, dict)
+        and isinstance(node, ast.Dict)
+        and all(isinstance(k, ast.Constant) for k in node.keys)
+    ):
+        values = {
+            k.value: v
+            for k, v in zip(node.keys, node.values, strict=True)
+            if isinstance(k, ast.Constant)
+        }
+        return [
+            n
+            for key, part in result.items()
+            for n in _returned_tensor_names(values.get(key), part)
+        ]
+    if (
+        isinstance(result, torch.Tensor)
+        and isinstance(node, ast.Name)
+        and isinstance(node, ExtendedAST)
+        and node._type_info is not None
+        and not node._type_info.origin.is_global()
+    ):
+        return [node.id]
+    return [None for _ in pytree.tree_leaves(result)]
+
+
 def infer_output_spec(
     kernel: Kernel,
     args: tuple[Any, ...],
@@ -326,6 +1019,10 @@ def infer_output_spec(
             _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
             _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
         }
+        if _capture_device_host_alias_writes(
+            bound, args, mutated_inputs, spec=resultless
+        ):
+            resultless[_DEVICE_HOST_ALIAS_MUTATION] = True
         if not mutated_inputs and _stores_through_a_stack_tensor(
             bound.host_function.body
         ):
@@ -339,8 +1036,28 @@ def infer_output_spec(
     direct_aliases = {i: name for i, (name, direct) in output_aliases.items() if direct}
 
     leaf_specs: list[dict[str, Any]] = []
-    for leaf in flat_leaves:
+    names: list[str | None] = [None] * len(flat_leaves)
+    tensors = [id(v) for v in flat_leaves if isinstance(v, torch.Tensor)]
+    if len(tensors) != len(set(tensors)) and all(
+        isinstance(n, (ast.Name, ast.Load, ast.Constant, ast.Tuple, ast.List, ast.Dict))
+        for n in ast.walk(return_value)
+    ):
+        names = _returned_tensor_names(
+            return_value, pytree.tree_unflatten(flat_leaves, tree_spec)
+        )
+        aliases = _final_tensor_aliases(bound.host_function)
+    else:
+        aliases = {}
+    first_result: dict[tuple[str | int, int], int] = {}
+    repeated_results: dict[int, int] = {}
+    for index, (leaf, name) in enumerate(zip(flat_leaves, names, strict=True)):
         if isinstance(leaf, torch.Tensor):
+            if name is not None:
+                first = first_result.setdefault(
+                    (aliases.get(name, name), id(leaf)), index
+                )
+                if first != index:
+                    repeated_results[index] = first
             leaf_specs.append(
                 {
                     "type": "tensor",
@@ -388,7 +1105,10 @@ def infer_output_spec(
             if fake_val.node.shape_env is helion_shape_env:
                 sym_remap[fake_val.node.expr] = orig_val
 
+    unrepresented_alias_dimension = False
+
     def _remap_or_resolve(val: object) -> object:
+        nonlocal unrepresented_alias_dimension
         if (
             isinstance(val, _SYM_SCALAR_TYPES)
             and val.node.shape_env is helion_shape_env
@@ -406,6 +1126,8 @@ def infer_output_spec(
                 raise exc.DataDependentOutputShapeNotSupported(
                     op_desc=f"`{ast.unparse(return_value)}`"
                 )
+            if bound.host_function.stable_alias_sources and expr.free_symbols:
+                unrepresented_alias_dimension = True
             return shape_env_size_hint(helion_shape_env, expr)
         return val
 
@@ -451,8 +1173,56 @@ def infer_output_spec(
         _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
         _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
     }
+    if repeated_results:
+        returning["repeated_outputs"] = repeated_results
     if stores_alone:
         returning[_STACK_TENSOR_STORES_ALONE] = True
+    if bound.host_function.unresolved_storage_name is not None:
+        returning[_DEVICE_HOST_ALIAS_MUTATION] = True
+    if bound.host_function.stable_alias_sources:
+        unsafe = _capture_device_host_alias_writes(bound, args, mutated, spec=returning)
+        if _host_result_metadata_is_unmodeled(bound.host_function):
+            # Dynamo can consume metadata before functionalization. Check it
+            # even if the call would also refuse a functional mutation.
+            # The isolated bind rebuilds an input with offset zero. Its choice
+            # of a result's dtype or shape is no proof for a caller view.
+            raise RuntimeError(
+                "A newly resolved tensor alias cannot preserve a host result selected by storage offset or other unmodeled tensor metadata."
+            )
+        if unrepresented_alias_dimension:
+            raise RuntimeError(
+                "A newly resolved Helion tensor alias has an output dimension that capture cannot derive from its inputs."
+            )
+        arg_storage = {
+            t.untyped_storage()
+            for t in _tensor_inputs(dict(bound.host_function.params.arguments)).values()
+        }
+        private_results: set[torch.UntypedStorage] = set()
+        for index, leaf in enumerate(flat_leaves):
+            if (
+                not isinstance(leaf, torch.Tensor)
+                or index in direct_aliases
+                or index in repeated_results
+            ):
+                continue
+            origins = bound.env.tensor_storage_provenance(leaf)
+            if (
+                not _complete_host_alias_input(leaf)
+                or origins is None
+                or leaf.untyped_storage() in private_results
+                or any(
+                    not fresh
+                    or storage in arg_storage
+                    or storage != leaf.untyped_storage()
+                    for storage, fresh in origins
+                )
+            ):
+                raise RuntimeError(
+                    "A newly resolved Helion tensor alias has an output layout or input view that capture cannot represent."
+                )
+            private_results.add(leaf.untyped_storage())
+        if unsafe:
+            returning[_DEVICE_HOST_ALIAS_MUTATION] = True
     return returning
 
 
@@ -476,8 +1246,10 @@ def _replace_direct_aliases(
     replacements = {
         i: param_vars[name] for i, name in direct_aliases.items() if name in param_vars
     }
-    if not replacements:
+    repeated = cast("dict[int,int]", output_spec.get("repeated_outputs", {}))
+    if not replacements and not repeated:
         return result
+    seen: dict[int, VariableTracker] = {}
 
     # Walk the variable tree, replacing leaves at aliased positions
     counter = [0]
@@ -485,10 +1257,14 @@ def _replace_direct_aliases(
     def walk(vt: VariableTracker) -> VariableTracker:
         if isinstance(vt, (TupleVariable, ListVariable)):
             new_items = [walk(item) for item in vt.items]
-            return type(vt)(new_items)
+            return vt.clone(items=new_items)
+        if isinstance(vt, ConstDictVariable):
+            return vt.clone(items={key: walk(item) for key, item in vt.items.items()})
         idx = counter[0]
         counter[0] += 1
-        return replacements.get(idx, vt)
+        resolved = seen[repeated[idx]] if idx in repeated else replacements.get(idx, vt)
+        seen[idx] = resolved
+        return resolved
 
     return walk(result)
 
@@ -577,6 +1353,7 @@ class HelionKernelVariable(VariableTracker):
 
         # Emit HOP node into FX graph and unflatten output
         output_spec = infer_output_spec(self._kernel, bind_args)
+        alias_frame_guard = _guard_accepted_host_alias(output_spec, tensor_args, tx)
         hop_kwargs = {
             "kernel_idx": self._kernel_idx,
             "constant_args": constant_args,
@@ -592,6 +1369,12 @@ class HelionKernelVariable(VariableTracker):
                 helion_kernel_wrapper_mutation,
                 (),
                 hop_kwargs,
+            )
+            guard_other_frame_inputs(
+                tx,
+                alias_frame_guard,
+                helion_kernel_wrapper_mutation,
+                _DEVICE_HOST_ALIAS_MUTATION,
             )
             return variables.ConstantVariable.create(None)
 
@@ -613,6 +1396,12 @@ class HelionKernelVariable(VariableTracker):
             None,
             ret_spec,
             None,
+        )
+        guard_other_frame_inputs(
+            tx,
+            alias_frame_guard,
+            helion_kernel_wrapper_mutation,
+            _DEVICE_HOST_ALIAS_MUTATION,
         )
         return _replace_direct_aliases(result, output_spec, param_vars)
 
