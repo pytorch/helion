@@ -434,7 +434,15 @@ class InductorBackendTestCase(TestCase):
         return torch.compile(fn, backend="helion", options=options, **kwargs)
 
     def compile(
-        self, fn, *args, expected=None, tol=None, backend="triton", expect_helion=True
+        self,
+        fn,
+        *args,
+        expected=None,
+        tol=None,
+        atol=None,
+        rtol=None,
+        backend="triton",
+        expect_helion=True,
     ):
         """Run compiled `fn`, check it against FP32 eager, and return the Helion
         kernel sources. Every kernel is Helion's: no Triton kernel."""
@@ -451,7 +459,12 @@ class InductorBackendTestCase(TestCase):
             low = (torch.float16, torch.bfloat16)
             expected = fn(*(a.float() if a.dtype in low else a for a in args))
             expected = pytree.tree_map(lambda e, r: e.to(r.dtype), expected, result)
-        self.assertEqual(result, expected, atol=tol, rtol=tol)
+        self.assertEqual(
+            result,
+            expected,
+            atol=tol if atol is None else atol,
+            rtol=tol if rtol is None else rtol,
+        )
         self.result = result
         self.code = "\n".join(codes)
         self.assertNotIn("async_compile.triton(", self.code)
@@ -1991,11 +2004,19 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         previous = torch.backends.cuda.matmul.fp32_precision
         try:
             torch.backends.cuda.matmul.fp32_precision = "tf32"
+            a = randn(8192, 256, dtype=torch.float32)
+            b = randn(9216, 256, dtype=torch.float32).t()
+            # Compare against an fp64 reference with atol=5e-2, rtol=1e-2:
+            # on SM90, CuTe's full-fp32 fallback is within 1e-4 of fp64 while
+            # eager cuBLAS TF32 differs from fp64 by ~0.028 over 75M elements;
+            # 5e-2 also bounds TF32's own rounding error at K=256 on SM100.
             (source,) = self.compile(
                 torch.mm,
-                randn(8192, 256, dtype=torch.float32),
-                randn(9216, 256, dtype=torch.float32).t(),
-                tol=1e-2,
+                a,
+                b,
+                expected=torch.mm(a.double(), b.double()).float(),
+                atol=5e-2,
+                rtol=1e-2,
                 backend="cute",
             )
             self.assertIn('dot_precision="tf32"', source)
@@ -2007,11 +2028,15 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
                 )
             else:
                 self.assertIn("for tile_y, tile_x in hl.tile([8192, 9216]):", source)
+            a_tall = randn(8192, 256, dtype=torch.float32)
+            b_tall = randn(1024, 256, dtype=torch.float32).t()
             (source,) = self.compile(
                 torch.mm,
-                randn(8192, 256, dtype=torch.float32),
-                randn(1024, 256, dtype=torch.float32).t(),
-                tol=1e-2,
+                a_tall,
+                b_tall,
+                expected=torch.mm(a_tall.double(), b_tall.double()).float(),
+                atol=5e-2,
+                rtol=1e-2,
                 backend="cute",
             )
             self.assertIn("for tile_y, tile_x in hl.tile([8192, 1024]):", source)

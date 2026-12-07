@@ -19610,7 +19610,9 @@ class TestCuteBackend(TestCase):
             torch.testing.assert_close(row_maxes, b.amax(-1), rtol=0, atol=0, msg=msg)
             width = max(da, db)
             self.assertEqual(code.count(f"group_span={width},"), 2, msg)
-        a = torch.randn(16, 32, device=DEVICE)
+        # Keep row sums away from zero so allowed fp32 reduction rounding
+        # does not amplify a / a.sum(-1, keepdim=True) past the 1e-4 tolerances.
+        a = torch.randn(16, 32, device=DEVICE) + 2.0
         b = torch.randn(16, 64, device=DEVICE) + 3.0
         code, (normalized, centered) = code_and_output(
             cute_branch_row_normalize_and_center, (a, b), block_sizes=[1, 1]
@@ -19689,7 +19691,9 @@ class TestCuteBackend(TestCase):
             )
             torch.testing.assert_close(row_maxes, b.amax(-1), rtol=0, atol=0, msg=msg)
         for da, db in [(32, 64), (32, 32)]:
-            a = torch.randn(16, da, device=DEVICE)
+            # Keep row sums away from zero so allowed fp32 reduction rounding
+            # does not amplify a / a.sum(-1, keepdim=True) past the 1e-4 tolerances.
+            a = torch.randn(16, da, device=DEVICE) + 2.0
             b = torch.randn(16, db, device=DEVICE)
             c = torch.randn(16, da + db, device=DEVICE)
             _code, (row_sums, row_maxes, row_mins) = code_and_output(
