@@ -543,8 +543,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         """
         spec = env.config_spec
         state = spec._cute_tcgen05_config
-        view = facts._matmul_config_view(state, values)
-        assert view is not None
+        view = facts._matmul_config_view(state, values, writable=True)
+        if view is None:
+            return None
         blocks, m_index, n_index, k_index = view
         bm, bn, bk = (
             cast("int", blocks[m_index]),

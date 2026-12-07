@@ -3163,5 +3163,209 @@ class TestCuteTcgen05AlignedExtendedEpilogue(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _rank3_scores_mask_gpu(
+    q: torch.Tensor, kt: torch.Tensor, mask: torch.Tensor, scale: float
+) -> torch.Tensor:
+    batch, m, k = q.size()
+    n = kt.size(2)
+    out = torch.empty([batch, m, n], dtype=q.dtype, device=q.device)
+    for tile_l, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_l, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, q[tile_l, tile_m, tile_k], kt[tile_l, tile_k, tile_n]
+            )
+        s = acc.to(q.dtype).to(torch.float32) * scale
+        s = (
+            s.to(q.dtype).to(torch.float32)
+            + mask[tile_m, tile_n].to(torch.float32)[None, :, :]
+        )
+        out[tile_l, tile_m, tile_n] = s.to(q.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _rank3_baddbmm_alibi_gpu(
+    q: torch.Tensor, kt: torch.Tensor, alibi: torch.Tensor, scale: float
+) -> torch.Tensor:
+    batch, m, k = q.size()
+    n = kt.size(2)
+    out = torch.empty([batch, m, n], dtype=q.dtype, device=q.device)
+    for tile_l, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_l, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, q[tile_l, tile_m, tile_k], kt[tile_l, tile_k, tile_n]
+            )
+        bias = alibi[tile_l, 0, tile_n].to(torch.float32)[:, None, :]
+        out[tile_l, tile_m, tile_n] = (acc * scale + bias).to(q.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _rank3_nchw_gpu(
+    xi: torch.Tensor, w: torch.Tensor, b: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    batch, hw, k = xi.size()
+    n = w.size(0)
+    for tile_l, tile_m, tile_n in hl.tile([batch, hw, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, xi[tile_l.begin, tile_m, tile_k], w[tile_n, tile_k].T
+            )
+        y = torch.relu(
+            (acc.to(xi.dtype).to(torch.float32) + b[tile_n].to(torch.float32)).to(
+                xi.dtype
+            )
+        )
+        out_t[tile_l.begin, tile_m, tile_n] = y
+    return out_t
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _rank3_head_split_gpu(
+    x: torch.Tensor,
+    w3: torch.Tensor,
+    b3: torch.Tensor,
+    out3: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    m, k = x.size()
+    h, d, _ = w3.size()
+    for tile_h, tile_m, tile_d in hl.tile([h, m, d], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_d], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, x[tile_m, tile_k], w3[tile_h.begin, tile_d, tile_k].T
+            )
+        y = (
+            acc.to(x.dtype).to(torch.float32)
+            + b3[tile_h.begin, tile_d].to(torch.float32)
+        ).to(x.dtype)
+        out3[tile_h.begin, tile_m, tile_d] = (y.to(torch.float32) * scale).to(x.dtype)
+    return out3
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _rank3_head_merge_gpu(
+    p: torch.Tensor, v: torch.Tensor, out3: torch.Tensor
+) -> torch.Tensor:
+    h, m, k = p.size()
+    d = v.size(2)
+    for tile_h, tile_m, tile_d in hl.tile([h, m, d], block_size=[1, 128, None]):
+        acc = hl.zeros([tile_m, tile_d], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, p[tile_h.begin, tile_m, tile_k], v[tile_h.begin, tile_k, tile_d]
+            )
+        out3[tile_h.begin, tile_m, tile_d] = acc.to(p.dtype)
+    return out3
+
+
+@onlyBackends(["cute"])
+@skipIfNotCUDA()
+class TestCuteTcgen05Rank3EpilogueAdmission(RefEagerTestDisabled, TestCase):
+    def test_rank3_broadcast_aux_subscripts_match_torch(self) -> None:
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("tcgen05 requires SM100+")
+        torch.manual_seed(0)
+        q = torch.randn((4, 256, 64), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        kt = (
+            torch.randn((4, 256, 64), device=DEVICE, dtype=torch.bfloat16).transpose(
+                1, 2
+            )
+            * 0.25
+        )
+        mask = torch.randn((256, 256), device=DEVICE, dtype=torch.bfloat16)
+        bk_s = _rank3_scores_mask_gpu._bind_isolated((q, kt, mask, 0.125))
+        c_s = bk_s.config_spec.compiler_seed_configs[0]
+        got_s = bk_s.compile_config(c_s, allow_print=False)(q, kt, mask, 0.125)
+        ref_s = (
+            (torch.bmm(q, kt).float() * 0.125).to(torch.bfloat16).float()
+            + mask.float()[None, :, :]
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(got_s, ref_s, rtol=1e-2, atol=2e-2)
+
+        alibi = torch.randn((4, 1, 256), device=DEVICE, dtype=torch.bfloat16)
+        bk_a = _rank3_baddbmm_alibi_gpu._bind_isolated((q, kt, alibi, 0.125))
+        c_a = bk_a.config_spec.compiler_seed_configs[0]
+        got_a = bk_a.compile_config(c_a, allow_print=False)(q, kt, alibi, 0.125)
+        ref_a = torch.baddbmm(alibi, q, kt, beta=1.0, alpha=0.125)
+        torch.testing.assert_close(got_a, ref_a, rtol=1e-2, atol=2e-2)
+
+    def test_slice_tiled_nchw_and_head_split_match_torch(self) -> None:
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("tcgen05 requires SM100+")
+        torch.manual_seed(0)
+        xi = torch.randn((4, 320, 64), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        w = torch.randn((256, 64), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        b = torch.randn((256,), device=DEVICE, dtype=torch.bfloat16)
+        out_nchw = torch.empty((4, 256, 320), device=DEVICE, dtype=torch.bfloat16)
+        bk_n = _rank3_nchw_gpu._bind_isolated((xi, w, b, out_nchw.transpose(1, 2)))
+        c_n = bk_n.config_spec.compiler_seed_configs[0]
+        bk_n.compile_config(c_n, allow_print=False)(xi, w, b, out_nchw.transpose(1, 2))
+        ref_n = torch.relu(
+            ((xi @ w.t()).float() + b.float()).to(torch.bfloat16)
+        ).transpose(1, 2)
+        torch.testing.assert_close(out_nchw, ref_n, rtol=1e-2, atol=2e-2)
+
+        x = torch.randn((512, 128), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        w3 = torch.randn((8, 128, 128), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        b3 = torch.randn((8, 128), device=DEVICE, dtype=torch.bfloat16)
+        ref_h = (
+            (
+                torch.einsum("mk,hdk->hmd", x.float(), w3.float())
+                .to(torch.bfloat16)
+                .float()
+                + b3.float()[:, None, :]
+            )
+            .to(torch.bfloat16)
+            .float()
+            * 0.125
+        ).to(torch.bfloat16)
+        for col_major in (False, True):
+            out = (
+                torch.empty((8, 128, 512), device=DEVICE, dtype=torch.bfloat16)
+                if col_major
+                else torch.empty((8, 512, 128), device=DEVICE, dtype=torch.bfloat16)
+            )
+            view = out.transpose(1, 2) if col_major else out
+            bk_h = _rank3_head_split_gpu._bind_isolated((x, w3, b3, view, 0.125))
+            c_h = bk_h.config_spec.compiler_seed_configs[0]
+            bk_h.compile_config(c_h, allow_print=False)(x, w3, b3, view, 0.125)
+            torch.testing.assert_close(
+                out.transpose(1, 2) if col_major else out, ref_h, rtol=1e-2, atol=2e-2
+            )
+
+    def test_fixed_block_size_head_merge_matches_torch(self) -> None:
+        if torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("tcgen05 requires SM100+")
+        torch.manual_seed(0)
+        p = torch.randn((8, 256, 128), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        v = torch.randn((8, 128, 128), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        o = torch.empty((256, 8 * 128), device=DEVICE, dtype=torch.bfloat16)
+        view_o = o.view(256, 8, 128).permute(1, 0, 2)
+        bk_m = _rank3_head_merge_gpu._bind_isolated((p, v, view_o))
+        ref_m = torch.bmm(p, v).permute(1, 0, 2).reshape(256, 8 * 128)
+        cm1_cfg = dict(bk_m.config_spec.default_config().config) | {
+            "block_sizes": [128, 64],
+            "tcgen05_cluster_m": 1,
+            "tcgen05_ab_stages": 6,
+            "pid_type": "persistent_blocked",
+            "tcgen05_persistence_model": "static_persistent",
+        }
+        bk_m.config_spec.normalize(cm1_cfg, _fix_invalid=False)
+        for cfg in (
+            bk_m.config_spec.compiler_seed_configs[0],
+            helion.Config(**cm1_cfg),
+        ):
+            o.zero_()
+            bk_m.compile_config(cfg, allow_print=False)(p, v, view_o)
+            torch.testing.assert_close(o, ref_m, rtol=1e-2, atol=2e-2)
+        torch.cuda.synchronize()
+
+
 if __name__ == "__main__":
     unittest.main()

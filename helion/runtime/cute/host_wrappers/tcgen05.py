@@ -362,6 +362,10 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     input_dtype = str(plan["input_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
     _refuse_layouts_off_their_tensor_maps(ctx)
+    c_tensor_name: str | None = None
+    if bool(plan.get("c_leading_passthrough")):
+        c_tensor_name = f"{kernel_args[0]}_c_tma"
+        ctx.append_permuted_cute_tensor_view(c_tensor_name, c_idx, (1, 2, 0))
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=c_idx,
@@ -371,6 +375,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         dtype=input_dtype,
         kernel_args=kernel_args,
         copy_op="cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp()",
+        tensor_name=c_tensor_name,
         # The ring stages the kernel's epilogue subtile, which the
         # epilogue (output) dtype sizes; an operand of another dtype keeps
         # that subtile in its own element type. Without this a bf16

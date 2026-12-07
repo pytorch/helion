@@ -1739,6 +1739,7 @@ def _plan_cute_tcgen05_search_candidate(
     allow_dynamic_hints: bool = False,
     lhs_source: torch.Tensor | None = None,
     rhs_source: torch.Tensor | None = None,
+    rhs_is_grouped: bool = False,
     operands_permuted: bool = False,
     lhs_permuted: bool = False,
     rhs_permuted: bool = False,
@@ -2005,12 +2006,34 @@ def _plan_cute_tcgen05_search_candidate(
     ):
         max_search_m = 512
     max_search_n = max_tcgen05_n
+    has_3d_operand = (
+        lhs.ndim == 3
+        or rhs.ndim == 3
+        or (
+            not rhs_is_grouped
+            and (
+                (lhs_source is not None and lhs_source.ndim == 3)
+                or (rhs_source is not None and rhs_source.ndim == 3)
+            )
+        )
+    )
+    leading_operand = (
+        lhs
+        if lhs.ndim == 3
+        else rhs
+        if rhs.ndim == 3
+        else lhs_source
+        if not rhs_is_grouped and lhs_source is not None and lhs_source.ndim == 3
+        else rhs_source
+        if not rhs_is_grouped and rhs_source is not None and rhs_source.ndim == 3
+        else rhs
+    )
     pair_matrix = (
         has_leading_passthrough
         and env.settings.cute_flat_edge_tma
         and batched_pair_matrix(
             itemsize=lhs.dtype.itemsize,
-            rank3_operand=lhs.ndim == 3 or rhs.ndim == 3,
+            rank3_operand=has_3d_operand,
             static_m=static_m,
             static_n=static_n,
             static_k=static_k,
@@ -2028,14 +2051,14 @@ def _plan_cute_tcgen05_search_candidate(
         and env.settings.cute_flat_edge_tma
         and batched_pair128_matrix(
             itemsize=lhs.dtype.itemsize,
-            rank3_operand=lhs.ndim == 3 or rhs.ndim == 3,
+            rank3_operand=has_3d_operand,
             static_m=static_m,
             static_n=static_n,
             static_k=static_k,
             ab_tma=batched_ab_tma,
             batch=(
-                _static_problem_extent(env, (lhs if lhs.ndim == 3 else rhs).shape[0])
-                if lhs.ndim == 3 or rhs.ndim == 3
+                _static_problem_extent(env, leading_operand.shape[0])
+                if has_3d_operand
                 else None
             ),
         )
@@ -2125,7 +2148,6 @@ def _plan_cute_tcgen05_search_candidate(
         return reject()
     leading_work_multiplier = 1
     if has_leading_passthrough:
-        leading_operand = lhs if lhs.ndim == 3 else rhs
         static_leading = _static_problem_extent(env, leading_operand.shape[0])
         if static_leading is not None:
             leading_work_multiplier = max(static_leading, 1)
@@ -2133,7 +2155,7 @@ def _plan_cute_tcgen05_search_candidate(
             if static_m % min_search_m != 0:
                 min_search_m = 64
             if (
-                (lhs.ndim < 3 and rhs.ndim < 3)
+                not has_3d_operand
                 or max_search_n < RAGGED_BATCHED_MIN_BLOCK_N
                 or not env.settings.cute_flat_edge_tma
             ):
@@ -2198,7 +2220,7 @@ def _plan_cute_tcgen05_search_candidate(
     from ..cute_mma import _tcgen05_tma_matrix_major
 
     one_row_tile_narrow_n = tcgen05_one_row_tile_batched_narrow_n(
-        batched_operand=has_leading_passthrough and (lhs.ndim == 3 or rhs.ndim == 3),
+        batched_operand=has_leading_passthrough and has_3d_operand,
         a_m_major=_tcgen05_tma_matrix_major(lhs if lhs_source is None else lhs_source)
         == "col",
         itemsize=lhs.dtype.itemsize,
@@ -2381,6 +2403,15 @@ def enable_cute_tcgen05_search(
     spec.tcgen05.member_b_k_major = member_b_k_major
     spec.tcgen05.member_major = member_major
     spec.tcgen05.member_major_offered = member_major_offered
+
+    def _fixed_matmul_block_size(block_id: int) -> int | None:
+        src = env.block_sizes[block_id].block_size_source
+        if isinstance(src, FixedBlockSizeSource) and not src.varies_with_config:
+            val = _static_problem_extent(env, src.value)
+            if val is not None and val > 0:
+                return val
+        return None
+
     facts.register_mma_analysis(
         spec.tcgen05,
         m_block_id=m_block_id,
@@ -2391,6 +2422,15 @@ def enable_cute_tcgen05_search(
         has_leading_passthrough=has_leading_passthrough,
         explicit_epi_tile_compatible=explicit_epi_tile_compatible,
         leading_work_multiplier=plan.leading_work_multiplier,
+        fixed_block_sizes=(
+            (
+                _fixed_matmul_block_size(m_block_id),
+                _fixed_matmul_block_size(n_block_id),
+                _fixed_matmul_block_size(k_block_id),
+            )
+            if has_leading_passthrough
+            else (None, None, None)
+        ),
     )
     static_m = plan.static_m
     static_n = plan.static_n

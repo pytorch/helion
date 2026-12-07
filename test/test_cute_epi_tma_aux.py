@@ -460,7 +460,7 @@ def test_normalizer_refuses_the_ring_without_an_exact_shape_operand() -> None:
         torch.empty((4096, 512), dtype=torch.float16),
         torch.empty((512, 1024), dtype=torch.float16),
     )
-    with pytest.raises(exc.InvalidConfig, match="exact-shape rank-2 auxiliary"):
+    with pytest.raises(exc.InvalidConfig, match="exact-shape auxiliary"):
         _normalize(_plain_gemm, args, _one_cta(), fix=False)
     fixed = _normalize(_plain_gemm, args, _one_cta(), fix=True)
     assert fixed[MODE] == TCGEN05_AUX_LOAD_MODE_SIMT
@@ -693,3 +693,152 @@ def test_gpu_tma_illegal_aux_views_are_refused(view: str) -> None:
     bound.set_config(helion.Config.from_dict(fixed))
     out = bound(a, b, g, d)
     torch.testing.assert_close(out, torch.addmm(g * d, a, b.T), rtol=2e-2, atol=2e-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_residual_epi_tma(
+    a: torch.Tensor, b: torch.Tensor, r: torch.Tensor
+) -> torch.Tensor:
+    batch, m, k = a.size()
+    n = b.size(2)
+    out = torch.empty([batch, m, n], dtype=a.dtype, device=a.device)
+    for tile_l, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_l, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, a[tile_l, tile_m, tile_k], b[tile_l, tile_k, tile_n]
+            )
+        y = acc.to(a.dtype).to(torch.float32)
+        out[tile_l, tile_m, tile_n] = (
+            y + r[tile_l, tile_m, tile_n].to(torch.float32)
+        ).to(a.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_mask_epi_tma(
+    q: torch.Tensor, kt: torch.Tensor, mask: torch.Tensor, scale: float
+) -> torch.Tensor:
+    batch, m, k = q.size()
+    n = kt.size(2)
+    out = torch.empty([batch, m, n], dtype=q.dtype, device=q.device)
+    for tile_l, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_l, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, q[tile_l, tile_m, tile_k], kt[tile_l, tile_k, tile_n]
+            )
+        s = acc.to(q.dtype).to(torch.float32) * scale
+        out[tile_l, tile_m, tile_n] = (
+            s.to(q.dtype).to(torch.float32)
+            + mask[tile_m, tile_n].to(torch.float32)[None, :, :]
+        ).to(q.dtype)
+    return out
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="tcgen05 requires an sm_100 GPU",
+)
+def test_gpu_batched_rank3_and_broadcast_mask_epi_tma_match_torch() -> None:
+    torch.manual_seed(0)
+    a = torch.randn((4, 512, 128), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    b = torch.randn((4, 128, 512), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    r3 = torch.randn((4, 512, 512), device=DEVICE, dtype=torch.bfloat16)
+    mask2 = torch.randn((512, 512), device=DEVICE, dtype=torch.bfloat16)
+
+    epi_cfg = {
+        "block_sizes": [1, 256, 256, 64],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_strategy": "role_local_monolithic",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 5,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        MODE: EPI_TMA,
+        "tcgen05_aux_stages": 2,
+    }
+    bk3 = _batched_residual_epi_tma._bind_isolated((a, b, r3))
+    cfg3 = dict(bk3.config_spec.default_config().config) | epi_cfg
+    bk3.config_spec.normalize(cfg3, _fix_invalid=False)
+    got3 = bk3.compile_config(helion.Config(**cfg3), allow_print=False)(a, b, r3)
+    ref3 = (torch.bmm(a, b).to(torch.bfloat16).float() + r3.float()).to(torch.bfloat16)
+    torch.testing.assert_close(got3, ref3, rtol=1e-2, atol=2e-2)
+
+    bk2 = _batched_mask_epi_tma._bind_isolated((a, b, mask2, 0.125))
+    cfg2 = dict(bk2.config_spec.default_config().config) | epi_cfg
+    bk2.config_spec.normalize(cfg2, _fix_invalid=False)
+    got2 = bk2.compile_config(helion.Config(**cfg2), allow_print=False)(
+        a, b, mask2, 0.125
+    )
+    ref2 = (
+        (torch.bmm(a, b).float() * 0.125).to(torch.bfloat16).float()
+        + mask2.float()[None, :, :]
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(got2, ref2, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="tcgen05 requires an sm_100 GPU",
+)
+def test_gpu_clc_and_scheduler_warp_cross_tile_epi_tma() -> None:
+    """Multi-wave mailbox cross-tile epi_tma matches torch for batched CLC
+    (rank-3 residual and rank-2 broadcast mask, acc_stages=1) and static
+    scheduler-warp batched residual."""
+    torch.manual_seed(1)
+    # L=48, 512x512 -> 192 tiles (>2 tiles per CTA pair on both B200 and GB300)
+    # so cross-tile prefetch executes across multiple waves and sentinel exit.
+    a = torch.randn((48, 512, 64), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    b = (
+        torch.randn((48, 512, 64), device=DEVICE, dtype=torch.bfloat16) * 0.25
+    ).transpose(1, 2)
+    r3 = torch.randn((48, 512, 512), device=DEVICE, dtype=torch.bfloat16)
+    mask2 = torch.randn((512, 512), device=DEVICE, dtype=torch.bfloat16)
+
+    clc_cfg = {
+        "block_sizes": [1, 256, 256, 64],
+        "indexing": ["tensor_descriptor"] * 4,
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "clc_persistent",
+        "tcgen05_strategy": "role_local_with_scheduler",
+        "tcgen05_warp_spec_scheduler_warps": 1,
+        "tcgen05_sched_stage_count": 4,
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_cta_group": "auto",
+        "tcgen05_ab_stages": 3,
+        "tcgen05_acc_stages": 1,
+        "tcgen05_c_stages": 4,
+        MODE: EPI_TMA,
+        "tcgen05_aux_stages": 4,
+    }
+    bk3 = _batched_residual_epi_tma._bind_isolated((a, b, r3))
+    cfg3 = dict(bk3.config_spec.default_config().config) | clc_cfg
+    bk3.config_spec.normalize(cfg3, _fix_invalid=False)
+    got3 = bk3.compile_config(helion.Config(**cfg3), allow_print=False)(a, b, r3)
+    ref3 = (torch.bmm(a, b).to(torch.bfloat16).float() + r3.float()).to(torch.bfloat16)
+    torch.testing.assert_close(got3, ref3, rtol=1e-2, atol=2e-2)
+
+    sched_warp_cfg = clc_cfg | {
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_sched_stage_count": 1,
+    }
+    cfg_sw = dict(bk3.config_spec.default_config().config) | sched_warp_cfg
+    bk3.config_spec.normalize(cfg_sw, _fix_invalid=False)
+    got_sw = bk3.compile_config(helion.Config(**cfg_sw), allow_print=False)(a, b, r3)
+    torch.testing.assert_close(got_sw, ref3, rtol=1e-2, atol=2e-2)
+
+    bk2 = _batched_mask_epi_tma._bind_isolated((a, b, mask2, 0.125))
+    cfg2 = dict(bk2.config_spec.default_config().config) | clc_cfg
+    bk2.config_spec.normalize(cfg2, _fix_invalid=False)
+    got2 = bk2.compile_config(helion.Config(**cfg2), allow_print=False)(
+        a, b, mask2, 0.125
+    )
+    ref2 = (
+        (torch.bmm(a, b).float() * 0.125).to(torch.bfloat16).float()
+        + mask2.float()[None, :, :]
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(got2, ref2, rtol=1e-2, atol=2e-2)

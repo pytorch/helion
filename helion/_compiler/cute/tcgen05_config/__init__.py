@@ -222,6 +222,14 @@ class CuteTcgen05Config:
         self.matmul_compile_time_static_extents: (
             tuple[int | None, int | None, int | None] | None
         ) = None
+        # Static tile sizes of matmul (m, n, k) axes pinned by ``block_size=``
+        # (``FixedBlockSizeSource``), where no tunable ``BlockSizeSpec`` exists
+        # in ``config_spec.block_sizes``. ``None`` for tunable axes.
+        self.matmul_fixed_block_sizes: tuple[int | None, int | None, int | None] = (
+            None,
+            None,
+            None,
+        )
         self.matmul_input_dtype: torch.dtype | None = None
         self.matmul_has_leading_passthrough: bool = False
         # Product of the leading passthrough (batch) extents: the work-tile
@@ -297,8 +305,8 @@ class CuteTcgen05Config:
         # otherwise have padded it: only then does a config off the
         # producer's envelope lose the staged copy's TMA pipeline.
         self.cp_async_a_unstaged: bool = False
-        # False when an exact-shape rank-2 auxiliary operand of the analyzed
-        # store chains fails the aux TMA proof (a 16-byte base and outer
+        # False when an exact-shape rank-2 or rank-3 auxiliary operand of the
+        # analyzed store chains fails the aux TMA proof (a 16-byte base and outer
         # strides, a contiguous last axis: ``cute_mma``
         # ``_tcgen05_tma_aux_tensor_is_legal``). The staged aux modes
         # (``tma`` / ``epi_tma``) bulk-load those operands through a
