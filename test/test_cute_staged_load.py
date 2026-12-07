@@ -1,7 +1,8 @@
 """CPU tests: ``cute_staged_load`` reads a CTA's loads of one tensor from a
-shared-memory image its threads fill with packets, declining wherever the
-generated kernel is not proved to read a box of rows of that tensor; the
-autotuner offers the knob on a transposing kernel's structure."""
+shared-memory image its threads fill with coalesced packets or padded scalars,
+declining wherever the generated kernel is not proved to read a box of rows of
+each staged tensor; the autotuner offers the knob on a transposing kernel's
+structure."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import functools
 import itertools
 import re
 from typing import TYPE_CHECKING
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -129,19 +131,53 @@ def test_fp32_stages_32_wide_rows() -> None:
     assert code.count("cute.arch.sync_threads()") == 1
 
 
-@pytest.mark.parametrize(
-    "case",
-    # A partial tile (masked loads); the knob off.
-    ["partial", "off"],
-)
-def test_declines_leave_the_loads_direct(case: str) -> None:
-    if case == "partial":
-        args, config = _transposed(y=100), {**_STORE_SIDE, "cute_staged_load": True}
-    else:
-        args, config = _transposed(), dict(_STORE_SIDE)
+def test_declines_leave_the_loads_direct() -> None:
+    # With the knob off, loads stay direct.
+    args, config = _transposed(), dict(_STORE_SIDE)
     code = _code(copy3d, args, config)
     assert "_cta_image" not in code
     assert "cute.arch.sync_threads()" not in code
+
+
+def test_partial_tile_stages_with_predicated_fill_and_warp_relabeling() -> None:
+    # A partial tile (y=100, bf16 -> 8B aligned) stages through SMEM using
+    # predicated 8B loads (_cute_load_v8b_if), keeping each load's original
+    # mask and relabeling threads for coalesced stores.
+    args, config = _transposed(y=100), {**_STORE_SIDE, "cute_staged_load": True}
+    code = _code(copy3d, args, config)
+    assert "cute.arch.alloc_smem(cutlass.BFloat16, 4096, alignment=16)" in code
+    assert "_cute_load_v8b_if(x.iterator +" in code
+    assert "_cta_thread_1 =" in code
+    assert code.count("cute.arch.sync_threads()") == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def add_transposed3d(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        out[tile_z, tile_y, tile_x] = (
+            x[tile_z, tile_y, tile_x] + y[tile_z, tile_y, tile_x]
+        )
+
+
+def test_multi_tensor_and_outer_batch_loop_stage_together() -> None:
+    # Two transposed inputs inside an outer batch loop (block_sizes[0] = 4)
+    # both stage into SMEM allocated once above the loop, sharing one barrier
+    # after both fills and one barrier at the end of each batch iteration.
+    x = torch.empty(8, 192, 58, dtype=torch.bfloat16).transpose(1, 2)
+    y = torch.empty(8, 192, 58, dtype=torch.bfloat16).transpose(1, 2)
+    out = torch.empty(8, 58, 192, dtype=torch.bfloat16)
+    config = {
+        "block_sizes": [4, 32, 64],
+        "num_threads": [1, 16, 8],
+        "cute_vector_widths": [1, 1, 8],
+        "cute_staged_load": True,
+    }
+    code = _code(add_transposed3d, (x, y, out), config)
+    assert code.count("cute.arch.alloc_smem(cutlass.BFloat16, 2048, alignment=16)") == 2
+    assert "_cute_load_v4b_if(x.iterator +" in code
+    assert "_cute_load_v4b_if(y.iterator +" in code
+    assert code.count("cute.arch.sync_threads()") == 2
+    assert "_cta_thread_1 =" in code
 
 
 def test_the_knob_is_offered_on_transposing_loads_only() -> None:
@@ -327,15 +363,210 @@ def test_the_staging_declines_what_it_cannot_prove(
 def test_the_image_fits_the_budget_and_its_packets() -> None:
     # The copy's 64 x 64 bf16 image takes 8 KB of shared memory, its rows
     # are 128 elements (256 bytes) apart in x and each CTA's box starts at a
-    # multiple of 16 bytes.  One byte short of the image, rows 129 elements
-    # apart (they start off 16 bytes) or batches 24577 elements apart (the
-    # second batch's box starts off a packet) keep the loads; batches 24584
-    # apart stage.
+    # multiple of 16 bytes.  One byte short of 8192 declines; odd strides
+    # (129 elements, or batches 24577 elements apart) fall back to scalar fill
+    # (bank-padded to 64 x 66 x 2 = 8448 bytes when it fits, or unpadded
+    # 8192 bytes when tighter, declining below 8192).
     _, kwargs = _captured_stage()
     strides = kwargs["proven_tensor_stride_values"]
     image = 64 * 64 * 2
+    padded = 64 * 66 * 2
     assert _stages(smem_budget=image)
     assert not _stages(smem_budget=image - 1)
-    assert not _stages(proven_tensor_stride_values={**strides, ("x", 2): 129})
-    assert not _stages(proven_tensor_stride_values={**strides, ("x", 0): 24577})
+    assert _stages(
+        proven_tensor_stride_values={**strides, ("x", 2): 129}, smem_budget=padded
+    )
+    assert _stages(
+        proven_tensor_stride_values={**strides, ("x", 2): 129}, smem_budget=image
+    )
+    assert not _stages(
+        proven_tensor_stride_values={**strides, ("x", 2): 129}, smem_budget=image - 1
+    )
+    assert _stages(
+        proven_tensor_stride_values={**strides, ("x", 0): 24577}, smem_budget=padded
+    )
     assert _stages(proven_tensor_stride_values={**strides, ("x", 0): 24584})
+
+
+def test_batch_loop_declines_loop_carried_address_and_oversized_domain() -> None:
+    # A loop-carried integer written in the batch loop body (``j = j + 1``)
+    # must not reuse its pre-loop value across iterations; a batch trip count
+    # whose CTA * trips product exceeds _MAX_BLOCKS must also decline.
+    x = torch.empty(8, 192, 58, dtype=torch.bfloat16).transpose(1, 2)
+    out = torch.empty(8, 58, 192, dtype=torch.bfloat16)
+    config = {
+        "block_sizes": [4, 32, 64],
+        "num_threads": [1, 16, 8],
+        "cute_vector_widths": [1, 1, 8],
+        "cute_staged_load": True,
+    }
+    captured: list[tuple[list[ast.stmt], dict[str, Any]]] = []
+    original = staged_loads.stage_cta_loads
+
+    def capture(body: list[ast.stmt], **kwargs: Any) -> bool:
+        captured.append(([deep_clone(s) for s in body], kwargs))
+        return original(body, **kwargs)
+
+    with patch.object(staged_loads, "stage_cta_loads", capture):
+        _code(copy3d, (x, out), config)
+    body, kwargs = captured[0]
+    assert original([deep_clone(s) for s in body], **kwargs)
+
+    # Loop-carried variable j read in address then incremented in loop body.
+    carried = [deep_clone(s) for s in body]
+    carried.insert(0, ast.parse("j = 0").body[0])
+    for stmt in carried:
+        if isinstance(stmt, ast.For):
+            # Replace indices_0 with j inside the loop body and update j.
+            class _UseJ(ast.NodeTransformer):
+                def visit_Name(self, node: ast.Name) -> ast.AST:
+                    if node.id == "indices_0":
+                        return ast.Name(id="j", ctx=node.ctx)
+                    return node
+
+            stmt.body = [
+                cast("ast.stmt", _UseJ().visit(s))
+                for s in stmt.body
+                if not (
+                    isinstance(s, ast.Assign)
+                    and len(s.targets) == 1
+                    and isinstance(s.targets[0], ast.Name)
+                    and s.targets[0].id == "indices_0"
+                )
+            ]
+            stmt.body.append(ast.parse("j = j + 1").body[0])
+    assert not original(carried, **kwargs)
+
+    # A dead-branch load of a staged tensor never executes during the proof
+    # and must decline cleanly rather than raising KeyError in _emit.
+    assert not _stages("if False:\n    dead = (x.iterator + 0).load()")
+
+    # Grid * loop_trips > _MAX_BLOCKS declines before allocating _LoopGrid.
+    assert not original(
+        [deep_clone(s) for s in body], **{**kwargs, "block_grid_dims": (1 << 21, 1, 1)}
+    )
+
+    # Alias of a pre-loop symbol whose name is rebound inside the loop (both
+    # to a new block-dependent expression and to a constant) or reused as the
+    # loop target itself must decline cleanly without KeyError or misbinding.
+    def _replace_indices_0(stmts: list[ast.stmt], target_name: str) -> list[ast.stmt]:
+        class _Repl(ast.NodeTransformer):
+            def visit_Name(self, node: ast.Name) -> ast.AST:
+                if node.id == "indices_0":
+                    return ast.Name(id=target_name, ctx=node.ctx)
+                return node
+
+        return [
+            cast("ast.stmt", _Repl().visit(s))
+            for s in stmts
+            if not (
+                isinstance(s, ast.Assign)
+                and len(s.targets) == 1
+                and isinstance(s.targets[0], ast.Name)
+                and s.targets[0].id == "indices_0"
+            )
+        ]
+
+    for rhs in ("cutlass.Int32(cute.arch.block_idx()[0]) + lane_0", "0"):
+        aliased = [deep_clone(s) for s in body]
+        aliased.insert(0, ast.parse("saved_j = j").body[0])
+        aliased.insert(
+            0, ast.parse("j = cutlass.Int32(cute.arch.block_idx()[0])").body[0]
+        )
+        for stmt in aliased:
+            if isinstance(stmt, ast.For):
+                stmt.body = [
+                    ast.parse(f"j = {rhs}").body[0],
+                    *_replace_indices_0(stmt.body, "saved_j"),
+                ]
+        assert not original(aliased, **kwargs)
+
+    # Loop target itself reuses an earlier CTA-uniform symbol name (``for j in
+    # range(4):`` after ``j = block_idx()[0]; saved_j = j``).
+    shadowed = [deep_clone(s) for s in body]
+    shadowed.insert(0, ast.parse("saved_j = j").body[0])
+    shadowed.insert(0, ast.parse("j = cutlass.Int32(cute.arch.block_idx()[0])").body[0])
+    for stmt in shadowed:
+        if isinstance(stmt, ast.For):
+            stmt.target = ast.Name(id="j", ctx=ast.Store())
+            stmt.body = _replace_indices_0(stmt.body, "saved_j")
+    assert not original(shadowed, **kwargs)
+
+
+def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
+    # 3D C=58: want_rows caps the load tile at 32 (<= 58) instead of 64.
+    x3 = torch.empty(8, 192, 58, dtype=torch.bfloat16).transpose(1, 2)
+    out3 = torch.empty(8, 58, 192, dtype=torch.bfloat16)
+    bound3 = _bound(copy3d, (x3, out3))
+    staged3 = [
+        dict(s.config)
+        for s in bound3.config_spec.compiler_seed_configs
+        if s.config.get("cute_staged_load")
+    ]
+    assert len(staged3) == 1
+    assert staged3[0]["block_sizes"][1] == 32
+    assert staged3[0]["cute_vector_widths"] == [1, 1, 8]
+
+    # 4D [8, 196, 58, 2]: store contiguous on dim 1 (196 -> 8B packet=4),
+    # load contiguous on (dim 2, dim 3) = (58, 2) = 116 (8B aligned),
+    # outer_block pairs dim 2 with dim 3 and sets store-innermost loop_orders.
+    x4 = torch.empty(8, 196, 58, 2, dtype=torch.bfloat16)
+    out4 = torch.empty_strided(
+        (8, 196, 58, 2), (22736, 1, 196, 11368), dtype=torch.bfloat16
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound4 = _bound(copy4d, (x4, out4))
+        staged4 = [
+            dict(s.config)
+            for s in bound4.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load")
+        ]
+        assert len(staged4) == 1
+        assert staged4[0]["block_sizes"][1:] == [32, 32, 2]
+        assert staged4[0]["cute_vector_widths"] == [1, 4, 1, 1]
+        assert staged4[0]["loop_orders"] == [[0, 2, 3, 1]]
+        code4 = bound4.to_code(
+            bound4.config_spec.normalized_config(helion.Config.from_dict(staged4[0]))
+        )
+    assert "_cute_load_v8b_if(" in code4
+    assert "_cute_store_u16_vec(" in code4
+    # Batched fill issues multiple global loads before the first SMEM store.
+    first_store = code4.index("cute.arch.store(_cta_image")
+    assert code4[:first_store].count("_cute_load_v8b_if(") >= 2
+
+    # 3D 4B-aligned store (58 bf16) paired with 16B-aligned load (784 fp32):
+    # _staged_load_seed targets a full 128B store row ([..., 32, 64], vw=2)
+    # and staged_loads proves the CTA-constant full-row mask (indices_2 < 58).
+    x5 = torch.empty_strided((16, 784, 58), (45472, 1, 784), dtype=torch.float32)
+    out5 = torch.empty((16, 784, 58), dtype=torch.bfloat16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound5 = _bound(copy3d, (x5, out5))
+        staged5 = [
+            dict(s.config)
+            for s in bound5.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load")
+        ]
+        assert len(staged5) == 1
+        assert staged5[0]["block_sizes"] == [1, 32, 64]
+        assert staged5[0]["num_threads"][1:] == [8, 32]
+        assert staged5[0]["cute_vector_widths"] == [1, 1, 2]
+        code5 = bound5.to_code(
+            bound5.config_spec.normalized_config(helion.Config.from_dict(staged5[0]))
+        )
+    assert "_cute_load_v16b_if(" in code5
+    assert "_cute_store_u16_vec(" in code5
+
+    # On a large 16B-store grid where raise_grid_block_minimums lifts the batch
+    # floor above 1, 16B seeds keep the search floor (unlike 4B seeds).
+    x6 = torch.empty(128, 784, 64, dtype=torch.bfloat16).transpose(1, 2)
+    out6 = torch.empty(128, 64, 784, dtype=torch.bfloat16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound6 = _bound(copy3d, (x6, out6))
+        floor0 = bound6.config_spec.block_sizes[0]._fragment(bound6.config_spec).low
+        staged6 = [
+            dict(s.config)
+            for s in bound6.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load")
+        ]
+        assert floor0 > 1 and len(staged6) == 1
+        assert staged6[0]["block_sizes"][0] == floor0
