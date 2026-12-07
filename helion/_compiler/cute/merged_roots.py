@@ -37,7 +37,26 @@ with one persistent kernel over the concatenated tile list:
   greedy over the same order (``_merge_clc_role_block``);
 * each root keeps its own TMA atoms (renamed ``<name>_r<root>``): the host
   wrapper builds every root's atoms for the one launch from the concatenated
-  wrapper plans, their tensor indices remapped to the merged arguments.
+  wrapper plans, their tensor indices remapped to the merged arguments;
+* a root split ``S`` ways (``tcgen05_region_split_k``, the persistent
+  split-K of its own launch) runs ``S`` units a tile, split by split, its
+  units costed ``ceil(K / S)`` in the longest-first order (so where its
+  per-unit K still exceeds the short-K roots' they deal ahead of them, and
+  those tiles overlap its partial exchange).  Its own launch reads a unit's
+  split from the work tile's dim 2, which the merged problem has not: the
+  merged body reads it from the unit (``_split_unit_decode``)::
+
+      if tcgen05_merged_tile < 64:
+          virtual_pid = tcgen05_merged_tile
+          tcgen05_split_k_idx = virtual_pid // 32
+          virtual_pid = virtual_pid - tcgen05_split_k_idx * 32
+          ...  # root 1's body: dW's 32 tiles, two splits
+      else:
+          virtual_pid = tcgen05_merged_tile - 64
+          ...  # root 0's body
+
+  Its split workspace stays the root's (``tcgen05_split_k_workspace_r1``);
+  the launcher holds one a launch, so one root splits at most.
 
 Without the merge the same kernel launches once per root, each launch with its
 own grid and a pipeline that drains between roots::
@@ -93,7 +112,13 @@ _STAGE_MODULE = re.compile(r"^_helion_cute_region_\d+_module_*$")
 _MERGED_TILE = "tcgen05_merged_tile"
 # Wrapper-plan kinds of a plain tcgen05 GEMM, and the keys holding indices into
 # the kernel's tensor arguments.
-_PLAN_KINDS = frozenset({"tcgen05_ab_tma", "tcgen05_d_tma", "tcgen05_aux_tma"})
+# A root's persistent ``tcgen05_split_k`` (``tcgen05_region_split_k``): its
+# workspace pointer is a wrapper-only kernel parameter (the plan's ``param``),
+# and the launcher holds one such workspace per launch.
+_SPLIT_K_PLAN = "helion_tcgen05_split_k"
+_PLAN_KINDS = frozenset(
+    {"tcgen05_ab_tma", "tcgen05_d_tma", "tcgen05_aux_tma", _SPLIT_K_PLAN}
+)
 _PLAN_INDEX_KEYS = ("lhs_idx", "rhs_idx", "d_idx", "c_idx")
 # Calls (by their last name) a statement may make and still be emitted once per
 # root: value conversions and view constructions without effects.
@@ -321,9 +346,7 @@ def _parse_stage(source: str, kernel_name: str, host_name: str) -> _Stage:
     for plan in plans:
         if plan["kind"] not in _PLAN_KINDS:
             raise _Refused(f"wrapper plan kind {plan['kind']!r}")
-    plan_params = [
-        str(arg) for plan in plans for arg in cast("list[object]", plan["kernel_args"])
-    ]
+    plan_params = [arg for plan in plans for arg in _plan_args(plan)]
     if params[tensor_count:] != plan_params:
         raise _Refused("stage kernel parameters differ from its wrapper plans")
     return _Stage(
@@ -337,6 +360,14 @@ def _parse_stage(source: str, kernel_name: str, host_name: str) -> _Stage:
         plan_params=plan_params,
         plans=plans,
     )
+
+
+def _plan_args(plan: dict[str, object]) -> list[str]:
+    """The kernel parameters a wrapper plan passes, in order: its
+    ``kernel_args``, or a split workspace's pointer (``param``)."""
+    if plan["kind"] == _SPLIT_K_PLAN:
+        return [str(plan["param"])]
+    return [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
 
 
 def _per_root_assignment(stmt: ast.stmt) -> bool:
@@ -767,10 +798,14 @@ def _static_int(expr: ast.expr, constants: dict[str, int]) -> int:
 
 
 def _tile_counts(
-    params: Sequence[ast.stmt], constants: Sequence[dict[str, int]]
+    params: Sequence[ast.stmt],
+    constants: Sequence[dict[str, int]],
+    planes: list[int] | None = None,
 ) -> tuple[list[int], int, ast.expr]:
     """The tiles of each root's scheduler problem ``(tiles_m * cluster_m,
-    tiles_n, l)``, the cluster's M extent and its shape expression."""
+    tiles_n, l)``, the cluster's M extent and its shape expression;
+    ``planes`` receives each root's ``tiles_m * tiles_n`` (one plane of its
+    ``l`` axis: a batch, or a persistent split, ``_split_unit_decode``)."""
     counts = []
     cluster_dump = None
     cluster_m = 0
@@ -794,6 +829,8 @@ def _tile_counts(
         if cluster_m & (cluster_m - 1) or shape[0] % cluster_m:
             raise _Refused("scheduler M extent is not whole clusters")
         counts.append(shape[0] // cluster_m * shape[1] * shape[2])
+        if planes is not None:
+            planes.append(shape[0] // cluster_m * shape[1])
         dump = ast.dump(call.args[1])
         if cluster_dump is not None and dump != cluster_dump:
             raise _Refused("the roots differ in cluster shape")
@@ -840,8 +877,9 @@ def _merge_role_block(
     if len(positions) != 1:
         raise _Refused("the roots differ in role block structure")
     ((params_at, loop_at),) = positions
+    planes: list[int] = []
     counts, cluster_m, cluster = _tile_counts(
-        [body[params_at] for body in bodies], constants
+        [body[params_at] for body in bodies], constants, planes
     )
     merged = _merge_blocks([body[:params_at] for body in bodies], renames)
     merged.append(
@@ -870,7 +908,12 @@ def _merge_role_block(
         ):
             raise _Refused("role loop is not a scheduler walk over virtual_pid")
         root_bodies.append(
-            [cast("ast.stmt", _renamed(stmt, renames[root])) for stmt in inner[1:-2]]
+            [
+                cast("ast.stmt", _renamed(stmt, renames[root]))
+                for stmt in _split_unit_decode(
+                    inner[1:-2], f"{work_name}.tile_idx[2]", planes[root]
+                )
+            ]
         )
     loop: list[ast.stmt] = [
         _unit_from(merged_tile, f"{work_name}.tile_idx[0]", cluster_m),
@@ -882,6 +925,51 @@ def _merge_role_block(
     )
     merged.extend(_merge_blocks([body[loop_at + 1 :] for body in bodies], renames))
     return ast.If(test=blocks[0].test, body=merged, orelse=[]), counts
+
+
+def _split_unit_decode(
+    body: Sequence[ast.stmt], split_coord: str, plane: int
+) -> list[ast.stmt]:
+    """A root body of a merged launch, its persistent split's unit read from
+    ``virtual_pid`` instead of the work tile.
+
+    A split root's own launch carries its splits on the scheduler's dim 2
+    (``split_k_exchange.render_split_k_prologue_persistent``; ``split_coord``
+    reads it: the static scheduler's ``work_tile.tile_idx[2]``, a CLC role's
+    mailbox slot 2), which the merged problem ``(units * cluster_m, 1, 1)``
+    does not have: there the
+    root's units run ``virtual_pid`` over ``plane`` tiles a split, split by
+    split, so each role (TMA load, MMA and epilogue alike) takes the split
+    from it and the tile from what remains.  A 1024 x 1024 wgrad on 128 x 256
+    pair tiles (32 tiles) in two splits::
+
+        tcgen05_split_k_idx = cutlass.Int32(tcgen05_role_local_0_work_tile.tile_idx[2])
+
+    becomes::
+
+        tcgen05_split_k_idx = virtual_pid // cutlass.Int32(32)
+        virtual_pid = virtual_pid - tcgen05_split_k_idx * cutlass.Int32(32)
+    """
+    out: list[ast.stmt] = []
+    for stmt in body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and ast.unparse(stmt.value) == f"cutlass.Int32({split_coord})"
+        ):
+            idx = stmt.targets[0].id
+            out.extend(
+                ast.parse(
+                    f"{idx} = virtual_pid // cutlass.Int32({plane})\n"
+                    f"virtual_pid = virtual_pid - {idx} * cutlass.Int32({plane})"
+                ).body
+            )
+            continue
+        if split_coord in ast.unparse(stmt):
+            raise _Refused("a root body reads its work tile's dim 2")
+        out.append(stmt)
+    return out
 
 
 def _unit_from(unit: str, coordinate: str, cluster_m: int) -> ast.stmt:
@@ -940,11 +1028,13 @@ def _unit_decode(
 
 
 def _clc_counts(
-    bodies: Sequence[Sequence[ast.stmt]], constants: Sequence[dict[str, int]]
+    bodies: Sequence[Sequence[ast.stmt]],
+    constants: Sequence[dict[str, int]],
+    planes: list[int] | None = None,
 ) -> tuple[list[int], int, ast.expr] | None:
     """The tiles of each root's CLC scheduler problem, read from its scheduler
-    warp's ``tcgen05_clc_initial_sched_params`` (``_tile_counts``), or
-    ``None`` for roots on static schedulers."""
+    warp's ``tcgen05_clc_initial_sched_params`` (``_tile_counts``, which
+    fills ``planes``), or ``None`` for roots on static schedulers."""
     params = []
     for body in bodies:
         found = [
@@ -962,7 +1052,7 @@ def _clc_counts(
         return None
     if any(stmt is None for stmt in params):
         raise _Refused("the roots differ in scheduler family")
-    return _tile_counts(cast("list[ast.stmt]", params), constants)
+    return _tile_counts(cast("list[ast.stmt]", params), constants, planes)
 
 
 def _common_ends(bodies: Sequence[Sequence[ast.stmt]], reads: str) -> tuple[int, int]:
@@ -1013,6 +1103,7 @@ def _merge_clc_role_block(
     counts: Sequence[int],
     cluster_m: int,
     merged_tile: str,
+    planes: Sequence[int],
 ) -> ast.If:
     """A CLC role block over every root's units.
 
@@ -1072,7 +1163,10 @@ def _merge_clc_role_block(
         ):
             raise _Refused("CLC role loop is not a mailbox walk over virtual_pid")
         inners.append(
-            [cast("ast.stmt", _renamed(stmt, renames[root])) for stmt in inner[1:]]
+            [
+                cast("ast.stmt", _renamed(stmt, renames[root]))
+                for stmt in _split_unit_decode(inner[1:], f"{mailbox}[2]", planes[root])
+            ]
         )
     lead, tail = _common_ends(inners, "virtual_pid")
     if tail < 2 or _assigned_names(inners[0][-1]) != [valid]:
@@ -1194,7 +1288,8 @@ def merge_stage_sources(
     # A CLC launch's roles read their tiles from mailboxes the scheduler warp
     # fills; the scheduler's problem (and so every root's tile count) is in
     # its block, after the role blocks.
-    clc = _clc_counts(bodies, [stage.constants for stage in stages])
+    clc_planes: list[int] = []
+    clc = _clc_counts(bodies, [stage.constants for stage in stages], clc_planes)
     for index in range(len(bodies[0])):
         roles = {_role_index(body[index]) for body in bodies}
         if len(roles) != 1:
@@ -1223,7 +1318,14 @@ def merge_stage_sources(
                 tile_counts = counts
                 continue
             block = _merge_clc_role_block(
-                role_blocks, renames, role, order, counts, cluster_m_clc, merged_tile
+                role_blocks,
+                renames,
+                role,
+                order,
+                counts,
+                cluster_m_clc,
+                merged_tile,
+                clc_planes,
             )
         else:
             block, counts = _merge_role_block(
@@ -1255,6 +1357,13 @@ def merge_stage_sources(
     for root, stage in enumerate(stages):
         for plan in stage.plans:
             plan = copy.deepcopy(plan)
+            if plan["kind"] == _SPLIT_K_PLAN:
+                if any(other["kind"] == _SPLIT_K_PLAN for other in plans):
+                    # (the launcher holds one split workspace per launch)
+                    raise _Refused("more than one root splits its K")
+                plan["param"] = renames[root][str(plan["param"])]
+                plans.append(plan)
+                continue
             plan["kernel_args"] = [
                 renames[root][str(arg)]
                 for arg in cast("list[object]", plan["kernel_args"])
@@ -1264,9 +1373,7 @@ def merge_stage_sources(
                     position = cast("int", plan[key])
                     plan[key] = tensors.index(stage.tensor_params[position])
             plans.append(plan)
-    plan_params = [
-        str(arg) for plan in plans for arg in cast("list[object]", plan["kernel_args"])
-    ]
+    plan_params = [arg for plan in plans for arg in _plan_args(plan)]
     kernel_name = f"_helion_{merged_name}"
     kernel = copy.deepcopy(first.kernel)
     kernel.name = kernel_name
@@ -1348,7 +1455,7 @@ def merge_stage_sources(
 
 
 def merge_stage_launches(
-    module: ast.Module, func: HostFunction
+    module: ast.Module, func: HostFunction, *, splits: Sequence[int] | None = None
 ) -> tuple[ast.Module, list[dict[str, object]]]:
     """Replace the per-root stage launches of ``generate_ordered_phases``'s
     ``module`` with one merged launch; returns the module and the merged
@@ -1391,15 +1498,24 @@ def merge_stage_launches(
         for call in stage_calls
     ]
     merged_name = f"{func.name}__merged"
-    # A tile's time grows with its root's K: every root runs the same tile.
+    # A unit's time grows with its root's K, split over the root's
+    # ``tcgen05_region_split_k`` units: every root runs the same tile.  The
+    # longest units go first; where a split root's per-unit K still exceeds
+    # the short-K roots', its units deal ahead of them and their tiles
+    # overlap its partial exchange.
     state = CompileEnvironment.current().config_spec._cute_tcgen05_config
     shapes = state.materialized_matmul_shapes
+    if splits is None or len(splits) != len(shapes):
+        splits = [1] * len(shapes)
     try:
         source, plans = merge_stage_sources(
             [loads[name] for name in modules],
             stage_names,
             merged_name=merged_name,
-            tile_costs=[k for _m, _n, k in shapes]
+            tile_costs=[
+                -(-k // split)
+                for (_m, _n, k), split in zip(shapes, splits, strict=True)
+            ]
             if len(shapes) == len(modules)
             else None,
         )

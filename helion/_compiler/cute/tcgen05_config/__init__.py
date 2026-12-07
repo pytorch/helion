@@ -183,6 +183,19 @@ class CuteTcgen05Config:
         self.materialized_row_operands: tuple[
             tuple[tuple[torch.dtype, int | None], ...], ...
         ] = ()
+        # Each GEMM launch's dense-GEMM facts (``prove_dense_gemm_facts`` of
+        # its own native GEMM, ``analyze_region_native_gemm``), beside
+        # ``materialized_matmul_shapes``: the aligned-N family of a launch
+        # of independent roots (``_dense_aligned_n_plan``'s ``region``).
+        self.materialized_dense_gemm_facts: tuple[DenseGemmFacts | None, ...] = ()
+        # The position (in ``materialized_matmul_block_ids``) of the GEMM
+        # launch ``materialized_fission_codegen`` is rendering, else None:
+        # the facts its codegen reads of "the" GEMM are that launch's.
+        self.render_region: int | None = None
+        # ``facts.region_aligned_n_widths``, computed once.
+        self.region_aligned_n_widths_cache: tuple[int, ...] | None = None
+        # ``facts.region_one_cta_aligned_n_widths``, computed once.
+        self.region_one_cta_aligned_n_widths_cache: tuple[int, ...] | None = None
         # An ordered ``hl.barrier()`` chain of GEMM launches: its whole-kernel
         # ``pid_type`` is ``flat`` (the ordered launches), and
         # ``tcgen05_region_pid_types`` may run GEMM launches as static
@@ -199,6 +212,7 @@ class CuteTcgen05Config:
         # matrix, 0 when it is not static), beside
         # ``materialized_matmul_shapes``.
         self.materialized_matmul_batches: tuple[int, ...] = ()
+        self.materialized_matmul_has_leading_passthrough: tuple[bool, ...] = ()
         # The planner's ceiling of each M / N block of independent GEMM roots
         # that ``enable_phase_mma_search`` let overshoot its extent for the
         # persistent region pipeline; a flat launch keeps it.

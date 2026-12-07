@@ -82,6 +82,7 @@ from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_MODULE_HELPER_STORE_TAIL
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_SPLIT_ACC_T2R_STORE_TAIL
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_SPLIT_FIRST_T2R
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
@@ -4844,6 +4845,8 @@ def _codegen_cute_store_tcgen05_tile(
         # predicated SIMT store, 9.38 staged row by row, 8.30 as one bulk
         # copy (GB300).
         and (not tcgen05_value.use_role_local_epi or not aux_step_records)
+        # (each root of a merged launch would allocate its own SMEM tile)
+        and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
         and not has_store_fanout
         and staged_plan is not None
         and unaligned_rows

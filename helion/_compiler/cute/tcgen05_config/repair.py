@@ -47,6 +47,7 @@ from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
 from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import carrier_n
@@ -219,6 +220,7 @@ from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES
 from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
@@ -281,6 +283,7 @@ from .knobs import _tcgen05_mma_impl_allowed
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from ..epilogue_fanout import PairedFanoutPlan
     from .knobs import Tcgen05ClusterM2SearchConstraints
@@ -574,18 +577,23 @@ def _validate_cta_group_config(
     )
 
 
-def _region_clc_supported(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
+def _region_clc_supported(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    splits: Sequence[int] | None = None,
+) -> bool:
     """Whether the GEMM launches of an ordered chain may run the CLC region
     schedule (``persistent_clc``): the two-CTA region schedule without a
     shared output fanout, every launch a plain GEMM
     (``surface.region_clc_plain``) whose clusters fit grid z
     (``TCGEN05_CLC_MAX_GRID_CLUSTERS``). A CLC launch starts one cluster per
-    tile, a merged one every root's (two 16384 x 16384 roots on 128x64
-    pairs: 65536), and a per-root one also its scheduler's swizzle-padding
-    slots: its N clusters rounded up to the L2 swizzle
-    (``_tcgen05_num_work_clusters_expr(pad_to_swizzle=True)``; a 32768 x
-    16320 root on 128x64 pairs under swizzle 2 has 256 x 255 tiles and
-    launches 256 x 256). Merged roots run swizzle 1
+    unit, a tile of an unsplit root, ``splits[root]`` of a split one
+    (``tcgen05_region_split_k``), and a merged launch every root's (two
+    16384 x 16384 roots on 128x64 pairs: 65536), and a per-root one also its
+    scheduler's swizzle-padding slots: its N clusters rounded up to the L2
+    swizzle (``_tcgen05_num_work_clusters_expr(pad_to_swizzle=True)``; a
+    32768 x 16320 root on 128x64 pairs under swizzle 2 has 256 x 255 tiles
+    and launches 256 x 256). Merged roots run swizzle 1
     (``_normalize_merged_root_rasters``)."""
     if not (
         config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
@@ -602,11 +610,13 @@ def _region_clc_supported(state: CuteTcgen05Config, config: dict[str, object]) -
     swizzle = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
     pad = swizzle if type(swizzle) is int and swizzle > 1 and not merged else 1
     launches = []
-    for axes, (m, n, _k), pid_type in zip(
-        state.materialized_matmul_block_ids,
-        state.materialized_matmul_shapes,
-        surface._region_pid_types(state, config),
-        strict=True,
+    for root, (axes, (m, n, _k), pid_type) in enumerate(
+        zip(
+            state.materialized_matmul_block_ids,
+            state.materialized_matmul_shapes,
+            surface._region_pid_types(state, config),
+            strict=True,
+        )
     ):
         tile = []
         for axis in axes[:2]:
@@ -616,10 +626,75 @@ def _region_clc_supported(state: CuteTcgen05Config, config: dict[str, object]) -
             tile.append(blocks[index])
         n_tiles = -(-n // tile[1])
         n_clusters = -(-n_tiles // pad) * pad
+        split = splits[root] if splits is not None and root < len(splits) else 1
         if merged or pid_type == TCGEN05_REGION_PID_TYPE_CLC:
-            launches.append(-(-m // tile[0]) * n_clusters)
+            launches.append(-(-m // tile[0]) * n_clusters * split)
     launched = sum(launches) if merged else max(launches, default=0)
     return launched <= TCGEN05_CLC_MAX_GRID_CLUSTERS
+
+
+def _normalize_region_m_pair(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Clamp or refuse an M-paired ``block_m=512`` sample on a materialized
+    GEMM launch whose schedule or tile does not admit it: only a persistent
+    two-CTA launch over whole 512-row M tiles at ``block_n=256``
+    (``smem.region_m_pair_eligible``) runs M-paired tiles.  A flat launch is
+    checked again by ``_clamp_flat_region_overshoot``; repairing ineligible
+    two-CTA samples (e.g. ``512x128`` or a flat-inherited root) here keeps
+    them on the two-CTA region schedule at ``block_m=256`` instead of
+    dropping the whole launch back to flat."""
+    if not state.materialized_matmul_block_ids:
+        return
+    blocks = config.get("block_sizes")
+    if not isinstance(blocks, list):
+        return
+    m_pair = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    pid_types = surface._region_pid_types(state, config)
+    two_cta = (
+        config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+        and config.get("tcgen05_cluster_m", 1) == 2
+        and config.get("tcgen05_cluster_n", 1) == 1
+    )
+    for region, axes in enumerate(state.materialized_matmul_block_ids):
+        indices = [facts._config_block_index(state, axis) for axis in axes]
+        if any(index is None or index >= len(blocks) for index in indices):
+            continue
+        mi, ni, _ki = (cast("int", index) for index in indices)
+        bm, bn = blocks[mi], blocks[ni]
+        if bm != m_pair:
+            continue
+        stored_bn = _stored_block_n(config, bn) if type(bn) is int else bn
+        pairs = [
+            pair for pair in state.epilogue_fanout_plans if pair.block_ids == axes[:2]
+        ]
+        eligible = (
+            two_cta
+            and pid_types[region] != "flat"
+            and type(bn) is int
+            and type(stored_bn) is int
+            and smem.region_m_pair_eligible(
+                state,
+                config,
+                region,
+                bm=m_pair,
+                bn=bn,
+                stored_bn=stored_bn,
+                has_fanout=bool(pairs),
+            )
+        )
+        if eligible:
+            continue
+        if fix_invalid:
+            blocks[mi] = TCGEN05_TWO_CTA_BLOCK_M
+        else:
+            raise InvalidConfig(
+                "block_m=512 (tcgen05 M-paired tiles) on a materialized GEMM "
+                "launch requires the plain 16-bit persistent two-CTA schedule "
+                "(tcgen05_cta_group='two', tcgen05_cluster_m=2, "
+                "tcgen05_cluster_n=1, block_n=256, tcgen05_tile_n=0, whole "
+                "512-row M tiles and a TMA-legal output)"
+            )
 
 
 def _normalize_region_launches(
@@ -831,6 +906,276 @@ def _normalize_region_merge(
         config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "two"
 
 
+def _normalize_region_aligned_n(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``tcgen05_tile_n`` on a kernel of independent GEMM roots: the
+    aligned-N family on their merged launch (``tcgen05_merge_roots``), every
+    root on the family's tile at the physical width
+    (``facts.merged_aligned_n_config``) proving its own plan
+    (``facts.merged_aligned_n_plans``), the AB ring the deepest every
+    root's plan fits.  Runs after ``_normalize_region_merge``, which tied
+    the roots' tiles.  Separate launches of the roots take power-of-two
+    tiles.  A config outside is refused, or repaired to ``tcgen05_tile_n=0``."""
+    width = config.get(TILE_N_KEY, 0)
+    count = len(state.materialized_matmul_block_ids)
+    if not count or type(width) is not int or width == 0:
+        return
+    reason = None
+    tile = _merged_tile(state, config)
+    explicit_one_cta = (
+        config.get("tcgen05_cluster_m", 1) == 1
+        and config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") != "two"
+    )
+    one_cta = explicit_one_cta or (
+        fix_invalid
+        and width in facts.region_one_cta_aligned_n_widths(state)
+        and width not in facts.region_aligned_n_widths(state)
+    )
+    edge_bm = (
+        (
+            tile[0]
+            if explicit_one_cta
+            and tile is not None
+            and tile[0] in ONE_CTA_ALIGNED_N_BLOCK_MS
+            else TCGEN05_ONE_CTA_MIN_BLOCK_M
+        )
+        if one_cta
+        else TCGEN05_TWO_CTA_BLOCK_M
+    )
+    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True:
+        reason = "their merged launch (tcgen05_merge_roots=True)"
+    elif not facts.merged_root_edges_uniform(
+        state.materialized_matmul_shapes, edge_bm, width
+    ):
+        reason = (
+            "every root to end its N axis in a partial tile of the width, or "
+            "none of them to (one merged kernel for every root)"
+        )
+    else:
+        if fix_invalid:
+            if one_cta:
+                view = facts._matmul_config_view(state, config, region=0)
+                sampled_bk = view[0][view[3]] if view is not None else None
+                bk = (
+                    sampled_bk
+                    if isinstance(sampled_bk, int)
+                    and sampled_bk in ONE_CTA_ALIGNED_N_BLOCK_KS
+                    else DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+                )
+                trial = facts.merged_one_cta_aligned_n_config(
+                    state, config, width, block_m=edge_bm, block_k=bk
+                )
+            else:
+                trial = facts.merged_aligned_n_config(state, config, width)
+        else:
+            trial = config
+        plans = facts.merged_aligned_n_plans(state, trial)
+        if plans is None:
+            reason = (
+                "every root's aligned-N plan (dense_aligned_n_plan) on the "
+                "256-row CTA pair or one-CTA tile behind the power-of-two carrier"
+            )
+        elif fix_invalid:
+            config.update(trial)
+            depth = min(plan.max_ab_stages for plan in plans)
+            stages = config.get("tcgen05_region_ab_stages")
+            sampled = (
+                stages[0]
+                if isinstance(stages, list) and stages and type(stages[0]) is int
+                else 0
+            )
+            config["tcgen05_region_ab_stages"] = [
+                min(sampled, depth) if sampled > 0 else depth
+            ] * count
+    if reason is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(f"{TILE_N_KEY} on independent GEMM roots requires {reason}")
+    config[TILE_N_KEY] = 0
+
+
+def _region_split_k_refusal(
+    state: CuteTcgen05Config, config: dict[str, object], region: int, split: int
+) -> str | None:
+    """Why GEMM launch ``region`` cannot split its K ``split`` ways into
+    persistent scheduler units (``tcgen05_region_split_k``), or ``None``:
+    the persistent split's envelope (``_persistent_split_k_refusal``) judged
+    on the launch's own config (``facts.region_launch_config``) and facts.
+    The launch runs the persistent region pipeline (its own launch or the
+    merged one, on the static schedulers or the CLC schedule) over a plain
+    unbatched GEMM of whole tiles whose epilogue reads the accumulator alone
+    into a TMA store, with at least ``split`` K tiles on one accumulator per
+    CTA."""
+    key = TCGEN05_REGION_SPLIT_K_CONFIG_KEY
+    reason = f"{key}[{region}]={split} needs "
+    launch = facts.region_launch_config(state, config, region)
+    if launch.get("pid_type") not in (
+        "persistent_blocked",
+        "persistent_interleaved",
+    ) or launch.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent") not in (
+        "static_persistent",
+        "clc_persistent",
+    ):
+        return reason + (
+            "the persistent region pipeline (tcgen05_region_pid_types "
+            "persistent_blocked, persistent_interleaved or persistent_clc)"
+        )
+    if (
+        launch.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1) != 1
+        or launch.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) != 1
+        or launch.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
+        or any(
+            launch.get(warps, 0) != 0
+            for warps in (
+                TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY,
+                TCGEN05_WARP_SPEC_STORE_WARPS_KEY,
+            )
+        )
+        or launch.get("tcgen05_cluster_n", 1) != 1
+        or launch.get("num_sm_multiplier", 1) != 1
+    ):
+        # The keys of ``_persistent_split_k_refusal``'s envelope the region
+        # launch carries: the exchange runs on one epilogue warp group that
+        # stores one subtile a round, and a reducer waits on producers of
+        # co-resident CTAs only.
+        return reason + (
+            "one epilogue warp group storing one subtile a round, one A/B-load "
+            "warp, no C-input or store warp, tcgen05_cluster_n=1 and a grid of "
+            "co-resident CTAs (num_sm_multiplier=1)"
+        )
+    pipeline = (
+        state.materialized_pipeline_facts[region]
+        if region < len(state.materialized_pipeline_facts)
+        else None
+    )
+    batches = state.materialized_matmul_batches
+    has_passthrough = state.materialized_matmul_has_leading_passthrough
+    if (
+        pipeline is None
+        or pipeline.has_auxiliary_loads
+        or (region < len(batches) and batches[region] != 1)
+        or (region < len(has_passthrough) and has_passthrough[region])
+        or region >= len(state.materialized_output_tma_legal)
+        or not state.materialized_output_tma_legal[region]
+        or launch.get(TILE_N_KEY, 0)
+    ):
+        return reason + (
+            "a plain unbatched GEMM whose epilogue reads the accumulator "
+            "alone into the TMA store, on a power-of-two tile"
+        )
+    view = facts._matmul_config_view(state, launch, region=region)
+    if view is None:
+        return reason + "static tile sizes"
+    blocks, m_index, n_index, k_index = view
+    bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
+    m, n, k = state.materialized_matmul_shapes[region]
+    if not (
+        type(bm) is int
+        and type(bn) is int
+        and type(bk) is int
+        and m % bm == 0
+        and n % bn == 0
+        and k % bk == 0
+        and k // bk >= split
+    ):
+        return reason + f"whole tiles and at least {split} K tiles"
+    # Under tcgen05_merge_roots, any sibling root with a partial tile clears
+    # tcgen05_static_full_tiles for the whole merged launch (cute_mma.py).
+    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True and any(
+        sm % bm != 0 or sn % bn != 0 or sk % bk != 0
+        for sm, sn, sk in state.materialized_matmul_shapes
+    ):
+        return reason + "whole tiles across every root of a merged launch"
+    cluster_m = 2 if launch.get("tcgen05_cluster_m", 1) == 2 else 1
+    if bm > 128 * cluster_m:
+        return reason + "one accumulator per tile (block_m at most 128 per CTA)"
+    # Under CLC, progress relies on Blackwell's in-order hardware cluster
+    # hand-out (all producers precede all reducers in unit order) together
+    # with keeping the split root's reducer count (one per output tile)
+    # strictly below the launch's resident clusters (reserved-adjusted
+    # ``config_spec.num_sm // cluster_m``) so reducers cannot fill every SM.
+    if launch.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY) == "clc_persistent" and (
+        m // bm
+    ) * (n // bn) >= max(1, state.config_spec.num_sm // cluster_m):
+        return reason + (
+            "fewer output tiles than resident clusters under persistent_clc "
+            "(each output tile has one waiting reducer)"
+        )
+    return None
+
+
+def _normalize_region_split_k(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``tcgen05_region_split_k``: one K split count per GEMM launch of
+    independent roots, each launch's entry judged by
+    ``_region_split_k_refusal`` (1 keeps its K loop whole).  Runs after
+    ``_check_region_merge``, which settled the launches.  A merged launch
+    (``tcgen05_merge_roots``) splits one root at most, the root of the
+    longest K among the split ones: the launcher holds one split workspace
+    a launch (``merged_roots.merge_stage_sources``).  On the CLC schedule
+    the split units have to fit grid z, one cluster each
+    (``_region_clc_supported``), or every entry goes back to 1.  A refused
+    entry is repaired to 1, or raises without ``fix_invalid``; a list of
+    ones is dropped."""
+    key = TCGEN05_REGION_SPLIT_K_CONFIG_KEY
+    values = config.get(key)
+    if values is None:
+        return
+    count = len(state.materialized_matmul_block_ids)
+    choices = surface.region_split_k_choices(state)
+    if not (
+        isinstance(values, list)
+        and len(values) == count
+        and all(type(value) is int and value in choices for value in values)
+    ):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key} requires one entry of {choices} per GEMM launch of "
+                "independent roots"
+            )
+        config.pop(key)
+        return
+    values = list(values)
+    for region, split in enumerate(values):
+        if split <= 1:
+            continue
+        reason = _region_split_k_refusal(state, config, region, split)
+        if reason is None:
+            continue
+        if not fix_invalid:
+            raise InvalidConfig(reason)
+        values[region] = 1
+    split_roots = [region for region, split in enumerate(values) if split > 1]
+    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True and len(split_roots) > 1:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key} splits at most one root of a merged launch "
+                "(tcgen05_merge_roots; one split workspace a launch)"
+            )
+        shapes = state.materialized_matmul_shapes
+        kept = max(split_roots, key=lambda region: shapes[region][2])
+        values = [split if region == kept else 1 for region, split in enumerate(values)]
+    if (
+        any(value > 1 for value in values)
+        and TCGEN05_REGION_PID_TYPE_CLC in surface._region_pid_types(state, config)
+        and not _region_clc_supported(state, config, values)
+    ):
+        # A CLC launch starts one cluster per unit, past grid z here (its
+        # unsplit tiles fit: ``_normalize_region_launches`` checked them).
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key}={values} starts more CLC clusters than grid z holds "
+                f"({TCGEN05_CLC_MAX_GRID_CLUSTERS})"
+            )
+        values = [1] * count
+    if all(value == 1 for value in values):
+        config.pop(key)
+    else:
+        config[key] = values
+
+
 def _roots_disagree(state: CuteTcgen05Config, config: dict[str, object]) -> list[str]:
     """The per-root keys whose given values differ between the roots."""
     count = len(state.materialized_matmul_block_ids)
@@ -912,8 +1257,8 @@ def _check_region_merge(
     """A merged launch needs, after ``_normalize_region_launches`` proved (or
     dropped) the region schedule, every GEMM launch persistent on the tied
     tile sizes and ring depths (a per-region budget clamp may have split
-    them), and the roots' edge tiles alike on that tile
-    (``facts.merged_root_edges_uniform``)."""
+    them), and when ``tcgen05_tile_n`` is set, the roots' edge tiles alike
+    on that physical tile (``facts.merged_root_edges_uniform``)."""
     key = TCGEN05_MERGE_ROOTS_CONFIG_KEY
     if config.get(key) is not True:
         return
@@ -936,8 +1281,14 @@ def _check_region_merge(
         )
     ) or not _roots_share_tile(state, config):
         problem = "one tile shape and one ring depth for every GEMM launch"
-    elif (tile := _merged_tile(state, config)) is not None and not (
-        facts.merged_root_edges_uniform(state.materialized_matmul_shapes, *tile)
+    elif (
+        config.get(TILE_N_KEY)
+        and (tile := _merged_tile(state, config)) is not None
+        and not facts.merged_root_edges_uniform(
+            state.materialized_matmul_shapes,
+            tile[0],
+            _stored_block_n(config, tile[1]),
+        )
     ):
         problem = (
             "every root to end its M axis, and its N axis, in a partial tile on "
@@ -8719,9 +9070,23 @@ def normalize_pre_pid_type(
         _clamp_l2_swizzle_size_to_shape(state, config)
         _normalize_grouped_mixed_rows(state, config, fix_invalid=fix_invalid)
         _normalize_region_merge(state, config, fix_invalid=fix_invalid)
+        _normalize_region_aligned_n(state, config, fix_invalid=fix_invalid)
+        _normalize_region_m_pair(state, config, fix_invalid=fix_invalid)
         _validate_cta_group_config(state, config, fix_invalid=fix_invalid)
         _normalize_region_launches(state, config, fix_invalid=fix_invalid)
         _check_region_merge(state, config, fix_invalid=fix_invalid)
+        _normalize_region_split_k(state, config, fix_invalid=fix_invalid)
+        if (
+            state.materialized_matmul_block_ids
+            and config.get(TILE_N_KEY, 0) != 0
+            and config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
+        ):
+            # The repairs above turned the merged launch off: its aligned
+            # width goes with it, and the launches' rings are judged again
+            # on the power-of-two tile (a strict pass raised instead).
+            config[TILE_N_KEY] = 0
+            _validate_cta_group_config(state, config, fix_invalid=True)
+            _normalize_region_launches(state, config, fix_invalid=True)
         _clamp_flat_region_overshoot(state, config, fix_invalid=fix_invalid)
         _validate_direct_entry_ab_stage_envelope(state, config, fix_invalid=fix_invalid)
     else:
@@ -9523,7 +9888,8 @@ def _fix_search_config_body(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
     _fix_cp_async_a_search_config(state, config)
-    if config.get(TILE_N_KEY, 0) != 0:
+    # (independent GEMM roots: ``_normalize_region_aligned_n``)
+    if config.get(TILE_N_KEY, 0) != 0 and not state.materialized_matmul_block_ids:
         _normalize_dense_aligned_n(state, config, fix_invalid=True)
         config.pop("epilogue_subtile", None)
         return

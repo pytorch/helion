@@ -41,6 +41,7 @@ from .sink_vector_loops import VloopSinkNotApplied
 from .sink_vector_loops import vloop_sink_off_config
 from .state import cute_env_state
 from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from .tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_CONFIG_KEYS
 from .tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from .tcgen05_flat_grouped_config import K_STAGES
@@ -227,7 +228,12 @@ def _generate_ordered_phases(
     ):
         # One persistent launch over the tiles of every root instead of one
         # launch per root (``merged_roots``).
-        module, plans = merge_stage_launches(module, func)
+        splits = config.get(TCGEN05_REGION_SPLIT_K_CONFIG_KEY)
+        module, plans = merge_stage_launches(
+            module,
+            func,
+            splits=cast("list[int]", splits) if isinstance(splits, list) else None,
+        )
         cute_env_state(CompileEnvironment.current()).resolved_wrapper_plans = plans
     return module
 

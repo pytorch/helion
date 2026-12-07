@@ -58,6 +58,7 @@ from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .dense_gemm import DenseGemmFacts
 
@@ -65,6 +66,11 @@ if TYPE_CHECKING:
 TILE_N_KEY = "tcgen05_tile_n"
 SWAP_AB_KEY = "tcgen05_swap_ab"
 ALIGNED_N_CHOICES = tuple(n for n in range(64, 257, 16) if n & (n - 1))
+# The single-CTA aligned-N family also admits 48 columns (carrier 64):
+# between 32 columns (spills past one wave above 4864 columns on 152 SMs)
+# and 64 columns (63% wave fill at 6144), 64x48x64 fills 128 CTAs in one
+# wave (bf16 64x6144x4096: 11.15 -> 10.23 us, cuBLAS 10.18, GB300).
+ONE_CTA_ALIGNED_N_CHOICES = (48, *ALIGNED_N_CHOICES)
 # N-paired aligned-N CTA-pair tile widths: two identical ``width // 2``
 # CtaGroup.TWO UMMA subtiles sharing each A stage (e.g. 352 = 2 x 176 on
 # swapped 6144x1000x4096: 24x3 = 72 pairs = 1 wave, reading the 50 MB weight
@@ -77,7 +83,7 @@ ALL_PAIR_ALIGNED_N_CHOICES: tuple[int, ...] = (
     *N_PAIRED_ALIGNED_N_CHOICES,
 )
 ALL_ALIGNED_N_CHOICES: tuple[int, ...] = (
-    *ALIGNED_N_CHOICES,
+    *ONE_CTA_ALIGNED_N_CHOICES,
     *N_PAIRED_ALIGNED_N_CHOICES,
 )
 
@@ -216,7 +222,7 @@ def dense_aligned_n_defaults(
 
 # The single-CTA tile heights of the family (``one_cta_aligned_n_plan``):
 # the M64 and M128 CtaGroup.ONE instructions, whose N is any multiple of 16
-# up to 256 (``ALIGNED_N_CHOICES``).
+# up to 256 (``ONE_CTA_ALIGNED_N_CHOICES``).
 ONE_CTA_ALIGNED_N_BLOCK_MS = (TCGEN05_ONE_CTA_MIN_BLOCK_M, TCGEN05_ONE_CTA_MAX_BLOCK_M)
 # The K packets of the single-CTA tile: the one-CTA persistent kernel's
 # 64- and 128-deep stages.
@@ -273,6 +279,32 @@ def pair_tile_wave_cost(
     tiles = -(-m // block_m) * -(-n // width)
     return -(-tiles // sm_pairs) * _pair_tile_pipeline(
         k, width=width, block_m=block_m, stream_cost=stream_cost
+    )
+
+
+def merged_pair_tile_wave_cost(
+    shapes: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    block_m: int,
+    sm_pairs: int,
+    batches: Sequence[int] = (),
+) -> float:
+    """``pair_tile_wave_cost`` of a merged launch of independent GEMMs
+    (``tcgen05_merge_roots``): one ``block_m x width`` tile over every
+    ``m x n x k`` of ``shapes``, all their tiles dealt over ``sm_pairs``
+    pairs a wave, each wave as long as the longest K's tile.  bf16 1000x2880
+    into N = 4096, 512, 512 on 76 pairs: 148 tiles of 256x144 in 2 waves,
+    18144; 80 tiles of 256x256, also 2 waves of wider tiles, 25344 (the
+    merged launch measured 19.5 against cuBLAS's 25.2 us over the three
+    GEMMs, GB300).  ``batches``: each GEMM's batch (a batched root runs
+    its matrices' tiles)."""
+    tiles = sum(
+        -(-m // block_m) * -(-n // width) * max(batch, 1)
+        for (m, n, _k), batch in zip(shapes, batches or (1,) * len(shapes), strict=True)
+    )
+    return -(-tiles // sm_pairs) * max(
+        _pair_tile_pipeline(k, width=width, block_m=block_m) for _m, _n, k in shapes
     )
 
 
@@ -1447,8 +1479,8 @@ def one_cta_aligned_n_plan(
     sm_count: int,
 ) -> DenseAlignedNPlan | None:
     """The single-CTA aligned-N tile: a 64- or 128-row CtaGroup.ONE tile
-    whose MMA N is the physical width (``ALIGNED_N_CHOICES``) behind its
-    power-of-two carrier, on the persistent one-CTA schedule, for a plain
+    whose MMA N is the physical width (``ONE_CTA_ALIGNED_N_CHOICES``) behind
+    its power-of-two carrier, on the persistent one-CTA schedule, for a plain
     16-bit GEMM over whole M and K tiles. A partial last N tile runs that
     schedule's N edge: the producer issues the tile's B box whole (TMA
     zero-fills its rows past N) and the store clips the tile at N.
@@ -1479,7 +1511,7 @@ def one_cta_aligned_n_plan(
         or not facts.plain_epilogue
         or facts.capacity_bytes <= 0
         or type(width) is not int
-        or width not in ALIGNED_N_CHOICES
+        or width not in ONE_CTA_ALIGNED_N_CHOICES
         or any(type(value) is not int for value in tile)
         # (an N-major B: whole 64-byte swizzle atoms per SMEM row)
         or not (facts.rhs_k_major or one_cta_aligned_n_mn_b_width(width))
@@ -1567,7 +1599,7 @@ ONE_CTA_ALIGNED_N_REFERENCE_WIDTHS = (16, 32, 64, 128, 256)
 def one_cta_aligned_n_widths(
     m: int, n: int, *, block_m: int, sm_count: int
 ) -> tuple[int, ...]:
-    """The aligned widths (``ALIGNED_N_CHOICES``) whose single-CTA grid over
+    """The aligned widths (``ONE_CTA_ALIGNED_N_CHOICES``) whose single-CTA grid over
     an ``m`` x ``n`` output of ``block_m``-row tiles runs ahead of every
     power-of-two one-CTA width (``ONE_CTA_ALIGNED_N_REFERENCE_WIDTHS``), the
     best first. A skinny GEMM streams its operands: each tile reads its
@@ -1591,7 +1623,43 @@ def one_cta_aligned_n_widths(
         width
         for _cost, width in sorted(
             (cost(width), width)
-            for width in ALIGNED_N_CHOICES
+            for width in ONE_CTA_ALIGNED_N_CHOICES
             if width <= n and cost(width) < limit
+        )
+    )
+
+
+def merged_one_cta_aligned_n_widths(
+    shapes: Sequence[tuple[int, int, int]],
+    *,
+    block_m: int,
+    sm_count: int,
+) -> tuple[int, ...]:
+    """The single-CTA aligned widths (``ONE_CTA_ALIGNED_N_CHOICES``) whose
+    merged one-CTA grid over ``shapes`` runs ahead of every power-of-two
+    one-CTA width, the best first, under ``one_cta_aligned_n_widths``'s
+    streaming cost model. bf16 64x8192 into N = (8192, 1024, 1024) on 152
+    SMs: 64x80 runs 129 CTAs in one wave (cost 144 vs 192 at 64x128 and 256
+    at 64x64; 28.39 us vs 40.80 on 128x64 pairs, GB300); 64x4096 into
+    (4096, 1024, 1024): 64x48 runs 130 CTAs in one wave (cost 112 vs 128 at
+    64x64; 10.22 us vs 10.73 on 128x128 pairs, GB300)."""
+    if not shapes or sm_count <= 0:
+        return ()
+    min_n = min(n for _m, n, _k in shapes)
+
+    def cost(width: int) -> int:
+        tiles = sum(-(-m // block_m) * -(-n // width) for m, n, _k in shapes)
+        return -(-tiles // sm_count) * (block_m + width)
+
+    references = [w for w in ONE_CTA_ALIGNED_N_REFERENCE_WIDTHS if w <= min_n]
+    if not references:
+        return ()
+    limit = min(map(cost, references))
+    return tuple(
+        width
+        for _cost, width in sorted(
+            (cost(width), width)
+            for width in ONE_CTA_ALIGNED_N_CHOICES
+            if width <= min_n and cost(width) < limit
         )
     )

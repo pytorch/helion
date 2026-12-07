@@ -331,6 +331,43 @@ def test_search_projects_a_pair_sample_onto_the_single_cta_tile() -> None:
     assert sample["tcgen05_ab_stages"] == plan.max_ab_stages  # pyrefly: ignore [missing-attribute]
 
 
+def test_width_48_seeds_and_defaults_a_6144_wide_skinny_gemm() -> None:
+    # bf16 64x6144x4096 on 152 SMs: 64x32 spills past one wave (192 CTAs),
+    # 64x64 fills 63% (96 CTAs), and 64x48 fills 128 CTAs in one wave.
+    # K-major B takes width 48 (seed and default); N-major B (96-byte rows,
+    # 32-byte swizzle atoms) and a 2-CTA pair refuse it.
+    with gb300_target(), forbid_cuda_work():
+        bound = plain_mm._bind_isolated(_operands(64, 6144, 4096, b_n_major=False))
+        default = dict(bound.config_spec.default_config().config)
+        seeds_48 = [
+            dict(seed.config)
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("tcgen05_tile_n") == 48
+        ]
+        n_major = plain_mm._bind_isolated(_operands(64, 6144, 4096, b_n_major=True))
+        n_major_48 = [
+            seed
+            for seed in n_major.config_spec.compiler_seed_configs
+            if seed.config.get("tcgen05_tile_n") == 48
+        ]
+        pair_bound = plain_mm._bind_isolated(
+            _operands(256, 6144, 4096, b_n_major=False)
+        )
+        pair_cfg = dict(pair_bound.config_spec.default_config().config) | {
+            "block_sizes": [256, 64, 64],
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cta_group": "two",
+            "tcgen05_tile_n": 48,
+        }
+        with pytest.raises(helion.exc.InvalidConfig):
+            pair_bound.config_spec.normalize(pair_cfg)
+    assert default["tcgen05_tile_n"] == 48
+    assert default["block_sizes"] == [64, 64, 64]
+    assert default["tcgen05_cluster_m"] == 1
+    assert {tuple(c["block_sizes"]) for c in seeds_48} == {(64, 64, 64), (64, 64, 128)}
+    assert not n_major_48
+
+
 # --------------------------------------------------------------------------
 # Runtime numerics (sm_100 GPU)
 # --------------------------------------------------------------------------
@@ -360,6 +397,9 @@ LAUNCHES = 8
         # 64x112 tiles (N = 1120)
         (plain_mm, (64, 1000, 512), False, _config(96, tcgen05_ab_stages=6)),
         (plain_mm, (64, 1120, 512), False, _config(112, tcgen05_ab_stages=6)),
+        # width 48 (carrier 64): whole (960 = 20 x 48) and N-edge (1000)
+        (plain_mm, (64, 960, 512), False, _config(48, tcgen05_ab_stages=6)),
+        (plain_mm, (64, 1000, 512), False, _config(48, tcgen05_ab_stages=6)),
         # 128 rows over an N edge: the partial-output TMA store
         (
             plain_mm,

@@ -746,3 +746,123 @@ def test_broadcast_column_biased_roots_match_the_reference() -> None:
         torch.cuda.synchronize()
         for actual, reference in zip(outputs, references, strict=True):
             torch.testing.assert_close(actual.float(), reference, atol=2e-1, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_mixed_n_edge_roots_match_reference() -> None:
+    # Roots mixing whole and partial last N tiles merge under the launch's
+    # combined edge flags: (1) two-CTA without M-edge (512x256, N = 256, 136),
+    # (2) two-CTA with M-edge (300x192, N = 64, 48, 64), and (3) one-CTA
+    # skinny 64-row (64x512, N = 256, 8) without M-edge.
+    generator = torch.Generator().manual_seed(2033)
+    # 1. Two-CTA, M whole, mixed N (256 full, 136 partial on 128-wide tiles)
+    x = torch.randn((512, 256), generator=generator) / 16.0
+    ws = [torch.randn((n, 256), generator=generator) for n in (256, 136)]
+    args2 = tuple(t.to(DEVICE, torch.bfloat16) for t in (x, ws[0], x, ws[1]))
+    b2 = _two_independent_projections._bind_isolated(args2)
+    _check_merged(
+        b2,
+        args2,
+        [args2[0].float() @ args2[1].float().T, args2[2].float() @ args2[3].float().T],
+    )
+    # 1b. Two-CTA, different M/N edges whose union is a double edge:
+    # root 0 has M partial (300) and N full (256); root 1 has M full (256)
+    # and N partial (136) on 256x128 pairs.
+    xd0 = torch.randn((300, 256), generator=generator) / 16.0
+    xd1 = torch.randn((256, 256), generator=generator) / 16.0
+    wd0 = torch.randn((256, 256), generator=generator)
+    wd1 = torch.randn((136, 256), generator=generator)
+    args_de = tuple(t.to(DEVICE, torch.bfloat16) for t in (xd0, wd0, xd1, wd1))
+    bde = _two_independent_projections._bind_isolated(args_de)
+    _check_merged(
+        bde,
+        args_de,
+        [
+            args_de[0].float() @ args_de[1].float().T,
+            args_de[2].float() @ args_de[3].float().T,
+        ],
+    )
+    # 2. Two-CTA, M partial (300), mixed N (64 full, 48 partial, 64 full)
+    x3 = torch.randn((300, 192), generator=generator) / (192**0.5)
+    ws3 = [torch.randn((n, 192), generator=generator) for n in (64, 48, 64)]
+    args3 = tuple(t.to(DEVICE, torch.bfloat16) for t in (x3, *ws3))
+    b3 = _three_projections._bind_isolated(args3)
+    _check_merged(b3, args3, [args3[0].float() @ w.float().T for w in args3[1:]])
+    # 3. One-CTA skinny 64-row, M whole, mixed N (256 full, 8 partial on 64)
+    x1 = torch.randn((64, 512), generator=generator) / (512**0.5)
+    ws1 = [torch.randn((n, 512), generator=generator) for n in (256, 8)]
+    args1 = tuple(t.to(DEVICE, torch.bfloat16) for t in (x1, ws1[0], x1, ws1[1]))
+    b1 = _two_independent_projections._bind_isolated(args1)
+    with b1.env:
+        seeds = CuteMaterializedMmaHeuristic.get_seed_configs(
+            b1.env, b1.host_function.device_ir
+        )
+    one_cta_merged = [
+        seed
+        for seed in seeds
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        and seed.config.get("tcgen05_cluster_m") == 1
+    ]
+    assert one_cta_merged
+    out = b1.compile_config(one_cta_merged[0], allow_print=False)(*args1)
+    torch.cuda.synchronize()
+    for actual, ref in zip(
+        out,
+        (args1[0].float() @ args1[1].float().T, args1[2].float() @ args1[3].float().T),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_merged_m_pair_512x256_matches_reference() -> None:
+    # M-paired 512x256x64 on independent GEMM roots mixing a whole-N root
+    # (N=512) and a partial-N root (N=320): merged static persistent, merged
+    # CLC persistent, and per-root mixed 512x256 + 256x256.
+    generator = torch.Generator().manual_seed(2034)
+    x = torch.randn((1024, 256), generator=generator) / 16.0
+    w0 = torch.randn((512, 256), generator=generator)
+    w1 = torch.randn((320, 256), generator=generator)
+    args = tuple(t.to(DEVICE, torch.bfloat16) for t in (x, w0, x, w1))
+    refs = (args[0].float() @ args[1].float().T, args[2].float() @ args[3].float().T)
+    bound = _two_independent_projections._bind_isolated(args)
+    base = dict(bound.config_spec.default_config().config)
+    common = {
+        "block_sizes": [512, 256, 64, 512, 256, 64],
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_cta_group": "two",
+        "tcgen05_acc_stages": 2,
+        "tcgen05_region_ab_stages": [4, 4],
+        "tcgen05_region_c_stages": [2, 2],
+        "tcgen05_tile_n": 0,
+    }
+    for overrides in (
+        {
+            **common,
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+            "tcgen05_region_pid_types": ["persistent_blocked", "persistent_blocked"],
+        },
+        {
+            **common,
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: True,
+            "tcgen05_region_pid_types": ["persistent_clc", "persistent_clc"],
+        },
+        {
+            **common,
+            TCGEN05_MERGE_ROOTS_CONFIG_KEY: False,
+            "block_sizes": [512, 256, 64, 256, 256, 64],
+            "tcgen05_region_ab_stages": [4, 6],
+            "tcgen05_region_pid_types": ["persistent_blocked", "persistent_blocked"],
+        },
+    ):
+        cfg = dict(base) | overrides
+        bound.config_spec.normalize(cfg, _fix_invalid=False)
+        out = bound.compile_config(helion.Config.from_dict(cfg), allow_print=False)(
+            *args
+        )
+        torch.cuda.synchronize()
+        for actual, ref in zip(out, refs, strict=True):
+            torch.testing.assert_close(actual.float(), ref, atol=2e-2, rtol=2e-2)

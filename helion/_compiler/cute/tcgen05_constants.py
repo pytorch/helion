@@ -1177,9 +1177,17 @@ TCGEN05_MERGE_ROOTS_CONFIG_KEY = "tcgen05_merge_roots"
 # so the twin pays from about 1.25.
 TCGEN05_MERGED_CLC_MIN_GAIN = 1.3
 TCGEN05_MERGED_TILE_FIXED_BLOCKS = 3
-# The merged seed's tile score (``seeds.region_merge_seed_configs``) counts
-# a tile's padding (the rows and columns it computes past an output's edge)
-# only from this share of its computed area: below it the padding costs
+# The tile-cost model's price of a split unit's partial exchange
+# (``seeds._merged_makespans``), in K blocks of a 128x256x64 pair (~0.15 us
+# on GB200): 8192x1024x1024 dX beside 1024x1024x8192 dW split in two ran 24.7 us merged against
+# 23.4 for the same units without the exchange, about 1.3 us.
+TCGEN05_MERGED_SPLIT_EXCHANGE_BLOCKS = 6
+# How much sooner the model must finish a merged launch with its long-K
+# root split (``seeds._merged_split``) for the split twin to join its seed.
+TCGEN05_MERGED_SPLIT_MIN_GAIN = 1.1
+# The merged seed's tile score (``seeds.region_merge_seed_configs``) credits
+# tiles whose useful share sits within this tolerance of the cleanest
+# admitted tile alike: within it the extra padding costs
 # less than a wider tile gains.  a ViT qkv projection (12608 x 768 into 3 x 768 +
 # bias): the 256-row pair pads 1.5% (its last M tile holds 64 of 256 rows),
 # the 128-row pair 0.5%, and the exact score (0.739 vs 0.746) seeded the
@@ -2083,6 +2091,10 @@ TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY = "tcgen05_grouped_worklist_mma_n"
 # per tcgen05 region; see ``TCGEN05_REGION_PID_TYPES_CONFIG_KEY``).
 TCGEN05_REGION_AB_STAGES_CONFIG_KEY = "tcgen05_region_ab_stages"
 TCGEN05_REGION_C_STAGES_CONFIG_KEY = "tcgen05_region_c_stages"
+# Each GEMM launch's K splits (``tcgen05_split_k`` per region, one entry per
+# launch, 1 for an unsplit one): the persistent scheduler's (tile, split)
+# units of that launch, alone or in the merged launch of independent roots.
+TCGEN05_REGION_SPLIT_K_CONFIG_KEY = "tcgen05_region_split_k"
 TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES = (None, 64, 128, 256)
 # Independent AB staging may combine two pure logical K64 iterations. The
 # registered logical block and its caller-declared search ceiling stay intact.

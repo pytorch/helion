@@ -223,6 +223,116 @@ def test_persistent_split_keeps_the_fp32_output_epilogue() -> None:
     torch.testing.assert_close(out, a.float() @ b.float(), rtol=1e-2, atol=1e-1)
 
 
+@helion.kernel(static_shapes=True)
+def _linear_backward(
+    x: torch.Tensor, w: torch.Tensor, dy: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    t, ki = x.size()
+    no = w.size(0)
+    dx = torch.empty([t, ki], dtype=x.dtype, device=x.device)
+    dw = torch.empty([no, ki], dtype=x.dtype, device=x.device)
+    for tile_t, tile_k in hl.tile([t, ki]):
+        acc = hl.zeros([tile_t, tile_k], dtype=torch.float32)
+        for tile_n in hl.tile(no):
+            acc = torch.addmm(acc, dy[tile_t, tile_n], w[tile_n, tile_k])
+        dx[tile_t, tile_k] = acc.to(x.dtype)
+    for tile_o, tile_i in hl.tile([no, ki]):
+        acc = hl.zeros([tile_o, tile_i], dtype=torch.float32)
+        for tile_r in hl.tile(t):
+            acc = torch.addmm(acc, dy[tile_r, tile_o].T, x[tile_r, tile_i])
+        dw[tile_o, tile_i] = acc.to(x.dtype)
+    return dx, dw
+
+
+def _merged_config(pid_type: str, split: int) -> helion.Config:
+    """dX and dW merged on 128x256 pairs, dW split ``split`` ways."""
+    return helion.Config(
+        block_sizes=[128, 256, 64] * 2,
+        pid_type="flat",
+        tcgen05_merge_roots=True,
+        tcgen05_region_pid_types=[pid_type] * 2,
+        tcgen05_region_ab_stages=[6, 6],
+        tcgen05_region_split_k=[1, split],
+        tcgen05_cta_group="two",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_acc_stages=2,
+        tcgen05_c_stages=2,
+        tcgen05_persistence_model="non_persistent",
+        indexing=["tensor_descriptor"] * 6,
+    )
+
+
+# Why each case: the static schedulers and the CLC schedule deal the merged
+# units their own way (round-robin, or as pairs free up); two splits add one
+# slab to the reducer's own values, three add two in split order.  The
+# 8192-token shape (dgrad_wgrad 6) deals 320 units over the pairs, several
+# a pair; the 2048-token one 56 (32 dX + 8 dW * 3), one wave.
+@onlyBackends(["cute"])
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "t,pid_type,split",
+    [
+        (8192, "persistent_blocked", 2),
+        (8192, "persistent_clc", 2),
+        (2048, "persistent_blocked", 3),
+    ],
+    ids=["static-s2", "clc-s2", "one-wave-s3"],
+)
+def test_merged_split_root_matches_the_reference(
+    t: int, pid_type: str, split: int
+) -> None:
+    torch.manual_seed(0)
+    no, ki = (1024, 1024) if t == 8192 else (512, 512)
+    x = torch.randn(t, ki, device=DEVICE, dtype=torch.bfloat16)
+    w = (torch.randn(no, ki, device=DEVICE) / no**0.5).to(torch.bfloat16)
+    dy = (torch.randn(t, no, device=DEVICE) / t**0.5).to(torch.bfloat16)
+    bound = _linear_backward.bind((x, w, dy))
+    config = _merged_config(pid_type, split)
+    code = bound.to_code(config)
+    assert "tcgen05_split_k_idx = virtual_pid // cutlass.Int32(" in code
+    fn = bound.compile_config(config)
+    dx, dw = fn(x, w, dy)
+    dx2, dw2 = fn(x, w, dy)
+    torch.testing.assert_close(dx.float(), dy.float() @ w.float(), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(
+        dw.float(), dy.float().T @ x.float(), rtol=1e-2, atol=5e-2
+    )
+    # the reducer adds the splits in split order: the same bits every launch
+    assert torch.equal(dx, dx2)
+    assert torch.equal(dw, dw2)
+
+
+@onlyBackends(["cute"])
+@skipIfNotCUDA()
+def test_separate_clc_split_root_matches_the_reference() -> None:
+    """Separate per-root CLC launches with root 1 split 2 ways read the unit's
+    split from mailbox slot 2 rather than the merged unit decode."""
+    torch.manual_seed(0)
+    t, no, ki = 8192, 1024, 1024
+    x = torch.randn(t, ki, device=DEVICE, dtype=torch.bfloat16)
+    w = (torch.randn(no, ki, device=DEVICE) / no**0.5).to(torch.bfloat16)
+    dy = (torch.randn(t, no, device=DEVICE) / t**0.5).to(torch.bfloat16)
+    bound = _linear_backward.bind((x, w, dy))
+    config = helion.Config.from_dict(
+        {
+            **_merged_config("persistent_clc", 2).config,
+            "tcgen05_merge_roots": False,
+        }
+    )
+    code = bound.to_code(config)
+    assert "tcgen05_role_local_0_mailbox[2]" in code
+    fn = bound.compile_config(config)
+    dx, dw = fn(x, w, dy)
+    dx2, dw2 = fn(x, w, dy)
+    torch.testing.assert_close(dx.float(), dy.float() @ w.float(), rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(
+        dw.float(), dy.float().T @ x.float(), rtol=1e-2, atol=5e-2
+    )
+    assert torch.equal(dx, dx2)
+    assert torch.equal(dw, dw2)
+
+
 def _unpublished(render: Callable[..., str]) -> Callable[..., str]:
     """``render_split_k_exchange_persistent`` with the producers' barrier
     dropped and warps 1-3 of each producer delayed before their slab stores:

@@ -674,9 +674,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         plan = self._tcgen05_plan()
         return plan.persistent_split_k if plan is not None else 1
 
-    def _tcgen05_persistent_split_k_stmts(self, work_tile_var: str) -> list[ast.stmt]:
-        """The unit's split index and K range, read from the work tile's
-        dim 2 (``split_k_exchange.render_split_k_prologue_persistent``)::
+    def _tcgen05_persistent_split_k_stmts(self, split_coord: str) -> list[ast.stmt]:
+        """The unit's split index and K range, read from its work tile's dim
+        2 (``split_coord``: the static scheduler's ``work_tile.tile_idx[2]``,
+        or slot 2 of the mailbox a scheduler warp fills;
+        ``split_k_exchange.render_split_k_prologue_persistent``)::
 
             tcgen05_split_k_idx = cutlass.Int32(work_tile.tile_idx[2])
             tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(85) + ...
@@ -696,7 +698,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 k_tiles=k_tiles,
                 bk=bk,
                 k_size=k_size,
-                split_coord=f"{work_tile_var}.tile_idx[2]",
+                split_coord=split_coord,
                 idx=idx,
                 tile_begin=tile_begin,
                 tile_end=tile_end,
@@ -3263,7 +3265,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             ),
             # A persistent split: the unit's split index and K range, which
             # the role's K loop and the epilogue's exchange read.
-            *self._tcgen05_persistent_split_k_stmts(sched.work_tile_var),
+            *self._tcgen05_persistent_split_k_stmts(
+                f"{sched.work_tile_var}.tile_idx[2]"
+            ),
             *(dependency_stmts or ()),
             *role_block.stmts,
             *tile_counter.increment_stmts(),
@@ -4573,10 +4577,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # reconstruct the linear pid the same way the MONOLITHIC path
         # does, just sourcing from SMEM coords instead of the
         # work_tile object.
+        # A persistent split also reads the unit's split, the work tile's
+        # dim 2, which the scheduler warp publishes in mailbox slot 2.
+        split = self._tcgen05_persistent_split_k() > 1
         snapshot = _SchedMailboxSnapshot.create(
             device_function,
             scheduler_var_prefix,
-            tuple(range(len(self.pid_info))),
+            tuple(range(max(len(self.pid_info), 3 if split else 0))),
             remote_release=self._tcgen05_sched_releases_to_leader(),
         )
         handshake = self._sched_consumer_handshake(layout, valid_var, snapshot)
@@ -4586,6 +4593,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             else self._tcgen05_work_tile_slot(layout, i)
             for i in range(len(self.pid_info))
         ]
+        split_stmts = (
+            self._tcgen05_persistent_split_k_stmts(
+                snapshot.fields[2]
+                if snapshot is not None
+                else self._tcgen05_work_tile_slot(layout, 2)
+            )
+            if split
+            else []
+        )
         coord_terms, pair_axis = self._tcgen05_mailbox_coord_terms(mailbox_slots)
         linear_pid_expr = self._tcgen05_linear_virtual_pid_from_coords_expr(
             coord_terms,
@@ -4603,6 +4619,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # role processes the current tile.
         item_head = [
             statement_from_string(f"{self.virtual_pid_var} = {linear_pid_expr}"),
+            # (read ahead of the release, after which the scheduler warp may
+            # refill the mailbox)
+            *split_stmts,
             *handshake.release(),
         ]
         body: list[ast.stmt] = [*(dependency_stmts or ())]

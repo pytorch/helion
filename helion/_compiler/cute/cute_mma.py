@@ -17285,15 +17285,41 @@ def plan_tcgen05_pipeline(
     tcgen05_output_bn = (
         tcgen05_source_bn if tcgen05_grouped_worklist_static_full_tiles else bn
     )
-    tcgen05_static_output_tiles = (
-        m_size % tcgen05_output_bm == 0 and n_size % tcgen05_output_bn == 0
+    # A merged launch (``tcgen05_merge_roots``) shares one kernel across
+    # every root: when any root ends its M or N axis in a partial tile on
+    # the merged tile, every root lowers under that combined edge pattern so
+    # whole-tile and partial-tile roots render the same setup and store
+    # statements (the TMA loads zero-fill and the store clips to each root's
+    # own TensorMap extents). Without this, 39200x192 into N = (64, 48, 64)
+    # cannot merge on 256x64 pairs (only the 48-wide root has an N edge) and
+    # falls back to 256x128 pairs: 9.48 vs 7.48 us (GB300).
+    tcgen05_merged_shapes = (
+        env.config_spec._cute_tcgen05_config.materialized_matmul_shapes
+        if df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        else ()
     )
-    tcgen05_static_full_tiles = mma_tiles_are_static_full
+    tcgen05_output_m_edge = m_size % tcgen05_output_bm != 0 or any(
+        rm % tcgen05_output_bm != 0 for rm, _rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_output_n_edge = n_size % tcgen05_output_bn != 0 or any(
+        rn % tcgen05_output_bn != 0 for _rm, rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_static_output_tiles = (
+        not tcgen05_output_m_edge and not tcgen05_output_n_edge
+    )
+    # Only a merged launch's other roots' edges clear ``static_full_tiles``;
+    # a standalone grouped worklist whose physical output tile differs from
+    # ``(bm, bn)`` keeps ``mma_tiles_are_static_full`` unchanged.
+    tcgen05_merged_has_edge = any(
+        rm % tcgen05_output_bm != 0 or rn % tcgen05_output_bn != 0
+        for rm, rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_static_full_tiles = (
+        mma_tiles_are_static_full and not tcgen05_merged_has_edge
+    )
     tcgen05_has_k_tail = k_total_size > bk and k_total_size % bk != 0
     tcgen05_k_tail_only = tcgen05_static_output_tiles and tcgen05_has_k_tail
-    tcgen05_double_edge_output = (
-        m_size % tcgen05_output_bm != 0 and n_size % tcgen05_output_bn != 0
-    )
+    tcgen05_double_edge_output = tcgen05_output_m_edge and tcgen05_output_n_edge
     tcgen05_double_edge_tma = (
         mma_impl == "tcgen05"
         and tcgen05_use_tma_pipeline
@@ -17407,6 +17433,12 @@ def plan_tcgen05_pipeline(
         and tcgen05_cluster_n_requested == 1
         and tcgen05_requested_two_cta
     )
+    tcgen05_tile_m_edge = m_size % bm != 0 or any(
+        rm % bm != 0 for rm, _rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_tile_n_edge = n_size % bn != 0 or any(
+        rn % bn != 0 for _rm, rn, _rk in tcgen05_merged_shapes
+    )
     tcgen05_m_edge_only = (
         mma_impl == "tcgen05"
         and tcgen05_use_tma_pipeline
@@ -17414,8 +17446,8 @@ def plan_tcgen05_pipeline(
         and tcgen05_cluster_m == 2
         and tcgen05_cluster_n_requested in (1, 2)
         and tcgen05_requested_two_cta
-        and m_size % bm != 0
-        and n_size % bn == 0
+        and tcgen05_tile_m_edge
+        and not tcgen05_tile_n_edge
         and (k_total_size % bk == 0 or tcgen05_single_edge_k_tail)
     )
     # The new N-multicast edge family keeps every peer's tile origin in
@@ -17453,8 +17485,8 @@ def plan_tcgen05_pipeline(
         and tcgen05_use_tma_pipeline
         and tcgen05_pid_is_persistent
         and (tcgen05_cluster_n_requested == 1 or tcgen05_even_n_cluster_edge)
-        and m_size % bm == 0
-        and n_size % bn != 0
+        and not tcgen05_tile_m_edge
+        and tcgen05_tile_n_edge
         and (k_total_size % bk == 0 or tcgen05_single_edge_k_tail)
         # Both supported tcgen05 CTA protocols can consume a general N
         # remainder through the role-local TMA producer.
@@ -18153,6 +18185,9 @@ def plan_tcgen05_pipeline(
             c_stages=tcgen05_c_stage_count_value,
         )
     )
+    tcgen05_roots_cover_bn = n_size >= bn and all(
+        rn >= bn for _rm, rn, _rk in tcgen05_merged_shapes
+    )
     tcgen05_one_cta_n_edge_tma_store = (
         not tcgen05_is_two_cta
         # the 16-bit family the search keeps persistent (FP8 one-CTA N-edge
@@ -18162,7 +18197,11 @@ def plan_tcgen05_pipeline(
         # does not match the accumulator's layout (``one_cta_n_edge_tiles``).
         and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
         and tcgen05_role_local_n_edge_tma
-        and n_size >= bn
+        and tcgen05_roots_cover_bn
+        and (
+            not tcgen05_merged_shapes
+            or all(env.config_spec._cute_tcgen05_config.materialized_output_tma_legal)
+        )
         and tcgen05_simt_aux_partial_output
     )
     # A CTA pair whose N tile is wider than N (no full tile at all: bf16
@@ -18191,7 +18230,7 @@ def plan_tcgen05_pipeline(
             tcgen05_role_local_n_edge_tma
             and tcgen05_is_two_cta
             and (
-                n_size >= bn
+                tcgen05_roots_cover_bn
                 or not env.config_spec.tcgen05.aux_kernel_detected
                 or tcgen05_swapped_colvec_bias
                 or (
@@ -18301,6 +18340,10 @@ def plan_tcgen05_pipeline(
         and not tcgen05_direct_store_requested
         and not tcgen05_cluster_split_k_thread_owned
         and tcgen05_output_tma_store_proven
+        and (
+            not tcgen05_merged_shapes
+            or all(env.config_spec._cute_tcgen05_config.materialized_output_tma_legal)
+        )
         and (
             tcgen05_static_full_tiles
             or (row_profile is not None and row_profile.linear_record_clc)
@@ -22806,9 +22849,46 @@ def _emit_mma_pipeline(
         )
         # (the CTA pairs of one wave, ``tcgen05_plain_narrow_subtile_covers_n``:
         # the count ``dense_aligned_n_plan`` priced the C ring with)
-        tcgen05_sm_pairs = facts._sm_pairs(
+        tcgen05_cfg_state = (
             CompileEnvironment.current().config_spec._cute_tcgen05_config
         )
+        tcgen05_sm_pairs = facts._sm_pairs(tcgen05_cfg_state)
+
+        # In a merged launch, evaluate ``covers_n`` across every root so a
+        # whole-N root and a partial-N root choose the same epilogue tile.
+        def _plain_narrow_subtile_covers() -> bool:
+            shapes = (
+                tcgen05_cfg_state.materialized_matmul_shapes
+                if df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+                else ()
+            )
+            if shapes:
+                return all(
+                    rk % plan.bk == 0
+                    and tcgen05_plain_narrow_subtile_covers_n(
+                        rm,
+                        rn,
+                        rk,
+                        bm=plan.tcgen05_mma_bm,
+                        bn=plan.tcgen05_mma_bn,
+                        bk=plan.bk,
+                        sm_pairs=tcgen05_sm_pairs,
+                    )
+                    for rm, rn, rk in shapes
+                )
+            return (
+                plan.k_total_size % plan.bk == 0
+                and tcgen05_plain_narrow_subtile_covers_n(
+                    plan.m_size,
+                    plan.n_size,
+                    plan.k_total_size,
+                    bm=plan.tcgen05_mma_bm,
+                    bn=plan.tcgen05_mma_bn,
+                    bk=plan.bk,
+                    sm_pairs=tcgen05_sm_pairs,
+                )
+            )
+
         tcgen05_plain_narrow_subtile = (
             tcgen05_plain_pair_store
             # On M-paired 512-row tiles (48 KiB/stage) with two C stages,
@@ -22828,16 +22908,7 @@ def _emit_mma_pipeline(
                 # and clips a partial last M or N tile in its TMA store.
                 or (
                     plan.tcgen05_aligned_n_plan is not None
-                    and plan.k_total_size % plan.bk == 0
-                    and tcgen05_plain_narrow_subtile_covers_n(
-                        plan.m_size,
-                        plan.n_size,
-                        plan.k_total_size,
-                        bm=plan.tcgen05_mma_bm,
-                        bn=plan.tcgen05_mma_bn,
-                        bk=plan.bk,
-                        sm_pairs=tcgen05_sm_pairs,
-                    )
+                    and _plain_narrow_subtile_covers()
                 )
                 # So does the 256-wide tile over whole K tiles, when every
                 # tile takes the TMA store (the partial-output store, which
@@ -22873,19 +22944,7 @@ def _emit_mma_pipeline(
                 # keeps CuTe's four rounds). A full/edge split, whose fringe
                 # tiles take the predicated SIMT store, keeps CuTe's tile (not
                 # measured).
-                or (
-                    tcgen05_partial_output_tma_store
-                    and plan.k_total_size % plan.bk == 0
-                    and tcgen05_plain_narrow_subtile_covers_n(
-                        plan.m_size,
-                        plan.n_size,
-                        plan.k_total_size,
-                        bm=plan.tcgen05_mma_bm,
-                        bn=plan.tcgen05_mma_bn,
-                        bk=plan.bk,
-                        sm_pairs=tcgen05_sm_pairs,
-                    )
-                )
+                or (tcgen05_partial_output_tma_store and _plain_narrow_subtile_covers())
             )
             and plan.tcgen05_mma_bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
             and tcgen05_explicit_epilogue_tile_supported(
@@ -25485,9 +25544,10 @@ def _emit_mma_pipeline(
     # ahead of the store, which only the tile's last split (its reducer)
     # runs.  Validated envelope: the role-local persistent pipeline
     # (TMA-load, MMA and epilogue roles, one-CTA or CtaGroup.TWO pairs) on
-    # the static scheduler (no scheduler warp or CLC) over a plain unbatched
-    # rank-2 GEMM of whole tiles, the plain TMA-store epilogue of one warp
-    # group, and a K loop at least ``split_k`` tiles deep.
+    # the static scheduler (no scheduler warp) or the CLC schedule (whose
+    # scheduler warp publishes the split) over a plain unbatched rank-2 GEMM
+    # of whole tiles, the plain TMA-store epilogue of one warp group, and a
+    # K loop at least ``split_k`` tiles deep.
     if tcgen05_persistent_split_k and not (
         plan.mma_impl == "tcgen05"
         and plan.tcgen05_use_tma_pipeline
@@ -25495,10 +25555,18 @@ def _emit_mma_pipeline(
         and plan.tcgen05_use_role_local_tma_producer
         and plan.tcgen05_use_role_local_epi
         and tcgen05_matmul_plan is not None
-        and tcgen05_matmul_plan.scheduler_warp_count == 0
+        # (a CLC schedule's scheduler warp publishes the split, the work
+        # tile's dim 2, in mailbox slot 2)
+        and (
+            tcgen05_matmul_plan.scheduler_warp_count == 0
+            or (
+                tcgen05_matmul_plan.is_clc_persistent
+                and (plan.m_size // plan.bm) * (plan.n_size // plan.bn)
+                < max(1, env.config_spec.num_sm // plan.tcgen05_cluster_m)
+            )
+        )
         and tcgen05_matmul_plan.store_warp_count == 0
         and tcgen05_matmul_plan.c_input_warp_count == 0
-        and not tcgen05_matmul_plan.is_clc_persistent
         and plan.tcgen05_cluster_n == 1
         and grouped_mode is None
         and plan.tcgen05_grouped_plan is None
@@ -25513,7 +25581,6 @@ def _emit_mma_pipeline(
         and not plan.knobs.materialized_pdl
         and tcgen05_epi_warp_groups_value == 1
         and plan.tcgen05_use_tma_store_epilogue
-        and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
         # a grid of co-resident CTAs: a reducer waits on producers dealt to
         # other CTAs, which a second hardware wave would not start
         and plan.knobs.num_sm_multiplier == 1
@@ -25526,9 +25593,11 @@ def _emit_mma_pipeline(
             f"{TCGEN05_SPLIT_K_CONFIG_KEY}={tcgen05_split_k_value} on a persistent "
             "pid type requires the role-local persistent tcgen05 pipeline "
             "(one-CTA or CtaGroup.TWO, tcgen05_cluster_n=1) on the static "
-            "scheduler of co-resident CTAs (num_sm_multiplier=1) over a plain "
-            "unbatched rank-2 GEMM of whole tiles, with one epilogue warp "
-            "group, the TMA-store epilogue (tcgen05_c_store_mode='normal') and "
+            "scheduler or the CLC schedule (with fewer output tiles than "
+            "resident clusters num_sm // cluster_m), over co-resident CTAs "
+            "(num_sm_multiplier=1) and a plain unbatched rank-2 GEMM of whole "
+            "tiles, with one epilogue warp group, the TMA-store epilogue "
+            "(tcgen05_c_store_mode='normal') and "
             f"at least {tcgen05_split_k_value} K tiles"
         )
     # The K-split cluster: pair ``p`` of the (2, 2, 1) cluster (its N-lane
