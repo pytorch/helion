@@ -13,7 +13,6 @@ byte models are reached through the one pricer in
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from typing import Any
 from typing import cast
 
 from .. import target_facts
@@ -54,11 +53,13 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODES_STAGED
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_MAX_SUBTILES
 from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
+from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
@@ -69,6 +70,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
 from ..tcgen05_constants import TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES
@@ -104,6 +106,8 @@ from . import surface
 
 if TYPE_CHECKING:
     import torch
+
+    from ..pipeline_smem import Tcgen05PipelineSmemFacts
 
 
 from .knobs import TCGEN05_GROUPED_DYNAMIC_RESERVED_SMEM_BYTES
@@ -349,10 +353,14 @@ def _materialized_paired_stage_limits(
 ) -> list[int] | None:
     """Deepest AB ring per materialized GEMM launch, or ``None``.
 
-    The persistent GEMM launches of a fission plan or ordered barrier
-    chain run the static persistent CtaGroup.TWO schedule
-    (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``) with whole
-    128/256-row tiles; each such region's budget is its complete
+    The persistent GEMM launches of a fission plan or ordered chain (barrier
+    phases, independent GEMM roots) run the persistent CtaGroup.TWO
+    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``; its tiles
+    dealt statically, or by the hardware tile scheduler under
+    ``persistent_clc``) on
+    128/256-row tiles, whole for a fission plan's launches and partial at
+    the M / N edges for an ordered chain's (below); each such region's
+    budget is its complete
     single-output allocation proof (``materialized_pipeline_facts``),
     or, for a region whose two outputs the shared fanout merges, the
     typed pair proof (``materialized_pair_budget_facts``).  A chain's
@@ -368,7 +376,13 @@ def _materialized_paired_stage_limits(
         or config.get("tcgen05_cluster_m", 1) != 2
         or config.get("tcgen05_cluster_n", 1) != 1
         or not all(
-            pid_type in ("flat", "persistent_blocked", "persistent_interleaved")
+            pid_type
+            in (
+                "flat",
+                "persistent_blocked",
+                "persistent_interleaved",
+                TCGEN05_REGION_PID_TYPE_CLC,
+            )
             for pid_type in pid_types
         )
         or all(pid_type == "flat" for pid_type in pid_types)
@@ -421,9 +435,21 @@ def _materialized_paired_stage_limits(
             bm not in (128, 256)
             or bn not in (64, 128, 256)
             or bk not in (64, 128, 256)
-            or any(
-                extent % tile for extent, tile in zip(shape, (bm, bn, bk), strict=True)
-            )
+            or shape[2] % bk
+        ):
+            return None
+        # The last M / N tile of an ordered chain's launch may be partial: its
+        # TMA loads zero-fill, its epilogue stores through the output-edge
+        # TMA store where the arena holds it (``region_output_edge_store_fits``)
+        # and through predicated copies otherwise, and a bias row's stage
+        # reads only the row's own extent.  A fission plan's launches, a
+        # batched launch and a launch with exact-shape auxiliary operands or
+        # a CTA-pair output fanout (below) run whole tiles only.
+        edge = shape[0] % bm or shape[1] % bn
+        batches = state.materialized_matmul_batches
+        if edge and (
+            not state.region_pid_type_search_enabled
+            or (region < len(batches) and batches[region] != 1)
         ):
             return None
         c_count = c_counts[region] or config.get("tcgen05_c_stages", 2)
@@ -444,28 +470,17 @@ def _materialized_paired_stage_limits(
         elif pipeline_facts is None:
             return None
         assert pipeline_facts is not None
+        if edge and (pairs or pipeline_facts.exact_aux_itemsizes):
+            return None
         # The launch's epilogue rings (``region_launch_config``: the
         # staged aux rings of ``epi_tma`` on a launch with an exact-shape
         # auxiliary operand, the C stages of every epilogue warp group,
         # the configured subtile) share the arena with the AB ring.
         launch = facts.region_launch_config(state, config, region)
-        epilogue_rings: dict[str, Any] = {
-            "aux_load_mode": aux_load_mode_knob(launch),
-            "aux_stages": aux_stages_knob(launch),
-            "epi_warp_groups": epi_warp_groups_knob(launch),
-            "epi_subtile_n": epi_subtile_n_knob(launch),
-        }
         # Equal-size full output rings have 1024B-multiple sizes, so the
         # second ring adds no alignment gap beyond the existing reservation.
-        base = pipeline_smem_bytes(
-            pipeline_facts,
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            ab_stages=1,
-            c_stages=c_count,
-            acc_stages=2,
-            **epilogue_rings,
+        base = _region_arena_bytes(
+            pipeline_facts, launch, bm=bm, bn=bn, bk=bk, ab_stages=1, c_stages=c_count
         )
         ab_one = tcgen05_ab_smem_bytes_per_cta(
             bm=bm,
@@ -482,15 +497,14 @@ def _materialized_paired_stage_limits(
                 (
                     count
                     for count in range(1, 17)
-                    if pipeline_smem_bytes(
+                    if _region_arena_bytes(
                         pipeline_facts,
+                        launch,
                         bm=bm,
                         bn=bn,
                         bk=bk,
                         ab_stages=count,
                         c_stages=c_count,
-                        acc_stages=2,
-                        **epilogue_rings,
                     )
                     + extra
                     <= pipeline_facts.capacity_bytes
@@ -499,6 +513,88 @@ def _materialized_paired_stage_limits(
             )
         )
     return limits if limits and all(limits) else None
+
+
+def _materialized_one_cta_stage_limits(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> list[int] | None:
+    """Deepest AB ring per GEMM launch of an ordered chain on the one-CTA
+    region schedule, or ``None``.
+
+    Beside the two-CTA schedule (``_materialized_paired_stage_limits``),
+    the persistent GEMM launches of an ordered chain (barrier phases,
+    independent GEMM roots) may run the static persistent one-CTA pipeline:
+    ``tcgen05_cta_group`` left ``auto`` and no cluster, each persistent
+    launch on its region's tile.  It is the pipeline of the narrow tiles no
+    CTA pair runs (the paired tiles are 64 to 256 wide): a skinny M computed
+    transposed puts its 16 rows on the MMA's N side, a 128 x 16 tile.  A
+    persistent launch runs whole tiles of the one-CTA allocation model
+    (``one_cta_pipeline_tile_modeled``, at the projected two accumulator
+    stages) and no shared output fanout.  Its arena is a flat launch's, so
+    every launch's ring, persistent or flat, is bounded as the chain's flat
+    launches are (``_flat_region_ab_stage_limits``), a persistent one's at
+    the two accumulator stages its projection runs.  At least one launch is
+    persistent, and every launch's arena leaves room for one AB stage, as
+    the two-CTA schedule's proof requires as well; anything less declines.
+    """
+    if not (
+        state.materialized_matmul_block_ids and state.region_pid_type_search_enabled
+    ):
+        return None
+    pid_types = surface._region_pid_types(state, config)
+    if (
+        config.get("pid_type") != "flat"
+        or config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") == "two"
+        or config.get("tcgen05_cluster_m", 1) != 1
+        or config.get("tcgen05_cluster_n", 1) != 1
+        or config.get(FANOUT_CONFIG_KEY, "off") != "off"
+        or not all(
+            pid_type in ("flat", "persistent_blocked", "persistent_interleaved")
+            for pid_type in pid_types
+        )
+        or all(pid_type == "flat" for pid_type in pid_types)
+    ):
+        return None
+    flat_limits = _flat_region_ab_stage_limits(state, config)
+    persistent_limits = _flat_region_ab_stage_limits(
+        state, {**config, "tcgen05_acc_stages": 2}
+    )
+    blocks = config.get("block_sizes")
+    if flat_limits is None or persistent_limits is None or not isinstance(blocks, list):
+        return None
+    c_counts = config.get("tcgen05_region_c_stages")
+    limits = []
+    for region, (axes, shape) in enumerate(
+        zip(
+            state.materialized_matmul_block_ids,
+            state.materialized_matmul_shapes,
+            strict=True,
+        )
+    ):
+        if pid_types[region] == "flat":
+            limits.append(flat_limits[region])
+            continue
+        indices = [facts._config_block_index(state, axis) for axis in axes]
+        if any(index is None or index >= len(blocks) for index in indices):
+            return None
+        bm, bn, bk = (blocks[cast("int", index)] for index in indices)
+        c_count = config.get("tcgen05_c_stages", 2)
+        if isinstance(c_counts, list) and region < len(c_counts) and c_counts[region]:
+            c_count = c_counts[region]
+        if (
+            not all(type(value) is int and value > 0 for value in (bm, bn, bk))
+            or type(c_count) is not int
+            or shape[0] % bm
+            or shape[1] % bn
+            or shape[2] % bk
+            or not one_cta_pipeline_tile_modeled(
+                bm=bm, bn=bn, bk=bk, c_stages=c_count, acc_stages=2
+            )
+            or persistent_limits[region] <= 0
+        ):
+            return None
+        limits.append(persistent_limits[region])
+    return limits if all(limits) else None
 
 
 def ab_stages_three_fits(
@@ -1404,6 +1500,226 @@ def partial_output_row_stage_fits(
         extra_stage_bytes=tcgen05_partial_output_row_stage_smem_bytes(
             rows=rowvec_facts.rows, bn=bn, slots=slots
         ),
+    )
+
+
+def _region_arena_bytes(
+    pipeline_facts: Tcgen05PipelineSmemFacts,
+    launch: dict[str, object],
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    ab_stages: int,
+    c_stages: int,
+) -> int:
+    """A persistent materialized GEMM launch's arena: its AB, accumulator
+    (two stages, ``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``) and C
+    rings, and the epilogue rings of ``launch`` (the config it renders,
+    ``facts.region_launch_config``): the staged aux rings of ``epi_tma`` on
+    a launch with an exact-shape auxiliary operand, the C stages of every
+    epilogue warp group, the configured subtile, a bias row staged ahead of
+    the accumulator wait; a CLC launch's scheduler buffers
+    (``TCGEN05_CLC_SCHEDULER_SMEM_BYTES``)."""
+    clc = (
+        TCGEN05_CLC_SCHEDULER_SMEM_BYTES
+        if launch.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        else 0
+    )
+    return clc + pipeline_smem_bytes(
+        pipeline_facts,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        ab_stages=ab_stages,
+        c_stages=c_stages,
+        acc_stages=2,
+        aux_load_mode=aux_load_mode_knob(launch),
+        aux_stages=aux_stages_knob(launch),
+        epi_warp_groups=epi_warp_groups_knob(launch),
+        epi_subtile_n=epi_subtile_n_knob(launch),
+        aux_load_placement=cast(
+            "str",
+            launch.get(
+                TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
+                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+            ),
+        ),
+    )
+
+
+def materialized_region(
+    state: CuteTcgen05Config, m_block_id: int | None, n_block_id: int | None
+) -> int | None:
+    """The materialized GEMM launch (``materialized_matmul_block_ids``) over
+    these M and N blocks, or None (a single-GEMM kernel)."""
+    for region, (m_id, n_id, _k_id) in enumerate(state.materialized_matmul_block_ids):
+        if (m_id, n_id) == (m_block_id, n_block_id):
+            return region
+    return None
+
+
+def region_output_edge_store_fits(
+    state: CuteTcgen05Config,
+    launch: dict[str, object],
+    region: int,
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    ab_stages: int,
+    c_stages: int,
+    row_slots: int = 0,
+) -> bool:
+    """Whether materialized GEMM launch ``region`` holds the output-edge TMA
+    store's C ring beside its AB ring, plus ``row_slots`` of the
+    partial-output store's row stages.
+
+    A materialized launch (an ordered chain's or independent roots') has no
+    single-GEMM store facts (``rowvec_aux_facts``, ``pipeline_smem_facts``),
+    which the single-GEMM checks (``output_edge_tma_store_smem_fits``,
+    ``c_stages_fits``) read and fail closed without; its arena is its own
+    allocation proof (``materialized_pipeline_facts``), priced as
+    ``_materialized_paired_stage_limits`` prices it (``launch`` is the
+    config the launch renders, ``facts.region_launch_config``). A launch
+    with exact-shape auxiliary operands or a shared output fanout runs whole
+    tiles only, and the one-CTA region schedule is priced as a flat launch
+    (``_materialized_one_cta_stage_limits``), which this does not model. As
+    for a single GEMM (``output_edge_tma_store_smem_fits``), rows staged
+    ahead of the accumulator wait (``pre_acc_wait``) keep the SIMT store:
+    merged ``pre_acc_wait`` picks on 128x64x128
+    pairs failed PTX assembly on the hybrid store.
+    """
+    pipeline_facts = state.materialized_pipeline_facts[region]
+    if (
+        pipeline_facts is None
+        or (_store_lowering_stages_rows(launch) and pipeline_facts.rows)
+        or pipeline_facts.exact_aux_itemsizes
+        or launch.get(FANOUT_CONFIG_KEY, "off") != "off"
+        or launch.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two"
+        or launch.get("tcgen05_cluster_m", 1) != 2
+        or bm not in (128, 256)
+        or bn not in (64, 128, 256)
+        or bk not in (64, 128, 256)
+    ):
+        return False
+    arena = _region_arena_bytes(
+        pipeline_facts,
+        launch,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        ab_stages=ab_stages,
+        c_stages=c_stages,
+    )
+    rows = row_slots * tcgen05_partial_output_row_stage_smem_bytes(
+        rows=pipeline_facts.rows, bn=bn
+    )
+    return arena + rows <= pipeline_facts.capacity_bytes
+
+
+def region_simt_aux_partial_output_fits(
+    state: CuteTcgen05Config,
+    launch: dict[str, object],
+    region: int,
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    ab_stages: int,
+    c_stages: int,
+    row_slots: int = 1,
+) -> bool:
+    """``simt_aux_partial_output_fits`` for materialized GEMM launch
+    ``region``: its epilogue qualifies, its output is row-major or carries
+    no auxiliary operand, and its own arena holds the row stages
+    (``region_output_edge_store_fits``)."""
+    pipeline_facts = state.materialized_pipeline_facts[region]
+    return (
+        pipeline_facts is not None
+        and _simt_aux_partial_output_epilogue(launch)
+        and not (
+            pipeline_facts.has_auxiliary_loads and pipeline_facts.output_column_major
+        )
+        and region_output_edge_store_fits(
+            state,
+            launch,
+            region,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            ab_stages=ab_stages,
+            c_stages=c_stages,
+            row_slots=row_slots,
+        )
+    )
+
+
+def merged_region_routes_agree(
+    state: CuteTcgen05Config,
+    launch: dict[str, object],
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    ab_stages: int,
+    c_stages: int,
+) -> bool:
+    """Whether every root of a merged launch (``tcgen05_merge_roots``) takes
+    the region store route, alike: each root's destinations have a TensorMap
+    (``materialized_output_tma_legal``), its arena holds the output-edge TMA
+    store and the register-aux partial-output body, which puts every tile of
+    every root on the TMA store, and the roots stage the same rows (dtype,
+    and whether the extent is whole 128-bit copies,
+    ``materialized_row_operands``).
+
+    A merged kernel shares its setup statements between its roots
+    (``merged_roots``). Every root renders under one tile shape and ring
+    depth (``repair._check_region_merge``) and evaluates this over every
+    root's facts, so all of them take the route or none does; any other
+    outcome splits them: the narrower of two roots 96 and 91 wide on 256x128
+    pairs has 182-byte rows (no TensorMap) and keeps the SIMT store; of
+    padded bias roots 96 and 91 wide only the first stages its row; a BF16
+    row and an FP16 row stage into differently typed allocations; under
+    the hybrid store a root wider than the tile stores its full tiles
+    through TMA while a narrower one stays on the SIMT store.
+    """
+    from ..cute_epilogue import rowvec_aux_stage_copy_elems
+
+    staged = {
+        tuple(
+            (
+                dtype,
+                rowvec_aux_stage_copy_elems(dtype.itemsize * 8, bn, extent) is not None,
+            )
+            for dtype, extent in rows
+        )
+        for rows in state.materialized_row_operands
+    }
+    return len(staged) == 1 and all(
+        state.materialized_output_tma_legal[region]
+        and region_output_edge_store_fits(
+            state,
+            launch,
+            region,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            ab_stages=ab_stages,
+            c_stages=c_stages,
+        )
+        and region_simt_aux_partial_output_fits(
+            state,
+            launch,
+            region,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            ab_stages=ab_stages,
+            c_stages=c_stages,
+        )
+        for region in range(len(state.materialized_pipeline_facts))
     )
 
 

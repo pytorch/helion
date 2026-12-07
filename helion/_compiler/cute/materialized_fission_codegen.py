@@ -222,11 +222,12 @@ def _stage_config(
         result.config.pop("cute_pdl")
     if region_pid_types is not None:
         # An ordered barrier chain: normalization admitted the knob only with
-        # the complete two-CTA region schedule.  A persistent GEMM launch runs
-        # the static persistent clustered pipeline under its entry; every
-        # other launch (the SIMT phases, a GEMM left ``inherit``) stays the
-        # flat one-CTA launch the chain's ``pid_type`` names and sheds the
-        # cluster coordinates, which only the clustered launches own.
+        # a complete region schedule, two-CTA or one-CTA.  A persistent GEMM
+        # launch runs that schedule's static persistent pipeline under its
+        # entry (clustered on the CTA pair); every other launch (the SIMT
+        # phases, a GEMM left ``inherit``) stays the flat one-CTA launch the
+        # chain's ``pid_type`` names and sheds the cluster coordinates, which
+        # only the clustered launches own.
         assert config.pid_type == "flat", config.pid_type
         assert isinstance(region_pid_types, list) and len(region_pid_types) == len(
             positions

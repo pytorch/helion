@@ -40,6 +40,7 @@ from .ring_mma_dot import ring_mma_off_config
 from .sink_vector_loops import VloopSinkNotApplied
 from .sink_vector_loops import vloop_sink_off_config
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from .tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_CONFIG_KEYS
 from .tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from .tcgen05_flat_grouped_config import K_STAGES
@@ -193,15 +194,27 @@ def _generate_materialized_fission(
     )
 
 
+def _independent_gemm_roots(func: HostFunction) -> bool:
+    """Independent roots whose GEMMs were planned per launch
+    (``enable_phase_mma_search``): they lower as ordered launches."""
+    from .ordered_phases import independent_roots
+
+    state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+    return independent_roots(func.device_ir) and bool(
+        state.materialized_matmul_region_indices
+    )
+
+
 def _generate_ordered_phases(
     func: HostFunction,
     config: Config,
     emit_repro_caller: bool,
     transforms: KernelTransforms,
 ) -> ast.Module:
+    from .merged_roots import merge_stage_launches
     from .ordered_phases import generate_ordered_phases
 
-    return generate_ordered_phases(
+    module = generate_ordered_phases(
         func,
         config,
         emit_repro_caller,
@@ -209,6 +222,14 @@ def _generate_ordered_phases(
         load_transform=transforms.load_transform,
         extra_params=transforms.extra_params,
     )
+    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True and _independent_gemm_roots(
+        func
+    ):
+        # One persistent launch over the tiles of every root instead of one
+        # launch per root (``merged_roots``).
+        module, plans = merge_stage_launches(module, func)
+        cute_env_state(CompileEnvironment.current()).resolved_wrapper_plans = plans
+    return module
 
 
 KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
@@ -354,7 +375,8 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
     KernelGenerator(
         "ordered_phases",
         applies=lambda func, config, transforms: (
-            len(func.device_ir.phases) > 1 and config.pid_type == "flat"
+            (len(func.device_ir.phases) > 1 or _independent_gemm_roots(func))
+            and config.pid_type == "flat"
         ),
         generate=_generate_ordered_phases,
     ),

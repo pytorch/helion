@@ -1137,18 +1137,55 @@ TCGEN05_AUX_LOAD_PLACEMENTS = (
 # entry per ``materialized_matmul_block_ids`` triple, like
 # ``tcgen05_region_ab_stages``).  The chain's own ``pid_type`` is ``flat``
 # (one ordered launch per phase, the SIMT phases flat); ``inherit`` keeps a
-# GEMM launch flat, while a persistent value runs it as the static persistent
-# two-CTA pipeline (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``) of
-# the standalone single-GEMM surface, its ring depths per region
-# (``tcgen05_region_ab_stages`` / ``tcgen05_region_c_stages``).  Pure
-# scheduling: the same tiles, operands and epilogue arithmetic.
+# GEMM launch flat, while a persistent value runs it as a static persistent
+# pipeline of the standalone single-GEMM surface: the two-CTA pipeline
+# (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``) or, on the narrow
+# tiles no CTA pair runs, the one-CTA pipeline (``tcgen05_cta_group`` left
+# ``auto``, no cluster), its ring depths per region
+# (``tcgen05_region_ab_stages`` / ``tcgen05_region_c_stages``);
+# ``persistent_clc`` deals a plain two-CTA launch's tiles through the hardware
+# tile scheduler instead.  Pure scheduling: the same tiles, operands and
+# epilogue arithmetic, each tile computed by one CTA pair.
 TCGEN05_REGION_PID_TYPES_CONFIG_KEY = "tcgen05_region_pid_types"
 TCGEN05_REGION_PID_TYPE_INHERIT = "inherit"
+# The GEMM launch's tiles dealt by the hardware tile scheduler (cluster launch
+# control): a scheduler warp hands each CTA pair the next tile in launch order
+# as it frees up, instead of the static sweep's fixed stride
+# (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``).
+TCGEN05_REGION_PID_TYPE_CLC = "persistent_clc"
+TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED = "persistent_blocked"
 TCGEN05_REGION_PID_TYPE_CHOICES: tuple[str, ...] = (
     TCGEN05_REGION_PID_TYPE_INHERIT,
-    "persistent_blocked",
+    TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED,
     "persistent_interleaved",
+    TCGEN05_REGION_PID_TYPE_CLC,
 )
+# The GEMM launches of independent roots (several top-level ``hl.tile`` loops
+# with no dependency between them) as ONE persistent launch over their
+# concatenated tile list instead of one launch per root
+# (``merged_roots.merge_stage_launches``).  Every launch then runs the same
+# region pipeline, two-CTA or one-CTA: the first root's tile sizes, ring
+# depths and pid type (``repair._normalize_region_merge``).
+TCGEN05_MERGE_ROOTS_CONFIG_KEY = "tcgen05_merge_roots"
+# The merged seed's CLC twin (``persistent_clc``) is seeded where the
+# tile-cost model (``seeds._merged_dealing_gain``) finishes the greedy
+# dealing this much sooner than the static round-robin sweep; a tile costs
+# its K blocks plus ``TCGEN05_MERGED_TILE_FIXED_BLOCKS``.  The model
+# overstates the gain: on GB300 a modelled 1.39-1.44 measured 1.05-1.07
+# (on imbalanced multi-root GEMMs) and a modelled 1.0 lost 5-10% to
+# the CLC queries and the one-cluster-per-tile launch (on balanced roots),
+# so the twin pays from about 1.25.
+TCGEN05_MERGED_CLC_MIN_GAIN = 1.3
+TCGEN05_MERGED_TILE_FIXED_BLOCKS = 3
+# The merged seed's tile score (``seeds.region_merge_seed_configs``) counts
+# a tile's padding (the rows and columns it computes past an output's edge)
+# only from this share of its computed area: below it the padding costs
+# less than a wider tile gains.  a ViT qkv projection (12608 x 768 into 3 x 768 +
+# bias): the 256-row pair pads 1.5% (its last M tile holds 64 of 256 rows),
+# the 128-row pair 0.5%, and the exact score (0.739 vs 0.746) seeded the
+# 128 x 256 pair, though the GB300 search measured 256 x 256 x 64 at
+# 28.4 us against 32.0 for the best 128 x 256 x 128.
+TCGEN05_MERGED_SEED_PADDING_TOLERANCE = 0.03
 # A CLC launch starts one cluster per tile on grid z, which CUDA caps at
 # 65535; launches above that grid limit keep static persistence.
 TCGEN05_CLC_MAX_GRID_CLUSTERS = 65535
@@ -1188,8 +1225,10 @@ def tcgen05_role_local_schedule(*, without: tuple[str, ...] = ()) -> dict[str, o
     }
 
 
-# The recipe a persistent GEMM launch of a chain runs under, projected onto
-# its launch config by ``tcgen05_config.facts.region_launch_config`` (the
+# The recipe a persistent GEMM launch of a chain runs under, on either region
+# schedule (the CTA group and the cluster stay the config's: two-CTA, or
+# one-CTA with no cluster), projected onto its launch config by
+# ``tcgen05_config.facts.region_launch_config`` (the
 # standalone paired pipeline's fixed coordinates, ``_paired_pipeline_parameters``;
 # ``materialized_fission_codegen._stage_config`` renders exactly that config).
 # The chain's whole-kernel config keeps the flat recipe of its ``inherit``
@@ -1199,7 +1238,7 @@ def tcgen05_role_local_schedule(*, without: tuple[str, ...] = ()) -> dict[str, o
 # epilogue-issued (``epi_tma``) aux reads, judged per launch by the
 # normalizer, and a launch without an exact-shape auxiliary operand takes
 # the register reads whatever the kernel's knob says.
-TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
+TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
     *TCGEN05_ROLE_LOCAL_SCHEDULE,
     ("tcgen05_acc_stages", 2),
     ("tcgen05_c_store_mode", "normal"),
@@ -1212,6 +1251,16 @@ TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
     ("tcgen05_layout_overrides_smem_swizzle_a", None),
     ("tcgen05_layout_overrides_smem_swizzle_b", None),
     ("tcgen05_layout_overrides_d_store_box_n", None),
+)
+# A ``persistent_clc`` region launch: the persistent projection above, then the
+# CLC schedule of a plain GEMM (``tcgen05_persistence_model="clc_persistent"``:
+# one scheduler warp queries the hardware scheduler and publishes each work tile
+# to both CTAs' mailboxes) over the launch's interleaved tile order.
+TCGEN05_REGION_CLC_LAUNCH_PROJECTION: tuple[tuple[str, object], ...] = (
+    ("pid_type", "persistent_interleaved"),
+    ("tcgen05_strategy", "role_local_with_scheduler"),
+    ("tcgen05_persistence_model", "clc_persistent"),
+    ("tcgen05_warp_spec_scheduler_warps", 1),
 )
 # ``pre_acc_wait`` on an exact-shape auxiliary operand (a full ``(m, n)``
 # residual / gate input) normally issues each subtile's global read just ahead

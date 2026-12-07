@@ -211,6 +211,7 @@
  "test/test_cute_host_full_sum.py": 0.7,
  "test/test_cute_host_partial_sums.py": 121.8,
  "test/test_cute_host_remainder_fills.py": 1.4,
+ "test/test_cute_independent_gemm_roots_cuda.py": 116.7,
  "test/test_cute_inductor_epilogues_gpu.py": 29.7,
  "test/test_cute_int8_dot.py": 2.4,
  "test/test_cute_integer_extrema_cuda.py": 20.5,

@@ -1020,8 +1020,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             planning_results,
             analysis_keys,
         )
+        from .ordered_phases import independent_roots
+
         if env_state.fission_plan is None and (
-            env.has_barrier
+            (env.has_barrier or independent_roots(device_ir))
             and len(device_ir.root_ids) > 1
             and _enable_cute_phase_mma_search(
                 env,

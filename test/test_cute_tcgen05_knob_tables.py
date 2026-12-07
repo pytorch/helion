@@ -26,7 +26,7 @@ from helion._compiler.cute.tcgen05_config import TCGEN05_L2_SWIZZLE_SEARCH_SIZES
 from helion._compiler.cute.tcgen05_config import TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import (
-    TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION,
+    TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION,
 )
 from helion._compiler.cute.tcgen05_constants import TCGEN05_ROLE_LOCAL_SCHEDULE
 from helion._compiler.cute.tcgen05_constants import tcgen05_role_local_schedule
@@ -46,8 +46,8 @@ from helion.exc import InvalidConfig
 # diagnostic set was narrowed, minus the retired axes (the seven invalid-output
 # pipeline-edge modes and the clustered CtaGroup.ONE bridge flag), plus the
 # knobs added since. The classification may move keys between tables; the
-# surface only shrinks by an
-# explicit retirement, which ``test_retired_tcgen05_knobs_are_rejected`` pins.
+# surface only shrinks by an explicit retirement, which
+# ``test_retired_tcgen05_knobs_are_rejected`` pins.
 _FORMER_SURFACE = frozenset(
     {
         "cute_matmul_family",
@@ -107,6 +107,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_large_bn_proof",
         "tcgen05_materialized_pdl",
         "tcgen05_member_major",
+        "tcgen05_merge_roots",
         "tcgen05_num_epi_warps",
         "tcgen05_persistent_grid_cap",
         "tcgen05_region_ab_stages",
@@ -278,7 +279,7 @@ _N_EDGE_CLUSTER_SCHEDULE_DEFAULTS = {
     "l2_groupings": [1],
     "tcgen05_aux_load_mode": "simt",
 }
-_REGION_TWO_CTA_LAUNCH_PROJECTION = {
+_REGION_PERSISTENT_LAUNCH_PROJECTION = {
     "tcgen05_persistence_model": "static_persistent",
     "tcgen05_strategy": "role_local_monolithic",
     "tcgen05_layout_strategy": "default",
@@ -360,7 +361,7 @@ def test_canonical_role_local_schedule_is_the_shared_core() -> None:
     }
     for defaults in (
         _ONE_CTA_PIPELINE_DEFAULTS,
-        _REGION_TWO_CTA_LAUNCH_PROJECTION,
+        _REGION_PERSISTENT_LAUNCH_PROJECTION,
         _ROW_UNION_CARRIER_SCHEDULE,
     ):
         assert all(defaults[key] == value for key, value in schedule.items())
@@ -380,10 +381,12 @@ def test_n_edge_cluster_schedule_defaults_match_their_literal() -> None:
     assert "tcgen05_warp_spec_mma_warps" not in defaults
 
 
-def test_region_two_cta_launch_projection_matches_its_literal() -> None:
-    projection = dict(TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION)
-    assert len(projection) == len(TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION)
-    assert _typed_items(projection) == _typed_items(_REGION_TWO_CTA_LAUNCH_PROJECTION)
+def test_region_persistent_launch_projection_matches_its_literal() -> None:
+    projection = dict(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
+    assert len(projection) == len(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
+    assert _typed_items(projection) == _typed_items(
+        _REGION_PERSISTENT_LAUNCH_PROJECTION
+    )
     # The aux load mode, the CTA group and the cluster are judged per launch.
     for key in (
         "tcgen05_aux_load_mode",

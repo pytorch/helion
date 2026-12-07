@@ -37,7 +37,7 @@ from helion._compiler.cute.autotune.heuristics.cute_materialized import (
 from helion._compiler.cute.tcgen05_config import facts
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_constants import (
-    TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION,
+    TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION,
 )
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
@@ -163,12 +163,15 @@ def test_chain_launch_config_is_what_the_renderer_sees() -> None:
     assert launch["tcgen05_ab_stages"] == 8 and launch["tcgen05_c_stages"] == 2
     assert launch["tcgen05_aux_load_mode"] == "epi_tma"
     assert all(
-        launch[key] == value for key, value in TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION
+        launch[key] == value
+        for key, value in TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION
     )
     assert "tcgen05_region_pid_types" not in launch
     assert "tcgen05_region_ab_stages" not in launch
     # The aux load mode is the kernel's, not projected away.
-    assert "tcgen05_aux_load_mode" not in dict(TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION)
+    assert "tcgen05_aux_load_mode" not in dict(
+        TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION
+    )
 
 
 @pytest.mark.parametrize("mechanism", sorted(MECHANISMS))
@@ -459,7 +462,7 @@ def test_the_render_of_a_pinned_record_is_unchanged() -> None:
         for key, value in winner.items()
         if not key.startswith("tcgen05_region_")
     }
-    expected.update(TCGEN05_REGION_TWO_CTA_LAUNCH_PROJECTION)
+    expected.update(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
     expected.update(pid_type="persistent_blocked", tcgen05_ab_stages=4)
     assert launch == cast("dict[str, object]", expected)
 

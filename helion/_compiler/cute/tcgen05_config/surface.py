@@ -146,7 +146,9 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
@@ -544,7 +546,32 @@ def region_pid_type_choices(state: CuteTcgen05Config) -> tuple[str, ...] | None:
         )
     ):
         return None
-    return TCGEN05_REGION_PID_TYPE_CHOICES
+    if region_clc_plain(state):
+        return TCGEN05_REGION_PID_TYPE_CHOICES
+    return tuple(
+        choice
+        for choice in TCGEN05_REGION_PID_TYPE_CHOICES
+        if choice != TCGEN05_REGION_PID_TYPE_CLC
+    )
+
+
+def region_clc_plain(state: CuteTcgen05Config) -> bool:
+    """Whether every GEMM launch of a materialized chain is a plain GEMM the
+    CLC region schedule (``persistent_clc``) may deal: its complete
+    allocation facts, no auxiliary epilogue operand, no batch, as the plain
+    CLC search takes single GEMMs (``_plain_clc_persistence_search_enabled``).
+    The schedule also needs the two-CTA region schedule
+    (``repair._region_clc_supported``)."""
+    return bool(state.materialized_pipeline_facts) and (
+        all(batch == 1 for batch in state.materialized_matmul_batches)
+        and all(
+            pipeline_facts is not None
+            and not pipeline_facts.has_auxiliary_loads
+            and not pipeline_facts.rows
+            and not pipeline_facts.exact_aux_itemsizes
+            for pipeline_facts in state.materialized_pipeline_facts
+        )
+    )
 
 
 def _region_pid_types(
@@ -1983,9 +2010,14 @@ def optional_fragments(
         )
     if region_chain:
         fragments[TCGEN05_REGION_PID_TYPES_CONFIG_KEY] = ListOf(
-            EnumFragment(TCGEN05_REGION_PID_TYPE_CHOICES),
+            EnumFragment(cast("tuple[str, ...]", region_pid_type_choices(state))),
             len(state.materialized_matmul_block_ids),
         )
+        if (
+            state.region_merge_search_enabled
+            and len(state.materialized_matmul_block_ids) > 1
+        ):
+            fragments[TCGEN05_MERGE_ROOTS_CONFIG_KEY] = BooleanFragment()
     # The materialized-operand PDL edge belongs to fission plans; an
     # ordered chain's launches already order through ``cute_pdl``.
     if (
