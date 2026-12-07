@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import starmap
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -40,6 +41,7 @@ class SplitWeightedMerge:
     values: Node
     output: Node
     split_axis: int
+    capacity: int
 
 
 def _outputs(g: torch.fx.Graph) -> list[Node]:
@@ -79,6 +81,15 @@ def _typed(x: object, dtype: torch.dtype, rank: int) -> torch.Tensor:
     return cast("torch.Tensor", t)
 
 
+def _known_shape(
+    env: CompileEnvironment, tensor: torch.Tensor, *extents: int | torch.SymInt
+) -> bool:
+    """Prove the layout without turning the traced block-size hint into a guard."""
+    return tensor.ndim == len(extents) and all(
+        starmap(env.known_equal, zip(tensor.shape, extents, strict=True))
+    )
+
+
 def _scalar(x: object, value: float) -> None:
     _require(is_call(x, torch.ops.aten.scalar_tensor.default))
     n = cast("Node", x)
@@ -93,10 +104,14 @@ def _view(x: object, index: Sequence[object]) -> object:
 
 
 def _loop(
-    call: Node, graphs: Sequence[GraphInfo], env: CompileEnvironment, carries: int
+    call: Node,
+    graphs: Sequence[GraphInfo],
+    env: CompileEnvironment,
+    carries: int,
+    capacity: int,
 ) -> tuple[int, list[Node], list[Node], list[Node]]:
     gid, start, stop, captures = _args(call, ops._for_loop, 4)
-    _require(type(gid) is int and start == [0] and stop == [64])
+    _require(type(gid) is int and start == [0] and stop == [capacity])
     _require(0 <= cast("int", gid) < len(graphs))
     info = graphs[cast("int", gid)]
     _require(isinstance(info, ForLoopGraphInfo))
@@ -162,6 +177,8 @@ def prove_split_weighted_merge(
     env: CompileEnvironment,
     row: int,
     column: int,
+    *,
+    parallel: bool = False,
 ) -> SplitWeightedMerge | None:
     """Prove axis, carry, address, mask and alias identity through both loops.
 
@@ -186,8 +203,17 @@ def prove_split_weighted_merge(
         )
         _require(graph.find_nodes(op="output")[0].args == (None,))
         _covered(graph, [store])
-        sa, c0, p0, max_out = _loop(lmax, graphs, env, 1)
-        sb, c1, p1, sum_out = _loop(lsum, graphs, env, 2)
+        _, _, bounds, _ = _args(lmax, ops._for_loop, 4)
+        _require(isinstance(bounds, (list, tuple)) and len(bounds) == 1)
+        capacity = cast("list[int]", bounds)[0]
+        # Four scores per lane bound the sharded merge's weight registers
+        # and its unrolled packet loop. The ordered helper holds two per lane.
+        _require(
+            type(capacity) is int
+            and (0 < capacity <= 128 if parallel else capacity == 64)
+        )
+        sa, c0, p0, max_out = _loop(lmax, graphs, env, 1, capacity)
+        sb, c1, p1, sum_out = _loop(lsum, graphs, env, 2, capacity)
         _require(sa == sb and len({sa, row, column}) == 3 and c0[0] is c1[0])
         live = c0[0]
         _typed(live, torch.int32, 0)
@@ -318,7 +344,7 @@ def prove_split_weighted_merge(
             and type(cols) is int
             and rows > 0
             and cols > 0
-            and cols % 128 == 0
+            and (parallel or cols % 128 == 0)
         )
         row_extent, column_extent = (
             env.block_sizes[row].size,
@@ -332,8 +358,8 @@ def prove_split_weighted_merge(
             env.known_equal(row_extent, rows) and env.known_equal(column_extent, cols)
         )
         _require(
-            tuple(lse_tensor.shape) == (64, rows)
-            and tuple(val_tensor.shape) == (64, rows, cols)
+            _known_shape(env, lse_tensor, capacity, rows)
+            and _known_shape(env, val_tensor, capacity, rows, cols)
         )
         _require(
             env.traced_strides_hold(dst_tensor)
@@ -347,6 +373,6 @@ def prove_split_weighted_merge(
             _require(
                 src is not None and not host_storages_may_alias(env, dst_tensor, src)
             )
-        return SplitWeightedMerge(live, scores, values, cast("Node", dst), sa)
+        return SplitWeightedMerge(live, scores, values, cast("Node", dst), sa, capacity)
     except _Mismatch:
         return None

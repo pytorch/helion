@@ -160,6 +160,7 @@ def streaming_phase_carriers(
     """
     # The registry loads before the public Config export; FX analysis imports
     # fragment memory code that depends on that export.
+    from ...analysis.gathered_page_finalization import prove_gathered_page_finalization
     from ...analysis.gathered_softmax import prove_gathered_softmax
     from ...gathered_softmax import can_pipeline_page
 
@@ -278,6 +279,24 @@ def streaming_phase_carriers(
                 # a comparison for each staged value width.
                 if grid_init_carrier(spec, deepest):
                     choices.append(Config.from_dict(deepest | {GRID_INIT_KEY: True}))
+    # Offer direct single-page finalization on the deepest available staged
+    # carrier per value width and grid-initialization policy. Keep every earlier seed.
+    with ir.host_function:
+        has_sink = any(
+            prove_gathered_page_finalization(g.graph, ir.graphs, env) for g in region
+        )
+    if has_sink and all(axis.canonical_origin for axis in ir.task_families[0].axes):
+        direct = {}
+        for choice in choices:
+            if choice.get("cute_gathered_page_pipeline"):
+                width = spec.block_sizes.config_get(choice.block_sizes, value_axis)
+                key = (width, bool(choice.get(GRID_INIT_KEY)))
+                # The staged depths above are appended in increasing order.
+                direct[key] = choice
+        choices.extend(
+            Config.from_dict(c.config | {"cute_gathered_page_direct_store": True})
+            for c in direct.values()
+        )
     return choices
 
 
