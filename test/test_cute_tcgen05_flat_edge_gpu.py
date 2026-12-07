@@ -1936,6 +1936,76 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             for out in outs:
                 torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
+    def test_clipped_edge_size_one_extents_match_torch(self) -> None:
+        """Size-1 M (unpadded & padded output) and N=1 on CtaGroup.TWO pure-TMA
+        tiles keep size-1 extents dynamic and write exact values on SM100."""
+        cfg_m1 = helion.Config(
+            block_sizes=[128, 128, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cta_group="two",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=4,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+        )
+        # 1. Unpadded M=1
+        a = torch.randn(1, 256, device=DEVICE, dtype=torch.bfloat16) * 0.05
+        b = torch.randn(256, 256, device=DEVICE, dtype=torch.bfloat16).T * 0.05
+        out = torch.full((1, 256), float("nan"), device=DEVICE, dtype=torch.bfloat16)
+        bound = plain_mm_into._bind_isolated((a, b, out))
+        code = bound.to_code(cfg_m1)
+        self.assertIn("CtaGroup.TWO", code)
+        self.assertIn("'kind': 'tcgen05_d_tma'", code)
+        self.assertIn("'m_size': 1", code)
+        self.assertNotIn("tma_clipped_edges", code)
+        bound.set_config(cfg_m1)
+        bound(a, b, out)
+        torch.cuda.synchronize()
+        expected = (a.float() @ b.float()).to(torch.bfloat16)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
+
+        # 2. Padded (128, 256) NaN-sentinel output (d_extents=[1, 256]):
+        #    row 0 must hold the product and rows 1..127 must remain NaN.
+        out_pad = torch.full(
+            (128, 256), float("nan"), device=DEVICE, dtype=torch.bfloat16
+        )
+        bound_pad = plain_mm_into._bind_isolated((a, b, out_pad))
+        code_pad = bound_pad.to_code(cfg_m1)
+        self.assertIn("'d_extents': [1, 256]", code_pad)
+        self.assertNotIn("tma_clipped_edges", code_pad)
+        bound_pad.set_config(cfg_m1)
+        bound_pad(a, b, out_pad)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_pad[:1], expected, rtol=1e-2, atol=1e-2)
+        self.assertTrue(torch.isnan(out_pad[1:]).all())
+
+        # 3. Unpadded N=1 col-major output
+        a_n1 = torch.randn(512, 256, device=DEVICE, dtype=torch.bfloat16) * 0.05
+        b_n1 = torch.randn(1, 256, device=DEVICE, dtype=torch.bfloat16).T * 0.05
+        o_n1 = torch.full((1, 512), float("nan"), device=DEVICE, dtype=torch.bfloat16).T
+        cfg_n1 = helion.Config(
+            block_sizes=[256, 128, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cta_group="auto",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=4,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+        )
+        bound_n1 = plain_mm_into._bind_isolated((a_n1, b_n1, o_n1))
+        code_n1 = bound_n1.to_code(cfg_n1)
+        self.assertIn("CtaGroup.TWO", code_n1)
+        self.assertIn("'kind': 'tcgen05_d_tma'", code_n1)
+        self.assertIn("'n_size': 1", code_n1)
+        self.assertNotIn("tma_clipped_edges", code_n1)
+        bound_n1.set_config(cfg_n1)
+        bound_n1(a_n1, b_n1, o_n1)
+        torch.cuda.synchronize()
+        expected_n1 = (a_n1.float() @ b_n1.float()).to(torch.bfloat16)
+        torch.testing.assert_close(o_n1, expected_n1, rtol=1e-2, atol=1e-2)
+
     @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
     def test_batched_tma_l2_prefetch_matches_torch(self) -> None:
         # Rank-3 batched one-CTA persistent grids take bulk TMA L2 prefetch

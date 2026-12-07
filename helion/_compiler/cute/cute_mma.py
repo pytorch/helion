@@ -22119,8 +22119,12 @@ def _emit_mma_pipeline(
             and type(plan.m_size) is int
             and type(plan.n_size) is int
             and type(plan.k_total_size) is int
-            and plan.m_size > 0
-            and plan.n_size > 0
+            # Static size-1 M or N modes collapse in CuTe's TMA coordinate
+            # tensor (see ``host_wrappers.context.append_flat_matrix_coordinates``),
+            # faulting on SM100 CtaGroup.TWO clipped-edge launches; keep size-1
+            # extents dynamic.
+            and plan.m_size > 1
+            and plan.n_size > 1
             and plan.k_total_size > 0
         )
         if plan.tcgen05_grouped_worklist_persistent:
