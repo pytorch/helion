@@ -49,6 +49,7 @@ from .device_function import SyncRole
 from .device_function import TensorArg
 from .device_function import TensorDescriptorArg
 from .host_function import HostFunction
+from .loop_dependency_checker import reaches_through_pointers
 from .program_id import _clone_ast_value
 from .program_id import _clone_stmt
 from .program_id import typed_program_id
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from .cross_loop_dsmem import DsmemTransport
     from .device_function import DeviceFunction
@@ -842,6 +844,15 @@ def _reload_unmet(load: ast.stmt, loop: ast.stmt) -> ast.stmt:
     )
 
 
+def _asm_text(statement: ast.stmt) -> str:
+    """The asm text of an inline-asm assignment (else empty)."""
+    call = statement.value if isinstance(statement, ast.Assign) else None
+    if not (isinstance(call, ast.Call) and call.keywords):
+        return ""
+    text = next((k.value for k in call.keywords if k.arg == "asm"), None)
+    return cast("str", text.value) if isinstance(text, ast.Constant) else ""
+
+
 def _batch_waits(
     device_function: DeviceFunction, body: list[ast.stmt]
 ) -> list[ast.stmt]:
@@ -856,13 +867,6 @@ def _batch_waits(
     what an earlier wait ordered) keep their place."""
     waits = device_function.sync_names("wait")
 
-    def asm(statement: ast.stmt) -> str:
-        call = statement.value if isinstance(statement, ast.Assign) else None
-        if not (isinstance(call, ast.Call) and call.keywords):
-            return ""
-        text = next((k.value for k in call.keywords if k.arg == "asm"), None)
-        return cast("str", text.value) if isinstance(text, ast.Constant) else ""
-
     def spin(statements: list[ast.stmt], index: int) -> int:
         """The length of the spin at ``index`` (``_wait_for_counter``'s load,
         while loop, warp sync and optional fence), else 0."""
@@ -874,15 +878,15 @@ def _batch_waits(
             isinstance(load, ast.Assign)
             and len(target) == 1
             and target <= waits
-            and asm(load) == _COUNTER_POLL_ASM
+            and _asm_text(load) == _COUNTER_POLL_ASM
             and isinstance(loop, ast.While)
             and _all_names([loop.test]) & target
-            and "bar.warp.sync" in asm(sync)
+            and "bar.warp.sync" in _asm_text(sync)
         ):
             return 0
-        fence = index + 3 < len(statements) and asm(statements[index + 3]).startswith(
-            "fence.proxy.async.global; mov"
-        )
+        fence = index + 3 < len(statements) and _asm_text(
+            statements[index + 3]
+        ).startswith("fence.proxy.async.global; mov")
         return 3 + fence
 
     def run(statements: list[ast.stmt], index: int) -> list[list[ast.stmt]]:
@@ -1004,6 +1008,202 @@ def _batch_waits(
         else:
             kept.append(create(ast.If, test=test, body=polled, orelse=[]))
     return kept
+
+
+# A token wait's guard when its spin has no membership test of its own: true in
+# every program, but no compiler level folds it (a folded guard would leave the
+# spin a direct child of its loop, which then runs unpipelined: still sound).
+_TOKEN_GUARD = "tl.program_id(0) >= 0"
+# A token's scale in elements: 16 keeps a covered address's divisibility.
+_TOKEN_SCALE = 16
+
+
+def _threadable(
+    covered: frozenset[int],
+    rest: list[ast.stmt],
+    allocations: dict[str, int],
+    descriptors: dict[str, int],
+) -> bool:
+    """Whether a token can order ``rest``'s accesses of ``covered`` by name
+    (DESIGN_waitform R11): tensor arguments or descriptors name each covered
+    allocation, every load is a tensor argument plus index math, and a covered
+    descriptor appears only as its loads' and stores' receiver.
+
+    A wait whose covers fail this keeps the task PID threaded instead (and a
+    PEER_WAIT always does).  That is sound under one contract: every access
+    of a covered allocation in the task computes its address from the task
+    PID (directly or through values loaded at PID-derived addresses), or the
+    loop is one Triton neither pipelines nor warp-specializes (PEER_WAIT's
+    claim loops: in program order the asm, with side effects and an acquire
+    load, precedes every later access).  A kernel breaks it by reading a
+    covered allocation at a task-invariant address (a whole covered tensor,
+    a fixed element) in a pipelined or warp-specialized task loop: the
+    pipeliner or the loader partition may issue that read before the wait."""
+    named = {**allocations, **descriptors}
+    if covered - set(named.values()) or any(
+        p.loaded is None for p in _footprints(rest, named, {})
+    ):
+        return False
+    nodes = [node for statement in rest for node in ast.walk(statement)]
+    receivers = {
+        id(node.func.value)
+        for node in nodes
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("load", "store")
+    }
+    return all(
+        id(node) in receivers
+        for node in nodes
+        if isinstance(node, ast.Name) and descriptors.get(node.id) in covered
+    )
+
+
+def _token_waits(
+    device_function: DeviceFunction,
+    body: list[ast.stmt],
+    candidates: AbstractSet[str],
+    allocations: dict[str, int],
+    descriptors: dict[str, int],
+    tokens: Mapping[str, frozenset[int]],
+) -> list[ast.stmt]:
+    """``body`` (a task of a loop Triton pipelines) with each run of the
+    ``candidates``' wait statements at its top level, or the body of a guard
+    holding only them, in an ``if`` (on ``_TOKEN_GUARD`` or the guard's test)
+    whose last warp sync is a scalar token: every tensor argument the run
+    covers is read as ``X + token * 16`` after it, and a covered descriptor's
+    loads and stores add the token to their first coordinate (DESIGN_waitform
+    2).  A run stays a plain spin unless its covers are ``_threadable``.
+    ``tokens``: those of waits before ``body`` (READY_WAIT), to their covers."""
+    if not candidates and not tokens:
+        return body
+    roles = device_function.sync_roles
+    stamps = device_function.sync_names("stamp")
+
+    def member(statement: ast.stmt) -> bool:
+        if isinstance(statement, ast.While):
+            return bool(_all_names([statement.test]) & candidates)
+        stored = _stored_names([statement])
+        return (
+            isinstance(statement, ast.Assign)
+            and bool(stored)
+            and stored <= candidates
+            and not _is_tl_call(statement.value, frozenset({"full"}))
+        )
+
+    def token_if(
+        run: list[ast.stmt], stamped: list[ast.stmt], test: str, rest: list[ast.stmt]
+    ) -> tuple[list[ast.stmt], str, frozenset[int]] | None:
+        syncs = [s for s in run if "bar.warp.sync" in _asm_text(s)]
+        if not syncs or not any(isinstance(s, ast.While) for s in run):
+            return None
+        covers = [roles[name].covers for name in _stored_names(syncs)]
+        if None in covers:
+            return None
+        covered = frozenset().union(*cast("list[frozenset[int]]", covers))
+        if not _threadable(covered, rest, allocations, descriptors):
+            return None
+        (token,) = _stored_names(syncs[-1:])
+        role = roles[token]
+        assert role.scalar is not None
+        role.zero = True
+        guard = create(
+            ast.If,
+            test=expr_from_string(test),
+            body=[
+                *(_clone_stmt(role.scalar) if s is syncs[-1] else s for s in run),
+                *stamped,
+            ],
+            orelse=[],
+        )
+        init = statement_from_string(f"{token} = tl.full([], 0, tl.uint32)")
+        return [init, guard], token, covered
+
+    threads: dict[str, list[str]] = {}
+
+    class Thread(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            tokens = threads.get(node.id)
+            if not tokens or not isinstance(node.ctx, ast.Load):
+                return node
+            offset = " + ".join(f"{t} * {_TOKEN_SCALE}" for t in tokens)
+            return expr_from_string(f"({node.id} + {offset})")
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            receiver = getattr(node.func, "value", None)
+            name = receiver.id if isinstance(receiver, ast.Name) else None
+            if name not in descriptors or name not in threads:
+                return self.generic_visit(node)
+            node.args = [self.visit(arg) for arg in node.args]
+            first = cast("ast.List", node.args[0]).elts
+            offset = " + ".join(f"{t}.to(tl.int32)" for t in threads[name])
+            first[0] = expr_from_string(f"{{c}} + {offset}", c=first[0])
+            return node
+
+    def register(token: str, covered: frozenset[int]) -> None:
+        for name, allocation in {**allocations, **descriptors}.items():
+            if allocation in covered:
+                threads.setdefault(name, []).append(token)
+
+    for token, covered in tokens.items():
+        register(token, covered)
+
+    def append(statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            if _all_names([statement]) & threads.keys():
+                # Its own copy (a subtree shared with a statement before the
+                # ``if`` keeps that one's names); the statement itself stays,
+                # since the caller holds the write guard.
+                for field in statement._fields:
+                    setattr(
+                        statement, field, _clone_ast_value(getattr(statement, field))
+                    )
+                Thread().visit(statement)
+            result.append(statement)
+
+    result: list[ast.stmt] = []
+    index = 0
+    while index < len(body):
+        statement = body[index]
+        end = index
+        while end < len(body) and member(body[end]):
+            end += 1
+        if end > index:
+            run, test = body[index:end], _TOKEN_GUARD
+            # The ready stamp after the run (``Timeline.ready``) goes inside it
+            # (R9): outside, it would be a user-less stamp in the last stage.
+            stamped: list[ast.stmt] = []
+            while (
+                end < len(body)
+                and isinstance(body[end], ast.Assign)
+                and (stored := _stored_names([body[end]]))
+                and stored <= stamps
+            ):
+                stamped.append(body[end])
+                end += 1
+        elif (
+            isinstance(statement, ast.If)
+            and not statement.orelse
+            and statement.body
+            and member(statement.body[0])
+            and all(member(s) or _stored_names([s]) <= stamps for s in statement.body)
+        ):
+            run = [s for s in statement.body if member(s)]
+            stamped = [s for s in statement.body if not member(s)]
+            test, end = ast.unparse(statement.test), index + 1
+        else:
+            append([statement])
+            index += 1
+            continue
+        converted = token_if(run, stamped, test, body[end:])
+        if converted is None:
+            append(body[index:end])
+        else:
+            statements, token, covered = converted
+            append(statements)
+            register(token, covered)
+        index = end
+    return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3733,6 +3933,26 @@ def emit_cross_loop_schedule(
         )
         peer_key_ptrs = device_function.triton_persistent_state_args[-1]
 
+    writes_through_pointers = any(
+        reaches_through_pointers(target) for target in _written_targets()
+    )
+
+    def descriptors() -> dict[str, int]:
+        """Each tensor descriptor's name to the allocation it reaches."""
+        return {
+            arg.name: _allocation(key[0])
+            for key, arg in device_function._tensor_descriptor_args.items()
+        }
+
+    def publishes_to_peers(root: int) -> bool:
+        """Whether ``root`` publishes to other ranks (a peer edge, the done
+        slot or a keyed peer counter)."""
+        return bool(peer_publications(root)) or any(
+            producer.producer_root == root
+            for plan in peer_counter_plans
+            for producer in plan.producers
+        )
+
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
 
@@ -4938,12 +5158,24 @@ def emit_cross_loop_schedule(
             root_axis_counts[root],
         )
 
+    def token_counter(plan: ReadinessCounterPlan, root: int) -> bool:
+        """Whether ``root``'s wait on ``plan`` may become a token wait: each
+        producer an earlier root, which publishes before ``root``'s task loop
+        on every worker, so a wait issued early cannot hold up its own key
+        (DESIGN_waitform 3.2; a same-root counter, a continuation or a split
+        within a root, is ineligible)."""
+        return all(producer.producer_root < root for producer in plan.producers)
+
     def body_with_nested_loop_waits(
         plan: ReadinessCounterPlan,
         readiness_consumer: ReadinessConsumer,
         body: list[ast.stmt],
         consumer_coordinates: dict[int, str],
+        candidates: set[str] | None = None,
     ) -> list[ast.stmt]:
+        """``body`` with the waits of a nested loop's counter: in its loop, or
+        before each of its segments.  ``candidates``: where segment waits may
+        become token waits (``_token_waits``), their names."""
         assert readiness_consumer.consumer_site_id is not None
         placement = nested_wait_placement(
             root_domains[readiness_consumer.consumer_root], readiness_consumer
@@ -5031,20 +5263,23 @@ def emit_cross_loop_schedule(
             )
             if membership == "False":
                 raise AssertionError("nested-loop segment has no readiness key")
-            segment_waits.append(
-                tuple(
-                    _covering(
-                        device_function,
-                        _wait_for_counter(
-                            device_function=device_function,
-                            counter=readiness_counter(plan, readiness_key),
-                            target=readiness_target(plan, readiness_key),
-                            prefix="tile_dependency_nested_loop_wait",
-                        ),
-                        covered,
-                    )
-                )
+            wait = _covering(
+                device_function,
+                _wait_for_counter(
+                    device_function=device_function,
+                    counter=readiness_counter(plan, readiness_key),
+                    target=readiness_target(plan, readiness_key),
+                    prefix="tile_dependency_nested_loop_wait",
+                ),
+                covered,
             )
+            if (
+                candidates is not None
+                and covered
+                and token_counter(plan, readiness_consumer.consumer_root)
+            ):
+                candidates.update(_stored_names(wait))
+            segment_waits.append(tuple(wait))
         return _clone_opaque_statements_with_loop_segments(
             body,
             site_id=readiness_consumer.consumer_site_id,
@@ -5340,6 +5575,7 @@ def emit_cross_loop_schedule(
         barrier_waits: Sequence[tuple[list[ast.stmt], frozenset[int]]] = (),
         root_arrival: _Arrival | None = None,
         held: bool = False,
+        token_form: bool = False,
     ) -> list[ast.stmt]:
         """One task of ``root``; with ``invariant_placed``, the caller waits
         on the counters that are the same for every task (``invariant_wait``).
@@ -5349,8 +5585,13 @@ def emit_cross_loop_schedule(
         ``root_arrival``: the worker's root-barrier arrival, made with its last
         task's arrivals.
         ``held``: the task loop holds the task's readiness arrivals
-        (``held_publication``), so the task makes none."""
+        (``held_publication``), so the task makes none.
+        ``token_form``: the task loop is one Triton pipelines in which a wait
+        issued early cannot deadlock (``static_root_body``): the task's
+        eligible waits become token waits (``_token_waits``)."""
         body: list[ast.stmt] = []
+        # The names of waits that may become token waits.
+        token_candidates: set[str] = set()
         if root in dsmem_producers:
             # Before any send, the barriers it reaches are this launch's.
             assert state_arg is not None
@@ -5383,6 +5624,8 @@ def emit_cross_loop_schedule(
             body.append(statement_from_string(f"{pid_task} = {pid_task_expression}"))
             scheduled_logical_pid = f"{case_offset_strings[root]} + {pid_task}"
         readiness_tokens: list[str] = []
+        # READY_WAIT tokens that order their covered accesses by name.
+        token_threads: dict[str, frozenset[int]] = {}
         token_waits = any(
             CompileEnvironment.current().backend.range_warp_specializes(
                 device_function.config
@@ -5411,7 +5654,8 @@ def emit_cross_loop_schedule(
             covered = consumer_covers(incoming_consumer)
             if token_waits:
                 # Triton's warp specialization rejects a while loop in a task
-                # loop: spin in one asm block and gate the task PID on its token.
+                # loop: spin in one asm block whose token the covered accesses
+                # add (``_token_waits``), else the task PID.
                 token = device_function.new_var(
                     "tile_dependency_readiness_token", dce=False
                 )
@@ -5431,7 +5675,16 @@ def emit_cross_loop_schedule(
                         "dtype=tl.int32, is_pure=False, pack=1)"
                     )
                 ]
-                readiness_tokens.append(token)
+                if (
+                    covered
+                    and not writes_through_pointers
+                    and _threadable(
+                        covered, root_body, argument_allocations, descriptors()
+                    )
+                ):
+                    token_threads[token] = covered
+                else:
+                    readiness_tokens.append(token)
                 device_function.spin_ends.add(token)
                 if not total:
                     body.append(statement_from_string(f"{token} = 0"))
@@ -5446,6 +5699,13 @@ def emit_cross_loop_schedule(
                     ),
                     covered,
                 )
+            if (
+                token_form
+                and covered
+                and not token_waits
+                and token_counter(incoming_readiness_counter, root)
+            ):
+                token_candidates.update(_stored_names(wait))
             if not total:
                 wait = [
                     create(
@@ -5494,6 +5754,7 @@ def emit_cross_loop_schedule(
                     loop_consumer,
                     scheduled_root_body,
                     scheduled_coordinates,
+                    token_candidates if token_form else None,
                 )
             tile_body = [
                 statement_from_string(
@@ -5536,12 +5797,7 @@ def emit_cross_loop_schedule(
         write_guard = _write_guard(tile_body)
         transitive = (
             root in superseding_roots
-            or bool(peer_publications(root))
-            or any(
-                producer.producer_root == root
-                for plan in peer_counter_plans
-                for producer in plan.producers
-            )
+            or publishes_to_peers(root)
             or any(
                 plan.continuation_consumer is not None
                 for plan, _consumer in (
@@ -5572,6 +5828,14 @@ def emit_cross_loop_schedule(
         if timeline is not None:
             timeline.ready(root, root_local_pid_task, tile_body)
             timeline.ready(root, root_local_pid_task, body)
+        tile_body[:] = _token_waits(
+            device_function,
+            tile_body,
+            token_candidates,
+            argument_allocations,
+            descriptors(),
+            token_threads,
+        )
         task_body_head = body
         peer_counter_adds = peer_counter_publications(
             root,
@@ -6714,6 +6978,25 @@ def emit_cross_loop_schedule(
             > 1
         )
         local_task = f"({strategy.virtual_pid_var}) - {segment_begin}"
+        # Its per-task waits become token waits where one issued ahead of the
+        # tasks before it cannot deadlock (DESIGN_waitform 3.3): no counter
+        # shared with other ranks (deferred releases are WS or peer roots).
+        # Claimed loops keep their code (never pipelined).  A write through
+        # device pointers may reach a covered allocation no name threads.
+        token_form = (
+            task_loop_pipelined
+            and not writes_through_pointers
+            and not claimed
+            and root not in claim_group_of
+            and root not in ws_roots
+            and not publishes_to_peers(root)
+            and not any(consumer == root for _producer, consumer in peer_edges)
+            and not any(
+                root == consumer.consumer_root
+                for plan in peer_counter_plans
+                for consumer in plan.consumers
+            )
+        )
 
         def before_task_loop(covered: frozenset[int] | None) -> bool:
             # A claimed task (a claim group's too) is no worker's first.
@@ -6811,6 +7094,7 @@ def emit_cross_loop_schedule(
             barrier_waits=task_barriers,
             root_arrival=root_arrival,
             held=held is not None,
+            token_form=token_form,
         )
         if timeline is not None:
             task_body = timeline.task(root, local_task, epoch_var, worker, task_body)

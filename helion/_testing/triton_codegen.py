@@ -7,8 +7,6 @@ from contextlib import ExitStack
 from contextlib import contextmanager
 import dataclasses
 from functools import partial
-import importlib.util
-import sys
 from types import MappingProxyType
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -17,8 +15,10 @@ from unittest.mock import patch
 import pytest
 
 from .cute_codegen import cuda_metadata_trace
+from .cute_codegen import load_generated_module
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Mapping
     from pathlib import Path
@@ -265,18 +265,248 @@ def interpret_triton_selection(
         "options",
         dataclasses.replace(interpreter_builder.options, sanitize_overflow=False),
     )
-    path.write_text(source)
-    spec = importlib.util.spec_from_file_location("selection_interpreter_fixture", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-
-    function = next(
-        node.name
-        for node in reversed(ast.parse(source).body)
-        if isinstance(node, ast.FunctionDef)
-    )
-    return vars(module)[function](
+    return _host_wrapper(source, path)(
         *inputs, _launcher=partial(interpret_triton_kernel, selected_ops=selected_ops)
     )
+
+
+def _host_wrapper(source: str, path: Path) -> Callable[..., object]:
+    """``source`` written to ``path`` and executed anew: its last function, the
+    host wrapper."""
+    path.write_text(source)
+    module = load_generated_module(path)
+    return vars(module)[
+        next(
+            node.name
+            for node in reversed(ast.parse(source).body)
+            if isinstance(node, ast.FunctionDef)
+        )
+    ]
+
+
+def compile_ttgir(
+    source: str,
+    inputs: tuple[object, ...],
+    path: Path,
+    *,
+    capability: tuple[int, int] = (10, 0),
+    num_sm: int = 148,
+) -> tuple[str, list[str]]:
+    """The final TTGIR of the kernel the generated module ``source`` launches
+    on ``inputs`` (CPU tensors), compiled on the CPU for an explicit CUDA
+    target, and the names of its arguments (the parameters that are no
+    constexpr), in order.  Each tensor is a 16-byte aligned pointer, as Triton
+    specializes a fresh allocation; each persistent state is a ``*u32``."""
+    import torch
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from triton.runtime.jit import mangle_type
+
+    launches: list[tuple[JITFunction, list[object], dict[str, object]]] = []
+
+    def capture(
+        kernel: JITFunction,
+        grid: tuple[int, ...],
+        *args: object,
+        num_warps: int,
+        num_stages: int,
+        _persistent_state_specs: tuple[object, ...] = (),
+        **_options: object,
+    ) -> None:
+        state = torch.empty(0, dtype=torch.uint32)
+        values = [*args, *(state for _ in _persistent_state_specs)]
+        launches.append(
+            (kernel, values, {"num_warps": num_warps, "num_stages": num_stages})
+        )
+
+    with patch("helion.runtime.get_num_sm", return_value=num_sm):
+        _host_wrapper(source, path)(*inputs, _launcher=capture)
+    ((kernel, values, options),) = launches
+    signature: dict[str, str] = {}
+    constexprs: dict[tuple[int, ...], object] = {}
+    attrs: dict[tuple[int, ...], list[list[object]]] = {}
+    for index, (param, value) in enumerate(zip(kernel.params, values, strict=True)):
+        if param.is_constexpr:
+            signature[param.name] = "constexpr"
+            constexprs[(index,)] = value
+        else:
+            signature[param.name] = mangle_type(value)
+            if isinstance(value, torch.Tensor):
+                attrs[(index,)] = [["tt.divisibility", 16]]
+    compiled = triton.compile(
+        ASTSource(fn=kernel, signature=signature, constexprs=constexprs, attrs=attrs),
+        target=GPUTarget("cuda", capability[0] * 10 + capability[1], 32),
+        options=options,
+    )
+    arguments = [param.name for param in kernel.params if not param.is_constexpr]
+    return compiled.asm["ttgir"], arguments
+
+
+# The global reads and writes ``token_slices`` follows.
+_TTGIR_READS = frozenset(
+    {
+        "tt.load",
+        "ttg.async_copy_global_to_local",
+        "ttng.async_tma_copy_global_to_local",
+        "tt.descriptor_load",
+        "tt.descriptor_gather",
+    }
+)
+_TTGIR_WRITES = frozenset(
+    {"tt.store", "tt.descriptor_store", "ttng.async_tma_copy_local_to_global"}
+)
+
+
+def token_slices(
+    ttgir: str, arguments: list[str], path: Path
+) -> list[tuple[str, bool, frozenset[str], bool]]:
+    """Each global access in the TTGIR module ``ttgir`` (written to ``path``
+    and parsed): its operation, whether it writes, the kernel ``arguments``
+    (the public function's, in order) its SSA backward slice reaches (a
+    write's address only), and whether that slice reaches a token wait's
+    result: the innermost ``scf.if`` around an ``ld.acquire`` asm.  The slice
+    follows operands, region results to their yields, loop arguments to their
+    inits and yields, a warp-specialized partition's arguments to their
+    captures, a function's arguments to its calls' operands, and a device
+    descriptor's scratch to its tensormap_create's operands."""
+    from triton._C.libtriton import ir
+    from triton._C.libtriton import nvidia
+
+    context = ir.context()
+    ir.load_dialects(context)
+    nvidia.load_dialects(context)
+    path.write_text(ttgir)
+    module = ir.parse_mlir_module(str(path), context)
+    ops: list[ir.operation] = []
+    module.walk(ops.append)  # post-order: a block's operations in order
+    owner: dict[int, tuple[ir.operation, int]] = {}  # region id: (op, index)
+    blocks: dict[int, list[ir.operation]] = {}  # block id: its operations
+    entry: dict[int, ir.block] = {}  # region id: its block
+    defs: dict[int, tuple[ir.operation, int]] = {}  # value id: (op, result)
+    for op in ops:
+        for index in range(op.get_num_regions()):
+            owner[op.get_region(index).id()] = (op, index)
+        for index in range(op.get_num_results()):
+            defs[op.get_result(index).id()] = (op, index)
+        block = op.get_block()
+        if block is not None:
+            blocks.setdefault(block.id(), []).append(op)
+            entry.setdefault(block.get_parent().id(), block)
+    block_arguments: dict[int, tuple[ir.block, int]] = {}
+    for block in entry.values():
+        for index in range(block.get_num_arguments()):
+            block_arguments[block.arg(index).id()] = (block, index)
+
+    def parent(op: ir.operation) -> tuple[ir.operation, int] | None:
+        block = op.get_block()
+        return None if block is None else owner.get(block.get_parent().id())
+
+    def terminator(op: ir.operation, region: int) -> ir.operation:
+        return blocks[entry[op.get_region(region).id()].id()][-1]
+
+    def operands(op: ir.operation, count: int | None = None) -> list[int]:
+        count = op.get_num_operands() if count is None else count
+        return [op.get_operand(index).id() for index in range(count)]
+
+    # A device descriptor's scratch takes what ttng.tensormap_create writes.
+    tensormaps = {
+        op.get_operand(0).id(): operands(op)[1:]
+        for op in ops
+        if op.get_name() == "ttng.tensormap_create"
+    }
+    calls: dict[str, list[ir.operation]] = {}
+    for op in ops:
+        if op.get_name() == "tt.call":
+            calls.setdefault(op.get_flat_symbol_ref_attr("callee"), []).append(op)
+    (kernel,) = [
+        op
+        for op in ops
+        if op.get_name() == "tt.func" and op.get_str_attr("sym_visibility") != "private"
+    ]
+    kernel_entry = entry[kernel.get_region(0).id()]
+    names = {kernel_entry.arg(index).id(): name for index, name in enumerate(arguments)}
+    tokens: set[int] = set()
+    for op in ops:
+        if op.get_name() != "tt.elementwise_inline_asm" or "ld.acquire" not in (
+            op.get_str_attr("asm_string") or ""
+        ):
+            continue
+        current = parent(op)
+        while current is not None and current[0].get_name() != "scf.if":
+            current = parent(current[0])
+        if current is not None:
+            tokens.update(
+                current[0].get_result(index).id()
+                for index in range(current[0].get_num_results())
+            )
+
+    def sources(value: int) -> list[int]:
+        if value in defs:
+            op, index = defs[value]
+            found = [*operands(op), *tensormaps.get(value, ())]
+            name = op.get_name()
+            if name == "scf.if":
+                for region in range(op.get_num_regions()):
+                    if op.get_region(region).id() in entry:
+                        found.append(terminator(op, region).get_operand(index).id())
+            elif name in ("scf.for", "scf.while"):
+                # scf.while's results are its condition's operands after the test.
+                found.append(
+                    terminator(op, 0).get_operand(index + (name == "scf.while")).id()
+                )
+            return found
+        if value not in block_arguments:
+            return []
+        block, index = block_arguments[value]
+        region_owner = owner.get(block.get_parent().id())
+        if region_owner is None:
+            return []
+        op, region = region_owner
+        name = op.get_name()
+        if name == "tt.func":
+            return [
+                call.get_operand(index).id()
+                for call in calls.get(op.get_str_attr("sym_name"), ())
+            ]
+        if name == "ttg.warp_specialize.partitions":
+            # A partition's arguments are the captures, one to one.
+            return [op.get_operand(index).id()]
+        if name == "scf.for":
+            if index == 0:  # the induction variable
+                return operands(op, 3)
+            return [
+                op.get_operand(2 + index).id(),
+                terminator(op, 0).get_operand(index - 1).id(),
+            ]
+        if name == "scf.while":
+            if region == 0:
+                return [
+                    op.get_operand(index).id(),
+                    terminator(op, 1).get_operand(index).id(),
+                ]
+            return [terminator(op, 0).get_operand(index + 1).id()]
+        return operands(op)
+
+    accesses: list[tuple[str, bool, frozenset[str], bool]] = []
+    for op in ops:
+        name = op.get_name()
+        if name not in _TTGIR_READS | _TTGIR_WRITES:
+            continue
+        writes = name in _TTGIR_WRITES
+        seen: set[int] = set()
+        pending = operands(op, 1 if writes else None)
+        while pending:
+            value = pending.pop()
+            if value not in seen:
+                seen.add(value)
+                pending.extend(sources(value))
+        accesses.append(
+            (
+                name,
+                writes,
+                frozenset(names[v] for v in seen if v in names),
+                bool(seen & tokens),
+            )
+        )
+    return accesses

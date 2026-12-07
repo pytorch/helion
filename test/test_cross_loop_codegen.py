@@ -4,6 +4,8 @@ import ast
 import dataclasses
 import inspect
 import os
+import pathlib
+import re
 import tempfile
 import textwrap
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ import torch
 import torch.distributed as dist
 
 import helion
+from helion._compat import gluon_api_available
 from helion._compat import supports_host_tensor_descriptor
 from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_scheduler
@@ -63,6 +66,9 @@ from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.distributed_kernels import fake_group as fake_group
 from helion._testing.distributed_kernels import remote_views
 from helion._testing.timeline_checks import check_written
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import gluon_cpu_codegen
+from helion._testing.triton_codegen import token_slices
 from helion.autotuner.benchmark_provider import _triton_compile
 import helion.language as hl
 from helion.runtime import timeline
@@ -1312,6 +1318,80 @@ def wide_column_fanin(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     static_shapes=True,
     autotune_effort="none",
 )
+def chunked_partials(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Each consumer task reads one activation chunk the first root writes (a
+    per-task key, a token wait in a pipelined task loop) and a weight tile no
+    root writes."""
+    batch, k = x.size()
+    n = w.size(0)
+    act = torch.empty_like(x)
+    partials = torch.empty([k // 128, batch, n], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(k, block_size=128):
+        act[:, tile_c] = x[:, tile_c] * 2
+    for tile_c, tile_n in hl.tile([k, n], block_size=[128, 32]):
+        partials[tile_c.id, :, tile_n] = hl.dot(act[:, tile_c], w[tile_n, tile_c].T)
+    return partials
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def chunked_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """chunked_partials for one activation row: the covered chunk is a whole
+    vector of its task (no row axis)."""
+    k = x.size(0)
+    n = w.size(0)
+    act = torch.empty_like(x)
+    partials = torch.empty([k // 128, n], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(k, block_size=128):
+        act[tile_c] = x[tile_c] * 2
+    for tile_c, tile_n in hl.tile([k, n], block_size=[128, 32]):
+        products = act[tile_c][None, :].to(torch.float32) * w[tile_n, tile_c].to(
+            torch.float32
+        )
+        partials[tile_c.id, tile_n] = torch.sum(products, dim=1)
+    return partials
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def gathered_rows(idx: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """The consumer gathers weight rows through an index table the first root
+    writes: the gather depends on the covered table."""
+    r = idx.size(0)
+    v, d = w.size()
+    rows = torch.empty_like(idx)
+    out = torch.empty([r, d], dtype=w.dtype, device=w.device)
+    for tile_r in hl.tile(r, block_size=16):
+        rows[tile_r] = (idx[tile_r] * 3) % v
+    for tile_r, tile_d in hl.tile([r, d], block_size=[16, 64]):
+        out[tile_r, tile_d] = w[rows[tile_r], tile_d] * 2
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
+def overwrite_after_read(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """The second root overwrites what the first reads, chunk by chunk (a
+    write-after-read wait)."""
+    rows, k = x.size()
+    out = torch.empty_like(x)
+    for tile_c in hl.tile(k, block_size=128):
+        out[:, tile_c] = x[:, tile_c] * 2
+    for tile_c, tile_r in hl.tile([k, rows], block_size=[128, 16]):
+        x[tile_r, tile_c] = y[tile_r, tile_c] + 1
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+)
 def contiguous_column_fanin(x: torch.Tensor) -> torch.Tensor:
     """A producer with more tasks than workers whose consumer tiles each read
     one run of consecutive producer tasks (rows run fastest)."""
@@ -1738,6 +1818,140 @@ class TestReadOnlyAllocations(TestCase):
             _peer_sum.reset()
 
 
+_TOKEN_CONFIG = {
+    "pid_type": "persistent_blocked",
+    "cross_loop_pipeline": "static",
+    "num_stages": 3,
+    "num_warps": 4,
+}
+
+
+@pytest.mark.cpu_only
+@skipIfNotTriton("Triton's software pipeliner")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+class TestTokenWaits(TestCase):
+    """Token waits (DESIGN_waitform 2): in a task loop Triton pipelines, each
+    covered access depends on its wait's token and nothing else does, checked
+    on the final TTGIR (compiled on the CPU for sm_100) by an SSA slice of
+    every global access (``token_slices``)."""
+
+    def _accesses(
+        self, code: str, args: tuple[torch.Tensor, ...]
+    ) -> list[tuple[str, bool, frozenset[str], bool]]:
+        with tempfile.TemporaryDirectory() as directory:
+            ttgir, arguments = compile_ttgir(
+                code, args, pathlib.Path(directory) / "kernel.py"
+            )
+            return token_slices(
+                ttgir, arguments, pathlib.Path(directory) / "kernel.mlir"
+            )
+
+    def _code(self, kernel: Any, args: tuple[torch.Tensor, ...], **config: Any) -> str:
+        with cuda_metadata_trace():
+            bound = cpu_bind(kernel, args)
+            return bound.to_triton_code(helion.Config(**{**_TOKEN_CONFIG, **config}))
+
+    def _check(
+        self,
+        accesses: list[tuple[str, bool, frozenset[str], bool]],
+        covered: str,
+        others: frozenset[str],
+        *,
+        writes: bool = False,
+    ) -> None:
+        """Every read (``writes``: write) of ``covered`` depends on a token;
+        no access of only the ``others`` (no root writes them) does."""
+        gated = [a for a in accesses if covered in a[2] and a[1] == writes]
+        self.assertTrue(gated)
+        for name, _, reached, token in gated:
+            self.assertTrue(token, (name, reached))
+        free = [a for a in accesses if a[2] and a[2] <= others]
+        self.assertTrue(free)
+        for name, _, reached, token in free:
+            self.assertFalse(token, (name, reached))
+
+    def test_only_covered_accesses_wait_for_the_spin(self) -> None:
+        x = torch.randn(16, 1024, dtype=torch.bfloat16)
+        w = torch.randn(4096, 1024, dtype=torch.bfloat16)
+        code = self._code(chunked_partials, (x, w))
+        self.assertIn("if tl.program_id(0) >= 0:", code)
+        self.assertIn("act + tile_dependency_readiness_wait_sync * 16", code)
+        accesses = self._accesses(code, (x, w))
+        # The task loop is pipelined: both operands stream as async copies.
+        copies = [a for a in accesses if a[0] == "ttg.async_copy_global_to_local"]
+        self.assertEqual({next(iter(a[2])) for a in copies}, {"act", "w"})
+        self._check(accesses, "act", frozenset({"w", "x"}))
+        # The negative control: without the threading the activation copies
+        # lose the token (the unsound shape, which the oracle must catch).
+        stripped = re.sub(r" \+ tile_dependency_\w+_sync\w* \* 16", "", code)
+        self.assertFalse(
+            any(a[3] for a in self._accesses(stripped, (x, w)) if a[2] == {"act"})
+        )
+
+    def test_hazard_shapes(self) -> None:
+        cases = (
+            # A whole-vector chunk (no row axis to carry a pid).
+            (
+                chunked_gemv,
+                (torch.randn(1024).bfloat16(), torch.randn(4096, 1024).bfloat16()),
+                "act",
+                frozenset({"w", "x"}),
+                False,
+            ),
+            # A covered index table feeding a dependent gather.
+            (
+                gathered_rows,
+                (
+                    torch.randint(0, 100, (4096,), dtype=torch.int32),
+                    torch.randn(512, 256).bfloat16(),
+                ),
+                "rows",
+                frozenset({"idx"}),
+                False,
+            ),
+            # A write after the first root's read.
+            (
+                overwrite_after_read,
+                (torch.randn(64, 4096).bfloat16(), torch.randn(64, 4096).bfloat16()),
+                "x",
+                frozenset({"y"}),
+                True,
+            ),
+        )
+        for kernel, args, covered, others, writes in cases:
+            with self.subTest(kernel=kernel.name):
+                code = self._code(kernel, args)
+                self.assertIn("if tl.program_id(0) >= 0:", code)
+                accesses = self._accesses(code, args)
+                self._check(accesses, covered, others, writes=writes)
+                if kernel is gathered_rows:
+                    # The gather reads the weights through the covered table.
+                    (gather,) = [a for a in accesses if a[2] == {"rows", "w"}]
+                    self.assertTrue(gather[3])
+
+    def test_descriptor_waits_thread_coordinates(self) -> None:
+        # A covered tensor a tensor descriptor reaches takes the token at its
+        # loads' first coordinate; a backend whose compiler does not pipeline
+        # Helion's ranges keeps the plain spin, a direct child of its loop.
+        x = torch.randn(16, 1024, dtype=torch.bfloat16)
+        w = torch.randn(4096, 1024, dtype=torch.bfloat16)
+        code = self._code(chunked_partials, (x, w), indexing="tensor_descriptor")
+        self.assertIn("tl.make_tensor_descriptor(act", code)
+        self.assertIn("+ tile_dependency_readiness_wait_sync.to(tl.int32)", code)
+        self._check(self._accesses(code, (x, w)), "act", frozenset({"w", "x"}))
+        if not gluon_api_available():
+            self.skipTest("the gluon API is unavailable")
+        gemv = helion.kernel(
+            chunked_gemv.fn, static_shapes=True, autotune_effort="none", backend="gluon"
+        )
+        with gluon_cpu_codegen():
+            code = gemv._bind_isolated(
+                (torch.randn(1024, dtype=torch.bfloat16), w)
+            ).to_triton_code(helion.Config(**_TOKEN_CONFIG))
+        self.assertIn("while tile_dependency_readiness_wait != ", code)
+        self.assertNotIn("if tl.program_id(0) >= 0:", code)
+
+
 class TestCrossLoopCodegenHelpers(TestCase):
     @pytest.mark.cpu_only
     @skipIfNotTriton("Triton's software pipeliner")
@@ -1810,6 +2024,83 @@ class TestCrossLoopCodegenHelpers(TestCase):
         self.assertEqual(stages(loop("h(t)\n"), helper(guarded_spin)), ["1"])
         self.assertEqual(stages(loop("h(t)\n"), helper(spin)), [None])
         self.assertEqual(stages(loop("h(t)\n"), helper(spin, True)), ["1"])
+
+    @pytest.mark.cpu_only
+    @skipIfNotTriton("Triton's software pipeliner")
+    def test_token_wait_pins_no_loop(self) -> None:
+        # A token wait's ``if`` pins nothing, nor does its token's constant
+        # init; a plain guarded spin still does.
+        poll = "tl.inline_asm_elementwise(asm='ld.acquire.gpu.global.u32 $0, [$1];', constraints='=r,l', args=[c], dtype=tl.uint32, is_pure=False, pack=1)"
+        sync = "tl.inline_asm_elementwise(asm='bar.warp.sync 0xffffffff; mov.u32 $0, $1;', constraints='=r,r', args=[tl.full([], 0, tl.int32)], dtype=tl.int32, is_pure=False, pack=1)"
+        token_if = (
+            "s = tl.full([], 0, tl.int32)\n"
+            "if tl.program_id(0) >= 0:\n"
+            f"    w = {poll}\n"
+            f"    while w != e:\n        w = {poll}\n"
+            f"    s = {sync}\n"
+            "    st = tl.atomic_max(stamp, 1)\n"
+        )
+
+        def pinned(source: str, tokens: frozenset[str]) -> bool:
+            loop = "for t in tl.range(a, b):\n" + textwrap.indent(
+                source + "x = tl.load(p + s * 16 + t)\n", "    "
+            )
+            body = ast.parse(loop).body
+            pin_spin_loops(body, {}, frozenset({"w", "s"}), 2, tokens)
+            return "num_stages=1" in ast.unparse(body[0])
+
+        self.assertFalse(pinned(token_if, frozenset({"s"})))
+        self.assertTrue(pinned(token_if, frozenset()))
+
+    @pytest.mark.cpu_only
+    def test_token_waits_thread_covered_arguments(self) -> None:
+        """A run of candidate spins becomes a token ``if`` whose token the
+        covered arguments after it add; not when a later load goes through a
+        pointer from a table, or a spin in the run is no candidate."""
+        poll = "tl.inline_asm_elementwise(asm='ld.acquire.gpu.global.u32 $0, [$1];', constraints='=r,l', args=[c], dtype=tl.uint32, is_pure=False, pack=1)"
+        sync = "s = tl.inline_asm_elementwise(asm='bar.warp.sync 0xffffffff; mov.u32 $0, $1;', constraints='=r,r', args=[V], dtype=tl.uint32, is_pure=False, pack=1)"
+        run = f"v = {poll}\nwhile v != e:\n    v = {poll}\n{sync.replace('V', 'tl.arange(0, 32)')}\n"
+        tail = "x = tl.load(act + o)\ntl.store(act + o, x + y)\n"
+        device_function = object.__new__(DeviceFunction)
+        device_function._tensor_descriptor_args = {}
+        scalar = ast.parse(sync.replace("V", "tl.full([], 0, tl.int32)")).body[0]
+        device_function.sync_roles = {
+            "v": SyncRole("wait", covers=frozenset({1})),
+            "s": SyncRole("wait", covers=frozenset({1}), scalar=scalar),
+        }
+
+        def tokened(source: str, names: frozenset[str] = frozenset({"v", "s"})) -> str:
+            return ast.unparse(
+                cross_loop_codegen._token_waits(
+                    device_function,
+                    ast.parse(source).body,
+                    names,
+                    {"act": 1, "w": 2, "table": 3},
+                    {},
+                    {},
+                )
+            )
+
+        source = f"y = tl.load(w + o)\n{run}{tail}"
+        code = tokened(source)
+        self.assertEqual(
+            code.split("\n")[:3],
+            [
+                "y = tl.load(w + o)",
+                "s = tl.full([], 0, tl.uint32)",
+                "if tl.program_id(0) >= 0:",
+            ],
+        )
+        self.assertIn("x = tl.load(act + s * 16 + o)", code)
+        self.assertIn("tl.store(act + s * 16 + o, x + y)", code)
+        self.assertTrue(device_function.sync_roles["s"].zero)
+        # A wait-only guard's test guards the token's spin.
+        guarded = tokened("if m:\n" + textwrap.indent(run, "    ") + tail)
+        self.assertIn("s = tl.full([], 0, tl.uint32)\nif m:\n", guarded)
+        table = source + "p = tl.load(table + o)\nz = tl.load(p)\n"
+        self.assertEqual(tokened(table), ast.unparse(ast.parse(table)))
+        partial = tokened(source, frozenset({"s"}))
+        self.assertEqual(partial, ast.unparse(ast.parse(source)))
 
     @pytest.mark.cpu_only
     @skipIfNotTriton("Triton's software pipeliner")
@@ -4522,6 +4813,39 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    @skipIfNotTriton("token waits are Triton's")
+    def test_token_waits_order_covered_accesses_over_launches(self) -> None:
+        # A pipelined task loop's per-task waits as token waits: back to back
+        # (each launch's counters carry the epoch), the covered reads see the
+        # first root's writes and the overwrite follows its read.
+        x = torch.randn(16, 1024, device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn(4096, 1024, device=DEVICE, dtype=torch.bfloat16)
+        expected = torch.einsum(
+            "bck,nck->cbn",
+            (x.float() * 2).view(16, 8, 128),
+            w.float().view(4096, 8, 128),
+        )
+        code, out = code_and_output(chunked_partials, (x, w), **_TOKEN_CONFIG)
+        self.assertIn("if tl.program_id(0) >= 0:", code)
+        for _ in range(3):
+            torch.testing.assert_close(out, expected, rtol=1e-2, atol=5e-2)
+            out = output_only(chunked_partials, (x, w), **_TOKEN_CONFIG)
+        y = torch.randn(64, 4096, device=DEVICE, dtype=torch.bfloat16)
+        for launch in range(3):
+            source = torch.randn(64, 4096, device=DEVICE, dtype=torch.bfloat16)
+            buffer = source.clone()
+            if launch == 0:
+                code, out = code_and_output(
+                    overwrite_after_read, (buffer, y), **_TOKEN_CONFIG
+                )
+                self.assertIn("if tl.program_id(0) >= 0:", code)
+            else:
+                out = output_only(overwrite_after_read, (buffer, y), **_TOKEN_CONFIG)
+            torch.testing.assert_close(out, source * 2)
+            torch.testing.assert_close(buffer, y + 1)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
     @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
     def test_keys_ending_before_the_next_task_are_not_held(self) -> None:
         # Column tile c's 64 row tasks are consecutive, so each key ends before
@@ -4651,14 +4975,15 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
             splits = torch.arange(4, device=DEVICE, dtype=x.dtype)[:, None, None]
             torch.testing.assert_close(out, expected[None] * 2 + splits)
         # The wait is one asm spin, not a while loop, and its zero token feeds
-        # the task PID so the producer partition's loads wait too.
+        # the covered reads only, so the other loads need not wait for it.
         task = ast.unparse(
             _generated_function(code, "tile_dependency_root_1_scheduled_task")
         )
         root = ast.unparse(_generated_function(code, "tile_dependency_root_1"))
         self.assertIn("READY_WAIT", task)
         self.assertNotIn("while ", task)
-        self.assertIn("+ tile_dependency_readiness_token", root)
+        self.assertIn("tmp + tile_dependency_readiness_token * 16", root)
+        self.assertNotIn("virtual_pid + tile_dependency_readiness_token", root)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -6008,6 +6333,22 @@ _ORACLE_RANK = {
 }
 _ORACLE_ARGS = {
     "barrier_after_weight_load": lambda: (torch.randn(256), torch.randn(64, 256)),
+    "chunked_gemv": lambda: (
+        torch.randn(256).bfloat16(),
+        torch.randn(64, 256).bfloat16(),
+    ),
+    "chunked_partials": lambda: (
+        torch.randn(16, 256).bfloat16(),
+        torch.randn(64, 256).bfloat16(),
+    ),
+    "gathered_rows": lambda: (
+        torch.randint(0, 100, (64,), dtype=torch.int32),
+        torch.randn(32, 128).bfloat16(),
+    ),
+    "overwrite_after_read": lambda: (
+        torch.randn(32, 256).bfloat16(),
+        torch.randn(32, 256).bfloat16(),
+    ),
     "_two_roots_reading": lambda: (torch.randn(64, 128), torch.randn(64, 128)),
     "coalesced_multi_producer_join": lambda: (torch.randn(8, 4), torch.randn(8)),
     "computed_bound_chain": lambda: (torch.randn(16, 256), _live(16, 5)),
@@ -6097,6 +6438,8 @@ _ORACLE_ARGS = {
 _ORACLE_SHAPES = {1: (200,), 2: (48, 80), 3: (8, 6, 80)}
 # Kernels that allocate or unroll by input sizes bind only at static shapes.
 _ORACLE_STATIC_ONLY = {
+    "chunked_gemv",
+    "chunked_partials",
     "conditional_split_merge_chain",
     "guarded_dot_chain",
     "guarded_scan_gather",
@@ -6144,6 +6487,7 @@ _ORACLE_INEXACT = {
     "mixed_radix_continuation/static/40x72": (0, 2, 0),
     "mixed_radix_continuation/static/48x80": (1, 1, 0),
     "offset_affine_chain/static/200": (0, 0, 1),
+    "overwrite_after_read/dynamic": (0, 0, 1),
     "regrouped_view_of_whole_rows/dynamic": (0, 0, 2),
     "runtime_bound_store_chain/dynamic": (0, 0, 1),
     "runtime_bound_store_chain/static": (0, 0, 1),
@@ -6276,7 +6620,11 @@ def test_a_killing_guarded_task_waits_before_its_guard(
         )
         before += body[: body.index(node)]
         node = parent
-    waits = ("tile_dependency_readiness_wait", "tile_dependency_root_barrier_wait")
+    # The spins (a token wait's token names the reads it orders).
+    waits = (
+        "while tile_dependency_readiness_wait",
+        "while tile_dependency_root_barrier_wait",
+    )
     inside = ast.unparse(guard)
     assert any(w in inside for w in waits) == waits_after_guard, code
     assert any(w in ast.unparse(s) for s in before for w in waits) != (
