@@ -24,8 +24,8 @@ calls, journal nothing):
 ``TestWorklistScaffolding`` binds host worklists whose scalar scaffolding
 feeds a statement beside the product (a branch, a second store, a loop the
 record bounds, a ``while``, a device print, an atomic update): the bind
-plans no worklist for them, and seven device cases (the module's only
-``cuda`` tests) run their default over a table a worklist takes.
+plans no worklist for them, and its device cases run their default over
+a table a worklist takes.
 ``TestWorklistTableWrites`` pins what a table written past its version
 counter binds to.
 """
@@ -35,8 +35,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import operator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import cast
 from unittest.mock import patch
 
 import numpy as np
@@ -259,21 +261,27 @@ def _worklist(
 def _worklist_storing_a_record(
     a: torch.Tensor,
     weights: torch.Tensor,
-    worklist: torch.Tensor,
-    through_a_view: hl.constexpr,
+    records: torch.Tensor,
+    target: hl.constexpr,
 ) -> torch.Tensor:
-    """The host worklist, clearing the rows to load of each record after its
-    product: in the table itself, or through a view of the table that the
-    host made."""
+    """Clear a record's count or a separate element of the same allocation."""
     bm = hl.register_block_size(256)
     bn = hl.register_block_size(128)
     bk = hl.register_block_size(64)
     out = torch.empty((a.size(0), weights.size(1)), dtype=a.dtype, device=a.device)
-    counts = worklist[:, 2]
+    if target == "disjoint":
+        counts = records[-1, :]
+        worklist = records[:-1, :]
+    else:
+        worklist = records
+        counts = worklist[:, 2]
     for work, m, n in hl.tile(
         [worklist.size(0), 256, weights.size(1)], block_size=[1, bm, bn]
     ):
         w = work.begin
+        if target == "renamed view":
+            dst = counts
+            dst[w] = 0
         g = worklist[w, 0]
         start = worklist[w, 1]
         load_rows = worklist[w, 2]
@@ -290,10 +298,10 @@ def _worklist_storing_a_record(
             accum.to(out.dtype),
             extra_mask=(local < store_rows)[:, None],
         )
-        if through_a_view:
-            counts[w] = 0
-        else:
+        if target == "table":
             worklist[w, 2] = 0
+        elif target != "renamed view":
+            counts[w] = 0
     return out
 
 
@@ -934,6 +942,7 @@ def _worklist_with_a_store_at_a_tile(
       made zeros"``: zeros made at the row tile's shape, summed into one
       element, and device prints of ``hl.arange(m.block_size)`` and of the
       zeros;
+    - ``"impure asm on a load"``: an effectful call that takes a tile of ones;
     - ``"an atomic"``: an atomic update of one element by a constant.
     """
     bm = hl.register_block_size(256)
@@ -941,7 +950,10 @@ def _worklist_with_a_store_at_a_tile(
     bk = hl.register_block_size(64)
     out = torch.empty((a.size(0), weights.size(1)), dtype=a.dtype, device=a.device)
     seen = torch.zeros((256,), dtype=torch.float32, device=a.device)
-    bias = torch.zeros((256,), dtype=torch.float32, device=a.device)
+    if form == "impure asm on a load":
+        bias = torch.ones((256,), dtype=torch.float32, device=a.device)
+    else:
+        bias = torch.zeros((256,), dtype=torch.float32, device=a.device)
     for work, m, n in hl.tile(
         [worklist.size(0), 256, weights.size(1)], block_size=[1, bm, bn]
     ):
@@ -1034,6 +1046,20 @@ def _worklist_with_a_store_at_a_tile(
             seen[work] = bias[work]
         elif form == "a print of a load":
             hl.device_print("bias", bias[m])
+        elif form in ("impure asm on a load", "impure asm on a made value"):
+            operand = (
+                bias[m]
+                if form == "impure asm on a load"
+                else hl.arange(m.block_size).to(torch.float32)
+            )
+            hl.inline_asm_elementwise(
+                "mov.b32 $0, $1;",
+                "=f,f",
+                [operand],
+                torch.float32,
+                is_pure=False,
+                pack=1,
+            )
         elif form == "a print of a load through the index":
             hl.device_print("bias", bias[m.index // 2])
         elif form == "a print of a load at the work tile":
@@ -1048,6 +1074,11 @@ def _worklist_with_a_store_at_a_tile(
         elif form == "a print of a second read":
             again = worklist[w, 3]
             hl.device_print("again", again)
+        elif form == "impure asm on metadata":
+            width = hl.full([], bias[m].size(0), torch.float32)
+            hl.inline_asm_elementwise(
+                "mov.b32 $0, $1;", "=f,f", [width], torch.float32, is_pure=False, pack=1
+            )
         elif form == "a made value reduced":
             seen[w] = hl.zeros([m]).sum()
         elif form == "a print of a made index":
@@ -1745,12 +1776,10 @@ class TestRoleLocalRenders(RenderPins):
         # declines a kernel that writes the tensor of its records: no worklist
         # is seeded, the default renders without tcgen05, and a config that
         # names a worklist is refused as for any kernel without one.
-        for through_a_view in (False, True):
+        for target in ("table", "view", "renamed view"):
             with (
-                self.subTest(through_a_view=through_a_view),
-                _bound_host_worklist(
-                    _worklist_storing_a_record, through_a_view
-                ) as bound,
+                self.subTest(target=target),
+                _bound_host_worklist(_worklist_storing_a_record, target) as bound,
             ):
                 spec = bound.config_spec
                 default = spec.default_config()
@@ -1763,6 +1792,95 @@ class TestRoleLocalRenders(RenderPins):
                     "requires the generated N,M-oriented worklist tcgen05 schedule",
                 ):
                     bound.to_code(_config(**_NAMED_WORKLIST), output_origin_lines=False)
+
+    def test_an_effect_can_read_a_tiles_metadata_beside_a_named_worklist(self) -> None:
+        with _bound_host_worklist(
+            _worklist_with_a_store_at_a_tile, "impure asm on metadata"
+        ) as bound:
+            code = bound.to_code(_config(**_NAMED_WORKLIST), output_origin_lines=False)
+            self.assertIn("_cute_inline_asm_elementwise((", code)
+        # The concrete bind may fold the dimension to the block-size symbol
+        # directly. Pin the edge from a live tile to its metadata as well.
+        graph = torch.fx.Graph()
+        tile = graph.placeholder("tile")
+        matmul = graph.placeholder("matmul")
+        shape = graph.call_function(torch.ops.aten.sym_size.int, (tile, 0))
+        stride = graph.call_function(torch.ops.aten.sym_stride.int, (tile, 0))
+        uniform = graph.call_function(operator.add, (shape, stride))
+        value = graph.call_function(hl.full, ([], uniform, torch.float32))
+        effect = graph.call_function(hl.device_print, ("metadata", value))
+        graph.output(None)
+        cg = cast(
+            "GenerateAST",
+            SimpleNamespace(codegen_graphs=[RootGraphInfo(graph_id=0, graph=graph)]),
+        )
+        self.assertIn(effect, cute_mma._grouped_scaffold_escapes(cg, tile, matmul))
+        self.assertEqual(
+            list(
+                cute_mma._grouped_scaffold_escapes(
+                    cg, tile, matmul, element_values_only=True
+                )
+            ),
+            [],
+        )
+
+    def test_an_ssa_copy_of_a_record_view_still_writes_the_records(self) -> None:
+        records = torch.empty((4, 4), dtype=torch.int32)
+        counts = records[:, 2]
+        graph = torch.fx.Graph()
+        host = graph.call_function(_tracing_ops._host_tensor, ("counts",))
+        host.meta["val"] = counts
+        alias = graph.call_function(_tracing_ops._new_var, (host,))
+        alias.meta["val"] = torch.empty_like(counts)
+        graph.call_function(hl.store, (alias, [0], 0, None))
+        cg = SimpleNamespace(codegen_graphs=[SimpleNamespace(graph=graph)])
+        self.assertTrue(cute_mma._kernel_writes_tensor(cg, records))
+
+    @skipUnlessTcgen05RuntimeNPtx
+    def test_a_side_write_disjoint_from_the_records_still_uses_the_generic_lowering(
+        self,
+    ) -> None:
+        records = torch.tensor(
+            [[g, 64 * g, 64, 64] for g in range(4)] + [[7, 7, 7, 7]],
+            dtype=torch.int32,
+        )
+        with _bound_over(_worklist_storing_a_record, records, "disjoint") as bound:
+            default = bound.config_spec.default_config()
+            self.assertNotIn(
+                "tcgen05", bound.to_code(default, output_origin_lines=False)
+            )
+            named = _config(
+                **_NAMED_WORKLIST, tcgen05_grouped_worklist_source_m_tile=32
+            )
+            with self.assertRaisesRegex(
+                exc.BackendUnsupported,
+                "requires the generated N,M-oriented worklist tcgen05 schedule",
+            ):
+                bound.to_code(named, output_origin_lines=False)
+
+    @pytest.mark.cuda
+    @pytest.mark.timeout(120, method="thread")
+    def test_a_renamed_record_write_changes_the_contraction_on_device(self) -> None:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+            (10, 0),
+            (10, 3),
+        ):
+            self.skipTest("requires Blackwell datacenter tensor cores")
+        a = torch.ones((256, 64), device=DEVICE, dtype=torch.bfloat16)
+        weights = torch.ones((1, 128, 64), device=DEVICE, dtype=a.dtype)
+        records = torch.tensor([[0, 0, 256, 256]], device=DEVICE, dtype=torch.int32)
+        kernel = helion.kernel(
+            _worklist_storing_a_record,
+            backend="cute",
+            static_shapes=True,
+            index_dtype=torch.int32,
+            autotune_effort="none",
+        )
+        # Every tile clears the same count before reading it. Stale records
+        # would store 64 in every element instead of zero.
+        result = kernel(a, weights, records, "renamed view")
+        self.assertEqual(records.tolist(), [[0, 0, 0, 256]])
+        self.assertEqual(torch.count_nonzero(result).item(), 0)
 
     def test_the_decline_and_the_refusal_read_one_nesting(self) -> None:
         # The grouped proof declines a host worklist whose K loop a loop of
@@ -2368,6 +2486,22 @@ class TestWorklistScaffolding(TestCase):
                     bound.to_code(_config(**_NAMED_WORKLIST), output_origin_lines=False)
 
     @skipUnlessTcgen05RuntimeNPtx
+    def test_impure_asm_beside_the_product_reads_the_actual_tile(self) -> None:
+        for form in ("impure asm on a load", "impure asm on a made value"):
+            with _bound_host_worklist(_worklist_with_a_store_at_a_tile, form) as bound:
+                spec = bound.config_spec
+                default = spec.default_config()
+                for config in (default, *spec.compiler_seed_configs):
+                    self.assertIsNone(config.config.get("tcgen05_grouped_mode"))
+                source = bound.to_code(default, output_origin_lines=False)
+                self.assertIn("mov.b32", source)
+                self.assertNotIn("tcgen05", source)
+                with self.assertRaisesRegex(
+                    exc.BackendUnsupported, "inline_asm_elementwise"
+                ):
+                    bound.to_code(_config(**_NAMED_WORKLIST), output_origin_lines=False)
+
+    @skipUnlessTcgen05RuntimeNPtx
     def test_an_atomic_beside_the_product_plans_no_worklist(self) -> None:
         # An atomic update of one element by a constant reads no field and
         # stands at no tile. Beside the warp roles of a persistent tcgen05
@@ -2866,9 +3000,18 @@ class TestWorklistScaffolding(TestCase):
             matmul: torch.fx.Node,
             config: helion.Config | None = None,
             program_stores: Collection[torch.fx.Node] = (),
+            *,
+            element_values_only: bool = False,
         ) -> Iterator[torch.fx.Node]:
             asked.append((node.name, config is not None))
-            return escapes(cg, node, matmul, config, program_stores)
+            return escapes(
+                cg,
+                node,
+                matmul,
+                config,
+                program_stores,
+                element_values_only=element_values_only,
+            )
 
         with (
             patch.object(cute_mma, "_grouped_scaffold_escapes", recording),
@@ -2883,13 +3026,13 @@ class TestWorklistScaffolding(TestCase):
         # The record's fields, the row index, and the masks of the load and
         # of the store (each `lt` of its own graph), asked with no config.
         # Under its config the worklist's schedule asks about the values of
-        # every row or column too, once each, for a device print among what
-        # they reach.
+        # every row or column too, once each, for a side effect among the
+        # statements they reach.
         scaffolding = ["g", "load_rows", "lt", "lt", "row_index", "start", "store_rows"]
         self.assertEqual(
             sorted(name for name, under in asked if not under), scaffolding
         )
-        for_a_print = [name for name, under in asked if under]
+        for_an_effect = [name for name, under in asked if under]
         # Every pass of the analysis asks about all of the scaffolding, and
         # then, once under each K block in the reach of the kernel's K block
         # size (here 64 alone), about
@@ -2911,9 +3054,9 @@ class TestWorklistScaffolding(TestCase):
                 under_a_k_block[name] = under_a_k_block.get(name, 0) + 1
         self.assertLessEqual({"local", "row_index", "x", "accum"}, set(under_a_k_block))
         # The schedule asked about the same values, each once.
-        self.assertEqual(set(for_a_print), set(under_a_k_block))
+        self.assertEqual(set(for_an_effect), set(under_a_k_block))
         for name, count in under_a_k_block.items():
-            self.assertEqual(count, passes * for_a_print.count(name), name)
+            self.assertEqual(count, passes * for_an_effect.count(name), name)
 
     def _on_device(
         self, function: object

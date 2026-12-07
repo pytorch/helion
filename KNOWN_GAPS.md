@@ -793,7 +793,8 @@ these labelled lines.
   A statement that the collective path keeps runs once a thread of every
   CTA, not once a tile. And a worklist config given explicitly to a bind
   with a refused statement raises `BackendUnsupported` where it is
-  compiled.
+  compiled. This includes effectful inline assembly consuming a side load
+  or a manufactured per-element index.
 
   ```python
   for g, tm, tn in hl.tile([groups, rows, n], block_size=[1, bm, bn]):
@@ -870,6 +871,8 @@ these labelled lines.
   `test/test_cute_grouped_admissions.py::test_disqualified_bind_gets_neither_the_offer_nor_the_kernel`
   what such a bind is offered and what an explicit config meets beside a
   copy, a print and the store of a constant.
+  `test/test_cute_role_local_renders.py::TestWorklistScaffolding::test_impure_asm_beside_the_product_reads_the_actual_tile`
+  checks a side load and a manufactured index passed to inline assembly.
   `test/test_cute_grouped_worklist_tma_binds.py::test_a_kept_print_is_printed_once_a_thread_by_either_lowering`
   holds where the print of a text stands under the promoted worklist and
   under the generic config.
@@ -3629,7 +3632,21 @@ these labelled lines.
     loads those rows as zeros and multiplies them by the weights: PyTorch
     computes NaN there for a weight that is not finite. A cast makes more
     kernels reach both, so it has to cure both, in code that the worklists
-    that compile today run. A worklist over offsets or split sizes reaches
+    that compile today run. The same two defects prevent relaxing the
+    whole-storage write check just for a disjoint scratch row. For four
+    records followed by four scratch integers in one allocation,
+    `scratch[w] = 0` cannot change any record. A bounded trial with a
+    seven-stage N,M worklist computed all 256 rows when each group
+    loaded and stored 64. On GB300, after setting the first load count
+    to 48 and one weight to infinity, it stored zeros into 16 elements
+    whose eager products were NaNs. With a row stride of 2**30 elements,
+    the rendered load of field 2 for record 2 computes its 2**31
+    offset as the record index times `cutlass.Int32(worklist.layout.stride[0])`.
+    The generic default and the named worklist refusal for this allocation
+    are covered by `test_a_side_write_disjoint_from_the_records_still_uses_the_generic_lowering`
+    in `test/test_cute_role_local_renders.py`.
+
+    A worklist over offsets or split sizes reaches
     neither: its statements give a group one extent for its loads and its
     stores (the `device_split_sizes` branch of
     `_grouped_worklist_nm_valid_store_m_stmts`), so it stores no row that

@@ -1570,13 +1570,19 @@ def _kernel_writes_tensor(cg: GenerateAST, tensor: torch.Tensor) -> bool:
     that the host made (``counts = worklist[:, 2]``)."""
     from ...language import memory_ops
     from ...language.atomic_ops import ATOMIC_OPS
+    from .view_ops import _host_tensor_node
+
+    def underlying_tensor(target: Node) -> object:
+        # The fake produced by a tile-local SSA copy owns new storage.
+        host = _host_tensor_node(target)
+        return (target if host is None else host).meta.get("val")
 
     storage = tensor.untyped_storage()._cdata
     return any(
         node.op == "call_function"
         and (node.target is memory_ops.store or node.target in ATOMIC_OPS)
         and isinstance(target := node.args[0], Node)
-        and isinstance(value := target.meta.get("val"), torch.Tensor)
+        and isinstance(value := underlying_tensor(target), torch.Tensor)
         and value.untyped_storage()._cdata == storage
         for graph in cg.codegen_graphs
         for node in graph.graph.nodes
@@ -4461,6 +4467,8 @@ def _grouped_scaffold_escapes(
     matmul_node: Node,
     config: Config | None = None,
     program_stores: Collection[Node] = (),
+    *,
+    element_values_only: bool = False,
 ) -> Iterator[Node]:
     """The statements that ``node`` reaches and the grouped matmul does not
     take over, each as the walk comes to it.
@@ -4483,17 +4491,19 @@ def _grouped_scaffold_escapes(
     (:func:`_branch_side`), and the value is followed into that side alone.
     Without one a branch that takes the value is an escape, whatever decides
     it.  A worklist's schedule asks the same values, under its config, for
-    the device prints among those statements
-    (``_per_element_device_prints``).
+    the effectful calls among those statements
+    (``_per_element_call_effects``).
 
     ``program_stores`` are the stores of the worklist's program, which its
-    epilogue renders from those tables.
+    epilogue renders from those tables. When tracking tile elements for a
+    side call, a query of shape or stride only reads metadata.
     """
     from ...language import _tracing_ops
     from ...language.memory_ops import prefetch
     from ...language.memory_ops import store
     from ..device_ir import control_flow_child_graph_ids
     from ..fx_side_effects import is_impure_node
+    from ..node_masking import METADATA_TARGETS
     from .cute_fx_walk import build_inner_outputs_index_from_graphs
     from .cute_fx_walk import reach_matmul_anchors
 
@@ -4504,7 +4514,11 @@ def _grouped_scaffold_escapes(
     while stack:
         current = stack.pop()
         for user in current.users:
-            if user is matmul_node:
+            if (
+                user is matmul_node
+                or element_values_only
+                and user.target in METADATA_TARGETS
+            ):
                 continue
             # A loop is read for every value that reaches it, not once: its
             # bounds and the operands it hands to its graphs are read for
@@ -8337,9 +8351,9 @@ def _per_element_statement_beside_the_product(
     that is not computed from the product and following it into the side of a
     branch that stands under ``config``: the product's own rows, masks and
     operands are such values, and they feed the product and its store alone.
-    A store, a device print or a loop's bound that takes one is a statement of
-    every row or column; code generation refuses it, a device print by the
-    worklist's schedule (:func:`_per_element_device_prints`).
+    A store, an effectful call or a loop's bound that takes one requires an
+    element for every row or column. The worklist's schedule refuses such
+    calls (:func:`_per_element_call_effects`).
     And does a load that is no scalar, other than those the schedule reads
     itself (``owned_loads``), reach beyond the product's epilogue?  That is
     code generation's question of such a load, asked by its own function
@@ -8393,24 +8407,22 @@ def _computed_from_the_product(
     return computed_from_the_product
 
 
-def _per_element_device_prints(
+def _per_element_call_effects(
     cg: GenerateAST,
     device_ir: DeviceIR,
     matmul_node: Node,
     block_ids: tuple[int, ...],
     config: Config,
 ) -> tuple[Node, ...]:
-    """The device prints beside the product that print, under ``config``, a
-    value with an element for every row or column of a root tile of
-    ``block_ids``, a load that is no scalar, or what is computed from one:
-    the prints among the statements at which the second question of
-    :func:`_per_element_statement_beside_the_product` finds such a value
-    leaving the product.
+    """Effectful calls that consume per-element values beside the product.
 
-    The collective body runs once per thread. The load lowering rejects
-    a placeholder that reaches a print. The worklist also checks
-    constructed per-element values and names the offending print here."""
-    from ...language.device_print import device_print
+    The bind and code generator follow the same live values. Stores and
+    control flow have their own checks. Other effects, even calls whose
+    result is unused, must see their input for each element.
+    """
+    from ...language.memory_ops import store
+    from ..device_ir import control_flow_child_graph_ids
+    from ..fx_side_effects import is_impure_node
 
     values, _stores, loads = _root_tile_statements(cg, device_ir, block_ids, config)
     computed_from_the_product = _computed_from_the_product(cg, matmul_node)
@@ -8419,8 +8431,13 @@ def _per_element_device_prints(
             escape
             for value in (*values, *loads)
             if not computed_from_the_product(value)
-            for escape in _grouped_scaffold_escapes(cg, value, matmul_node, config)
-            if escape.target is device_print
+            for escape in _grouped_scaffold_escapes(
+                cg, value, matmul_node, config, element_values_only=True
+            )
+            if escape.op == "call_function"
+            and escape.target is not store
+            and not control_flow_child_graph_ids(escape)
+            and is_impure_node(escape, impure_random=False)
         )
     )
 
@@ -19579,21 +19596,25 @@ def plan_tcgen05_pipeline(
                 f"the worklist scaffolding ({', '.join(sorted(escaped))}) the "
                 "schedule replaces feeds statements beside the matmul"
             )
-        # The schedule's body runs once a thread, with no loop over a tile's
-        # rows or columns: a device print of a value that has one element
-        # for each, or of a load that is no scalar, would print a constant
-        # once (``_per_element_device_prints``).
-        if printed := _per_element_device_prints(
+        # A per-element effect here would run once per thread with the
+        # schedule's placeholder in place of its input.
+        if effects := _per_element_call_effects(
             cg,
             HostFunction.current().device_ir,
             fx_node,
             (m_block_id, n_block_id),
             df.config,
         ):
-            prefixes = sorted({repr(node.args[0]) for node in printed})
+            from ...language.device_print import device_print
+
+            if all(node.target is device_print for node in effects):
+                prefixes = sorted({repr(node.args[0]) for node in effects})
+                what = f"device prints beside the matmul ({', '.join(prefixes)}) print"
+            else:
+                names = ", ".join(node.name for node in effects)
+                what = f"side effects beside the matmul ({names}) consume"
             return _unsupported_schedule(
-                f"device prints beside the matmul ({', '.join(prefixes)}) print "
-                "a load that is no scalar or a value with an element for every "
+                f"{what} a load that is no scalar or a value with an element for every "
                 "row or column of the tile, and the schedule runs the rest of "
                 "the tile body once per thread"
             )
