@@ -56,7 +56,6 @@ from ..state import cute_codegen_state
 from ..strategies import tcgen05_explicit_d_store_tile_expr
 from ..strategies import tcgen05_is_two_cta_m128
 from ..strategies import tcgen05_resolve_epilogue_tile
-from ..tcgen05_constants import SM100_SMEM_PER_BLOCK_OPTIN_BYTES
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_SUBTILE_LOOP
@@ -83,11 +82,10 @@ from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_SPLIT_ACC_T2R_STORE_TAIL
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_SPLIT_FIRST_T2R
 from ..tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
-from ..tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
-from ..tcgen05_constants import tcgen05_fixed_smem_overhead_bytes
 from ..tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ..tcgen05_constants import tcgen05_grouped_worklist_store_shape
+from ..tcgen05_constants import tcgen05_staged_store_fits
 from ..tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNames
 from ..tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
 from ..tcgen05_epilogue_rounds import render_last_tile_staging
@@ -648,39 +646,59 @@ def _check_tcgen05_tma_store_destination(
         )
 
 
-# The staged SIMT store's SMEM tile at most (a 128x128 bf16 tile with its
-# padding is 34 KiB).
-_STAGED_SIMT_STORE_MAX_BYTES = 64 * 1024
-# Slack for the allocations' alignment padding.
-_STAGED_SIMT_STORE_ALIGN_SLACK_BYTES = 1024
-
-
-def _staged_simt_store_fits(plan: CuteTcgen05MatmulPlan, staged_bytes: int) -> bool:
+def _staged_simt_store_fits(
+    plan: CuteTcgen05MatmulPlan, staged_bytes: int, *, dtype_bytes: int
+) -> bool:
     """Whether the staged store's SMEM tile fits beside the plan's AB ring and
-    fixed reservations (the SIMT store allocates no C ring), pricing the
-    operands at four bytes (tf32) whatever their dtype: the plan does not
-    record it, and the narrow flat tiles that stage keep shallow rings."""
+    fixed reservations (``tcgen05_staged_store_fits``), pricing the operands
+    at ``dtype_bytes`` (the plan does not record their dtype; the caller
+    reads it, or prices them at four bytes, tf32's, without it)."""
     if plan.m_subtile_count > 1:
         # M-paired tiles allocate a second A ring
         return False
-    used = (
-        tcgen05_ab_smem_bytes_per_cta(
-            bm=plan.bm,
-            bn=plan.bn,
-            bk=plan.bk,
-            dtype_bytes=4,
-            ab_stages=plan.ab_stage_count,
-            cluster_m=plan.cluster_m,
-        )
-        + tcgen05_fixed_smem_overhead_bytes(
-            ab_stages=plan.ab_stage_count,
-            acc_stages=plan.acc_stage_count,
-            cluster_m=plan.cluster_m,
-        )
-        + staged_bytes
-        + _STAGED_SIMT_STORE_ALIGN_SLACK_BYTES
+    return tcgen05_staged_store_fits(
+        bm=plan.bm,
+        bn=plan.bn,
+        bk=plan.bk,
+        dtype_bytes=dtype_bytes,
+        ab_stages=plan.ab_stage_count,
+        acc_stages=plan.acc_stage_count,
+        cluster_m=plan.cluster_m,
+        staged_bytes=staged_bytes,
     )
-    return used <= SM100_SMEM_PER_BLOCK_OPTIN_BYTES
+
+
+def _staged_store_bulk(
+    tensor: torch.Tensor,
+    *,
+    bm: int,
+    bn: int,
+    extents: tuple[object, object],
+    plain_destination: bool,
+) -> bool:
+    """Whether the staged store's tile goes out as one bulk copy
+    (``_staged_simt_store_lines``'s ``bulk``): a fresh rank-2 destination
+    (allocator-aligned at offset zero) exactly the GEMM's (M, N), whose rows
+    are contiguous (strides (N, 1)) and one N tile covers, so every tile is
+    one contiguous run of ``bm`` rows, starting and ending on a 16-byte
+    boundary; M whole in the tiles (the bulk copy's size is static)."""
+    from ...host_function import HostFunction
+    from ..promote_output_axis import _fresh_tensors
+
+    m_size, n_size = extents
+    if not (
+        plain_destination
+        and tensor.ndim == 2
+        and isinstance(m_size, int)
+        and isinstance(n_size, int)
+        and 0 < n_size <= bn
+        and m_size % bm == 0
+        and tuple(tensor.stride()) == (n_size, 1)
+        and (bm * n_size * tensor.element_size()) % 16 == 0
+        and tensor.storage_offset() == 0
+    ):
+        return False
+    return tensor in _fresh_tensors(HostFunction.current(), integer_metadata_calls=True)
 
 
 def _staged_simt_store_lines(
@@ -700,8 +718,9 @@ def _staged_simt_store_lines(
     barrier_id: int,
     registers: str,
     gmem_tile: str,
+    bulk: bool = False,
 ) -> tuple[list[str], list[str], str, str]:
-    """The staged SIMT store of a flat kernel's one tile: (setup, coordinate
+    """The staged SIMT store of a tile: (setup, coordinate
     setup, per-subtile write, store). Each subtile's T2R fragment lands in a padded SMEM
     tile at its tile coordinates; after the last subtile the epilogue warps
     store the tile row by row, lane ``l`` of each warp writing column
@@ -720,9 +739,27 @@ def _staged_simt_store_lines(
     The row padding (16 bytes) spreads a warp's column writes over the SMEM
     banks: without it the rows of a 256-byte tile row alias the same banks
     (64 x 1000x1000x64 into 1001-element rows: 114 us unpadded, 96 us
-    padded)."""
+    padded).
+
+    ``bulk`` (a tile whose rows are the destination's whole rows, which the
+    destination keeps contiguous: ``_staged_store_bulk``) packs the tile's N
+    columns per row, at the destination's own row pitch, so the tile is one
+    contiguous run of bytes in SMEM and in global memory, and one thread
+    stores it with a single bulk copy instead of the row-by-row warp
+    stores. 85-column rows (170 bytes):
+
+        tile[coord[i]] = tTR_rD[i]  # only the columns below N
+        fence_proxy(async.shared); barrier.arrive_and_wait()
+        cute.copy(bulk_s2g_atom, tile (128 * 85,), gC_tile (128 * 85,))
+
+    bf16 51200x85x256 on the persistent 128x128x64 tile at four AB stages:
+    the row-by-row store 9.38 us, the bulk copy 8.30 (GB300)."""
     bm, bn = tile
     m_size, n_size = extents
+    if bulk:
+        assert isinstance(n_size, int) and n_size <= bn
+        # (the rows pitched at N: ``bn + pad`` is the row pitch below)
+        pad = n_size - bn
     staged_ptr = df.new_var("tcgen05_staged_ptr")
     staged_tile = df.new_var("tcgen05_staged_tile")
     staged_barrier = df.new_var("tcgen05_staged_barrier")
@@ -757,12 +794,14 @@ def _staged_simt_store_lines(
             f"{coord}), {epi_tile}))"
         ),
         f"{coord_grouped} = cute.group_modes({coord_part}, 3, cute.rank({coord_part}))",
-        (
+    ]
+    if not bulk:
+        # (the row-by-row store's bounds; the bulk copy stores whole rows)
+        tile_setup.append(
             f"{bounds} = cute.local_tile(cute.make_identity_tensor("
             f"({m_size}, {n_size})), ({bm}, {bn}), "
             f"({tile_coord[0]}, {tile_coord[1]}))"
-        ),
-    ]
+        )
     write = (
         f"        {coord_subtile} = {coord_grouped}["
         "(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
@@ -770,6 +809,38 @@ def _staged_simt_store_lines(
         f"            {staged_tile}[{coord_subtile}[_staged_i]] = "
         f"{registers}[_staged_i]\n"
     )
+    if bulk:
+        # The columns past N would land on the next row's first ones.
+        write = (
+            f"        {coord_subtile} = {coord_grouped}["
+            "(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
+            f"        for _staged_i in range(cute.size({registers}.shape)):\n"
+            f"            if cute.elem_less({coord_subtile}[_staged_i], ({bm}, {n_size})):\n"
+            f"                {staged_tile}[{coord_subtile}[_staged_i]] = "
+            f"{registers}[_staged_i]\n"
+        )
+        bulk_atom = df.new_var("tcgen05_staged_bulk_atom")
+        elements = bm * n_size
+        setup.append(
+            f"{bulk_atom} = cute.make_copy_atom("
+            f"cute.nvgpu.cpasync.CopyBulkS2GOp(), {dtype}, "
+            f"num_bits_per_copy={elements} * {dtype}.width)"
+        )
+        store = (
+            f"if {epi_active}:\n"
+            # the warps' SMEM writes, visible to the bulk copy's async proxy
+            '    cute.arch.fence_proxy(kind="async.shared", space="cta")\n'
+            f"    {staged_barrier}.arrive_and_wait()\n"
+            f"    if {epi_tidx} == cutlass.Int32(0):\n"
+            f"        cute.copy({bulk_atom}, "
+            f"cute.make_tensor({staged_ptr}, cute.make_layout(({elements},))), "
+            f"cute.make_tensor({gmem_tile}.iterator, cute.make_layout(({elements},))))\n"
+            "        cute.arch.cp_async_bulk_commit_group()\n"
+            # the copy has read the tile before the next tile overwrites it
+            "        cute.arch.cp_async_bulk_wait_group(0, read=True)\n"
+            f"    {staged_barrier}.arrive_and_wait()\n"
+        )
+        return setup, tile_setup, write, store
     store = (
         f"if {epi_active}:\n"
         f"    {staged_barrier}.arrive_and_wait()\n"
@@ -4486,10 +4557,26 @@ def _codegen_cute_store_tcgen05_tile(
     # 64 x 1000x1000x64 into 1001-element rows on the 64x128 tile: 197 ->
     # 135 us at two AB stages, 96 us at one.
     staged_store_pad = 16 // tensor.element_size()
-    staged_store_bytes = (
-        tcgen05_value.bm * (tcgen05_value.bn + staged_store_pad) * tensor.element_size()
-    )
     output_strides = tuple(tensor.stride())
+    staged_bulk = _staged_store_bulk(
+        tensor,
+        bm=tcgen05_value.bm,
+        bn=tcgen05_value.bn,
+        extents=(static_m_size, static_n_size),
+        plain_destination=radix_layout is None and gemm_extents is None,
+    )
+    staged_store_bytes = (
+        tcgen05_value.bm
+        * (
+            cast("int", static_n_size)
+            if staged_bulk
+            else tcgen05_value.bn + staged_store_pad
+        )
+        * tensor.element_size()
+    )
+    staged_input_dtype = (
+        CompileEnvironment.current().config_spec._cute_tcgen05_config.matmul_input_dtype
+    )
     unaligned_rows = (
         tensor.ndim in (2, 3)
         and all(isinstance(value, int) for value in (*output_strides, *tensor.shape))
@@ -4504,9 +4591,14 @@ def _codegen_cute_store_tcgen05_tile(
     staged_store = (
         (simt_mixed_store or simt_edge_only)
         and not tcgen05_value.use_tma_store_epilogue
-        # a flat kernel's one tile per CTA (the setup sits in the per-tile
-        # body) and one store (each store site allocates its own tile)
-        and not tcgen05_value.use_role_local_epi
+        # One store (each store site allocates its own tile). A persistent
+        # one-CTA kernel stages its tiles in turn: each store waits for the
+        # epilogue warps, and the next tile's writes wait for the store. Its
+        # epilogue stores the product alone, as measured: bf16 51200x85x256
+        # on the persistent 128x128x64 tile at four AB stages, 47.4 us on the
+        # predicated SIMT store, 9.38 staged row by row, 8.30 as one bulk
+        # copy (GB300).
+        and (not tcgen05_value.use_role_local_epi or not aux_step_records)
         and not has_store_fanout
         and staged_plan is not None
         and unaligned_rows
@@ -4518,8 +4610,13 @@ def _codegen_cute_store_tcgen05_tile(
         and (fragment_epilogue is None or not fragment_epilogue.changes_shape)
         and tcgen05_value.bn % 32 == 0
         and tcgen05_value.bm % tcgen05_value.epi_warp_count == 0
-        and staged_store_bytes <= _STAGED_SIMT_STORE_MAX_BYTES
-        and _staged_simt_store_fits(staged_plan, staged_store_bytes)
+        and _staged_simt_store_fits(
+            staged_plan,
+            staged_store_bytes,
+            dtype_bytes=(
+                4 if staged_input_dtype is None else staged_input_dtype.itemsize
+            ),
+        )
     )
     if fragment_epilogue is not None and fragment_epilogue.changes_shape:
         simt_early_aux = simt_late_prelude = ""
@@ -4858,6 +4955,7 @@ def _codegen_cute_store_tcgen05_tile(
             barrier_id=tcgen05_value.epilog_sync_barrier_id,
             registers=ttr_rd,
             gmem_tile=gmem_tile,
+            bulk=staged_bulk,
         )
     elif row_union is not None:
         simt_store_copy_source = _simt_edge_coord_subtile_source("        ")

@@ -55,6 +55,36 @@ if TYPE_CHECKING:
     from .tcgen05.search_plan import _CuteTcgen05SearchPlanningResult
 
 
+def _cute_tcgen05_operands_tma_aligned(
+    device_ir: DeviceIR,
+    node: torch.fx.Node,
+    candidate: _CuteMmaNode,
+) -> bool:
+    """Whether the host A/B operand tensors and every output tensor traced
+    from ``node`` have 16-byte-aligned strides and storage offsets (base
+    pointer alignment is verified by ``host_function_matmul_operands_tma_provable``
+    once bound facts are registered)."""
+    from .cute_mma import _trace_mma_to_stores
+    from .tcgen05.search_plan import _tensor_tma_aligned
+
+    stores = _trace_mma_to_stores(node, device_ir.graphs)
+    if not stores:
+        return False
+    operands = candidate.operands
+    tensors: list[torch.Tensor] = []
+    for source_fake in (operands.lhs.source_fake, operands.rhs.source_fake):
+        if not isinstance(source_fake, torch.Tensor):
+            return False
+        tensors.append(source_fake)
+    for store in stores:
+        source = store.args[0] if store.args else None
+        value = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+        if not isinstance(value, torch.Tensor):
+            return False
+        tensors.append(value)
+    return all(_tensor_tma_aligned(t) for t in tensors)
+
+
 def _cute_tcgen05_output_store_facts(
     device_ir: DeviceIR, node: torch.fx.Node
 ) -> tuple[int | None, int]:
@@ -845,6 +875,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             ]
             cast_candidates = []
             gemm_body = one_gemm_body()
+        # A contraction under an ``if`` the device decides compiles on the
+        # flat one-CTA tile alone (KNOWN_GAPS.md,
+        # cute-persistent-tcgen05-contraction-under-an-if): the planner's
+        # newer persistent-only admissions skip it.
+        from ..device_ir import IfGraphInfo
+
+        device_if = any(isinstance(graph, IfGraphInfo) for graph in device_ir.graphs)
 
         def small_n_flags(
             candidates: list[tuple[_CuteMmaNode, torch.Tensor, torch.Tensor, object]],
@@ -872,6 +909,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 lhs,
                 rhs,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
+                contraction_under_device_if=device_if,
                 supports_small_n_role_local_tma=flags[0],
                 supports_small_n_scalar_fallback=flags[1],
                 allow_dynamic_hints=(
@@ -1030,6 +1068,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 output_stores=output_store_facts[1],
                 plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),
                 radix_store=_cute_tcgen05_radix_store(device_ir, mma_node),
+                operands_tma_aligned=_cute_tcgen05_operands_tma_aligned(
+                    device_ir, mma_node, candidate
+                ),
                 member_count=len(candidate.member_chains) or 1,
                 member_b_k_major=candidate.operands.rhs.matrix_major == "col",
                 member_major=tcgen05_member_major(candidate),

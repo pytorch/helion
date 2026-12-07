@@ -15550,6 +15550,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         from ...cute_mma import host_function_exact_aux_tma_provable
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
+        from ...cute_mma import host_function_matmul_output_staging
 
         # Codegen proves a pointer-preserving host view operand through its
         # input's exact metadata (``input_view_copy_facts``), which this hook
@@ -15571,6 +15572,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             output_matches = host_function_matmul_output_matches_extents(
                 env, host_function
             )
+            output_staging = host_function_matmul_output_staging(env, host_function)
             # The staged aux modes (``tma`` / ``epi_tma``) bulk-load every
             # exact-shape auxiliary operand through a row-major TensorMap;
             # the same proof over those operands keeps both modes off the
@@ -15586,8 +15588,32 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             cp_async_a = cp_async_a_layouts is not None
         finally:
             env.compiler_fact_specialization_facts = saved
-        env.config_spec.tcgen05.matmul_operands_tma_provable = provable
-        env.config_spec.tcgen05.matmul_inputs_tma_provable = inputs_provable
+        tcgen05_state = env.config_spec.tcgen05
+        tcgen05_state.matmul_operands_tma_provable = provable
+        tcgen05_state.matmul_inputs_tma_provable = inputs_provable
+        if tcgen05_state.unbatched_pair128_m_edge and not provable:
+            # The bound base-pointer proof declined TMA (e.g. a zero-offset
+            # tensor whose data_ptr() is not 16-byte aligned). Restore the
+            # flat surface (effective pre-cap K ceiling and disallowed
+            # persistent pid_types) as if the unbatched 128-row pair M-edge
+            # admission had not fired.
+            tcgen05_state.unbatched_pair128_m_edge = False
+            tcgen05_state.output_edge_persistent_admitted = False
+            flat_k = tcgen05_state.unbatched_pair128_m_edge_flat_max_k
+            if flat_k is not None and tcgen05_state.matmul_block_ids is not None:
+                with contextlib.suppress(KeyError):
+                    k_id = tcgen05_state.matmul_block_ids[2]
+                    k_spec = env.config_spec.block_sizes.block_id_lookup(k_id)
+                    k_spec.max_size = flat_k
+            if any(
+                pid not in ("persistent_blocked", "persistent_interleaved")
+                for pid in env.config_spec.allowed_pid_types
+            ):
+                for persistent_pid in ("persistent_blocked", "persistent_interleaved"):
+                    env.config_spec.disallow_pid_type(
+                        persistent_pid,
+                        reason="unbatched pair128 M-edge requires TMA-aligned operands",
+                    )
         env.config_spec.tcgen05.cp_async_a_provable = cp_async_a
         if cp_async_a_layouts is not None:
             env.config_spec.tcgen05.cp_async_a_min_block_k = max(
@@ -15595,6 +15621,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             )
         env.config_spec.tcgen05.exact_aux_tma_provable = aux_provable
         env.config_spec.tcgen05.matmul_output_matches_extents = output_matches
+        env.config_spec.tcgen05.matmul_output_staging = output_staging
         return facts
 
     @classmethod

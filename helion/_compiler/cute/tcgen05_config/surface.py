@@ -423,6 +423,17 @@ def widen_paired_pipeline_k_search(
     return True
 
 
+def unbatched_pair128_m_edge_admitted(state: CuteTcgen05Config) -> bool:
+    """Whether ``unbatched_pair128_m_edge`` is admitted on the paired pipeline:
+    the planner proved the 128x64 M-edge shape and TMA alignment, and the
+    heuristic's later TMA/aux fact pass agrees."""
+    return (
+        state.unbatched_pair128_m_edge
+        and state.matmul_operands_tma_provable
+        and not state.aux_kernel_detected
+    )
+
+
 def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -445,8 +456,14 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         # a batch of matrices over an M edge, an N edge or a K tail, which the
         # batched pair's TMA loads zero-fill and its 3-D TMA store clips
-        # (``search_plan.batched_pair128_matrix``)
-        (state.batched_pair128_matrix or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0))
+        # (``search_plan.batched_pair128_matrix``), or an unbatched plain
+        # 16-bit GEMM whose M ends in a partial 128-row tile with a TMA-valid
+        # output (``unbatched_pair128_m_edge``)
+        (
+            state.batched_pair128_matrix
+            or unbatched_pair128_m_edge_admitted(state)
+            or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
+        )
         and _tile_in_fragments(fragments, (128, 64, 64))
     )
 

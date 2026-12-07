@@ -857,7 +857,8 @@ def _one_wave_two_cta_tile_is_valid(
 
 def _narrow_n_pair_config(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
     """Whether ``config`` runs the narrow-N GEMM's 256 x N pair
-    (``facts.narrow_n_pair_gemm``), which clips an M edge."""
+    (``facts.narrow_n_pair_gemm``), which clips an M edge, and an N edge
+    under 128 columns."""
     view = facts._matmul_config_view(state, config)
     if view is None or config.get("tcgen05_cluster_m", 1) != 2:
         return False
@@ -1267,9 +1268,71 @@ def plain_pair128_admitted(state: CuteTcgen05Config) -> bool:
     return bool(plain_pair128_widths(state))
 
 
+def narrow_n_stream_pair128_width(state: CuteTcgen05Config) -> int | None:
+    """The N tile of the 128-row CTA pairs on a tall, narrow 16-bit GEMM
+    over an output edge, or None: an N that one pair tile covers, run whole
+    on its power-of-two carrier (``carrier_n``: 256 for 176), and an M of at
+    least two waves of 128-row pair tiles, the grid the persistent pairs
+    stream A through once. The pair's TMA loads zero-fill the rows past M
+    and N, and its TMA store clips both edges
+    (``output_edge_persistent_admitted``); K runs on the pairs' 64-deep
+    tiles.
+
+    bf16 39200x176x192 (a 64 + 48 + 64 prepacked projection), GB300, CUDA
+    graphs over 12 input banks: the 128x256 pair at four or seven AB stages
+    runs 6.66 us, the 256x256 pair 7.18, the 128x128 pair 7.73, the flat
+    one-CTA search's 128x64x64 pick 9.71 (three N tiles, one 64-deep stage,
+    a register-direct store) and QuACK's 2-CTA 128x192 tile 6.81. Every one
+    reads A from HBM once (15.1 MB): the flat tiles re-read it from L2 per
+    N tile, and their per-tile prologue and epilogue stay exposed.
+    """
+    constraints = state.cluster_m2_search_constraints
+    pipeline_facts = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if (
+        not state.search_enabled
+        or constraints is None
+        # (the edge K-tail and one-wave families keep their own pairs, and
+        # the paired pipeline its own samples: ``_fix_cluster_m2_search_config``
+        # repairs them before any 128-row pair projection)
+        or constraints.allow_edge_k_tail_family
+        or constraints.allow_one_wave_tiles
+        or surface.paired_pipeline_search_enabled(state)
+        or pipeline_facts is None
+        or pipeline_facts.input_dtype_bytes != 2
+        or state.aux_kernel_detected
+        or state.matmul_has_leading_passthrough
+        or not state.output_edge_persistent_admitted
+        or TCGEN05_TWO_CTA_SEED_PID_TYPE not in state.allowed_pid_types
+        or extents is None
+        or fragments is None
+        or any(value is None or value <= 0 for value in extents)
+        or state.device_sm_count <= 0
+    ):
+        return None
+    m, n, _k = cast("tuple[int, int, int]", extents)
+    width = carrier_n(n)
+    bm_fragment, bn_fragment, _bk_fragment = fragments
+    if not (
+        min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS)
+        <= width
+        <= TCGEN05_TWO_CTA_BLOCK_N
+        and -(-m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK) >= state.device_sm_count
+        and bm_fragment.low <= TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK <= bm_fragment.high
+        and bn_fragment.low <= width <= bn_fragment.high
+        and _pair128_block_ks(state, (TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,))
+    ):
+        return None
+    return width
+
+
 def plain_pair128_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The N tiles of the 128-row CTA pairs ``plain_pair128_admitted``
     admits, widest first; empty when it admits none.
+
+    A tall, narrow GEMM over an output edge runs one pair tile across its
+    whole N (``narrow_n_stream_pair128_width``).
 
     The edge K-tail family runs the 128 x 128 pair, and the 64-wide pair
     where a one-wave grid of them fits (``tcgen05_edge_pair128_narrow_width_fits``),
@@ -1289,6 +1352,9 @@ def plain_pair128_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     CTAs of 128x32: 128 + 32 rows) 3.12 us; cuBLAS runs 72 pairs of the
     swapped 128x64 tile, 2.55 us.
     """
+    stream_width = narrow_n_stream_pair128_width(state)
+    if stream_width is not None:
+        return (stream_width,)
     constraints = state.cluster_m2_search_constraints
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -6589,13 +6655,20 @@ def _fix_cluster_m1_persistent_search_config(
         and isinstance(bk, int)
         and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
+        and not smem.one_cta_small_grid_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
+        and not smem.one_cta_odd_row_bulk_shape(state, bm=bm, bn=bn, bk=bk)
         and not _small_n_persistent_zero_fill_sample(state, config, bm=bm, bn=bn)
     ):
         # The output-edge admission's persistent schedules belong to its
         # CtaGroup.TWO pairs; one CTA runs persistent partial tiles only
         # where they are N-edge tiles on the partial-output TMA store,
         # whose epilogue and rings ``fix_search_config`` judges after the
-        # later fixups (``_fix_one_cta_n_edge_rings_search_config``).
+        # later fixups (``_fix_one_cta_n_edge_rings_search_config``), or a
+        # small grid's 64-row N-edge tiles on the predicated SIMT store
+        # (``smem.one_cta_small_grid_n_edge_shape``: bf16 64x4096 into 8200
+        # on 64x64x64 tiles at 12 AB stages, persistent 12.53 us, flat 13.25),
+        # or a tile one N tile across rows no TMA store addresses, on the
+        # staged bulk store (``smem.one_cta_odd_row_bulk_shape``).
         config["pid_type"] = "flat"
 
 

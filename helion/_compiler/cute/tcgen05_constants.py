@@ -29,9 +29,10 @@ TCGEN05_TWO_CTA_BLOCK_N = 256
 # CtaGroup.TWO M tile and K-tail shape. Autotune can admit the same
 # narrow tile for other shapes that still have an N edge at this size.
 TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_N = 128
-# The N of a GEMM one narrow N tile wide that runs the 256 x N CtaGroup.TWO
-# pair (``facts.narrow_n_pair_gemm``): the 256x256 projection would
-# run half of every MMA past N.
+# The N tile of a GEMM one narrow N tile wide (an N of more than half of
+# it, up to all of it) that runs the 256 x N CtaGroup.TWO pair
+# (``facts.narrow_n_pair_gemm``): the 256x256 projection would run half of
+# every MMA past N.
 TCGEN05_TWO_CTA_NARROW_BLOCK_N = 128
 # The narrow-N Target8 row has enough SMEM headroom at ab=2 to double the
 # K tile. B200 measurements put this ahead of the older narrow-N K=128 row.
@@ -924,6 +925,52 @@ def tcgen05_fixed_smem_overhead_bytes(
     return (
         ab_mbarriers + acc_mbarriers + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES + dealloc
     )
+
+
+# The staged SIMT store's SMEM tile at most (a 128x128 bf16 tile with its
+# padding is 34 KiB; an fp32 padded tile exceeds 64 KiB and does not stage).
+TCGEN05_STAGED_STORE_MAX_BYTES = 64 * 1024
+# Power-of-two one-CTA N tiles that satisfy ``store_epilogue``'s ``bn % 32 == 0``
+# staged-store precondition for rows no TMA store addresses.
+TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS: tuple[int, ...] = (32, 64, 128)
+# Slack for the staged store's SMEM tile's alignment padding
+# (``store_epilogue._staged_simt_store_lines``).
+TCGEN05_STAGED_STORE_ALIGN_SLACK_BYTES = 1024
+
+
+def tcgen05_staged_store_fits(
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    dtype_bytes: int,
+    ab_stages: int,
+    acc_stages: int,
+    cluster_m: int,
+    staged_bytes: int,
+) -> bool:
+    """Whether the staged store's SMEM tile of ``staged_bytes`` is within
+    the staged-tile cap (``TCGEN05_STAGED_STORE_MAX_BYTES``) and fits beside
+    the AB ring and the fixed reservations (the SIMT store allocates no C
+    ring) in one CTA's opt-in shared memory."""
+    if staged_bytes > TCGEN05_STAGED_STORE_MAX_BYTES:
+        return False
+    used = (
+        tcgen05_ab_smem_bytes_per_cta(
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            dtype_bytes=dtype_bytes,
+            ab_stages=ab_stages,
+            cluster_m=cluster_m,
+        )
+        + tcgen05_fixed_smem_overhead_bytes(
+            ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
+        )
+        + staged_bytes
+        + TCGEN05_STAGED_STORE_ALIGN_SLACK_BYTES
+    )
+    return used <= SM100_SMEM_PER_BLOCK_OPTIN_BYTES
 
 
 # Workstream A Stage 2 (cycle 90): the residual full-tile family gets a deeper

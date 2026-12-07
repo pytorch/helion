@@ -30,6 +30,7 @@ from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
 )
 from helion._compiler.cute.dense_aligned_n import carrier_n
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_defaults
+from helion._compiler.cute.tcgen05_config import seeds
 from helion._hardware import get_hardware_info
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
@@ -1040,6 +1041,62 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             bound.set_config(config)
             torch.testing.assert_close(
                 bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
+            )
+
+    def test_tall_narrow_edges_run_one_128_row_pair_across_n(self) -> None:
+        # The 128-row pair across a whole narrow N
+        # (``seeds._narrow_n_stream_pair128_seed_configs``): 39200 rows (306
+        # pair tiles + 32 rows, the last pair's second CTA empty) over N =
+        # 176 on one 256-wide tile, K = 3 x 64; the same pair over a K tail
+        # (K = 200); and over an M edge alone with a wide N (1000x5120x2880,
+        # 20 N tiles). Each matches torch.
+        pair = helion.Config(
+            block_sizes=[128, 256, 64],
+            indexing=["tensor_descriptor"] * 3,
+            l2_groupings=[1],
+            pid_type="persistent_interleaved",
+            tcgen05_ab_stages=4,
+            tcgen05_acc_stages=2,
+            tcgen05_c_stages=2,
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_cta_group="two",
+            tcgen05_num_epi_warps=4,
+        )
+        for m, n, k in ((39200, 176, 192), (39200, 176, 200), (1000, 5120, 2880)):
+            a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+            out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
+            bound = plain_mm_into.bind((a, b, out))
+            if k == 192:
+                # the seed itself
+                (seed,) = seeds._narrow_n_stream_pair128_seed_configs(
+                    bound.config_spec._cute_tcgen05_config
+                )
+                self.assertEqual(seed.config, pair.config)
+            self.assertIn("CtaGroup.TWO", bound.to_code(pair))
+            bound.set_config(pair)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
+            )
+
+    def test_double_edge_pair_defaults_match_torch(self) -> None:
+        # The autotune-off defaults of the double edges whose K is whole in
+        # 64-deep tiles under the edge + K-tail family's floor: the 256-row
+        # pair at the aligned width 192 over 39200 rows (306 x 128 + 32),
+        # the small grid's 128x64 pair over 2000 rows.
+        for m in (39200, 2000):
+            a = torch.randn(m, 192, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(192, 192, device=DEVICE, dtype=torch.bfloat16).T
+            out = torch.empty(m, 192, device=DEVICE, dtype=torch.bfloat16)
+            bound = plain_mm_into.bind((a, b, out))
+            config = bound.config_spec.default_config()
+            self.assertEqual(config.config["tcgen05_cta_group"], "two")
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
     def test_partial_tiles_take_the_wide_subtile_rounds(self) -> None:
@@ -2379,6 +2436,47 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             bound.set_config(config)
             out.zero_()
             bound(a, b, bias, out)
+            torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+    def test_unbatched_pair128_m_edge_matches_torch(self) -> None:
+        # Unbatched 128-row CTA pairs over a partial last M tile with N = 64:
+        # row-major (4000x64x512, 4000 % 128 == 32) and column-major
+        # (8200x64x512, 8200 % 128 == 8, 16-byte aligned). TMA clips the M
+        # tail without writing past M.
+        torch.manual_seed(0)
+        for m, col_major in ((4000, False), (8200, True)):
+            k, n = 512, 64
+            a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+            if col_major:
+                backing = torch.full(
+                    (n, m), float("nan"), device=DEVICE, dtype=torch.bfloat16
+                )
+                out = backing.t()
+            else:
+                out = torch.full(
+                    (m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+                )
+            bound = plain_mm_into.bind((a, b, out))
+            config = helion.Config(
+                block_sizes=[128, 64, 64],
+                pid_type="persistent_blocked",
+                tcgen05_cta_group="two",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=17,
+                tcgen05_c_stages=2,
+                tcgen05_acc_stages=2,
+                tcgen05_persistence_model="static_persistent",
+                tcgen05_strategy="role_local_monolithic",
+                tcgen05_layout_strategy="default",
+            )
+            code = bound.to_code(config)
+            self.assertIn("CtaGroup.TWO, (128, 64)", code)
+            self.assertIn("tcgen05_tma_store_atom", code)
+            bound.set_config(config)
+            bound(a, b, out)
+            expected = (a.float() @ b.float()).to(out.dtype)
             torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
 
 
