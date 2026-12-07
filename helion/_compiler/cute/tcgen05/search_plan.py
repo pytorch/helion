@@ -2148,14 +2148,24 @@ def _plan_cute_tcgen05_search_candidate(
         return reject()
     leading_work_multiplier = 1
     if has_leading_passthrough:
-        static_leading = _static_problem_extent(env, leading_operand.shape[0])
+        rank4_dual_b_rhs = (
+            dual_b_count > 1 and rhs_source is not None and rhs_source.ndim == 4
+        )
+        lead_tensor = (
+            rhs_source if (not has_3d_operand and rank4_dual_b_rhs) else leading_operand
+        )
+        static_leading = (
+            _static_problem_extent(env, lead_tensor.shape[0])
+            if lead_tensor is not None
+            else None
+        )
         if static_leading is not None:
             leading_work_multiplier = max(static_leading, 1)
         if static_m is not None and static_n is not None and static_k is not None:
             if static_m % min_search_m != 0:
                 min_search_m = 64
             if (
-                not has_3d_operand
+                (not has_3d_operand and not rank4_dual_b_rhs)
                 or max_search_n * dual_b_count < RAGGED_BATCHED_MIN_BLOCK_N
                 or not env.settings.cute_flat_edge_tma
             ):
@@ -2386,6 +2396,7 @@ def enable_cute_tcgen05_search(
     dual_b_count: int = 1,
     dual_b_has_preact: bool = False,
     dual_b_preact_dtype_bytes: int = 0,
+    dual_b_interleaved_only: bool = False,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2476,6 +2487,7 @@ def enable_cute_tcgen05_search(
     spec.tcgen05.dual_b_count = dual_b_count
     spec.tcgen05.dual_b_has_preact = dual_b_has_preact
     spec.tcgen05.dual_b_preact_dtype_bytes = dual_b_preact_dtype_bytes
+    spec.tcgen05.dual_b_interleaved_only = dual_b_interleaved_only
     if dual_b_count > 1:
         max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
         if (

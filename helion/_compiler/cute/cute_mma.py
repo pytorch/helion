@@ -530,6 +530,10 @@ class _MmaOperandInfo:
     # the tensor core and never sees a cast operand (``allow_integer_casts``
     # on ``analyze_cute_mma_node`` is opt-in for exactly that reason).
     cast_dtype: torch.dtype | None = None
+    # General 2-slot RHS slice (rank-3 [2, J, K]/[J, 2, K] or rank-4
+    # [H, 2, J, K]/[H, J, 2, K]): slot literal (0 or 1) and axis index, or None.
+    slot_index: int | None = None
+    slot_axis: int | None = None
 
     @property
     def mma_dtype(self) -> torch.dtype:
@@ -5639,12 +5643,119 @@ def _is_tile_scalar_off_its_begin(subscript: object) -> bool:
     )
 
 
+def _analyze_slot_slice_rhs_operand(
+    node: Node,
+    env: CompileEnvironment,
+) -> _MmaOperandInfo | None:
+    """Match a K-major 2-slot RHS slice ``w[..., 0|1, ..., tile_k].T`` over any
+    rank-3 (``[2, J, K]`` / ``[J, 2, K]``) or head-batched rank-4
+    (``[H, 2, J, K]`` / ``[H, J, 2, K]``) tensor with contiguous K, static
+    size-2 slot axis indexed by literal ``0`` or ``1``, and 16B-aligned non-K
+    strides."""
+    permute = _unwrap_mma_operand_permute(node)
+    if permute is None:
+        return None
+    load_value, source_to_logical_order = permute
+    if source_to_logical_order != (1, 0):
+        return None
+    info = _direct_load_tensor(load_value)
+    if info is None:
+        return None
+    load_node, _, source_fake = info
+    if not _is_unmasked_load(load_node):
+        return None
+    rank = source_fake.ndim
+    if (
+        rank not in (3, 4)
+        or source_fake.dtype not in (torch.bfloat16, torch.float16)
+        or source_fake.stride(rank - 1) != 1
+        or any(
+            (source_fake.stride(d) * source_fake.element_size()) % 16 != 0
+            for d in range(rank - 1)
+        )
+    ):
+        return None
+    value_fake = node.meta.get("val")
+    if not isinstance(value_fake, torch.Tensor) or value_fake.ndim != 2:
+        return None
+    subscript = load_node.args[1] if len(load_node.args) > 1 else None
+    if not isinstance(subscript, (list, tuple)) or len(subscript) != rank:
+        return None
+    k_axis = rank - 1
+    k_sub = subscript[k_axis]
+    # Locate the unique static size-2 slot axis indexed by literal 0 or 1.
+    cand_axes = (0, 1) if rank == 3 else (1, 2)
+    slot_axes = [
+        d
+        for d in cand_axes
+        if type(subscript[d]) is int
+        and subscript[d] in (0, 1)
+        and source_fake.shape[d] == 2
+    ]
+    if len(slot_axes) != 1:
+        return None
+    slot_axis = slot_axes[0]
+    slot = subscript[slot_axis]
+    assert isinstance(slot, int)
+    n_axis = cand_axes[1] if slot_axis == cand_axes[0] else cand_axes[0]
+    n_sub = subscript[n_axis]
+    nk_bids = exact_tile_block_ids(env, (n_sub, k_sub))
+    if nk_bids is None:
+        return None
+    n_bid, k_bid = nk_bids
+    if not (
+        _operand_dim_tiled_by_block(
+            env, n_bid, source_fake.size(n_axis), dtype=source_fake.dtype
+        )
+        and _operand_dim_tiled_by_block(
+            env, k_bid, source_fake.size(k_axis), dtype=source_fake.dtype
+        )
+    ):
+        return None
+    if rank == 4:
+        h_sub = subscript[0]
+        h_bid = _tile_begin_block_id(h_sub) if isinstance(h_sub, Node) else None
+        if h_bid is None:
+            return None
+        h_info = env.block_sizes[env.canonical_block_id(h_bid)]
+        if not (
+            isinstance(h_info.block_size_source, FixedBlockSizeSource)
+            and type(h_info.block_size_source.value) is int
+            and h_info.block_size_source.value == 1
+        ):
+            return None
+        if not _operand_dim_tiled_by_block(
+            env, h_bid, source_fake.size(0), dtype=source_fake.dtype
+        ):
+            return None
+        logical_fake = source_fake.select(slot_axis, slot).permute(0, 2, 1)
+        block_ids: tuple[int, ...] = (h_bid, k_bid, n_bid)
+    else:
+        logical_fake = source_fake.select(slot_axis, slot).permute(1, 0)
+        block_ids = (k_bid, n_bid)
+    return _MmaOperandInfo(
+        load=load_node,
+        terminal=node,
+        source_fake=source_fake,
+        logical_fake=logical_fake,
+        block_ids=block_ids,
+        source_to_logical_order=None,
+        slot_index=slot,
+        slot_axis=slot_axis,
+    )
+
+
 def _analyze_mma_operand(
     node: Node,
     env: CompileEnvironment,
     *,
     allow_integer_casts: bool = False,
+    allow_slot_slice_rhs: bool = False,
 ) -> _MmaOperandInfo | None:
+    if allow_slot_slice_rhs:
+        slot_op = _analyze_slot_slice_rhs_operand(node, env)
+        if slot_op is not None:
+            return slot_op
     permute = _unwrap_mma_operand_permute(node)
     if permute is None:
         return None
@@ -5735,9 +5846,15 @@ def _analyze_mma_operands(
     env: CompileEnvironment,
     *,
     allow_integer_casts: bool = False,
+    allow_slot_slice_rhs: bool = False,
 ) -> _MmaOperandAnalysis | None:
     lhs = _analyze_mma_operand(lhs_node, env, allow_integer_casts=allow_integer_casts)
-    rhs = _analyze_mma_operand(rhs_node, env, allow_integer_casts=allow_integer_casts)
+    rhs = _analyze_mma_operand(
+        rhs_node,
+        env,
+        allow_integer_casts=allow_integer_casts,
+        allow_slot_slice_rhs=allow_slot_slice_rhs,
+    )
     if lhs is None or rhs is None:
         return None
     if lhs.mma_dtype != rhs.mma_dtype:
@@ -7052,6 +7169,7 @@ def analyze_cute_mma_node(
         target.rhs,
         CompileEnvironment.current(),
         allow_integer_casts=allow_integer_casts,
+        allow_slot_slice_rhs=_is_members_loop_graph(node.graph),
     )
     row_view_store = None
     if operands is None and device_ir is not None:
@@ -9790,12 +9908,11 @@ def _dual_b_tensors_base_aligned(
     TensorMap base-alignment check at launch."""
     from .memory_ops import tensor_proven_base_alignment
 
-    tensors: list[torch.Tensor] = [
-        lhs_tensor,
-        rhs0_tensor,
-        dual_b.rhs2_tensor,
-        dual_b.combined_tensor,
-    ]
+    tensors: list[torch.Tensor] = [lhs_tensor, rhs0_tensor]
+    if dual_b.rhs_slot_axis is None:
+        tensors.append(dual_b.rhs2_tensor)
+    if dual_b.combined_tensor is not None:
+        tensors.append(dual_b.combined_tensor)
     if dual_b.interleaved_store is not None:
         tensors.append(dual_b.interleaved_store.tensor)
     return all(tensor_proven_base_alignment(env, t, (16,)) == 16 for t in tensors)
@@ -10005,7 +10122,11 @@ def prepare_cute_collective_lane_loop_suppression(
                 rhs_operand.terminal,
             ]
             if candidate.dual_b is not None:
-                rhs2_op = _analyze_mma_operand(candidate.dual_b.rhs2_node, env)
+                rhs2_op = _analyze_mma_operand(
+                    candidate.dual_b.rhs2_node,
+                    env,
+                    allow_slot_slice_rhs=candidate.dual_b.rhs_slot_axis is not None,
+                )
                 assert rhs2_op is not None, (
                     "matched dual-B secondary operand must remain analyzable"
                 )
@@ -15632,6 +15753,13 @@ class Tcgen05PipelinePlan:
     tcgen05_dual_b: bool = False
     tcgen05_dual_b_rhs2_name: str = ""
     tcgen05_dual_b_match: DualBMatch | None = None
+
+    @property
+    def tcgen05_dual_b_slot_axis(self) -> int | None:
+        if not self.tcgen05_dual_b or self.tcgen05_dual_b_match is None:
+            return None
+        return self.tcgen05_dual_b_match.rhs_slot_axis
+
     mma_impl: str
     acc_expr: ast.AST | None
     k_offset_var: str
@@ -18787,8 +18915,11 @@ def plan_tcgen05_pipeline(
                     )
                 )
             return Declined("dual-B stacked tcgen05 envelope not met")
-        tcgen05_dual_b_rhs2_name = df.tensor_arg(tcgen05_dual_b_match.rhs2_tensor).name
-        df.placeholder_args.add(tcgen05_dual_b_rhs2_name)
+        if tcgen05_dual_b_match.rhs_slot_axis is None:
+            tcgen05_dual_b_rhs2_name = df.tensor_arg(
+                tcgen05_dual_b_match.rhs2_tensor
+            ).name
+            df.placeholder_args.add(tcgen05_dual_b_rhs2_name)
     tcgen05_output_tma_store_proven = (
         tcgen05_dual_b
         or tcgen05_nm_orientation
@@ -21739,7 +21870,12 @@ def _ab_tma_wrapper_plan(
     }
     if plan.tcgen05_dual_b and plan.tcgen05_is_two_cta:
         ab_tma_plan["dual_b"] = True
-        ab_tma_plan["rhs2_name"] = plan.tcgen05_dual_b_rhs2_name
+        if plan.tcgen05_dual_b_slot_axis is not None:
+            assert plan.tcgen05_dual_b_match is not None
+            ab_tma_plan["rhs_slot_axis"] = plan.tcgen05_dual_b_slot_axis
+            ab_tma_plan["rhs_slot_rank"] = plan.tcgen05_dual_b_match.rhs_slot_rank
+        else:
+            ab_tma_plan["rhs2_name"] = plan.tcgen05_dual_b_rhs2_name
     if plan.tcgen05_cp_async_a:
         ab_tma_plan["a_cp_async"] = True
     if tma_clipped_edges:
@@ -21824,7 +21960,10 @@ def _ab_tma_wrapper_plan(
         ab_tma_plan["lhs_tma_order"] = _compose_axis_orders(
             plan.lhs_operand.source_to_logical_order, (0, 1)
         )
-    if plan.rhs_operand.is_leading_passthrough:
+    if (
+        plan.rhs_operand.is_leading_passthrough
+        and plan.tcgen05_dual_b_slot_axis is None
+    ):
         order = plan.rhs_operand.source_to_logical_order
         ab_tma_plan["rhs_tma_order"] = (
             _compose_axis_orders(order, (2, 1, 0)) if order is not None else (2, 1, 0)
@@ -26149,7 +26288,11 @@ def _emit_mma_pipeline(
         and not plan.rhs_rank3_segment_metadata
         and not plan.tcgen05_nm_orientation
         and (plan.tcgen05_static_full_tiles or plan.tcgen05_flat_edge_tma)
-        and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+        and (
+            plan.analysis is None
+            or not plan.analysis.has_leading_passthrough
+            or plan.tcgen05_dual_b
+        )
         and plan.tcgen05_subtile_count == 1
         and tcgen05_epi_warp_groups_value == 1
         and tcgen05_epi_warps_per_group_value > 0
@@ -27070,10 +27213,18 @@ def _emit_mma_pipeline(
                 ab_wrapper_plan["kernel_args"] = ab_kernel_args
                 if dual_b_one_cta:
                     rhs0_name = cast("str", ab_wrapper_plan["rhs_name"])
-                    ab_wrapper_plan["rhs_member_names"] = [
-                        rhs0_name,
-                        plan.tcgen05_dual_b_rhs2_name,
-                    ]
+                    if plan.tcgen05_dual_b_slot_axis is not None:
+                        assert plan.tcgen05_dual_b_match is not None
+                        ab_wrapper_plan["rhs_member_names"] = [rhs0_name, rhs0_name]
+                        ab_wrapper_plan["rhs_slot_axis"] = plan.tcgen05_dual_b_slot_axis
+                        ab_wrapper_plan["rhs_slot_rank"] = (
+                            plan.tcgen05_dual_b_match.rhs_slot_rank
+                        )
+                    else:
+                        ab_wrapper_plan["rhs_member_names"] = [
+                            rhs0_name,
+                            plan.tcgen05_dual_b_rhs2_name,
+                        ]
                 else:
                     ab_wrapper_plan[
                         "lhs_member_names"
@@ -29897,9 +30048,20 @@ def _emit_mma_pipeline(
             suffix.append(sync_stmt)
             emitted.per_tile.append(sync_stmt)
             if tcgen05_split_k:
+                split_k_batch_count = (
+                    int(plan.rhs_operand.source_fake.shape[0])
+                    if (
+                        plan.tcgen05_dual_b
+                        and plan.analysis is not None
+                        and plan.analysis.has_leading_passthrough
+                    )
+                    else 1
+                )
                 tcgen05_split_k_output_tiles = (
-                    -(-plan.m_size // plan.tcgen05_mma_bm)
-                ) * (-(-plan.n_size // plan.tcgen05_source_bn))
+                    split_k_batch_count
+                    * (-(-plan.m_size // plan.tcgen05_mma_bm))
+                    * (-(-plan.n_size // plan.tcgen05_source_bn))
+                )
                 exchange_src = render_split_k_exchange(
                     splits=tcgen05_split_k_value,
                     tiles=tcgen05_split_k_output_tiles,

@@ -427,6 +427,7 @@
  "test/test_cute_tcgen05_colvec_aux_cuda.py": 7.9,
  "test/test_cute_tcgen05_direct_entry_tma_operands.py": 9.6,
  "test/test_cute_tcgen05_dual_b.py": 24.0,
+ "test/test_cute_tcgen05_dual_b_rope.py": 17.7,
  "test/test_cute_tcgen05_fallback_cluster.py": 29.6,
  "test/test_cute_tcgen05_fixed_chain.py": 12.4,
  "test/test_cute_tcgen05_fixed_cost.py": 21.0,

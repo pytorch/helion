@@ -277,13 +277,23 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"layout=cute.make_layout({hier_shape}, stride={hier_stride}))"
         )
     elif bool(plan.get("d_interleaved_pair")):
-        # Interleaved pair destination [M, I, 2] viewed as contiguous [M, 2*I].
-        d_tensor_name = f"{kernel_args[0]}_d_pair"
-        ctx.body.append(
-            f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
-            f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
-            f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
-        )
+        # Interleaved pair destination: [M, I, 2] viewed as [M, 2*I], or
+        # batched [M, H, J, 2] (d_leading_passthrough) viewed as [M, 2*J, H].
+        if bool(plan.get("d_leading_passthrough")):
+            d_tensor_name = f"{kernel_args[0]}_d_pair_b"
+            ctx.body.append(
+                f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+                "layout=cute.make_layout("
+                f"(arg{d_idx}_shape0, arg{d_idx}_shape2 * 2, arg{d_idx}_shape1), "
+                f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride3, arg{d_idx}_stride1)))"
+            )
+        else:
+            d_tensor_name = f"{kernel_args[0]}_d_pair"
+            ctx.body.append(
+                f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+                f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
+                f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
+            )
     elif bool(plan.get("d_leading_passthrough")):
         d_tensor_name = f"{kernel_args[0]}_d_tma"
         if (d_extents := plan.get("d_extents")) is None:
@@ -759,6 +769,13 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     lhs_member_idxs = cast("list[int] | None", plan.get("lhs_member_idxs"))
     # 2-CTA dual-B specialization (CTA 0 loads B0, CTA 1 loads B1 — 1 B copy/CTA).
     dual_b = bool(plan.get("dual_b"))
+    raw_slot_axis = plan.get("rhs_slot_axis")
+    rhs_slot_axis: int | None = (
+        int(cast("int", raw_slot_axis)) if raw_slot_axis is not None else None
+    )
+    rhs_slot_rank: int | None = (
+        ctx.plan_int("rhs_slot_rank") if rhs_slot_axis is not None else None
+    )
     tma_atom_b2 = ""
     tma_tensor_b2 = ""
     rhs2_idx: int | None = None
@@ -802,7 +819,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             tma_atom_b2,
             tma_tensor_b2,
         ) = kernel_args
-        rhs2_idx = ctx.plan_int("rhs2_idx")
+        rhs2_idx = None if rhs_slot_axis is not None else ctx.plan_int("rhs2_idx")
     else:
         assert len(kernel_args) == 4
         tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = kernel_args
@@ -1020,11 +1037,26 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     )
     if lhs_tma_order is not None and lhs_member_idxs is None:
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
-    if rhs_tma_order is not None and member_idxs is None:
+    if rhs_tma_order is not None and member_idxs is None and rhs_slot_axis is None:
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
     rhs2_tma = f"{tma_atom_b2}_rhs_tma" if dual_b else ""
     rhs2_tma_setup_lines: tuple[str, ...] = ()
-    if dual_b:
+    if dual_b and rhs_slot_axis is not None:
+        assert rhs_slot_rank is not None
+        # 2-slot RHS view (rank 3 [2, J, K]/[J, 2, K] or rank 4
+        # [H, 2, J, K]/[H, J, 2, K]): expose slot 0 and slot 1 as two
+        # TensorMap views over the single tensor argument.
+        rhs_tma_setup = (
+            _rhs_slot_view_line(
+                rhs_tma, rhs_idx, 0, slot_axis=rhs_slot_axis, rank=rhs_slot_rank
+            ),
+        )
+        rhs2_tma_setup_lines = (
+            _rhs_slot_view_line(
+                rhs2_tma, rhs_idx, 1, slot_axis=rhs_slot_axis, rank=rhs_slot_rank
+            ),
+        )
+    elif dual_b:
         assert rhs2_idx is not None
         if rhs_tma_order is not None:
             ctx.append_permuted_cute_tensor_view(rhs2_tma, rhs2_idx, rhs_tma_order)
@@ -1050,7 +1082,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     rhs_tma_setup_lines = (
         ()
         if member_idxs is not None
-        or rhs_tma_order is not None
+        or (rhs_tma_order is not None and rhs_slot_axis is None)
         or rhs_tma_flat is not None
         else rhs_tma_setup
     )
@@ -1218,6 +1250,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             input_dtype=input_dtype,
             rhs_tma_order=rhs_tma_order,
             b_k_major=b_k_major,
+            rhs_slot_axis=rhs_slot_axis,
+            rhs_slot_rank=rhs_slot_rank,
         )
     if lhs_member_idxs is not None:
         # Member-major tiles over the members' own A: each member's
@@ -1240,6 +1274,38 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     ctx.call_args.extend(kernel_args)
 
 
+def _rhs_slot_view_line(
+    view_name: str,
+    arg_idx: int,
+    slot: int,
+    *,
+    slot_axis: int,
+    rank: int,
+) -> str:
+    """Emit a Cute tensor view slicing ``slot`` (0 or 1) along ``slot_axis`` of
+    a rank-3 ``[2, J, K]``/``[J, 2, K]`` or rank-4 ``[H, 2, J, K]``/``[H, J, 2, K]``
+    K-major RHS argument."""
+    ptr = (
+        f"arg{arg_idx}.iterator"
+        if slot == 0
+        else f"arg{arg_idx}.iterator + arg{arg_idx}_stride{slot_axis}"
+    )
+    if rank == 3:
+        n_dim = 1 if slot_axis == 0 else 0
+        layout = (
+            f"cute.make_layout((arg{arg_idx}_shape{n_dim}, arg{arg_idx}_shape2), "
+            f"stride=(arg{arg_idx}_stride{n_dim}, arg{arg_idx}_stride2))"
+        )
+    else:
+        assert rank == 4
+        n_dim = 2 if slot_axis == 1 else 1
+        layout = (
+            f"cute.make_layout((arg{arg_idx}_shape{n_dim}, arg{arg_idx}_shape3, arg{arg_idx}_shape0), "
+            f"stride=(arg{arg_idx}_stride{n_dim}, arg{arg_idx}_stride3, arg{arg_idx}_stride0))"
+        )
+    return f"    {view_name} = cute.make_tensor({ptr}, layout={layout})"
+
+
 def _emit_member_b_atoms(
     ctx: HostWrapperContext,
     *,
@@ -1251,6 +1317,8 @@ def _emit_member_b_atoms(
     input_dtype: str,
     rhs_tma_order: tuple[int, ...] | None,
     b_k_major: bool,
+    rhs_slot_axis: int | None = None,
+    rhs_slot_rank: int | None = None,
 ) -> None:
     """A members loop's (or 1-CTA dual-B's) B atoms: each member's
     ``(bm, member_bn)`` tile through a tiled MMA of that width, so each CTA
@@ -1281,7 +1349,14 @@ def _emit_member_b_atoms(
     for g, idx in enumerate(member_idxs):
         atom, tensor = member_args[2 * g], member_args[2 * g + 1]
         rhs = f"{atom}_rhs_tma"
-        if rhs_tma_order is not None:
+        if rhs_slot_axis is not None:
+            assert rhs_slot_rank is not None
+            ctx.body.append(
+                _rhs_slot_view_line(
+                    rhs, idx, g, slot_axis=rhs_slot_axis, rank=rhs_slot_rank
+                )
+            )
+        elif rhs_tma_order is not None:
             ctx.append_permuted_cute_tensor_view(rhs, idx, rhs_tma_order)
         else:
             ctx.body.append(

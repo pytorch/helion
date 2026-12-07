@@ -3330,8 +3330,9 @@ def _split_k_refusal(
     if (
         config.get("pid_type", "flat") == "flat"
         and state.split_k_plain_body
-        # a batched GEMM (a batch of one too) leaves the search's choices
-        and not state.matmul_has_leading_passthrough
+        # a batched GEMM (a batch of one too) leaves the search's choices,
+        # except dual-B which sizes its split-K output tiles by batch * M * N
+        and (not state.matmul_has_leading_passthrough or state.dual_b_count > 1)
         and k_tiles >= split
     ):
         return None

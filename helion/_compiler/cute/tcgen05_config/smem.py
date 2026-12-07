@@ -2657,7 +2657,9 @@ def max_ab_stages_that_fit(
         # buffer; charge any dual-B epilogue SMEM (sD, sPre/sPre1, bm=128
         # sXchg) that exceeds that reservation.
         base_epi_bytes = 128 * 32 * 2 * out_elem_bytes
-        actual_epi_bytes = epi_m * 32 * 2 * out_elem_bytes
+        actual_epi_bytes = (
+            0 if state.dual_b_interleaved_only else (epi_m * 32 * 2 * out_elem_bytes)
+        )
         if state.dual_b_has_preact:
             actual_epi_bytes += epi_m * 64 * 2 * pre_elem_bytes
         if cluster_m == 2 and bm == 128:

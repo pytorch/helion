@@ -1073,10 +1073,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 if (dual_b is not None and dual_b.interleaved_store is not None)
                 else 0
             )
+            dual_b_interleaved_only = (
+                dual_b is not None and dual_b.combined_store is None
+            )
             output_store_facts = (
                 (
-                    dual_b.combined_tensor.element_size(),
-                    2 if dual_b_has_preact else 1,
+                    dual_b.primary_output_tensor.element_size(),
+                    2 if (dual_b_has_preact and not dual_b_interleaved_only) else 1,
                 )
                 if dual_b is not None
                 else _cute_tcgen05_output_store_facts(device_ir, mma_node)
@@ -1140,6 +1143,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 dual_b_count=2 if is_dual_b else 1,
                 dual_b_has_preact=dual_b_has_preact,
                 dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
+                dual_b_interleaved_only=dual_b_interleaved_only,
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
