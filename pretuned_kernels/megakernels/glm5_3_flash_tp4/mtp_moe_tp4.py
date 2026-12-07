@@ -858,7 +858,11 @@ ROWS_SCRATCH_ORDER = (
 
 def kernel_for(tokens: int):
     """The kernel of ``tokens`` rows: ``glmf_mtp_moe_tp4`` (one row: per-pick slot
-    halves) or ``glmf_mtp_moe_rows_tp4`` (distinct-expert slots)."""
+    halves) or ``glmf_mtp_moe_rows_tp4`` (distinct-expert slots). Two kernels on
+    purpose: at one row, where every pick is its own expert, the rows kernel's
+    distinct-expert bookkeeping (row bitmaps, slot assignment, empty slots) costs
+    2.0 us a launch (4-rank GB300, ABBA: 34.0-34.5 vs 32.0-32.5 us), and the one-row
+    kernel serves the one-request draft steps."""
     return glmf_mtp_moe_tp4 if tokens == 1 else glmf_mtp_moe_rows_tp4
 
 
