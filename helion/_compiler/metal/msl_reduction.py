@@ -21,8 +21,9 @@ rather than assuming that SIMD lane order is index order.
 The one primitive it does *not* reuse is ``c10::metal::threadgroup_*``: that
 helper re-reduces with a partially populated SIMD group, which the ``long``
 emulation mis-handles.  ``HELION_TG_REDUCE`` below builds the same two-stage
-reduction on top of ``c10::metal::simd_*``; its second stage never runs on a
-partially populated SIMD group.
+reduction on top of ``helion_red``'s ``simd_*`` wrappers (``c10::metal``'s for
+the numeric kinds, Metal's ``simd_any`` for votes); its second stage never
+runs on a partially populated SIMD group.
 """
 
 from __future__ import annotations
@@ -38,8 +39,8 @@ REDUCTION_C10 = frozenset(
     {"simd_sum", "simd_prod", "simd_max", "simd_min", "max", "min", "simdgroup_size"}
 )
 
-#: Reduction kinds that map onto a ``c10::metal::`` primitive.
-SUPPORTED_REDUCTIONS = frozenset({"sum", "prod", "max", "min"})
+#: Reduction kinds with a Metal group implementation.
+SUPPORTED_REDUCTIONS = frozenset({"sum", "prod", "max", "min", "any"})
 SUPPORTED_ARGREDUCTIONS = frozenset({"argmin", "argmax"})
 
 #: MSL namespace holding Helion's reduction entry points.  Every reduction the
@@ -133,6 +134,13 @@ HELION_SIMD_REDUCE(max)
 HELION_SIMD_REDUCE(min)
 #undef HELION_SIMD_REDUCE
 
+// Bool reductions accumulate in int, since the segmented path shuffles values.
+// Whole SIMD groups can still use Metal's native boolean vote.
+template <typename T>
+inline T simd_any(T v) {
+  return T(::metal::simd_any(bool(v)));
+}
+
 // Metal has no 64-bit simd_shuffle_xor overload; shuffle the halves instead.
 template <typename T>
 inline T sxor(T v, ushort m) {
@@ -166,6 +174,7 @@ HELION_SEG_REDUCE(sum, v + o)
 HELION_SEG_REDUCE(prod, v * o)
 HELION_SEG_REDUCE(max, ::c10::metal::max(v, o))
 HELION_SEG_REDUCE(min, ::c10::metal::min(v, o))
+HELION_SEG_REDUCE(any, v | o)
 #undef HELION_SEG_REDUCE
 
 // "Is this the extremum?" -- NaN counts as one, matching torch and
@@ -258,7 +267,7 @@ inline float min_identity<float>() { return ::metal::numeric_limits<float>::infi
     constexpr uint w = ::c10::metal::simdgroup_size;                         \\
     const uint groups = size / w;                                            \\
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);       \\
-    T part = ::c10::metal::simd_##NAME(v);                                   \\
+    T part = simd_##NAME(v);                                                 \\
     if (idx % w == 0) {                                                      \\
       buf[idx / w] = part;                                                   \\
     }                                                                        \\
@@ -273,12 +282,13 @@ inline float min_identity<float>() { return ::metal::numeric_limits<float>::infi
     }                                                                        \\
     const uint lane = idx % w;                                               \\
     T slot = lane < groups ? buf[lane] : T(IDENTITY);                        \\
-    return ::c10::metal::simd_##NAME(slot);                                  \\
+    return simd_##NAME(slot);                                               \\
   }
 HELION_TG_REDUCE(sum, 0, acc + o)
 HELION_TG_REDUCE(prod, 1, acc * o)
 HELION_TG_REDUCE(max, max_identity<T>(), ::c10::metal::max(acc, o))
 HELION_TG_REDUCE(min, min_identity<T>(), ::c10::metal::min(acc, o))
+HELION_TG_REDUCE(any, 0, acc | o)
 #undef HELION_TG_REDUCE
 
 // Reduction over runs of `span` consecutive lanes: the seg/simd/tg tier for
@@ -302,6 +312,7 @@ HELION_LANE_REDUCE(sum)
 HELION_LANE_REDUCE(prod)
 HELION_LANE_REDUCE(max)
 HELION_LANE_REDUCE(min)
+HELION_LANE_REDUCE(any)
 #undef HELION_LANE_REDUCE
 
 // Reduction over the runs of positions `below` apart in aligned groups of
@@ -343,6 +354,7 @@ HELION_STRIDED_REDUCE(sum, v + o)
 HELION_STRIDED_REDUCE(prod, v * o)
 HELION_STRIDED_REDUCE(max, ::c10::metal::max(v, o))
 HELION_STRIDED_REDUCE(min, ::c10::metal::min(v, o))
+HELION_STRIDED_REDUCE(any, v | o)
 #undef HELION_STRIDED_REDUCE
 
 // Reduce the launched axis. Non-contributing positions enter with the identity.
@@ -397,6 +409,7 @@ HELION_GROUP_REDUCE(sum, 0, v + o)
 HELION_GROUP_REDUCE(prod, 1, v * o)
 HELION_GROUP_REDUCE(max, max_identity<T>(), ::c10::metal::max(v, o))
 HELION_GROUP_REDUCE(min, min_identity<T>(), ::c10::metal::min(v, o))
+HELION_GROUP_REDUCE(any, 0, v | o)
 #undef HELION_GROUP_REDUCE
 
 // Argreductions compose the same collective twice. Masked identities cannot

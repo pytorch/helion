@@ -274,6 +274,14 @@ def canonical_block(size: int | torch.SymInt) -> int | None:
     return None if block_id is None else env.canonical_block_id(block_id)
 
 
+def same_axis_layout(size: int | torch.SymInt, other: int | torch.SymInt) -> bool:
+    """Whether two dims map elements to the same threads in the same order."""
+    block, other_block = canonical_block(size), canonical_block(other)
+    if block is not None or other_block is not None:
+        return block == other_block
+    return CompileEnvironment.current().known_equal(size, other)
+
+
 def _is_tile(size: int | torch.SymInt) -> bool:
     """Whether *size* is a tile's dim.  A ``:`` slice is a plain int in traced
     values but its reduction block in an access shape, so a reduction block
