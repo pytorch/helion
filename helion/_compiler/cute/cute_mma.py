@@ -164,7 +164,9 @@ from .simt_gemm import mark_simt_gemm
 from .simt_gemm import simt_mma_requested
 from .simt_gemm import simt_owned_loop_declined
 from .split_k_exchange import render_split_k_exchange
+from .split_k_exchange import render_split_k_exchange_persistent
 from .split_k_exchange import render_split_k_prologue
+from .split_k_exchange import render_split_k_store_addend
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
@@ -21290,8 +21292,20 @@ def _emit_mma_pipeline(
                 and plan.tcgen05_cluster_n == 1
                 else None
             )
+        # ``tcgen05_split_k`` on a persistent pid type: the scheduler's L
+        # extent carries every output tile's K splits as separate work units
+        # (``CuteTcgen05MatmulPlan.persistent_split_k``), so the grid's units
+        # are its tiles times the split.
+        tcgen05_persistent_split_k_value = (
+            plan.knobs.int_or(plan.knobs.split_k, 1)
+            if plan.tcgen05_pid_is_persistent and plan.tcgen05_cluster_split_k == 1
+            else 1
+        )
         one_shot_work_ctas = (
-            one_shot_m_slots * one_shot_n_slots * one_shot_l_slots
+            one_shot_m_slots
+            * one_shot_n_slots
+            * one_shot_l_slots
+            * tcgen05_persistent_split_k_value
             if one_shot_l_slots is not None
             else None
         )
@@ -21366,6 +21380,10 @@ def _emit_mma_pipeline(
                 or plan.tcgen05_use_cluster_deferred_pipelines
             )
             and tcgen05_one_shot_role_scheduler
+            # A persistent split's non-last units skip the store whose last
+            # subtile would free TMEM: the post-loop teardown frees it on
+            # every CTA instead.
+            and tcgen05_persistent_split_k_value == 1
             and plan.tcgen05_static_full_tiles
             and plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_m_subtile_count == 1
@@ -21935,6 +21953,20 @@ def _emit_mma_pipeline(
                 else None
             )
         )
+        tcgen05_persistent_split_k_names: tuple[str, ...] = ()
+        if tcgen05_persistent_split_k_value > 1:
+            # (split index, K-tile range, K range): every role assigns them
+            # per work unit (``Tcgen05PersistentProgramIDs``)
+            tcgen05_persistent_split_k_names = tuple(
+                df.new_var(name)
+                for name in (
+                    "tcgen05_split_k_idx",
+                    "tcgen05_split_k_tile_begin",
+                    "tcgen05_split_k_tile_end",
+                    "tcgen05_split_k_begin",
+                    "tcgen05_split_k_end",
+                )
+            )
         tcgen05_matmul_plan = CuteTcgen05MatmulPlan(
             bm=plan.tcgen05_mma_bm,
             bn=plan.tcgen05_mma_bn,
@@ -21975,6 +22007,15 @@ def _emit_mma_pipeline(
             persistence_model=tcgen05_persistence_model_for_plan,
             cluster_n=plan.tcgen05_cluster_n,
             cluster_split_k=plan.tcgen05_cluster_split_k,
+            persistent_split_k=tcgen05_persistent_split_k_value,
+            persistent_split_k_names=tcgen05_persistent_split_k_names,
+            persistent_split_k_geometry=(
+                (plan.k_total_size + plan.bk - 1) // plan.bk,
+                plan.bk,
+                plan.k_total_size,
+            )
+            if tcgen05_persistent_split_k_value > 1
+            else None,
             fallback_cluster=plan.tcgen05_fallback_cluster,
             l2_swizzle_size=tcgen05_plan_l2_swizzle_size,
             tma_store_full_tiles_only=tcgen05_tma_store_full_tiles_only,
@@ -23368,21 +23409,42 @@ def _emit_mma_pipeline(
     # pipeline (inline producer) over a plain rank-2 MN-oriented GEMM with
     # full or ragged tiles, one epilogue warp group, and a K loop at least
     # ``split_k`` tiles deep.  The strict normalizer (``_normalize_split_k``)
-    # refuses the config-level half -- a non-flat pid type, a body with a
-    # side effect beside the tile store, too few K tiles -- ahead of this
+    # refuses the config-level half -- a non-flat, non-persistent pid type
+    # (persistent pid types go to ``_persistent_split_k_refusal``), a body with
+    # a side effect beside the tile store, too few K tiles -- ahead of this
     # gate, which keeps the plan facts.
     tcgen05_split_k_value = plan.knobs.int_or(plan.knobs.split_k, 1)
     # ``tcgen05_cluster_split_k``: the 4-CTA cluster's two pairs split one
     # output tile's K (see below); ``tcgen05_split_k`` alone is the flat
     # grid's split.
     tcgen05_cluster_split_k = plan.tcgen05_cluster_split_k > 1
-    tcgen05_split_k = tcgen05_split_k_value > 1 and not tcgen05_cluster_split_k
-    tcgen05_split_k_idx = df.new_var("tcgen05_split_k_idx")
+    # ``tcgen05_split_k`` on a persistent pid type: each split is a work unit
+    # of the persistent scheduler (``CuteTcgen05MatmulPlan.persistent_split_k``);
+    # ``tcgen05_split_k`` below is the flat grid's split only.
+    tcgen05_persistent_split_k = (
+        tcgen05_matmul_plan is not None and tcgen05_matmul_plan.persistent_split_k > 1
+    )
+    tcgen05_split_k = (
+        tcgen05_split_k_value > 1
+        and not tcgen05_cluster_split_k
+        and not tcgen05_persistent_split_k
+    )
     tcgen05_split_k_tile = df.new_var("tcgen05_split_k_tile")
-    tcgen05_split_k_tile_begin = df.new_var("tcgen05_split_k_tile_begin")
-    tcgen05_split_k_tile_end = df.new_var("tcgen05_split_k_tile_end")
-    tcgen05_split_k_begin = df.new_var("tcgen05_split_k_begin")
-    tcgen05_split_k_end = df.new_var("tcgen05_split_k_end")
+    if tcgen05_persistent_split_k:
+        assert tcgen05_matmul_plan is not None
+        (
+            tcgen05_split_k_idx,
+            tcgen05_split_k_tile_begin,
+            tcgen05_split_k_tile_end,
+            tcgen05_split_k_begin,
+            tcgen05_split_k_end,
+        ) = tcgen05_matmul_plan.persistent_split_k_names
+    else:
+        tcgen05_split_k_idx = df.new_var("tcgen05_split_k_idx")
+        tcgen05_split_k_tile_begin = df.new_var("tcgen05_split_k_tile_begin")
+        tcgen05_split_k_tile_end = df.new_var("tcgen05_split_k_tile_end")
+        tcgen05_split_k_begin = df.new_var("tcgen05_split_k_begin")
+        tcgen05_split_k_end = df.new_var("tcgen05_split_k_end")
     tcgen05_split_k_last = df.new_var("tcgen05_split_k_last")
     tcgen05_split_k_flag = df.new_var("tcgen05_split_k_flag")
     tcgen05_split_k_workspace = df.new_var("tcgen05_split_k_workspace")
@@ -23413,6 +23475,57 @@ def _emit_mma_pipeline(
         )
     if tcgen05_split_k:
         df.cute_state.tcgen05.split_k_applied = True
+    # The persistent split: the scheduler hands out (output tile, split)
+    # units, every role walks its unit's K range and the epilogue role
+    # exchanges the partials (``split_k_exchange.render_split_k_exchange_persistent``)
+    # ahead of the store, which only the tile's last split (its reducer)
+    # runs.  Validated envelope: the role-local persistent pipeline
+    # (TMA-load, MMA and epilogue roles, one-CTA or CtaGroup.TWO pairs) on
+    # the static scheduler (no scheduler warp or CLC) over a plain unbatched
+    # rank-2 GEMM of whole tiles, the plain TMA-store epilogue of one warp
+    # group, and a K loop at least ``split_k`` tiles deep.
+    if tcgen05_persistent_split_k and not (
+        plan.mma_impl == "tcgen05"
+        and plan.tcgen05_use_tma_pipeline
+        and plan.tcgen05_use_role_local_persistent_body
+        and plan.tcgen05_use_role_local_tma_producer
+        and plan.tcgen05_use_role_local_epi
+        and tcgen05_matmul_plan is not None
+        and tcgen05_matmul_plan.scheduler_warp_count == 0
+        and tcgen05_matmul_plan.store_warp_count == 0
+        and tcgen05_matmul_plan.c_input_warp_count == 0
+        and not tcgen05_matmul_plan.is_clc_persistent
+        and plan.tcgen05_cluster_n == 1
+        and grouped_mode is None
+        and plan.tcgen05_grouped_plan is None
+        and plan.row_union_plan is None
+        and not plan.rhs_rank3_segment_metadata
+        and not plan.tcgen05_nm_orientation
+        and plan.tcgen05_static_full_tiles
+        and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+        and plan.tcgen05_m_subtile_count == 1
+        and not plan.tcgen05_cp_async_a
+        and not plan.knobs.ab_startup_prefill
+        and not plan.knobs.materialized_pdl
+        and tcgen05_epi_warp_groups_value == 1
+        and plan.tcgen05_use_tma_store_epilogue
+        # a grid of co-resident CTAs: a reducer waits on producers dealt to
+        # other CTAs, which a second hardware wave would not start
+        and plan.knobs.num_sm_multiplier == 1
+        # the producers copy TMEM out through the store's own T2R partition
+        # (``SPLIT_K_STORE_T2R_PARTITION``), which only the normal store sets up
+        and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
+        and tcgen05_split_k_tiles_total >= tcgen05_split_k_value
+    ):
+        raise exc.InvalidConfig(
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY}={tcgen05_split_k_value} on a persistent "
+            "pid type requires the role-local persistent tcgen05 pipeline "
+            "(one-CTA or CtaGroup.TWO, tcgen05_cluster_n=1) on the static "
+            "scheduler of co-resident CTAs (num_sm_multiplier=1) over a plain "
+            "unbatched rank-2 GEMM of whole tiles, with one epilogue warp "
+            "group, the TMA-store epilogue (tcgen05_c_store_mode='normal') and "
+            f"at least {tcgen05_split_k_value} K tiles"
+        )
     # The K-split cluster: pair ``p`` of the (2, 2, 1) cluster (its N-lane
     # coordinate) runs K tiles ``[p * K / 2, (p + 1) * K / 2)`` of the
     # cluster's output tile and the two exchange half the tile's fp32
@@ -23464,7 +23577,11 @@ def _emit_mma_pipeline(
             "TMA-store epilogue (tcgen05_c_store_mode='normal', an output a "
             "TensorMap addresses)"
         )
-    tcgen05_k_slice = tcgen05_split_k or tcgen05_cluster_split_k
+    tcgen05_k_slice = (
+        tcgen05_split_k or tcgen05_cluster_split_k or tcgen05_persistent_split_k
+    )
+    tcgen05_persistent_split_k_exchange = ""
+    tcgen05_split_k_addend = ""
     split_k_offset = f"{tcgen05_split_k_begin} + " if tcgen05_k_slice else ""
     split_k_tile_offset = f"{tcgen05_split_k_tile_begin} + " if tcgen05_k_slice else ""
     split_k_rel = f" - {tcgen05_split_k_begin}" if tcgen05_k_slice else ""
@@ -25340,10 +25457,11 @@ def _emit_mma_pipeline(
                                 tcgen05_clc_throttle_credit,
                                 tma_load=plan.tcgen05_use_role_local_tma_producer,
                             )
-                        if tcgen05_cluster_split_k:
+                        if tcgen05_cluster_split_k or tcgen05_persistent_split_k:
                             # Both the TMA-load role's and the MMA role's K
                             # loops (clones of this header) walk the pair's
-                            # half:
+                            # half (the persistent split: the unit's split,
+                            # whose range every role assigns per unit):
                             #     for tile_offset_2 in range(tcgen05_split_k_begin, tcgen05_split_k_end, cutlass.Int32(_BLOCK_SIZE_2)):
                             k_loop_iter = plan.device_loop.for_node.iter
                             assert isinstance(k_loop_iter, ast.Call)
@@ -26659,6 +26777,76 @@ def _emit_mma_pipeline(
                 df.wrapper_only_param_annotations[tcgen05_split_k_workspace] = (
                     "cutlass.Int64"
                 )
+            if tcgen05_persistent_split_k:
+                # The epilogue role runs the exchange ahead of the tile store
+                # (``CuteTcgen05StoreValue.split_k_exchange``).
+                tcgen05_psk_m_tiles = -(-plan.m_size // plan.tcgen05_mma_bm)
+                tcgen05_psk_tiles = tcgen05_psk_m_tiles * (
+                    -(-plan.n_size // plan.tcgen05_mma_bn)
+                )
+                tcgen05_psk_slots = 2 if plan.tcgen05_is_two_cta else 1
+                tcgen05_persistent_split_k_exchange = render_split_k_exchange_persistent(
+                    splits=tcgen05_split_k_value,
+                    tiles=tcgen05_psk_tiles,
+                    cta_slots=tcgen05_psk_slots,
+                    cta_rank=(
+                        "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+                        if plan.tcgen05_is_two_cta
+                        else "cutlass.Int32(0)"
+                    ),
+                    mma_m=plan.tcgen05_mma_bm,
+                    bn=plan.tcgen05_mma_bn,
+                    epi_threads=32 * tcgen05_epi_warps_per_group_value,
+                    barrier_id=TCGEN05_SPLIT_K_BARRIER_ID,
+                    workspace=tcgen05_split_k_workspace,
+                    idx=tcgen05_split_k_idx,
+                    tile=tcgen05_split_k_tile,
+                    tile_expr=(
+                        f"{plan.m_offset_var} // cutlass.Int32({plan.tcgen05_mma_bm}) + "
+                        f"{plan.n_offset_var} // cutlass.Int32({plan.tcgen05_mma_bn}) "
+                        f"* cutlass.Int32({tcgen05_psk_m_tiles})"
+                    ),
+                    last=tcgen05_split_k_last,
+                    epi_tidx=epi_tidx,
+                    thr_mma=plan.thr_mma,
+                    epilogue_rest_mode=plan.tcgen05_plan.epilogue_rest_mode,
+                    acc_pipeline=plan.tcgen05_plan.acc_pipeline,
+                    acc_consumer_state=plan.tcgen05_plan.acc_consumer_state,
+                )
+                tcgen05_split_k_addend = render_split_k_store_addend(
+                    splits=tcgen05_split_k_value,
+                    cta_slots=tcgen05_psk_slots,
+                    cta_rank=(
+                        "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+                        if plan.tcgen05_is_two_cta
+                        else "cutlass.Int32(0)"
+                    ),
+                    epi_threads=32 * tcgen05_epi_warps_per_group_value,
+                    epi_tidx=epi_tidx,
+                    workspace=tcgen05_split_k_workspace,
+                    idx=tcgen05_split_k_idx,
+                    tile=tcgen05_split_k_tile,
+                )
+                cute_codegen_state(cg).wrapper_plans.append(
+                    {
+                        "kind": "helion_tcgen05_split_k",
+                        "param": tcgen05_split_k_workspace,
+                        "splits": tcgen05_split_k_value,
+                        # Per (output tile, CTA slot): the exchange baked the
+                        # counter offset from this count.
+                        "tiles": tcgen05_psk_tiles * tcgen05_psk_slots,
+                        "tile_elems": plan.tcgen05_mma_bm
+                        // tcgen05_psk_slots
+                        * plan.tcgen05_mma_bn,
+                        # The persistent grid holds no CTA per unit; its
+                        # counters are reset by each tile's reducer.
+                        "persistent": True,
+                    }
+                )
+                df.wrapper_only_params.append(tcgen05_split_k_workspace)
+                df.wrapper_only_param_annotations[tcgen05_split_k_workspace] = (
+                    "cutlass.Int64"
+                )
 
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
@@ -26924,7 +27112,11 @@ def _emit_mma_pipeline(
                     if plan.rhs_rank3_worklist_store_info is not None
                     else None
                 ),
-                split_k_last=tcgen05_split_k_last if tcgen05_split_k else "",
+                split_k_last=tcgen05_split_k_last
+                if tcgen05_split_k or tcgen05_persistent_split_k
+                else "",
+                split_k_exchange=tcgen05_persistent_split_k_exchange,
+                split_k_addend=tcgen05_split_k_addend,
             ),
         )
         if fx_node is not None:

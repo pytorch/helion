@@ -45,6 +45,7 @@ from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from ..loop_nesting import k_loop_branches
 from ..loop_nesting import k_loop_in_a_loop
+from ..split_k_exchange import render_split_k_prologue_persistent
 from ..state import cute_env_state
 from ..strategies import TCGEN05_BATCH_RASTER_DEFAULT
 from ..strategies import TCGEN05_BATCH_RASTER_SLOWEST
@@ -655,6 +656,45 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             return 1
         return tcgen05_cluster_split_k(config)
 
+    def _tcgen05_persistent_split_k(self) -> int:
+        """K splits per output tile of a persistent ``tcgen05_split_k``
+        (``CuteTcgen05MatmulPlan.persistent_split_k``), each a work unit of
+        the scheduler's dim 2; 1 before the plan is registered (the decisions
+        made ahead of it read dims 0 and 1 only)."""
+        plan = self._tcgen05_plan()
+        return plan.persistent_split_k if plan is not None else 1
+
+    def _tcgen05_persistent_split_k_stmts(self, work_tile_var: str) -> list[ast.stmt]:
+        """The unit's split index and K range, read from the work tile's
+        dim 2 (``split_k_exchange.render_split_k_prologue_persistent``)::
+
+            tcgen05_split_k_idx = cutlass.Int32(work_tile.tile_idx[2])
+            tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(85) + ...
+            ...
+            tcgen05_split_k_end = cutlass.min(tcgen05_split_k_tile_end * ...)
+        """
+        plan = self._tcgen05_plan()
+        if plan is None or plan.persistent_split_k <= 1:
+            return []
+        assert plan.persistent_split_k_geometry is not None
+        k_tiles, bk, k_size = plan.persistent_split_k_geometry
+        idx, tile_begin, tile_end, k_begin, k_end = plan.persistent_split_k_names
+        return [
+            statement_from_string(line)
+            for line in render_split_k_prologue_persistent(
+                splits=plan.persistent_split_k,
+                k_tiles=k_tiles,
+                bk=bk,
+                k_size=k_size,
+                split_coord=f"{work_tile_var}.tile_idx[2]",
+                idx=idx,
+                tile_begin=tile_begin,
+                tile_end=tile_end,
+                k_begin=k_begin,
+                k_end=k_end,
+            )
+        ]
+
     def _tcgen05_fallback_cluster(self) -> bool:
         """``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its
         pair as the fallback (the plan's; off before it is registered)."""
@@ -912,6 +952,16 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             #         // _BLOCK_SIZE_0 * 2, ((512 + _BLOCK_SIZE_1 - 1)
             #         // _BLOCK_SIZE_1) * 2, 1), (2, 2, 1))
             dims[1] = f"({dims[1]}) * {split}"
+        if (split := self._tcgen05_persistent_split_k()) > 1:
+            # A persistent split: dim 2 (an unbatched kernel's L extent of
+            # one) carries each output tile's K splits as units of their own
+            # (1024x768 on 128x128 tiles, three splits):
+            #
+            #     PersistentTileSchedulerParams(((1024 + _BLOCK_SIZE_0 - 1)
+            #         // _BLOCK_SIZE_0, (768 + _BLOCK_SIZE_1 - 1)
+            #         // _BLOCK_SIZE_1, (1) * 3), (1, 1, 1))
+            assert len(dims) == 3
+            dims[2] = f"({dims[2]}) * {split}"
         # cluster_n>1 leaves the scheduler N dim equal to the logical N
         # tile count; the cluster_shape ``(cluster_m, cluster_n, 1)``
         # passed to ``PersistentTileSchedulerParams`` allocates one
@@ -3177,6 +3227,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             statement_from_string(
                 f"{self.virtual_pid_var} = {linear_pid_expr_for(sched.work_tile_var)}"
             ),
+            # A persistent split: the unit's split index and K range, which
+            # the role's K loop and the epilogue's exchange read.
+            *self._tcgen05_persistent_split_k_stmts(sched.work_tile_var),
             *(dependency_stmts or ()),
             *role_block.stmts,
             *tile_counter.increment_stmts(),

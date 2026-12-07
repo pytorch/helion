@@ -388,6 +388,18 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # arriving split (the only CTA that runs the output stores).
     split_k_last: str = ""
 
+    # The persistent split's partial exchange (rendered source,
+    # ``split_k_exchange.render_split_k_exchange_persistent``): the epilogue
+    # role runs it ahead of each unit's store, which it then guards with
+    # ``split_k_last``.  Empty on the flat split, whose exchange the
+    # pipeline emits in the shared tile body.
+    split_k_exchange: str = ""
+    # The reducer's sum of the other splits' slabs into each subtile's
+    # TMEM read (``split_k_exchange.render_split_k_store_addend``, with its
+    # subtile and fragment placeholders), which the store renders after the
+    # read; empty without a persistent split.
+    split_k_addend: str = ""
+
     @property
     def d_store_layout(self) -> str:
         if self.output_column_major:
@@ -480,6 +492,18 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # tiles; the scheduler then counts ``cluster_split_k`` virtual N tiles
     # per output tile.
     cluster_split_k: int = 1
+    # ``tcgen05_split_k`` on the persistent role-local pipeline: the
+    # scheduler's dim 2 (the L extent of an unbatched kernel) carries
+    # ``persistent_split_k`` K splits per output tile, so each split is a
+    # work unit of its own.  Every role decodes the unit's split index from
+    # its work tile and walks that split's K range
+    # (``split_k_exchange.render_split_k_prologue_persistent`` over
+    # ``persistent_split_k_names``: split index, K-tile begin / end, K begin /
+    # end; ``persistent_split_k_geometry``: K tiles, block K, K extent); the
+    # epilogue role exchanges the partials (``render_split_k_exchange_persistent``).
+    persistent_split_k: int = 1
+    persistent_split_k_names: tuple[str, ...] = ()
+    persistent_split_k_geometry: tuple[int, int, int] | None = None
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # as the fallback; both bodies walk this (2, 2, 1) schedule, and a
     # static grid launches a slot per four SMs instead of per co-resident

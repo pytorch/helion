@@ -359,7 +359,9 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
     (``DeviceFunction.codegen_function_call``).  A split on the CtaGroup.TWO
     4-CTA cluster (``tcgen05_cluster_split_k``) keeps one program id per
     output tile: its splits are the cluster's CTA pairs, which the persistent
-    scheduler places.
+    scheduler places.  So does a split on a persistent pid type: its splits
+    are units of the persistent scheduler (``CuteTcgen05MatmulPlan.
+    persistent_split_k``).
     """
     state = new_unseeded_device_state()
     split_k = config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
@@ -367,6 +369,7 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
         isinstance(split_k, int)
         and split_k > 1
         and tcgen05_cluster_split_k(config) == 1
+        and config.get("pid_type", "flat") == "flat"
     ):
         state.tcgen05.program_id_divisor = split_k
         state.lanes.launch_grid_multiplier = split_k

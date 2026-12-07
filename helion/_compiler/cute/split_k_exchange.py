@@ -1,12 +1,15 @@
 """Trace-time helpers of the tcgen05 split-K partial exchange.
 
-``tcgen05_split_k`` runs each output tile's K loop on ``S`` CTAs. Every CTA
-stores its fp32 partial accumulator to a launcher-owned workspace slab, takes a
-ticket on the tile's arrival counter, and the last arriver adds the other
-partials back into its TMEM accumulator before the unchanged epilogue runs.
-The TMEM write-back needs the ``tcgen05.st`` mirror of the epilogue's
-``tcgen05.ld`` atom, which this module derives from the load atom at trace
-time (the generated code calls it inside the kernel body).
+``tcgen05_split_k`` runs each output tile's K loop on ``S`` CTAs. On the flat
+grid every CTA stores its fp32 partial accumulator to a launcher-owned
+workspace slab, takes a ticket on the tile's arrival counter, and the last
+arriver adds the other partials back into its TMEM accumulator before the
+unchanged epilogue runs (``render_split_k_exchange``); the TMEM write-back
+needs the ``tcgen05.st`` mirror of the epilogue's ``tcgen05.ld`` atom, which
+this module derives from the load atom at trace time (the generated code calls
+it inside the kernel body).  The persistent split's units publish their slabs
+to the tile's last split, which adds them in its store
+(``render_split_k_exchange_persistent``, ``render_split_k_store_addend``).
 """
 
 from __future__ import annotations
@@ -281,6 +284,313 @@ def render_split_k_exchange(
     emit(f"            {acc_pipeline}.consumer_release({acc_consumer_state})")
     emit("cute.arch.sync_threads()")
     emit(f"{last} = {flag}[0] == cutlass.Int32({splits - 1})")
+    return "\n".join(lines) + "\n"
+
+
+def render_split_k_prologue_persistent(
+    *,
+    splits: int,
+    k_tiles: int,
+    bk: int,
+    k_size: int,
+    split_coord: str,
+    idx: str,
+    tile_begin: str,
+    tile_end: str,
+    k_begin: str,
+    k_end: str,
+) -> list[str]:
+    """Per-work-unit split index and K range of a persistent ``tcgen05_split_k``
+    launch: the scheduler's split axis carries the split index
+    (``split_coord``, a work tile coordinate), so every role recomputes the
+    range for each unit it walks."""
+    quotient, remainder = split_k_partition(k_tiles, splits)
+    return [
+        f"{idx} = cutlass.Int32({split_coord})",
+        f"{tile_begin} = {idx} * cutlass.Int32({quotient}) + cutlass.min({idx}, cutlass.Int32({remainder}))",
+        f"{tile_end} = ({idx} + cutlass.Int32(1)) * cutlass.Int32({quotient}) + cutlass.min({idx} + cutlass.Int32(1), cutlass.Int32({remainder}))",
+        f"{k_begin} = {tile_begin} * cutlass.Int32({bk})",
+        f"{k_end} = cutlass.min({tile_end} * cutlass.Int32({bk}), cutlass.Int32({k_size}))",
+    ]
+
+
+# The placeholders of the persistent exchange's source, which the store fills
+# in: its subtile index and its T2R register fragment
+# (``render_split_k_store_addend``), and its T2R partition of the
+# accumulator, the ``(tiled copy, TMEM partition, register fragment)``
+# triple of ``epilogue_tmem_copy_and_partition``
+# (``render_split_k_exchange_persistent``), over the tile its slab view
+# ``SPLIT_K_SLAB_PARTITION`` gives.
+SPLIT_K_ADDEND_SUBTILE = "__tcgen05_sk_subtile__"
+SPLIT_K_ADDEND_FRAGMENT = "__tcgen05_sk_fragment__"
+SPLIT_K_STORE_T2R_PARTITION = "__tcgen05_sk_t2r_partition__"
+SPLIT_K_SLAB_PARTITION = "tcgen05_sk_tCgC_planned"
+
+
+def render_split_k_exchange_persistent(
+    *,
+    splits: int,
+    tiles: int,
+    cta_slots: int,
+    cta_rank: str,
+    mma_m: int,
+    bn: int,
+    epi_threads: int,
+    barrier_id: int,
+    workspace: str,
+    idx: str,
+    tile: str,
+    tile_expr: str,
+    last: str,
+    epi_tidx: str,
+    thr_mma: str,
+    epilogue_rest_mode: str,
+    acc_pipeline: str,
+    acc_consumer_state: str,
+) -> str:
+    """The partial exchange of one work unit of a persistent
+    ``tcgen05_split_k`` GEMM, emitted in the epilogue role ahead of the tile
+    store (the store codegen wraps the store in ``if <last>``).
+
+    The last split of a tile (``idx == splits - 1``) is its reducer: the
+    other splits copy their accumulators out of TMEM into their fp32 slabs
+    and publish them on the tile's counter, the reducer waits for all of
+    them and adds their slabs to its own accumulator in its store
+    (``render_split_k_store_addend``), the one store of the tile::
+
+        tcgen05_split_k_last = tcgen05_split_k_idx == cutlass.Int32(1)
+        if not tcgen05_split_k_last:
+            for _tcgen05_sk_sub in cutlass.range(tcgen05_sk_subtiles, unroll_full=True):
+                cute.copy(tcgen05_sk_t2r, ..., tcgen05_sk_tTR_rAcc)  # TMEM -> registers
+                cute.autovec_copy(tcgen05_sk_rfrag, tcgen05_sk_dst)  # -> this split's slab
+            cute.arch.fence_view_async_tmem_load()
+            tcgen05_sk_bar.arrive_and_wait()
+            if tcgen05_epi_tidx == cutlass.Int32(0):
+                cute.arch.red(tcgen05_sk_counter, cutlass.Int32(1), op='add', ..., sem='release', scope='gpu')
+            with cute.arch.elect_one():
+                tcgen05_acc_pipeline.consumer_release(tcgen05_acc_consumer_state)
+            tcgen05_acc_consumer_state.advance()
+        else:
+            if tcgen05_epi_tidx == cutlass.Int32(0):
+                while cute.arch.load(tcgen05_sk_counter, ..., sem='acquire', scope='gpu') != cutlass.Int32(1):
+                    pass
+                cute.arch.store(tcgen05_sk_counter, cutlass.Int32(0), sem='relaxed', scope='gpu')
+            tcgen05_sk_bar.arrive_and_wait()
+
+    The slabs are published as CUTLASS's split-K semaphore publishes its
+    partials: every thread stores its part, the epilogue barrier orders the
+    stores ahead of one thread's release, which is cumulative over them, and
+    the reducer's acquire, then its barrier, orders every thread's slab
+    reads after the producers' stores.  No thread fences at GPU scope.  The
+    reducer adds the slabs in split order, its own TMEM values last, so the
+    result is bitwise the same run to run, and resets the counter for the
+    next launch (whose producers count only after its TMA warp's
+    ``griddepcontrol_wait``).  A reducer waits only on units dealt before
+    it: the persistent schedulers hand each CTA its units in increasing
+    order, and a tile's producer units come first, so over a grid of
+    co-resident CTAs the lowest waiting reducer's producers run.  That needs
+    the grid resident at once: no second hardware wave (the envelope refuses
+    ``num_sm_multiplier``), and the SMs free of other work at launch, as
+    every persistent kernel assumes for its throughput (another kernel
+    holding SMs delays the units it displaces, and with them their tiles'
+    reducers, until it ends).
+
+    The alternative, the flat pipeline's (``render_split_k_exchange``):
+    every split writes its slab, fences, takes a ticket and the last to
+    arrive sums every slab back into its TMEM for the unchanged epilogue::
+
+        ...  # every split: TMEM -> slab
+        cute.arch.fence_acq_rel_gpu()
+        tcgen05_sk_bar.arrive_and_wait()
+        if tcgen05_epi_tidx == cutlass.Int32(0):
+            tcgen05_sk_ticket = cute.arch.atomic_add(
+                tcgen05_sk_counter, cutlass.Int32(1), sem="acq_rel", scope="gpu"
+            )
+            tcgen05_split_k_flag[0] = tcgen05_sk_ticket
+        tcgen05_sk_bar.arrive_and_wait()
+        tcgen05_split_k_last = tcgen05_split_k_flag[0] == cutlass.Int32(1)
+        if tcgen05_split_k_last:
+            cute.arch.fence_acq_rel_gpu()
+            ...  # every slab -> registers, summed -> tcgen05.st into TMEM
+
+    never waits, but its last arriver writes a slab nobody reads, holds its
+    TMEM stage through the ticket's round trip and passes the sum through
+    TMEM twice.  On GB200, 1024^2 x 8192 in two splits on 128x256 pairs ran
+    17.5 us against 17.0 here (12.2 with no exchange at all).
+
+    The persistent form differs from the flat one in what a role may
+    synchronize and how many tiles it walks:
+
+    * only the epilogue warps run here (the TMA-load and MMA warps are in
+      their own role loops), so the exchange synchronizes on an epilogue
+      named barrier, never ``sync_threads``;
+    * a role walks several units, so a producer releases its accumulator
+      stage *and* advances the consumer state (the store it skips would
+      have done both);
+    * any split count: the reducer resets the counter, so the next launch
+      starts from zero (the flat form instead relies on power-of-two splits
+      and an ever-growing counter);
+    * a CtaGroup.TWO pair (``cta_slots=2``): each CTA exchanges the 128 rows
+      it holds in its own TMEM, with its own slabs and counter
+      (``cta_rank``), so the two halves of a pair tile finish independently.
+
+    The producers copy TMEM out through the store's own T2R partition
+    (``SPLIT_K_STORE_T2R_PARTITION``, which the store fills in), over the
+    ``mma_m x bn`` MMA tile's per-CTA slab: its atom follows the output's
+    dtype and layout, and its subtiles the store's epilogue tile, so a slab
+    holds the very fragments the reducer's store adds it to.
+
+    Workspace layout: per (output tile, CTA slot) ``splits`` slabs of
+    ``mma_m // cta_slots * bn`` fp32 values (per epilogue subtile
+    ``[vector][thread]`` 16-byte chunks; the reducer's own slab is unused),
+    then one int32 counter per (output tile, CTA slot).
+    """
+    p = "tcgen05_sk"
+    tile_elems = mma_m // cta_slots * bn
+    if tile_elems % (4 * epi_threads):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05_split_k exchanges 16-byte vectors: the output tile must "
+            "hold a multiple of four fp32 values per epilogue thread",
+        )
+    slot = f"({tile} * cutlass.Int32({cta_slots}) + {cta_rank})"
+    lines: list[str] = []
+    emit = lines.append
+
+    def body(line: str) -> None:
+        emit("    " + line)
+
+    emit(f"{tile} = {tile_expr}")
+    emit(f"{tile}_elems = cutlass.Int64({tile_elems})")
+    emit(f"{acc_pipeline}.consumer_wait({acc_consumer_state})")
+    emit(
+        f"{p}_counter = cute.make_ptr(cutlass.Int32, {workspace} + cutlass.Int64({tiles * cta_slots * splits * tile_elems * 4}) + cutlass.Int64({slot}) * cutlass.Int64(4), cute.AddressSpace.gmem, assumed_align=4)"
+    )
+    emit(
+        f"{p}_bar = cutlass.pipeline.NamedBarrier(barrier_id={barrier_id}, num_threads={epi_threads})"
+    )
+    emit(f"{last} = {idx} == cutlass.Int32({splits - 1})")
+    emit(f"if not {last}:")
+    body(
+        f"{p}_slab = {workspace} + cutlass.Int64({slot} * cutlass.Int32({splits}) + {idx}) * {tile}_elems * cutlass.Int64(4)"
+    )
+    body(
+        f"{p}_gC = cute.make_tensor(cute.make_ptr(cutlass.Float32, {p}_slab, cute.AddressSpace.gmem, assumed_align=16), "
+        f"cute.make_layout(({mma_m}, {bn}), stride=({bn}, 1)))"
+    )
+    body(
+        f"{p}_tCgC = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({thr_mma}.partition_C({p}_gC))"
+    )
+    body(
+        f"{SPLIT_K_SLAB_PARTITION} = cute.make_tensor({p}_tCgC.iterator, cute.append(cute.append(cute.append({p}_tCgC.layout, {epilogue_rest_mode}), {epilogue_rest_mode}), {epilogue_rest_mode}))"
+    )
+    # The store's own T2R partition of the accumulator over the slab's tile
+    # (its atom and its subtiles), so a slab holds the very fragments the
+    # reducer's store reads.
+    body(f"{p}_t2r, {p}_tTR_tAcc_all, {p}_tTR_rAcc = {SPLIT_K_STORE_T2R_PARTITION}")
+    body(
+        f"{p}_tTR_tAcc_stage = {p}_tTR_tAcc_all[None, None, None, None, None, {acc_consumer_state}.index]"
+    )
+    body(
+        f"{p}_tTR_tAcc = cute.group_modes({p}_tTR_tAcc_stage, 3, cute.rank({p}_tTR_tAcc_stage))"
+    )
+    body(f"{p}_subtiles = cutlass.const_expr(cute.size({p}_tTR_tAcc.shape, mode=[3]))")
+    body(f"{p}_frag = cutlass.const_expr(cute.size({p}_tTR_rAcc))")
+    body(
+        f"{p}_frag_layout = cute.make_layout((4, {p}_frag // 4), stride=(1, {4 * epi_threads}))"
+    )
+    body(
+        f"{p}_rfrag = cute.make_tensor({p}_tTR_rAcc.iterator, cute.make_layout((4, {p}_frag // 4)))"
+    )
+    body(f"for _{p}_sub in cutlass.range({p}_subtiles, unroll_full=True):")
+    body(
+        f"    cute.copy({p}_t2r, {p}_tTR_tAcc[None, None, None, cutlass.Int32(_{p}_sub)], {p}_tTR_rAcc)"
+    )
+    body(
+        f"    {p}_off = cutlass.Int64(cutlass.Int32(_{p}_sub) * cutlass.Int32({epi_threads}) * cutlass.Int32({p}_frag) + {epi_tidx} * cutlass.Int32(4)) * cutlass.Int64(4)"
+    )
+    body(
+        f"    {p}_dst = cute.make_tensor(cute.make_ptr(cutlass.Float32, {p}_slab + {p}_off, cute.AddressSpace.gmem, assumed_align=16), {p}_frag_layout)"
+    )
+    body(f"    cute.autovec_copy({p}_rfrag, {p}_dst)")
+    body("cute.arch.fence_view_async_tmem_load()")
+    body(f"{p}_bar.arrive_and_wait()")
+    body(f"if {epi_tidx} == cutlass.Int32(0):")
+    body(
+        f"    cute.arch.red({p}_counter, cutlass.Int32(1), op='add', dtype=cutlass.Int32, sem='release', scope='gpu')"
+    )
+    body("with cute.arch.elect_one():")
+    body(f"    {acc_pipeline}.consumer_release({acc_consumer_state})")
+    body(f"{acc_consumer_state}.advance()")
+    emit("else:")
+    body(f"if {epi_tidx} == cutlass.Int32(0):")
+    body(
+        f"    while cute.arch.load({p}_counter, cutlass.Int32, sem='acquire', scope='gpu') != cutlass.Int32({splits - 1}):"
+    )
+    body("        pass")
+    # Every other split of this launch published: reset the counter for
+    # the next launch, whose splits count from zero.
+    body(
+        f"    cute.arch.store({p}_counter, cutlass.Int32(0), sem='relaxed', scope='gpu')"
+    )
+    body(f"{p}_bar.arrive_and_wait()")
+    return "\n".join(lines) + "\n"
+
+
+def render_split_k_store_addend(
+    *,
+    splits: int,
+    cta_slots: int,
+    cta_rank: str,
+    epi_threads: int,
+    epi_tidx: str,
+    workspace: str,
+    idx: str,
+    tile: str,
+) -> str:
+    """The persistent split's sum, in its reducer's store: after a subtile's
+    TMEM read (``SPLIT_K_ADDEND_FRAGMENT``, subtile
+    ``SPLIT_K_ADDEND_SUBTILE``), the other splits' parts of it from their
+    slabs.
+
+    ``render_split_k_exchange_persistent`` lays each split's slab out as the
+    store's T2R fragments, subtile by subtile (``[vector][thread]`` 16-byte
+    chunks), so a subtile's addend is one vector load per chunk.  The
+    reducer is the last split, so the sum runs in split order, its own TMEM
+    values last, the same bits every launch.  Three splits::
+
+        tcgen05_sk_part0 = cute.make_rmem_tensor(cute.make_layout((4, frag // 4)), cutlass.Float32)
+        cute.autovec_copy(<split 0's chunks of this subtile>, tcgen05_sk_part0)
+        tcgen05_sk_part1 = ...
+        cute.autovec_copy(<split 1's chunks of this subtile>, tcgen05_sk_part1)
+        tcgen05_sk_view.store(tcgen05_sk_part0.load() + tcgen05_sk_part1.load() + tcgen05_sk_view.load())
+
+    Summed here, ahead of the epilogue's math, the slabs need no pass
+    through TMEM: the alternative, adding them into the accumulator
+    (``tcgen05.st``) for the store to read back, held the stage longer and
+    moved the tile through TMEM twice (``render_split_k_exchange_persistent``
+    gives the timings)."""
+    p = "tcgen05_sk"
+    slot = f"({tile} * cutlass.Int32({cta_slots}) + {cta_rank})"
+    fragment = SPLIT_K_ADDEND_FRAGMENT
+    lines = [
+        f"{p}_afrag = cutlass.const_expr(cute.size({fragment}))",
+        f"{p}_view = cute.make_tensor({fragment}.iterator, cute.make_layout((4, {p}_afrag // 4)))",
+        f"{p}_aoff = cutlass.Int64(cutlass.Int32({SPLIT_K_ADDEND_SUBTILE}) * cutlass.Int32({epi_threads}) * cutlass.Int32({p}_afrag) + {epi_tidx} * cutlass.Int32(4)) * cutlass.Int64(4)",
+    ]
+
+    def part(name: str, split: str) -> list[str]:
+        return [
+            f"{name} = cute.make_rmem_tensor(cute.make_layout((4, {p}_afrag // 4)), cutlass.Float32)",
+            f"cute.autovec_copy(cute.make_tensor(cute.make_ptr(cutlass.Float32, {workspace} + cutlass.Int64({slot} * cutlass.Int32({splits}) + {split}) * {tile}_elems * cutlass.Int64(4) + {p}_aoff, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((4, {p}_afrag // 4), stride=(1, {4 * epi_threads}))), {name})",
+        ]
+
+    for j in range(splits - 1):
+        lines.extend(part(f"{p}_part{j}", f"cutlass.Int32({j})"))
+    total = " + ".join(
+        [*(f"{p}_part{j}.load()" for j in range(splits - 1)), f"{p}_view.load()"]
+    )
+    lines.append(f"{p}_view.store({total})")
     return "\n".join(lines) + "\n"
 
 
