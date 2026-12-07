@@ -163,8 +163,8 @@ def issue_values(
     valid: cutlass.Boolean,
     width: cute.Numeric,
 ) -> None:
-    # Recycle the two consumed QK stages for a 64x128 V panel. Its transfer
-    # can overlap the unmodified FP32 online softmax and denominator.
+    # Stage one 64x128 V panel in its part of the drained QK slab. The
+    # transfer can overlap the FP32 online softmax and denominator.
     base = (
         cutlass.Int64(cast("cute.Pointer", vals.iterator).toint())
         + cutlass.Int64(physical if valid else cutlass.Int64(0)) * page * 2

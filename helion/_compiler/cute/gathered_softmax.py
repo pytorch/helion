@@ -130,7 +130,7 @@ def can_pipeline_page(
         and proof.qk.columns == panels.PAGE_ROWS
         and proof.qk.depth > 0
         and proof.qk.depth % panels.DEPTH_PANEL == 0
-        and width == panels.VALUE_PANEL
+        and width in panels.STAGED_VALUE_WIDTHS
         and all(
             _aligned_packets(
                 env,
@@ -253,10 +253,12 @@ def gathered_softmax_page(
             )
         stages = compiler.df.config.get("cute_gathered_page_stages", 2)
         assert type(stages) is int and stages in panels.RING_STAGES
-        # The QK stages share this slab with the later V panel. The fragment
+        # The QK stages share this slab with the later V panels. The fragment
         # allocator aligns buffers to 16 bytes; include enough space to round
         # up to the 128-byte bank swizzle origin inside the helper.
-        slab = reserve((panels.slab_bytes(stages),), torch.uint8) if pipeline else None
+        slab = (
+            reserve((panels.slab_bytes(stages, d),), torch.uint8) if pipeline else None
+        )
         compiler.flush_pending_barrier()
         dyn = [
             q.name,

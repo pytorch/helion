@@ -131,7 +131,7 @@ from ..fragment_mma_dot import byte_row_conversion_capability
 from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
-from ..gathered_panel_layout import VALUE_PANEL
+from ..gathered_panel_layout import STAGED_VALUE_WIDTHS
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
 from ..nvfp4_attention_config import normalize_nvfp4_attention_config
 from ..packet_store_policy import store_policy_reaches_a_packet
@@ -572,7 +572,11 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
             config.get("cute_fragment_half_mma") is True
             and (bid := spec.cute_gathered_page_value_bid) is not None
             and isinstance(sizes := config.get("block_sizes"), (list, tuple))
-            and spec.block_sizes.config_get(list(sizes), bid) == VALUE_PANEL
+            and (width := spec.block_sizes.config_get(list(sizes), bid))
+            in STAGED_VALUE_WIDTHS
+            # A gathered streaming carrier proves this value axis has static
+            # extent. The staged producer requires complete output panels.
+            and spec.block_sizes.block_id_lookup(bid).size_hint % width == 0
             and gathered_launch_compatible(
                 config,
                 actual_threads=_fragment_threads(config),
