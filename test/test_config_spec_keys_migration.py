@@ -763,8 +763,8 @@ _BASE_TRITON_ACCEPTED = """
 # The same census for ``GluonBackend``: Triton's keys but the ones Gluon
 # ignores (``maxnreg``, ``range_flattens``, ``range_multi_buffers``), and its
 # own: ``cross_loop_claim_groups``, ``cross_loop_dsmem``,
-# ``cross_loop_tmem_prefetch`` and ``worker_registers`` (all but
-# ``cross_loop_dsmem`` hand overrides the search never proposes).
+# ``cross_loop_tmem_prefetch`` and ``worker_registers`` (all hand overrides
+# the search never proposes).
 _BASE_GLUON_ACCEPTED = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_claim_groups
     cross_loop_dsmem
