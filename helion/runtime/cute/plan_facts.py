@@ -345,7 +345,9 @@ def tcgen05_static_tensor_maps(
             return ()
         nm = tcgen05_plan_orientation(plan) == "nm"
         if plan.get("rank3_mnl_tensor"):
-            view = (1, 0) if nm else (0, 1)
+            # (a swapped GEMM's map addresses the destination's transposed
+            # view too, ``d_transposed``: its M is the destination's N)
+            view = (1, 0) if nm or plan.get("d_transposed") else (0, 1)
         elif plan.get("d_hier_layout") is not None:
             # A radix store's map is the hierarchical layout of the plan,
             # which records with it what a tensor must have to hold the

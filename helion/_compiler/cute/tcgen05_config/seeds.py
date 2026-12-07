@@ -3734,6 +3734,7 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     extents = state.matmul_compile_time_static_extents
     m_extent = extents[0] if extents is not None else None
     n_extent = extents[1] if extents is not None else None
+    k_extent = extents[2] if extents is not None else None
     tiles = [
         (bm, cluster_m)
         for bm, cluster_m in ((256, 2), (128, 1))
@@ -3775,6 +3776,18 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     for member_major in forms:
         for bm, cluster_m in tiles:
             bn = narrowed(bm, cluster_m, member_major)[0]
+            if cluster_m == 1 and member_major:
+                # the one-CTA persistent member-major launch runs whole tiles
+                # only: narrow bn to a divisor of N (e.g. 48 rows from 32 down
+                # to 16, or 24 from 16 to 8), and skip if an edge remains
+                if isinstance(n_extent, int):
+                    while bn // 2 >= n_low and n_extent % bn != 0:
+                        bn //= 2
+                if any(
+                    isinstance(extent, int) and extent % block != 0
+                    for extent, block in ((m_extent, bm), (n_extent, bn))
+                ):
+                    continue
             if (
                 member_major
                 and state.member_major_offered
@@ -3827,6 +3840,31 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     continue
                 config["tcgen05_ab_stages"] = min(stages, limit)
             seeds.append(Config(**config))
+            # A narrow-N (bn <= 32) decode member-major tile over a long K
+            # streams faster at bk=128 (fewer K iterations per weight row:
+            # 16x14336x4096 x2 GB300 cold 37.1 -> 36.5 us, matching cat_cuBLAS;
+            # 32x14336x4096 37.4 -> 37.1 us).
+            if (
+                state.member_major
+                and cluster_m == 1
+                and bn <= 32
+                and bk == 64
+                and isinstance(k_extent, int)
+                and k_extent >= 1024
+                and bounds[2][0] <= 128 <= bounds[2][1]
+            ):
+                stages128 = smem.max_ab_stages_that_fit(
+                    state, bm=bm, bn=bn, bk=128, cluster_m=1
+                )
+                if stages128 >= 2:
+                    bs128 = list(block_sizes)
+                    bs128[k_index] = 128
+                    config128: dict[str, Any] = {
+                        **config,
+                        "block_sizes": bs128,
+                        "tcgen05_ab_stages": stages128,
+                    }
+                    seeds.append(Config(**config128))
     return seeds
 
 

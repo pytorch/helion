@@ -118,7 +118,7 @@ def _specialized_mma_root_mn_block_ids(
         return None
     operands = candidate.operands
     root_block_ids = tuple(device_ir.grid_block_ids[0])
-    if root_block_ids != operands.output_block_ids:
+    if root_block_ids != operands.grid_block_ids:
         from ..mma_support import cute_fp32_dot_uses_tf32
         from ..simt_gemm import simt_mma_requested
 
