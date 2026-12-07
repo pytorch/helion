@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+from collections import Counter
 import contextlib
 import dataclasses
 import functools
@@ -1101,14 +1102,230 @@ class TypePropagation(ast.NodeVisitor):
                 return GetItemOrigin(base, key.value)
         return None
 
+    @functools.cached_property
+    def _host_index_bindings(self) -> tuple[set[str], dict[str, ast.expr]]:
+        # A traced representative of a branch, comparison or mutable list
+        # does not determine whether Python will index by an int, bool, tuple
+        # or sequence on the next call. Inspect immutable source bindings.
+        stores: Counter[str] = Counter()
+        pending: list[ast.AST] = list(self.func.body)
+        while pending:
+            node = pending.pop()
+            if (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is None
+            ):
+                # A local declaration, including one of a parameter, does
+                # not assign the name or evaluate its annotation.
+                continue
+            pending.extend(ast.iter_child_nodes(node))
+            if isinstance(node, ast.Name) and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                stores[node.id] += 1
+            elif isinstance(node, ast.arg):
+                # An inlined nested function can shadow the outer name.
+                stores[node.arg] += 1
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.ExceptHandler)):
+                if (bound_name := node.name) is not None:
+                    stores[bound_name] += 1
+            elif isinstance(node, ast.alias):
+                stores[node.asname or node.name.split(".", 1)[0]] += 1
+        parameters = {
+            node.arg for node in ast.walk(self.func.args) if isinstance(node, ast.arg)
+        }
+        definitions = {
+            target.id: stmt.value
+            for stmt in self.func.body
+            if isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(target := stmt.targets[0], ast.Name)
+            and stores[target.id] == 1
+            and target.id not in parameters
+        }
+        return parameters.difference(stores), definitions
+
+    @functools.cached_property
+    def _initial_tensor_index(self) -> ast.expr | None:
+        # A native squeeze can be a no-op on the trace and change rank on
+        # reuse. Only trust an input tensor at the first direct host lookup.
+        body = self.func.body
+        for i, stmt in enumerate(body):
+            if (
+                i == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            if (
+                isinstance(stmt, ast.Assign)
+                and all(isinstance(target, ast.Name) for target in stmt.targets)
+                or isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+            ):
+                value = stmt.value
+            else:
+                return None
+            if (
+                value is None
+                or isinstance(value, (ast.Constant, ast.Name))
+                or self._signed_index_literal(value) is not None
+            ):
+                continue
+            if not isinstance(value, ast.Subscript) or not isinstance(
+                value.value, ast.Name
+            ):
+                return None
+            # Static loop unrolling can reuse the same AST object before
+            # and after a call. Every occurrence must name this first use.
+            if any(
+                node is value.slice
+                for later in body[i + 1 :]
+                for node in ast.walk(later)
+            ):
+                return None
+            return value.slice
+        return None
+
+    @staticmethod
+    def _signed_index_literal(expr: ast.expr) -> int | None:
+        sign = 1
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.USub, ast.UAdd)):
+            sign = -1 if isinstance(expr.op, ast.USub) else 1
+            expr = expr.operand
+        return (
+            sign * expr.value
+            if isinstance(expr, ast.Constant) and type(expr.value) is int
+            else None
+        )
+
+    def _literal_integer_choice(self, index: ast.expr) -> bool:
+        definition = (
+            self._host_index_bindings[1].get(index.id)
+            if isinstance(index, ast.Name)
+            else None
+        )
+        return isinstance(definition, ast.IfExp) and all(
+            self._signed_index_literal(arm) is not None
+            for arm in (definition.body, definition.orelse)
+        )
+
+    def _basic_host_subscript(self, index: ast.expr) -> bool:
+        if isinstance(index, ast.Tuple):
+            # Written tuples already expand in place, validating the number
+            # of consumed axes and the position of ellipses on all backends.
+            return False
+
+        original_index = index
+
+        def argument(expr: ast.expr) -> TypeInfo | None:
+            if isinstance(expr, ast.Name) and expr.id in self._host_index_bindings[0]:
+                return self.scope.get(expr.id)
+            return None
+
+        def int_value(value: TypeInfo | None) -> bool:
+            return isinstance(value, SymIntType) or (
+                isinstance(value, LiteralType) and type(value.value) is int
+            )
+
+        def stable_tensor(value: TypeInfo | None) -> bool:
+            env = CompileEnvironment.current()
+            return (
+                original_index is self._initial_tensor_index
+                and isinstance(value, TensorType)
+                and not env.tensor_has_runtime_layout(value.fake_value)
+                and env.tensor_storage_provenance(value.fake_value) is not None
+            )
+
+        def integer(expr: ast.expr) -> bool:
+            if isinstance(expr, ast.Constant):
+                return type(expr.value) is int
+            if isinstance(expr, ast.Name):
+                return int_value(argument(expr))
+            if isinstance(expr, ast.UnaryOp) and isinstance(
+                expr.op, (ast.UAdd, ast.USub)
+            ):
+                return integer(expr.operand)
+            if isinstance(expr, ast.BinOp) and isinstance(
+                expr.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
+            ):
+                return integer(expr.left) and integer(expr.right)
+            if (
+                isinstance(expr, ast.Subscript)
+                and (position := self._signed_index_literal(expr.slice)) is not None
+            ):
+                if isinstance(expr.value, ast.Attribute) and expr.value.attr == "shape":
+                    tensor = argument(expr.value.value)
+                    return (
+                        isinstance(tensor, TensorType)
+                        and stable_tensor(tensor)
+                        and -tensor.fake_value.ndim <= position < tensor.fake_value.ndim
+                    )
+                sequence = argument(expr.value)
+                return (
+                    type(sequence) is SequenceType
+                    and sequence.python_type is tuple
+                    and sequence.contents_exact
+                    and sequence.length_projection_safe
+                    and -len(sequence.element_types)
+                    <= position
+                    < len(sequence.element_types)
+                    and int_value(sequence.element_types[position])
+                )
+            return False
+
+        def scalar(expr: ast.expr) -> bool:
+            return (
+                integer(expr)
+                or isinstance(expr, ast.Constant)
+                and (expr.value is None or expr.value is ...)
+            )
+
+        if isinstance(index, ast.Name):
+            # A local tuple of basic indices is immutable. A local list can
+            # change even without a second assignment to its name.
+            definition = self._host_index_bindings[1].get(index.id)
+            if definition is not None:
+                index = definition
+                if isinstance(index, ast.List):
+                    return False
+            else:
+                member = argument(index)
+                if isinstance(member, TensorType):
+                    return (
+                        stable_tensor(member)
+                        and member.fake_value.ndim > 0
+                        and member.fake_value.dtype in (torch.int32, torch.int64)
+                    )
+        if isinstance(index, ast.Tuple):
+            return all(scalar(part) for part in index.elts)
+        if isinstance(index, ast.List):
+            return all(integer(part) for part in index.elts)
+        return scalar(index)
+
     def visit_Subscript(self, node: ast.Subscript) -> TypeInfo:
         value_type = self.visit(node.value)
+        integer_choice = (
+            isinstance(value_type, TensorType)
+            and self.device_loop_depth == 0
+            and self._literal_integer_choice(node.slice)
+        )
         # ellipsis expansion not yet supported for StackTensorType.
-        if isinstance(value_type, TensorType):
+        if isinstance(value_type, TensorType) and (
+            self.device_loop_depth
+            or not (integer_choice or self._basic_host_subscript(node.slice))
+        ):
             self._expand_ellipsis_in_subscript(node, value_type.fake_value.ndim)
             self._pad_trailing_dims(node, value_type.fake_value.ndim)
         slice_type = self.visit(node.slice)
-        result = value_type.propagate_getitem(slice_type, self.origin())
+        if integer_choice and isinstance(value_type, TensorType):
+            result = value_type.propagate_getitem(
+                slice_type, self.origin(), sample_integer_row=True
+            )
+        else:
+            result = value_type.propagate_getitem(slice_type, self.origin())
         if (
             self.device_loop_depth == 0
             and isinstance(value_type, CollectionType)

@@ -1326,8 +1326,10 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     self.device_function.config,
                 )
             )
-        elif isinstance(type_info, SequenceType) and all(
-            isinstance(x, TileIndexType) for x in type_info.unpack()
+        elif (
+            isinstance(type_info, SequenceType)
+            and type_info.element_types
+            and all(isinstance(x, TileIndexType) for x in type_info.unpack())
         ):
             values = [
                 value

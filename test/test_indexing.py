@@ -112,6 +112,20 @@ def _gathered_rows(table: torch.Tensor, rows: hl.Tile) -> torch.Tensor:
 
 @onlyBackends(["triton", "cute"])
 class TestIndexing(RefEagerTestBase, TestCase):
+    def test_host_row_index_writes_the_selected_row_each_call(self) -> None:
+        @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[]))
+        def update(x: torch.Tensor, at: int) -> torch.Tensor:
+            row = x[at]
+            for tile in hl.tile(row.size(0), block_size=4):
+                row[tile] += 3
+            return x
+
+        for at in (0, 2, -1):
+            x = torch.arange(24, dtype=torch.int32, device=DEVICE).reshape(3, 8)
+            expected = x.clone()
+            expected[at] += 3
+            torch.testing.assert_close(update(x, at), expected)
+
     @skipIfRefEager(
         "Test is block size dependent which is not supported in ref eager mode"
     )
