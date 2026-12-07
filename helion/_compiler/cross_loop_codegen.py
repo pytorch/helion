@@ -6081,11 +6081,14 @@ def emit_cross_loop_schedule(
         first: str,
         segment_end: int,
     ) -> list[ast.stmt]:
-        """One release vector add of the root's guard-skipped arrivals on the
-        plan's keys: per key in closed form by one worker (lane 0, after its
-        waits), else over each worker's skipped tasks in chunks of up to 128."""
+        """One vector add of the root's guard-skipped arrivals on the plan's
+        keys: per key in closed form by one worker (lane 0, after its waits),
+        else over each worker's skipped tasks in chunks of up to 128."""
         segment_begin = static_pipeline_plan.static_base(root)
         keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        # A skipped task writes nothing: its arrivals release only where the
+        # root's counters carry what its barrier waits ordered (as looped ones).
+        sem = "release" if root in carrying_producers else "relaxed"
         per_key = skipped_arrivals_per_key(root, readiness_producer, live)
         if per_key is not None:
             key_count = cast("int", plan.readiness_key_domain.size)
@@ -6106,7 +6109,7 @@ def emit_cross_loop_schedule(
                         statement_from_string(
                             f"tl.atomic_add({readiness_counter(plan, lanes)}, "
                             f"tl.zeros_like({lanes}) + ({per_key}), "
-                            f"mask={lanes} < {key_count}, sem='release', scope='gpu')"
+                            f"mask={lanes} < {key_count}, sem='{sem}', scope='gpu')"
                         ),
                     ],
                     orelse=[],
@@ -6140,7 +6143,7 @@ def emit_cross_loop_schedule(
                     statement_from_string(
                         f"tl.atomic_add({readiness_counter(plan, key)}, "
                         f"tl.full([{width}], 1, tl.int32), "
-                        f"mask={mask}, sem='release', scope='gpu')"
+                        f"mask={mask}, sem='{sem}', scope='gpu')"
                     ),
                 ],
                 orelse=[],
