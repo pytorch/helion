@@ -421,15 +421,23 @@ def glmf_moe_tp4(
     # 8. combine per eighth of the hidden (a W2 part: the routed scratch is
     # part-major, so a task waits only for its part's W2 tasks, not for every
     # one): each token's pick rows weighted in pick order (FP32 weights) plus
-    # the shared output, this rank's partial
-    for c_t, c_n in hl.tile([tokens, hidden], block_size=[8, 512]):
+    # the shared output, this rank's partial. Over 8 rows per quarter of a
+    # part: there the combine waits for the whole W2 root, and 4x the tasks
+    # (64 at two requests) take 2-3 us off its tail
+    for c_t, c_n in hl.tile(
+        [tokens, hidden], block_size=[8, 512 if tokens <= 8 else 128]
+    ):
         # the shared output first: it is ready long before the routed rows
         c_shared = shared_output[c_t, c_n].to(torch.float32)
-        c_columns = c_n.index - c_n.begin
+        if tokens <= 8:
+            c_columns = c_n.index - c_n.begin
+        else:
+            c_columns = c_n.index - c_n.begin // 512 * 512
         c_routed = hl.zeros([c_t, c_n], dtype=torch.float32)
+        c_part = c_n.id if tokens <= 8 else c_n.begin // 512
         for c_k in hl.static_range(8):  # top_k picks, in order
             c_routed = c_routed + topk_weights[c_t, c_k][:, None] * routed_output[
-                c_n.id, c_k, c_t, c_columns
+                c_part, c_k, c_t, c_columns
             ].to(torch.float32)
         if requests_of(tokens) > 1:  # a dead lane has no pick rows: the shared alone
             c_routed = torch.where(
