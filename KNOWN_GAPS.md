@@ -5717,6 +5717,8 @@ these labelled lines.
   launched. No kernel was run to a wrong result for this entry; the host
   code that a held bind is written in calls no method of a tensor but
   `size`.
+  Checked static AOT worklists reject instance attributes that shadow a
+  tensor method before the generated host performs its first operation.
 - Since: the commit that added the launch check. The check asked for an
   empty `__dict__` at first, which refused calls that ran before it: an
   `nn.Buffer` is a plain tensor that holds `persistent` and `_is_buffer`,
@@ -5727,27 +5729,26 @@ these labelled lines.
 - Pinned by: `test/test_cute_grouped_index_width.py`,
   `test_a_later_call_with_a_method_assigned_to_a_tensor_is_not_modelled`.
 
-## cute-held-bind-unchecked-where-the-aot-workflow-measures
+## cute-held-bind-unchecked-under-a-custom-benchmark-fn
 
-- Area: the ahead-of-time cache's `measure_fn` workflow
-  (`_run_measure_fn_workflow`, `helion/autotuner/aot_cache.py`) over a
-  CuTe bind that the index reach proof holds.
-- What is wrong: the workflow binds each argument set that `measure_fn`
-  yields and times the callable that `bound.compile_config` returns,
-  not the bound kernel's own launch, so what a held bind asks of every
-  call (`host_values.refuse_unheld_launches`) is not asked there. A
-  generator that yields plain tensors first, which makes the bind held,
-  and then an instance of a tensor subclass of the same metadata has
-  the second set launched by the held bind's code. The same holds of a
-  search's candidates where an `autotune_benchmark_fn` enters a torch
-  mode around one: the search is asked once, where it begins
-  (`refuse_an_unheld_search`). Found by reading; not run.
-- Since: the commit that added the launch check; no plan read the proof
-  in that commit.
-- Why deferred: by the user's decision on this change's last review
-  round. The fix hands the workflow's callable to
-  `Backend.guard_launches`, or generates it without the per-call facts.
-- Pinned by: none.
+- Area: an ordinary CuTe autotune search of a held grouped bind with a
+  caller-provided `autotune_benchmark_fn`.
+- What is wrong: the search checks its caller once, where it begins
+  (`host_values.refuse_an_unheld_search`). A benchmark function can then
+  enter a Python-running torch mode around a direct `compile_config`
+  candidate. Its host operations execute under a mode the bind did not
+  trace. This remaining form was identified by code inspection.
+  The AOT `measure_fn` workflow now produces candidates without
+  unverified call facts. Checked single-device static worklists enforce
+  their caller and tensor guards in both measured and exported code.
+- Since: the commit that added the held-bind launch check.
+- Why deferred: by the user's decision on the original review's last
+  round. Wrapping ordinary benchmark callbacks in the bound launch check,
+  or rendering their candidates without per-call facts, affects ordinary
+  autotuning.
+- Pinned by: none for a custom benchmark outside AOT. The checked AOT
+  cases are in `test_cute_grouped_large_device_seeds.py` and
+  `test_cute_grouped_admissions.py`.
 
 ## cute-persistent-lane-sums-chain
 

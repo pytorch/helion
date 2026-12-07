@@ -20,6 +20,9 @@ that is held asks them again of every call before it launches
 from __future__ import annotations
 
 import ast
+import contextlib
+import contextvars
+import functools
 from typing import TYPE_CHECKING
 from typing import cast
 import weakref
@@ -48,6 +51,7 @@ from ..type_info import TensorType
 from ..variable_origin import GlobalOrigin
 from ..variable_origin import WrappedOrigin
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing import Any
 
+    from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ..type_info import TypeInfo
     from ..variable_origin import Origin
@@ -380,6 +385,185 @@ def refuse_an_unheld_search(bound: BoundKernel[Any], args: Sequence[object]) -> 
         check = _call_check(made_for)
         if check is not None:
             check(call)
+
+
+_STATIC_AOT_ENV: contextvars.ContextVar[CompileEnvironment | None] = (
+    contextvars.ContextVar("helion_cute_checked_static_aot_environment", default=None)
+)
+_STATIC_AOT_GUARD = "_helion_check_static_worklist_call"
+STATIC_AOT_GUARD_IMPORT = (
+    "from helion._compiler.cute.host_values import validate_static_worklist_call as "
+    + _STATIC_AOT_GUARD
+)
+
+
+def has_static_worklist_call_guard(env: CompileEnvironment) -> bool:
+    return _STATIC_AOT_ENV.get() is env
+
+
+@functools.lru_cache(128)
+def _aot_device_capability(device: torch.device) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device)
+
+
+def validate_static_worklist_call(
+    name: str,
+    args: tuple[object, ...],
+    expected: tuple[tuple[str, tuple[int, ...], tuple[int, ...], str], ...],
+    capability: tuple[int, int],
+) -> None:
+    """Validate a guarded single-device AOT call before any host operation."""
+    if not launch_modes_held():
+        raise exc.BackendUnsupported("cute", f"{name}: {MODE_AT_A_LAUNCH}")
+    if any(not isinstance(arg, torch.Tensor) or not exact_tensor(arg) for arg in args):
+        raise exc.BackendUnsupported("cute", f"{name}: {SUBCLASS_AT_A_LAUNCH}")
+    device = None
+    for position, (arg, (dtype, shape, strides, kind)) in enumerate(
+        zip(args, expected, strict=True)
+    ):
+        tensor = cast("torch.Tensor", arg)
+        # Even an exact Tensor can shadow methods the generated host uses.
+        # Unrelated user attributes leave the program and its proof alone.
+        own = vars(tensor)
+        if type(own) is not dict or any(
+            type(key) is not str
+            or any(key in base.__dict__ for base in type(tensor).__mro__)
+            for key in own
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{name}: a tensor overrides a method of its class (argument {position})",
+            )
+        if (
+            str(tensor.dtype) != dtype
+            or tuple(tensor.shape) != shape
+            or torch.Tensor.stride(tensor) != strides
+            or tensor.device.type != kind
+        ):
+            raise exc.BackendUnsupported(
+                "cute", f"{name}: {LAYOUT_AT_A_LAUNCH} (argument {position})"
+            )
+        if device is None:
+            device = tensor.device
+        elif tensor.device != device:
+            raise exc.BackendUnsupported(
+                "cute", f"{name}: exported tensor devices differ"
+            )
+    if (
+        device is not None
+        and device.type == "cuda"
+        and _aot_device_capability(device) != capability
+    ):
+        raise exc.BackendUnsupported(
+            "cute", f"{name}: exported device capability differs"
+        )
+
+
+def render_checked_static_worklist(
+    bound: BoundKernel[Any],
+    config: Config,
+    render: Callable[[Config], ast.Module],
+) -> ast.Module | None:
+    """Recover a refused worklist config only where its host entry can enforce
+    every call assumption of the static tensor bind. The first render of every
+    config retains the cache's ordinary, unguarded export contract.
+    """
+    env = bound.env
+    target = env.config_spec.target_device_capability
+    stages = config.get("tcgen05_ab_stages")
+    held_option = (
+        (
+            config.get("tcgen05_grouped_worklist_orientation") in (None, "nm")
+            and isinstance(stages, int)
+            and stages > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        )
+        or config.get("tcgen05_grouped_balanced_workers") == "retire_idle"
+        or config.get("tcgen05_grouped_full_allocation_a") is True
+    )
+    if (
+        not held_option
+        or config.get("tcgen05_grouped_mode") != "worklist_nm"
+        or cute_env_state(env).unheld_host_value is not None
+        or target is None
+        or not bound.fake_args
+        or any(type(arg) is not FakeTensor for arg in bound.fake_args)
+    ):
+        return None
+    names = tuple(bound.kernel.signature.parameters)
+    if len(names) != len(bound.fake_args) or _STATIC_AOT_GUARD in names:
+        return None
+    metadata = []
+    devices = {cast("torch.Tensor", arg).device for arg in bound.fake_args}
+    if len(devices) != 1:
+        return None
+    for position, arg in enumerate(bound.fake_args):
+        tensor = cast("torch.Tensor", arg)
+        if not _keyed_as_traced(
+            bound._keyed_argument(position), cast("FakeTensor", arg)
+        ):
+            return None
+        metadata.append(
+            (
+                str(tensor.dtype),
+                tuple(tensor.shape),
+                tensor.stride(),
+                tensor.device.type,
+            )
+        )
+    token = _STATIC_AOT_ENV.set(env)
+    try:
+        # A legacy cache's exact dispatcher does not key storage overlap.
+        # Its measure_fn compiles the same live alias checks as its export.
+        with (
+            env.without_storage_facts()
+            if bound.config_spec.unversioned_aot_code
+            else contextlib.nullcontext()
+        ):
+            module = render(config)
+    except (exc.BackendUnsupported, exc.InvalidConfig):
+        return None
+    finally:
+        _STATIC_AOT_ENV.reset(token)
+    host = next(
+        (
+            stmt
+            for stmt in module.body
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == bound.kernel.name
+        ),
+        None,
+    )
+    if host is None:
+        return None
+    # Adding a global must not shadow a source parameter, a local function,
+    # or an import, including a binding that the original code never read.
+    if any(
+        getattr(node, field, None) == _STATIC_AOT_GUARD
+        for node in ast.walk(module)
+        for field in ("id", "arg", "name", "asname")
+    ):
+        return None
+    host_args = {
+        arg.arg
+        for arg in (*host.args.posonlyargs, *host.args.args, *host.args.kwonlyargs)
+    }
+    if not all(name in host_args for name in names):
+        return None
+    # Names come from the original signature. The check precedes host
+    # allocations, side effects and the launcher's fast-relaunch cache.
+    arguments = ", ".join(names)
+    guard = ast.parse(
+        f"{_STATIC_AOT_GUARD}({bound.kernel.name!r}, ({arguments},), "
+        f"{tuple(metadata)!r}, {target!r})"
+    ).body
+    host.body[:0] = guard
+    # Future imports must remain first.
+    first = next(
+        i
+        for i, stmt in enumerate(module.body)
+        if not (isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__")
+    )
+    module.body[first:first] = ast.parse(STATIC_AOT_GUARD_IMPORT).body
+    return ast.fix_missing_locations(module)
 
 
 def _call_check(

@@ -901,15 +901,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
         binding, so a dynamic-shape binding generates its code without them
         from here on (``CompileEnvironment.guard_facts_enforced``).
 
-        The export is launched without the binding's dispatch and holds no
-        cache key, so it is generated without the facts of one
-        (``CompileEnvironment.without_per_call_facts``), and a config that
-        rests on them is refused there: a held grouped bind's N,M ring past
-        seven stages, say.  From here on the binding generates all its code
-        without them (``CompileEnvironment.per_call_facts_released``), so
-        that such a config is refused where it is measured too, and cannot
-        be the one that the export is then asked for.  Its seeds stay
-        listed and are refused when they are compiled.
+        The export has no binding dispatch. From here on the cache renders its
+        measured candidates and its exports without unverified per-call facts
+        (``CompileEnvironment.per_call_facts_released``). A static tensor-only
+        worklist that exhausts its ordinary render can compile a previously
+        refused option, such as an eight-stage ring, with an explicit check in
+        the host entry that both paths call. A dynamic export and an export
+        without that host entry cannot use the checked variant.
 
         The hold does not depend on the mode.  One set of timings ranks the
         configs for every use of the heuristic: the collect and measure
@@ -1963,7 +1961,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 self.kernel.env.without_storage_facts()
                 if policy is None
                 else contextlib.nullcontext(),
-                self.kernel.env.without_per_call_facts(),
+                self.kernel.env.without_per_call_facts(static_aot=True),
             ):
                 code = self.kernel.to_triton_code(config)
         except Exception as error:

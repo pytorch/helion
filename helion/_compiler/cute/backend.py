@@ -2063,14 +2063,31 @@ class CuteBackend(Backend):
         # traced strides (``keyed_hint``, ``traced_strides_hold``).
         return True
 
+    def render_checked_static_aot(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        render: Callable[[Config], ast.Module],
+    ) -> ast.Module | None:
+        from .host_values import render_checked_static_worklist
+
+        return render_checked_static_worklist(bound, config, render)
+
     @classmethod
     def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
+        # CompileEnvironment loads the backend registry before host_values can import it.
+        from .host_values import STATIC_AOT_GUARD_IMPORT
+
         backend = cls()
         imports = backend.library_imports
         launcher = imports.get(backend.default_launcher_name)
         if launcher is None:
             return None
-        helpers = [PROLOGUE_RUNTIME_IMPORT, ALTERNATE_PROLOGUE_IMPORT]
+        helpers = [
+            PROLOGUE_RUNTIME_IMPORT,
+            ALTERNATE_PROLOGUE_IMPORT,
+            STATIC_AOT_GUARD_IMPORT,
+        ]
         if allocate := imports.get("_cute_select_small_alloc_class"):
             helpers.append(allocate)
         return launcher, tuple(helpers)

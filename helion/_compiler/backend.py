@@ -899,6 +899,17 @@ class Backend(abc.ABC):
         """Reject a new backend schedule the legacy AOT bundle cannot reproduce."""
         return None
 
+    def render_checked_static_aot(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        render: Callable[[Config], ast.Module],
+    ) -> ast.Module | None:
+        """Retry a refused static AOT config behind a guard on its host entry.
+        Return None when this backend has no checked variant for the call.
+        """
+        return None
+
     @classmethod
     def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
         """The installed launcher and additional helpers allowed in an exact

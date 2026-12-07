@@ -4482,7 +4482,17 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     # pyrefly: ignore [bad-argument-type]
                     return generate_ast(self.host_function, config, emit_repro_caller)
 
-                config, root = self.render_rolled_fallback(config, render)
+                try:
+                    config, root = self.render_rolled_fallback(config, render)
+                except (exc.BackendUnsupported, exc.InvalidConfig):
+                    if not self.env.can_guard_static_aot_call:
+                        raise
+                    checked = self.env.backend.render_checked_static_aot(
+                        self, config, render
+                    )
+                    if checked is None:
+                        raise
+                    root = checked
                 # Code generation can guard on input sizes too.
                 self._publish_guarded_input_facts()
                 self.env.backend.after_codegen(self, config)

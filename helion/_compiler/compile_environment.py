@@ -930,11 +930,10 @@ class CompileEnvironment:
         # (``per_call_facts_enforced`` is False for good, in every thread
         # and context that compiles for the binding).
         self.per_call_facts_released: bool = False
-        self._per_call_facts_enforced: contextvars.ContextVar[bool] = (
-            contextvars.ContextVar(
-                f"helion_per_call_facts_enforced_{id(self)}",
-                default=True,
-            )
+        self._call_fact_context: contextvars.ContextVar[
+            typing.Literal["bound", "static_aot", "unbound"]
+        ] = contextvars.ContextVar(
+            f"helion_call_fact_context_{id(self)}", default="bound"
         )
         self._input_alignment_limit: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
@@ -1366,17 +1365,38 @@ class CompileEnvironment:
         config for a measurement that its export would refuse.  Any other
         binding's own launches keep what rests on the key.
         """
-        return not self.per_call_facts_released and self._per_call_facts_enforced.get()
+        return (
+            not self.per_call_facts_released
+            and self._call_fact_context.get() == "bound"
+        )
+
+    @property
+    def can_guard_static_aot_call(self) -> bool:
+        """An AOT cache's own measured call or the exact static export of it.
+        Both enter the generated host function. Inductor and dependency-free
+        code generation may bypass it and cannot use its call guard.
+        """
+        return (
+            self.per_call_facts_released
+            and self.settings.static_shapes
+            and self._call_fact_context.get() != "unbound"
+        )
 
     @contextlib.contextmanager
-    def without_per_call_facts(self) -> typing.Iterator[None]:
+    def without_per_call_facts(
+        self, *, static_aot: bool = False
+    ) -> typing.Iterator[None]:
         """Generate code for a module that is launched without this
         binding's dispatch (``per_call_facts_enforced``)."""
-        token = self._per_call_facts_enforced.set(False)
+        token = self._call_fact_context.set(
+            "static_aot"
+            if static_aot and self._call_fact_context.get() != "unbound"
+            else "unbound"
+        )
         try:
             yield
         finally:
-            self._per_call_facts_enforced.reset(token)
+            self._call_fact_context.reset(token)
 
     @contextlib.contextmanager
     def binding_call_facts(self) -> typing.Iterator[None]:
