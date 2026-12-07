@@ -373,6 +373,10 @@ class ReadinessCounterPlan:
     producers: tuple[ReadinessProducer, ...]
     consumers: tuple[ReadinessConsumer, ...]
     continuation_consumer_index: int | None = None
+    # Its waits also order roots barrier-ordered before its producers, whose
+    # own arrivals or waits _without_counter_ordered_waits dropped: every
+    # arrival of its producers releases, after their barrier waits.
+    carries_ordered_roots: bool = False
 
     def __post_init__(self) -> None:
         _readiness_key_domain(self.producers, self.consumers)
@@ -3353,7 +3357,8 @@ def _without_counter_ordered_waits(
     A producer root's workers wait for the root barriers ordered before it (at
     kernel scope, in their first task or before a skipped task's arrival)
     ahead of every arrival they make, and every arrival on a counter carrying
-    another root's obligations is a release (codegen keeps it so).  So a wait
+    another root's obligations is a release (``carries_ordered_roots``, set
+    here, keeps it so in codegen).  So a wait
     for a key that a producer root arrives on at least once (every key) also
     orders every root barrier-ordered before that producer
     (``root_order_edges``).  The arrivals of such a root on the same counter
@@ -3383,6 +3388,7 @@ def _without_counter_ordered_waits(
                 for producer in plan.producers
                 if producer.producer_root not in carried
             ),
+            carries_ordered_roots=True,
         )
         if plan.continuation_consumer_index is None
         and (carried := carrying(plan))
@@ -3462,6 +3468,8 @@ def _without_counter_ordered_waits(
                     for index, consumer in kept
                 ),
                 continuation_consumer_index=_kept_continuation(plan, kept),
+                carries_ordered_roots=plan.carries_ordered_roots
+                or any((position, index) in joined for index, _consumer in kept),
             )
         )
     return tuple(result)
