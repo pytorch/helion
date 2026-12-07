@@ -464,6 +464,10 @@ these labelled lines.
 - Area: compiled kernels, Triton and CuTe backends: a load or a store in a
   device loop through an index tensor.
 - What is wrong: compiled code does not consistently bound tensor indices.
+  The CuTe scalar exchange for compressed split panels bounds explicit
+  scalar coordinates, masked gathers and stores on both sides. An unmasked
+  vector read of a singleton input reads its sole element, as reference
+  indexing does. A scalar tile attribute retains its requested position.
   Ordinary Triton pointer accesses can omit the mask
   (`tl.store(out + (indices_0 + 1) * 1, v_2, None)`). Triton tensor
   descriptor loads check that the tile overlaps the tensor before narrowing
@@ -1534,8 +1538,8 @@ these labelled lines.
   The second loads one entry of a table at a scalar of the batch tile
   under the stored value, `(acc * scale[batch.end]).to(out.dtype)`, at
   the tile's begin as at its end. At the tile's begin the epilogue takes
-  such a load from a kernel that no other lowering compiles alone (one
-  whose program splits a view that moves elements between threads,
+  such a load only from a program that splits a view that moves
+  elements between threads (the split-panel admission in
   `_ordinary_epilogue_decline` in `helion/_compiler/cute/cute_mma.py`);
   at the tile's end it takes the load from no kernel. The bind of every
   other kernel ends in `BackendUnsupported` ("a load of one entry at a
@@ -3237,7 +3241,10 @@ these labelled lines.
   that allocates a tensor of more elements than any argument has. The other
   mechanism is CuTe's alone: under `index_dtype=torch.uint32` an offset of
   2**31 or more is added to a tensor's pointer as a negative number.
-  One kind of CuTe bind does not reach the gap: a bind every grouped
+  The ordinary CuTe exchange for compressed split panels widens its scalar
+  tensor addresses before multiplying by the physical strides. It verifies
+  the input and output layouts at launch and declines synthetic K lane folds.
+  A separate CuTe bind does not reach the gap: a bind every grouped
   schedule of which is refused for what is known against its output, whose
   default is the generic lowering where it was a worklist. Its kernels
   state the limit (`cute_mma.launch_index_reach`), and a launch with a

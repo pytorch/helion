@@ -26,6 +26,7 @@ from ...host_function import HostFunction
 from ...indexing_strategy import TileWithOffsetInfo
 from ...indexing_strategy import _get_tile_with_offset_info
 from ...indexing_strategy import _scalar_tensor_index_ast
+from ...indexing_strategy import is_block_size_index
 from ...utils import compute_slice_size
 from ...variable_origin import BlockSizeOrigin
 from ...variable_origin import GridOrigin
@@ -481,6 +482,24 @@ def _cute_wrap_negative_index(idx: object, dim_size: int | torch.SymInt) -> obje
     return idx
 
 
+def _unmasked_singleton_vector(
+    state: CodegenState, index: object, tile_info: TileWithOffsetInfo | None
+) -> bool:
+    # Reference indexing clamps unmasked index tensors into the only
+    # element. A scalar tile attribute is still an actual coordinate,
+    # and a masked gather checks its requested index before reading.
+    node = state.fx_node
+    return (
+        node is not None
+        and (len(node.args) < 3 or node.args[2] is None)
+        and (
+            tile_info is not None
+            or is_block_size_index(index)
+            or (isinstance(index, torch.Tensor) and index.ndim > 0)
+        )
+    )
+
+
 def _spans_padded_unit_extent(
     state: CodegenState, idx: object, tile_info: TileWithOffsetInfo | None
 ) -> bool:
@@ -837,6 +856,10 @@ def _cute_resolve_subscript(
             tensor is not None
             and tensor_dim < tensor.ndim
             and env.known_equal(tensor.shape[tensor_dim], 1)
+            and (
+                not state.device_function.cute_state.split_store_owners
+                or (not for_store and _unmasked_singleton_vector(state, idx, tile_info))
+            )
             and not (isinstance(idx, slice) and idx == slice(None))
             and not _spans_padded_unit_extent(state, idx, tile_info)
         ):
@@ -876,7 +899,11 @@ def _cute_resolve_subscript(
                     "cute", f"tensor index without AST at position {pos}"
                 )
             lifted = state.codegen.lift(ast_idx, dce=True, prefix="index")
-            index_dtype = env.backend.dtype_str(env.index_dtype)
+            index_dtype = (
+                "cutlass.Int64"
+                if state.device_function.cute_state.split_store_owners
+                else env.backend.dtype_str(env.index_dtype)
+            )
             resolved("tensor", None, f"{index_dtype}({lifted.id})")
             tensor_dim += 1
         elif isinstance(idx, slice) and idx == slice(None):
@@ -1201,8 +1228,20 @@ def _cute_scalar_pointer_expr(tensor_name: str, index_exprs: list[str]) -> str:
     if not index_exprs:
         # Rank-0 tensor (``scale[()]``): the base pointer is the element.
         return f"({tensor_name}.iterator)"
-    env = CompileEnvironment.current()
-    index_dtype = env.index_type()
+    from ...device_function import DeviceFunction
+    from ...device_function import NoCurrentFunction
+
+    index_dtype = CompileEnvironment.current().index_type()
+    try:
+        function = DeviceFunction.current()
+    except NoCurrentFunction:
+        pass
+    else:
+        if function.cute_state.split_store_owners:
+            # A strided tensor can have few elements but span billions of
+            # addresses. Keep the source's row indices and widen the physical
+            # multiply before a newly supported split starts accessing it.
+            index_dtype = "cutlass.Int64"
     offset = " + ".join(
         f"({index_dtype}({index}) * {index_dtype}({tensor_name}.layout.stride[{dim}]))"
         for dim, index in enumerate(index_exprs)
@@ -1326,6 +1365,8 @@ def _cute_combined_mask(
     def tile_with_offset_mask_terms(
         tile_info: TileWithOffsetInfo,
         tensor_dim: int,
+        *,
+        check_tensor_bound: bool,
     ) -> list[str]:
         block_id = tile_info.block_id
         local_coord = active_local_coord(block_id)
@@ -1368,7 +1409,7 @@ def _cute_combined_mask(
                         f"({local_coord})"
                     )
                 tile_terms.append(f"({loop_coord}) < {end}")
-        if tensor is not None and tensor_dim < tensor.ndim:
+        if check_tensor_bound and tensor is not None and tensor_dim < tensor.ndim:
             dim_size = _cute_tensor_dim_size_expr(state, tensor, tensor_dim)
             tile_terms.append(f"({global_coord}) < {dim_size}")
         return tile_terms
@@ -1408,13 +1449,25 @@ def _cute_combined_mask(
         block_id: int | None = None
         if idx is None:
             continue
-        if (
-            tile_info := _get_tile_with_offset_info(
-                idx, getattr(state, "fx_node", None), pos
-            )
-        ) is not None and tile_info.block_size is not None:
+        tile_info = _get_tile_with_offset_info(
+            idx, getattr(state, "fx_node", None), pos
+        )
+        # Exclude just the physical singleton address bound. The mask
+        # of a partial tile still zeros its inactive reduction lanes.
+        folded_singleton = bool(
+            not for_store
+            and state.device_function.cute_state.split_store_owners
+            and tensor is not None
+            and tensor_dim < tensor.ndim
+            and env.known_equal(tensor.shape[tensor_dim], 1)
+            and _unmasked_singleton_vector(state, idx, tile_info)
+            and not _spans_padded_unit_extent(state, idx, tile_info)
+        )
+        if tile_info is not None and tile_info.block_size is not None:
             seen.add(tile_info.block_id)
-            for term in tile_with_offset_mask_terms(tile_info, tensor_dim):
+            for term in tile_with_offset_mask_terms(
+                tile_info, tensor_dim, check_tensor_bound=not folded_singleton
+            ):
                 if term not in terms:
                     terms.append(term)
             tensor_dim += 1
@@ -1598,6 +1651,7 @@ def _cute_combined_mask(
                             break
                 if (
                     not added_tensor_index_mask
+                    and not folded_singleton
                     and (bound := tensor_index_bounds_term(pos, tensor_dim)) is not None
                 ):
                     if bound not in terms:
@@ -1619,6 +1673,7 @@ def _cute_combined_mask(
                     continue
             if (
                 not added_tensor_index_mask
+                and not folded_singleton
                 and (bound := tensor_index_bounds_term(pos, tensor_dim)) is not None
             ):
                 if bound not in terms:

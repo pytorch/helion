@@ -3620,7 +3620,7 @@ def _program_spare(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``_own`` with a program in place of the accumulator's store, into two
     tensors of the kernel's own: the SwiGLU gate of its paired columns
-    (panels of two packets of eight, which no other lowering compiles) and
+    (panels of two packets of eight) and
     the gate columns themselves.  One more tensor argument, which no
     statement reads."""
     rows, reduction = a.shape
