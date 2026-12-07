@@ -28,7 +28,10 @@ from helion._compiler.cute.epilogue_fanout import prove_paired_fanout
 from helion._compiler.cute.epilogue_fanout import render_chain
 from helion._compiler.cute.epilogue_fanout import render_shared_suffix
 from helion._compiler.cute.epilogue_fanout import schedule_supported
+from helion._compiler.cute.tcgen05_config import facts
 from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import seeds
+from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY,
 )
@@ -36,6 +39,8 @@ from helion._compiler.cute.tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_
 from helion._compiler.type_info import LiteralType
 from helion._testing import import_example
 from helion._testing.cute_codegen import cuda_metadata_trace
+from helion._testing.cute_codegen import patch_target_facts
+from helion._testing.cute_codegen import tcgen05_target
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -142,6 +147,23 @@ def unrounded(
         first[i, j] = gate
         second[i, j] = residual[i, j] * gate
     return first, second
+
+
+def bias_gelu_aux_rounded(
+    left: torch.Tensor, right: torch.Tensor, bias: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, reduction = left.shape
+    columns = right.size(1)
+    out = torch.empty((rows, columns), dtype=left.dtype, device=left.device)
+    aux = torch.empty_like(out)
+    for i, j in hl.tile((rows, columns)):
+        accumulator = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(reduction):
+            accumulator = torch.addmm(accumulator, left[i, k], right[k, j])
+        pre = accumulator.to(left.dtype) + bias[j]
+        aux[i, j] = pre
+        out[i, j] = torch.nn.functional.gelu(pre.float()).to(left.dtype)
+    return out, aux
 
 
 def bias_gelu_aux(
@@ -489,8 +511,10 @@ def _pre_wait_shared(bn: int) -> helion.Config:
         # into whole 32-lane copies of four, so it stays a per-subtile read.
         (bias_gelu_aux, torch.float32, 128, True),
         (bias_gelu_aux, torch.float32, 64, False),
-        # 16-bit row behind a scaling step: per-subtile reads, no stage.
-        (bias_gelu_aux, torch.float16, 128, False),
+        # 16-bit row behind a scaling step: still read as FP32, so it stages.
+        (bias_gelu_aux, torch.float16, 128, True),
+        # 16-bit row in a rounded 16-bit op: stays a per-subtile read, no stage.
+        (bias_gelu_aux_rounded, torch.float16, 128, False),
     ),
 )
 def test_pre_wait_shared_fanout_decides_smem_staged_rowvec_leaves_at_normalization(
@@ -1285,3 +1309,671 @@ def test_complete_store_registration_and_single_commit_group() -> None:
     assert state.is_tcgen05_epi_role(first.main)
     assert not state.is_tcgen05_epi_role(second.main)
     assert not state.is_tcgen05_per_tile(second.main)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_output_bias_gelu(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    pre = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    act = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v = acc + b[tile_n].to(torch.float32)
+        pre[tile_m, tile_n] = v.to(x.dtype)
+        act[tile_m, tile_n] = torch.nn.functional.gelu(v).to(x.dtype)
+    return pre, act
+
+
+def test_shared_fanout_aligned_n_and_m_pair_codegen() -> None:
+    """Two-output shared fanout admits aligned-N (256x224) and M-paired
+    (512x224 / 512x256) tiles through shared fanout."""
+    x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    wt = torch.empty((4096, 4096), dtype=torch.bfloat16).t()
+    b = torch.empty((4096,), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound = _two_output_bias_gelu._bind_isolated((x, wt, b))
+        state = bound.config_spec._cute_tcgen05_config
+        dense = state.dense_gemm_facts
+        assert dense is not None and dense.output_count == 2
+        search_seeds = seeds.dense_aligned_n_search_seed_configs(state)
+        seed_256 = next(
+            s
+            for s in search_seeds
+            if s.config.get("tcgen05_tile_n") == 224
+            and s.config.get("block_sizes", [0])[0] == 256
+        )
+        seed_512 = next(
+            s
+            for s in search_seeds
+            if s.config.get("tcgen05_tile_n") == 224
+            and s.config.get("block_sizes", [0])[0] == 512
+        )
+        assert seed_256.config.get(FANOUT_CONFIG_KEY) == "shared"
+        assert seed_512.config.get(FANOUT_CONFIG_KEY) == "shared"
+        code_256 = bound.to_code(seed_256)
+        assert code_256.count("cute.copy(tcgen05_tiled_copy_t2r") == 1
+        assert "CtaGroup.TWO, (256, 224)" in code_256
+        code_512 = bound.to_code(seed_512)
+        assert code_512.count("cute.copy(tcgen05_tiled_copy_t2r") == 1
+        assert "CtaGroup.TWO, (256, 224)" in code_512
+        assert "_tcgen05_msub" in code_512
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_output_secondary_rowvec(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    o0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    o1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        o0[tile_m, tile_n] = acc.to(x.dtype)
+        o1[tile_m, tile_n] = (acc + b[tile_n].to(torch.float32)).to(x.dtype)
+    return o0, o1
+
+
+def test_shared_fanout_secondary_rowvec_stays_outside_dense_aligned_n() -> None:
+    """Secondary shared-fanout stores that introduce their own 1-D rowvec load
+    cannot use partial-N SMEM row staging, so dense aligned-N excludes them."""
+    x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    wt = torch.empty((4096, 4096), dtype=torch.bfloat16).t()
+    b = torch.empty((4096,), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound = _two_output_secondary_rowvec._bind_isolated((x, wt, b))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is None
+
+
+def test_shared_fanout_aligned_n_non_256_multiple_normalizes_strictly() -> None:
+    """Shared fanout at physical N=224 on N=4032 (4032 % 256 != 0, 4032 % 224
+    == 0) passes strict normalization and renders both 256x224 and 512x224."""
+    x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    wt = torch.empty((4032, 4096), dtype=torch.bfloat16).t()
+    b = torch.empty((4032,), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound = _two_output_bias_gelu._bind_isolated((x, wt, b))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is not None
+        assert state.dense_gemm_facts.output_count == 2
+        all_aligned = [
+            *seeds.dense_aligned_n_seed_configs(state),
+            *seeds.dense_aligned_n_search_seed_configs(state),
+        ]
+        seed_256 = next(
+            s
+            for s in all_aligned
+            if s.config.get("tcgen05_tile_n") == 224
+            and s.config.get("block_sizes", [0])[0] == 256
+        )
+        cfg_256 = dict(seed_256.config)
+        bound.config_spec.normalize(cfg_256, _fix_invalid=False)
+        code_256 = bound.to_code(helion.Config(**cfg_256))
+        assert "CtaGroup.TWO, (256, 224)" in code_256
+        assert code_256.count("cute.copy(tcgen05_tiled_copy_t2r") == 1
+        cfg_512 = dict(seed_256.config) | {
+            "block_sizes": [512, 256, 64],
+            "tcgen05_ab_stages": 4,
+        }
+        bound.config_spec.normalize(cfg_512, _fix_invalid=False)
+        code_512 = bound.to_code(helion.Config(**cfg_512))
+        assert "_tcgen05_msub" in code_512
+        assert "CtaGroup.TWO, (256, 224)" in code_512
+
+    # Physical N=160 fits ab=6 beside both C rings even though the
+    # 256-wide public carrier would overflow SMEM; strict normalization keeps
+    # ab=6 without overcharging against the carrier.
+    wt160 = torch.empty((3200, 4096), dtype=torch.bfloat16).t()
+    b160 = torch.empty((3200,), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound160 = _two_output_bias_gelu._bind_isolated((x, wt160, b160))
+        cfg160 = dict(bound160.config_spec.default_config().config) | {
+            "block_sizes": [256, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "l2_groupings": [1],
+            "loop_orders": [[0, 1]],
+            "num_sm_multiplier": 1,
+            "tcgen05_tile_n": 160,
+            "tcgen05_cta_group": "two",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 6,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "tcgen05_c_store_mode": "normal",
+            "tcgen05_l2_swizzle_size": 1,
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_layout_strategy": "default",
+            "tcgen05_epilogue_layout": "normal",
+            "tcgen05_aux_load_mode": "simt",
+            "tcgen05_aux_load_placement": "post_acc_wait",
+            "tcgen05_tvm_ffi_launch": False,
+            "tcgen05_flat_role_coordinates": False,
+            "tcgen05_layout_overrides_d_store_box_n": None,
+            "tcgen05_layout_overrides_epi_tile_m": None,
+            "tcgen05_layout_overrides_epi_tile_n": None,
+            "tcgen05_layout_overrides_smem_swizzle_a": None,
+            "tcgen05_layout_overrides_smem_swizzle_b": None,
+            FANOUT_CONFIG_KEY: "shared",
+        }
+        bound160.config_spec.normalize(cfg160, _fix_invalid=False)
+        assert cfg160["tcgen05_ab_stages"] == 6
+        repaired160 = dict(cfg160)
+        bound160.config_spec.normalize(repaired160, _fix_invalid=True)
+        assert repaired160["tcgen05_ab_stages"] == 6
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_output_divergent_relu_sigmoid(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    o0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    o1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v = acc + b[tile_n].to(torch.float32)
+        o0[tile_m, tile_n] = torch.relu(v).to(x.dtype)
+        o1[tile_m, tile_n] = torch.sigmoid(v).to(x.dtype)
+    return o0, o1
+
+
+def test_unshared_multi_output_demotes_m_pair_block_m_to_256() -> None:
+    """Divergent multi-output kernels without a proved shared fanout plan do
+    not admit block_m=512, and dropping a rejected shared fanout demotes
+    block_m=512 back to 256 so rendering never hits BackendUnsupported."""
+    x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    wt = torch.empty((4096, 4096), dtype=torch.bfloat16).t()
+    b = torch.empty((4096,), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound_div = _two_output_divergent_relu_sigmoid._bind_isolated((x, wt, b))
+        state_div = bound_div.config_spec._cute_tcgen05_config
+        assert not state_div.epilogue_fanout_plans
+        assert not repair._m_pair_block_m_is_valid(state_div)
+        assert not seeds._m_pair_deep_seed_configs(state_div)
+        cfg_div = dict(bound_div.config_spec.default_config().config) | {
+            "block_sizes": [512, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 2,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+        }
+        bound_div.config_spec.normalize(cfg_div, _fix_invalid=True)
+        assert cfg_div["block_sizes"][0] == 256
+        code_div = bound_div.to_code(helion.Config(**cfg_div))
+        assert "_tcgen05_msub" not in code_div
+
+        # Even on a shared-fanout-capable kernel, dropping an invalid shared
+        # fanout (e.g. with c_store_mode='direct') demotes block_m=512 to 256.
+        bound_sh = _two_output_bias_gelu._bind_isolated((x, wt, b))
+        cfg_sh = dict(bound_sh.config_spec.default_config().config) | {
+            "block_sizes": [512, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 2,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "tcgen05_c_store_mode": "direct",
+            FANOUT_CONFIG_KEY: "shared",
+        }
+        bound_sh.config_spec.normalize(cfg_sh, _fix_invalid=True)
+        assert cfg_sh.get(FANOUT_CONFIG_KEY, "off") == "off"
+        assert cfg_sh["block_sizes"][0] == 256
+
+
+def test_two_output_aligned_n_prices_both_c_rings_and_rejects_fanout_off() -> None:
+    """Two-output aligned-N plans price both outputs' C rings and decline
+    ``tcgen05_epilogue_fanout='off'``."""
+    x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    wt160 = torch.empty((3200, 4096), dtype=torch.bfloat16).t()
+    b160 = torch.empty((3200,), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound = _two_output_bias_gelu._bind_isolated((x, wt160, b160))
+        st = bound.config_spec._cute_tcgen05_config
+        base_cfg = dict(bound.config_spec.default_config().config) | {
+            "block_sizes": [256, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "l2_groupings": [1],
+            "loop_orders": [[0, 1]],
+            "num_sm_multiplier": 1,
+            "tcgen05_tile_n": 160,
+            "tcgen05_cta_group": "two",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 6,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "tcgen05_c_store_mode": "normal",
+            "tcgen05_l2_swizzle_size": 1,
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_layout_strategy": "default",
+            "tcgen05_epilogue_layout": "normal",
+            "tcgen05_aux_load_mode": "simt",
+            "tcgen05_aux_load_placement": "post_acc_wait",
+            "tcgen05_tvm_ffi_launch": False,
+            "tcgen05_flat_role_coordinates": False,
+            "tcgen05_layout_overrides_d_store_box_n": None,
+            "tcgen05_layout_overrides_epi_tile_m": None,
+            "tcgen05_layout_overrides_epi_tile_n": None,
+            "tcgen05_layout_overrides_smem_swizzle_a": None,
+            "tcgen05_layout_overrides_smem_swizzle_b": None,
+        }
+        assert (
+            facts._dense_aligned_n_plan(st, base_cfg | {FANOUT_CONFIG_KEY: "off"})
+            is None
+        )
+        plan = facts._dense_aligned_n_plan(st, base_cfg | {FANOUT_CONFIG_KEY: "shared"})
+        assert plan is not None
+        assert plan.max_ab_stages <= 7
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bias_silu_kernel(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = (acc + b[tile_n].to(torch.float32)).to(x.dtype)
+        out[tile_m, tile_n] = torch.nn.functional.silu(y.to(torch.float32)).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bias_gelu_tanh_kernel(
+    x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = (acc + b[tile_n].to(torch.float32)).to(x.dtype)
+        out[tile_m, tile_n] = torch.nn.functional.gelu(
+            y.to(torch.float32), approximate="tanh"
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _residual_mm_kernel(
+    x: torch.Tensor, wt: torch.Tensor, res: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc.to(x.dtype).to(torch.float32)
+        out[tile_m, tile_n] = (y + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+    return out
+
+
+def test_one_cta_bm64_rowvec_pre_acc_wait_hoist_seed_preserves_default() -> None:
+    """1-CTA bm=64 aligned-N seeds pre_acc_wait hoist after plain without changing default."""
+    with tcgen05_target(), patch_target_facts(num_sm=152):
+        bound = _bias_silu_kernel._bind_isolated(
+            (
+                torch.empty((64, 4096), dtype=torch.bfloat16),
+                torch.empty((14336, 4096), dtype=torch.bfloat16).t(),
+                torch.empty((14336,), dtype=torch.bfloat16),
+            )
+        )
+        # Verify the plain aligned-N seed comes before the pre_acc_wait copy,
+        # and that the promoted default keeps the plain placement.
+        aligned_seeds = seeds.one_cta_aligned_n_seed_configs(
+            bound.config_spec._cute_tcgen05_config, limit=1
+        )
+        assert len(aligned_seeds) >= 2
+        assert (
+            aligned_seeds[0].config.get("tcgen05_aux_load_placement", "post_acc_wait")
+            != "pre_acc_wait"
+        )
+        assert aligned_seeds[1].config.get("tcgen05_aux_load_placement") == (
+            "pre_acc_wait"
+        )
+        default_cfg = bound.config_spec.default_config()
+        assert default_cfg.config.get("tcgen05_tile_n") is not None
+        assert (
+            default_cfg.config.get("tcgen05_aux_load_placement", "post_acc_wait")
+            != "pre_acc_wait"
+        )
+        seed_pairs = (
+            bound.config_spec.create_config_generation().seed_flat_config_pairs()
+        )
+        hoist_seed = next(
+            cfg
+            for _, cfg in seed_pairs
+            if cfg.config.get("tcgen05_tile_n") == 112
+            and cfg.config.get("tcgen05_aux_load_placement") == "pre_acc_wait"
+        )
+        code = bound.to_code(hoist_seed)
+        assert "tcgen05_aux_rmem_full_0" in code
+
+
+def test_heavy_epilogue_subtile_unroll_gate() -> None:
+    """2-subtile heavy epilogues unroll while 4-subtile 2-CTA and 1-CTA tiles stay rolled."""
+    with patch_target_facts(num_sm=152):
+        bound_2cta = _bias_gelu_tanh_kernel._bind_isolated(
+            (
+                torch.empty((128, 4096), dtype=torch.bfloat16),
+                torch.empty((16384, 4096), dtype=torch.bfloat16).t(),
+                torch.empty((16384,), dtype=torch.bfloat16),
+            )
+        )
+        # 2-CTA 128x128: (64, 64) no-source subtiles -> 2 subtiles -> unroll_full.
+        cfg_2sub = dict(bound_2cta.config_spec.default_config().config) | {
+            "block_sizes": [128, 128, 64],
+            "tcgen05_cta_group": "two",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 13,
+            "tcgen05_c_stages": 2,
+        }
+        bound_2cta.config_spec.normalize(cfg_2sub, _fix_invalid=True)
+        code_2sub = bound_2cta.to_code(helion.Config(**cfg_2sub))
+        assert "cutlass.range(tcgen05_subtile_count, unroll_full=True)" in code_2sub
+        # 2-CTA 128x128 pre_acc_wait rowvec hoist keeps direct .load() (no subtile relayout).
+        cfg_2cta_hoist = dict(cfg_2sub) | {"tcgen05_aux_load_placement": "pre_acc_wait"}
+        bound_2cta.config_spec.normalize(cfg_2cta_hoist, _fix_invalid=True)
+        code_2cta_hoist = bound_2cta.to_code(helion.Config(**cfg_2cta_hoist))
+        assert "tcgen05_aux_rmem_full_0" in code_2cta_hoist
+        assert "tcgen05_tTR_gAux_subtile_" not in code_2cta_hoist
+        # 2-CTA 128x256: (64, 64) subtiles -> 4 subtiles -> rolled (unroll=1).
+        cfg_4sub_2cta = dict(bound_2cta.config_spec.default_config().config) | {
+            "block_sizes": [128, 256, 64],
+            "tcgen05_cta_group": "two",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 8,
+            "tcgen05_c_stages": 4,
+        }
+        bound_2cta.config_spec.normalize(cfg_4sub_2cta, _fix_invalid=True)
+        code_4sub_2cta = bound_2cta.to_code(helion.Config(**cfg_4sub_2cta))
+        assert "cutlass.range(tcgen05_subtile_count, unroll=1)" in code_4sub_2cta
+        # 1-CTA 64x128 bf16: with-source (64, 32) subtiles -> 4 subtiles -> rolled.
+        bound_1cta = _bias_gelu_tanh_kernel._bind_isolated(
+            (
+                torch.empty((64, 4096), dtype=torch.bfloat16),
+                torch.empty((16384, 4096), dtype=torch.bfloat16).t(),
+                torch.empty((16384,), dtype=torch.bfloat16),
+            )
+        )
+        cfg_4sub_1cta = dict(bound_1cta.config_spec.default_config().config) | {
+            "block_sizes": [64, 128, 64],
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 8,
+            "tcgen05_c_stages": 2,
+        }
+        cfg_4sub_1cta.pop("tcgen05_tile_n", None)
+        bound_1cta.config_spec.normalize(cfg_4sub_1cta, _fix_invalid=True)
+        code_4sub_1cta = bound_1cta.to_code(helion.Config(**cfg_4sub_1cta))
+        assert "cutlass.range(tcgen05_subtile_count, unroll=1)" in code_4sub_1cta
+
+
+def test_mpair_clc_fallback_seeds_precede_bulk_paired_pipeline_seeds() -> None:
+    """High-priority M-pair / CLC / fallback-cluster seeds stay before the 100-seed cap."""
+    with patch_target_facts(num_sm=152):
+        bound = _residual_mm_kernel._bind_isolated(
+            (
+                torch.empty((8192, 8192), dtype=torch.bfloat16),
+                torch.empty((8192, 8192), dtype=torch.bfloat16),
+                torch.empty((8192, 8192), dtype=torch.bfloat16),
+            )
+        )
+        seed_pairs = (
+            bound.config_spec.create_config_generation().seed_flat_config_pairs()
+        )
+        idx_mpair_clc = next(
+            i
+            for i, (_, cfg) in enumerate(seed_pairs)
+            if cfg.config["block_sizes"] == [512, 256, 64]
+            and cfg.config.get("tcgen05_cluster_n") == 2
+            and cfg.config.get("tcgen05_fallback_cluster") is True
+            and cfg.config.get("tcgen05_persistence_model") == "clc_persistent"
+            and cfg.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        )
+        assert idx_mpair_clc < 50
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _mm_row_col_scale(
+    x: torch.Tensor, wt: torch.Tensor, sc: torch.Tensor, sr: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * sc[tile_n] * sr[tile_m][:, None]).to(x.dtype)
+    return out
+
+
+def test_multi_aux_epilogue_subtile_and_m_pair_pre_acc_wait_seeding() -> None:
+    """Multi-aux 16-bit two-CTA epilogues price (128, 32) matching codegen's
+    tcgen05_multi_aux_subtile so 512x256x64 ab=4 c=2 stages its rowvec under
+    pre_acc_wait while c=4 stays refused and M-pair seeds carry pre_acc_wait."""
+    with patch_target_facts(num_sm=152):
+        bound = _mm_row_col_scale._bind_isolated(
+            (
+                torch.empty((8192, 8192), dtype=torch.bfloat16),
+                torch.empty((8192, 8192), dtype=torch.bfloat16).t(),
+                torch.empty((8192,), dtype=torch.float32),
+                torch.empty((8192,), dtype=torch.float32),
+            )
+        )
+        st = bound.config_spec._cute_tcgen05_config
+        assert st.rowvec_aux_facts is not None
+        assert st.rowvec_aux_facts.multi_aux_operands is True
+        assert smem.epilogue_subtile(
+            st, bm=512, bn=256, cluster_m=2, c_stages=2, stage_rows=True
+        ) == (128, 32)
+        assert smem.epilogue_subtile(
+            st,
+            bm=512,
+            bn=256,
+            cluster_m=2,
+            c_stages=2,
+            stage_rows=True,
+            aux_load_mode="tma",
+        ) == (128, 64)
+        assert smem.rowvec_aux_stage_fits(
+            st, bm=512, bn=256, bk=64, cluster_m=2, ab_stages=4, c_stages=2
+        )
+        assert not smem.rowvec_aux_stage_fits(
+            st, bm=512, bn=256, bk=64, cluster_m=2, ab_stages=4, c_stages=4
+        )
+        mpair_clc = [
+            s
+            for s in bound.config_spec.autotune_seed_configs()
+            if s.config.get("block_sizes") == [512, 256, 64]
+            and s.config.get("tcgen05_persistence_model") == "clc_persistent"
+        ]
+        assert mpair_clc
+        for seed in mpair_clc:
+            assert seed.config.get("tcgen05_aux_load_placement") == "pre_acc_wait"
+            cfg = dict(seed.config)
+            bound.config_spec.normalize(cfg, _fix_invalid=True)
+            assert cfg.get("tcgen05_aux_load_placement") == "pre_acc_wait"
+            code = bound.to_code(helion.Config.from_dict(cfg))
+            assert "tcgen05_aux_rowvec_smem_0" in code
+            assert (
+                "tcgen05_store_epi_tile = (cute.make_layout(128), cute.make_layout(32))"
+                in code
+            )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _mm_f32_relu_oneshot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = torch.relu(acc)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _mm_f32_out_oneshot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+def test_one_shot_single_c_stage_stages_fp32_subtiles_in_drained_a_ring() -> None:
+    """One-shot 1-wave 256x128 c_stages=1 fp32 GEMMs (identity and register-only
+    unary chains) pipeline each subtile's TMA store into its own disjoint slot
+    of the drained A ring immediately after R2S (both cluster_n=1 and
+    cluster_n=2, without an unused scheduler lookahead branch), and refuse
+    staging when the A ring is smaller than the fp32 C tile in bytes."""
+    with patch_target_facts(num_sm=152):
+        bound = _mm_f32_out_oneshot._bind_isolated(
+            (
+                torch.empty((16384, 768), dtype=torch.bfloat16).t(),
+                torch.empty((16384, 3072), dtype=torch.bfloat16),
+            )
+        )
+        base_cfg = dict(bound.config_spec.default_config().config) | {
+            "block_sizes": [256, 128, 64],
+            "pid_type": "persistent_blocked",
+            "l2_groupings": [1],
+            "tcgen05_cta_group": "two",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_ab_stages": 9,
+            "tcgen05_c_stages": 1,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_strategy": "role_local_monolithic",
+            "cute_pdl": True,
+            "tcgen05_layout_strategy": "default",
+        }
+        for cluster_n in (1, 2):
+            cfg = dict(base_cfg) | {"tcgen05_cluster_n": cluster_n}
+            bound.config_spec.normalize(cfg, _fix_invalid=False)
+            code = bound.to_code(helion.Config.from_dict(cfg))
+            assert "tcgen05_last_sD" in code, f"cluster_n={cluster_n}"
+            assert "is_valid_tile:" not in code, f"cluster_n={cluster_n}"
+            assert "num_stages=1," in code, f"cluster_n={cluster_n}"
+            assert "PipelineUserType.Consumer, 1)" in code, f"cluster_n={cluster_n}"
+            # Pipelined per-subtile TMA store inside the subtile loop (no second loop).
+            assert code.count("for _tcgen05_subtile in cutlass.range(") == 1, (
+                f"cluster_n={cluster_n}"
+            )
+
+        # ab_stages=3 -> A ring is 3 * 64 * 2 B = 384 B/row < 128 * 4 B = 512 B/row
+        # needed for the fp32 C tile: must keep the default C-ring loop.
+        cfg_small_ab = dict(base_cfg) | {
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 3,
+        }
+        bound.config_spec.normalize(cfg_small_ab, _fix_invalid=False)
+        code_small_ab = bound.to_code(helion.Config.from_dict(cfg_small_ab))
+        assert "tcgen05_last_sD" not in code_small_ab
+
+        # Register-only unary epilogue (relu) also takes the pipelined one-shot
+        # drained-A-ring path and splices its prelude before R2S inside the
+        # single subtile loop.
+        bound_relu = _mm_f32_relu_oneshot._bind_isolated(
+            (
+                torch.empty((16384, 768), dtype=torch.bfloat16).t(),
+                torch.empty((16384, 3072), dtype=torch.bfloat16),
+            )
+        )
+        for cluster_n in (1, 2):
+            cfg_relu = dict(bound_relu.config_spec.default_config().config) | {
+                "block_sizes": [256, 128, 64],
+                "pid_type": "persistent_blocked",
+                "l2_groupings": [1],
+                "tcgen05_cta_group": "two",
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": cluster_n,
+                "tcgen05_ab_stages": 9,
+                "tcgen05_c_stages": 1,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_persistence_model": "static_persistent",
+                "tcgen05_strategy": "role_local_monolithic",
+                "cute_pdl": True,
+                "tcgen05_layout_strategy": "default",
+            }
+            bound_relu.config_spec.normalize(cfg_relu, _fix_invalid=False)
+            code_relu = bound_relu.to_code(helion.Config.from_dict(cfg_relu))
+            assert "tcgen05_last_sD" in code_relu, f"relu cluster_n={cluster_n}"
+            assert "is_valid_tile:" not in code_relu, f"relu cluster_n={cluster_n}"
+            assert code_relu.count("for _tcgen05_subtile in cutlass.range(") == 1
+            where_idx = code_relu.index("cute.where(")
+            r2s_idx = code_relu.index("tcgen05_last_tRS_sD[None")
+            assert where_idx < r2s_idx
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scale_bias_partial_n_mm(
+    a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (
+            acc * scale[tile_n].to(torch.float32) + bias[tile_n].to(torch.float32)
+        ).to(a.dtype)
+    return out
+
+
+def test_partial_output_row_lookahead_drops_f32_promotion_when_smem_tight() -> None:
+    """When two-slot row lookahead fits only without extra FP32 promotion
+    buffers (2048x3000x128 scale+bias on 256x256x64 ab=6 c=2: 192+32+2 KiB
+    raw fits 227 KiB, +2 KiB _f32 exceeds it), keep ``row_lookahead_sched``
+    with raw 16-bit staging instead of dropping lookahead."""
+    with patch_target_facts(num_sm=148):
+        m, n, k = 2048, 3000, 128
+        a = torch.empty((m, k), dtype=torch.bfloat16)
+        b = torch.empty((k, n), dtype=torch.bfloat16)
+        scale = torch.empty((n,), dtype=torch.bfloat16)
+        bias = torch.empty((n,), dtype=torch.bfloat16)
+        bound = _scale_bias_partial_n_mm._bind_isolated((a, b, scale, bias))
+        cfg = bound.config_spec.default_config()
+        cfg.config["tcgen05_l2_swizzle_size"] = 1
+        bound.config_spec.normalize(cfg, _fix_invalid=True)
+        code = bound.to_code(cfg)
+        assert "row_lookahead_sched" in code
+        assert "cute.arch.cp_async_wait_group(1)" in code
+        assert "_f32_ptr" not in code

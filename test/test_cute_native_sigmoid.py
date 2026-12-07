@@ -445,8 +445,14 @@ def test_explicit_division_keeps_its_arithmetic_form() -> None:
     )
     assert "cute.math.rcp" not in source + expression
     assert any(isinstance(node, ast.Div) for node in ast.walk(ast.parse(source)))
-    # So does silu's division form without fast_math (the pointwise quotient).
-    assert "cute.math.rcp" not in cute_epilogue._SILU_DIVISION_TEMPLATE
+    # SiLU's division templates route through the packed f32x2 helper: the
+    # default form matches ``div.full.f32`` and ``cute_exact_division`` passes
+    # ``exact_div=True`` (``div.rn.f32``).
+    assert cute_epilogue._SILU_DIVISION_TEMPLATE == "_cute_silu_exact_f32x2({inner})"
+    assert (
+        cute_epilogue._SILU_EXACT_DIVISION_TEMPLATE
+        == "_cute_silu_exact_f32x2({inner}, exact_div=True)"
+    )
 
 
 def _matmul_silu(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -515,11 +521,35 @@ def _cpu_math() -> dict[str, object]:
         assert approx and ftz
         return _flush(_flush(left) * rcp(right, approx=True, ftz=True))
 
+    def silu_exact_f32x2(
+        value: np.ndarray, fastmath: bool = False, exact_div: bool = False
+    ) -> np.ndarray:
+        if fastmath:
+            return value * rcp(
+                exp2(value * np.float32(-1.4426950408889634), fastmath=True)
+                + np.float32(1.0),
+                approx=True,
+                ftz=True,
+            )
+        denom = np.float32(1.0) + exp(-value)
+        if exact_div:
+            return value / denom
+        # Model conditional d > 2**126 scaling (preserving |x| < 2**-124).
+        # The GPU ``div.full.f32`` vs ``rcp.approx.ftz`` bit identity is checked
+        # on hardware in ``test_tcgen05_fused_silu_matches_the_pointwise_lowering``.
+        scale = np.where(
+            denom > np.float32(float.fromhex("0x1.0p+126")),
+            np.float32(0.25),
+            np.float32(1.0),
+        )
+        return (value * scale) / (denom * scale)
+
     return {
         "cute": SimpleNamespace(
             math=SimpleNamespace(exp=exp, exp2=exp2, rcp=rcp, div=div)
         ),
         "cutlass": SimpleNamespace(Float32=lambda value: np.float32(value)),
+        "_cute_silu_exact_f32x2": silu_exact_f32x2,
     }
 
 
@@ -546,16 +576,14 @@ def test_native_and_pointwise_silu_compute_the_same_math(
     cpu_b200: None, fast_math: bool
 ) -> None:
     """Both silu decompositions fuse into one chain step each (no ``aten``
-    op survives the splice), and every step computes what the pointwise
-    lowering computes for its form: ``x * sigmoid(x)`` the sigmoid contract,
-    ``x / (1 + exp(-x))`` the IEEE quotient of the exact ``cute.math.exp``,
-    under ``fast_math`` the approximate quotient of ``ex2.approx``.  Both
-    sources run on CPU stand-ins for the DSL math, so a form that rounds
-    differently (a reciprocal then a product, ``exp`` for ``exp2(x * log2
-    e)``) fails here.  At -88 the sigmoid is subnormal: the sigmoid form
-    keeps it, in either setting, and the ``fast_math`` quotient flushes it,
-    as ``div.approx.ftz`` does.  The GPU check is
-    ``test_tcgen05_fused_silu_matches_the_pointwise_lowering``."""
+    op survives the splice): ``x * sigmoid(x)`` keeps the inline sigmoid
+    contract, and ``x / (1 + exp(-x))`` routes through ``_cute_silu_exact_f32x2``
+    (with ``fastmath=True`` under ``fast_math``). On CPU, the stand-in checks
+    template routing (the ``_cute_silu_exact_f32x2`` call, ``fastmath=True``,
+    and the inline sigmoid expression); bit-exact GPU arithmetic against
+    pointwise ``div.full.f32`` (including subnormals) is checked on hardware by
+    ``test_tcgen05_fused_silu_matches_the_pointwise_lowering`` and
+    ``test_tcgen05_packed_f32x2_helpers_match_pointwise_bit_exact``."""
     x = torch.empty((128, 64), dtype=torch.bfloat16)
     y = torch.empty((64, 128), dtype=torch.bfloat16)
     native = helion.kernel(
@@ -595,10 +623,26 @@ def test_native_and_pointwise_silu_compute_the_same_math(
         key=lambda node: node.lineno,
     )
     assert len(stores) == 2
-    # No denormal inputs: ``div.approx.ftz`` also flushes a denormal product.
+    # Include tiny and subnormal inputs alongside -88/-87.5 to verify
+    # conditional scaling preserves |x| < 2**-124. Under fast_math,
+    # ``div.approx.ftz`` flushes denormals in both fused and pointwise paths.
+    tiny_inputs = [] if fast_math else [2.0**-148, -(2.0**-148), 2.0**-126, 2.0**-125]
     values = np.concatenate(
         [
-            np.array([-88.0, -87.5, -90.0, -104.0, -0.0, 0.0, 1.0, 88.0, 100.0]),
+            np.array(
+                [
+                    -88.0,
+                    -87.5,
+                    -90.0,
+                    -104.0,
+                    -0.0,
+                    0.0,
+                    1.0,
+                    88.0,
+                    100.0,
+                    *tiny_inputs,
+                ]
+            ),
             np.linspace(-110.0, 40.0, 4093),
         ]
     ).astype(np.float32)
@@ -628,9 +672,14 @@ def test_native_and_pointwise_silu_compute_the_same_math(
     tiny = np.finfo(np.float32).tiny
     assert np.all((product[:2] < 0) & (product[:2] > -128 * tiny))
     assert np.all(division[:2] == 0) if fast_math else np.all(division[:2] < 0)
-    # The flushing reciprocal is the ``fast_math`` quotient's only (the
-    # pointwise quotient is a ``cute.math.div`` there).
-    assert _flushing_logistic_reciprocals(native_source) == int(fast_math)
+    # The division-form silu routes through the packed f32x2 helper (passing
+    # ``fastmath=True`` under ``fast_math``), while the mul-form keeps the
+    # inline scaled-reciprocal sigmoid template.
+    silu_calls = [
+        line for line in native_source.splitlines() if "_cute_silu_exact_f32x2(" in line
+    ]
+    assert len(silu_calls) == 1
+    assert (", fastmath=True)" in silu_calls[0]) is fast_math
     assert _flushing_logistic_reciprocals(pointwise_source) == 0
-    assert len(_reciprocals(native_source)) == 1 + int(fast_math)
+    assert len(_reciprocals(native_source)) == 1
     assert len(_reciprocals(pointwise_source)) == 1

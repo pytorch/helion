@@ -142,6 +142,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
+from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
 from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
@@ -370,7 +371,7 @@ def _paired_pipeline_parameters(
         or (config.get("tcgen05_cluster_m", 1) == 4 and bm != TCGEN05_TWO_CTA_BLOCK_M)
         or bn not in (64, 128, 256)
         or bk not in (64, 128, 256)
-        or c_stages not in (2, 4)
+        or c_stages not in (1, 2, 4)
         or acc_stages not in (1, 2)
     ):
         return None
@@ -1814,6 +1815,51 @@ def _paired_pipeline_seed_configs(
                                         aux_mode
                                     )
                                 seeds.append(seed)
+                                one_wave_deep_k = (
+                                    not state.matmul_has_leading_passthrough
+                                    and state.device_sm_count > 0
+                                    and -(-m // bm) * -(-n // bn)
+                                    <= state.device_sm_count // 2
+                                    and k // bk > maximum
+                                )
+                                if (
+                                    stages == maximum
+                                    and c_stages == 2
+                                    and one_wave_deep_k
+                                    and pipeline_facts.input_dtype_bytes == 2
+                                    and not state.epilogue_fanout_plans
+                                    and bm == TCGEN05_TWO_CTA_BLOCK_M
+                                ):
+                                    # On 1-wave deep-K kernels (especially FP32
+                                    # outputs whose 2-stage C ring costs 32 KiB),
+                                    # a 1-stage C ring frees SMEM for an extra
+                                    # AB pipeline stage while the deep K loop
+                                    # hides the serialized final-tile TMA store
+                                    # (e.g. bf16->fp32 768x3072x16384: 256x128
+                                    # 2x2 ab=9 c=1 matches nvjet's 9-stage ring).
+                                    c1_stages = max_pipeline_ab_stages(
+                                        pipeline_facts,
+                                        bm=bm,
+                                        bn=bn,
+                                        bk=bk,
+                                        c_stages=1,
+                                        acc_stages=acc_stages,
+                                        max_stages=paired_pipeline_max_ab_stages(
+                                            pipeline_facts
+                                        ),
+                                        aux_load_placement=placement,
+                                        aux_load_mode=aux_mode,
+                                    )
+                                    if c1_stages > maximum:
+                                        seeds.append(
+                                            Config.from_dict(
+                                                seed.config
+                                                | {
+                                                    "tcgen05_c_stages": 1,
+                                                    "tcgen05_ab_stages": c1_stages,
+                                                }
+                                            )
+                                        )
                                 split_c_stages = (
                                     repair.split_n_cluster_c_stages(state)
                                     if cluster_n == 2
@@ -3352,9 +3398,25 @@ def _multi_tile_two_cta_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 ab_stages=stages,
                 c_stages=2,
             ):
-                seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
-                    TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
-                )
+                pre_wait_candidate = {
+                    **seed_config,
+                    TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: (
+                        TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                    ),
+                }
+                # Shared fan-out does not compose with SMEM-staged rowvec aux
+                # (store_epilogue); keep post_acc_wait when pre_acc_wait would
+                # disqualify a two-output fan-out seed.
+                if not (
+                    state.epilogue_fanout_plans
+                    and repair.epilogue_fanout_config_supported(state, seed_config)
+                    and not repair.epilogue_fanout_config_supported(
+                        state, pre_wait_candidate
+                    )
+                ):
+                    seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                        TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                    )
             if state.epilogue_fanout_plans and repair.epilogue_fanout_config_supported(
                 state, seed_config
             ):
@@ -3855,14 +3917,14 @@ def _c_input_seed_config(state: CuteTcgen05Config) -> Config | None:
 def _plain_clc_seed_config(
     state: CuteTcgen05Config, *, bk: int | None = None
 ) -> Config | None:
-    """Autotune seed for the plain full-tile cluster_m=2 CLC family.
+    """Autotune seed for the full-tile cluster_m=2 CLC family (no C-input warp).
 
-    Mirrors ``_c_input_seed_config``'s full-tile branch but for kernels
-    without aux operands: ROLE_LOCAL_WITH_SCHEDULER + a scheduler warp
-    driving CLC dynamic persistence, no C-input warp. Besides giving the
-    search a head start, this seed widens the strategy/scheduler-warps/
-    persistence fragments via the compiler-seed mechanism so neighboring
-    configs stay explorable.
+    Mirrors ``_c_input_seed_config``'s full-tile branch for plain kernels and
+    ``c_input_warps=0`` rank-2 aux kernels (``epi_tma`` or SIMT/rowvec aux):
+    ROLE_LOCAL_WITH_SCHEDULER + a scheduler warp driving CLC dynamic
+    persistence. Besides giving the search a head start, this seed widens the
+    strategy/scheduler-warps/persistence fragments via the compiler-seed
+    mechanism so neighboring configs stay explorable.
     """
     if not surface._plain_clc_persistence_search_enabled(state):
         return None
@@ -3921,8 +3983,12 @@ def _plain_clc_seed_config(
         ),
         TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
     }
-    if state.config_spec.indexing.length == 3:
-        seed_config["indexing"] = ["tensor_descriptor"] * 3
+    if state.epilogue_fanout_plans:
+        seed_config[FANOUT_CONFIG_KEY] = "shared"
+    if state.config_spec.supports_config_key("indexing"):
+        seed_config["indexing"] = [
+            "tensor_descriptor"
+        ] * state.config_spec.indexing.length
     launched = repair._standalone_clc_launched_clusters(state, seed_config)
     if launched is not None and launched > TCGEN05_CLC_MAX_GRID_CLUSTERS:
         return None
@@ -4051,8 +4117,12 @@ def _plain_m_pair_seed_config(state: CuteTcgen05Config) -> Config | None:
             Tcgen05PersistenceModel.CLC_PERSISTENT.value
         )
         seed_config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 1
-    if state.config_spec.indexing.length == 3:
-        seed_config["indexing"] = ["tensor_descriptor"] * 3
+    if state.epilogue_fanout_plans:
+        seed_config[FANOUT_CONFIG_KEY] = "shared"
+    if state.config_spec.supports_config_key("indexing"):
+        seed_config["indexing"] = [
+            "tensor_descriptor"
+        ] * state.config_spec.indexing.length
     return Config(**seed_config)
 
 
@@ -4140,7 +4210,6 @@ def _m_pair_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         fills_a_wave
         and pipeline_facts is not None
         and pipeline_facts.input_dtype_bytes == 2
-        and not pipeline_facts.has_auxiliary_loads
     ):
         deep_ab = max_pipeline_ab_stages(
             pipeline_facts,
@@ -4160,7 +4229,33 @@ def _m_pair_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             # 149.0 us at ab=3 c=4 and 138.2 / 148.0 us for QuACK).
             variants.append((deep_ab, 2, TCGEN05_TWO_CTA_SEED_L2_GROUPING))
     seeds: list[Config] = []
+    shared_fanout = bool(state.epilogue_fanout_plans)
+    indexing_all = (
+        ["tensor_descriptor"] * state.config_spec.indexing.length
+        if state.config_spec.supports_config_key("indexing")
+        else None
+    )
+
+    def _m_pair_pre_acc_wait_fits(depth: int, c_depth: int) -> bool:
+        return (
+            state.aux_kernel_detected
+            and state.aux_loads_on_every_store
+            and not shared_fanout
+            and state.rowvec_aux_facts is not None
+            and bool(state.rowvec_aux_facts.rows)
+            and smem.rowvec_aux_stage_fits(
+                state,
+                bm=pair_bm,
+                bn=bn,
+                bk=bk,
+                cluster_m=2,
+                ab_stages=depth,
+                c_stages=c_depth,
+            )
+        )
+
     for depth, c_depth, l2_group in variants:
+        stage_pre_wait = _m_pair_pre_acc_wait_fits(depth, c_depth)
         for cluster_n in (2, 1):
             seed_config: dict[str, Any] = {
                 "block_sizes": facts._matmul_seed_block_sizes(
@@ -4175,18 +4270,24 @@ def _m_pair_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 "tcgen05_acc_stages": 2,
                 "tcgen05_c_stages": c_depth,
             }
-            if state.config_spec.indexing.length == 3:
-                seed_config["indexing"] = ["tensor_descriptor"] * 3
+            if stage_pre_wait:
+                seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                    TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                )
+            if shared_fanout:
+                seed_config[FANOUT_CONFIG_KEY] = "shared"
+            if indexing_all is not None:
+                seed_config["indexing"] = list(indexing_all)
             seeds.append(Config(**seed_config))
-    if (
-        len(variants) > 1
-        and surface._plain_clc_persistence_search_enabled(state)
+    clc_eligible = (
+        surface._plain_clc_persistence_search_enabled(state)
         and surface._clc_persistence_search_enabled(state)
         and surface.fallback_cluster_search_enabled(state)
         and extents is not None
         and isinstance(extents[2], int)
         and extents[2] % bk == 0
-    ):
+    )
+    if len(variants) > 1 and clc_eligible:
         # Also seed the CLC-persistent fallback-cluster 2x2 candidate of the
         # complete-arena ring over whole K alongside static (GB300 bf16
         # 1000x28672x4096: CLC 123.52/146.10 vs static 123.26/146.36 us and
@@ -4213,9 +4314,79 @@ def _m_pair_deep_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             ),
             TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
         }
-        if state.config_spec.indexing.length == 3:
-            clc_seed["indexing"] = ["tensor_descriptor"] * 3
+        if _m_pair_pre_acc_wait_fits(depth, c_depth):
+            clc_seed[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+            )
+        if shared_fanout:
+            clc_seed[FANOUT_CONFIG_KEY] = "shared"
+        if indexing_all is not None:
+            clc_seed["indexing"] = list(indexing_all)
         seeds.append(Config(**clc_seed))
+    # For exact-shape 2-D auxiliary epilogues (e.g. residual addmm), also seed
+    # the M-paired ``epi_tma`` ring (static and CLC) sized beside the aux ring.
+    if (
+        pipeline_facts is not None
+        and pipeline_facts.input_dtype_bytes == 2
+        and pipeline_facts.ring_aux_itemsizes
+        and state.exact_aux_tma_provable
+    ):
+        epi_tma_ab = max_pipeline_ab_stages(
+            pipeline_facts,
+            bm=pair_bm,
+            bn=bn,
+            bk=bk,
+            c_stages=2,
+            acc_stages=2,
+            aux_load_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+        )
+        if epi_tma_ab >= 2:
+            epi_base: dict[str, Any] = {
+                "block_sizes": facts._matmul_seed_block_sizes(
+                    state, bm=pair_bm, bn=bn, bk=bk
+                ),
+                "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+                "l2_groupings": [TCGEN05_TWO_CTA_SEED_L2_GROUPING],
+                "tcgen05_cluster_m": 2,
+                "tcgen05_num_epi_warps": 4,
+                "tcgen05_ab_stages": epi_tma_ab,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+                TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+            }
+            if shared_fanout:
+                epi_base[FANOUT_CONFIG_KEY] = "shared"
+            if indexing_all is not None:
+                epi_base["indexing"] = list(indexing_all)
+            for cluster_n in (2, 1):
+                seeds.append(
+                    Config.from_dict(epi_base | {"tcgen05_cluster_n": cluster_n})
+                )
+            if clc_eligible:
+                clc_extra: dict[str, Any] = {
+                    TCGEN05_STRATEGY_CONFIG_KEY: (
+                        Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+                    ),
+                    TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                        Tcgen05PersistenceModel.CLC_PERSISTENT.value
+                    ),
+                    TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+                }
+                seeds.extend(
+                    (
+                        Config.from_dict(
+                            epi_base | {"tcgen05_cluster_n": 1} | clc_extra
+                        ),
+                        Config.from_dict(
+                            epi_base
+                            | {
+                                "tcgen05_cluster_n": 2,
+                                TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY: True,
+                            }
+                            | clc_extra
+                        ),
+                    )
+                )
     return seeds
 
 
@@ -4605,7 +4776,10 @@ def _aux_tma_seed_config(
 def _clc_persistence_seed_config(
     state: CuteTcgen05Config, base_seed: Config
 ) -> Config | None:
-    if not surface._clc_persistence_search_enabled(state):
+    if not (
+        surface._clc_persistence_search_enabled(state)
+        and surface._aux_tma_edge_search_enabled(state)
+    ):
         return None
     seed_config: dict[str, Any] = dict(base_seed.config)
     seed_config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
@@ -5153,24 +5327,133 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
     return seeds
 
 
+def _small_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Seeds for 16-bit rank-2 GEMMs whose static K is narrower than one 64-deep
+    k-block (``K in {16, 32}`` or 16-byte TMA-aligned ``32 < K < 64``).
+
+    Standard paired-pipeline and multi-tile seeds require ``K >= 64`` (whole
+    64-deep k-blocks), leaving pointwise convolutions such as EfficientNet
+    ``conv1x1_bn`` (``25088x240x40``, ``200704x96x16``) with zero autotune
+    seeds and stuck on the narrow ``[128, 16, 16]`` default config:
+
+    - When ``K in {16, 32}``, seed ``flat [128, bn, K]`` (and
+      ``persistent_interleaved`` 1x1 when M and N divide the tile) at the
+      widest ``bn`` in ``(64, 32)`` dividing ``N`` (else 32): GB300
+      ``200704x96x16`` ``conv1x1_bn`` silu drops from ``34.86 us`` to
+      ``23.60 us`` (``1.12x`` vs QuACK ``26.51 us``).
+    - When ``32 < K < 64`` (e.g. ``K=40``) and the K search reaches ``64``
+      under the single-K-tile admission, seed ``persistent_interleaved``
+      2-CTA ``[256, 64, 64]`` (when ``allow_single_k_tile`` clears the
+      quarter-wave gate) alongside a ``flat [128, 64, 64]`` fallback: GB300
+      ``25088x240x40`` ``conv1x1_bn`` silu drops from ``14.13 us`` to
+      ``10.28 us`` (beating QuACK ``10.30 us``).
+    """
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    dtype = state.matmul_input_dtype
+    if (
+        not state.search_enabled
+        or state.kernel_has_atomics
+        or state.matmul_has_leading_passthrough
+        or state.grouped_worklist_smem_facts is not None
+        or not state.matmul_operands_tma_provable
+        or dtype not in (torch.float16, torch.bfloat16)
+        or extents is None
+        or fragments is None
+        or any(v is None or v <= 0 for v in extents)
+    ):
+        return []
+    assert dtype is not None
+    m, n, k = cast("tuple[int, int, int]", extents)
+    if k < 16 or k >= TCGEN05_WHOLE_K_TILE_MIN or (k * dtype.itemsize) % 16 != 0:
+        return []
+    if m < 128 or n < 32:
+        return []
+    seeds: list[Config] = []
+
+    def _add_if_fits(
+        bm: int,
+        bn: int,
+        bk: int,
+        pid: str,
+        *,
+        cluster_m: int = 1,
+        ab_stages: int = 2,
+        c_stages: int = 2,
+    ) -> None:
+        if pid not in state.allowed_pid_types:
+            return
+        if not _tile_in_fragments(fragments, (bm, bn, bk)):
+            return
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        if block_sizes is None:
+            return
+        cfg: dict[str, Any] = {
+            "block_sizes": block_sizes,
+            "pid_type": pid,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_cluster_m": cluster_m,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": ab_stages,
+            "tcgen05_c_stages": c_stages,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_persistence_model": (
+                "non_persistent" if pid == "flat" else "static_persistent"
+            ),
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_layout_strategy": "default",
+            **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+        }
+        if state.aux_kernel_detected:
+            cfg[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+            )
+        seeds.append(Config(**cfg))
+
+    if k in (16, 32):
+        bn = next((cand for cand in (64, 32) if n % cand == 0), 32)
+        _add_if_fits(128, bn, k, "flat", ab_stages=2)
+        if m % 128 == 0 and n % bn == 0:
+            _add_if_fits(128, bn, k, "persistent_interleaved", ab_stages=8)
+    elif k > 32:
+        # 32 < K < 64 (16-byte TMA-aligned, e.g. K=40): pad to a single
+        # 64-deep TMA K-box.
+        constraints = state.cluster_m2_search_constraints
+        if constraints is not None and constraints.allow_single_k_tile:
+            _add_if_fits(
+                256,
+                64,
+                TCGEN05_WHOLE_K_TILE_MIN,
+                "persistent_interleaved",
+                cluster_m=2,
+                ab_stages=6,
+                c_stages=4,
+            )
+        _add_if_fits(128, 64, TCGEN05_WHOLE_K_TILE_MIN, "flat", ab_stages=2)
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
         return _member_seed_configs(state)
-    seeds = _paired_pipeline_seed_configs(state)
-    seeds.extend(_narrow_n_stream_pair128_seed_configs(state))
-    seeds.extend(odd_row_tall_seed_configs(state))
-    seeds.extend(_small_grid_seed_configs(state))
-    seeds.extend(_one_cta_cluster_split_k_seed_configs(state))
-    seeds.extend(_split_k_seed_configs(state))
-    seeds.extend(_persistent_split_k_seed_configs(state))
-    seeds.extend(_warp_mma_seed_configs(state))
-    seeds.extend(_one_wave_seed_configs(state))
-    seeds.extend(_multi_tile_two_cta_seed_configs(state))
-    seeds.extend(_batched_multi_tile_seed_configs(state))
-    seeds.extend(_batched_one_k_tile_seed_configs(state))
-    seeds.extend(_batched_one_row_tile_seed_configs(state))
-    seeds.extend(batched_unit_n_seed_configs(state))
+    seeds: list[Config] = []
+    paired_pipeline_seeds = _paired_pipeline_seed_configs(state)
+    deferred_seeds: list[Config] = []
+    deferred_seeds.extend(_narrow_n_stream_pair128_seed_configs(state))
+    deferred_seeds.extend(odd_row_tall_seed_configs(state))
+    deferred_seeds.extend(_small_grid_seed_configs(state))
+    deferred_seeds.extend(_one_cta_cluster_split_k_seed_configs(state))
+    deferred_seeds.extend(_small_k_seed_configs(state))
+    deferred_seeds.extend(_split_k_seed_configs(state))
+    deferred_seeds.extend(_persistent_split_k_seed_configs(state))
+    deferred_seeds.extend(_warp_mma_seed_configs(state))
+    deferred_seeds.extend(_one_wave_seed_configs(state))
+    deferred_seeds.extend(_multi_tile_two_cta_seed_configs(state))
+    deferred_seeds.extend(_batched_multi_tile_seed_configs(state))
+    deferred_seeds.extend(_batched_one_k_tile_seed_configs(state))
+    deferred_seeds.extend(_batched_one_row_tile_seed_configs(state))
+    deferred_seeds.extend(batched_unit_n_seed_configs(state))
     plain_clc_seed = _plain_clc_seed_config(state)
     if plain_clc_seed is not None:
         seeds.append(plain_clc_seed)
@@ -5325,7 +5608,28 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
                 if clc_aux_tma_narrow_n_seed is not None:
                     seeds.append(clc_aux_tma_narrow_n_seed)
-    seeds.extend(_fallback_cluster_seed_configs(state, seeds))
+    # Omit raw tcgen05_cluster_n=2 seeds whose static N-tile count is odd
+    # before fallback-cluster expansion; even-tile N-edge shapes keep their
+    # seeds so ConfigGeneration normalization can lower them to cluster_n=1.
+    # Place the compact full-tile CLC / 2x2 / M-pair / fallback-cluster seeds
+    # first, followed by paired-pipeline seeds and finally the remaining
+    # specialized/split-K families, so a search's initial-population cap never
+    # truncates M-pair / CLC / fallback-cluster or deepest paired-pipeline
+    # seeds on shapes with 100+ total compiler seeds.
+
+    def _filter_cn2(group: list[Config]) -> list[Config]:
+        return [
+            seed
+            for seed in group
+            if repair._cluster_n2_n_tile_refusal(state, seed.config) is None
+        ]
+
+    ordered: list[Config] = []
+    for group in (seeds, paired_pipeline_seeds, deferred_seeds):
+        filtered = _filter_cn2(group)
+        ordered.extend(filtered)
+        ordered.extend(_fallback_cluster_seed_configs(state, filtered))
+    seeds = ordered
     seeds.extend(straddled_row_store_seed_configs(state, seeds))
     # The deepest one-wave split-K seeds come after every other seed: a
     # search's initial population takes compiler seeds in list order up to
@@ -5730,11 +6034,37 @@ def one_cta_aligned_n_seed_configs(
     tiles of 64x128 or two waves of 64x64; GB300, of the fastest cuBLASLt
     algorithm in one process: 64x96x64 at ten AB stages 0.988, the 64x128
     tile 0.943, the transposed product's 128x64 tile 0.959."""
-    return [
-        Config.from_dict(values | {"tcgen05_ab_stages": plan.max_ab_stages})
-        for width in facts._one_cta_aligned_n_widths(state)[:limit]
-        for values, plan in facts._one_cta_aligned_n_proved_plans(state, width)
-    ]
+    dense = state.dense_gemm_facts
+    hoist_rowvec = (
+        dense is not None
+        and not dense.plain_epilogue
+        and state.aux_kernel_detected
+        and not state.exact_shape_aux_kernel_detected
+    )
+    seeds: list[Config] = []
+    for width in facts._one_cta_aligned_n_widths(state)[:limit]:
+        for values, plan in facts._one_cta_aligned_n_proved_plans(state, width):
+            seed_values = values | {"tcgen05_ab_stages": plan.max_ab_stages}
+            # Keep the plain seed first so ``_small_grid_one_cta_default``
+            # preserves the existing untuned default; follow it immediately
+            # with the pre-wait register-hoist seed for autotuning.
+            seeds.append(Config.from_dict(seed_values))
+            if (
+                hoist_rowvec
+                and plan.physical_tile[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M
+                and width <= 128
+            ):
+                seeds.append(
+                    Config.from_dict(
+                        seed_values
+                        | {
+                            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: (
+                                TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                            )
+                        }
+                    )
+                )
+    return seeds
 
 
 def dense_aligned_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:

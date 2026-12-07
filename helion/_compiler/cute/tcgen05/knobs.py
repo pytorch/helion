@@ -320,3 +320,10 @@ def aux_load_mode_knob(config: Mapping[str, object]) -> str:
     return str_knob(
         config, TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, TCGEN05_AUX_LOAD_MODE_SIMT
     )
+
+
+def epilogue_layout_knob(config: Mapping[str, object]) -> str:
+    """``tcgen05_epilogue_layout`` as a str, else the normal default."""
+    return str_knob(
+        config, TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL
+    )

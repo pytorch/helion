@@ -1097,6 +1097,7 @@ def _dense_aligned_n_plan(
         sm_count=state.device_sm_count,
         batched_partial_tiles=False if swapped else state.flat_edge_tma,
         smem_facts=None if swapped else state.pipeline_smem_facts,
+        rowvec_facts=rowvec_facts,
         row_stage_itemsizes=(
             ()
             if rowvec_facts is None
@@ -1441,14 +1442,13 @@ def region_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
 def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
     """Whether the aligned-N plan (``dense_aligned_n_plan``) takes the M-paired
     tile (``block_m=512``) at all: ``cute_mma``'s M-paired envelope, whole
-    512-row M tiles of a plain 2-D GEMM (the plan checks the 16-bit operands,
-    the plain epilogue and both accumulator stages). An explicit config is
-    valid wherever the envelope holds; which grids the search samples and
+    512-row M tiles of a 2-D 16-bit GEMM (plain or fused epilogue; the plan
+    checks the 16-bit operands and both accumulator stages). An explicit config
+    is valid wherever the envelope holds; which grids the search samples and
     seeds it on is ``_dense_aligned_n_m_paired``'s."""
     facts = state.dense_gemm_facts
     return (
         facts is not None
-        and not state.aux_kernel_detected
         and not state.matmul_has_leading_passthrough
         and facts.shape[0] % (2 * TCGEN05_TWO_CTA_BLOCK_M) == 0
     )
@@ -1657,7 +1657,8 @@ def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
         or not state.search_enabled
         or not dense_aligned_n_sixteen_bit(dense.input_dtype)
         or dense.output_dtype not in (torch.float16, torch.bfloat16)
-        or not dense.plain_epilogue
+        or dense.has_2d_aux
+        or dense.output_count > 1
         or not dense.rhs_k_major
         # (``one_cta_aligned_n_plan``: rank-2 GEMMs only)
         or dense.batch is not None
@@ -1872,25 +1873,43 @@ def _dense_aligned_n_proved_plans(
     if pid is None:
         return
     # The 16-bit pair's short-K families want the deep 64-wide ring with
-    # both accumulators: one seed per width.
+    # both accumulators: one seed per width (plus an ``epi_tma`` twin when
+    # exact-shape 2-D auxiliary operands can be bulk-staged in SMEM).
+    aux_modes: tuple[str, ...] = (TCGEN05_AUX_LOAD_MODE_SIMT,)
+    if (
+        sixteen_bit
+        and not facts.plain_epilogue
+        and block_m in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
+        and state.exact_aux_tma_provable
+        and state.pipeline_smem_facts is not None
+        and bool(state.pipeline_smem_facts.ring_aux_itemsizes)
+    ):
+        aux_modes = (TCGEN05_AUX_LOAD_MODE_SIMT, TCGEN05_AUX_LOAD_MODE_EPI_TMA)
     for bk in (DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,) if sixteen_bit else (64, 128):
         for acc_stages in (2,) if sixteen_bit else (2, 1):
-            values: dict[str, Any] = {
-                **_dense_aligned_n_surface(state, acc_stages=acc_stages),
-                TILE_N_KEY: width,
-                "block_sizes": _matmul_seed_block_sizes(
-                    state, bm=block_m, bn=carrier_n(width), bk=bk
-                ),
-                "pid_type": pid,
-                "tcgen05_c_stages": c_stages,
-            }
-            if facts.batch is not None:
-                # A matrix's tiles run together, sharing its narrow
-                # operand's slab in L2 (``batched_pair_tile_wave_cost``).
-                values[TCGEN05_BATCH_RASTER_CONFIG_KEY] = TCGEN05_BATCH_RASTER_SLOWEST
-            plan = _dense_aligned_n_plan(state, values)
-            if plan is not None:
-                yield values, plan
+            for aux_mode in aux_modes:
+                values: dict[str, Any] = {
+                    **_dense_aligned_n_surface(state, acc_stages=acc_stages),
+                    TILE_N_KEY: width,
+                    "block_sizes": _matmul_seed_block_sizes(
+                        state, bm=block_m, bn=carrier_n(width), bk=bk
+                    ),
+                    "pid_type": pid,
+                    "tcgen05_c_stages": c_stages,
+                }
+                if aux_mode != TCGEN05_AUX_LOAD_MODE_SIMT:
+                    values[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = aux_mode
+                if facts.output_count > 1:
+                    values["tcgen05_epilogue_fanout"] = "shared"
+                if facts.batch is not None:
+                    # A matrix's tiles run together, sharing its narrow
+                    # operand's slab in L2 (``batched_pair_tile_wave_cost``).
+                    values[TCGEN05_BATCH_RASTER_CONFIG_KEY] = (
+                        TCGEN05_BATCH_RASTER_SLOWEST
+                    )
+                plan = _dense_aligned_n_plan(state, values)
+                if plan is not None:
+                    yield values, plan
 
 
 def merged_root_edges_uniform(
@@ -2204,16 +2223,16 @@ def register_swapped_dense_gemm_facts(
     graphs: Sequence[GraphInfo],
 ) -> None:
     """Register the optional ``tcgen05_swap_ab=True`` dense-GEMM facts when
-    ``gemm`` is an unbatched plain or single-rowvec-bias rank-2 16-bit GEMM
-    with K-major A and either N-major or K-major B whose transposed orientation
-    beats the as-written pair-tile wave model (or unlocks a 1-wave M-paired
-    ``512xN`` 4x1 cluster).
+    ``gemm`` is an unbatched plain or pointwise/single-rowvec-aux rank-2 16-bit
+    GEMM with K-major A and either N-major or K-major B whose transposed
+    orientation beats the as-written pair-tile wave model (or unlocks a 1-wave
+    M-paired ``512xN`` 4x1 cluster).
 
     Always resets prior state first so repeated fact registration cannot retain
     stale swapped facts."""
     from ..cute_mma import _tcgen05_swap_ab_pair_admissible
     from ..dense_gemm import DenseGemmFacts
-    from ..dense_gemm import is_single_rowvec_bias_epilogue
+    from ..dense_gemm import is_swapped_pointwise_or_rowvec_epilogue
 
     state.swap_ab_option_node = None
     state.swapped_dense_gemm_facts = None
@@ -2233,7 +2252,7 @@ def register_swapped_dense_gemm_facts(
         return
     is_swapped_colvec_bias = (
         not dense.plain_epilogue
-        and is_single_rowvec_bias_epilogue(gemm.chain, dense.shape)
+        and is_swapped_pointwise_or_rowvec_epilogue(gemm.chain, dense.shape)
     )
     if not (dense.plain_epilogue or is_swapped_colvec_bias):
         return
@@ -2266,6 +2285,7 @@ def register_swapped_dense_gemm_facts(
         plain_epilogue=dense.plain_epilogue,
         additive_aux=dense.additive_aux,
         swapped_colvec_bias=is_swapped_colvec_bias,
+        pointwise_steps=dense.pointwise_steps,
         rhs_k_major=True,
     )
 
@@ -2322,7 +2342,6 @@ def _swapped_dense_aligned_n_block_ms(state: CuteTcgen05Config) -> tuple[int, ..
             output_column_major=dense.output_column_major,
             plain_epilogue=dense.plain_epilogue,
             m_paired=_swapped_dense_aligned_n_m_paired(state),
-            swapped_colvec_bias=dense.swapped_colvec_bias,
         )
         if low <= bm <= high
     )
@@ -2610,9 +2629,7 @@ def _config_is_two_cta_mma(
         return False
     if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") == "two":
         return True
-    if bm == TCGEN05_TWO_CTA_BLOCK_M or (
-        cluster_m == 4 and bm == 2 * TCGEN05_TWO_CTA_BLOCK_M
-    ):
+    if bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M):
         return True
     return (
         cluster_m == 2

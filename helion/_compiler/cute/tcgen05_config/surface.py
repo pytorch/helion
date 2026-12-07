@@ -651,6 +651,7 @@ def allow_cluster_m2_search(
     static_k: int,
     max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
     allow_edge_k_tail_family: bool = False,
+    allow_single_k_tile: bool = False,
     allow_fp8_small_grid: bool = False,
     allow_one_wave_tiles: bool = False,
     one_wave_only: bool = False,
@@ -665,6 +666,7 @@ def allow_cluster_m2_search(
         static_k=static_k,
         max_k_tiles=max_k_tiles,
         allow_edge_k_tail_family=allow_edge_k_tail_family,
+        allow_single_k_tile=allow_single_k_tile,
         allow_fp8_small_grid=allow_fp8_small_grid,
         allow_one_wave_tiles=allow_one_wave_tiles,
         one_wave_only=one_wave_only,
@@ -789,7 +791,10 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         not state.matmul_has_leading_passthrough
         and state.grouped_worklist_smem_facts is None
-        and not state.non_broadcast_aux_kernel_detected
+        and (
+            not state.non_broadcast_aux_kernel_detected
+            or (state.exact_shape_aux_kernel_detected and state.exact_aux_tma_provable)
+        )
     )
 
 
@@ -1311,8 +1316,12 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     16384^3: 890 vs 738 TFLOP/s; bf16 8192x28672x8192: 956 vs 906; fp16
     2048x128256x4096: 914 vs 878; fp16 4096^3: 1038 vs 981 — same-GPU
     probe pairs) and on the deep-AB edge family (bf16 5000^3: 883 vs 859),
-    matching quack's is_dynamic_persistent=True default. The aux families
-    keep their own aux-TMA/CLC regimes.
+    matching quack's is_dynamic_persistent=True default. Rank-2 aux kernels
+    without dedicated C-input producer warps (``epi_tma`` or SIMT/rowvec aux)
+    outside the edge + K-tail family (``not constraints.allow_edge_k_tail_family``)
+    also take plain CLC persistence so 2x2 fallback clusters and 512-row
+    M-paired tiles can run dynamic CLC; dedicated C-input-warp and edge-K-tail
+    aux regimes keep their own aux-TMA/CLC path.
 
     Batched GEMMs (a leading batch axis that only offsets each tile's TMA
     source) over whole 256x256 pair tiles take it too, with a staged
@@ -1327,8 +1336,14 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     loop, scheduled by its own families.
     """
     constraints = state.cluster_m2_search_constraints
+    rank2_aux_clc = (
+        not state.matmul_has_leading_passthrough
+        and not state.materialized_matmul_block_ids
+        and constraints is not None
+        and not constraints.allow_edge_k_tail_family
+    )
     return (
-        not state.aux_kernel_detected
+        (not state.aux_kernel_detected or rank2_aux_clc)
         and (
             not state.matmul_has_leading_passthrough or _batched_whole_pair_tiles(state)
         )
@@ -1508,6 +1523,7 @@ def narrow_autotune_to_validated_configs(
     cluster_m2_static_k: int | None = None,
     cluster_m2_max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
     allow_cluster_m2_edge_k_tail_family: bool = False,
+    allow_cluster_m2_single_k_tile: bool = False,
     allow_cluster_m2_fp8_small_grid: bool = False,
     allow_cluster_m2_one_wave_tiles: bool = False,
     cluster_m2_one_wave_only: bool = False,
@@ -1564,6 +1580,7 @@ def narrow_autotune_to_validated_configs(
             static_k=cluster_m2_static_k_int,
             max_k_tiles=cluster_m2_max_k_tiles,
             allow_edge_k_tail_family=allow_cluster_m2_edge_k_tail_family,
+            allow_single_k_tile=allow_cluster_m2_single_k_tile,
             allow_fp8_small_grid=allow_cluster_m2_fp8_small_grid,
             allow_one_wave_tiles=allow_cluster_m2_one_wave_tiles,
             one_wave_only=cluster_m2_one_wave_only,
@@ -1754,9 +1771,10 @@ def optional_fragments(
         "tcgen05_cluster_n": EnumFragment(cluster_n_choices),
         "tcgen05_ab_stages": IntegerFragment(1, ab_stages_max, 2),
         "tcgen05_acc_stages": IntegerFragment(1, 2, 2),
-        # One stage per epilogue warp group is enough with two or more
-        # groups (``_normalize_epilogue_groups``: a lone group keeps the
-        # two-stage ring); see ``TCGEN05_C_STAGES_SEARCH_CHOICES``.
+        # One stage per epilogue warp group is enough with two or more groups,
+        # and single-output normal-TMA kernels without store warps also admit
+        # ``c_stages=1`` with one group (``_normalize_epilogue_groups``); see
+        # ``TCGEN05_C_STAGES_SEARCH_CHOICES``.
         "tcgen05_c_stages": EnumFragment(
             TCGEN05_C_STAGES_CHOICES, search_choices=TCGEN05_C_STAGES_SEARCH_CHOICES
         ),

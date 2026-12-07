@@ -607,9 +607,10 @@ def user_bound_mm(a: torch.Tensor, b: torch.Tensor, maximum: int) -> torch.Tenso
 def unsupported_epilogue_mm(
     a: torch.Tensor, b: torch.Tensor, aux: torch.Tensor, kind: hl.constexpr
 ) -> torch.Tensor:
-    """Epilogues outside the proved chain of scales, additive auxiliary
-    operands and elementwise ops of the accumulator
-    (``dense_gemm.prove_dense_gemm_facts``)."""
+    """Epilogue variants used to test dense aligned-N admission boundaries
+    (``dense_gemm.prove_dense_gemm_facts``; 16-bit fused sub/residual/square
+    variants are admitted while non-dense patterns such as cross-axis ops stay
+    outside)."""
     m, k = a.shape
     n = b.shape[1]
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)

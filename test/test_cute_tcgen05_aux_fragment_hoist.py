@@ -629,10 +629,12 @@ def test_fanout_and_hoist_coverage_for_a_seedless_two_output_kernel() -> None:
     # the fanout (at 4096 rows the fanout rides those seeds: next test).
     bound = bind(gated_pair, rows=8192)
     spec = bound.config_spec
-    # The only compiler seeds are the 256x256 CTA pairs, which the fanout
-    # does not admit; the carriers are synthesized from the geometry.
+    # The compiler seeds are the 256x256 and 512x256 CTA pairs; the coverage
+    # carriers for the 1-CTA fanout witness are synthesized from the geometry.
     seeds = spec.compiler_seed_configs
-    assert seeds and all(seed.block_sizes[:2] == [256, 256] for seed in seeds)
+    assert seeds and all(
+        seed.block_sizes[:2] in ([256, 256], [512, 256]) for seed in seeds
+    )
     assert state_of(bound).epilogue_fanout_search_enabled
     fanout = _group(bound, FANOUT_CONFIG_KEY)
     assert fanout is not None and not fanout.dependencies

@@ -23,6 +23,7 @@ from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -320,14 +321,6 @@ class TestCuteTcgen05MPairSeeds(TestCase):
                 ),
             ),
             (
-                _make_bias_gemm(),
-                (
-                    torch.empty([2048, 4096], dtype=torch.float16),
-                    torch.empty([4096, 2048], dtype=torch.float16),
-                    torch.empty([2048, 2048], dtype=torch.float16),
-                ),
-            ),
-            (
                 _make_batched_gemm(),
                 (
                     torch.empty([4, 1024, 512], dtype=torch.float16),
@@ -343,6 +336,26 @@ class TestCuteTcgen05MPairSeeds(TestCase):
                 any(seed["block_sizes"][2] == 64 for seed in _m_pair_seeds(spec)),
                 [tuple(t.shape) for t in args],
             )
+        # 2-D residual aux epilogues on whole 512-row grids now receive M-pair
+        # deep seeds (including epi_tma and CLC variants).
+        aux_spec = _bind(
+            _make_bias_gemm(),
+            (
+                torch.empty([2048, 4096], dtype=torch.float16),
+                torch.empty([4096, 2048], dtype=torch.float16),
+                torch.empty([2048, 2048], dtype=torch.float16),
+            ),
+        ).config_spec
+        aux_deep = seeds._m_pair_deep_seed_configs(aux_spec._cute_tcgen05_config)
+        self.assertTrue(
+            any(s.config.get("tcgen05_aux_load_mode") == "epi_tma" for s in aux_deep)
+        )
+        self.assertTrue(
+            any(
+                s.config.get("tcgen05_persistence_model") == "clc_persistent"
+                for s in aux_deep
+            )
+        )
 
     def test_deep_pair_seeds_need_the_b200_smem_budget(self) -> None:
         """Without a recorded AB budget the ring cannot be sized: no seeds."""
@@ -353,6 +366,37 @@ class TestCuteTcgen05MPairSeeds(TestCase):
         self.assertEqual(len(seeds._m_pair_deep_seed_configs(tcgen05)), 2)
         with patch.object(tcgen05, "ab_stages_three_search_constraints", None):
             self.assertEqual(seeds._m_pair_deep_seed_configs(tcgen05), [])
+
+    def test_m_pair_refuses_dedicated_c_input_producer_warp(self) -> None:
+        """M-paired block_m=512 refuses a dedicated c_input producer warp
+        (aux_producer only produces one 256-row tile per work tile)."""
+        with cpu_target():
+            bound = _make_bias_gemm()._bind_isolated(
+                (
+                    torch.empty([2048, 4096], dtype=torch.bfloat16),
+                    torch.empty([4096, 2048], dtype=torch.bfloat16),
+                    torch.empty([2048, 2048], dtype=torch.bfloat16),
+                )
+            )
+            cfg = helion.Config(
+                block_sizes=[512, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=2,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=2,
+                tcgen05_strategy="role_local_with_scheduler",
+                tcgen05_warp_spec_scheduler_warps=1,
+                tcgen05_warp_spec_c_input_warps=1,
+            )
+            with self.assertRaisesRegex(
+                helion.exc.BackendUnsupported, "c_input producer warp"
+            ):
+                bound.to_code(cfg)
+            repaired = dict(cfg.config)
+            bound.config_spec.normalize(repaired, _fix_invalid=True)
+            self.assertEqual(repaired["block_sizes"][0], 256)
 
 
 if __name__ == "__main__":

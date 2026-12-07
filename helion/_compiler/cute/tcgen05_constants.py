@@ -1694,8 +1694,8 @@ class Tcgen05RowvecAuxRow(NamedTuple):
 
     itemsize: int
     # The store lowering stages the row converted to FP32 once per tile
-    # (``memory_ops`` ``rowvec_stage_promotes_to_f32``): a 16-bit row that only
-    # the FP32 root op ``acc <op> row`` consumes.
+    # (``store_epilogue`` ``rowvec_stage_promotes_to_f32``): a 16-bit row that
+    # the epilogue chain always reads as FP32.
     promoted: bool
 
 
@@ -1724,6 +1724,19 @@ class Tcgen05RowvecAuxFacts(NamedTuple):
     # ``tcgen05_aux_stages``-deep ring of epilogue subtiles per operand, in
     # its own dtype.
     ring_aux_itemsizes: tuple[int, ...] = ()
+    # Pure 1D row-vector subexpressions cooperatively evaluated once per column
+    # into CTA-shared FP32 SMEM (``tcgen05.rowvec_hoist``), regardless of
+    # ``tcgen05_aux_load_placement``, and the subset of ``rows`` still staged
+    # when hoisting suppresses exclusive leaves.
+    hoisted_rowvec_expr_count: int = 0
+    hoisted_rowvec_remaining_rows: tuple[Tcgen05RowvecAuxRow, ...] = ()
+    # Whether every analyzed matmul reads at least two auxiliary tensor loads
+    # (deduplicated per store value, matching
+    # ``discover_tcgen05_aux_tensor_descriptors``) and whether any analyzed
+    # output store is column-major, so ``smem.epilogue_subtile`` mirrors
+    # ``cute_mma``'s ``tcgen05_multi_aux_subtile`` (128, 32) narrowing.
+    multi_aux_operands: bool = False
+    output_column_major: bool = False
 
 
 def tcgen05_rowvec_stage_smem_bytes(
@@ -1750,7 +1763,11 @@ def tcgen05_rowvec_stage_smem_bytes(
 
 
 def tcgen05_partial_output_row_stage_smem_bytes(
-    *, rows: tuple[Tcgen05RowvecAuxRow, ...], bn: int, slots: int = 1
+    *,
+    rows: tuple[Tcgen05RowvecAuxRow, ...],
+    bn: int,
+    slots: int = 1,
+    promote_f32: bool = True,
 ) -> int:
     """An upper bound on the per-CTA SMEM of the partial-output TMA store's row
     stages for an N tile of ``bn`` across ``slots`` slots: each row-vector
@@ -1763,7 +1780,7 @@ def tcgen05_partial_output_row_stage_smem_bytes(
     raw = slots * sum(bn * row.itemsize for row in rows)
     promoted = (
         sum(tcgen05_round_up_smem_bytes(bn * 4, 128) for row in rows if row.promoted)
-        if slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
+        if promote_f32 and slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
         else 0
     )
     return raw + promoted

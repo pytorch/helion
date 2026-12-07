@@ -122,7 +122,7 @@ def _general_activation_mm(
         ("celu", "cute.math.expm1("),
         ("hardsigmoid", "cute.where("),
         ("hardtanh", "cute.where("),
-        ("logsigmoid", "cute.math.log1p("),
+        ("logsigmoid", "_cute_log1p_exact_f32x2("),
         ("pow_diamond", "cute.math.pow("),
         ("trig_expm1_rsqrt", "cute.math.rsqrt("),
         ("qat_int8", ".to(cutlass.Int8)"),

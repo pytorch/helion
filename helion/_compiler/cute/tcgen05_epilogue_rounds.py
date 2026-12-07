@@ -198,21 +198,41 @@ class Tcgen05LastTileStagingNames:
 
 
 def render_last_tile_staging(
-    names: Tcgen05LastTileStagingNames, *, acc_rhs: str, default_loop: str
+    names: Tcgen05LastTileStagingNames,
+    *,
+    acc_rhs: str,
+    default_loop: str,
+    acc_prelude: str = "",
 ) -> str:
-    """The plain TMA-store epilogue with its CTA's last tile staged at once.
+    """The plain TMA-store epilogue with its CTA's last tile staged in the
+    drained A ring.
 
     On the last tile (no valid ``names.last_tile_next_work``, the work tile
-    one step ahead of the role's) every subtile goes from TMEM
-    through registers into its own stage of a C tile carved from the A ring
-    (``names.staging_smem``), which the tile's MMAs have drained; one fence
-    and one barrier publish them, and the leader issues every TMA store
-    behind one commit. Every other tile runs ``default_loop``, the C-ring
-    loop, whose stores never touch the A ring. ``acc_rhs`` is the identity
-    epilogue's conversion of ``names.rounds.trs_racc``.
+    one step ahead of the role's) every subtile goes from TMEM through
+    registers into its own disjoint stage of a C tile carved from the A ring
+    (``names.staging_smem``), which the tile's MMAs have drained.
+
+    - Multi-tile last-tile staging (non-empty ``names.last_tile_next_work``):
+      stages every subtile, then publishes them behind one barrier, one shared
+      fence, and one TMA store commit; every earlier tile runs ``default_loop``.
+    - One-shot single-C-stage staging (empty ``names.last_tile_next_work``):
+      issues each subtile's TMA store immediately after its own R2S into its
+      disjoint stage of ``names.smem`` without ``c_pipeline.producer_acquire()``
+      stalls, overlapping subtiles ``0..S-2`` HBM writes with subtiles
+      ``1..S-1`` T2R+R2S and TMEM deallocation.
     """
     r = names.rounds
-    assert r.trs_racc in acc_rhs, (r.trs_racc, acc_rhs)
+    assert r.trs_racc in acc_rhs or r.trs_racc in acc_prelude, (
+        r.trs_racc,
+        acc_prelude,
+        acc_rhs,
+    )
+    one_shot_pipelined = not names.last_tile_next_work
+    prelude_lines = [
+        f"    {line}"
+        for line in textwrap.dedent(acc_prelude).splitlines()
+        if line.strip()
+    ]
     body = [
         (
             f"{names.smem_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_epi("
@@ -238,6 +258,7 @@ def render_last_tile_staging(
         f"        {r.acc_pipeline}.consumer_wait({r.acc_consumer_state})",
         f"    {r.ttr_tacc_mn} = {r.ttr_tacc}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]",
         f"    cute.copy({r.tiled_copy_t2r}, {r.ttr_tacc_mn}, {r.ttr_racc})",
+        *prelude_lines,
         f"    {r.acc_vec} = {acc_rhs}",
         f"    if _tcgen05_subtile == {names.subtile_count} - 1:",
         "        cute.arch.fence_view_async_tmem_load()",
@@ -248,16 +269,35 @@ def render_last_tile_staging(
             f"    cute.copy({r.tiled_copy_r2s}, {r.trs_rd}, "
             f"{names.trs_sd}[(None, None, None, cutlass.Int32(_tcgen05_subtile))])"
         ),
-        f"{r.epilog_sync_barrier}.arrive_and_wait()",
-        f"if {r.epi_leader_predicate}:",
-        "    cute.arch.fence_view_async_shared()",
-        f"    for _tcgen05_subtile in cutlass.range({names.subtile_count}, unroll_full=True):",
-        (
-            f"        cute.copy({r.tma_store_atom}, {names.bsg_sd}[(None, cutlass.Int32(_tcgen05_subtile))], "
-            f"{r.bsg_gd}[(None, cutlass.Int32(_tcgen05_subtile))]{r.tma_desc_arg})"
-        ),
-        f"    {r.c_pipeline}.producer_commit()",
     ]
+    if one_shot_pipelined:
+        body.extend(
+            [
+                f"    {r.epilog_sync_barrier}.arrive_and_wait()",
+                f"    if {r.epi_leader_predicate}:",
+                "        cute.arch.fence_view_async_shared()",
+                (
+                    f"        cute.copy({r.tma_store_atom}, "
+                    f"{names.bsg_sd}[(None, cutlass.Int32(_tcgen05_subtile))], "
+                    f"{r.bsg_gd}[(None, cutlass.Int32(_tcgen05_subtile))]{r.tma_desc_arg})"
+                ),
+                f"        {r.c_pipeline}.producer_commit()",
+            ]
+        )
+        return "".join(f"{line}\n" for line in body)
+    body.extend(
+        [
+            f"{r.epilog_sync_barrier}.arrive_and_wait()",
+            f"if {r.epi_leader_predicate}:",
+            "    cute.arch.fence_view_async_shared()",
+            f"    for _tcgen05_subtile in cutlass.range({names.subtile_count}, unroll_full=True):",
+            (
+                f"        cute.copy({r.tma_store_atom}, {names.bsg_sd}[(None, cutlass.Int32(_tcgen05_subtile))], "
+                f"{r.bsg_gd}[(None, cutlass.Int32(_tcgen05_subtile))]{r.tma_desc_arg})"
+            ),
+            f"    {r.c_pipeline}.producer_commit()",
+        ]
+    )
     return (
         f"if not {names.last_tile_next_work}.is_valid_tile:\n"
         + "".join(f"    {line}\n" for line in body)
