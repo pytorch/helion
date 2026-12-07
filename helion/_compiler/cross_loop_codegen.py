@@ -4099,9 +4099,9 @@ def emit_cross_loop_schedule(
 
     def folds_root_arrival(root: int) -> bool:
         """Whether a task's root-barrier arrival may ride its own release atomic.
-        Not for kernel-scope roots: a task whose write guard fails arrives
-        relaxed, which cannot certify the worker's earlier writes."""
-        return root in root_barrier_indices and root not in kernel_scope_roots
+        (A root whose arrival rides its tasks' atomics takes no write guard, so
+        that atomic is always a release.)"""
+        return root in root_barrier_indices
 
     root_axis_counts = [domain.axis_count_expressions for domain in root_domains]
     root_counters_by_producer: dict[

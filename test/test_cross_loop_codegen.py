@@ -3704,6 +3704,66 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_kernel_scope_root_arrival_rides_last_task_arrivals(self) -> None:
+        # As above with root 0 at kernel scope (as a Blackwell dot root): a
+        # root whose barrier arrival rides its tasks' atomics takes no write
+        # guard, so its arrival still joins the one held release.
+        x = torch.arange(4096, device=DEVICE, dtype=torch.float32).reshape(1, 4096)
+        original_build = cross_loop_codegen.build_static_pipeline_plan
+
+        def build_with_extra_root_barrier(**kwargs: Any):
+            plan = original_build(**kwargs)
+            return dataclasses.replace(
+                plan,
+                root_barrier_edges=plan.root_barrier_edges | frozenset(((0, 2),)),
+            )
+
+        def stores_first(body: list[ast.stmt], *_args: object) -> bool:
+            return any("tl.store(first" in ast.unparse(node) for node in body)
+
+        with (
+            mock.patch.object(
+                cross_loop_codegen,
+                "build_static_pipeline_plan",
+                side_effect=build_with_extra_root_barrier,
+            ),
+            mock.patch.object(
+                cross_loop_codegen,
+                "_triton_root_requires_kernel_scope",
+                side_effect=stores_first,
+            ),
+        ):
+            config = {
+                "block_sizes": [1, 16],
+                "pid_type": "persistent_blocked",
+                "cross_loop_pipeline": "static",
+                "num_sm_multiplier": 1,
+                "num_warps": 1,
+            }
+            code, out = code_and_output(nested_load_store_chain, (x,), **config)
+            for _ in range(20):
+                out = output_only(nested_load_store_chain, (x,), **config)
+                torch.testing.assert_close(out, (x + 1) * 2 + 3)
+
+        self.assertIn("tile_dependency_root_barrier_wait", code)
+        self.assertNotIn("def tile_dependency_root_0", code)
+        launch = _generated_function(code, "_helion_nested_load_store_chain")
+        atomics = [
+            ast.unparse(node)
+            for node in ast.walk(launch)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr.startswith("atomic_")
+        ]
+        # Every held key at once, or some, each with the barrier's lane: no
+        # atomic of the barrier's own, and none relaxed.
+        self.assertEqual(len(atomics), 2)
+        self.assertTrue(all("tile_dependency_held" in atomic for atomic in atomics))
+        self.assertTrue(all("sem='release'" in atomic for atomic in atomics))
+        self.assertIn("tile_dependency_held_lane == 1, 1, 0", ast.unparse(launch))
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
     def test_single_trip_root_barrier_publisher_can_inline(self) -> None:
         x = torch.arange(4096, device=DEVICE, dtype=torch.float32).reshape(1, 4096)
         original_build = cross_loop_codegen.build_static_pipeline_plan
