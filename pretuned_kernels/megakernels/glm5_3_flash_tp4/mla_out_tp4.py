@@ -1,13 +1,17 @@
 # ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
 """GLM-5.3 Flash MLA attention output side as one Gluon megakernel: a TP4 rank's
-16 heads for one request of T <= 8 verify tokens, from the FP8 absorbed queries and
-the DSA top-k to the FFN's input (SGLang: trtllm-gen sparse MLA, W_UV bmm, o_proj,
-all-reduce, mHC boundary; ``glm5_3_tp4._setup.out_reference`` and
-``_setup.boundary`` the PyTorch references).
+16 heads for up to 4 requests of T <= 8 verify tokens each, from the FP8 absorbed
+queries and the DSA top-k to the FFN's input (SGLang: trtllm-gen sparse MLA, W_UV
+bmm, o_proj, all-reduce, mHC boundary; ``glm5_3_tp4._setup.out_reference`` and
+``_setup.boundary`` the PyTorch references). The rows of several requests are
+``_common.window_rows``': request b's token t at row 8 b + t, the lanes past its
+window dead (one request: its T rows); the top-k stays SGLang's dense rows (request
+b's token t at row b T + t). A dead lane's attention is zero (no picks), so its
+value rows, partials and boundary outputs are those of a zero attention output.
 
 Roots, in launch order (one persistent CTA per SM, TMA ring for the weights):
-  1. splits: per (token, split of 128 top-k picks; 64 up to 4 tokens), the sparse
+  1. splits: per (row, split of 128 top-k picks; 64 up to 4 tokens a window), the sparse
      MLA over the picked slots of the raw FP8 cache (512 B a token, NoPE) with
      swapped operands (slots as the MMA rows, heads as its columns): S^T = K q^T, a
      one-block softmax (log2 domain), O^T = K^T P^T with P in E4M3 x 448 (x 256 for
@@ -52,6 +56,7 @@ from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import make_cache
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import out_reference
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import out_weights
@@ -66,9 +71,10 @@ TOPK_WIDTH = _setup.ATTN_SHAPE.top_k + _setup.ATTN_SHAPE.kpool - 1
 
 
 def splits_for(tokens: int, width: int = TOPK_WIDTH) -> tuple[int, int]:
-    """(picks a split, splits a token): 64-pick splits up to 4 tokens, 128 past 4 (the
-    window's split tasks stay within one wave of workers)."""
-    n = 64 * (1 + tokens // 5)
+    """(picks a split, splits a token): 64-pick splits up to 4 tokens a window, 128
+    past 4 (one window's split tasks stay within one wave of workers); ``tokens``:
+    the rows (``_common.window_rows``)."""
+    n = 64 * (1 + window_of(tokens) // 5)
     return n, (width + n - 1) // n
 
 
@@ -80,18 +86,39 @@ ALL = slice(None)
 
 
 def attention_split(
-    q, kv_cache, topk, att_ws, lse_ws, token, split, split_n, sizes, scale_log2, p_scale
+    q,
+    kv_cache,
+    topk,
+    att_ws,
+    lse_ws,
+    token,
+    split,
+    split_n,
+    sizes,
+    scale_log2,
+    p_scale,
+    window=None,
 ) -> None:
     """Row ``token``'s sparse MLA over its picks ``split`` * ``split_n`` onward
     (one block, no online rescaling; swapped operands): the split's output
     (latent-major, BF16) into ``att_ws`` and its log2-sum-exp2 into ``lse_ws``.
     P goes to E4M3 scaled by ``p_scale`` against the FP8 latent (divided out).
-    ``sizes``: the kernel's specialized (top-k width, latent width)."""
+    ``sizes``: the kernel's specialized (top-k width, latent width). ``window``:
+    the rows are several requests' (``_common.window_rows``, ``window`` tokens a
+    request): the top-k row is the token's dense row, a dead lane picks nothing
+    (zero output, log2-sum-exp2 -inf)."""
     top_k, kv_lora = sizes
     sp_q = hl.load(q, [token, ALL, ALL])
     cols = split * split_n + hl.arange(split_n)
-    slot = hl.load(topk, [token, cols], extra_mask=cols < top_k)
-    valid = (slot >= 0) & (cols < top_k)
+    if window is None:
+        slot = hl.load(topk, [token, cols], extra_mask=cols < top_k)
+        valid = (slot >= 0) & (cols < top_k)
+    else:
+        listed = (cols < top_k) & ((cols * 0 + token % 8) < window)
+        slot = hl.load(
+            topk, [(token // 8) * window + token % 8, cols], extra_mask=listed
+        )
+        valid = (slot >= 0) & listed
     safe = torch.where(valid, slot, 0)
     key = hl.load(
         kv_cache,
@@ -144,9 +171,10 @@ def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glmf_mla_out_tp4(
-    q,  # [T, 16, 512] e4m3: the absorbed queries
+    q,  # [R, 16, 512] e4m3: the absorbed queries (R rows: ``_common.window_rows``
+    # of B requests of T)
     kv_cache,  # [slots, 512] e4m3: one layer's raw MLA cache
-    topk,  # [T, W] int32: each row's picked slots, packed (-1 past them)
+    topk,  # [B T, W] int32: each row's picked slots, packed (-1 past them; dense)
     w_uv,  # [16, 256, 512] bf16: W_UV per head (K contiguous)
     scale_log2: float,  # softmax scale * log2(e)
     att_ws,  # [S, T, 512, 16] bf16 scratch: split outputs (latent-major)
@@ -239,11 +267,21 @@ def glmf_mla_out_tp4(
     v_head = w_uv.size(1)
     hidden, o_chunks, o_k = w_o.shape
     q_width = o_chunks * o_k
-    assert rows <= 8 and heads == 16 and kv_lora == 512 and q_width == heads * v_head
+    # Several requests: request b's window token t at row 8 b + t (lanes past the
+    # window dead), its top-k row b * win + t. The GEMMs take every row in one task
+    # per weight tile (token tile ``tn``: the weights stream once a step).
+    # (Arithmetic, not the _common helpers: pure host statements.)
+    reqs = (rows + 7) // 8  # requests_of
+    win = rows - 8 * (reqs - 1)  # window_of
+    tn = max(16, 8 * reqs, 32 * (reqs // 3))  # lanes (<= 4 requests), at least 16
+    assert heads == 16 and kv_lora == 512 and q_width == heads * v_head
+    # (4 <= win: a dead lane's dense row stays inside the top-k rows)
+    assert rows <= 8 if reqs == 1 else reqs <= 4 and 4 <= win <= 8
+    assert topk.size(0) == reqs * win
     assert mix_part.size(0) * 128 == hidden
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     # (Arithmetic on the specialized row count: a branch merges into a symbol.)
-    longer = rows // 5
+    longer = win // 5
     split_n = 64 * (1 + longer)
     splits = (top_k + split_n - 1) // split_n
     # P's E4M3 scale: the format's maximum for the longer splits (their smaller
@@ -270,7 +308,7 @@ def glmf_mla_out_tp4(
                 cs_c = _mhc.sinkhorn_step(cs_c)
         comb_s[cs_t, :, :] = cs_c
 
-    # 1. sparse MLA splits per (token, split).
+    # 1. sparse MLA splits per (row, split).
     for sp_t, sp_s in hl.tile([rows, splits], block_size=[1, 1]):
         attention_split(
             q,
@@ -284,6 +322,7 @@ def glmf_mla_out_tp4(
             (top_k, kv_lora),
             scale_log2,
             p_scale,
+            *(() if reqs == 1 else (win,)),
         )
 
     # 2. merge per (token, 32 latent columns): the splits in split order.
@@ -291,7 +330,7 @@ def glmf_mla_out_tp4(
         merge_splits(lse_ws, att_ws, attn, mg_t.begin, mg_c)
 
     # 3. value up-projection per (head, 128 value rows).
-    for uv_h, uv_n, uv_t in hl.tile([heads, v_head, rows], block_size=[1, 128, 16]):
+    for uv_h, uv_n, uv_t in hl.tile([heads, v_head, rows], block_size=[1, 128, tn]):
         uv_acc = hl.zeros([uv_n, uv_t], dtype=torch.float32)
         for uv_k in hl.tile(kv_lora, block_size=64):
             uv_acc = hl.dot(
@@ -302,7 +341,7 @@ def glmf_mla_out_tp4(
     # 4. o_proj per (128 rows, K chunk): BF16 partials (stock's AR dtype) into
     # this rank's symmetric buffer (the boundary's all-reduce sums every rank's
     # chunks: no publish hop).
-    for o_n, o_c, o_t in hl.tile([hidden, o_chunks, rows], block_size=[128, 1, 16]):
+    for o_n, o_c, o_t in hl.tile([hidden, o_chunks, rows], block_size=[128, 1, tn]):
         o_acc = hl.zeros([o_n, o_t], dtype=torch.float32)
         for o_kk in hl.tile(o_k, block_size=64):
             o_acc = hl.dot(
@@ -488,7 +527,7 @@ def _args(w, c, partial, mhc, out, group_name, raw=False) -> tuple:
     """``kernel_args`` of out weights ``w`` and a cache ``c`` (``glm5_3_tp4._setup``'s
     ``out_weights`` / ``make_cache`` at ``_setup.ATTN_SHAPE``)."""
     return kernel_args(
-        c["q"],
+        _rows(c["q"]),
         c["kv_cache"],
         c["topk"],
         w["w_uv"],
@@ -505,18 +544,53 @@ def _args(w, c, partial, mhc, out, group_name, raw=False) -> tuple:
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
 
+def _cache(context: int, seed: int, device) -> dict:
+    """``make_cache`` of ``_setup.B`` windows of ``_setup.T`` (request b: ``context`` +
+    7 b committed slots, its own seed) in one MLA cache: the queries and top-k rows
+    dense (B T rows), each request's slots offset into the joint cache."""
+    B, T, shape = _setup.B, _setup.T, _setup.ATTN_SHAPE
+    if B == 1:
+        return make_cache(T, context, shape, seed=seed, device=device)
+    parts = [
+        make_cache(T, context + 7 * b, shape, seed=seed + 101 * b, device=device)
+        for b in range(B)
+    ]
+    topk, offset = [], 0
+    for c in parts:
+        topk.append(torch.where(c["topk"] >= 0, c["topk"] + offset, -1))
+        offset += c["kv_cache"].size(0)
+    return {
+        "kv_cache": torch.cat([c["kv_cache"] for c in parts]),
+        "q": torch.cat([c["q"] for c in parts]),
+        "topk": torch.cat(topk),
+    }
+
+
+def _rows(q: torch.Tensor) -> torch.Tensor:
+    """Dense query rows (B T) as the kernel's (``_common.window_rows``; dead lanes
+    zero; one request: q)."""
+    if _setup.B == 1:
+        return q
+    return _setup.pad_rows(q.view(torch.uint8)).view(q.dtype)
+
+
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Every rank its own weights' slice and cache (``glm5_3_tp4._setup``'s at
     ``_setup.ATTN_SHAPE``): a short context (every pool picked, the list shorter
     than its width), a long one (512 random pools and the open pool) and the short
     one with raw combs in and out: the sparse MLA and the value rows against
     ``out_reference``, li, R', post', comb' against the boundary of the ranks'
-    reference partials (``_setup.report_boundary``). Then every case again back
-    to back (no host synchronization) and once more with NaN scratch and
-    outputs: the same bits."""
+    reference partials (``_setup.report_boundary``). ``_setup.B`` requests of
+    ``_setup.T``: against the dense reference at the live rows, the dead lanes'
+    attention and value rows zero (their boundary outputs those of zero partials).
+    Then every case again back to back (no host synchronization) and once more
+    with NaN scratch and outputs: the same bits."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    T, shape = _setup.T, _setup.ATTN_SHAPE
+    T, shape = _setup.ROWS, _setup.ATTN_SHAPE  # GLMF_B requests of GLMF_T tokens
+    live = _setup.live_rows(device=device)
+    dead = torch.ones(T, dtype=torch.bool, device=device)
+    dead[live] = False
     t = _setup.boundary_inputs(seed=11, device=device)
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     w = out_weights(shape, seed=100 + rank, device=device)
@@ -524,7 +598,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     for context, raw in ((700, False), (9000, False), (700, True)):
         if raw:  # the comb as logits
             t = dict(t, comb=_setup.comb_logits(seed=5, device=device))
-        c = make_cache(T, context, shape, seed=11 + rank, device=device)
+        c = _cache(context, 11 + rank, device)
         out = _mhc.new_outputs(t["r"])
         args = _args(
             w, c, partial, _mhc.boundary_operands(t), out, group.group_name, raw
@@ -536,8 +610,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         sc = scratch(device, T)
         rows = []
         # P in E4M3 (as trtllm-gen's sparse MLA)
-        ok &= report(rows, "sparse MLA", sc["attn"], attn, 2e-2)
-        ok &= report(rows, "value rows", sc["attn_v"], v, 2e-2)
+        ok &= report(rows, "sparse MLA", sc["attn"][live], attn, 2e-2)
+        ok &= report(rows, "value rows", sc["attn_v"][live], v, 2e-2)
+        if _setup.B > 1:  # a dead lane: zero attention, zero partial
+            zero = not (sc["attn"][dead].float().any() or sc["attn_v"][dead].any())
+            rows.append(
+                f"  {'dead lanes':<22} {'zero' if zero else 'NOT ZERO  <-- FAIL'}"
+            )
+            ok &= zero
+            reference = _setup.pad_rows(reference)
         ok &= _setup.report_boundary(rows, out, reference, t, group, raw)
         launches.append((functools.partial(kernel, *args), out))
         if verbose or not ok:
@@ -545,7 +626,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     poisoned = [
         *launches[-1][1],
         *scratch(device, T).values(),
-        *_mhc.scratch(device, _setup.HIDDEN).values(),
+        *_mhc.scratch(device, _setup.HIDDEN, T).values(),
     ]
     back_to_back, nan = _setup.repeat_bitwise(launches, poisoned)
     ok &= back_to_back and nan
@@ -566,14 +647,14 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
     context = int(os.environ.get("CONTEXT", "8192"))
-    T, shape = _setup.T, _setup.ATTN_SHAPE
+    T, shape = _setup.ROWS, _setup.ATTN_SHAPE
     t = _setup.boundary_inputs(device=device)
     mhc, out = _mhc.boundary_operands(t), _mhc.new_outputs(t["r"])
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     args = [
         _args(
             out_weights(shape, seed=1000 * i + rank, device=device),
-            make_cache(T, context, shape, seed=i, device=device),
+            _cache(context, i, device),
             partial,
             mhc,
             out,
@@ -590,7 +671,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     median, minimum = graph_time(step, layers, reps)
     if verbose:
         say(
-            f"rank{rank} T={T} context={context} us/launch med {median:.2f} min {minimum:.2f}"
+            f"rank{rank} B={_setup.B} T={_setup.T} context={context} us/launch med "
+            f"{median:.2f} min {minimum:.2f}"
         )
     return {T: {"latency_us": median, "min_latency_us": minimum}}
 
