@@ -53,6 +53,7 @@ from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
+from helion._testing.inductor_cpu import restored_triton_libdevice
 from helion._testing.inductor_cpu import symbolic_size
 
 if not requires_torch_version("2.16"):
@@ -2493,6 +2494,116 @@ class TestLayoutSplit(TestCase):
             ]
             with self.subTest(fn.__name__):
                 self.assertEqual(reads_masked_parts(node), expected)
+
+
+class TestEmulatePrecisionCasts(TestCase):
+    """Inductor's emulate_precision_casts in helion.inductor: the rounding
+    round trips of the IR reach the Helion source, and every kernel compiles
+    with Settings.fp_contraction=False, as stock Inductor compiles its Triton
+    kernels with enable_fp_fusion=False."""
+
+    def setUp(self):
+        super().setUp()
+        # The Triton kernels' modules link the toolkit's libdevice when the
+        # output code loads them.
+        self.enterContext(restored_triton_libdevice())
+
+    @staticmethod
+    def chain(x, y):
+        return ((x * 2.0 + y) * y).sigmoid() * x
+
+    def test_lowp_ops_round_and_contract_nothing(self):
+        # Each bf16 or fp16 op rounds its result before the next op reads it:
+        #     tmp7 = tmp2 * tmp6
+        #     tmp8 = tmp7.to(torch.bfloat16)
+        #     tmp9 = tmp8.to(torch.float32)
+        #     tmp13 = tmp9 + tmp12
+        # and the kernel compiles without contraction. With the mode off the
+        # kernel keeps the float32 value between the ops, as before.
+        for backend in ("cute", "triton"):
+            for dtype in (torch.bfloat16, torch.float16):
+                x, y = (cuda_tensor(256, 128, dtype=dtype) for _ in range(2))
+                with self.subTest(backend=backend, dtype=dtype):
+                    (source,) = helion_sources(
+                        self.chain, x, y, backend=backend, emulate_precision_casts=True
+                    )
+                    self.assertIn(", fp_contraction=False)", source)
+                    product = re.search(
+                        rf"(tmp\d+) = tmp\d+ \* tmp\d+\n\s+(tmp\d+) = \1\.to\({dtype}\)\n"
+                        r"\s+(tmp\d+) = \2\.to\(torch\.float32\)\n",
+                        source,
+                    )
+                    self.assertIsNotNone(product, source)
+                    self.assertRegex(source, rf"= {product[3]} \+ tmp\d+\n")
+                    (plain,) = helion_sources(self.chain, x, y, backend=backend)
+                    self.assertNotIn("fp_contraction", plain)
+                    self.assertEqual(plain.count(f".to({dtype})"), 1)
+
+    def test_float32_ops_contract_nothing(self):
+        # A float32 x * w + b has no rounding to emulate, only the FMA to
+        # keep out: the same source, compiled without contraction.
+        x, w, b = cuda_tensor(256, 128), cuda_tensor(128), cuda_tensor(128)
+        fn = lambda x, w, b: x * w + b  # noqa: E731
+        (source,) = helion_sources(fn, x, w, b, emulate_precision_casts=True)
+        (plain,) = helion_sources(fn, x, w, b)
+        self.assertEqual(source.replace(", fp_contraction=False", ""), plain)
+
+    def test_triton_kernels_link_the_toolkit_libdevice(self):
+        # As stock Inductor's do under the mode: the module of a Triton kernel
+        # links the CUDA toolkit's libdevice when it loads; CuTe links the
+        # DSL's own, and the mode off links nothing.
+        x = cuda_tensor(256, 128, dtype=torch.bfloat16)
+        fn = lambda x: torch.erf(x) * 2  # noqa: E731
+        link = "\nlink_toolkit_libdevice()\n"
+        (triton,) = helion_sources(
+            fn, x, backend="triton", emulate_precision_casts=True
+        )
+        self.assertIn(link, triton)
+        self.assertIn(
+            "from helion.inductor.support import link_toolkit_libdevice", triton
+        )
+        (cute,) = helion_sources(fn, x, backend="cute", emulate_precision_casts=True)
+        self.assertNotIn(link, cute)
+        (plain,) = helion_sources(fn, x, backend="triton")
+        self.assertNotIn(link, plain)
+
+    def test_a_matmul_keeps_its_extern_kernel(self):
+        # cuBLAS's product, eager's own, as stock Inductor's under the mode;
+        # its epilogue is a Helion kernel.
+        a = cuda_tensor(256, 128, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 64, dtype=torch.bfloat16)
+        fn = lambda a, b: torch.relu(a @ b)  # noqa: E731
+        code = helion_output_code(fn, a, b, emulate_precision_casts=True)
+        self.assertRegex(code, r"extern_kernels\.mm\(")
+        self.assertNotIn("hl.dot", code)
+        self.assertNotRegex(helion_output_code(fn, a, b), r"extern_kernels\.mm\(")
+
+    def test_the_parts_of_a_cat_keep_their_rounding(self):
+        # split_cat_reductions rewrites the ops between a cat and its
+        # reductions as one op per part, which keep the mark the mode rounds
+        # an op's inputs and output by (low_precision_pointwise_barrier):
+        # each part's product rounds before the subtraction reads it. A copy
+        # without the mark subtracted the unrounded product.
+        def fn(scores, sinks):
+            x = torch.cat([scores, sinks.expand(64, 1000, 1)], -1)
+            x = x * 2.0 - 1.0
+            return torch.softmax(x.float(), -1)[..., :-1].contiguous()
+
+        scores = cuda_tensor(64, 1000, 1000, dtype=torch.bfloat16)
+        sinks = cuda_tensor(64, 1, 1, dtype=torch.bfloat16)
+        (source,) = helion_sources(fn, scores, sinks, emulate_precision_casts=True)
+        # The parts' reads only: the cat's select between them is gone.
+        self.assertNotIn("torch.where", source)
+        rounded = re.findall(
+            r"(tmp\d+) = tmp\d+ \* tmp\d+\n\s+(tmp\d+) = \1\.to\(torch\.bfloat16\)\n"
+            r"\s+(tmp\d+) = \2\.to\(torch\.float32\)\n",
+            source,
+        )
+        # The scores' part and the sinks' part, each subtracting its rounded
+        # product.
+        self.assertEqual(len(rounded), 2, source)
+        for *_, product in rounded:
+            self.assertRegex(source, rf"= {product} - tmp\d+\n")
 
 
 if __name__ == "__main__":

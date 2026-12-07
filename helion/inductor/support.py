@@ -36,6 +36,10 @@ def python_wrapper() -> bool:
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.
+# emulate_precision_casts is not one of them: its rounding round trips are in
+# the IR the kernels are generated from, HelionKernel compiles its kernels
+# with Settings.fp_contraction=False, and link_toolkit_libdevice() links the
+# libdevice stock Inductor links under it.
 NUMERICS_MODES = (
     "strict_reduction",
     "batch_invariant",
@@ -43,7 +47,6 @@ NUMERICS_MODES = (
     "eager_numerics.division_rounding",
     "eager_numerics.disable_ftz",
     "eager_numerics.use_pytorch_libdevice",
-    "emulate_precision_casts",
 )
 
 
@@ -54,6 +57,26 @@ def numerics_modes() -> list[str]:
         for mode in NUMERICS_MODES
         if functools.reduce(getattr, mode.split("."), config)
     ]
+
+
+def link_toolkit_libdevice() -> None:
+    """Link the CUDA toolkit's libdevice into the Triton kernels this process
+    compiles from now on, where Triton links its own copy otherwise: what
+    stock Inductor does while emulate_precision_casts is on
+    (compile_tasks._set_triton_libdevice_path, a process-wide Triton knob and
+    TRITON_LIBDEVICE_PATH, which processes started later inherit). A Helion
+    kernel compiles on its first call, outside the compile that generated it
+    (and the tuner process loads it again), so the kernel's module calls this
+    when it loads (HelionKernel.codegen_kernel()): libdevice.erf,
+    libdevice.tanh and the like then compute what stock's kernels compute
+    under the mode (bit for bit on every op measured on H100). No-op in a
+    PyTorch from before stock's libdevice switch, which has no such
+    function."""
+    from torch._inductor.runtime import compile_tasks
+
+    link = getattr(compile_tasks, "_set_triton_libdevice_path_impl", None)
+    if link is not None:
+        link()
 
 
 def names_rdim(rnumel: sympy.Expr) -> bool:

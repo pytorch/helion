@@ -193,6 +193,7 @@ import argparse
 import gc
 import itertools
 import math
+import os
 from pathlib import Path
 import random
 import secrets
@@ -1096,6 +1097,11 @@ def new_record(
         "gpu": common.gpu_info(),
         "versions": common.versions(backend),
         "triton_backend": backend,
+        **(
+            {"forced_compile_policy": common.FORCED_COMPILE_POLICY}
+            if common.FORCED_COMPILE_POLICY
+            else {}
+        ),
         "impls": {},
     }
 
@@ -1462,7 +1468,24 @@ def main() -> None:
         help="--rotate-inputs leaves out ports whose inputs total more than X "
         "times the device's L2 size (default: %(default)s)",
     )
+    parser.add_argument(
+        "--compile-policy",
+        default=os.environ.get(common.COMPILE_POLICY_ENV, ""),
+        metavar="SECTION.OPTION=VALUE[,...]",
+        help="a compile policy every point takes over its own, each value a JSON "
+        "literal: inductor.emulate_precision_casts=true compiles every Inductor "
+        "implementation (stock and helion.inductor) as the points whose "
+        "shapes.json carries that policy (the record names it, "
+        "forced_compile_policy; default: $"
+        f"{common.COMPILE_POLICY_ENV}, else none)",
+    )
     args = parser.parse_args()
+    try:
+        common.FORCED_COMPILE_POLICY.update(
+            common.parse_compile_policy(args.compile_policy)
+        )
+    except ValueError as error:
+        parser.error(f"--compile-policy {args.compile_policy!r}: {error}")
     for flag, count in (("--rounds", args.rounds), ("--cold-rounds", args.cold_rounds)):
         if count <= 0 or count % 2:
             parser.error(f"{flag} {count}: a positive, even count is needed")

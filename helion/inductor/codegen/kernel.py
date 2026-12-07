@@ -2109,6 +2109,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         tuner = (
             helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
         )
+        # Under emulate_precision_casts a Triton kernel links the CUDA
+        # toolkit's libdevice, as stock Inductor's do; its module links it
+        # when it loads, in this process and in the tuner process:
+        #     from helion.inductor.support import link_toolkit_libdevice
+        #     link_toolkit_libdevice()
+        # (support.link_toolkit_libdevice()). CuTe links the DSL's own.
+        toolkit_libdevice = (
+            inductor_config.emulate_precision_casts
+            and helion_config.backend == "triton"
+        )
         code.writelines(
             [
                 "import torch",
@@ -2118,6 +2128,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 *(
                     ["from helion.inductor.codegen.rng import randint64"]
                     if self.uses_randint
+                    else []
+                ),
+                *(
+                    [
+                        "from helion.inductor.support import link_toolkit_libdevice",
+                        "",
+                        "link_toolkit_libdevice()",
+                    ]
+                    if toolkit_libdevice
                     else []
                 ),
                 "",
@@ -2139,6 +2158,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             settings += f', split_k_reduction="{reduction}"'
         if helion_config.fast_math:
             settings += ", fast_math=True"
+        # Under emulate_precision_casts no multiply and add contract into an
+        # FMA, as in stock Inductor's Triton kernels (enable_fp_fusion=False):
+        # x * y + z of float32 x, y and z, two ops in eager, keeps
+        #     tmp2 = tmp0 * tmp1
+        #     tmp4 = tmp2 + tmp3
+        # as two roundings (mul.rn.f32, add.rn.f32), where the FMA
+        # (fma.rn.f32) would round once.
+        if inductor_config.emulate_precision_casts:
+            settings += ", fp_contraction=False"
         # CuTe's hl.rand draws offset i from Philox(seed, i // 4)[i % 4] by
         # default (cute_rng_stream "auto", four numbers per Philox evaluation),
         # where Inductor and Helion's Triton backend draw Philox(seed, i)[0]:

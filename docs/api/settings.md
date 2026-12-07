@@ -258,7 +258,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    An FMA the program asks for stays fused: ``torch.addcmul`` (Inductor's ``ops.fma``), and the
    internal steps of math functions such as ``exp``, ``erf`` and the IEEE division of
    ``cute_exact_division``. TileIR, Pallas, Metal and FlyDSL raise ``BackendUnsupported`` for
-   ``False``.
+   ``False``. helion.inductor sets it on the kernels it generates while Inductor's
+   ``emulate_precision_casts`` is on, as stock Inductor compiles its Triton kernels then.
 
 .. autoattribute:: Settings.split_k_reduction
 

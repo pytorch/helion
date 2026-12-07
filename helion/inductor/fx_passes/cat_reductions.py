@@ -412,6 +412,25 @@ class CatRegion:
                 )
                 for i in range(len(self.parts))
             ]
+            # Each part's op rounds as the op did: under
+            # emulate_precision_casts, a bf16 op that eager rounds is marked
+            # (proxy_tensor's low_precision_pointwise_barrier), and Inductor
+            # rounds its inputs and output only where the mark is. Unmarked,
+            # the parts of x * 2.0 - 1.0 over a cat of bf16 scores and sinks
+            # subtract the unrounded fp32 product:
+            #     tmp2 = tmp0 * tmp1
+            #     tmp4 = tmp2 - tmp3
+            # where eager and stock round it between the ops:
+            #     tmp7 = tmp2 * tmp6
+            #     tmp8 = tmp7.to(torch.bfloat16)
+            #     tmp9 = tmp8.to(torch.float32)
+            #     tmp11 = tmp9 - tmp10
+            # The combines below (amax and sum of the parts) stay unmarked: the
+            # sum of a cat rounds once, after its float32 sum.
+            barrier = node.meta.get("low_precision_pointwise_barrier")
+            if barrier:
+                for copy in parts[node]:
+                    copy.meta["low_precision_pointwise_barrier"] = barrier
         for node in self.exits:
             source = parts[node.args[0]]  # pyrefly: ignore [bad-index]
             if node.target is aten.slice.Tensor:

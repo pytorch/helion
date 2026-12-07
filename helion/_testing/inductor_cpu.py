@@ -5,6 +5,7 @@ GPU touched and no Helion kernel compiled or run."""
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -154,6 +155,39 @@ def fake_cuda() -> Iterator[None]:
         has_triton.cache_clear()
         stack.callback(has_triton.cache_clear)
         yield
+
+
+@contextlib.contextmanager
+def restored_triton_libdevice() -> Iterator[None]:
+    """Undo, after the block, the process-wide libdevice choice that a
+    compile under emulate_precision_casts makes: stock Inductor's Triton
+    kernels and helion.inductor's Triton kernel modules
+    (helion.inductor.support.link_toolkit_libdevice()) point Triton's
+    knobs.nvidia.libdevice_path and TRITON_LIBDEVICE_PATH at the CUDA
+    toolkit's libdevice for the rest of the process, so later tests of the
+    worker, and the processes they start, would otherwise compile with it.
+    Only that variable: the rest of the environment keeps what the block set
+    (a cached setup such as _set_triton_ptxas_path() sets TRITON_PTXAS_PATH
+    once per process)."""
+    try:
+        from triton import knobs
+    except ImportError:
+        knobs = None
+
+    overridden = knobs is not None and "libdevice_path" in knobs.nvidia.__dict__
+    saved = knobs.nvidia.__dict__.get("libdevice_path") if knobs is not None else None
+    saved_env = os.environ.get("TRITON_LIBDEVICE_PATH")
+    try:
+        yield
+    finally:
+        if knobs is not None:
+            knobs.nvidia.__dict__.pop("libdevice_path", None)
+            if overridden:
+                knobs.nvidia.__dict__["libdevice_path"] = saved
+        if saved_env is None:
+            os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+        else:
+            os.environ["TRITON_LIBDEVICE_PATH"] = saved_env
 
 
 def cuda_tensor(
