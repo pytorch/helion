@@ -52,6 +52,7 @@ from typing import Any
 
 from pretuned_kernels.megakernels._distributed import benchmark as paired_timing
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
+from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
@@ -347,8 +348,9 @@ def launch(
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
-# The draft's one row: its decode step's top-1 and its extend's selected row.
-TOKENS = (1,)
+# The draft's row of each request (GLMF_B; one request: 1): a decode step's top-1 and
+# the extend's selected rows.
+TOKENS = (_setup.B,)
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -357,7 +359,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     same tokens and no logits; the tokens into a column of a round's tokens; six
     back-to-back greedy launches with changing rank-dependent weights (no host
     synchronization between them) give each call's tokens and advance the positions
-    six times."""
+    six times; the last again with NaN scratch and logits: the same bits. Several
+    rows (GLMF_B requests): row 0 alone gives the same logits and token bits (the
+    math is per row)."""
     rank, world = group.rank(), group.size()
     failures = []
     for tokens in TOKENS:
@@ -423,6 +427,23 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             if bool(((best - pick) > best.abs() * 2.0**-7 + 1e-2).any()):
                 failures.append("back-to-back token is not a near-max logit")
         ws.need_logits.fill_(1)
+        hidden, weight = cases[-1]
+        launch(hidden, weight, ws, out, group.group_name, rank, world)
+        torch.cuda.synchronize()
+        first = (out.clone(), ws.greedy_ids.clone())
+        _setup.poison([out, ws.block_max, ws.block_arg, ws.greedy_ids])
+        dist.barrier()
+        launch(hidden, weight, ws, out, group.group_name, rank, world)
+        torch.cuda.synchronize()
+        if not (same(out, first[0]) and same(ws.greedy_ids, first[1])):
+            failures.append("NaN scratch repeat differs")
+        if tokens > 1:
+            ws0 = make_workspaces(1, group.group_name, world)
+            out0 = torch.empty(1, VOCAB, device="cuda")
+            launch(hidden[:1], weight, ws0, out0, group.group_name, rank, world)
+            torch.cuda.synchronize()
+            if not (same(out0, first[0][:1]) and same(ws0.greedy_ids, first[1][:1])):
+                failures.append("row 0 alone differs")
     if failures or (verbose and rank == 0):
         say(f"rank{rank} glmf_mtp_lm_head_tp4: " + ("; ".join(failures) or "passed"))
     verdict(not failures, group, "glmf_mtp_lm_head_tp4")
