@@ -177,6 +177,28 @@ def keyed_then_inband_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def rank_slot_gather_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    rank: hl.constexpr,
+) -> torch.Tensor:
+    """Each rank stores ``x`` into its own slot of ``symm`` (a view at the
+    rank's offset), then sums every rank's whole ``symm``."""
+    peers = remote_views(symm, group_name)
+    slot = symm[rank * x.size(0) : (rank + 1) * x.size(0)]
+    out = torch.empty_like(symm)
+    for tile in hl.tile(x.size(0)):
+        slot[tile] = x[tile]
+    for tile in hl.tile(symm.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def peer_sum_kernel(
     symm: torch.Tensor,
     x: torch.Tensor,
@@ -471,6 +493,29 @@ class TestInbandCodegen(TestCase):
             assert digest is not None
             digests.append(digest[1])
         self.assertEqual(*digests)
+
+    def test_rank_digest_covers_peer_counter_relations(self) -> None:
+        """A rank derives its keyed peer counters from its own build: here its
+        slot's offset decides which keys a consumer task waits on, while every
+        rank's producers arrive on the same keys.  Ranks whose relations differ
+        must not agree on the launch state."""
+        group = fake_world(2)
+        waits, digests = [], []
+        for rank in (0, 1):
+            symm, x = torch.zeros(512), torch.zeros(256)
+            with cuda_metadata_trace():
+                code = cpu_bind(
+                    rank_slot_gather_kernel, (symm, x, group, rank)
+                ).to_triton_code()
+            wait = re.search(
+                r"tile_dependency_peer_keys \+ 0 \+ tl\.where\(([^,]*)", code
+            )
+            digest = re.search(r"_persistent_state_rank_digest='([0-9a-f]{16})'", code)
+            assert wait is not None and digest is not None
+            waits.append(wait[1])
+            digests.append(digest[1])
+        self.assertNotEqual(*waits)
+        self.assertNotEqual(*digests)
 
     def test_inband_store_through_another_view(self) -> None:
         """Pushes and polls address words by storage offset, so the store's
