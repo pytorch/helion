@@ -8,6 +8,10 @@ alone; one nested under an ``if`` (or inside a helper) does not, so the loads
 the wait orders could be issued before it.  Such loops run unpipelined.  An
 inner ``for`` loop does not protect its parent: one with a single iteration
 (or an empty static range) folds away before Triton pipelines.
+
+A token wait (``cross_loop_codegen._token_waits``) is the exception: its
+spins sit in an ``if`` assigning a zero token (``SyncRole.zero``), which
+every address the waits order adds.  It pins nothing.
 """
 
 from __future__ import annotations
@@ -64,7 +68,9 @@ def _is_wait(node: ast.AST, waits: frozenset[str]) -> bool:
     """A spin on a wait's value, a wait bound from a call (the callee spins),
     or a runtime wait helper's call.  A wait computed by inline assembly is a
     spin's first load, a sync or fence, or a token spin whose zero result the
-    task's addresses add: the pipeliner cannot issue those loads before it."""
+    task's addresses add: the pipeliner cannot issue those loads before it.
+    A constant (``tl.full``) init, e.g. a token's before its ``if``, never
+    spins."""
     if isinstance(node, ast.While):
         return _named(node.test, waits)
     return _runtime_spin(node) or (
@@ -74,6 +80,7 @@ def _is_wait(node: ast.AST, waits: frozenset[str]) -> bool:
         and node.targets[0].id in waits
         and isinstance(node.value, ast.Call)
         and not _is_tl_call(node.value, "inline_asm_elementwise")
+        and not _is_tl_call(node.value, "full")
     )
 
 
@@ -106,22 +113,34 @@ def _holds_wait(
     body: list[ast.stmt] | tuple[ast.stmt, ...],
     helpers: Helpers,
     waits: frozenset[str],
+    tokens: frozenset[str],
     seen: frozenset[str] = frozenset(),
 ) -> bool:
-    for statement in body:
-        for node in ast.walk(statement):
-            if _is_wait(node, waits):
-                return True
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in helpers
-                and node.func.id not in seen
-                and _holds_wait(
-                    helpers[node.func.id][0], helpers, waits, seen | {node.func.id}
-                )
-            ):
-                return True
+    pending: list[ast.AST] = [*body]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.If) and any(
+            isinstance(s, ast.Assign) and _named(s.targets[0], tokens)
+            for s in node.body
+        ):
+            continue  # a token wait
+        if _is_wait(node, waits):
+            return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in helpers
+            and node.func.id not in seen
+            and _holds_wait(
+                helpers[node.func.id][0],
+                helpers,
+                waits,
+                tokens,
+                seen | {node.func.id},
+            )
+        ):
+            return True
+        pending.extend(ast.iter_child_nodes(node))
     return False
 
 
@@ -148,11 +167,13 @@ def pin_spin_loops(
     helpers: Helpers,
     waits: frozenset[str],
     num_stages: int,
+    tokens: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Pin ``num_stages=1`` on each ``tl.range`` loop of ``body`` Triton would
     pipeline across a wait it holds.  ``helpers``: outlined helper bodies and
     whether each is ``noinline``, by name; ``waits``: the names scheduler
-    waits assign; ``num_stages``: the kernel's, a loop's default."""
+    waits assign; ``num_stages``: the kernel's, a loop's default; ``tokens``:
+    the zero tokens of waits."""
     for statement in body:
         for node in ast.walk(statement):
             if not (isinstance(node, ast.For) and _is_tl_call(node.iter, "range")):
@@ -174,7 +195,7 @@ def pin_spin_loops(
                 for s in _top_level(node.body, helpers)
             ):
                 continue
-            if _holds_wait(node.body, helpers, waits):
+            if _holds_wait(node.body, helpers, waits, tokens):
                 pin_num_stages_one(call)
     return body
 
@@ -186,11 +207,14 @@ def pin_spin_loops_of(
     ``body`` has its variables renamed; the helper bodies registered on
     ``device_function`` (which the pass looks through) do not."""
     renames = {k: v[0] for k, v in device_function._variable_renames.items()}
-    waits = frozenset(
-        name
-        for wait, role in device_function.sync_roles.items()
-        if role.kind == "wait"
-        for name in (wait, renames.get(wait, wait))
+    waits, tokens = (
+        frozenset(
+            name
+            for wait, role in device_function.sync_roles.items()
+            if role.kind == "wait" and (role.zero or not zero)
+            for name in (wait, renames.get(wait, wait))
+        )
+        for zero in (False, True)
     )
     helpers = {
         name: (helper_body, noinline)
@@ -203,4 +227,6 @@ def pin_spin_loops_of(
         for node in ast.walk(statement)
     ):
         return body
-    return pin_spin_loops(body, helpers, waits, int(device_function.config.num_stages))
+    return pin_spin_loops(
+        body, helpers, waits, int(device_function.config.num_stages), tokens
+    )
