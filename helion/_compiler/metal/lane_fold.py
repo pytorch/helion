@@ -114,7 +114,7 @@ MAX_LANE_ARRAY_BYTES = 64
 MAX_WIDE_LANE_ARRAY_BYTES = 32
 
 
-#: The bytes of each MSL scalar type.
+#: The bytes of each MSL scalar type and the compensated reduction's scratch pair.
 MSL_SCALAR_BYTES = {
     "bool": 1,
     "char": 1,
@@ -126,6 +126,7 @@ MSL_SCALAR_BYTES = {
     "int": 4,
     "uint": 4,
     "float": 4,
+    "float2": 8,
     "long": 8,
     "ulong": 8,
 }

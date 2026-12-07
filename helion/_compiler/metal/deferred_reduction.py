@@ -50,23 +50,36 @@ after the loop.  A sum may reach its add through a copy or a float cast of
 its result (a ``.sum()``'s ``sum_1 = static_cast(float, lane_sum)``), which
 the rewrite drops.
 
-The sum is the same up to float reassociation, the order a split K changes
-anyway.  A loop whose bounds don't show that it runs adds its sums only
-when it ran (``if (begin < end)``), so a loop of no iterations leaves the
-accumulator as it was, a ``-0.0`` too; the condition is the threadgroup's
-own, as the loop's trip count is.  The rewrite needs each sum a float one, unconditional in the loop
-body (every thread reaches it each iteration, as its barriers already
-require), its other arguments unassigned in the loop, and its result read
-only by its add; and the chain's names read and assigned only by its links,
-and, but for the carried name, nowhere outside the loop: a name off the
-chain, or one read after the loop, would see each tile's sum where the
-rewrite adds them all to the carried name at the end.
+With the plain carry shown, the sum is the same up to float reassociation,
+the order a split K changes anyway.  A strict sum whose result is cast back
+to float (a ``.sum()``'s form), or that folds raw FP32 loads for the
+kernel's final store, also keeps the rounding error of each addition: its
+carry is a Neumaier (high, low) pair, which ``group_sum_compensated``
+merges as a pair across the threads after the loop, and the fold of raw
+loads compensates inside each tile as well.  The independently proved
+nonnegative exp-sum of a strict row scan takes a Kahan carry and one
+ordinary collective instead.  A sum whose result is not cast back, such as
+the GEMV's above, and fast-math sums keep the plain carry shown.  A loop
+whose bounds don't show that it runs adds its sums only when it ran
+(``if (begin < end)``), so a loop of no iterations leaves the accumulator
+as it was, a ``-0.0`` too; the condition is the threadgroup's own, as the
+loop's trip count is.  The rewrite needs each sum a float one,
+unconditional in the loop body (every thread reaches it each iteration, as
+its barriers already require), its other arguments unassigned in the loop,
+and its result read only by its add; and the chain's names read and
+assigned only by its links, and, but for the carried name, nowhere outside
+the loop: a name off the chain, or one read after the loop, would see each
+tile's sum where the rewrite adds them all to the carried name at the end.
 
 A single strict FP32 maximum can use the same proof with ``-inf`` and
 ``c10.metal.max`` in place of ``0`` and addition. Changing the order of
 maxima may change the sign of tied zero, so the rewrite also requires all
 post-loop uses of the max to flow into precise exp (possibly through one
-subtraction). Fast-math max uses different NaN semantics and is not moved.
+subtraction), or, for a max used otherwise, a launch proof
+(``can_replay_visible_max``) that lets the original loop run again after
+the moved one whenever the max is a zero or a NaN, which restores the
+original result. Fast-math max uses different NaN semantics and is not
+moved.
 """
 
 from __future__ import annotations
@@ -76,10 +89,19 @@ import collections
 import copy
 import dataclasses
 import enum
+from typing import Callable
 from typing import Iterable
 from typing import Iterator
 from typing import TypeGuard
 from typing import cast
+
+from .lane_fold import is_lane_loop
+from .lane_fold import lane_extent
+from .lane_fold import load_mask_other
+from .lane_fold import pointer_base
+from .lane_fold import tl_load
+from .lane_fold import tl_store
+from .msl_reduction import COMPENSATED_SUM
 
 
 class _Kind(enum.Enum):
@@ -96,21 +118,50 @@ class _Kind(enum.Enum):
 
 
 def defer_group_reductions(
-    stmts: list[ast.stmt], params: Iterable[str], *, fast_math: bool
+    stmts: list[ast.stmt],
+    params: Iterable[str],
+    *,
+    fast_math: bool,
+    can_replay_visible_max: Callable[[ast.For, ast.Call, str, list[ast.stmt]], bool]
+    | None = None,
+    compensate_positive_sum: Callable[[ast.For, ast.Call], bool] | None = None,
+    compensated_loops: set[ast.For] | None = None,
+    float_buffers: frozenset[str] = frozenset(),
+    compensate_sums: bool = True,
 ) -> list[ast.stmt]:
     """Move proven reductions after their loops, processing inner loops first.
 
     ``params`` are the kernel's parameter names, which a new carry must not
-    take.  Max uses the NaN-propagating helper and additionally proves that
-    the consumer cannot observe a change in a tied zero's sign; under
-    ``fast_math`` the max helper has a different NaN contract, so no max
-    moves.
+    take.
+
+    Strict cast-result sums and terminal FP32 lane folds can carry a pair.
+    The independently proved nonnegative exp scan keeps its lighter Kahan
+    carry and one ordinary collective, even on a pair-scratch retry.
+    Other sums (a GEMV's dot, whose result is not cast back to float) and
+    fast-math sums keep plain addition.
+
+    A visible max must either discard zero signs or have a launch proof that
+    lets the original loop replay uniformly on the zero and NaN classes.
+    Fast-math max has a different NaN contract and is left alone.
     """
     root = ast.Module(body=list(stmts), type_ignores=[])
     taken = {*params, *(n.id for n in ast.walk(root) if isinstance(n, ast.Name))}
     for block, loop in list(_loops(root.body)):
         at = next(i for i, s in enumerate(block) if s is loop)
-        before, after = _defer(loop, root, taken, block[:at], fast_math=fast_math)
+        before, after = _defer(
+            loop,
+            root,
+            taken,
+            block[:at],
+            fast_math=fast_math,
+            can_replay_visible_max=can_replay_visible_max
+            if block is root.body
+            else None,
+            compensate_positive_sum=compensate_positive_sum,
+            compensated_loops=compensated_loops,
+            float_buffers=float_buffers,
+            compensate_sums=compensate_sums,
+        )
         block[at : at + 1] = [*before, loop, *after]
     return root.body
 
@@ -260,6 +311,196 @@ class _Reduction:
     add: int
     target: str
     other: str
+    compensate: bool
+
+
+def _compensated_step(
+    part: str,
+    value: ast.expr,
+    taken: set[str],
+    *,
+    term_error: ast.Name | None = None,
+) -> tuple[ast.stmt, list[ast.stmt], ast.expr]:
+    """Reduce the private sum's rounding error, including across cancellation."""
+
+    def local(suffix: str) -> str:
+        name = f"{part}_{suffix}"
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    err, term, candidate, residual = (
+        local(suffix) for suffix in ("err", "term", "next", "residual")
+    )
+    error_add = f"{err} + {residual}"
+    if term_error is not None:
+        error_add = f"{err} + ({residual} + {term_error.id})"
+    steps = [
+        _assign(term, value),
+        _parse(f"{candidate} = {part} + {term}"),
+        # FastTwoSum with the larger operand first (Neumaier summation).
+        # When the ordinary add is nonfinite, discard its residual rather
+        # than turn an infinity into a NaN through subtraction.
+        _parse(
+            f"{residual} = ({part} - {candidate}) + {term} "
+            f"if metal.abs({part}) >= metal.abs({term}) "
+            f"else ({term} - {candidate}) + {part}"
+        ),
+        _parse(f"{err} = {error_add} if metal.isfinite({candidate}) else 0.0"),
+        _parse(f"{part} = {candidate}"),
+    ]
+    # The correction lives across iterations; the other temporaries do not.
+    return _parse(f"{err} = float(0)"), steps, ast.Name(err, ast.Load())
+
+
+def _direct_fp32_final_fold(
+    entry: _Reduction,
+    acc: str,
+    chain: list[tuple[int, str]],
+    loop: ast.For,
+    root: ast.Module,
+    preceding: list[ast.stmt],
+    float_buffers: frozenset[str],
+) -> tuple[ast.For, ast.Name] | None:
+    """A terminal zero-based sum of raw masked or unmasked FP32 loads."""
+    if (
+        not float_buffers
+        or entry.at < 2
+        or loop.orelse
+        or len(root.body) < 2
+        or root.body[-2] is not loop
+    ):
+        return None
+    final = root.body[-1]
+    if not isinstance(final, ast.Expr) or (store := tl_store(final.value)) is None:
+        return None
+    if (
+        len(store.args) != 3
+        or store.keywords
+        or pointer_base(store.args[0]) not in float_buffers
+    ):
+        return None
+    if not isinstance(store.args[1], ast.Name) or store.args[1].id != acc:
+        return None
+    if sum(name == acc for name in _reads(final)) != 1:
+        return None
+    seeds = [stmt for stmt in preceding if _target(stmt) == acc]
+    if len(seeds) != 1 or not _zero_init(seeds[0], acc):
+        return None
+    # Nothing except the carry's sole definition may change it before entry.
+    if any(acc in _assigned([stmt]) for stmt in preceding if stmt is not seeds[0]):
+        return None
+    body = loop.body
+    defined, fold = body[entry.at - 2 : entry.at]
+    partial = _uncast(entry.call.args[2])
+    if not isinstance(partial, ast.Name) or not _zero_init(defined, partial.id):
+        return None
+    if (
+        not is_lane_loop(fold)
+        or not isinstance(fold.target, ast.Name)
+        or fold.orelse
+        or not fold.body
+        or not lane_extent(fold)
+    ):
+        return None
+    last = fold.body[-1]
+    if not isinstance(last, ast.Assign) or _target(last) != partial.id:
+        return None
+    update = _uncast(last.value)
+    if not isinstance(update, ast.BinOp) or not isinstance(update.op, ast.Add):
+        return None
+    left, right = map(_uncast, (update.left, update.right))
+    if (
+        not isinstance(left, ast.Name)
+        or left.id != partial.id
+        or not isinstance(right, ast.Name)
+    ):
+        return None
+    # The load is directly before the add, with only its original mask and
+    # index arithmetic preceding it. There is no rounded tile result to keep.
+    if len(fold.body) < 2:
+        return None
+    load_stmt = fold.body[-2]
+    if not isinstance(load_stmt, ast.Assign) or _target(load_stmt) != right.id:
+        return None
+    load = tl_load(load_stmt.value)
+    if load is None or not load.args or any(kw.arg != "other" for kw in load.keywords):
+        return None
+    source = pointer_base(load.args[0])
+    if source not in float_buffers or source == pointer_base(store.args[0]):
+        return None
+    if (mask := load_mask_other(load)) is not None and not (
+        isinstance(mask[1], ast.Constant)
+        and type(mask[1].value) in (int, float)
+        and mask[1].value == 0
+    ):
+        return None
+    locals_ = [_target(stmt) for stmt in fold.body[:-1]]
+    if (
+        None in locals_
+        or len(set(locals_)) != len(locals_)
+        or partial.id in locals_
+        or fold.target.id in locals_
+    ):
+        return None
+    # Straight-line, pure integer/mask assignments and a single load whose
+    # address has no other calls. No hidden carry or off-loop observations.
+    seen = {fold.target.id}
+    for stmt, name in zip(fold.body[:-1], locals_, strict=True):
+        assert name is not None
+        if set(_reads(stmt)) & ((set(locals_) - seen) | {partial.id, acc}):
+            return None
+        if any(
+            isinstance(node, ast.Call) and node is not load for node in ast.walk(stmt)
+        ):
+            return None
+        seen.add(name)
+    if set(range(len(body))) != {j for j, _ in chain} | {
+        entry.at - 2,
+        entry.at - 1,
+        entry.at,
+        *entry.passes,
+    }:
+        return None
+    observed = collections.Counter(_reads(root))
+    inner = collections.Counter(_reads(fold))
+    if any(observed[name] != inner[name] for name in seen) or observed[partial.id] != 2:
+        return None
+    return fold, right
+
+
+def _zero_init(stmt: ast.stmt, name: str) -> bool:
+    if not isinstance(stmt, ast.Assign) or _target(stmt) != name:
+        return False
+    return ast.unparse(stmt.value) in ("float(0)", "float(0.0)")
+
+
+def _positive_exp_kahan_step(
+    part: str, value: ast.expr, taken: set[str]
+) -> tuple[ast.stmt, list[ast.stmt]]:
+    """Compensate a bounded exp(x - true_max) sum, not a mixed-sign sum.
+
+    The nominated complete scan has fewer than 2**31 terms, each in [0, 1]
+    or NaN. No finite carry can overflow; a NaN poisons the ordinary sum
+    and this recurrence alike. Keep the correction local and reduce only
+    the high part across threads.
+    """
+
+    def local(suffix: str) -> str:
+        name = f"{part}_{suffix}"
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    err, corrected, candidate = (local(s) for s in ("err", "corrected", "next"))
+    return _parse(f"{err} = float(0)"), [
+        _assign(corrected, _parse_expr(f"v - {err}", v=value)),
+        _parse(f"{candidate} = {part} + {corrected}"),
+        _parse(f"{err} = ({candidate} - {part}) - {corrected}"),
+        _parse(f"{part} = {candidate}"),
+    ]
 
 
 def _defer(
@@ -269,6 +510,12 @@ def _defer(
     preceding: list[ast.stmt],
     *,
     fast_math: bool,
+    float_buffers: frozenset[str],
+    compensate_sums: bool,
+    can_replay_visible_max: Callable[[ast.For, ast.Call, str, list[ast.stmt]], bool]
+    | None = None,
+    compensate_positive_sum: Callable[[ast.For, ast.Call], bool] | None = None,
+    compensated_loops: set[ast.For] | None = None,
 ) -> tuple[list[ast.stmt], list[ast.stmt]]:
     """Rewrite ``loop`` in place; return the statements to put before and
     after it.  ``root`` holds the kernel, whose reads outside the loop a
@@ -321,7 +568,21 @@ def _defer(
             update = combine(body[use], operand)
             if update is not None:
                 reductions.append(
-                    _Reduction(i, result, call, kind, passes, use, *update)
+                    _Reduction(
+                        i,
+                        result,
+                        call,
+                        kind,
+                        passes,
+                        use,
+                        *update,
+                        compensate=(
+                            kind is _Kind.SUM
+                            and compensate_sums
+                            and not fast_math
+                            and _is_float_cast(cast("ast.Assign", body[i]).value)
+                        ),
+                    )
                 )
                 break
             passed = _passed(body[use], operand)
@@ -344,6 +605,7 @@ def _defer(
     before: list[ast.stmt] = []
     after: list[ast.stmt] = []
     dropped: set[int] = set()
+    expanded: dict[int, list[ast.stmt]] = {}
     for acc in sorted(_exposed(body) & assigned):
         chain = _chain(acc, links)
         if chain is None:
@@ -361,12 +623,36 @@ def _defer(
         ):
             continue
         (kind,) = kinds
-        if kind is _Kind.MAX and (
-            len(mine) != 1
-            or not _has_max_identity(acc, preceding, root, loop)
-            or not _zero_sign_unobserved(root, loop, acc)
-        ):
-            continue
+        replay: ast.If | None = None
+        if kind is _Kind.MAX:
+            if len(mine) != 1 or not _has_max_identity(acc, preceding, root, loop):
+                continue
+            if not _zero_sign_unobserved(root, loop, acc):
+                if can_replay_visible_max is None or not can_replay_visible_max(
+                    loop, mine[0].call, acc, root.body
+                ):
+                    continue
+                # Capture the original collective order before changing its
+                # loop. This restores the visible zero sign and NaN result.
+                val = ast.Name(acc, ast.Load())
+                replay = ast.If(
+                    test=_parse_expr("v == 0.0 or metal.isnan(v)", v=val),
+                    body=[
+                        _assign(acc, _parse_expr(kind.identity)),
+                        copy.deepcopy(loop),
+                    ],
+                    orelse=[],
+                )
+        direct_fold = (
+            _direct_fp32_final_fold(
+                mine[0], acc, chain, loop, root, preceding, float_buffers
+            )
+            if compensate_sums
+            and not fast_math
+            and kind is _Kind.SUM
+            and len(mine) == 1
+            else None
+        )
         for entry in mine:
             part = f"{entry.result}_carry"
             while part in taken:
@@ -378,18 +664,63 @@ def _defer(
             hoisted.args[2] = _parse_expr("static_cast(float, p)", p=carry)
             before.append(_parse(f"{part} = {kind.identity}"))
             partial = _parse_expr("static_cast(float, v)", v=value)
-            body[entry.at] = _assign(part, _combine(kind, carry, partial))
+            after.append(_assign(entry.result, hoisted))
+            if (
+                kind is _Kind.SUM
+                and not fast_math
+                and compensate_positive_sum is not None
+                and _is_float_cast(cast("ast.Assign", body[entry.at]).value)
+                and compensate_positive_sum(loop, entry.call)
+            ):
+                correction, expanded[entry.at] = _positive_exp_kahan_step(
+                    part, partial, taken
+                )
+                before.append(correction)
+                if compensated_loops is not None:
+                    # Counted row transposition requires the positive path's
+                    # actual emission. A generic pair does not nominate it.
+                    compensated_loops.add(loop)
+            elif entry.compensate or direct_fold is not None:
+                tile_error = None
+                if direct_fold is not None:
+                    # Retain the old high-part order: reduce each lane's
+                    # tile before adding it to the running high. Flattening
+                    # these additions can introduce finite overflow when
+                    # opposite-sign terms cancel inside a later tile.
+                    fold, term = direct_fold
+                    tile = _uncast(entry.call.args[2])
+                    assert isinstance(tile, ast.Name)
+                    init, local_steps, tile_error = _compensated_step(
+                        tile.id, term, taken
+                    )
+                    assert isinstance(tile_error, ast.Name)
+                    expanded[entry.at - 2] = [body[entry.at - 2], init]
+                    fold.body = [*fold.body[:-1], *local_steps]
+                correction, steps, residual = _compensated_step(
+                    part, partial, taken, term_error=tile_error
+                )
+                expanded[entry.at] = steps
+                before.append(correction)
+                # Preserve each high addition's rounding residual during
+                # both SIMD and shared-memory merges, not only in the lane.
+                assert isinstance(hoisted.func, ast.Attribute)
+                hoisted.func.attr = COMPENSATED_SUM
+                hoisted.args[2] = _parse_expr("float2(p, e)", p=carry, e=residual)
+            else:
+                body[entry.at] = _assign(part, _combine(kind, carry, partial))
             body[entry.add] = _assign(entry.target, ast.Name(entry.other, ast.Load()))
             dropped.update(entry.passes)
             previous = _parse_expr(f"static_cast(float, {acc})")
             combined = _combine(kind, previous, ast.Name(entry.result, ast.Load()))
-            after.extend(
-                [
-                    _assign(entry.result, hoisted),
-                    _assign(acc, _parse_expr("static_cast(float, v)", v=combined)),
-                ]
-            )
-    loop.body = [s for j, s in enumerate(body) if j not in dropped]
+            after.append(_assign(acc, _parse_expr("static_cast(float, v)", v=combined)))
+        if replay is not None:
+            after.append(replay)
+    loop.body = [
+        replacement
+        for j, stmt in enumerate(body)
+        if j not in dropped
+        for replacement in expanded.get(j, [stmt])
+    ]
     if after and (ran := _ran(loop)) is not None:
         after = [ast.If(test=ran, body=after, orelse=[])]
     return before, after

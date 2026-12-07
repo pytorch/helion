@@ -4506,6 +4506,7 @@ class TestHeuristicRegistry(TestCase):
                 "pallas_matmul_f32_no_tiling_seed",
             ),
             "metal": (
+                "metal_strict_row_scan",
                 "metal_row_reduction",
                 "metal_streaming_reduction",
                 "metal_staged_matmul",
@@ -4514,6 +4515,7 @@ class TestHeuristicRegistry(TestCase):
                 "metal_mpp_matmul",
                 "metal_split_reduction",
                 "metal_slice_epilogue",
+                "metal_threaded_partial_reduction",
             ),
         }
         for backend, names in expected.items():

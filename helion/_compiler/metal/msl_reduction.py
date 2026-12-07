@@ -48,6 +48,8 @@ SUPPORTED_ARGREDUCTIONS = frozenset({"argmin", "argmax"})
 #: forward to ``c10::metal`` -- so ``metal_jit`` can decide whether a kernel
 #: needs the reduction preamble by looking for this single name.
 REDUCTION_NAMESPACE = "helion_red"
+COMPENSATED_SUM = "group_sum_compensated"
+SINGLE_SCOPE_COMPENSATED_SUM = "group_sum_compensated_single_scope"
 
 #: How ``helion_red::group_*`` lays out a group reduction, chosen per
 #: reduction site by ``reduction.group_path`` once ``metal_jit`` knows the
@@ -436,3 +438,127 @@ HELION_GROUP_ARGREDUCE(argmin, min)
         for index, name in enumerate(GROUP_PATHS)
     ),
 )
+
+# Keep the original scalar preamble byte-for-byte for kernels without a pair
+# reduction. Reuse its geometry and barriers when the pair is needed.
+_PAIR_MERGE = """\
+inline float pair_rounding_error(float a, float b, float sum) {
+  #pragma clang fp reassociate(off)
+  // FastTwoSum, with the larger-magnitude term first.
+  return ::metal::abs(a) >= ::metal::abs(b) ? (a - sum) + b : (b - sum) + a;
+}
+
+inline float2 merge_sum_pair(float2 a, float2 b) {
+  #pragma clang fp reassociate(off)
+  float sum = a.x + b.x;
+  // Match the ordinary high add for infinities, NaNs and overflow. Do not
+  // recover a residual by subtracting an infinity from itself.
+  if (!::metal::isfinite(sum)) {
+    return float2(sum, 0.0f);
+  }
+  // Symmetric in a/b: butterfly partners must produce the same pair.
+  float low = (a.y + b.y) + pair_rounding_error(a.x, b.x, sum);
+  float hi = sum + low;
+  return float2(hi, ::metal::isfinite(hi) ? pair_rounding_error(sum, low, hi) : 0.0f);
+}
+
+inline float2 sxor(float2 v, ushort offset) {
+  return float2(sxor(v.x, offset), sxor(v.y, offset));
+}
+"""
+
+COMPENSATED_REDUCTION_PREAMBLE = (
+    REDUCTION_PREAMBLE.replace(
+        "#undef HELION_SEG_REDUCE",
+        _PAIR_MERGE
+        + "HELION_SEG_REDUCE(sum_pair, merge_sum_pair(v, o))\n"
+        + "#undef HELION_SEG_REDUCE\n\n"
+        + "inline float2 simd_sum_pair(float2 v) {\n"
+        + "  return seg_sum_pair(v, ::c10::metal::simdgroup_size);\n"
+        + "}",
+    )
+    .replace(
+        "#undef HELION_TG_REDUCE",
+        "HELION_TG_REDUCE(sum_pair, 0, merge_sum_pair(acc, o))\n"
+        "#undef HELION_TG_REDUCE",
+    )
+    .replace(
+        "#undef HELION_LANE_REDUCE",
+        "HELION_LANE_REDUCE(sum_pair)\n#undef HELION_LANE_REDUCE",
+    )
+    .replace(
+        "#undef HELION_STRIDED_REDUCE",
+        "HELION_STRIDED_REDUCE(sum_pair, merge_sum_pair(v, o))\n"
+        "#undef HELION_STRIDED_REDUCE",
+    )
+    .replace(
+        "#undef HELION_GROUP_REDUCE",
+        "HELION_GROUP_REDUCE(sum_pair, 0, merge_sum_pair(v, o))\n"
+        "#undef HELION_GROUP_REDUCE\n\n@COMPENSATED_HELPERS@",
+    )
+)
+
+
+def _compensated_helper(name: str, cold: str) -> str:
+    return (
+        f"inline float {name}(uint path, threadgroup float2* scratch,\n"
+        "    threadgroup float* scalar, threadgroup uint* votes, float2 v,\n"
+        "    uint3 tid, uint axis, uint span, uint tx, uint ty, uint tz) {\n"
+        "  #pragma clang fp reassociate(off)\n"
+        "  constexpr uint w = ::c10::metal::simdgroup_size;\n"
+        "  uint extent = axis == 0 ? tx : (axis == 1 ? ty : tz);\n"
+        "  uint below = axis == 0 ? 1 : (axis == 1 ? tx : tx * ty);\n"
+        "  // At most extent active pairs. Their combined magnitude is at\n"
+        "  // most FLT_MAX / 4, leaving headroom for rounded intermediates.\n"
+        "  float limit = ::metal::numeric_limits<float>::max() / (8.0f * float(extent));\n"
+        "  bool lane_risk = tid[axis] < span &&\n"
+        "      !(::metal::abs(v.x) <= limit && ::metal::abs(v.y) <= limit);\n"
+        "  bool risk = ::metal::simd_any(lane_risk);\n"
+        "  if (path == path_shared_tree || extent * below > w) {\n"
+        "    // These collectives contain workgroup barriers. Reuse the\n"
+        "    // vote slots only after all readers from the last call finish.\n"
+        "    uint lane = tid.x + tx * (tid.y + ty * tid.z);\n"
+        "    ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);\n"
+        "    if (lane % w == 0) { votes[lane / w] = uint(risk); }\n"
+        "    ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);\n"
+        "    uint any_risk = 0;\n"
+        "    for (uint i = 0; i < tx * ty * tz / w; ++i) { any_risk |= votes[i]; }\n"
+        "    risk = any_risk != 0;\n"
+        "  }\n"
+        + cold
+        + "  float2 sum = group_sum_pair(path, scratch, v, tid, axis, span, tx, ty, tz);\n"
+        "  return sum.x + sum.y;\n"
+        "}"
+    )
+
+
+_SHARED_SCOPE_FALLBACK = """\
+  if (risk) {
+    // The broad vote synchronizes entry; it must not select the
+    // numerical result for other logical reductions sharing lanes.
+    bool group_risk = group_max(path, scalar, lane_risk ? 1.0f : 0.0f,
+                               tid, axis, span, tx, ty, tz) > 0.0f;
+    float legacy = group_sum(path, scalar, v.x, tid, axis, span, tx, ty, tz);
+    // All participants reach the pair collective, even on a risky
+    // logical group. Mask only operands, never barrier participation.
+    float2 pair = group_sum_pair(path, scratch, group_risk ? float2(0) : v,
+                                 tid, axis, span, tx, ty, tz);
+    return group_risk ? legacy : pair.x + pair.y;
+  }
+"""
+
+
+def compensated_reduction_preamble(names: set[str]) -> str:
+    helpers = []
+    if COMPENSATED_SUM in names:
+        helpers.append(_compensated_helper(COMPENSATED_SUM, _SHARED_SCOPE_FALLBACK))
+    if SINGLE_SCOPE_COMPENSATED_SUM in names:
+        helpers.append(
+            _compensated_helper(
+                SINGLE_SCOPE_COMPENSATED_SUM,
+                "  if (risk) { return group_sum(path, scalar, v.x, tid, axis, span, tx, ty, tz); }\n",
+            )
+        )
+    return COMPENSATED_REDUCTION_PREAMBLE.replace(
+        "@COMPENSATED_HELPERS@", "\n\n".join(helpers)
+    )

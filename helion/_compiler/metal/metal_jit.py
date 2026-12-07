@@ -56,6 +56,9 @@ from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
 from .buffer_overlap import lane_arg_relations
 from .c10_helpers import c10_source
+from .deferred_reduction import _assigned
+from .deferred_reduction import _exposed
+from .deferred_reduction import _reads
 from .deferred_reduction import defer_group_reductions
 from .export import MetalArgument
 from .export import MetalLaunch
@@ -124,11 +127,14 @@ from .msl_phases import coherent_buffers
 from .msl_phases import coherent_param_prologue
 from .msl_phases import uses_phases
 from .msl_phases import vector_coherent_loads
+from .msl_reduction import COMPENSATED_SUM
 from .msl_reduction import GROUP_PATHS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .msl_reduction import REDUCTION_PREAMBLE
+from .msl_reduction import SINGLE_SCOPE_COMPENSATED_SUM
 from .msl_reduction import SUPPORTED_REDUCTIONS
 from .msl_reduction import UNIFORM_PREAMBLE
+from .msl_reduction import compensated_reduction_preamble
 from .online_softmax import ONLINE_SOFTMAX_GLOBAL
 from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
@@ -141,6 +147,9 @@ from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
 from .slice_epilogue import distribute_slice_epilogue
+from .strict_row_scan import CountedPair
+from .strict_row_scan import canonical_tail_max_load
+from .strict_row_scan import match_counted_pair
 from .ticketed_phases import serialize_tiles
 from .tile_completion import TILE_COMPLETION_GLOBAL
 from .tile_sharing import share_tiles
@@ -261,12 +270,17 @@ class _MetalKernel:
         """
         gx, gy, gz = _grid_dims(grid)
         key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
-        if self._keys_lane_relations:
+        if self._keys_lane_relations or self._may_replay_visible_max:
             key = (*key, lane_arg_relations(args))
         if self._has_atomic_add:
             # The atomic alias check runs when a plan is made: a plan cached
             # for disjoint arguments must not serve overlapping ones.
             key = (*key, _atomic_overlaps(args))
+        if self._may_replay_visible_max:
+            # Binding a constant address-space pointer at a nonzero buffer
+            # offset imposes extra API alignment constraints. Only specialize
+            # base pointers; a warmed shader must not survive a view rebind.
+            key = (*key, tuple(_constant_base(arg) for arg in args))
         if self._completes_tiles():
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         plan = self._plans.get(key)
@@ -303,6 +317,22 @@ class _MetalKernel:
             and isinstance(node.target, ast.Name)
             and node.target.id.startswith("slice_lane_")
             for node in ast.walk(self._fn_def())
+        )
+
+    @functools.cached_property
+    def _may_replay_visible_max(self) -> bool:
+        # Replays specialize on the same conservative overlap relation as
+        # lane checks, including unclassified distinct MTLBuffer handles.
+        return (
+            self._overlaps_matter()
+            and self._fn.__globals__.get(FAST_MATH_GLOBAL) is not True
+            and any(
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func) == f"{REDUCTION_NAMESPACE}.group_max"
+                for stmt in self._fn_def().body
+                if isinstance(stmt, ast.For)
+                for node in ast.walk(stmt)
+            )
         )
 
     def _overlaps_matter(self) -> bool:
@@ -363,31 +393,56 @@ class _MetalKernel:
         order, which is the order ``_generate_msl_kernel`` numbers their slots in.
         """
         _check_runtime_scalars(args, by_value)
-        lib = self._compile(args, by_value, block_dims)
+        lib, source = self._compile(args, by_value, block_dims)
+        try:
+            fn = getattr(lib, self._name)
+        except RuntimeError:
+            # Building the pipeline runs Apple's shader compiler, which can
+            # fail on a compensated sum's pair combine (an XPC failure on an
+            # M4 Pro): launch the render without the pair, as when the pair
+            # cannot be planned.  Nothing else is retried: a render without
+            # the pair would be the same shader, and a library that does not
+            # build (``_compile``) is an error in the MSL itself.
+            if f"{REDUCTION_NAMESPACE}::{COMPENSATED_SUM}" not in source:
+                raise
+            lib, _ = self._compile(args, by_value, block_dims, compensate_sums=False)
+            fn = getattr(lib, self._name)
         dispatched = tuple(
             i
             for i, arg in enumerate(args)
             if i in by_value or isinstance(arg, torch.Tensor)
         )
-        return getattr(lib, self._name), dispatched
+        return fn, dispatched
 
     def _compile(
         self,
         args: tuple[object, ...],
         by_value: tuple[int, ...],
         block_dims: tuple[int, int, int],
-    ) -> object:
-        """Translate the function body to MSL for ``args`` and compile it."""
-        self.msl_source = self._msl(args, by_value, block_dims).render()
-        return torch.mps.compile_shader(self.msl_source)  # type: ignore[attr-defined]
+        *,
+        compensate_sums: bool = True,
+    ) -> tuple[object, str]:
+        """Translate the function body to MSL for ``args`` and compile it.
+
+        Returns the library and its source, which this launch reads rather
+        than ``msl_source``: another launch's plan may replace that."""
+        source = self._msl(
+            args, by_value, block_dims, compensate_sums=compensate_sums
+        ).render()
+        self.msl_source = source
+        return torch.mps.compile_shader(source), source  # type: ignore[attr-defined]
 
     def _msl(
         self,
         args: tuple[object, ...],
         by_value: tuple[int, ...],
         block_dims: tuple[int, int, int],
+        *,
+        compensate_sums: bool = True,
     ) -> MSLKernel:
-        """Translate the function body to MSL for ``args``."""
+        """Translate the function body to MSL for ``args``; without
+        ``compensate_sums``, without the (high, low) pair carries and their
+        collectives (a proved row scan's exp-sum keeps its Kahan carry)."""
         param_names = self._param_names
         apart: dict[str, frozenset[str]] = {}
         if self._keys_lane_relations:
@@ -434,18 +489,31 @@ class _MetalKernel:
                 )
                 for name in tensors
             }
-        return _generate_msl_kernel(
-            kernel_name=self._name,
-            body_stmts=self._fn_def().body,
-            param_names=param_names,
-            args=args,
-            fn_globals=self._fn.__globals__,
-            required_threads_per_threadgroup=block_dims,
-            by_value={
-                param_names[i]: _RUNTIME_SCALAR_TYPES[type(args[i])] for i in by_value
-            },
-            apart=apart,
-        )
+
+        def render(*, compensate_sums: bool) -> MSLKernel:
+            return _generate_msl_kernel(
+                kernel_name=self._name,
+                body_stmts=self._fn_def().body,
+                param_names=param_names,
+                args=args,
+                fn_globals=self._fn.__globals__,
+                required_threads_per_threadgroup=block_dims,
+                by_value={
+                    param_names[i]: _RUNTIME_SCALAR_TYPES[type(args[i])]
+                    for i in by_value
+                },
+                apart=apart,
+                compensate_sums=compensate_sums,
+            )
+
+        if not compensate_sums:
+            return render(compensate_sums=False)
+        try:
+            return render(compensate_sums=True)
+        except _PairOptimizationUnavailable:
+            # Retry the same launch from a fresh AST, preserving its scalar
+            # schedule (including any old strided-to-masked budget choice).
+            return render(compensate_sums=False)
 
     def _fn_def(self) -> ast.FunctionDef:
         """The function's AST, parsed again on each call: the translation
@@ -684,6 +752,10 @@ class _DropTritonHints(ast.NodeTransformer):
         return node
 
 
+class _PairOptimizationUnavailable(exc.BackendUnsupported):
+    """An optional compensated render cannot preserve collective participation or fit scratch."""
+
+
 def _generate_msl_kernel(
     kernel_name: str,
     body_stmts: list[ast.stmt],
@@ -693,6 +765,8 @@ def _generate_msl_kernel(
     required_threads_per_threadgroup: tuple[int, int, int] | None = None,
     by_value: Mapping[str, str] = _NO_SCALARS,
     apart: Mapping[str, frozenset[str]] = _NOTHING_APART,
+    *,
+    compensate_sums: bool = True,
 ) -> MSLKernel:
     """Generate a kernel's MSL from Python AST body and actual args.
 
@@ -774,7 +848,110 @@ def _generate_msl_kernel(
     )
     # Row folds and the max/min helper depend on the kernel's fast_math setting.
     fast_math = fn_globals.get(FAST_MATH_GLOBAL) is True
-    body_stmts = defer_group_reductions(body_stmts, param_names, fast_math=fast_math)
+
+    complete_replay_scan = False
+    counted_pair: CountedPair | None = None
+    readonly_sibling = False
+    compensated_loops: set[ast.For] = set()
+
+    # Only a max whose zero sign a consumer may observe asks for this proof,
+    # and with it for the counted scans, the Kahan denominator and the
+    # constant binding. A max seen only through its exponents moves without
+    # a replay, and its scans keep their loops and the generic pair.
+    def can_replay(
+        loop: ast.For, call: ast.Call, carry: str, stmts: list[ast.stmt]
+    ) -> bool:
+        nonlocal complete_replay_scan, counted_pair, readonly_sibling
+        proved = _can_replay_visible_max(
+            loop,
+            call,
+            carry,
+            stmts,
+            param_names,
+            args,
+            fn_globals,
+            required_threads_per_threadgroup,
+            baked,
+        )
+        if proved and required_threads_per_threadgroup is not None:
+            launch = required_threads_per_threadgroup
+            width = launch[0]
+            complete = _complete_group_scan(loop, width, fn_globals, baked)
+            ragged = not complete and _complete_group_scan(
+                loop, width, fn_globals, baked, ragged=True
+            )
+            if complete or ragged:
+                complete_replay_scan |= complete
+                if counted_pair is None:
+                    counted_pair = match_counted_pair(
+                        stmts,
+                        loop,
+                        carry,
+                        width,
+                        lambda sibling: _complete_group_scan(
+                            sibling, width, fn_globals, baked, ragged=ragged
+                        ),
+                        lambda collective: _registered_whole_group(
+                            collective, launch, fn_globals
+                        ),
+                        ragged=ragged,
+                        float_buffers=frozenset(
+                            name
+                            for name, dtype in tensor_dtypes.items()
+                            if dtype == torch.float32
+                        ),
+                    )
+                    if counted_pair is not None:
+                        masked_loads = frozenset(
+                            load
+                            for load in (
+                                counted_pair.maximum.masked_load,
+                                counted_pair.denominator.masked_load,
+                            )
+                            if load is not None
+                        )
+                        readonly_sibling = counted_pair.source in _constant_scan_inputs(
+                            stmts,
+                            param_names,
+                            args,
+                            fn_globals,
+                            masked_loads=masked_loads,
+                        )
+                        if readonly_sibling and counted_pair.observed_max is not None:
+                            # The observed output must be write-only even through
+                            # other parameter names. Use the same conservative
+                            # relation already present in the replay shader key.
+                            dst = param_names.index(counted_pair.observed_max.buffer)
+                            readonly_sibling = not any(
+                                dst in (i, j) for i, j, _ in lane_arg_relations(args)
+                            )
+        return proved
+
+    def nominate_denominator(loop: ast.For, collective: ast.Call) -> bool:
+        return (
+            readonly_sibling
+            and counted_pair is not None
+            and loop is counted_pair.denominator_loop
+            and collective is counted_pair.denominator_collective
+        )
+
+    body_stmts = defer_group_reductions(
+        body_stmts,
+        param_names,
+        fast_math=fast_math,
+        can_replay_visible_max=can_replay,
+        compensate_positive_sum=nominate_denominator,
+        compensated_loops=compensated_loops,
+        float_buffers=frozenset(
+            name for name, dtype in tensor_dtypes.items() if dtype == torch.float32
+        ),
+        compensate_sums=compensate_sums,
+    )
+    # The deferral output retains the original For objects. Consume its
+    # emission facts here, before later AST transforms can clone them. The
+    # input's direct-load/disjoint proof was checked on the nominated pair.
+    if readonly_sibling and counted_pair is not None:
+        counted_pair.lower(body_stmts, compensated_loops)
     # The threads each SIMD group lays the tiles out over when SIMD groups
     # split the fragment or register runs' K loops (``fragment_mma``,
     # ``mpp_registers``) or the fragment grids' rows: the launch stacks one
@@ -854,6 +1031,7 @@ def _generate_msl_kernel(
         layout,
         topk_sites,
         reserved=cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
+        names_reserved=param_names,
     )
     tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
     body_stmts = defer_line_sums(body_stmts)
@@ -919,11 +1097,20 @@ def _generate_msl_kernel(
             for n, _, _ in threadgroup_buffers
         )
     )
+    pair_helpers = {
+        call.func.attr
+        for call in _compensated_sum_calls(body_stmts)
+        if isinstance(call.func, ast.Attribute)
+    }
     if uses_reductions:
         reduction_at, preamble_at = len(msl_parts), len(msl_parts) + 2
-        preamble_text = REDUCTION_PREAMBLE
+        preamble_text = (
+            compensated_reduction_preamble(pair_helpers)
+            if pair_helpers
+            else REDUCTION_PREAMBLE
+        )
         if _uses_uniform_reductions(body_stmts):
-            preamble_text = f"{REDUCTION_PREAMBLE}\n\n{UNIFORM_PREAMBLE}"
+            preamble_text = f"{preamble_text}\n\n{UNIFORM_PREAMBLE}"
         msl_parts.extend(("", "", preamble_text))
     if topk_sites:
         msl_parts.append(TOPK_PREAMBLE)
@@ -1011,6 +1198,11 @@ def _generate_msl_kernel(
 
     params: list[MSLParam] = []
     constexprs: list[tuple[str, str]] = []
+    constant_inputs = (
+        _constant_scan_inputs(body_stmts, param_names, args, fn_globals)
+        if complete_replay_scan
+        else frozenset()
+    )
     for name, arg in zip(param_names, args, strict=True):
         if name in by_value:
             params.append(MSLParam("constant", by_value[name], name, by_value=True))
@@ -1025,9 +1217,8 @@ def _generate_msl_kernel(
             continue
         # A 0-dim tensor too: its loads index element 0, so a later phase
         # reads what an earlier one wrote.
-        params.append(
-            MSLParam("device", DTYPE_TO_METAL[arg.dtype], name, by_value=False)
-        )
+        space = "constant" if name in constant_inputs else "device"
+        params.append(MSLParam(space, DTYPE_TO_METAL[arg.dtype], name, by_value=False))
 
     # An MPP plan's line layouts (``mpp_lines``); its line code reads the
     # lane and SIMD group indices.
@@ -1127,7 +1318,8 @@ def _generate_msl_kernel(
         users = "MPP staging and grid runs' tiles"
         if state.line_exchange:
             users = "MPP staging, grid runs' tiles and row exchanges"
-        raise exc.BackendUnsupported(
+        error = _PairOptimizationUnavailable if pair_helpers else exc.BackendUnsupported
+        raise error(
             "metal",
             f"{users} need {used} bytes of threadgroup memory "
             f"(max {MAX_THREADGROUP_MEMORY_BYTES})"
@@ -1287,6 +1479,308 @@ def _reject_coherent_views(body_stmts: list[ast.stmt], coherent: set[str]) -> No
                 "its storage with a buffer an earlier hl.barrier() phase "
                 "writes; pass a separate tensor",
             )
+
+
+# Calls with known effects in the small normal form that can replay a max.
+_MAX_REPLAY_CALLS = frozenset(
+    {
+        "tl.range",
+        "tl.load",
+        "tl.store",
+        "static_cast",
+        "decltype",
+        "c10.metal.max",
+        "metal.precise.exp",
+        "metal.precise.log",
+        f"{REDUCTION_NAMESPACE}.group_max",
+        f"{REDUCTION_NAMESPACE}.group_sum",
+        *DTYPE_TO_METAL.values(),
+    }
+)
+
+
+def _static_scan_stride(
+    step: ast.expr, fn_globals: Mapping[str, object], baked: Mapping[str, int]
+) -> int | None:
+    if isinstance(step, ast.Name):
+        stride = baked.get(step.id)
+        if stride is None and step.id.startswith("_BLOCK_SIZE_"):
+            stride = fn_globals.get(step.id)
+    else:
+        stride = step.value if isinstance(step, ast.Constant) else None
+    return stride if type(stride) is int else None
+
+
+def _complete_group_scan(
+    loop: ast.For,
+    width: int,
+    fn_globals: Mapping[str, object],
+    baked: Mapping[str, int],
+    *,
+    ragged: bool = False,
+) -> bool:
+    """A plain complete threadgroup-width tile per trip, or one masked tail."""
+    if (
+        loop.orelse
+        or not isinstance(loop.target, ast.Name)
+        or not isinstance(loop.iter, ast.Call)
+        or ast.unparse(loop.iter.func) != "tl.range"
+        or len(loop.iter.args) != 3
+        or loop.iter.keywords
+        or width <= 0
+    ):
+        return False
+    start, end, step = loop.iter.args
+    return (
+        isinstance(start, ast.Constant)
+        and start.value == 0
+        and isinstance(end, ast.Constant)
+        and type(end.value) is int
+        and end.value > 0
+        and _static_scan_stride(step, fn_globals, baked) == width
+        and end.value <= 2**31 - 1 - width
+        and (
+            (end.value > width and end.value % width != 0)
+            if ragged
+            else end.value % width == 0
+        )
+    )
+
+
+def _constant_base(arg: object) -> bool:
+    if not isinstance(arg, torch.Tensor) or arg.layout != torch.strided:
+        return False
+    offset = arg.storage_offset()
+    return type(offset) is int and offset == 0
+
+
+def _constant_scan_inputs(
+    stmts: list[ast.stmt],
+    names: list[str],
+    args: tuple[object, ...],
+    fn_globals: Mapping[str, object],
+    *,
+    masked_loads: frozenset[ast.Call] = frozenset(),
+) -> frozenset[str]:
+    """Bind plain, read-only scan buffers in the constant address space.
+
+    Strict replay has already proved the kernel's effects. Check the final
+    AST as well: every external buffer reference must be a direct base of an
+    ordinary load/store. In particular, a guarded load helper, a view, or a
+    pointer escaping to a ``device``-typed helper does not match. Check the
+    launch's conservative overlap fact, which is already in the replay
+    shader key, against every writer (including writes after the scan).
+    """
+    buffers = {
+        name: i
+        for i, (name, arg) in enumerate(zip(names, args, strict=True))
+        if isinstance(arg, torch.Tensor) and arg.numel() > 0
+    }
+    root = ast.Module(stmts, [])
+    uses: set[ast.Name] = set()
+    reads: set[str] = set()
+    writes: set[str] = set()
+    for node in ast.walk(root):
+        load, store = tl_load(node), tl_store(node)
+        op = load or store
+        if op is None:
+            continue
+        arity = 2 if load is not None else 3
+        if op not in masked_loads and (
+            len(op.args) != arity
+            or op.keywords
+            or not (
+                isinstance(mask := op.args[-1], ast.Constant) and mask.value is None
+            )
+        ):
+            return frozenset()
+        base = op.args[0]
+        while isinstance(base, ast.BinOp) and isinstance(base.op, ast.Add):
+            base = base.left
+        if not isinstance(base, ast.Name) or base.id not in buffers:
+            return frozenset()
+        uses.add(base)
+        (reads if load is not None else writes).add(base.id)
+    if not (reads and writes) or any(
+        isinstance(n, ast.Name) and n.id in buffers and n not in uses
+        for n in ast.walk(root)
+    ):
+        return frozenset()
+    guards = cast(
+        "dict[str, tuple[str, ...]]", fn_globals.get(REPEATED_READS_GLOBAL, {})
+    )
+    overlap = {frozenset((i, j)) for i, j, _ in lane_arg_relations(args)}
+    return frozenset(
+        src
+        for src in reads - writes
+        if _constant_base(args[buffers[src]])
+        and all(
+            src in guards.get(dst, ())
+            and frozenset((buffers[src], buffers[dst])) not in overlap
+            for dst in writes
+        )
+    )
+
+
+def _registered_whole_group(
+    collective: ast.Call,
+    launch: tuple[int, int, int],
+    fn_globals: Mapping[str, object],
+) -> bool:
+    x, y, z = launch
+    if (
+        len(collective.args) != 9
+        or collective.keywords
+        or y != 1
+        or z != 1
+        or x < 32
+        or x & (x - 1)
+    ):
+        return False
+    site, scratch = collective.args[:2]
+    return (
+        isinstance(site, ast.Name)
+        and isinstance(scratch, ast.Name)
+        # An ordinary collective over axis 0, not a uniform-run one.
+        and fn_globals.get(RED_SITE_GLOBAL_PREFIX + site.id) == (site.id, 0, False)
+        and fn_globals.get(TG_BUFFER_GLOBAL_PREFIX + scratch.id)
+        == (scratch.id, "float", site.id)
+        and [ast.unparse(n) for n in collective.args[3:]]
+        == ["tid", "0", str(x), *LAUNCH_DIM_VARS]
+    )
+
+
+def _can_replay_visible_max(
+    loop: ast.For,
+    collective: ast.Call,
+    carry: str,
+    stmts: list[ast.stmt],
+    names: list[str],
+    args: tuple[object, ...],
+    fn_globals: dict[str, object],
+    launch: tuple[int, int, int] | None,
+    baked: Mapping[str, int],
+) -> bool:
+    """A uniform strict replay of a closed, read-only max loop.
+
+    Both its group result and its replay must reach the entire physical
+    threadgroup. The replay may reload bytes only when the existing
+    overlap-aware launch guard protects them from every write. Unknown
+    effects (including phase/atomic work) never get this specialization.
+    """
+    if (
+        launch is None
+        or PHASE_STATE_GLOBAL in fn_globals
+        or not _registered_whole_group(collective, launch, fn_globals)
+    ):
+        return False
+    site, scratch = collective.args[:2]
+    assert isinstance(site, ast.Name) and isinstance(scratch, ast.Name)
+    range_call = loop.iter
+    if (
+        loop.orelse
+        or not isinstance(loop.target, ast.Name)
+        or not isinstance(range_call, ast.Call)
+        or ast.unparse(range_call.func) != "tl.range"
+        or len(range_call.args) != 3
+        or range_call.keywords
+    ):
+        return False
+    start, end, step = range_call.args
+    if (
+        not isinstance(start, ast.Constant)
+        or type(start.value) is not int
+        or not isinstance(end, ast.Constant)
+        or type(end.value) is not int
+    ):
+        return False
+    stride = _static_scan_stride(step, fn_globals, baked)
+    if (
+        stride is None
+        or stride <= 0
+        or not (0 <= start.value < end.value <= 2**31 - 1 - stride)
+    ):
+        return False
+    tail_load = (
+        canonical_tail_max_load(loop, collective, step, end.value)
+        if start.value == 0 and stride == launch[0] and end.value % stride
+        else None
+    )
+    root = ast.Module(stmts, [])
+    fixed = {site.id, scratch.id, "tid", *LAUNCH_DIM_VARS, *_reads(range_call)} - {"tl"}
+    bound_names = _assigned(stmts)
+    if fixed & bound_names:
+        return False
+    # Besides the identified reduction carry, nothing the replay writes can
+    # affect an earlier trip's input or be read outside the replayed loop.
+    locals_ = _assigned(loop.body) - {carry}
+    inside = set(ast.walk(loop))
+    if locals_ & _exposed(loop.body) or any(
+        isinstance(n, ast.Name) and n.id in locals_ and n not in inside
+        for n in ast.walk(root)
+    ):
+        return False
+    if not all(isinstance(s, ast.Assign) for s in loop.body):
+        return False
+    writes: set[str] = set()
+    reads: set[str] = set()
+    for n in ast.walk(root):
+        if isinstance(n, ast.stmt) and not isinstance(
+            n, (ast.Assign, ast.For, ast.Expr)
+        ):
+            return False
+        if isinstance(n, ast.Assign) and (
+            len(n.targets) != 1 or not isinstance(n.targets[0], ast.Name)
+        ):
+            return False
+        if not isinstance(n, ast.Call):
+            continue
+        fn = ast.unparse(n.func)
+        if fn not in _MAX_REPLAY_CALLS:
+            return False
+        if n in inside:
+            if fn.startswith(f"{REDUCTION_NAMESPACE}.") and n is not collective:
+                return False
+            if tl_store(n) is not None:
+                return False
+            if tl_load(n) is not None:
+                if n is not tail_load and (
+                    len(n.args) != 2 or n.keywords or ast.unparse(n.args[1]) != "None"
+                ):
+                    return False
+                src = pointer_base(n.args[0])
+                if src is None:
+                    return False
+                reads.add(src)
+        if tl_store(n) is not None:
+            if len(n.args) != 3 or n.keywords or ast.unparse(n.args[2]) != "None":
+                return False
+            dst = pointer_base(n.args[0])
+            if dst is None:
+                return False
+            writes.add(dst)
+    buffers = {
+        name: i
+        for i, (name, t) in enumerate(zip(names, args, strict=True))
+        if isinstance(t, torch.Tensor) and t.numel() > 0
+    }
+    guards = cast(
+        "dict[str, tuple[str, ...]]", fn_globals.get(REPEATED_READS_GLOBAL, {})
+    )
+    if (
+        not (reads and writes)
+        or reads & writes
+        or (reads | writes) & bound_names
+        or not (reads | writes) <= buffers.keys()
+    ):
+        return False
+    overlapping = {frozenset((i, j)) for i, j, _ in lane_arg_relations(args)}
+    return all(
+        src in guards.get(dst, ())
+        and frozenset((buffers[src], buffers[dst])) not in overlapping
+        for dst in writes
+        for src in reads
+    )
 
 
 def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
@@ -1623,6 +2117,85 @@ def _check_selections_run_once(body: list[ast.stmt], inits: frozenset[str]) -> N
         )
 
 
+def _compensated_sum_calls(body_stmts: list[ast.stmt]) -> list[ast.Call]:
+    return [
+        node
+        for stmt in body_stmts
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == REDUCTION_NAMESPACE
+        and node.func.attr in (COMPENSATED_SUM, SINGLE_SCOPE_COMPENSATED_SUM)
+    ]
+
+
+def _compensated_scratch(
+    body_stmts: list[ast.stmt],
+    declared: list[tuple[str, str, int | str]],
+    taken: set[str],
+    fn_globals: dict[str, object],
+    reduction_sites: dict[str, tuple[str, int]],
+    layout: tuple[int, int, int] | None,
+) -> list[tuple[str, str, int | str]]:
+    """Keep the scalar buffer/site, and add independent pair and vote storage."""
+    by_name = {name: (dtype, slots) for name, dtype, slots in declared}
+    pairs: dict[tuple[str, str], str] = {}
+    vote_slots = 1  # The helper takes a pointer even on the SIMD-only path.
+
+    def fresh(name: str) -> str:
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    votes = fresh("_red_compensated_votes")
+    phased = uses_phases(body_stmts)
+    for call in _compensated_sum_calls(body_stmts):
+        site, scratch = call.args[:2]
+        assert isinstance(site, ast.Name) and isinstance(scratch, ast.Name)
+        assert by_name[scratch.id] == ("float", site.id)
+        assert layout is not None
+        dims = _site_dims(fn_globals, site.id, layout)
+        path, axis = reduction_sites[site.id]
+        # The extra whole-group vote may use barriers only with a proven
+        # physical layout. For the SIMD-only route the existing collective
+        # already stays wholly within one physical SIMD group.
+        workgroup_vote = (
+            path == "shared_tree" or math.prod(dims[: axis + 1]) > SIMD_WIDTH
+        )
+        threads = math.prod(layout)
+        if dims != layout or (workgroup_vote and (phased or threads % SIMD_WIDTH)):
+            raise _PairOptimizationUnavailable(
+                "metal", "cannot prove compensated vote participation for this layout"
+            )
+        if workgroup_vote:
+            vote_slots = max(vote_slots, threads // SIMD_WIDTH)
+        # A whole-workgroup vote is exact if all threads reduce together.
+        # A SIMD vote is exact if the axis fills the SIMD with no interleave.
+        single_scope = (
+            dims[axis] == threads
+            if workgroup_vote
+            else dims[axis] == SIMD_WIDTH and math.prod(dims[:axis]) == 1
+        )
+        if single_scope:
+            assert isinstance(call.func, ast.Attribute)
+            call.func.attr = SINGLE_SCOPE_COMPENSATED_SUM
+        key = site.id, scratch.id
+        if key not in pairs:
+            pairs[key] = fresh(f"{scratch.id}_pair")
+        call.args[1:2] = [
+            ast.copy_location(ast.Name(id=pairs[key], ctx=ast.Load()), scratch),
+            scratch,
+            ast.copy_location(ast.Name(id=votes, ctx=ast.Load()), scratch),
+        ]
+    return [
+        *((name, "float2", site) for (site, _), name in pairs.items()),
+        (votes, "uint", vote_slots),
+        *declared,
+    ]
+
+
 def _threadgroup_buffers(
     body_stmts: list[ast.stmt],
     fn_globals: dict[str, object],
@@ -1631,6 +2204,8 @@ def _threadgroup_buffers(
     threads_per_threadgroup: tuple[int, int, int] | None,
     topk_sites: dict[str, tuple[TopkSite, TopkLayout]],
     reserved: int = 0,
+    *,
+    names_reserved: Iterable[str] = (),
 ) -> tuple[list[ast.stmt], list[tuple[str, str, int]]]:
     """Collect ``(name, metal_dtype, slots)`` scratch declarations to hoist,
     with MPP tiles that are never live together sharing one
@@ -1706,6 +2281,23 @@ def _threadgroup_buffers(
             )
             + stride_hint(_runtime_strides(fn_globals)),
         )
+    if _compensated_sum_calls(body_stmts):
+        # Freeze the budget-resolved scalar paths. Adding pair/vote scratch
+        # must not switch the scalar retry from strided to masked.
+        declared = _compensated_scratch(
+            body_stmts,
+            declared,
+            referenced | fn_globals.keys() | set(names_reserved),
+            fn_globals,
+            reduction_sites,
+            threads_per_threadgroup,
+        )
+        if used() > MAX_THREADGROUP_MEMORY_BYTES:
+            raise _PairOptimizationUnavailable(
+                "metal",
+                f"compensated reductions need {used()} bytes of threadgroup memory "
+                f"(max {MAX_THREADGROUP_MEMORY_BYTES})",
+            )
     return body_stmts, buffers()
 
 
