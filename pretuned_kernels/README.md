@@ -211,14 +211,29 @@ Both entries also have a dynamic-M variant (`int4_int8_gemm_cute_dynamic`,
 `int4_int8_gate_up_cute_dynamic`): the same kernel with M a runtime size
 (`static_shapes=False`; every other size and every stride specialized), whose
 compiled kernel serves every M of an alignment class. At group size 256 each
-weight shape has four ranges of M, each with a config
-(`_m_ranges_<kernel>_cuda_sm120.py`), picked across an RTX 5080 and an RTX 5090:
-the config of twelve with the smallest geometric mean over both GPUs of its
-regret, its time over the best config's at each M of the range
-(`int4_int8_gemm_cute/m_range_sweep.py` measures and picks them). An unlisted
-weight takes the ranges of the nearest listed one, and smaller group sizes take
-Helion's default config. `python <entry>.py --dynamic` benchmarks it at M = 5 to
-4096 beside the static-M kernel (`helion_static`) and the baselines.
+weight shape has four or seven ranges of M, each with a config
+(`_m_ranges_<kernel>_cuda_sm120.py`), picked on an RTX 5090 from a CUDA-graph
+sweep of up to twelve configs (at each M, the configs a plan listed): per
+range, the smallest worst regret (time over the best timed config's at an M of
+the range), then the smallest geometric mean of it, the previous config kept
+unless a config is more than 2% better on the worst, no worse on the geometric
+mean, and at most 5% slower at every M (where the previous ranges split a
+range into different configs, or the previous config has no time at one of
+its M, the best-ranked config at most 5% slower than the previous ones takes
+it, and a layout where none does is skipped); where both layouts are feasible,
+seven ranges where they lower the worst or geometric-mean regret at M >= 128
+by more than 5%. An RTX 5080 sweep of all
+twelve configs is kept for reference, and each range's comment gives its worst
+regret on both GPUs.
+`int4_int8_gemm_cute/m_range_sweep.py` measures and picks them, from the sweeps
+in `int4_int8_gemm_cute/m_range_sweeps/`; from the repository root,
+`python pretuned_kernels/int4_int8_gemm_cute/m_range_sweep.py pick
+pretuned_kernels/int4_int8_gemm_cute/m_range_sweeps/rtx5090.json --reference
+pretuned_kernels/int4_int8_gemm_cute/m_range_sweeps/rtx5080.json --write`
+rewrites the tables (unchanged). An unlisted weight takes the
+ranges of the nearest listed one, and smaller group sizes take Helion's default
+config. `python <entry>.py --dynamic` benchmarks it at M = 5 to 4096 beside the
+static-M kernel (`helion_static`) and the baselines.
 
 `bf16_kv_prefill_attention_cute` is the prefill attention of a BF16 KV cache
 in the batched-sequence layout (ExecuTorch's off-graph KV cache) for RTX

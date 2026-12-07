@@ -1,24 +1,34 @@
 """
 M-range configs of the dynamic-M ``int4_int8_gemm_cute`` (Helion CuTe backend,
-``static_shapes=False``) on RTX 50-series (sm120), picked across the RTX 5080
-and the RTX 5090.
+``static_shapes=False``) on RTX 50-series (sm120), picked on the RTX 5090, with
+the RTX 5080's sweep kept for reference.
 
 Maps a weight shape (N, K, gs) to ((last M, config), ..., (None, config)):
-the config of each range of M, ranges in ascending M. Each config is the
-register-MMA program (tile, warps, ring stages, slot release, group-loop
-unroll) of 12 candidates with the smallest geometric mean over the GPUs of its
-regret: its time over the best candidate's at each M of the range, geometric
-mean over M = 5, 16, 32 and 64 (the first range), 96 to 256, 300 to 1024 and
-1536 to 4096. ``m_range_sweep.py`` measures and picks them. An unlisted weight
-takes the ranges of the nearest listed one of its group size; smaller group
-sizes take Helion's default config (``select_m_range``).
+the config of each range of M, ranges in ascending M. ``m_range_sweep.py``
+timed 12 register-MMA candidates (tile, warps, ring stages, slot release,
+group-loop unroll; one that fails to compile or to match the exact result gets
+no time) under CUDA graphs at 22 values of M on each GPU (the RTX 5090: only
+the candidates a plan listed, its regrets there against the best of them) and
+picked each range's config on the RTX 5090: candidates ranked by their worst
+regret over the range's M (time over the best candidate's at that M), then by
+its geometric mean; the earlier config stays unless a candidate's worst regret
+is more than 2% smaller, its geometric mean no larger, and it is at most 5%
+slower at every M. Where the earlier ranges split a range into different
+configs, or the earlier config has no time at one of its M, the best-ranked
+candidate at most 5% slower than the earlier configs (where they have times)
+takes it, and a layout where none does is skipped. Where both layouts are
+feasible, a weight takes 7 ranges instead of 4 only where that lowers its worst
+or geometric-mean regret over M of 128 and up by more than 5%. Each range's
+comment gives its worst regret on each GPU. An unlisted weight takes the ranges
+of the nearest listed one of its group size; smaller group sizes take Helion's
+default config (``select_m_range``).
 """
 
 from __future__ import annotations
 
 M_RANGES = {
     (8704, 6656, 256): (
-        # M <= 64: 32x64w4s3
+        # M <= 64: 32x64w4s3 (worst regret 1.16 RTX 5090, 1.03 RTX 5080)
         (
             64,
             {
@@ -30,9 +40,9 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 256: 32x128w4s2
+        # M <= 128: 32x128w4s2 (worst regret 1.00 RTX 5090, 1.21 RTX 5080)
         (
-            256,
+            128,
             {
                 "block_sizes": [32, 128],
                 "cute_mma_dag": "warp",
@@ -42,19 +52,55 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 1024: 64x128w8s2m
+        # M <= 256: 128x128w8s2m_u2 (worst regret 1.34 RTX 5090, 1.34 RTX 5080)
         (
-            1024,
+            256,
+            {
+                "block_sizes": [128, 128],
+                "cute_mma_dag": "warp",
+                "cute_mma_dag_warps": 8,
+                "cute_mma_dag_stages": 2,
+                "cute_mma_dag_slot_release": "mbarrier",
+                "cute_mma_dag_unroll": 2,
+            },
+        ),
+        # M <= 300: 64x128w8s2m_u2 (worst regret 1.00 RTX 5090, 1.13 RTX 5080)
+        (
+            300,
             {
                 "block_sizes": [64, 128],
                 "cute_mma_dag": "warp",
                 "cute_mma_dag_warps": 8,
                 "cute_mma_dag_stages": 2,
                 "cute_mma_dag_slot_release": "mbarrier",
-                "cute_mma_dag_unroll": 1,
+                "cute_mma_dag_unroll": 2,
             },
         ),
-        # M > 1024: 128x128w8s2m_u2
+        # M <= 512: 128x128w8s2m_u2 (worst regret 1.65 RTX 5090, 1.11 RTX 5080)
+        (
+            512,
+            {
+                "block_sizes": [128, 128],
+                "cute_mma_dag": "warp",
+                "cute_mma_dag_warps": 8,
+                "cute_mma_dag_stages": 2,
+                "cute_mma_dag_slot_release": "mbarrier",
+                "cute_mma_dag_unroll": 2,
+            },
+        ),
+        # M <= 1024: 128x128w8s2m_u2 (worst regret 1.04 RTX 5090, 1.10 RTX 5080)
+        (
+            1024,
+            {
+                "block_sizes": [128, 128],
+                "cute_mma_dag": "warp",
+                "cute_mma_dag_warps": 8,
+                "cute_mma_dag_stages": 2,
+                "cute_mma_dag_slot_release": "mbarrier",
+                "cute_mma_dag_unroll": 2,
+            },
+        ),
+        # M > 1024: 128x128w8s2m_u2 (worst regret 1.00 RTX 5090, 1.01 RTX 5080)
         (
             None,
             {
@@ -68,19 +114,19 @@ M_RANGES = {
         ),
     ),
     (6656, 4096, 256): (
-        # M <= 64: 16x64w4s3
+        # M <= 64: 32x128w4s2 (worst regret 1.08 RTX 5090, 1.05 RTX 5080)
         (
             64,
             {
-                "block_sizes": [16, 64],
+                "block_sizes": [32, 128],
                 "cute_mma_dag": "warp",
                 "cute_mma_dag_warps": 4,
-                "cute_mma_dag_stages": 3,
+                "cute_mma_dag_stages": 2,
                 "cute_mma_dag_slot_release": "barrier",
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 256: 32x128w4s2
+        # M <= 256: 32x128w4s2 (worst regret 1.40 RTX 5090, 1.06 RTX 5080)
         (
             256,
             {
@@ -92,7 +138,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 1024: 128x128w8s2m_u2
+        # M <= 1024: 128x128w8s2m_u2 (worst regret 1.19 RTX 5090, 1.25 RTX 5080)
         (
             1024,
             {
@@ -104,7 +150,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 2,
             },
         ),
-        # M > 1024: 128x128w8s2m_u2
+        # M > 1024: 128x128w8s2m_u2 (worst regret 1.00 RTX 5090, 1.01 RTX 5080)
         (
             None,
             {
@@ -118,7 +164,7 @@ M_RANGES = {
         ),
     ),
     (6656, 19968, 256): (
-        # M <= 64: 32x64w4s3
+        # M <= 64: 32x64w4s3 (worst regret 1.11 RTX 5090, 1.12 RTX 5080)
         (
             64,
             {
@@ -130,7 +176,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 256: 64x128w8s2m
+        # M <= 256: 64x128w8s2m (worst regret 1.24 RTX 5090, 1.71 RTX 5080)
         (
             256,
             {
@@ -142,7 +188,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 1024: 128x128w8s2m_u2
+        # M <= 1024: 128x128w8s2m_u2 (worst regret 1.18 RTX 5090, 1.20 RTX 5080)
         (
             1024,
             {
@@ -154,7 +200,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 2,
             },
         ),
-        # M > 1024: 128x128w8s2m_u2
+        # M > 1024: 128x128w8s2m_u2 (worst regret 1.00 RTX 5090, 1.00 RTX 5080)
         (
             None,
             {
@@ -168,7 +214,7 @@ M_RANGES = {
         ),
     ),
     (202048, 6656, 256): (
-        # M <= 64: 32x128w4s2
+        # M <= 64: 32x128w4s2 (worst regret 1.03 RTX 5090, 1.01 RTX 5080)
         (
             64,
             {
@@ -180,7 +226,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 1,
             },
         ),
-        # M <= 256: 128x128w8s2m_u2
+        # M <= 256: 128x128w8s2m_u2 (worst regret 1.15 RTX 5090, 1.21 RTX 5080)
         (
             256,
             {
@@ -192,7 +238,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 2,
             },
         ),
-        # M <= 1024: 128x128w8s2m_u2
+        # M <= 1024: 128x128w8s2m_u2 (worst regret 1.03 RTX 5090, 1.05 RTX 5080)
         (
             1024,
             {
@@ -204,7 +250,7 @@ M_RANGES = {
                 "cute_mma_dag_unroll": 2,
             },
         ),
-        # M > 1024: 128x128w8s2m_u2
+        # M > 1024: 128x128w8s2m_u2 (worst regret 1.01 RTX 5090, 1.00 RTX 5080)
         (
             None,
             {
