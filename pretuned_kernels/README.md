@@ -212,7 +212,10 @@ Both entries also have a dynamic-M variant (`int4_int8_gemm_cute_dynamic`,
 (`static_shapes=False`; every other size and every stride specialized), whose
 compiled kernel serves every M of an alignment class. At group size 256 each
 weight shape has four ranges of M, each with a config
-(`_m_ranges_<kernel>_cuda_sm120.py`), measured on an RTX 5080; an unlisted
+(`_m_ranges_<kernel>_cuda_sm120.py`), picked across an RTX 5080 and an RTX 5090:
+the config of twelve with the smallest geometric mean over both GPUs of its
+regret, its time over the best config's at each M of the range
+(`int4_int8_gemm_cute/m_range_sweep.py` measures and picks them). An unlisted
 weight takes the ranges of the nearest listed one, and smaller group sizes take
 Helion's default config. `python <entry>.py --dynamic` benchmarks it at M = 5 to
 4096 beside the static-M kernel (`helion_static`) and the baselines.

@@ -552,7 +552,7 @@ def test_int4_int8_tables_hold_normalized_sm120_configs(name: str) -> None:
 @onlyBackends(["cute"])
 @pytest.mark.parametrize("name", sorted(_INT4_INT8_ENTRIES))
 def test_int4_int8_m_range_tables_hold_normalized_sm120_configs(name: str) -> None:
-    """The int4 x int8 entries' dynamic-M tables (RTX 5080 configs) have four
+    """The int4 x int8 entries' dynamic-M tables (sm120 configs) have four
     ascending ranges of M for each weight of the benchmark sweep, the last one
     open, and the modelled sm120 target normalizes each config, on a binding
     whose M is a runtime size, with the config's knobs kept (the register-MMA
@@ -594,6 +594,110 @@ def test_int4_int8_m_range_tables_hold_normalized_sm120_configs(name: str) -> No
     empty = _int4_int8_cpu_arguments((0, n, k, group_size), gated)
     out = getattr(module, f"{name}_dynamic")(*empty)
     assert out.shape == (0, n) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_int4_int8_m_range_sweep_picks_and_renders_the_tables(tmp_path: Path) -> None:
+    """``m_range_sweep.py`` picks each range's config by its geometric mean
+    regret over the GPUs, never a config without a time at one of the
+    range's M; a later sweep of a GPU replaces its earlier times at the M it
+    measured; ``pick --write`` refuses sweeps that leave a benchmark weight's
+    range unmeasured on a GPU; and the checked-in tables render from their
+    picks (each config one of the candidates)."""
+    sweep = _import_pretuned_kernel_module(
+        "int4_int8_m_range_sweep",
+        _pretuned_kernel_directory("int4_int8_gemm_cute") / "m_range_sweep.py",
+    )
+    a, b, c = list(sweep.CANDIDATES)[:3]
+
+    def gpu(times: dict, ms: tuple[int, ...] = (5, 16)):
+        return sweep.Measurement(set(ms), times)
+
+    # a is the best on one GPU, b on the other; c is close to both.
+    gpu0 = gpu({a: {5: 1.0, 16: 1.0}, b: {5: 2.0, 16: 2.0}, c: {5: 1.1, 16: 1.1}})
+    gpu1 = gpu({a: {5: 2.0, 16: 2.0}, b: {5: 1.0, 16: 1.0}, c: {5: 1.1, 16: 1.1}})
+    assert sweep.pick_config([gpu0], (5, 16)) == a
+    assert sweep.pick_config([gpu1], (5, 16)) == b
+    assert sweep.pick_config([gpu0, gpu1], (5, 16)) == c
+    assert sweep.regret(gpu0.times, c, (5, 16)) == pytest.approx(1.1)
+    # A config without a time at one M of the range (it failed there) is not
+    # picked, however fast elsewhere; where none has a time at every M (every
+    # candidate failed at an M the sweep attempted), none is.
+    del gpu0.times[a][16]
+    assert sweep.regret(gpu0.times, a, (5, 16)) == math.inf
+    assert sweep.pick_config([gpu0], (5, 16)) == c
+    with pytest.raises(ValueError, match="no candidate has a time"):
+        sweep.pick_config([gpu({a: {5: 1.0}, b: {16: 1.0}})], (5, 16))
+    with pytest.raises(ValueError, match="no candidate has a time"):
+        sweep.pick_config([gpu({a: {5: 1.0}}, (5, 16))], (5, 16, 32))
+    # A sweep that attempted none of the range's M (a partial re-measure) does
+    # not vote; one that attempted some of them votes over those.
+    assert sweep.pick_config([gpu1, gpu({a: {300: 1.0}}, (300,))], (5, 16)) == b
+    assert sweep.pick_config([gpu1, gpu0], (5, 16, 32)) == c
+    with pytest.raises(ValueError, match="no sweep measured"):
+        sweep.pick_config([gpu0], (300,))
+
+    def sweep_file(name: str, device: str, ms: list[int], records: dict) -> str:
+        data = {"device": device, "gs": 256, "ms": ms, "variants": records}
+        (tmp_path / name).write_text(json.dumps(data))
+        return str(tmp_path / name)
+
+    def record(entry: str, n: int, k: int, times: dict) -> dict:
+        gated = entry == "int4_int8_gate_up_cute"
+        return {"n": n, "k": k, "gated": gated, "dynamic": times}
+
+    # Two sweeps of one GPU: the second attempts M = 5 again, where a fails.
+    o = ("int4_int8_gemm_cute", 6656, 4096)
+    first = sweep_file(
+        "first.json",
+        "GPU",
+        [5, 16],
+        {"o": record(*o, {a: {5: 1.0, 16: 1.0}, b: {5: 2.0}})},
+    )
+    second = sweep_file("second.json", "GPU", [5], {"o": record(*o, {b: {5: 2.0}})})
+    devices, weights = sweep.load_sweeps([first, second])
+    merged = weights[(*o, 256)]["GPU"]
+    assert devices == ["GPU"] and merged.ms == {5, 16}
+    assert merged.times == {a: {16: 1.0}, b: {5: 2.0}}
+    # pick --write refuses (before writing anything) sweeps that leave a
+    # benchmark weight out, or a range not attempted on one of the GPUs.
+    every_m = [m for _, ms in sweep.RANGES for m in ms]
+    timed = {a: dict.fromkeys(every_m, 1.0)}
+    one = sweep_file("one.json", "GPU", every_m, {"o": record(*o, timed)})
+    with pytest.raises(SystemExit, match="not writing the tables"):
+        sweep.pick([one], write=True)
+    weight_list = [
+        (entry, n, k)
+        for entry in _INT4_INT8_ENTRIES
+        for n, k, _ in sweep.benchmark_weights(entry)
+    ]
+    full = sweep_file(
+        "full.json",
+        "GPU0",
+        every_m,
+        {f"{w}": record(*w, timed) for w in weight_list},
+    )
+    short_m = every_m[: -len(sweep.RANGES[-1][1])]
+    short = sweep_file(
+        "short.json",
+        "GPU1",
+        short_m,
+        {f"{w}": record(*w, {a: dict.fromkeys(short_m, 1.0)}) for w in weight_list},
+    )
+    with pytest.raises(SystemExit, match="not writing the tables"):
+        sweep.pick([full, short], write=True)
+
+    devices = ["NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 5090"]
+    for name in _INT4_INT8_ENTRIES:
+        path = _pretuned_kernel_directory(name) / f"_m_ranges_{name}_cuda_sm120.py"
+        module = _import_pretuned_kernel_module(f"m_ranges_{name}", path)
+        picks = {
+            weight: [sweep.candidate_name(config) for _, config in ranges]
+            for weight, ranges in module.M_RANGES.items()
+        }
+        assert list(picks) == sweep.benchmark_weights(name)
+        assert sweep.render(name, picks, devices) == path.read_text()
 
 
 @pytest.mark.cpu_only
