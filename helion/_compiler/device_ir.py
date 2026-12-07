@@ -51,6 +51,7 @@ from ..autotuner.config_spec import ReductionLoopSpec
 from ..language import _tracing_ops
 from ..language._decorators import _TENSOR_METHOD_REPLACEMENTS
 from ..language._decorators import args_to_proxies
+from ..language._decorators import bind_compiler_api_call
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
 from ..language._tracing_ops import _new_var
@@ -59,6 +60,7 @@ from ..language.tile_proxy import _CheckForIndexCalls
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import NodeVisitor
+from .ast_extension import checked_call_keyword
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
@@ -67,6 +69,7 @@ from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
 from .backend import DeviceIRStage
 from .compile_environment import CompileEnvironment
+from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
 from .compile_environment import warning
 from .container_identity import compare_container_identity
@@ -98,6 +101,7 @@ from .roll_reduction import EffectfulReductionReplay
 from .roll_reduction import ReductionRoller
 from .source_location import current_location
 from .tuple_constants import TupleConstants
+from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import ClassType
 from .type_info import CollectionType
@@ -2927,6 +2931,77 @@ class WalkDeviceAST(NodeVisitor):
         func_type = func_node._type_info
         assert isinstance(func_type, CallableType)
         assert func_type.value in (hl.jagged_tile, hl.tile, hl.grid, builtins.range)
+        if any(keyword.arg is None for keyword in call_node.keywords):
+            args, _ = self._visit_call_args(call_node)
+            kwargs, _ = self._visit_call_keywords(call_node)
+            callee = hl.grid if func_type.value is builtins.range else func_type.value
+            assert is_api_func(callee)
+            bound = bind_compiler_api_call(callee, args, kwargs)
+            if callee is hl.jagged_tile:
+                return None, bound.arguments["parent"], None
+            from ..language.loops import _check_matching
+
+            begin_or_end = bound.arguments["begin_or_end"]
+            last = bound.arguments.get("end_or_none")
+            if last is not None:
+                _check_matching(begin_or_end, last)
+            extent = begin_or_end if last is None else last
+            if callee is hl.tile:
+                assert isinstance(call_node, ExtendedAST)
+                assert isinstance(call_node._type_info, IterType)
+                axes = call_node._type_info.inner
+                axes = axes.unpack() if isinstance(axes, SequenceType) else [axes]
+                block_size = bound.arguments.get("block_size")
+                if block_size is not None:
+                    _check_matching(extent, block_size)
+                sizes = (
+                    [None] * len(axes)
+                    if block_size is None
+                    else (
+                        list(block_size)
+                        if isinstance(block_size, (list, tuple))
+                        else [block_size]
+                    )
+                )
+                sizes = Tile._tiles_to_sizes(sizes)
+                env = CompileEnvironment.current()
+                if len(sizes) != len(axes):
+                    raise exc.TypeInferenceError(
+                        "hl.tile() block_size rank changed during static unrolling"
+                    )
+                for axis, size in zip(axes, sizes, strict=True):
+                    assert isinstance(axis, TileIndexType)
+                    source = env.block_sizes[axis.block_id].block_size_source
+                    if (
+                        size is None
+                        and not isinstance(source, FixedBlockSizeSource)
+                        or isinstance(size, torch.SymInt)
+                        and env.get_block_id(size) == axis.block_id
+                        or isinstance(size, (int, torch.SymInt))
+                        and isinstance(source, FixedBlockSizeSource)
+                        and env.known_equal(source.value, size)
+                    ):
+                        continue
+                    raise exc.TypeInferenceError(
+                        "hl.tile() block_size changed during static unrolling"
+                    )
+            step = (
+                Tile._tiles_to_sizes(bound.arguments.get("step"))
+                if supports_step
+                else None
+            )
+            if step is not None:
+                _check_matching(extent, step)
+                for part in step if isinstance(step, (list, tuple)) else (step,):
+                    if isinstance(part, int) and part == 0:
+                        raise exc.InvalidAPIUsage("range() arg 3 must not be zero")
+                    if part is not None and not isinstance(part, (int, torch.SymInt)):
+                        raise exc.InvalidAPIUsage(
+                            "a nested hl.grid step must be an integer"
+                        )
+            if isinstance(step, tuple):
+                step = list(step)
+            return (None, args[0], step) if len(args) == 1 else (args[0], args[1], step)
         args = call_node.args
         assert len(args) >= 1
         if len(args) == 1:
@@ -3620,19 +3695,24 @@ class WalkDeviceAST(NodeVisitor):
         return result
 
     def visit_Dict(self, node: ast.Dict) -> dict[object, object]:
-        keys = [self.visit(key) if key is not None else None for key in node.keys]
-        values = [self.visit(value) for value in node.values]
-        self.expression_origins[node] = _MappingOrigin(
-            dict(
-                zip(
-                    keys,
-                    (self._value_origin(value) for value in node.values),
-                    strict=True,
-                )
-            ),
-            constructed=True,
-        )
-        return dict(zip(keys, values, strict=False))
+        result: dict[object, object] = {}
+        origins: dict[object, _StaticOrigin] = {}
+        for key_expr, value_expr in zip(node.keys, node.values, strict=True):
+            if key_expr is None:
+                mapping = self.visit(value_expr)
+                if not isinstance(mapping, dict):
+                    raise exc.TypeInferenceError(
+                        "dictionary expansion requires a mapping"
+                    )
+                for key, value in mapping.items():
+                    result[key] = value
+                    origins[key] = self._index_origin(value_expr, key)
+            else:
+                key = self.visit(key_expr)
+                result[key] = self.visit(value_expr)
+                origins[key] = self._value_origin(value_expr)
+        self.expression_origins[node] = _MappingOrigin(origins, constructed=True)
+        return result
 
     def visit_Slice(self, node: ast.Slice) -> slice | torch.Tensor | torch.SymInt:
         if node.lower is None:
@@ -3819,33 +3899,11 @@ class WalkDeviceAST(NodeVisitor):
         # pyrefly: ignore [bad-argument-type]
         return hl.subscript(self.visit(value), self._subscript_slice_proxy(node.slice))
 
-    def visit_Call(self, node: ast.Call) -> object:
-        assert isinstance(node, ExtendedAST)
-        # pyrefly: ignore [missing-attribute]
-        func_type_info = node.func._type_info
-        if (
-            isinstance(func_type_info, CallableType)
-            and any(func_type_info.value is builtin for builtin in (len, bool))
-            and len(node.args) == 1
-            and not node.keywords
-            and (length := self._host_collection_length(node.args[0])) is not None
-        ):
-            return length if func_type_info.value is len else length != 0
-        builtin_fragment_constructor = isinstance(func_type_info, CallableType) and any(
-            func_type_info.value is cls for cls in _BUILTIN_TUNABLE_FRAGMENTS
-        )
-        if (
-            isinstance(node._type_info, ConfigFragmentType)
-            and builtin_fragment_constructor
-        ):
-            # Type propagation already constructed and validated this metadata,
-            # including recovery of recorded global literals. Custom constructors
-            # and helpers must still evaluate each iteration's actual values.
-            return node._type_info.as_literal()
+    def _visit_call_args(
+        self, node: ast.Call
+    ) -> tuple[list[object], list[_StaticOrigin]]:
         args = []
         arg_origins = []
-        kwargs = {}
-        kwarg_origins = {}
         for arg in node.args:
             if isinstance(arg, ast.Starred):
                 start = len(args)
@@ -3858,17 +3916,121 @@ class WalkDeviceAST(NodeVisitor):
             else:
                 args.append(self.visit(arg))
                 arg_origins.append(self._value_origin(arg))
-        for kwarg in node.keywords:
-            if kwarg.arg is None:
-                mapping = self.visit(kwarg.value)
-                assert isinstance(mapping, dict)
-                kwargs.update(mapping)
-                kwarg_origins.update(
-                    (key, self._index_origin(kwarg.value, key)) for key in mapping
+        return args, arg_origins
+
+    def _visit_call_keywords(
+        self, node: ast.Call
+    ) -> tuple[dict[str, object], dict[str, _StaticOrigin]]:
+        kwargs = {}
+        origins = {}
+        for expanded, group in itertools.groupby(
+            node.keywords, lambda kw: kw.arg is None
+        ):
+            if not expanded:
+                # Python evaluates a contiguous group of named arguments before
+                # merging it with previous ** expansions.
+                named = [
+                    (kw.arg, self.visit(kw.value), self._value_origin(kw.value))
+                    for kw in group
+                ]
+                for name, value, origin in named:
+                    key = checked_call_keyword(name, kwargs)
+                    kwargs[key] = value
+                    origins[key] = origin
+                continue
+            for kw in group:
+                mapping = self.visit(kw.value)
+                if not isinstance(mapping, dict):
+                    raise exc.TypeInferenceError("keyword expansion requires a mapping")
+                for name, value in mapping.items():
+                    key = checked_call_keyword(name, kwargs)
+                    kwargs[key] = value
+                    origins[key] = self._index_origin(kw.value, key)
+        return kwargs, origins
+
+    def visit_Call(self, node: ast.Call) -> object:
+        assert isinstance(node, ExtendedAST)
+        # pyrefly: ignore [missing-attribute]
+        func_type_info = node.func._type_info
+        if (
+            isinstance(func_type_info, CallableType)
+            and any(func_type_info.value is builtin for builtin in (len, bool))
+            and len(node.args) == 1
+            and not node.keywords
+            and (length := self._host_collection_length(node.args[0])) is not None
+        ):
+            return length if func_type_info.value is len else length != 0
+        if (
+            isinstance(func_type_info, CallableType)
+            and func_type_info.value is hl.register_block_size
+            and isinstance(node._type_info, BlockSizeType)
+        ):
+            from ..language.tunable_ops import _block_registration_key
+            from ..language.tunable_ops import _registered_block_bounds
+            from ..language.tunable_ops import _same_block_registration
+
+            # Reuse the type pass's block identity only for the same domain.
+            args, _ = self._visit_call_args(node)
+            kwargs, _ = self._visit_call_keywords(node)
+            assert is_api_func(func_type_info.value)
+            bound = bind_compiler_api_call(func_type_info.value, args, kwargs)
+            minimum, maximum = (
+                bound.arguments["min_or_max"],
+                bound.arguments.get("max_or_none"),
+            )
+            if maximum is None:
+                minimum, maximum = 1, minimum
+            bounds = _registered_block_bounds(minimum, maximum)
+            key = _block_registration_key(minimum, maximum, bounds)
+            if not _same_block_registration(key, node._type_info.registration_key):
+                raise exc.TypeInferenceError(
+                    "hl.register_block_size() bounds changed during static unrolling"
                 )
-            else:
-                kwargs[kwarg.arg] = self.visit(kwarg.value)
-                kwarg_origins[kwarg.arg] = self._value_origin(kwarg.value)
+            return node._type_info.value
+        builtin_fragment_constructor = isinstance(func_type_info, CallableType) and any(
+            func_type_info.value is cls for cls in _BUILTIN_TUNABLE_FRAGMENTS
+        )
+        if (
+            isinstance(node._type_info, ConfigFragmentType)
+            and builtin_fragment_constructor
+        ):
+            # Type propagation already constructed and validated this metadata,
+            # including recovery of recorded global literals. Custom constructors
+            # and helpers must still evaluate each iteration's actual values.
+            if any(kw.arg is None for kw in node.keywords) or any(
+                isinstance(arg, ast.Starred) for arg in node.args
+            ):
+                args, _ = self._visit_call_args(node)
+                kwargs, _ = self._visit_call_keywords(node)
+
+                from ..language.tunable_ops import _concrete_fragment_metadata
+                from ..language.tunable_ops import _same_replayed_fragment
+
+                env = CompileEnvironment.current()
+
+                def normalize(value: object) -> object:
+                    return _concrete_fragment_metadata(value, env)
+
+                args, kwargs = pytree.tree_map(
+                    normalize,
+                    (args, kwargs),
+                    is_leaf=lambda value: type(value) not in (list, tuple, dict),
+                )
+                constructor = func_type_info.value
+                try:
+                    actual = constructor(*args, **kwargs)
+                except (TypeError, ValueError) as error:
+                    raise exc.TypeInferenceError(
+                        f"{constructor.__name__}(): {error}"
+                    ) from None
+                assert isinstance(actual, ConfigSpecFragment)
+                if not _same_replayed_fragment(actual, node._type_info.value, env):
+                    raise exc.TypeInferenceError(
+                        "fragment constructor arguments changed during static unrolling"
+                    )
+            return node._type_info.as_literal()
+        args, arg_origins = self._visit_call_args(node)
+        kwargs, kwarg_origins = self._visit_call_keywords(node)
 
         if isinstance(func_type_info, NestedFunctionType):
             return self._call_nested_function(
@@ -3915,9 +4077,16 @@ class WalkDeviceAST(NodeVisitor):
                 # stride can be a size expression or lack a host symbol origin.
                 func = functools.partial(_host_tensor_stride, tensor, origin, source)
 
+        if "origin" in kwargs and is_api_func(func):
+            bind_compiler_api_call(func, args, kwargs)
         with device_assertion_context(func, args, kwargs):
-            # pyrefly: ignore [bad-argument-type]
-            result = _CheckForIndexCalls.retry_call(func, args, kwargs)
+            try:
+                # pyrefly: ignore [bad-argument-type]
+                result = _CheckForIndexCalls.retry_call(func, args, kwargs)
+            except TypeError:
+                if is_api_func(func):
+                    bind_compiler_api_call(func, args, kwargs)
+                raise
         if (
             func is tuple
             and len(args) == 1
