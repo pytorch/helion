@@ -3947,10 +3947,12 @@ class TestPallas(TestCase):
                 out[tile_m, tile_n] = acc
             return out
 
+        # With entries in {-1, 0, 1}, all 256-term sums are exact in bf16
+        # regardless of the CPU interpreter's dot accumulation order.
         torch.manual_seed(0)
-        x = torch.randn(256, 256, device=DEVICE, dtype=torch.bfloat16)
+        x = torch.randint(-1, 2, (256, 256), device=DEVICE).bfloat16()
         torch.manual_seed(1)
-        y = torch.randn(256, 256, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randint(-1, 2, (256, 256), device=DEVICE).bfloat16()
 
         bound = _matmul_output_meta_pin.bind((x, y))
         config = bound.config_spec.default_config()
@@ -3965,15 +3967,14 @@ class TestPallas(TestCase):
         self.assertTrue(owners, "Output meta placeholder was not cached.")
         cached_meta = owners[0]._helion_output_meta_cache_0
 
-        # Repeat calls must reuse the same placeholder object and keep the output.
-        n_repeats = 10
-        for _ in range(n_repeats):
-            result = compiled_fn(x, y)
+        # Alternate inputs to catch a stale result even if the placeholder is reused.
+        for lhs, expected in ((-x, -reference), (x, reference)) * 5:
+            result = compiled_fn(lhs, y)
             self.assertTrue(
-                torch.equal(result, reference),
+                torch.equal(result, expected),
                 "Output diverged after cached meta-placeholder reuse "
                 f"(max_abs_diff="
-                f"{(result.float() - reference.float()).abs().max().item()}).",
+                f"{(result.float() - expected.float()).abs().max().item()}).",
             )
             self.assertIs(
                 owners[0]._helion_output_meta_cache_0,
