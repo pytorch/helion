@@ -5157,6 +5157,25 @@ def _acc_expr(
         keywords += f", bits={dtype_str(group.bits_of)!r}"
     if carry is not None:
         keywords += f", carry={carry!r}"
+    # Rows past M's loop end that nothing reads (:func:`rows_unobserved`), in
+    # the stepped form (:func:`steps_nibbles`): its element loops read a
+    # row-masked load at the loop's last row there
+    # (``operand_elements.clamp_past_end``), and the walker's gather leaves
+    # them unmasked where its view's rows are the tile's.  At 508 rows on the
+    # M5 Max the stepped GEMM ran 1.01-1.05x as fast; the view form's ran
+    # 0.99-1.05x, so it keeps its masks.  ``rows=(mask, index, offset, end)``
+    # holds M's names as strings: a cooperative statement reads no lane's.
+    if steps_nibbles(group) and rows_unobserved(group):
+        # Imported here: operand_elements imports this module.
+        from .operand_elements import static_int
+        from .operand_elements import static_loop
+        from .operand_elements import tile_mask
+
+        past = tile_mask(cg, group.m_block)
+        loop = static_loop(cg, group.m_block)
+        end = None if loop is None else static_int(loop[0].end_expr)
+        if past is not None and loop is not None and end is not None and end > loop[1]:
+            keywords += f", rows={(*past, end)!r}"
     return expr_from_string(
         f"{ACC}({group.gid}, {m}, {n}, {k}, {dtypes!r}, "
         f"{int(_transposed(group.lhs))}, {int(_transposed(group.rhs))}, "
@@ -5268,12 +5287,7 @@ def op_dims(
                 assert cg is not None, "a fragment op's dims before its atom"
                 plan.fragment.atom(cg)
             edge = 16 if plan.nax else 8
-    product = group.product or group
-    mats = (
-        product.mats
-        or (product.fold is not None and product.fold.mats)
-        or any(partner.mats for partner in group.partners)
-    )
+    mats = not rows_unobserved(group)
     dims = []
     for block, size in ((group.m_block, block_m), (group.n_block, block_n)):
         extent = env.block_sizes[block].size
@@ -5287,6 +5301,21 @@ def op_dims(
         elif n != block_n:
             n += 8
     return m, n
+
+
+def rows_unobserved(group: MppGroup) -> bool:
+    """Whether nothing reads the op's rows past M's extent: no tensor of its
+    op, nor of a partner's, is materialized (``mats``), whose Scalar reads
+    cover the whole tile (:func:`op_dims`).  Its element loops then compute
+    those rows only into its accumulator's rows past M and for stores that
+    re-run the store's mask, so they may compute them from any in-bounds row
+    (``operand_elements.clamp_past_end``)."""
+    product = group.product or group
+    return not (
+        product.mats
+        or (product.fold is not None and product.fold.mats)
+        or any(partner.mats for partner in group.partners)
+    )
 
 
 def virtual_thread(cg: GenerateAST, dims: Sequence[tuple[int, str]]) -> list[str]:
@@ -6772,7 +6801,7 @@ def elementize(
                     for i, a in enumerate(call.args)
                     if i not in (0, ACC_FILL, ACC_SEED)
                 ],
-                call.keywords,
+                [k for k in call.keywords if k.arg != "rows"],
             )
         )
         keyed.setdefault(key, []).append(root)
@@ -7206,6 +7235,15 @@ def elementize(
         # A staging write's threadgroup tile is what it exists to write.
         checked = [] if _is_stage(store_stmt) else [last]
         loop_body, chosen = rerun(binds, names_read(store_stmt), checked, seen)
+        rows = next((k.value for k in groups[root].keywords if k.arg == "rows"), None)
+        if rows is not None:
+            # Imported here: operand_elements imports this module.
+            from .operand_elements import clamp_past_end
+
+            mask, index, offset, end = ast.literal_eval(rows)
+            loop_body = clamp_past_end(
+                loop_body, mask, index, offset, binds, "_e_m", last=end - 1
+            )
         loop_body.append(copy.deepcopy(store_stmt))
         iter_args: list[ast.expr] = [ast.Name(root, ast.Load())]
         if fenced(chosen):

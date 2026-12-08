@@ -323,6 +323,11 @@ class EmitState:
     #: The kernel's identifiers, its parameters' and its body's
     #: (:meth:`fresh`).
     taken: frozenset[str] = frozenset()
+    #: The cooperative tensors whose rows past M's loop end nothing reads
+    #: (``_helion_mpp_acc``'s ``rows``, ``mpp_matmul.rows_unobserved``), to
+    #: M's tile offset and loop end: the stepped gather loads those rows
+    #: unmasked where its view's rows are the tile's (:class:`_StepGather`).
+    coop_rows: dict[str, tuple[str, int]] = dataclasses.field(default_factory=dict)
 
     def fresh(self, root: str) -> str:
         """``root``, with an underscore added until none of the kernel's
@@ -970,6 +975,10 @@ def _emit_coop_acc(
     state.coop_group[name] = (gid, dtypes)
     if any(k.arg == "fold" for k in call.keywords):
         state.coop_fold.add(name)
+    rows = next((k.value for k in call.keywords if k.arg == "rows"), None)
+    if rows is not None:
+        _, _, offset, end = ast.literal_eval(rows)
+        state.coop_rows[name] = (offset, end)
 
 
 def _emit_coop_materialize(
@@ -1863,6 +1872,7 @@ def _carry_step_words(
             return []
         gid = state.coop_group[root][0]
         m0 = state.coop_grid[root][0]
+        dead_rows = state.coop_rows.get(root)
     else:
         acc = next(
             (
@@ -1886,6 +1896,12 @@ def _carry_step_words(
             return []
         gid = int(ast.literal_eval(acc.args[0]))
         m0 = grid_origins(state, gid, ast.literal_eval(grid), atom)[0]
+        rows_kw = next((k.value for k in acc.keywords if k.arg == "rows"), None)
+        dead_rows = (
+            None
+            if rows_kw is None
+            else cast("tuple[str, int]", tuple(ast.literal_eval(rows_kw)[2:]))
+        )
     view = _step_view(call)
     loop_var = pipe.loop[0]
     # The view's every argument but K's origin and extent, and its outer
@@ -1903,7 +1919,15 @@ def _carry_step_words(
     ax = state.fresh("_ax")
     subs = {loop_var: ax}
     lines = [f"const int {ax} = {pipe.start};"]
-    gather = _StepGather(state, atom, *view, m0, state.fresh(f"_g{gid}"), subs)
+    gather = _StepGather(
+        state,
+        atom,
+        *view,
+        m0,
+        state.fresh(f"_g{gid}"),
+        subs,
+        dead_rows=dead_rows,
+    )
     pipe.gather = True
     first = gather.versions(lambda al: gather.load("w", "0", al))
     declared = [*gather.declare("w")]
@@ -2094,7 +2118,11 @@ class _StepGather:
     one's words, an address inside the view, which its row's mask (0 there,
     ~0 for a live row, set once per K tile) zeroes as the view's zero fill
     would: one AND per word, which a select per element in every step ran
-    2-8% slower than at 508 rows (M5 Max)."""
+    2-8% slower than at 508 rows (M5 Max).  Where nothing reads the op's
+    rows past M's loop end (``dead_rows``, M's tile offset and loop end,
+    ``EmitState.coop_rows``) and the view's live rows are the tile's, its
+    origin the offset and its extent and size the end, those rows keep the
+    last live row's words."""
 
     def __init__(
         self,
@@ -2108,6 +2136,7 @@ class _StepGather:
         m0: str,
         prefix: str,
         subs: dict[str, str] | None = None,
+        dead_rows: tuple[str, int] | None = None,
     ) -> None:
         self.p = prefix
         self.narrow = state.index32
@@ -2134,7 +2163,12 @@ class _StepGather:
         ptr = _ast_expr_to_msl(args[0], subs=subs)
         self.origin = f"(device const int8_t*)({ptr}) + ({' + '.join(terms)})"
         self.rows_live, self.stride, self.m0 = extents[0], strides[0], m0
-        self.rows_whole = whole[0]
+        #: Whether the rows past the live ones read zeros.
+        self.masked = not whole[0] and not (
+            dead_rows is not None
+            and _ast_expr_to_msl(args[1]) == dead_rows[0]
+            and all(_literal_int(a) == dead_rows[1] for a in args[2:4])
+        )
         lanes = operand_lanes(state, atom, "left")
         row_bases = {b for b, _ in lanes.rows}
         k_bases = {b for b, _ in lanes.cols}
@@ -2214,7 +2248,7 @@ class _StepGather:
                 if self.narrow
                 else f"device const int8_t* {p}r{i} = {p}a + (long){first} * {p}s + 2 * {kb};"
             )
-            if not self.rows_whole:
+            if self.masked:
                 lines.append(
                     f"const uint {p}mk{i} = {row} < ({self.rows_live}) ? ~0u : 0u;"
                 )
@@ -2278,9 +2312,10 @@ class _StepGather:
 
     def fill(self, tensor: str, prefix: str) -> list[str]:
         """``tensor``'s elements from the words ``{prefix}...``, each word ANDed
-        with its row's mask first where M's tiles aren't all whole."""
+        with its row's mask first where the rows past the live ones read zeros
+        (``masked``)."""
         lines = []
-        if not self.rows_whole:
+        if self.masked:
             for i, words in enumerate(self.words):
                 for j in range(len(words)):
                     word = f"{self.p}{prefix}{i}_{j}"
@@ -2288,7 +2323,7 @@ class _StepGather:
                         f"const {self._type()} {word}m = {word} & {self.p}mk{i};"
                     )
         for e, (i, j, b) in enumerate(self.elements):
-            word = f"{self.p}{prefix}{i}_{j}" + ("" if self.rows_whole else "m")
+            word = f"{self.p}{prefix}{i}_{j}" + ("m" if self.masked else "")
             if self.width == 8:
                 word += ".x" if b < 4 else ".y"
             lines.append(f"{tensor}[{e}] = as_type<char4>({word}).{'xyzw'[b % 4]};")
@@ -2340,7 +2375,7 @@ def _emit_step_run(
             "metal_mpp_stage_nibbles=3 over a K loop whose tiles aren't all whole",
         )
     p = state.fresh(f"_g{gid}")
-    gather = _StepGather(state, atom, *view, m0, p)
+    gather = _StepGather(state, atom, *view, m0, p, dead_rows=state.coop_rows.get(root))
     stage, tile = nibble.stage, nibble.tile
     pipe = state.nibble_pipes.get(tile)
     # The loop carries the words across its K tiles (:func:`_carry_step_words`):
