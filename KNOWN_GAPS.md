@@ -6315,3 +6315,58 @@ these labelled lines.
   Triton's, which only CUDA measurements can judge; the change that found
   the gap is about Metal.
 - Pinned by: none.
+
+## overlapping-captures-leave-the-streams-on-a-capture
+
+- Area: the autotuner's `capture_output` (`helion/autotuner/logger.py`),
+  every backend, in a process where two threads autotune at once (two
+  kernels first called from two threads: `_first_compile_lock` is per
+  bound kernel, and nothing serializes the searches of the process).
+- What is wrong: the capture redirects stdout and stderr of the whole
+  process and puts back at its exit what it found. Captures of two threads
+  do not leave in the order they entered: when thread A enters, B enters, A
+  leaves and B leaves, B saved A's capture file as "the stream" and
+  restores it after A has left. stdout and stderr then stay on that removed
+  file for the rest of the process, and what the process prints is lost.
+  With streams that have no descriptor (the Python-level capture),
+  `sys.stdout` and `sys.stderr` stay on A's `StringIO` in the same way.
+  Until then the two captures also take each other's text. Reproduced on
+  main at `a5e5b3a09` with two threads and three `threading.Event`s:
+
+  ```python
+  def a():
+      with capture_output():
+          a_in.set()
+          b_in.wait()
+      a_out.set()
+
+  def b():
+      a_in.wait()
+      with capture_output():
+          b_in.set()
+          a_out.wait()
+  ```
+
+  After both threads are joined, `os.fstat(sys.stdout.fileno())` is the
+  capture file's (`st_nlink == 0`), not the device stdout was opened on.
+- Since: on `main` when the entry was added.
+- Why deferred: the redirect is process-wide, so a capture cannot tell its
+  thread's output from another's, and no local change gives both threads
+  their text. A lock around the capture would hold one thread's compiles
+  and benchmarks while the other's run, which changes the timing of
+  programs that autotune from several threads today; letting only one
+  thread capture would leave the other's failure reports without their
+  compiler output.
+  Putting the streams back alone, with the text still crossed, takes the
+  capture's state out of the capture: a process-wide registry of the
+  active captures, in which the first one's saved descriptors outlive it
+  and a capture that leaves hands the streams to the newest one left. That
+  registry has to cover captures that found different streams (a
+  `sys.stdout` replaced between them, a descriptor-level capture beside a
+  Python-level one), the null device that a failed flush points the
+  descriptors at while another capture holds them, and the child forked
+  while another thread's capture is in the registry. It is a redesign of
+  the component, for a state that a rule on searches removes. Whether a
+  process runs one search at a time, or which of the above the autotuner
+  does, is a rule for searches as a whole and the user's decision.
+- Pinned by: none.
