@@ -459,16 +459,24 @@ def glmf_moe_tp4(
                         q_values,
                         extra_mask=q_used[:, None],
                     )
-                else:  # (two parts a task) the tile's part and its columns there
+                else:
+                    # (two parts a task) the tile's part and its columns there.
+                    # The values go to hidden order in registers ([T, 4 blocks,
+                    # 4 c, 8 m] -> [T, 4, m, c]) for contiguous columns: 16-byte
+                    # row stores instead of a 2-byte store per token at the
+                    # q_hidden columns (64 a thread a tile over 32 lanes)
+                    q_tokens = q_values.size(0)
                     hl.store(
                         routed_rows,
                         [
                             q_part.begin * (w2_parts // w2_tasks)
                             + q_n.begin // w2_part_tiles,
                             (q_where * tokens + q_t.index)[:, None],
-                            ((q_n.begin % w2_part_tiles) * 128 + q_hidden)[None, :],
+                            ((q_n.begin % w2_part_tiles) * 128 + q_phys)[None, :],
                         ],
-                        q_values,
+                        q_values.reshape(q_tokens, 4, 4, 8)
+                        .permute(0, 1, 3, 2)
+                        .reshape(q_tokens, 128),
                         extra_mask=q_used[:, None],
                     )
 
