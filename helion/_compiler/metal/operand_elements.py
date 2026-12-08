@@ -433,10 +433,12 @@ def clamp_past_end(
     offset: str,
     binds: Mapping[str, ast.expr],
     position: str,
+    last: int | None = None,
 ) -> list[ast.stmt]:
     """A computed operand's element statements ``stmts`` with each load
     that its M or N tile's ``mask`` guards reading, where the mask is off,
-    at the tile's first position ``offset`` instead of 0: such an element
+    at the tile's first position ``offset`` instead of 0, or at the loop's
+    ``last`` position where its end is known: such an element
     reaches only accumulator rows or columns past the tile's loop end (or
     past the tile, in a fragment wider than it), which the element loops
     never store, since they re-run the store's ``mask``.  Its value is
@@ -454,7 +456,12 @@ def clamp_past_end(
     Such an address (``tile.index // 2``) would be left neither masked nor
     clamped, and such a term (``tile.index < x.size(0)``) can admit an
     element past the end while it excludes the tile's first position,
-    whose address the kernel then never reads."""
+    whose address the kernel then never reads.  The loop's last position
+    lies inside its range too, and the smaller of ``index`` and ``last``, a
+    comparison and a select that narrow no index (a ``last`` past int32's
+    range widens a uint index to long), reads no mask: in the stepped W4A8
+    GEMM's element loops at 508 rows (M5 Max) the select on the mask ran
+    up to 3% slower."""
     assigned = {assign_target(s) for s in stmts}
     if mask not in assigned or index not in assigned:
         # A mask this thread holds as it stands, not the element's.
@@ -508,7 +515,9 @@ def clamp_past_end(
                         ast.Name(mask, ast.Load()),
                         ast.Name(index, ast.Load()),
                         ast.Name(offset, ast.Load()),
-                    ),
+                    )
+                    if last is None
+                    else parse_expr(f"({index} if {index} < {last} else {last})"),
                 )
             )
     for s in out:

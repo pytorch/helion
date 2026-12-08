@@ -48,6 +48,8 @@ from helion._testing.metal import chained_around_another
 from helion._testing.metal import mpp_only
 from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
+from helion._testing.metal import w4a8_rows
+from helion._testing.metal import w4a8_rows_args
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import mixed_dot
@@ -12001,6 +12003,55 @@ class TestMppNibbles(_MppCase):
                 if kernel is nibble_int8_acc:
                     ref = _d(xq) @ _nibble_codes(wpt, signed=True)[:, :k].T
                     torch.testing.assert_close(view.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    @_float_bits_fold
+    def test_rows_past_m_change_no_live_row(self) -> None:
+        """At 508 rows, whose last 64-row tile has 60 live ones, the stepped
+        form's rows past M read the loop's last row unmasked
+        (``operand_elements.clamp_past_end``; its gather's words too): every
+        live row is bit for bit the same as at 512 rows, whole tiles, over
+        the same leading rows, with and without a flat threadgroup.  An
+        activation view shifted past its tensor's end keeps its gather's row
+        masks: bit for bit the view form's."""
+        full = w4a8_rows_args(512, device=DEVICE)
+        part = (full[0][:508], full[1][:508], full[2], full[3], full[4][:508])
+        for config in (
+            {
+                "block_sizes": [64, 64],
+                "num_warps": 4,
+                "metal_mpp_stage_nibbles": 3,
+                "metal_mpp_stage_buffers": 2,
+            },
+            {
+                "block_sizes": [64, 64],
+                "num_warps": 4,
+                "metal_mpp_stage_nibbles": 3,
+                "metal_mpp_stage_buffers": 2,
+                "pid_type": "xyz",
+                "loop_orders": [[1, 0]],
+                "metal_flat_threadgroup": True,
+            },
+        ):
+            with self.subTest(config=config):
+                whole, _, _ = _run(w4a8_rows, full, helion.Config(**config))
+                live, code, msl = _run(w4a8_rows, part, helion.Config(**config))
+                self.assertIn("rows=('mask_0', 'indices_0', 'offset_0', 508)", code)
+                self.assertIn(
+                    "_clamped_indices_0 = ((indices_0 < 507) ? indices_0 : 507);", msl
+                )
+                torch.testing.assert_close(live, whole[:508], atol=0, rtol=0)
+        xq = torch.randint(-127, 128, (508, 512), dtype=torch.int8, device=DEVICE)
+        wpt = torch.randint(0, 256, (256, 256), dtype=torch.uint8, device=DEVICE)
+        base = {"block_sizes": [64, 64, 256], "num_warps": 4}
+        view, _, _ = _run(nibble_int8_acc_shifted, (xq, wpt), helion.Config(**base))
+        stepped, _, msl = _run(
+            nibble_int8_acc_shifted,
+            (xq, wpt),
+            helion.Config(**base, metal_mpp_stage_nibbles=3, metal_mpp_stage_buffers=2),
+        )
+        self.assertIn("_g0mk0", msl)
+        torch.testing.assert_close(stepped, view, atol=0, rtol=0)
 
     @_mpp_4bit_formats
     @_float_bits_fold
