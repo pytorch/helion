@@ -260,7 +260,12 @@ def enforce_dot_requirements(
             if env.backend_name == "pallas":
                 try:
                     bspec = env.config_spec.block_sizes.block_id_lookup(block_idx)
-                    min_size = min(min_size, bspec.size_hint)
+                    # BlockSpecs cannot exceed the extent, and update_min
+                    # requires a power of two. min(128, 20) is 20.
+                    capped = min(min_size, bspec.size_hint)
+                    if isinstance(capped, int) and capped > 0 and capped & (capped - 1):
+                        capped = 1 << (capped.bit_length() - 1)
+                    min_size = capped
                 except KeyError:
                     pass
             env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)

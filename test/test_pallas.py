@@ -181,6 +181,16 @@ def pallas_matmul_broadcast_bias(
 
 
 @helion.kernel(backend="pallas", static_shapes=True)
+def pallas_matmul_non_pow2_n(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m = x.size(0)
+    n = y.size(0)
+    out = torch.empty([n, m], device=x.device, dtype=torch.float32)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_n, tile_m] = (x[tile_m, :] @ y[tile_n, :].T).T
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
 def pallas_matmul_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """bf16 matmul kernel mirroring the perf harness's helion variant.
 
@@ -3735,6 +3745,14 @@ class TestPallas(TestCase):
         torch.testing.assert_close(result, expected, rtol=1e-2, atol=1e-2)
         # The bias block_spec_info must have None for dim 0 (not a grid index).
         self.assertIn("(None, 1)", code)
+
+    def test_dot_extent_below_min_dot_size_stays_a_power_of_two(self) -> None:
+        # N indexes rows in both y and out, so memory alignment requires only 8.
+        # The dot must raise that minimum to 16 for the 20-element extent.
+        x = torch.empty(16, 16, device=DEVICE, dtype=torch.float32)
+        y = torch.empty(20, 16, device=DEVICE, dtype=torch.float32)
+        spec = pallas_matmul_non_pow2_n.bind((x, y)).config_spec
+        self.assertEqual(spec.block_sizes[1].min_size, 16)
 
     def test_pallas_launcher_fast_path_hits_on_repeat_invocations(self) -> None:
         """Repeat calls on a cached static-shape kernel take the launcher fast path.
