@@ -2545,6 +2545,17 @@ class Backend(abc.ABC):
         base backend never does."""
         return frozenset()
 
+    def loop_axes_above(
+        self, every_root: int, per_root: Callable[[], int | None]
+    ) -> int:
+        """The thread axes the per-thread planner counts above a device loop
+        that no tile path holds: ``every_root``, every root's grid axes, by
+        default.  A backend that lays each root's loops out after its own
+        grid and the tile loops around them there may take ``per_root``,
+        those axes in the roots that run the loop when they agree (None
+        when they don't)."""
+        return every_root
+
     def shares_sibling_thread_axes(self) -> bool:
         """Whether sibling tile loops and mutually exclusive pid branches share
         CUDA thread axes: the dispatcher then widens narrower siblings to the
