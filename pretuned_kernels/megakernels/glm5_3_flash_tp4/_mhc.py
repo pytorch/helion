@@ -25,8 +25,10 @@ their host-side operands, scratch and outputs (``boundary_operands``,
   boundary's logits, their ``sinkhorn_init`` + ``sinkhorn_step`` ITERS - 1 times)
   -> ``comb_scratch``, its chunk root's operand. In every chunk task instead (20
   serial iterations before its all-reduce wait) it held the tail 1-7 us above one
-  request. The root's loop stays in each kernel's body (a helper function can't
-  hold a Helion loop).
+  request. At one request the MoE and dense tails keep the Sinkhorn in each chunk
+  task (``chunk``'s ``comb_tile``): there one more root cost the step 36 us served.
+  The root's loop stays in each kernel's body (a helper function can't hold a
+  Helion loop).
 
 The tails keep the per-split sums token-major ([8, S] tiles: ``mix_t``,
 ``gram_part``, ``sq_part``), so the split sums are warp-local reductions. Every
@@ -66,6 +68,7 @@ def chunk(
     ksplit=1,
     *,
     mix_t,
+    comb_tile=False,
 ):
     """Root body for the tile (tokens ``tt``, hidden chunk ``tc``): see the module
     docstring. ``parts``: the tensors [T, H] whose sum is the sublayer output (the
@@ -75,15 +78,36 @@ def chunk(
     [S, 8, 32]. Parts of 3 dims, [ksplit, T, H] (a K-split producer's partials; any
     ``ksplit``, 1 included), are summed split-major over the ranks (a fixed order). ``mix_t`` [8, 32, S]:
     the mixes token-major too (``finalize`` reads them), ``gram_part`` [8, 4, 4, S]
-    and ``sq_part`` [8, S] token-major. ``comb`` [T, 4, 4]: the final comb. Every
-    load is issued before any arithmetic or store."""
+    and ``sq_part`` [8, S] token-major. ``comb`` [T, 4, 4]: the final comb; with
+    ``comb_tile`` the tile's final comb itself, an [8, 4, 4] value (the caller's: one
+    request, below). Every load is issued before any arithmetic or store."""
     if parts[0].ndim == 3:
         xs = [p[s, tt, tc] for s in range(ksplit) for p in parts]
     else:
         xs = [p[tt, tc] for p in parts]
     rs = [r[tt, i, tc].to(torch.float32) for i in range(4)]
     pv = [post[tt, i] for i in range(4)]
-    cv = [comb[tt, k // 4, k % 4] for k in range(16)]  # [i, o] row-major
+    if comb_tile:
+        # its 16 entries as token vectors: masked sums over the 4 x 4 tile, exact
+        # (one nonzero term; a Sinkhorn comb is positive, so the zeros' sign
+        # never matters)
+        i4 = hl.arange(4)
+        cv = [
+            torch.sum(
+                torch.sum(
+                    torch.where(
+                        ((i4[:, None] == k // 4) & (i4[None, :] == k % 4))[None, :, :],
+                        comb,
+                        0.0,
+                    ),
+                    dim=2,
+                ),
+                dim=1,
+            )
+            for k in range(16)
+        ]
+    else:
+        cv = [comb[tt, k // 4, k % 4] for k in range(16)]  # [i, o] row-major
     fw = [fn_pad[:, i, tc] for i in range(4)]  # [32, C] bf16
     total = xs[0].to(torch.float32)
     for j in hl.static_range(len(xs) - 1):

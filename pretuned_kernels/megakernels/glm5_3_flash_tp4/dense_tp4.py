@@ -62,6 +62,7 @@ from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import clamped_swiglu_nvfp4
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import nvfp4_pairs
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import requests_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import trtllm_gen_w13
 from pretuned_kernels.megakernels.qwen3_5_moe_tp4._setup import _nvfp4_quant
 import torch
@@ -213,6 +214,9 @@ def glmf_dense_tp4(
     # down tasks, long before the down partials arrive: in every chunk task
     # instead (each 20 serial iterations before its all-reduce wait) it held the
     # tail 2 us at 4 requests, 3 at 8
+    # (one request: the chunk tasks below run the Sinkhorn themselves and do not
+    # wait for this root's task: a chunk task waiting for it cost the one-request
+    # step more than the tail it saves there)
     for cs_t in hl.tile(tokens, block_size=8):
         cs_c = comb[cs_t, :, :]
         if comb_in_raw:
@@ -225,21 +229,46 @@ def glmf_dense_tp4(
     # partials, hc_post, the next layer's hc_attn_pre -> its input, R', post',
     # comb'
     for tt, tc in hl.tile([tokens, hidden], block_size=[8, 128]):
-        _mhc.chunk(
-            remote_partials,
-            tt,
-            tc,
-            r,
-            post,
-            comb_s,
-            fn_pad,
-            r_new,
-            mix_part,
-            gram_part,
-            sq_part,
-            ksplit=down_splits,
-            mix_t=mix_t,
-        )
+        if requests_of(tokens) > 1:
+            _mhc.chunk(
+                remote_partials,
+                tt,
+                tc,
+                r,
+                post,
+                comb_s,
+                fn_pad,
+                r_new,
+                mix_part,
+                gram_part,
+                sq_part,
+                ksplit=down_splits,
+                mix_t=mix_t,
+            )
+        else:
+            # one request: the raw comb made final per chunk task (redundant
+            # across chunks, a few hundred FLOPs) before its all-reduce wait
+            cc = comb[tt, :, :]
+            if comb_in_raw:
+                cc = _mhc.sinkhorn_init(cc)
+                for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                    cc = _mhc.sinkhorn_step(cc)
+            _mhc.chunk(
+                remote_partials,
+                tt,
+                tc,
+                r,
+                post,
+                cc,
+                fn_pad,
+                r_new,
+                mix_part,
+                gram_part,
+                sq_part,
+                ksplit=down_splits,
+                mix_t=mix_t,
+                comb_tile=True,
+            )
     for tb, tn in hl.tile([tokens, hidden], block_size=[8, 512]):
         _mhc.finalize(
             tb,
