@@ -613,6 +613,52 @@ def held_partner_relu(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def two_column_sums(
+    x: torch.Tensor, y: torch.Tensor, out_x: torch.Tensor, out_y: torch.Tensor
+) -> None:
+    """Column sums of ``x`` and of ``y`` in one row loop: under the column
+    layout both folds share one private lane loop."""
+    n, m = x.shape
+    for cols in hl.tile(m):
+        ax = hl.zeros([cols], dtype=torch.float32)
+        ay = hl.zeros([cols], dtype=torch.float32)
+        for rows in hl.tile(n):
+            ax = ax + x[rows, cols].sum(0)
+            ay = ay + y[rows, cols].sum(0)
+        out_x[cols] = ax
+        out_y[cols] = ay
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def grid_softmax(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    """Softmax over the last axis of ``x + y`` on a three-axis grid, three
+    passes over each row (``MetalGridRowReductionHeuristic``'s seeds)."""
+    zs, ys, xs, rs = x.shape
+    for tile_z, tile_y, tile_x in hl.tile([zs, ys, xs]):
+        top = hl.full([tile_z, tile_y, tile_x], float("-inf"), dtype=torch.float32)
+        for tile_r in hl.tile(rs):
+            v = (
+                x[tile_z, tile_y, tile_x, tile_r].float()
+                + y[tile_z, tile_y, tile_x, tile_r].float()
+            )
+            top = torch.maximum(top, torch.amax(v, -1))
+        total = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(rs):
+            v = (
+                x[tile_z, tile_y, tile_x, tile_r].float()
+                + y[tile_z, tile_y, tile_x, tile_r].float()
+            )
+            total = total + torch.sum(torch.exp(v - top[:, :, :, None]), -1)
+        for tile_r in hl.tile(rs):
+            v = (
+                x[tile_z, tile_y, tile_x, tile_r].float()
+                + y[tile_z, tile_y, tile_x, tile_r].float()
+            )
+            p = torch.exp(v - top[:, :, :, None]) / total[:, :, :, None]
+            out[tile_z, tile_y, tile_x, tile_r] = p.to(out.dtype)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def row_and_column_sums(
     x: torch.Tensor, y: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
