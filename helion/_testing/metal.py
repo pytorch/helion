@@ -755,6 +755,83 @@ def lane_scale_rows_into(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def run_triple_groups(x4: torch.Tensor) -> torch.Tensor:
+    """``x4 * 3`` over [M, groups, lanes, P], each thread one run of P
+    consecutive elements of each of its groups, one ``hl.static_range``
+    step an element, masked where the tile of groups overhangs them: its
+    steps are straight-line runs (``lane_vectors.vector_straight_runs``)."""
+    m, ng, lanes, per = x4.shape
+    out = torch.empty_like(x4)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for v in hl.static_range(per):
+            out[tm, tg, :, v] = x4[tm, tg, :, v] * 3
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def run_kept_quads(x4: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """``x4 * 3`` over [M, groups, lanes, 4] where ``keep`` is nonzero, zero
+    elsewhere: each thread's four consecutive elements loaded and stored
+    under masks of their own, which ``keep`` gives before the first."""
+    m, ng, lanes, _ = x4.shape
+    out = torch.zeros_like(x4)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        k0 = keep[tm, tg, :, 0] != 0
+        k1 = keep[tm, tg, :, 1] != 0
+        k2 = keep[tm, tg, :, 2] != 0
+        k3 = keep[tm, tg, :, 3] != 0
+        a0 = hl.load(x4, [tm, tg, slice(None), 0], extra_mask=k0)
+        a1 = hl.load(x4, [tm, tg, slice(None), 1], extra_mask=k1)
+        a2 = hl.load(x4, [tm, tg, slice(None), 2], extra_mask=k2)
+        a3 = hl.load(x4, [tm, tg, slice(None), 3], extra_mask=k3)
+        hl.store(out, [tm, tg, slice(None), 0], a0 * 3, extra_mask=k0)
+        hl.store(out, [tm, tg, slice(None), 1], a1 * 3, extra_mask=k1)
+        hl.store(out, [tm, tg, slice(None), 2], a2 * 3, extra_mask=k2)
+        hl.store(out, [tm, tg, slice(None), 3], a3 * 3, extra_mask=k3)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def run_quant_groups(
+    x4: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-row symmetric int8 codes of x4 [M, K / 256, 32, 8] with each
+    256-group's code sum: a pass over the groups for the row's absolute
+    maximum, then one for the codes, each thread's eight consecutive
+    elements of a group as ``hl.static_range`` steps."""
+    m, ng, lanes, per = x4.shape
+    bm = hl.register_block_size(1, ng)
+    bg = hl.register_block_size(1, ng)
+    xq = torch.empty([m, ng, lanes, per], dtype=torch.int8, device=x4.device)
+    sx = torch.empty([m], dtype=torch.float16, device=x4.device)
+    xs = torch.empty([m, ng], dtype=torch.float32, device=x4.device)
+    for tm in hl.tile(m, block_size=1):
+        acc = hl.zeros([tm, bm, lanes], dtype=torch.float32)
+        for tr in hl.tile(ng, block_size=bm):
+            for v in hl.static_range(per):
+                acc = torch.maximum(acc, torch.abs(x4[tm, tr, :, v].to(torch.float32)))
+        row = torch.amax(torch.amax(acc, dim=-1), dim=-1)
+        sc = torch.clamp(row / 127.0, min=2.0**-24).to(torch.float16)
+        scf = sc.to(torch.float32)
+        for tg in hl.tile(ng, block_size=bg):
+            s = hl.zeros([tm, tg, lanes], dtype=torch.float32)
+            for v in hl.static_range(per):
+                x = x4[tm, tg, :, v].to(torch.float32) / scf[:, None, None]
+                q = torch.clamp(torch.round(x), -127.0, 127.0)
+                xq[tm, tg, :, v] = q.to(torch.int8)
+                s = s + q
+            xs[tm, tg] = torch.sum(s, dim=-1)
+        sx[tm] = sc
+    return xq, sx, xs
+
+
+#: run_quant_groups's config: 16 groups a step, one SIMD group each.
+RUN_QUANT_CONFIG = helion.Config(
+    block_sizes=[16, 16], num_warps=16, num_threads=[16, 16]
+)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def lane_copy_of_a_helper_name(_helion_vload4_selected: torch.Tensor) -> torch.Tensor:
     """``lane_copy`` with its input named like the vector load it calls."""
     out = torch.empty_like(_helion_vload4_selected)

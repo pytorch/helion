@@ -72,20 +72,72 @@ A run moves its loads ahead of its other lanes and its stores after them.
 So every buffer the body stores is stored once in it, isn't loaded in it,
 and shares no storage with another argument (``unshared``); the loop keeps
 its lanes otherwise.
+
+Straight-line runs (:func:`vector_straight_runs`): a thread's steps of an
+unrolled loop (``hl.static_range``) are statements, not lanes, and Metal
+moves a masked step's element alone, as it does a masked lane loop's.  Four
+masked loads ``n_i = tl.load(buf + (base + c + i), mask_i, other)`` of one
+block, or four masked stores ``tl.store(buf + (base + c + i), value_i,
+mask_i)``, are a run, and move as one vector access where ``base + c`` is a
+multiple of four elements for every value of its names (``_residue``), so
+that the vector is aligned wherever the buffer is.  A run-time test and
+fallback around each run cost what the vector saves, measured on a
+quantize of 6656- and 19968-wide rows.  So the top-level statement that
+holds a block's runs is versioned on one test of its buffers' alignment
+instead, uniform over the threads::
+
+    if (_helion_valigned4(buf, 0) && _helion_valigned4(out, 0)) {
+        ...
+        n_run = _helion_vrun4_at(buf, base + c, mask, other)
+        ...
+        n_0 = n_run[0]
+        ...
+        out_v0 = value_0
+        ...
+        out_v3 = value_3
+        _helion_vstore_run4(out, base2 + c2, mask, ..., mask, out_v0, ..., out_v3)
+    } else {
+        ... the statement as it was
+    }
+
+The vectors are registers of the buffer's element type, not per-thread
+arrays.  A run of a buffer every thread only reads, with a vector at
+element 0 and one mask, reads its vector where its mask holds and at
+element 0 elsewhere, as ``select_masked_loads`` reads a step's element;
+another run's vector access is under its masks, its elements' own accesses
+where one fails.  A
+load run's vector load goes as early in its block as the statements before
+it let it, so that the block's loads are in flight together rather than each
+behind the stores before it, which Metal doesn't move a device load across;
+each load then reads its element where it was.  A store run takes each value
+where it was, and its vector store goes after its base's last store, side
+by side with that base's other runs (past the statements after them, the
+quantize measured slower).  So the statements a run moves across may only
+compute per lane (no collective, barrier, atomic or control flow), keep the
+values of the run's offset, masks and fill and store none of the buffers
+they read, and store a loaded buffer only if it shares neither storage nor,
+as far as the call can tell, memory with another argument; a stored buffer
+must share neither, and be accessed there by no other than its base's
+stores of other elements.  The element types are a lane loop's and ``bfloat``, whose masked
+load keeps its type too (``m ? v : 0`` is a ``bfloat``).
 """
 
 from __future__ import annotations
 
 import ast
 import copy
+import math
 from typing import TYPE_CHECKING
+from typing import cast
 
+from ..ast_extension import clone_ast
 from .lane_fold import LANE_PUT
 from .lane_fold import is_lane_loop
 from .lane_fold import lane_extent
 from .lane_fold import load_mask_other
 from .lane_fold import names_in
 from .lane_fold import pointer_base
+from .lane_fold import subscript_read
 from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .masked_branch import lane_call
@@ -112,6 +164,12 @@ _VECTOR_TYPES = frozenset({"half", "float", "int", "uint"})
 #: The element types whose runs store as one vector: a store converts its
 #: value to the element type, as a run's array does.
 _STORE_TYPES = _VECTOR_TYPES | frozenset({"char", "uchar", "short", "ushort"})
+#: The element types whose straight-line runs load as one vector: a lane
+#: loop's, and ``bfloat``, whose masked load keeps its type too
+#: (:func:`vector_straight_runs`).
+_RUN_LOAD_TYPES = _VECTOR_TYPES | frozenset({"bfloat"})
+#: The element types whose straight-line runs store as one vector.
+_RUN_STORE_TYPES = _STORE_TYPES | frozenset({"bfloat"})
 #: The lane-array accesses a run's body may make besides per-lane calls
 #: (``lane_reduction``'s register stash, ``mpp_matmul``'s staged loads).
 _LANE_ARRAY_CALLS = frozenset({LANE_PUT, "_metal_lane_get"})
@@ -183,6 +241,72 @@ inline void _helion_vstore4(P base, long o, bool aligned, thread T (&v)[4], bool
         }
         if (k3) {
             base[o + 3] = v[3];
+        }
+    }
+}"""
+
+#: A straight-line run's vector load (:func:`vector_straight_runs`), its
+#: buffer the first argument: the run's elements as a vector, each where its
+#: mask holds and the fill elsewhere.
+RUN_LOAD = "_helion_vrun4"
+#: :data:`RUN_LOAD` of a buffer every thread only reads, with a vector at
+#: element 0, under one mask: one read at the run's offset where the mask
+#: holds and at 0 elsewhere, then the fill selected.
+RUN_LOAD_AT = "_helion_vrun4_at"
+RUN_LOADS = frozenset({RUN_LOAD, RUN_LOAD_AT})
+#: A straight-line run's vector store, its buffer the first argument.
+RUN_STORE = "_helion_vstore_run4"
+#: The straight-line runs' helpers, whose offsets are aligned to a vector
+#: (the version's test): vectors in the buffer's own element type, held in
+#: registers, never a per-thread array (which Metal miscompiles for bfloat,
+#: ``lane_fold.widen_bfloat_lane_arrays``).
+RUN_PREAMBLE = """template <typename E, typename O>
+inline vec<E, 4> _helion_vrun4_at(device const E* base, long o, bool k, O other) {
+    vec<E, 4> w = *(device const vec<E, 4>*)(base + (k ? o : 0));
+    return vec<E, 4>(k ? w[0] : E(other), k ? w[1] : E(other), k ? w[2] : E(other),
+                     k ? w[3] : E(other));
+}
+template <typename E, typename O>
+inline vec<E, 4> _helion_vrun4_at(constant E* base, long o, bool k, O other) {
+    vec<E, 4> w = *(constant vec<E, 4>*)(base + (k ? o : 0));
+    return vec<E, 4>(k ? w[0] : E(other), k ? w[1] : E(other), k ? w[2] : E(other),
+                     k ? w[3] : E(other));
+}
+template <typename E, typename O>
+inline vec<E, 4> _helion_vrun4(device const E* base, long o, bool k0, bool k1, bool k2,
+                               bool k3, O other) {
+    if (k0 && k1 && k2 && k3) {
+        return *(device const vec<E, 4>*)(base + o);
+    }
+    return vec<E, 4>(k0 ? base[o] : E(other), k1 ? base[o + 1] : E(other),
+                     k2 ? base[o + 2] : E(other), k3 ? base[o + 3] : E(other));
+}
+template <typename E, typename O>
+inline vec<E, 4> _helion_vrun4(constant E* base, long o, bool k0, bool k1, bool k2,
+                               bool k3, O other) {
+    if (k0 && k1 && k2 && k3) {
+        return *(constant vec<E, 4>*)(base + o);
+    }
+    return vec<E, 4>(k0 ? base[o] : E(other), k1 ? base[o + 1] : E(other),
+                     k2 ? base[o + 2] : E(other), k3 ? base[o + 3] : E(other));
+}
+template <typename E, typename V0, typename V1, typename V2, typename V3>
+inline void _helion_vstore_run4(device E* base, long o, bool k0, bool k1, bool k2,
+                                bool k3, V0 v0, V1 v1, V2 v2, V3 v3) {
+    if (k0 && k1 && k2 && k3) {
+        *(device vec<E, 4>*)(base + o) = vec<E, 4>(E(v0), E(v1), E(v2), E(v3));
+    } else {
+        if (k0) {
+            base[o] = v0;
+        }
+        if (k1) {
+            base[o + 1] = v1;
+        }
+        if (k2) {
+            base[o + 2] = v2;
+        }
+        if (k3) {
+            base[o + 3] = v3;
         }
     }
 }"""
@@ -521,12 +645,462 @@ class _LaneLoop:
         ]
 
 
+def vector_straight_runs(
+    stmts: list[ast.stmt],
+    tensor_types: dict[str, str],
+    unshared: frozenset[str],
+    read_only: frozenset[str],
+    wide: frozenset[str],
+    *,
+    reserved: Collection[str],
+) -> list[ast.stmt]:
+    """*stmts* with each top-level statement that holds straight-line runs
+    versioned on its buffers' alignment (:func:`is_alignment_version`):
+    where every one of them is aligned to a vector, a copy that moves each
+    run as one vector access, and the statement as it was otherwise (the
+    module docstring).  The kernel's whole body is versioned when its top
+    level holds a run.  ``unshared`` names the buffers that share neither a
+    storage nor, as far as the call can tell, memory with another argument
+    (``metal_jit``), across whose accesses a run may move; ``wide`` the
+    buffers with at least a vector's elements from their first; the others
+    are :func:`vector_lane_accesses`'s arguments."""
+    taken = set(reserved) | names_in(stmts)
+    assigned = _assignment_counts(stmts)
+
+    def vectorized(
+        body: list[ast.stmt],
+    ) -> tuple[list[ast.stmt], set[str], list[set[str]] | None]:
+        """*body* with its runs and its compound statements' runs moved, the
+        buffers of all of them, and those of each statement's own, or None
+        where the block itself holds a run (its statements then move)."""
+        out: list[ast.stmt] = []
+        each: list[set[str]] = []
+        for stmt in body:
+            inner: set[str] = set()
+            if isinstance(stmt, (ast.For, ast.While, ast.If)):
+                stmt = copy.copy(stmt)
+                stmt.body, in_body, _ = vectorized(stmt.body)
+                stmt.orelse, in_else, _ = vectorized(stmt.orelse)
+                inner = in_body | in_else
+            out.append(stmt)
+            each.append(inner)
+        block = _Block(out, tensor_types, unshared, read_only & wide, assigned, taken)
+        out = block.runs()
+        buffers = set().union(*each, block.buffers)
+        return out, buffers, None if block.buffers else each
+
+    def versioned(
+        body: list[ast.stmt], buffers: set[str], original: list[ast.stmt]
+    ) -> ast.stmt:
+        tests: list[ast.expr] = [
+            _call(VECTOR_ALIGNED, [_name(buf), ast.Constant(0)])
+            for buf in sorted(buffers)
+        ]
+        test = tests[0] if len(tests) == 1 else ast.BoolOp(ast.And(), tests)
+        # The copy shares the statements it left as they were: each version
+        # takes its own, which later passes rewrite in place.
+        return ast.If(
+            test=test,
+            body=cast("list[ast.stmt]", clone_ast(body)),
+            orelse=original,
+            lineno=0,
+        )
+
+    body, buffers, each = vectorized(stmts)
+    if each is None:
+        return [versioned(body, buffers, stmts)]
+    return [
+        versioned([new], inner, [stmt]) if inner else stmt
+        for stmt, new, inner in zip(stmts, body, each, strict=True)
+    ]
+
+
+def is_alignment_version(stmt: ast.stmt) -> bool:
+    """Whether *stmt* is :func:`vector_straight_runs`'s version of a
+    statement: an ``if`` on buffers' alignment at element 0, its body the
+    vector copy and its ``else`` the statement as it was."""
+    if not isinstance(stmt, ast.If):
+        return False
+    tests = (
+        stmt.test.values
+        if isinstance(stmt.test, ast.BoolOp) and isinstance(stmt.test.op, ast.And)
+        else [stmt.test]
+    )
+    return all(
+        isinstance(t, ast.Call)
+        and isinstance(t.func, ast.Name)
+        and t.func.id == VECTOR_ALIGNED
+        and len(t.args) == 2
+        and isinstance(t.args[1], ast.Constant)
+        and t.args[1].value == 0
+        for t in tests
+    )
+
+
+def _assignment_counts(stmts: list[ast.stmt]) -> dict[str, int]:
+    """How many times *stmts* assign each name, loop targets included."""
+    counts: dict[str, int] = {}
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            targets = (
+                node.targets
+                if isinstance(node, ast.Assign)
+                else [node.target]
+                if isinstance(node, (ast.AugAssign, ast.For))
+                else []
+            )
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    counts[target.id] = counts.get(target.id, 0) + 1
+    return counts
+
+
+class _Access:
+    """One masked load or store of a straight-line run's element: its
+    statement's position in the block, the element's offset from the run's
+    base, the loaded name or the stored value, and its mask."""
+
+    def __init__(
+        self, at: int, step: int, name_or_value: ast.expr | str, mask: ast.expr
+    ) -> None:
+        self.at, self.step, self.item, self.mask = at, step, name_or_value, mask
+
+
+class _Block:
+    """One block's straight-line runs (:meth:`runs`)."""
+
+    def __init__(
+        self,
+        body: list[ast.stmt],
+        tensor_types: dict[str, str],
+        unshared: frozenset[str],
+        read_only: frozenset[str],
+        assigned: dict[str, int],
+        taken: set[str],
+    ) -> None:
+        self.body = body
+        self.tensor_types = tensor_types
+        self.unshared = unshared
+        self.read_only = read_only
+        self.assigned = assigned
+        self.taken = taken
+        #: The buffers of the runs :meth:`runs` moves as vectors.
+        self.buffers: set[str] = set()
+
+    def _fresh(self, name: str) -> str:
+        while name in self.taken:
+            name += "_"
+        self.taken.add(name)
+        return name
+
+    def runs(self) -> list[ast.stmt]:
+        """The block with each run that qualifies moved as one vector access,
+        the others as they were."""
+        # (kind, buffer, base, fill) -> the accesses, in the block's order
+        found: dict[tuple[str, str, str, str], list[_Access]] = {}
+        parts: dict[tuple[str, str, str, str], tuple[ast.expr, ast.expr | None]] = {}
+        for at, stmt in enumerate(self.body):
+            if (
+                load := _vector_load(stmt, self.tensor_types, _RUN_LOAD_TYPES)
+            ) is not None:
+                name, buf, offset, mask, other = load
+                if self.assigned.get(name) != 1:
+                    continue
+                base, step = _split_step(offset)
+                key = ("load", buf, ast.dump(base), ast.dump(other))
+                found.setdefault(key, []).append(_Access(at, step, name, mask))
+                parts[key] = (base, other)
+            elif (
+                store := _vector_store(stmt, self.tensor_types, _RUN_STORE_TYPES)
+            ) is not None:
+                buf, offset, value, mask = store
+                base, step = _split_step(offset)
+                key = ("store", buf, ast.dump(base), "")
+                found.setdefault(key, []).append(_Access(at, step, value, mask))
+                parts[key] = (base, None)
+        before: dict[int, list[ast.stmt]] = {}
+        after: dict[int, list[ast.stmt]] = {}
+        replace: dict[int, list[ast.stmt]] = {}
+        for key, accesses in found.items():
+            kind, buf = key[0], key[1]
+            base, other = parts[key]
+            residue = _residue(base)
+            if residue is None:
+                continue
+            by_step = {a.step: a for a in accesses}
+            if len(by_step) != len(accesses):
+                continue  # one element accessed twice
+            used: set[int] = set()
+            for first in sorted(by_step):
+                run = [
+                    a
+                    for r in range(VECTOR_LANES)
+                    if (a := by_step.get(first + r)) is not None and a.step not in used
+                ]
+                # The run's vector is aligned wherever its buffer is.
+                if len(run) < VECTOR_LANES or not _aligned_at(residue, first):
+                    continue
+                # The same base's other elements: stores that never overlap
+                # the run's, which its vector store may move past, up to the
+                # last of them.
+                apart = {
+                    a.at for a in accesses if not first <= a.step < first + VECTOR_LANES
+                }
+                span = self._span(
+                    kind, buf, base, other, run, apart, max(a.at for a in accesses)
+                )
+                if span is None:
+                    continue
+                used.update(a.step for a in run)
+                self.buffers.add(buf)
+                self._emit(kind, buf, base, other, run, span, before, after, replace)
+        if not replace:
+            return self.body
+        out: list[ast.stmt] = []
+        for at, stmt in enumerate(self.body):
+            out.extend(before.get(at, []))
+            out.extend(replace.get(at, [stmt]))
+            out.extend(after.get(at, []))
+        return out
+
+    def _fixed(
+        self, base: ast.expr, other: ast.expr | None, run: list[_Access]
+    ) -> tuple[set[str], set[str]]:
+        """The names *run*'s offset, masks and fill read, and the buffers
+        they read: a scalar tensor's ``idx[0]`` (``lane_fold.subscript_read``)
+        and a load's."""
+        exprs = [base, *(a.mask for a in run), *([] if other is None else [other])]
+        nodes = [n for e in exprs for n in ast.walk(e)]
+        names = {n.id for n in nodes if isinstance(n, ast.Name)}
+        buffers = {b for n in nodes if (b := subscript_read(n)) is not None} | {
+            b
+            for n in nodes
+            if (load := tl_load(n)) is not None
+            and (b := pointer_base(load.args[0])) is not None
+        }
+        return names, buffers
+
+    def _keeps(
+        self,
+        kind: str,
+        buf: str,
+        fixed: tuple[set[str], set[str]],
+        at: int,
+        own: set[int],
+    ) -> bool:
+        """Whether statement *at* lets a run of *kind* over *buf* move across
+        it: it computes per lane, assigns none of the names the run's
+        offset, masks and fill read and stores none of the buffers they
+        read (nothing at all where one of those may share memory), stores
+        no loaded buffer that could share its storage, and touches a stored
+        buffer only by a store of *own*: the run's, or another of the run's
+        base that never overlaps them."""
+        names, buffers = fixed
+        stmt = self.body[at]
+        if not _per_lane(stmt) or names & set(_assignment_counts([stmt])):
+            return False
+        for node in ast.walk(stmt):
+            if (store := tl_store(node)) is not None:
+                target = pointer_base(store.args[0])
+                if target in buffers or not buffers <= self.unshared:
+                    return False
+                if kind == "load" and (target == buf or buf not in self.unshared):
+                    return False
+                if kind == "store" and target == buf and at not in own:
+                    return False
+            elif (load := tl_load(node)) is not None:
+                if kind == "store" and pointer_base(load.args[0]) == buf:
+                    return False
+            elif kind == "store" and subscript_read(node) == buf:
+                return False
+        return True
+
+    def _span(
+        self,
+        kind: str,
+        buf: str,
+        base: ast.expr,
+        other: ast.expr | None,
+        run: list[_Access],
+        apart: set[int],
+        last: int,
+    ) -> tuple[int, int] | None:
+        """Where *run*'s vector access goes: ``(start, end)``, the statement
+        a load run's vector load precedes and the one a store run's vector
+        store follows; or None where the run can't move as one.  Every
+        statement between the run's first and last access must keep it
+        (:meth:`_keeps`), and a stored buffer share storage with no other
+        argument.  A load run starts as early as the statements before it
+        keep it, and a store run ends at its base's last store (*last*) if the
+        statements up to it keep it: the block's vector loads are then in
+        flight together and its stores of a base side by side, rather than
+        each load behind the stores before it, which Metal doesn't move a
+        device load across.  A store moved further, past the statements that
+        follow its base's last one, measured slower."""
+        lo, hi = min(a.at for a in run), max(a.at for a in run)
+        if kind == "store" and buf not in self.unshared:
+            return None
+        fixed = self._fixed(base, other, run)
+        own = {a.at for a in run} | (apart if kind == "store" else set())
+        if not all(self._keeps(kind, buf, fixed, at, own) for at in range(lo, hi + 1)):
+            return None
+        if kind == "store":
+            end = hi
+            while end < last and self._keeps(kind, buf, fixed, end + 1, own):
+                end += 1
+            return lo, end if end == last else hi
+        while lo > 0 and self._keeps(kind, buf, fixed, lo - 1, own):
+            lo -= 1
+        return lo, hi
+
+    def _emit(
+        self,
+        kind: str,
+        buf: str,
+        base: ast.expr,
+        other: ast.expr | None,
+        run: list[_Access],
+        span: tuple[int, int],
+        before: dict[int, list[ast.stmt]],
+        after: dict[int, list[ast.stmt]],
+        replace: dict[int, list[ast.stmt]],
+    ) -> None:
+        """The statements that move *run* as one access over *span*
+        (:meth:`_span`, the module docstring), added to *before*, *after* and
+        *replace* by position.  The vector is aligned (the version's test),
+        so each access is a vector where its masks hold."""
+        lo, hi = span
+        offset = (
+            base
+            if run[0].step == 0
+            else ast.BinOp(_copy(base), ast.Add(), ast.Constant(run[0].step))
+        )
+        masks = [_copy(a.mask) for a in run]
+        if kind == "load":
+            assert isinstance(run[0].item, str) and other is not None
+            vector = self._fresh(f"{run[0].item}_run")
+            if buf in self.read_only and all(
+                ast.dump(m) == ast.dump(masks[0]) for m in masks
+            ):
+                # One read, masked or not: no branch around the vector.
+                load = _call(RUN_LOAD_AT, [_name(buf), offset, masks[0], _copy(other)])
+            else:
+                load = _call(RUN_LOAD, [_name(buf), offset, *masks, _copy(other)])
+            before.setdefault(lo, []).append(_assign(vector, load))
+            for r, a in enumerate(run):
+                assert isinstance(a.item, str)
+                replace[a.at] = [
+                    _assign(
+                        a.item,
+                        ast.Subscript(_name(vector), ast.Constant(r), ast.Load()),
+                    )
+                ]
+            return
+        values = []
+        for r, a in enumerate(run):
+            assert not isinstance(a.item, str)
+            value = self._fresh(f"{buf}_v{r}")
+            values.append(_name(value))
+            replace[a.at] = [_assign(value, a.item)]
+        after.setdefault(hi, []).append(
+            ast.Expr(_call(RUN_STORE, [_name(buf), offset, *masks, *values]))
+        )
+
+
+def _per_lane(stmt: ast.stmt) -> bool:
+    """Whether *stmt* is an assignment, a store or a lane-array write whose
+    calls compute per lane: no control flow, collective, barrier or atomic."""
+    if isinstance(stmt, ast.Assign):
+        if not all(isinstance(t, ast.Name) for t in stmt.targets):
+            return False
+    elif isinstance(stmt, ast.AugAssign):
+        if not isinstance(stmt.target, ast.Name):
+            return False
+    elif not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+        return False
+    return all(
+        lane_call(node)
+        or (isinstance(node.func, ast.Name) and node.func.id in _LANE_ARRAY_CALLS)
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call)
+    )
+
+
+def _split_step(offset: ast.expr) -> tuple[ast.expr, int]:
+    """*offset* as ``(base, step)``, its integer constant terms summed into
+    ``step``: ``base + 3 * 1`` is ``(base, 3)``, an offset without one
+    ``(offset, 0)``."""
+    if isinstance(offset, ast.BinOp) and isinstance(offset.op, (ast.Add, ast.Sub)):
+        constant = _constant(offset.right)
+        if constant is not None:
+            base, step = _split_step(offset.left)
+            return base, step + (
+                constant if isinstance(offset.op, ast.Add) else -constant
+            )
+    return offset, 0
+
+
+def _constant(expr: ast.expr) -> int | None:
+    """*expr*'s value if it is integer constants under ``+``, ``-`` and
+    ``*``, else None."""
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return expr.value
+    if isinstance(expr, ast.BinOp) and isinstance(
+        expr.op, (ast.Add, ast.Sub, ast.Mult)
+    ):
+        left, right = _constant(expr.left), _constant(expr.right)
+        if left is None or right is None:
+            return None
+        if isinstance(expr.op, ast.Add):
+            return left + right
+        return left - right if isinstance(expr.op, ast.Sub) else left * right
+    return None
+
+
+def _residue(expr: ast.expr) -> tuple[int, int] | None:
+    """``(modulus, value)`` with *expr* equal to ``value`` modulo ``modulus``
+    for every value of its names, where it is sums, differences and integer
+    multiples of names (a modulus of 0: the constant ``value``); None where
+    it is anything else."""
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return 0, expr.value
+    if isinstance(expr, (ast.Name, ast.Subscript)):
+        return 1, 0
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+        left, right = _residue(expr.left), _residue(expr.right)
+        if left is None or right is None:
+            return None
+        value = (
+            left[1] + right[1] if isinstance(expr.op, ast.Add) else left[1] - right[1]
+        )
+        return math.gcd(left[0], right[0]), value
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        left, right = _residue(expr.left), _residue(expr.right)
+        if left is None or right is None:
+            return None
+        for (m, v), (n, c) in ((left, right), (right, left)):
+            if n == 0:  # times the constant c
+                return m * abs(c), v * c
+        return 1, 0
+    return None
+
+
+def _aligned_at(residue: tuple[int, int], step: int) -> bool:
+    """Whether an offset of *residue* plus *step* is a multiple of
+    :data:`VECTOR_LANES` for every value of its names."""
+    modulus, value = residue
+    return modulus % VECTOR_LANES == 0 and (value + step) % VECTOR_LANES == 0
+
+
 def _vector_load(
-    stmt: ast.stmt, tensor_types: dict[str, str]
+    stmt: ast.stmt,
+    tensor_types: dict[str, str],
+    types: frozenset[str] = _VECTOR_TYPES,
 ) -> tuple[str, str, ast.expr, ast.expr, ast.expr] | None:
     """``(name, buffer, offset, mask, fill)`` of a statement
-    ``name = tl.load(buffer + offset, mask, fill)``, masked, whose value has
-    the buffer's element type, a vector type's."""
+    ``name = tl.load(buffer + offset, mask, fill)``, masked, of a buffer of
+    one of *types*, whose value has the buffer's element type where that is
+    a lane loop's vector type (:data:`_VECTOR_TYPES`)."""
     if not (
         isinstance(stmt, ast.Assign)
         and len(stmt.targets) == 1
@@ -546,7 +1120,7 @@ def _vector_load(
         return None
     buf = ptr.left.id
     dtype = tensor_types[buf]
-    if dtype not in _VECTOR_TYPES:
+    if dtype not in types:
         return None
     masked = load_mask_other(load)
     if masked is None or _always(masked[0]):
@@ -562,11 +1136,13 @@ def _vector_load(
 
 
 def _vector_store(
-    stmt: ast.stmt, tensor_types: dict[str, str]
+    stmt: ast.stmt,
+    tensor_types: dict[str, str],
+    types: frozenset[str] = _STORE_TYPES,
 ) -> tuple[str, ast.expr, ast.expr, ast.expr] | None:
     """``(buffer, offset, value, mask)`` of a statement
-    ``tl.store(buffer + offset, value, mask)``, masked, of a
-    :data:`_STORE_TYPES` buffer."""
+    ``tl.store(buffer + offset, value, mask)``, masked, of a buffer of one
+    of *types*."""
     if not isinstance(stmt, ast.Expr) or (store := tl_store(stmt.value)) is None:
         return None
     if len(store.args) < 2 or store.keywords:
@@ -577,7 +1153,7 @@ def _vector_store(
         and isinstance(ptr.op, ast.Add)
         and isinstance(ptr.left, ast.Name)
         and ptr.left.id in tensor_types
-        and tensor_types[ptr.left.id] in _STORE_TYPES
+        and tensor_types[ptr.left.id] in types
     ):
         return None
     if len(store.args) < 3 or _always(mask := store.args[2]):
@@ -656,6 +1232,14 @@ def _array(name: str, dtype: str) -> ast.stmt:
         ),
         lineno=0,
     )
+
+
+def _assign(name: str, value: ast.expr) -> ast.stmt:
+    return ast.Assign(targets=[ast.Name(name, ast.Store())], value=value, lineno=0)
+
+
+def _copy(expr: ast.expr) -> ast.expr:
+    return cast("ast.expr", clone_ast(expr))
 
 
 def _call(name: str, args: list[ast.expr]) -> ast.Call:

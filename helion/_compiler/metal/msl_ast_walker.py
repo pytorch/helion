@@ -65,8 +65,10 @@ from .lane_fold import is_lane_loop
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .lane_vectors import RUN_LOADS
 from .lane_vectors import VECTOR_ALIGNED
 from .lane_vectors import VECTOR_LOADS
+from .lane_vectors import is_alignment_version
 from .mpp_matmul import ACC_SEED
 from .mpp_matmul import FRAG_HOIST_LOOP
 from .mpp_matmul import FRAG_RUN
@@ -3616,7 +3618,7 @@ def read_only_buffers(
             node.args[1:2]
             if node.func.id in VECTOR_LOADS
             else node.args[:1]
-            if node.func.id == VECTOR_ALIGNED
+            if node.func.id in (VECTOR_ALIGNED, *RUN_LOADS)
             else []
         )
         if isinstance(arg, ast.Name)
@@ -3636,7 +3638,8 @@ def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
     statements between two compound ones in a block; a vector load of
     ``lane_vectors`` counts as a load), in no loop but lane loops, whose
     value, through the run's statements after it, a loop later in its block
-    reads.  A load in a device loop's body issues with its other iterations'
+    reads (in either copy of an alignment version, which holds the loop as
+    it was).  A load in a device loop's body issues with its other iterations'
     loads, and a run of several loads issues them together, so those stay
     unconditional; so does a load read only beside it or by a branch, where
     the MSL compiler sinks it into the masked region itself
@@ -3649,6 +3652,16 @@ def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
             for n in ast.walk(tree)
             if isinstance(n, ast.Name) and isinstance(n.ctx, ctx)
         }
+
+    def loops(stmt: ast.stmt) -> list[ast.stmt]:
+        """*stmt* if it is a loop; the loops of an alignment version's two
+        copies of a statement (``lane_vectors.is_alignment_version``)."""
+        if isinstance(stmt, (ast.For, ast.While)):
+            return [stmt]
+        if is_alignment_version(stmt):
+            assert isinstance(stmt, ast.If)
+            return [loop for s in (*stmt.body, *stmt.orelse) for loop in loops(s)]
+        return []
 
     def walk(block: list[ast.stmt], in_loop: bool) -> None:
         start = 0
@@ -3668,7 +3681,7 @@ def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
             vectors = any(
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id in VECTOR_LOADS
+                and node.func.id in (*VECTOR_LOADS, *RUN_LOADS)
                 for stmt in run
                 for node in ast.walk(stmt)
             )
@@ -3679,9 +3692,9 @@ def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
                     if names(stmt, ast.Load) & value:
                         value |= names(stmt, ast.Store)
                 if any(
-                    isinstance(later, (ast.For, ast.While))
-                    and names(later, ast.Load) & value
+                    names(loop, ast.Load) & value
                     for later in block[end:]
+                    for loop in loops(later)
                 ):
                     alone.add(id(load))
             if end < len(block):
