@@ -104,6 +104,48 @@ METAL_BARRIER_CHOICES = ("per_tile", "ticketed")
 #: default, as before the key: a None over such a row rolls.
 METAL_LANE_WALK = "metal_lane_walk"
 
+#: How an MPP op reads an operand that is the 4-bit view of packed bytes
+#: beside an int8 operand (signed codes, ``mpp_matmul.stages_nibbles``).  0,
+#: the default and the meaning of a config without the key, reads the view
+#: itself, each SIMD group of the op loading its codes from device memory (as
+#: before the key).  1 and 2 have every thread of the threadgroup copy its
+#: share of each K tile's bytes into one threadgroup tile that all the op's
+#: SIMD groups read, behind a barrier before and after each run, so a weight
+#: byte leaves device memory once per tile rather than once per SIMD group's
+#: rows: 1 expands the codes to int8 as it writes them, 2 writes the bytes as
+#: they are, which the op reads as MPP's 4-bit type.  3 expands them to int8
+#: in a K order of its own, each 32 codes' even positions before the odd ones,
+#: which three operations per four codes write, and runs the op as each SIMD
+#: group's own 16-row op stepping K by 32 over the tile, its activation built
+#: in registers in the same K order (``mpp_matmul.steps_nibbles``); a tile it
+#: doesn't fit (:func:`steps_fit`) takes 1 instead.
+METAL_MPP_STAGE_NIBBLES = "metal_mpp_stage_nibbles"
+METAL_MPP_STAGE_NIBBLES_CHOICES = (0, 1, 2, 3)
+#: ``metal_mpp_stage_nibbles=3``'s op: each SIMD group's 16 rows, by a K step
+#: of 32 codes; the tile's columns are the op's N, 32 or 64, the widths it
+#: was validated at.
+STEP_ROWS = 16
+STEP_K = 32
+STEP_COLUMNS = (32, 64)
+#: The codes ``metal_mpp_stage_nibbles=3`` stages at a time over two tiles
+#: (``metal_mpp_stage_buffers=2``): half a 256-code K tile, four steps, one
+#: body of the rolled step loop.
+STEP_HALF = 128
+
+#: The threadgroup tiles a K loop of ops that stage a 4-bit view
+#: (``metal_mpp_stage_nibbles``) alternates.  1, the default and the meaning
+#: of a config without the key, copies each K tile into one tile, between a
+#: barrier before and after each run; 2 copies each K tile into the tile the
+#: previous run didn't read, from registers each thread read its chunks into
+#: during the previous K tile, and reads the next K tile's (software
+#: pipelining, ``msl_ast_walker._pipeline_nibble_stages``), so the loads are
+#: in flight across the run and each run needs one barrier, before it.  Under
+#: ``metal_mpp_stage_nibbles=3`` the two tiles hold the halves of each K tile
+#: (:data:`STEP_HALF` codes), each written from registers read during the
+#: previous half, one barrier per half.
+METAL_MPP_STAGE_BUFFERS = "metal_mpp_stage_buffers"
+METAL_MPP_STAGE_BUFFERS_CHOICES = (1, 2)
+
 #: The most lanes per thread ``metal_lane_walk`` keeps a row in, at the
 #: config's threadgroup budget: past it the row rolls, as a vocabulary-wide
 #: one (202048 elements, 198 lanes on 1024 threads) does.  Each lane holds
@@ -217,6 +259,11 @@ class MetalKernelFacts:
     #: (``fragment_mma.column_loops``), which ``nax_matmul_heuristic``'s seed
     #: runs before the loop it is nested in.
     fragment_column_loops: frozenset[int] = frozenset()
+    #: The MPP matmuls whose rhs is the 4-bit view of signed codes beside an
+    #: int8 lhs, which ``metal_mpp_stage_nibbles`` can stage
+    #: (``mpp_matmul.nibble_stageable``): ``(m, n, k)`` blocks of each
+    #: (``nibble_stage_heuristic``).
+    nibble_matmuls: tuple[tuple[int, int, int], ...] = ()
     #: The reduction dims codegen can walk in lanes when they stay persistent
     #: (``MetalBackend.create_reduction_strategy``): a static extent, which
     #: fixes the lanes at codegen, and, beside other reduction dims (a padded
@@ -288,6 +335,56 @@ def metal_barrier(config: Mapping[str, object]) -> object:
 def metal_matmul(config: Mapping[str, object]) -> object:
     """The config's ``metal_matmul``, ``"mpp"`` when it has none."""
     return config.get(METAL_MATMUL, METAL_MATMUL_CHOICES[0])
+
+
+def metal_mpp_stage_nibbles(config: Mapping[str, object]) -> int:
+    """The config's ``metal_mpp_stage_nibbles``, 0 when it has none."""
+    value = config.get(METAL_MPP_STAGE_NIBBLES, METAL_MPP_STAGE_NIBBLES_CHOICES[0])
+    assert isinstance(value, int)
+    return value
+
+
+def steps_fit(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    """Whether ``metal_mpp_stage_nibbles=3`` fits *config*'s tile of every
+    matmul with a 4-bit operand (``MetalKernelFacts.nibble_matmuls``): rows
+    of :data:`STEP_ROWS` per SIMD group, columns of :data:`STEP_COLUMNS`,
+    and K blocks of whole :data:`STEP_HALF`-code halves, as far as the
+    config's block sizes say; a block of the kernel's own fixed size, which
+    the config doesn't hold, codegen checks (``mpp_matmul._acc_expr``)."""
+    sizes = config.get("block_sizes")
+    if not (isinstance(sizes, (list, tuple)) and all(type(v) is int for v in sizes)):
+        return True
+    # Threads of the config's own lay the tile out over other SIMD groups than
+    # num_warps: codegen checks the rows it gets (``mpp_matmul._acc_expr``),
+    # while N and K are checked here at any thread count.
+    threads = config.get("num_threads")
+    own_threads = isinstance(threads, (list, tuple)) and any(threads)
+    warps = tile_warps(config_spec, config)
+    blocks = config_spec.block_sizes
+    tunable = set(blocks.valid_block_ids())
+
+    def size(block_id: int) -> object:
+        index = blocks.block_id_to_index(block_id) if block_id in tunable else None
+        if index is None or index >= len(sizes):
+            return None
+        return sizes[index]
+
+    for m, n, k in kernel_facts(config_spec).nibble_matmuls:
+        rows, columns, codes = size(m), size(n), size(k)
+        if not own_threads and isinstance(rows, int) and rows != STEP_ROWS * warps:
+            return False
+        if isinstance(columns, int) and columns not in STEP_COLUMNS:
+            return False
+        if isinstance(codes, int) and codes % STEP_HALF:
+            return False
+    return True
+
+
+def metal_mpp_stage_buffers(config: Mapping[str, object]) -> int:
+    """The config's ``metal_mpp_stage_buffers``, 1 when it has none."""
+    value = config.get(METAL_MPP_STAGE_BUFFERS, METAL_MPP_STAGE_BUFFERS_CHOICES[0])
+    assert isinstance(value, int)
+    return value
 
 
 def metal_lane_walk(config: Mapping[str, object]) -> bool:
@@ -789,6 +886,8 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_SHARE,
             METAL_BARRIER,
             METAL_LANE_WALK,
+            METAL_MPP_STAGE_NIBBLES,
+            METAL_MPP_STAGE_BUFFERS,
         }
     )
 
@@ -802,14 +901,23 @@ class MetalSearchSurface(BackendSearchSurface):
         operand is a device view a threadgroup tile can hold;
         ``metal_fragment_share`` where every matmul's computed rhs can be
         shared on the 16x16 atom; ``metal_barrier`` where an
-        ``hl.barrier()`` separates two roots; and ``metal_lane_walk`` where
+        ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
         a reduction's row is wider than its threads and narrow enough to
-        walk in lanes (:func:`lane_walk_blocks`)."""
+        walk in lanes (:func:`lane_walk_blocks`); and
+        ``metal_mpp_stage_nibbles`` where an MPP matmul's operand is the 4-bit
+        view of signed codes beside an int8 operand."""
         fields: dict[str, ConfigSpecFragment] = {}
         if kernel_facts(config_spec).tile_barrier:
             fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
         if lane_walk_blocks(config_spec):
             fields[METAL_LANE_WALK] = EnumFragment((False, True))
+        if kernel_facts(config_spec).nibble_matmuls:
+            fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(
+                METAL_MPP_STAGE_NIBBLES_CHOICES
+            )
+            fields[METAL_MPP_STAGE_BUFFERS] = EnumFragment(
+                METAL_MPP_STAGE_BUFFERS_CHOICES
+            )
         choices = matmul_choices(config_spec)
         if len(choices) == 1:
             return fields
@@ -840,12 +948,17 @@ class MetalSearchSurface(BackendSearchSurface):
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
         """The default config leaves ``metal_matmul``, ``metal_barrier``,
-        ``metal_tabulate_max_entries``, ``metal_lane_walk`` and unstaged
-        ``range_num_stages`` out, as before they were searched: a config
-        without them means MPP, a per-tile barrier where one applies, no
-        tables, rolled wide rows and no prefetch."""
+        ``metal_tabulate_max_entries``, ``metal_lane_walk``,
+        ``metal_mpp_stage_nibbles`` and unstaged ``range_num_stages`` out, as
+        before they were searched: a config without them means MPP, a
+        per-tile barrier where one applies, no tables, rolled wide rows,
+        4-bit views read in place and no prefetch."""
         if not metal_lane_walk(config.config):
             config.config.pop(METAL_LANE_WALK, None)
+        if metal_mpp_stage_nibbles(config.config) == 0:
+            config.config.pop(METAL_MPP_STAGE_NIBBLES, None)
+        if metal_mpp_stage_buffers(config.config) == 1:
+            config.config.pop(METAL_MPP_STAGE_BUFFERS, None)
         if metal_matmul(config.config) == METAL_MATMUL_CHOICES[0]:
             config.config.pop(METAL_MATMUL, None)
         if metal_barrier(config.config) == METAL_BARRIER_CHOICES[0]:
@@ -1018,6 +1131,22 @@ class MetalSearchSurface(BackendSearchSurface):
             config_spec, config
         )
 
+    def normalize_after_sequences(
+        self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+    ) -> None:
+        super().normalize_after_sequences(config_spec, config, fix_invalid=fix_invalid)
+        if metal_mpp_stage_nibbles(config) == 3 and not steps_fit(config_spec, config):
+            # Stepping K over the tile takes each SIMD group's 16 rows; any
+            # other tile stages the codes as int8 for the whole threadgroup's
+            # op.
+            if not fix_invalid:
+                raise InvalidConfig(
+                    f"{METAL_MPP_STAGE_NIBBLES}=3 needs {STEP_ROWS} rows of each "
+                    f"4-bit matmul's tile per SIMD group, {STEP_COLUMNS} columns "
+                    f"and K blocks of whole {STEP_HALF}-code halves"
+                )
+            config[METAL_MPP_STAGE_NIBBLES] = 1
+
     def normalize_knobs(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
@@ -1026,6 +1155,8 @@ class MetalSearchSurface(BackendSearchSurface):
             (METAL_BARRIER, METAL_BARRIER_CHOICES),
             (METAL_TABULATE, METAL_TABULATE_CHOICES),
             (METAL_FRAGMENT_ROW_SPLIT, METAL_FRAGMENT_ROW_SPLIT_CHOICES),
+            (METAL_MPP_STAGE_NIBBLES, METAL_MPP_STAGE_NIBBLES_CHOICES),
+            (METAL_MPP_STAGE_BUFFERS, METAL_MPP_STAGE_BUFFERS_CHOICES),
         ):
             if key not in config:
                 continue
@@ -1049,6 +1180,13 @@ class MetalSearchSurface(BackendSearchSurface):
                 if not fix_invalid:
                     raise InvalidConfig(f"{key} must be a bool, got {value!r}")
                 del config[key]
+        # MPP's own ops stage 4-bit views, and only staged views alternate
+        # tiles: a config without them drops the keys, so it renders and
+        # caches as one that never named them.
+        if metal_matmul(config) != "mpp":
+            config.pop(METAL_MPP_STAGE_NIBBLES, None)
+        if not metal_mpp_stage_nibbles(config):
+            config.pop(METAL_MPP_STAGE_BUFFERS, None)
         if metal_matmul(config) != "fragment":
             # Tables are read, operands hoisted and rows split by fragment
             # runs only.

@@ -995,6 +995,10 @@ def _generate_msl_kernel(
     # such layout per SIMD group along z.
     split = _k_split(body_stmts)
     grid = _grid_runs(body_stmts)
+    # Each SIMD group's op of the stepped form gathers its left input by lane
+    # (``msl_ast_walker._StepGather``) over its SIMD group's rows, which reads
+    # the lane and SIMD group attributes the kernel's signature then declares.
+    stepped = _stepped_runs(body_stmts)
     row_split, row_base, nax = _fragment_row_split(body_stmts)
     assert split == 1 or row_split == 1, (split, row_split)
     simdgroups = split * row_split
@@ -1265,9 +1269,9 @@ def _generate_msl_kernel(
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
-    if uses_registers or mpp_line_layouts:
+    if uses_registers or mpp_line_layouts or stepped:
         attributes.append(("uint", REGISTER_LANE, "thread_index_in_simdgroup"))
-    if simdgroups > 1 or grid or mpp_line_layouts:
+    if simdgroups > 1 or grid or mpp_line_layouts or stepped:
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
@@ -1928,6 +1932,26 @@ def _grid_runs(body_stmts: list[ast.stmt]) -> bool:
         and any(k.arg == "grid" for k in node.keywords)
         for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
     )
+
+
+def _stepped_runs(body_stmts: list[ast.stmt]) -> bool:
+    """Whether the body has MPP runs of the stepped form
+    (``mpp_matmul.steps_nibbles``): form 3 of their ``nibbles`` keyword."""
+    for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == RUN
+        ):
+            continue
+        for k in node.keywords:
+            if (
+                k.arg == "nibbles"
+                and isinstance(k.value, ast.List)
+                and ast.literal_eval(k.value.elts[3]) == 3
+            ):
+                return True
+    return False
 
 
 def _k_split(body_stmts: list[ast.stmt]) -> int:

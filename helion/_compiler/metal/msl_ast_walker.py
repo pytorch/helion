@@ -79,6 +79,7 @@ from .mpp_matmul import REG_RUN
 from .mpp_registers import emit_register_combine
 from .mpp_registers import emit_register_run
 from .mpp_registers import grid_origins
+from .mpp_registers import operand_lanes
 from .mpp_registers import register_atom
 from .mpp_registers import register_split_runs
 from .msl_expr import DEVICE_BARRIER
@@ -89,6 +90,8 @@ from .msl_phases import PHASE_NAMESPACE
 from .msl_reduction import REDUCTION_NAMESPACE
 from .operand_elements import SIMDGROUP
 from .operand_elements import split_range
+from .search_surface import STEP_HALF
+from .search_surface import STEP_K
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -191,6 +194,7 @@ class EmitState:
     #: The value and storage types of the element it writes as bits, if it
     #: does (``coop_bits``).
     put_bits: tuple[str, str] | None = None
+
     #: Each grid run's group to its tile's type, rows and K positions
     #: (``mpp_registers._emit_grid``).
     grid_runs: dict[int, tuple[str, int, int]] = dataclasses.field(default_factory=dict)
@@ -294,6 +298,10 @@ class EmitState:
     #: (``fragment_mma.pipeline_tile_copies``): sibling loops that share a
     #: tile (``fragment_mma.tile_buffer``) name their registers apart.
     tile_pipes: dict[str, int] = dataclasses.field(default_factory=dict)
+    #: Each 4-bit view's tile that a K loop being emitted pipelines
+    #: (:func:`_pipeline_nibble_stages`), by tile name: the registers its copy
+    #: reads ahead into and the loop that alternates its two tiles.
+    nibble_pipes: dict[str, NibblePipe] = dataclasses.field(default_factory=dict)
 
     def barrier(self, parts: list[str], pad: str) -> None:
         """Emit a threadgroup barrier at this point of the body."""
@@ -908,6 +916,51 @@ def _coop_view(
     specializes on (1-3% of the MG1.5 int8 x int4b GEMM, M5 Max).
     """
     ptr = _ast_expr_to_msl(args[0])
+    decls, live, extents, strides, terms = _view_bounds(
+        args, var, tile_dims, blocks, outer, k_dim, k_shift, k_tail, views, whole
+    )
+    if dtype in NIBBLE_FORMATS:
+        # Two 4-bit elements to a byte (``mpp_matmul.View.nibbles``): the
+        # origin, an even element offset, halves to the byte it starts at.
+        base = f"(device uchar*)({ptr}) + (({' + '.join(terms)}) / 2)"
+    else:
+        base = _typed(f"{ptr} + ({' + '.join(terms)})", "device", dtype)
+    # Handle dims are innermost first.
+    if strides[1] == "1":
+        dims, handle_strides = f"{extents[1]}, {extents[0]}", f"1, {strides[0]}"
+    else:
+        assert strides[0] == "1", "an MPP view without a unit stride"
+        dims, handle_strides = f"{extents[0]}, {extents[1]}", f"1, {strides[1]}"
+    shape = (
+        f"extents<int32_t, {dims}>"
+        if all(whole) and k_shift == "0"
+        else "dextents<int32_t, 2>"
+    )
+    handle = (
+        f"auto {var} = tensor<device {dtype}, {shape}, tensor_inline>("
+        f"{base}, {shape}({'' if shape.startswith('extents') else dims}), "
+        f"metal::array<int32_t, 2>({{{handle_strides}}}));"
+    )
+    return decls, live, handle
+
+
+def _view_bounds(
+    args: list[ast.expr],
+    var: str,
+    tile_dims: tuple[bool, bool],
+    blocks: tuple[int, int],
+    outer: list[ast.expr],
+    k_dim: int | None,
+    k_shift: str,
+    k_tail: bool,
+    views: set[str],
+    whole: tuple[bool, bool],
+    subs: dict[str, str] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """A device view's 64-bit declarations, the terms that test it is live,
+    each dim's live length from its origin capped at its block, each dim's
+    stride, and the terms of its origin's offset (:func:`_coop_view`), its
+    names read through ``subs``; the buffer it views joins ``views``."""
     root = args[0]
     while isinstance(root, ast.BinOp):
         root = root.left
@@ -919,7 +972,9 @@ def _coop_view(
     extents: list[str] = []
     strides: list[str] = []
     for d in range(2):
-        o, e, size, stride = (_ast_expr_to_msl(a) for a in args[1 + 4 * d : 5 + 4 * d])
+        o, e, size, stride = (
+            _ast_expr_to_msl(a, subs=subs) for a in args[1 + 4 * d : 5 + 4 * d]
+        )
         strides.append(stride)
         if d == k_dim and k_shift != "0":
             o = f"({o}) + {k_shift}"
@@ -946,34 +1001,727 @@ def _coop_view(
     terms = [f"{origins[0]} * {strides[0]}", f"{origins[1]} * {strides[1]}"]
     for j, entry in enumerate(outer):
         assert isinstance(entry, ast.Tuple)
-        idx, size, stride = (_ast_expr_to_msl(a) for a in entry.elts)
+        idx, size, stride = (_ast_expr_to_msl(a, subs=subs) for a in entry.elts)
         xv = f"{var}_x{j}"
         decls.append(f"long {xv} = (long)({idx});")
         live.append(f"0 <= {xv} && {xv} < (long)({size})")
         terms.append(f"{xv} * {stride}")
-    if dtype in NIBBLE_FORMATS:
-        # Two 4-bit elements to a byte (``mpp_matmul.View.nibbles``): the
-        # origin, an even element offset, halves to the byte it starts at.
-        base = f"(device uchar*)({ptr}) + (({' + '.join(terms)}) / 2)"
-    else:
-        base = _typed(f"{ptr} + ({' + '.join(terms)})", "device", dtype)
-    # Handle dims are innermost first.
-    if strides[1] == "1":
-        dims, handle_strides = f"{extents[1]}, {extents[0]}", f"1, {strides[0]}"
-    else:
-        assert strides[0] == "1", "an MPP view without a unit stride"
-        dims, handle_strides = f"{extents[0]}, {extents[1]}", f"1, {strides[1]}"
-    shape = (
-        f"extents<int32_t, {dims}>"
-        if all(whole) and k_shift == "0"
-        else "dextents<int32_t, 2>"
+    return decls, live, extents, strides, terms
+
+
+class _NibbleStage:
+    """The copy of a 4-bit view's tile of signed codes into a threadgroup
+    tile, as int8 or (not ``expand``) as the packed bytes
+    (``mpp_matmul.stages_nibbles``), and the op's handle of that tile.
+
+    The view's dims and bounds are :func:`_coop_view`'s: K at unit stride,
+    two codes to a byte, the even code in the low nibble.  The tile holds a
+    row per element of the other dim, N, ``pitch`` bytes apart, its codes in
+    K order.  The threads of the threadgroup take its 16-byte chunks of 32
+    codes, consecutive threads consecutive chunks of a row, so a row's bytes
+    are read together.  A thread splits each byte's nibbles into two bytes,
+    which ``((c ^ 8) + 0x78) ^ 0x80`` turns into the code's value as int8,
+    ``(c ^ 8) - 8`` (four bytes to a word, with no carry between them), and
+    stores the 32 values as two 16-byte words; or it stores the 16 bytes as
+    they are, which the op reads as MPP's 4-bit type.  A code past a dim's
+    live length, or under an outer index outside its dim, is written as 0,
+    which adds nothing to the product: a chunk whose codes lie past K's live
+    length, or whose address isn't 16-byte aligned, is read a byte at a
+    time.
+
+    Form 3 (``mpp_matmul.steps_nibbles``) stores each chunk's 32 values in
+    the tile's own K order, the low nibbles' 16 codes (the even K positions)
+    and then the high nibbles' (the odd ones), which ``((u & 0x0f) + 0x78) ^
+    0x80`` of ``u = c ^ 8`` gives for both at once, three operations per
+    four codes; with two tiles (``halves``) a copy writes one half of the K
+    tile's chunks of each row, :data:`STEP_HALF` codes, into its own tile."""
+
+    def __init__(
+        self,
+        args: list[ast.expr],
+        var: str,
+        tile_dims: tuple[bool, bool],
+        blocks: tuple[int, int],
+        outer: list[ast.expr],
+        pitch: int,
+        form: int,
+        *,
+        views: set[str],
+        whole: tuple[bool, bool],
+        halves: bool = False,
+        threads: int | None = None,
+    ) -> None:
+        self.args, self.tile_dims, self.blocks, self.outer = (
+            args,
+            tile_dims,
+            blocks,
+            outer,
+        )
+        self.views, self.whole, self.var = views, whole, var
+        _, _, self.extents, self.strides, _ = self._bounds(None)
+        self.k = 0 if self.strides[0] == "1" else 1
+        assert self.strides[self.k] == "1", "a 4-bit view without a unit stride on K"
+        self.codes, self.rows = blocks[self.k], blocks[1 - self.k]
+        assert self.codes % 32 == 0 and pitch % 16 == 0
+        self.chunks = self.codes // 32
+        self.expand, self.permute = form in (1, 3), form == 3
+        self.halves = halves
+        self.span = STEP_HALF // 32 if halves else self.chunks
+        self.total = self.rows * self.span
+        # A half's chunks by row where the threads split the rows evenly:
+        # each thread takes chunks of one row (:meth:`_half_chunks`), whose
+        # reads walk one row's contiguous bytes; otherwise chunks go by index.
+        self.per_row = None
+        if halves and threads is not None and threads % self.rows == 0:
+            per_row = threads // self.rows
+            if self.span % per_row == 0:
+                self.per_row = per_row
+        self.var, self.pitch = var, pitch
+        self.loop_var, self.step, self.end = "", "", ""
+
+    def _bounds(
+        self, subs: dict[str, str] | None
+    ) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+        return _view_bounds(
+            self.args,
+            self.var,
+            self.tile_dims,
+            self.blocks,
+            self.outer,
+            None,
+            "0",
+            True,
+            self.views,
+            self.whole,
+            subs,
+        )
+
+    def declarations(self) -> list[str]:
+        """The view's 64-bit declarations at this K tile, which its handle's
+        extents read where a dim isn't a tile's (:func:`_view_bounds`)."""
+        return self._bounds(None)[0]
+
+    def bounds(self, subs: dict[str, str] | None = None) -> list[str]:
+        """The tile's first byte, a row's bytes, whether the view is live,
+        K's and N's live lengths and whether 16-byte words can be read, the
+        view's names read through ``subs``."""
+        v, k = self.var, self.k
+        decls, live, extents, strides, terms = self._bounds(subs)
+        ptr = _ast_expr_to_msl(self.args[0], subs=subs)
+        return [
+            *decls,
+            (
+                f"device const uchar* {v}_src = (device const uchar*)({ptr}) + "
+                f"(({' + '.join(terms)}) / 2);"
+            ),
+            f"const long {v}_row = (long)({strides[1 - k]}) / 2;",
+            f"const bool {v}_ok = {' && '.join(live) or 'true'};",
+            f"const int {v}_k = {extents[k]};",
+            f"const int {v}_n = {extents[1 - k]};",
+            f"const bool {v}_vec = ((((ulong){v}_src) | (ulong){v}_row) & 15) == 0;",
+        ]
+
+    def chunk(self, q: str, half: str | None = None) -> list[str]:
+        """Chunk ``q``'s row ``_r`` and chunk ``_c`` in it; of the copy of
+        the half ``half`` of the K tile, its chunk ``_cl`` in the half's
+        tile."""
+        if half is None:
+            return [
+                f"const uint _r = ({q}) / {self.chunks}u;",
+                f"const uint _c = ({q}) - _r * {self.chunks}u;",
+            ]
+        return [
+            f"const uint _r = ({q}) / {self.span}u;",
+            f"const uint _cl = ({q}) - _r * {self.span}u;",
+            f"const uint _c = _cl + (uint)({half}) * {self.span}u;",
+        ]
+
+    def load(self, dst: str) -> list[str]:
+        """Read chunk ``(_r, _c)``'s 16 bytes into ``dst``, zeros past the
+        view."""
+        v = self.var
+        if all(self.whole):
+            # A whole tile (``mpp_matmul.whole_dims``) has every chunk inside
+            # the view, so a chunk whose base isn't 16-byte aligned reads its
+            # bytes without a bounds test per byte.
+            bytes_ = ", ".join(
+                " | ".join(
+                    f"((uint)_p[{4 * w + b}] << {8 * b})" if b else f"(uint)_p[{4 * w}]"
+                    for b in range(4)
+                )
+                for w in range(4)
+            )
+            # A branch, not a select: under a select the compiler issued the
+            # byte loads beside every aligned word load, and the copy ran
+            # slower on the M5 Max.
+            return [
+                f"{dst} = uint4(0u);",
+                f"if ({v}_ok) {{",
+                f"    device const uchar* _p = {v}_src + (long)_r * {v}_row + (long)(_c * 16u);",
+                f"    if ({v}_vec) {dst} = *(device const uint4*)_p;",
+                f"    else {dst} = uint4({bytes_});",
+                "}",
+            ]
+        return [
+            "const int _k0 = (int)(_c * 32u);",
+            f"{dst} = uint4(0u);",
+            f"if ({v}_ok && (int)_r < {v}_n && _k0 < {v}_k) {{",
+            f"    device const uchar* _p = {v}_src + (long)_r * {v}_row + (long)(_c * 16u);",
+            f"    if ({v}_vec && _k0 + 32 <= {v}_k) {{",
+            f"        {dst} = *(device const uint4*)_p;",
+            "    } else {",
+            "        for (int _b = 0; _b < 16; _b++) {",
+            f"            if (_k0 + 2 * _b >= {v}_k) break;",
+            "            uint _v = (uint)_p[_b];",
+            f"            if (_k0 + 2 * _b + 1 >= {v}_k) _v &= 15u;",
+            f"            {dst}[_b / 4] |= _v << (8 * (_b % 4));",
+            "        }",
+            "    }",
+            "}",
+        ]
+
+    def store(self, src: str, tile: str) -> list[str]:
+        """Write chunk ``(_r, _c)``'s bytes ``src`` into ``tile``."""
+        if self.permute:
+            at = "_cl" if self.halves else "_c"
+            return [
+                f"const uint4 _u = {src} ^ 0x88888888u;",
+                (
+                    "threadgroup uint4* _d = reinterpret_cast<threadgroup uint4*>("
+                    f"&{tile}[(_r * {self.pitch}u + {at} * 32u) / 4u]);"
+                ),
+                "_d[0] = ((_u & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;",
+                "_d[1] = (((_u >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;",
+            ]
+        if not self.expand:
+            return [
+                (
+                    "*reinterpret_cast<threadgroup uint4*>("
+                    f"&{tile}[(_r * {self.pitch}u + _c * 16u) / 4u]) = {src};"
+                )
+            ]
+        return [
+            f"const uint4 _lo = {src} & 0x0f0f0f0fu;",
+            f"const uint4 _hi = ({src} >> 4) & 0x0f0f0f0fu;",
+            (
+                "uint4 _e0 = (_lo & 0xffu) | ((_hi & 0xffu) << 8) | "
+                "((_lo & 0xff00u) << 8) | ((_hi & 0xff00u) << 16);"
+            ),
+            (
+                "uint4 _e1 = ((_lo >> 16) & 0xffu) | ((_hi >> 8) & 0xff00u) | "
+                "((_lo >> 8) & 0xff0000u) | (_hi & 0xff000000u);"
+            ),
+            "_e0 = ((_e0 ^ 0x08080808u) + 0x78787878u) ^ 0x80808080u;",
+            "_e1 = ((_e1 ^ 0x08080808u) + 0x78787878u) ^ 0x80808080u;",
+            (
+                "threadgroup uint4* _d = reinterpret_cast<threadgroup uint4*>("
+                f"&{tile}[(_r * {self.pitch}u + _c * 32u) / 4u]);"
+            ),
+            "_d[0] = uint4(_e0.x, _e1.x, _e0.y, _e1.y);",
+            "_d[1] = uint4(_e0.z, _e1.z, _e0.w, _e1.w);",
+        ]
+
+    def copy(self, tile: str) -> list[str]:
+        """Every thread copies its chunks into ``tile``."""
+        assert not self.halves
+        inner = [
+            *self.chunk("_q"),
+            "uint4 _w;",
+            *self.load("_w"),
+            *self.store("_w", tile),
+        ]
+        return [
+            *self.bounds(),
+            (
+                f"for (uint _q = {_FLAT_THREAD}; _q < {self.total}u; "
+                f"_q += {_THREADS}) {{"
+            ),
+            *(f"    {line}" for line in inner),
+            "}",
+        ]
+
+    def slots(self) -> int:
+        """The tile's 4-byte slots."""
+        return self.rows * self.pitch // 4
+
+    def _half_chunks(self, half: str, inner: list[str]) -> list[str]:
+        """Each thread's chunks of the half ``half``, ``inner`` each: by row
+        where the threads split the rows evenly (``per_row`` threads to a
+        row, a chunk each in turn), else in turn over the half's chunks."""
+        if self.per_row is None:
+            return [
+                "#pragma clang loop unroll(full)",
+                f"for (uint _i = 0; _i < {self.per_thread()}; _i++) {{",
+                f"    const uint _q = {_FLAT_THREAD} + _i * {_THREADS};",
+                f"    if (_q >= {self.total}u) break;",
+                *(f"    {line}" for line in [*self.chunk("_q", half), *inner]),
+                "}",
+            ]
+        per_row = self.per_row
+        return [
+            "#pragma clang loop unroll(full)",
+            f"for (uint _i = 0; _i < {self.span // per_row}u; _i++) {{",
+            f"    const uint _r = ({_FLAT_THREAD}) / {per_row}u;",
+            f"    const uint _cl = ({_FLAT_THREAD}) % {per_row}u + _i * {per_row}u;",
+            f"    const uint _c = _cl + (uint)({half}) * {self.span}u;",
+            *(f"    {line}" for line in inner),
+            "}",
+        ]
+
+    def per_thread(self) -> str:
+        """The most chunks a thread copies, at the launch's threads."""
+        return f"(({self.total}u + {_THREADS} - 1) / {_THREADS})"
+
+    def prefetch(
+        self,
+        regs: str,
+        at: str,
+        defs: list[tuple[str, ast.expr]],
+        half: str | None = None,
+    ) -> list[str]:
+        """Each thread's chunks of the K tile at loop offset ``at``, or of
+        its half ``half``, read into the registers ``regs``: the body's
+        definitions ``defs`` the view reads, and its bounds, computed at
+        that offset."""
+        loop_var = self.loop_var
+        subs = {loop_var: "_nx"}
+        lines = [f"const int _nx = {at};"]
+        for name, value in defs:
+            lines.append(f"auto {name}_nx = {_ast_expr_to_msl(value, subs=subs)};")
+            subs[name] = f"{name}_nx"
+        if half is not None:
+            return [
+                *lines,
+                *self.bounds(subs),
+                *self._half_chunks(half, self.load(f"{regs}[_i]")),
+            ]
+        inner = [*self.chunk("_q"), *self.load(f"{regs}[_i]")]
+        return [
+            *lines,
+            *self.bounds(subs),
+            "#pragma clang loop unroll(full)",
+            f"for (uint _i = 0; _i < {self.per_thread()}; _i++) {{",
+            f"    const uint _q = {_FLAT_THREAD} + _i * {_THREADS};",
+            f"    if (_q >= {self.total}u) break;",
+            *(f"    {line}" for line in inner),
+            "}",
+        ]
+
+    def pipelined(
+        self, regs: str, tile: str, defs: list[tuple[str, ast.expr]]
+    ) -> list[str]:
+        """Every thread writes the chunks it read into ``regs`` a K tile ago
+        into ``tile``, then reads the next K tile's (where the loop has
+        one), whose loads are in flight across this tile's barrier and
+        run."""
+        inner = [*self.chunk("_q"), *self.store(f"{regs}[_i]", tile)]
+        nxt = f"{self.loop_var} + {self.step}"
+        return [
+            "#pragma clang loop unroll(full)",
+            f"for (uint _i = 0; _i < {self.per_thread()}; _i++) {{",
+            f"    const uint _q = {_FLAT_THREAD} + _i * {_THREADS};",
+            f"    if (_q >= {self.total}u) break;",
+            *(f"    {line}" for line in inner),
+            "}",
+            f"if ({nxt} < {self.end}) {{",
+            *(f"    {line}" for line in self.prefetch(regs, nxt, defs)),
+            "}",
+        ]
+
+    def write_half(
+        self, regs: str, tile: str, defs: list[tuple[str, ast.expr]], half: str
+    ) -> list[str]:
+        """Every thread writes the chunks of the half ``half`` it read into
+        ``regs`` into ``tile``, then reads the next half's: the K tile's
+        next, or the next K tile's first (where the loop has one), whose
+        loads are in flight across this half's barrier and steps."""
+        nxt = f"{self.loop_var} + {self.step}"
+        lines = self._half_chunks(half, self.store(f"{regs}[_i]", tile))
+        halves = self.chunks // self.span
+        if halves == 1:
+            return [
+                *lines,
+                f"if ({nxt} < {self.end}) {{",
+                *(f"    {line}" for line in self.prefetch(regs, nxt, defs, "0")),
+                "}",
+            ]
+        # After the write, load the K tile's next half from device memory
+        # into the registers while it has one, else the next K tile's first:
+        # one load, at an offset and a half computed here, not one versioned.
+        last = f"({half}) + 1 == {halves}"
+        return [
+            *lines,
+            f"const int _nt = {last} ? {nxt} : {self.loop_var};",
+            f"const int _nh = {last} ? 0 : ({half}) + 1;",
+            f"if (_nt < {self.end}) {{",
+            *(f"    {line}" for line in self.prefetch(regs, "_nt", defs, "_nh")),
+            "}",
+        ]
+
+    def handle(self, tile: str) -> str:
+        """The op's handle of ``tile``: K innermost, as the view's handle has
+        it, the rows past N's live length zeros, which the op adds nothing
+        from; static extents where K's is (a whole K tile), which MPP's run
+        specializes on; a row's stride in the op's elements, int8 codes or
+        4-bit ones."""
+        k_extent = self.extents[self.k]
+        dims = f"{k_extent}, {self.rows}"
+        static = k_extent.isdigit()
+        shape = f"extents<int32_t, {dims}>" if static else "dextents<int32_t, 2>"
+        dtype, pointer, stride = (
+            ("int8_t", "threadgroup int8_t*", self.pitch)
+            if self.expand
+            else (NIBBLE_FORMATS[0], "threadgroup uchar*", 2 * self.pitch)
+        )
+        return (
+            f"auto {self.var} = tensor<threadgroup {dtype}, {shape}, tensor_inline>("
+            f"({pointer})({tile}), {shape}({'' if static else dims}), "
+            f"metal::array<int32_t, 2>({{1, {stride}}}));"
+        )
+
+
+@dataclasses.dataclass
+class _NibbleRun:
+    """A run's 4-bit view staged in a threadgroup tile: its side, the tile,
+    the copy and the tiles it alternates (1 or 2)."""
+
+    side: int
+    tile: str
+    stage: _NibbleStage
+    buffers: int
+    #: ``metal_mpp_stage_nibbles``: 1 and 2 stage the tile for the
+    #: threadgroup's op, 3 steps each SIMD group's op over it
+    #: (:func:`_emit_step_run`).
+    form: int
+
+
+def _nibble_run(call: ast.Call, state: EmitState) -> _NibbleRun | None:
+    """The run's 4-bit view staged in a threadgroup tile, from its
+    ``nibbles=[side, tile, pitch, form, buffers]``
+    (``mpp_matmul._codegen_matmul``), or None."""
+    entry = next((k.value for k in call.keywords if k.arg == "nibbles"), None)
+    if entry is None:
+        return None
+    assert isinstance(entry, ast.List)
+    side, tile_name, pitch, form_arg, buffers_arg = entry.elts
+    i = int(ast.literal_eval(side))
+    form, buffers = int(ast.literal_eval(form_arg)), int(ast.literal_eval(buffers_arg))
+    tile_dims = [bool(ast.literal_eval(a)) for a in call.args[20:24]]
+    blocks = [int(ast.literal_eval(a)) for a in call.args[24:28]]
+    wholes = [
+        bool(w)
+        for k in call.keywords
+        if k.arg == "whole"
+        for w in ast.literal_eval(k.value)
+    ] or [False] * 4
+    (outers,) = [k.value for k in call.keywords if k.arg == "outer"]
+    assert isinstance(outers, ast.List)
+    outer = outers.elts[i]
+    assert isinstance(outer, ast.List)
+    stage = _NibbleStage(
+        call.args[2 + 9 * i : 11 + 9 * i],
+        ("_mpp_a", "_mpp_b")[i],
+        (tile_dims[2 * i], tile_dims[2 * i + 1]),
+        (blocks[2 * i], blocks[2 * i + 1]),
+        outer.elts,
+        int(ast.literal_eval(pitch)),
+        form,
+        views=state.device_views,
+        whole=(wholes[2 * i], wholes[2 * i + 1]),
+        halves=form == 3 and buffers == 2,
+        threads=state.threads,
     )
-    handle = (
-        f"auto {var} = tensor<device {dtype}, {shape}, tensor_inline>("
-        f"{base}, {shape}({'' if shape.startswith('extents') else dims}), "
-        f"metal::array<int32_t, 2>({{{handle_strides}}}));"
+    return _NibbleRun(i, _ast_expr_to_msl(tile_name), stage, buffers, form)
+
+
+@dataclasses.dataclass
+class NibblePipe:
+    """A K loop's pipelined copy of a 4-bit view into two alternating tiles
+    (:func:`_pipeline_nibble_stages`): the registers each thread reads its
+    chunks of the next K tile into, the loop body's definitions the view
+    reads, the loop's variable, step and end, and its start."""
+
+    regs: str
+    defs: list[tuple[str, ast.expr]]
+    loop: tuple[str, str, str]
+    start: str
+    #: Whether the loop carries the stepped form's activation words across
+    #: its K tiles (:func:`_emit_step_run`), read before the loop for the
+    #: first.
+    gather: bool = False
+
+
+def _pure(expr: ast.expr) -> bool:
+    """Whether ``expr`` reads only names and constants through arithmetic,
+    comparisons and casts: a value a K loop can compute for its next tile."""
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            if name != "static_cast" and not name.startswith("c10.metal."):
+                return False
+        elif not isinstance(
+            node,
+            (
+                ast.Name,
+                ast.Constant,
+                ast.BinOp,
+                ast.UnaryOp,
+                ast.BoolOp,
+                ast.Compare,
+                ast.IfExp,
+                ast.operator,
+                ast.unaryop,
+                ast.boolop,
+                ast.cmpop,
+                ast.expr_context,
+            ),
+        ):
+            return False
+    return True
+
+
+def _pipeline_nibble_stages(
+    body: list[ast.stmt],
+    loop: tuple[str, str, str],
+    start: str,
+    pad: str,
+    state: EmitState,
+) -> list[str]:
+    """Software pipelining of a K loop's copies of 4-bit views into two
+    alternating threadgroup tiles (``metal_mpp_stage_buffers=2``): the lines
+    to emit before the loop, where each thread reads its chunks of the first
+    K tile into registers; each run then writes them into its K tile's tile
+    and reads the next K tile's (:meth:`_NibbleStage.pipelined`), so those
+    loads are in flight across the run, and a run needs one barrier, before
+    it.  The view's names the loop body assigns are computed again at the
+    next tile's offset: each must be assigned once, at the top of the body
+    before the run, from names and constants (:func:`_pure`); a run whose
+    view reads another copies its tile at the run, into one tile."""
+    loop_var, _, end = loop
+    assigned: dict[str, int] = {}
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                assigned[node.id] = assigned.get(node.id, 0) + 1
+    before: list[str] = []
+    for at, stmt in enumerate(body):
+        if not (
+            isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and _is_call_to(stmt.value, "_helion_mpp_run")
+        ):
+            continue
+        nibble = _nibble_run(stmt.value, state)
+        if nibble is None or nibble.buffers != 2:
+            continue
+        top = {
+            s.targets[0].id: s.value
+            for s in body[:at]
+            if isinstance(s, ast.Assign)
+            and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name)
+        }
+        stage = nibble.stage
+        reads = {n for a in [*stage.args, *stage.outer] for n in _names(a)}
+        defs = _loop_defs(sorted(reads), loop_var, assigned, top)
+        if defs is None:
+            continue
+        stage.loop_var, stage.step, stage.end = loop
+        regs = f"{nibble.tile}_pf"
+        half = "0" if stage.halves else None
+        before += [
+            f"{pad}uint4 {regs}[{stage.per_thread()}];",
+            f"{pad}if ({start} < {end}) {{",
+            *(f"{pad}    {line}" for line in stage.prefetch(regs, start, defs, half)),
+            f"{pad}}}",
+        ]
+        pipe = state.nibble_pipes[nibble.tile] = NibblePipe(regs, defs, loop, start)
+        if nibble.form == 3:
+            before += _carry_step_words(
+                stmt.value, body[:at], pipe, pad, state, assigned
+            )
+    return before
+
+
+def _carry_step_words(
+    call: ast.Call,
+    top_stmts: list[ast.stmt],
+    pipe: NibblePipe,
+    pad: str,
+    state: EmitState,
+    assigned: dict[str, int],
+) -> list[str]:
+    """The stepped form's activation words of the K loop's first step, read
+    before the loop, which the loop then carries (:func:`_emit_step_run`):
+    each K tile's last step reads the next K tile's first, its block of
+    codes on.  None unless the view's K origin is the loop's offset and
+    nothing else of the view but K's extent (its rows' origin and extent,
+    its sizes, strides and pointer, and its outer indices) reads the loop's
+    names, so that the next tile's first step lies there through the same
+    rows."""
+    src = call.args[0]
+    assert isinstance(src, ast.Name)
+    # The body's aliases of a carried accumulator (``acc_copy = acc``) lead
+    # back to the tensor declared before the loop, whose register atom and
+    # grid origin the gather takes; a K tile's own product has neither yet.
+    aliases = {
+        st.targets[0].id: st.value.id
+        for st in top_stmts
+        if isinstance(st, ast.Assign)
+        and len(st.targets) == 1
+        and isinstance(st.targets[0], ast.Name)
+        and isinstance(st.value, ast.Name)
+    }
+    name, seen = src.id, set()
+    while name not in state.coop and name in aliases and name not in seen:
+        seen.add(name)
+        name = aliases[name]
+    root = state.coop.get(name)
+    if root is not None:
+        atom = state.register_atoms.get(root)
+        if atom is None or root not in state.coop_grid:
+            return []
+        gid = state.coop_group[root][0]
+        m0 = state.coop_grid[root][0]
+    else:
+        acc = next(
+            (
+                st.value
+                for st in top_stmts
+                if isinstance(st, ast.Assign)
+                and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id == src.id
+                and isinstance(st.value, ast.Call)
+                and _is_call_to(st.value, "_helion_mpp_acc")
+            ),
+            None,
+        )
+        atom = None if acc is None else register_atom(acc)
+        grid = (
+            None
+            if acc is None
+            else next((k.value for k in acc.keywords if k.arg == "grid"), None)
+        )
+        if acc is None or atom is None or grid is None:
+            return []
+        gid = int(ast.literal_eval(acc.args[0]))
+        m0 = grid_origins(state, gid, ast.literal_eval(grid), atom)[0]
+    view = _step_view(call)
+    loop_var = pipe.loop[0]
+    # The view's every argument but K's origin and extent, and its outer
+    # indices, are the same at every K tile where none reads the loop's
+    # names: the next tile's first step then reads the same rows.
+    args = [a for i, a in enumerate(view[0]) if i not in (5, 6)]
+    reads = {n for a in [*args, *view[3]] for n in _names(a)}
+    k_reads = _names(view[0][6]) - {loop_var}
+    if (
+        _ast_expr_to_msl(view[0][5]) != loop_var
+        or reads & ({loop_var} | set(assigned))
+        or k_reads & set(assigned)
+    ):
+        return []
+    subs = {loop_var: "_ax"}
+    lines = [f"const int _ax = {pipe.start};"]
+    gather = _StepGather(state, atom, *view, m0, f"_g{gid}", subs)
+    pipe.gather = True
+    first = gather.versions(lambda al: gather.load("w", "0", al))
+    return [
+        *(f"{pad}{line}" for line in gather.declare("w")),
+        f"{pad}if ({pipe.start} < {pipe.loop[2]}) {{",
+        *(f"{pad}    {line}" for line in lines),
+        *(f"{pad}    {line}" for line in gather.setup()),
+        *(f"{pad}    {line}" for line in _guarded(gather.live, first)),
+        f"{pad}}}",
+    ]
+
+
+def _guarded(live: list[str], lines: list[str]) -> list[str]:
+    """``lines`` under a view's live test (:func:`_view_bounds`), if it has
+    one."""
+    if not live:
+        return lines
+    return [f"if ({' && '.join(live)}) {{", *(f"    {line}" for line in lines), "}"]
+
+
+def _step_view(
+    call: ast.Call,
+) -> tuple[
+    list[ast.expr],
+    tuple[bool, bool],
+    tuple[int, int],
+    list[ast.expr],
+    tuple[bool, bool],
+]:
+    """The stepped form's activation view of its run: its nine arguments,
+    tile-dim flags, blocks, outer indices and whole dims."""
+    tile_dims = [bool(ast.literal_eval(a)) for a in call.args[20:24]]
+    blocks = [int(ast.literal_eval(a)) for a in call.args[24:28]]
+    wholes = [
+        bool(w)
+        for k in call.keywords
+        if k.arg == "whole"
+        for w in ast.literal_eval(k.value)
+    ] or [False] * 4
+    (outers,) = [k.value for k in call.keywords if k.arg == "outer"]
+    assert isinstance(outers, ast.List)
+    outer = outers.elts[0]
+    assert isinstance(outer, ast.List)
+    return (
+        list(call.args[2:11]),
+        (tile_dims[0], tile_dims[1]),
+        (blocks[0], blocks[1]),
+        list(outer.elts),
+        (wholes[0], wholes[1]),
     )
-    return decls, live, handle
+
+
+def _loop_defs(
+    names: list[str],
+    loop_var: str,
+    assigned: dict[str, int],
+    top: dict[str, ast.expr],
+) -> list[tuple[str, ast.expr]] | None:
+    """The definitions of ``names`` a K loop's body assigns, and of the names
+    those read, each after the names it reads: each assigned once
+    (``assigned`` counts the body's assignments), at the top of the body
+    (``top``), from names and constants (:func:`_pure`); None where one
+    isn't.  The loop's variable and names the body doesn't assign need
+    none."""
+    defs: list[tuple[str, ast.expr]] = []
+    seen: set[str] = set()
+    pending: set[str] = set()
+    work = [(name, False) for name in reversed(names)]
+    while work:
+        name, ready = work.pop()
+        if name == loop_var or name not in assigned or name in seen:
+            continue
+        value = top.get(name)
+        if assigned[name] != 1 or value is None or not _pure(value):
+            return None
+        if ready:
+            pending.discard(name)
+            seen.add(name)
+            defs.append((name, value))
+            continue
+        if name in pending:
+            return None
+        pending.add(name)
+        work.append((name, True))
+        work += [(r, False) for r in sorted(_names(value), reverse=True)]
+    return defs
+
+
+def _names(expr: ast.AST) -> set[str]:
+    """The names ``expr`` reads."""
+    return {
+        n.id
+        for n in ast.walk(expr)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+
+
+_FLAT_THREAD = "tid[0] + _TG_SIZE_X * (tid[1] + _TG_SIZE_Y * tid[2])"
+_THREADS = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z)"
 
 
 def _typed(pointer: str, space: str, dtype: str) -> str:
@@ -1027,6 +1775,383 @@ def _invariant_run(call: ast.Call) -> bool:
     return any(k.arg == "invariant" for k in call.keywords)
 
 
+#: The steps of ``metal_mpp_stage_nibbles=3`` one body of its rolled loop
+#: runs, unrolled (``mpp_matmul.steps_nibbles``): a K tile's half, the codes
+#: one of the two pipelined tiles holds.
+_STEP_GROUP = STEP_HALF // STEP_K
+
+
+class _StepGather:
+    """The left input of each SIMD group's op in the stepped form
+    (``mpp_matmul.steps_nibbles``), built in registers from the activation's
+    device view (:func:`_coop_view`'s dims: M, then K at unit stride): the
+    elements a lane holds of a step's 16 x 32 input are its layout's
+    (``mpp_registers.operand_lanes``), each at its K position in the staged
+    tile's order, position ``p`` of a step the activation's ``2 p`` for ``p
+    < 16`` and ``2 (p - 16) + 1`` past it.  The lane's elements of a row then
+    lie in a few aligned words of the row, from ``2 b`` for its layout's K
+    base ``b`` (the M5 Max's layout takes one 8-byte word per row, the M4's
+    two 4-byte ones), which it reads, the next step's before this step's
+    run, and takes its bytes from; a word whose address isn't aligned is read
+    a byte at a time.  A row past the view's live rows reads the last live
+    one's words, an address inside the view, and its elements take 0, as
+    the view's zero fill gives them."""
+
+    def __init__(
+        self,
+        state: EmitState,
+        atom: Atom,
+        args: list[ast.expr],
+        tile_dims: tuple[bool, bool],
+        blocks: tuple[int, int],
+        outer: list[ast.expr],
+        whole: tuple[bool, bool],
+        m0: str,
+        prefix: str,
+        subs: dict[str, str] | None = None,
+    ) -> None:
+        self.p = prefix
+        self.decls, self.live, extents, strides, terms = _view_bounds(
+            args,
+            f"{prefix}v",
+            tile_dims,
+            blocks,
+            outer,
+            None,
+            "0",
+            True,
+            state.device_views,
+            whole,
+            subs,
+        )
+        if strides[1] != "1":
+            raise exc.BackendUnsupported(
+                "metal",
+                "metal_mpp_stage_nibbles=3 over an activation whose K isn't at "
+                "unit stride",
+            )
+        ptr = _ast_expr_to_msl(args[0], subs=subs)
+        self.origin = f"(device const int8_t*)({ptr}) + ({' + '.join(terms)})"
+        self.rows_live, self.stride, self.m0 = extents[0], strides[0], m0
+        self.rows_whole = whole[0]
+        lanes = operand_lanes(state, atom, "left")
+        row_bases = {b for b, _ in lanes.rows}
+        k_bases = {b for b, _ in lanes.cols}
+        if lanes.valid is not None or len(row_bases) != 1 or len(k_bases) != 1:
+            raise exc.BackendUnsupported(
+                "metal",
+                "metal_mpp_stage_nibbles=3 on a GPU whose op's left input layout "
+                "isn't a lane base plus a constant",
+            )
+        self.row_base, self.k_base = row_bases.pop(), k_bases.pop()
+        multiple, most = 1, 0
+        if self.k_base is not None:
+            fact = state.lane_facts[self.k_base]
+            assert fact.hi is not None
+            multiple, most = fact.multiple, fact.hi
+        half = STEP_K // 2
+        offsets = []
+        for _, k in lanes.cols:
+            if not (k < half and most + k < half) and not (
+                k >= half and most + k < STEP_K
+            ):
+                raise exc.BackendUnsupported(
+                    "metal",
+                    "metal_mpp_stage_nibbles=3 on a GPU whose op's lanes hold "
+                    "K positions of both halves of a step at one element",
+                )
+            offsets.append(2 * k if k < half else 2 * (k - half) + 1)
+        # Words of 8 bytes where every lane's base keeps them aligned, else
+        # 4, else bytes: the gather's loads are as wide as the K offsets'
+        # common factor allows (one 8-byte word a row on the M5).
+        self.width = next(w for w in (8, 4, 1) if (2 * multiple) % w == 0)
+        rows = sorted({r for _, r in lanes.rows})
+        self.rows = rows
+        self.words: list[list[int]] = [
+            sorted(
+                {
+                    d - d % self.width
+                    for (_, r2), d in zip(lanes.rows, offsets, strict=True)
+                    if r2 == r
+                }
+            )
+            for r in rows
+        ]
+        self.elements = [
+            (
+                rows.index(r),
+                self.words[rows.index(r)].index(d - d % self.width),
+                d % self.width,
+            )
+            for (_, r), d in zip(lanes.rows, offsets, strict=True)
+        ]
+
+    def _type(self) -> str:
+        return {8: "uint2", 4: "uint", 1: "uint"}[self.width]
+
+    def setup(self) -> list[str]:
+        """The rows' pointers at the lane's K base, and whether their words
+        are aligned."""
+        rb = "0" if self.row_base is None else self.row_base
+        kb = "0" if self.k_base is None else self.k_base
+        p = self.p
+        lines = [
+            *self.decls,
+            f"device const int8_t* {p}a = {self.origin};",
+            f"const long {p}s = (long)({self.stride});",
+            (
+                f"const bool {p}al = ((((ulong){p}a) | (ulong){p}s) & "
+                f"{self.width - 1}) == 0;"
+            ),
+        ]
+        for i, r in enumerate(self.rows):
+            row = f"{self.m0} + {rb} + {r}"
+            lines.append(
+                f"device const int8_t* {p}r{i} = {p}a + (long)metal::min("
+                f"{row}, ({self.rows_live}) - 1) * {p}s + 2 * {kb};"
+            )
+            if not self.rows_whole:
+                lines.append(f"const bool {p}in{i} = {row} < ({self.rows_live});")
+        return lines
+
+    def declare(self, prefix: str) -> list[str]:
+        """The words ``{prefix}{row}_{word}``."""
+        return [
+            f"{self._type()} {self.p}{prefix}{i}_{j};"
+            for i, words in enumerate(self.words)
+            for j in range(len(words))
+        ]
+
+    def load(self, prefix: str, at: str, aligned: bool) -> list[str]:
+        """The lane's words of the step at code offset ``at`` into
+        ``{prefix}{row}_{word}``: whole words where they are ``aligned``,
+        else a byte at a time."""
+        lines = []
+        typ = self._type()
+        for i, words in enumerate(self.words):
+            for j, w in enumerate(words):
+                var = f"{self.p}{prefix}{i}_{j}"
+                ptr = f"({self.p}r{i} + ({at}) + {w})"
+                if self.width == 1:
+                    lines.append(f"{var} = (uint)(uchar){ptr}[0];")
+                elif aligned:
+                    lines.append(f"{var} = *(device const {typ}*){ptr};")
+                else:
+                    index = f"{var}[_b / 4]" if self.width > 4 else var
+                    lines += [
+                        f"{var} = {typ}(0u);",
+                        (
+                            f"for (int _b = 0; _b < {self.width}; _b++) {index} |= "
+                            f"(uint)(uchar){ptr}[_b] << (8 * (_b % 4));"
+                        ),
+                    ]
+        return lines
+
+    def versions(self, body: Callable[[bool], list[str]]) -> list[str]:
+        """``body(aligned)`` under a uniform test of the rows' alignment:
+        one branch around the steps rather than one per word, whose
+        fallback's loops kept the hot loop's loads apart (1.3x the GEMM at
+        128 rows, M5 Max)."""
+        if self.width == 1:
+            return body(True)
+        return [
+            f"if ({self.p}al) {{",
+            *(f"    {line}" for line in body(True)),
+            "} else {",
+            *(f"    {line}" for line in body(False)),
+            "}",
+        ]
+
+    def fill(self, tensor: str, prefix: str) -> list[str]:
+        """``tensor``'s elements from the words ``{prefix}...``."""
+        lines = []
+        for e, (i, j, b) in enumerate(self.elements):
+            word = f"{self.p}{prefix}{i}_{j}"
+            if self.width == 8:
+                word += ".x" if b < 4 else ".y"
+            value = f"as_type<char4>({word}).{'xyzw'[b % 4]}"
+            if not self.rows_whole:
+                value = f"{self.p}in{i} ? {value} : (char)0"
+            lines.append(f"{tensor}[{e}] = {value};")
+        return lines
+
+    def moves(self) -> list[str]:
+        """The next step's words become the current ones."""
+        p = self.p
+        return [
+            f"{p}w{i}_{j} = {p}n{i}_{j};"
+            for i, words in enumerate(self.words)
+            for j in range(len(words))
+        ]
+
+
+def _emit_step_run(
+    name: str,
+    call: ast.Call,
+    parts: list[str],
+    pad: str,
+    state: EmitState,
+    nibble: _NibbleRun,
+) -> None:
+    """One K tile of the stepped form (``mpp_matmul.steps_nibbles``): the
+    threads stage the 4-bit view's codes as int8 in the tile's K order
+    (:class:`_NibbleStage`), and each SIMD group runs its op, over its rows
+    of the tile (``mpp_registers.grid_origins``), a K step of 32 codes at a
+    time, its left input gathered in registers (:class:`_StepGather`) and its
+    right the step's columns of the staged tile.  The steps run
+    :data:`_STEP_GROUP` at a time, the body of a loop the compiler keeps
+    rolled.  With one tile: the copy, a barrier, the steps and a barrier.
+    With two (``metal_mpp_stage_buffers=2``, :func:`_pipeline_nibble_stages`
+    read the first half's chunks before the loop): for each half of the K
+    tile, the threads write the chunks they read into registers into the
+    half's tile and read the next half's, then a barrier, then the half's
+    steps; the next write of a half's tile follows the other half's barrier,
+    which every SIMD group reaches after its reads of the tile."""
+    src = call.args[0]
+    assert isinstance(src, ast.Name) and src.id in state.coop
+    root = state.coop[src.id]
+    gid, _ = state.coop_group[root]
+    atom = state.register_atoms[root]
+    m0 = state.coop_grid[root][0]
+    assert nibble.side == 1
+    view = _step_view(call)
+    if not view[4][1]:
+        raise exc.BackendUnsupported(
+            "metal",
+            "metal_mpp_stage_nibbles=3 over a K loop whose tiles aren't all whole",
+        )
+    p = f"_g{gid}"
+    gather = _StepGather(state, atom, *view, m0, p)
+    stage, tile = nibble.stage, nibble.tile
+    pipe = state.nibble_pipes.get(tile)
+    # The loop carries the words across its K tiles (:func:`_carry_step_words`):
+    # each tile's last step reads the next tile's first, a block of codes on,
+    # so no K tile waits on its first words.
+    carried = pipe is not None and pipe.gather
+    op = f"_mpp_op_{gid}"
+    pitch, columns = stage.pitch, atom.n
+    b_type = (
+        f"tensor<threadgroup int8_t, extents<int32_t, {STEP_K}, {columns}>, "
+        "tensor_inline>"
+    )
+
+    def steps(base: str, tile_at: str) -> list[str]:
+        """The :data:`_STEP_GROUP` steps from code offset ``base`` of the K
+        tile, their columns of the staged tile from ``tile_at``."""
+        last = stage.codes - STEP_K
+        if carried:
+            assert pipe is not None
+            loop_var, step_k, end = pipe.loop
+            following = (
+                f"(_kk + {STEP_K} < {stage.codes}) ? _kk + {STEP_K} : "
+                f"(({loop_var}) + ({step_k}) < ({end}) ? {stage.codes} : _kk)"
+            )
+        else:
+            following = f"metal::min(_kk + {STEP_K}, {last})"
+
+        def body(aligned: bool) -> list[str]:
+            step = [
+                f"const int _kk = {base} + _s * {STEP_K};",
+                f"const int _kn = {following};",
+                *gather.declare("n"),
+                *gather.load("n", "_kn", aligned),
+                *gather.fill(f"{p}c", "w"),
+                (
+                    f"auto _mpp_b = {b_type}((threadgroup int8_t*)({tile_at}) + "
+                    f"_s * {STEP_K}, extents<int32_t, {STEP_K}, {columns}>(), "
+                    f"metal::array<int32_t, 2>({{1, {pitch}}}));"
+                ),
+                f"{op}.run({p}c, _mpp_b, {src.id});",
+                *gather.moves(),
+            ]
+            return [
+                "#pragma clang loop unroll(full)",
+                f"for (int _s = 0; _s < {_STEP_GROUP}; _s++) {{",
+                *(f"    {line}" for line in step),
+                "}",
+            ]
+
+        lines = gather.versions(body)
+        if gather.live:
+            lines = [
+                f"if ({' && '.join(gather.live)}) {{",
+                *(f"    {line}" for line in lines),
+                "}",
+            ]
+        return lines
+
+    barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
+    lines = [*gather.setup(), f"auto {p}c = {atom.tensor(op, 'left')};"]
+    if not carried:
+        first = gather.versions(lambda aligned: gather.load("w", "0", aligned))
+        lines += [*gather.declare("w"), *_guarded(gather.live, first)]
+    if pipe is None and stage.halves:
+        # Sized for half a K tile each, the tiles take the loop's prefetch
+        # (:func:`_pipeline_nibble_stages`), which needs the view's names
+        # computable at the next K tile.
+        raise exc.BackendUnsupported(
+            "metal",
+            "metal_mpp_stage_nibbles=3 with metal_mpp_stage_buffers=2 over a 4-bit "
+            "view whose names the K loop can't compute for its next tile",
+        )
+    if pipe is None:
+        quads = stage.codes // STEP_HALF
+        lines += [
+            "{",
+            *(f"    {line}" for line in stage.copy(tile)),
+            "}",
+            barrier,
+            # Rolled: an unrolled body of eight steps ran 1.4 to 2.6 times
+            # as long (mpp_matmul.steps_nibbles), so a half's four steps are
+            # the body and the halves the loop.
+            "#pragma clang loop unroll(disable)",
+            f"for (int _sq = 0; _sq < {quads}; _sq++) {{",
+            *(
+                f"    {line}"
+                for line in steps(
+                    f"_sq * {STEP_HALF}",
+                    f"(threadgroup int8_t*)({tile}) + _sq * {STEP_HALF}",
+                )
+            ),
+            "}",
+            barrier,
+        ]
+    else:
+        stage.loop_var, stage.step, stage.end = pipe.loop
+        halves = stage.codes // STEP_HALF
+        # The tiles alternate by half, over the K tiles' halves in turn: an
+        # odd count of halves a K tile makes the parity read the K tile's
+        # index too, so consecutive halves never share a tile.
+        parity = "(_h & 1)"
+        if halves % 2:
+            tile_index = f"((({stage.loop_var}) - ({pipe.start})) / ({stage.step}))"
+            parity = f"(({tile_index} * {halves} + _h) & 1)"
+        lines += [
+            "#pragma clang loop unroll(disable)",
+            f"for (int _h = 0; _h < {halves}; _h++) {{",
+            f"    threadgroup uint* _cur = {tile} + {parity} * {stage.slots()}u;",
+            "    {",
+            *(
+                f"        {line}"
+                for line in stage.write_half(pipe.regs, "_cur", pipe.defs, "_h")
+            ),
+            "    }",
+            f"    {barrier}",
+            *(f"    {line}" for line in steps(f"_h * {STEP_HALF}", "_cur")),
+            "}",
+        ]
+    parts.append(f"{pad}{{")
+    parts.extend(f"{pad}    {line}" for line in lines)
+    parts.append(f"{pad}}}")
+    state.wrote(tile)
+    state.vector_tiles.add(tile)
+    state.tg_written = set()
+    if state.coop.get(name) != root:
+        parts.append(f"{pad}thread auto& {name} = {src.id};")
+        state.coop[name] = root
+        state.declare(name)
+
+
 def _emit_coop_run(
     name: str, call: ast.Call, parts: list[str], pad: str, state: EmitState
 ) -> None:
@@ -1034,6 +2159,10 @@ def _emit_coop_run(
     acc)`` on device views or staged tiles (``mpp_matmul``'s ``_helion_mpp_run``)."""
     src = call.args[0]
     assert isinstance(src, ast.Name) and src.id in state.coop
+    nibble = _nibble_run(call, state)
+    if nibble is not None and nibble.form == 3:
+        _emit_step_run(name, call, parts, pad, state, nibble)
+        return
     root = state.coop[src.id]
     gid, dtypes = state.coop_group[root]
     # _helion_mpp_run's arguments: acc, gid, the lhs and rhs views (nine each), four
@@ -1049,6 +2178,9 @@ def _emit_coop_run(
     (spaces,) = [ast.literal_eval(k.value) for k in call.keywords if k.arg == "spaces"]
     (outers,) = [k.value for k in call.keywords if k.arg == "outer"]
     assert isinstance(outers, ast.List)
+    nibble_side = -1 if nibble is None else nibble.side
+    stage_lines: list[str] = []
+    current: list[str] = []
     handles: list[tuple[list[str], list[str], str]] = []
     for i, var in enumerate(("_mpp_a", "_mpp_b")):
         args = call.args[2 + 9 * i : 11 + 9 * i]
@@ -1056,6 +2188,26 @@ def _emit_coop_run(
         dtype = dtypes[i]
         if spaces[i]:
             handles.append(([], [], _staged_view(args, dtype, var, dims)))
+        elif nibble is not None and i == nibble_side:
+            stage, tile_name = nibble.stage, nibble.tile
+            pipe = state.nibble_pipes.get(tile_name)
+            bound_decls = stage.declarations()
+            if pipe is None:
+                stage_lines = stage.copy(tile_name)
+                handles.append((bound_decls, [], stage.handle(tile_name)))
+            else:
+                # The two tiles alternate by K tile: each run writes one from
+                # the registers its copy loaded a K tile ago and then reads it,
+                # the other tile's reads being the previous run's.
+                stage.loop_var, stage.step, stage.end = pipe.loop
+                start = pipe.start
+                cur = f"{tile_name}_cur"
+                parity = f"(((({stage.loop_var}) - ({start})) / ({stage.step})) & 1)"
+                current.append(
+                    f"threadgroup uint* {cur} = {tile_name} + {parity} * {stage.slots()}u;"
+                )
+                stage_lines = stage.pipelined(pipe.regs, cur, pipe.defs)
+                handles.append((bound_decls, [], stage.handle(cur)))
         else:
             tile = (tile_dims[2 * i], tile_dims[2 * i + 1])
             outer = outers.elts[i]
@@ -1080,6 +2232,22 @@ def _emit_coop_run(
     # loop: the barriers around the loop (:func:`_emit_for`) order them.
     staged = any(spaces) and not _invariant_run(call)
     tiles = {_ast_expr_to_msl(call.args[2 + 9 * i]) for i in range(2) if spaces[i]}
+    # A pipelined copy writes the tile the previous run didn't read: the
+    # barrier before the run orders both the copy's writes and the previous
+    # run's reads of the other tile.
+    pipelined = nibble is not None and nibble.tile in state.nibble_pipes
+    if nibble is not None:
+        # Every thread copies its share of the view into the tile before the
+        # run; the barriers around the run order the copy with every SIMD
+        # group's reads, this run's and the previous one's.
+        parts.extend(f"{pad}{line}" for line in current)
+        parts.append(f"{pad}{{")
+        parts.extend(f"{pad}    {line}" for line in stage_lines)
+        parts.append(f"{pad}}}")
+        state.wrote(nibble.tile)
+        state.vector_tiles.add(nibble.tile)
+        staged = True
+        tiles.add(nibble.tile)
     if staged and (state.tg_written is None or state.tg_written & tiles):
         # Every thread's staging writes are visible to every SIMD group's
         # run; a barrier since the last write of the tiles already makes
@@ -1110,7 +2278,7 @@ def _emit_coop_run(
     else:
         parts.extend(inner + line for line in body)
     parts.append(f"{pad}}}")
-    if staged:
+    if staged and not (pipelined and not any(spaces)):
         # Every run has read the staged tiles before the next K tile's writes.
         state.barrier(parts, pad)
     if state.coop.get(name) != root:
@@ -1398,7 +2566,11 @@ def _emit_for(
         state,
         lambda e: _ast_expr_to_msl(e, subs=subs),
     )
+    piped_nibbles = set(state.nibble_pipes)
     parts += before + tile_before
+    parts += _pipeline_nibble_stages(
+        stmt.body, (loop_var, step, end), start, pad, state
+    )
     # The tiles of the loop's ops that are staged before it are written
     # before the first barrier, and read until the one after it.
     invariant = any(
@@ -1426,6 +2598,15 @@ def _emit_for(
     state.register_steps = saved_steps
     for buf in set(state.tile_regs) - piped:
         del state.tile_regs[buf]
+    looped = set(state.nibble_pipes) - piped_nibbles
+    for buf in looped:
+        del state.nibble_pipes[buf]
+    if looped:
+        # The tiles' parity restarts at the loop's next entry (an enclosing
+        # loop's next iteration), whose first copy could write the tile the
+        # last run still reads without the barrier the loop's own iterations
+        # take before each run.
+        state.barrier(parts, pad)
     if runs or register_runs:
         state.split_loops.pop()
     if runs:
