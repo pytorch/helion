@@ -1028,3 +1028,50 @@ def split_scaled_sum(part: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
             acc = acc + part[s, tile_m, tile_n]
         out[tile_m, tile_n] = acc * sx[tile_m][:, None]
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def w4a8_rows(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    wks: torch.Tensor,
+    s: torch.Tensor,
+    sx: torch.Tensor,
+) -> torch.Tensor:
+    """A W4A8 GEMM over K-step-major bytes ``wks`` [K / 256, N, 128] whose
+    fold and epilogue read per-row values: each K tile's int8 x signed 4-bit
+    product plus its rows' group sums ``xs`` [M, K / 256] times 8, scaled by
+    the group's column scales, and the result by the rows' scales ``sx``."""
+    m, k = xq.size()
+    n = wks.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=256):
+            g = tk.begin // 256
+            byte = wks[g, tn, (tk.index - tk.begin) // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=torch.int32
+            )
+            acc = (
+                acc
+                + (d.to(torch.float32) + xs[tm, g][:, None] * 8.0) * s[g, tn][None, :]
+            )
+        out[tm, tn] = acc * sx[tm][:, None]
+    return out
+
+
+def w4a8_rows_args(
+    m: int, k: int = 512, n: int = 256, device: str | torch.device = "cpu"
+) -> tuple[torch.Tensor, ...]:
+    """Inputs of :func:`w4a8_rows` at ``m`` rows, seeded."""
+    gen = torch.Generator().manual_seed(0)
+    args = (
+        torch.randint(-127, 128, (m, k), dtype=torch.int8, generator=gen),
+        torch.randn(m, k // 256, generator=gen),
+        torch.randint(0, 256, (k // 256, n, 128), dtype=torch.uint8, generator=gen),
+        torch.rand(k // 256, n, generator=gen),
+        torch.rand(m, generator=gen),
+    )
+    return tuple(a.to(device) for a in args)
