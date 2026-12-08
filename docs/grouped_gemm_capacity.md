@@ -66,8 +66,10 @@ if:
    the offsets (one device->host sync) and raises instead.  It is on by
    default; skip it with `check_capacity=False` only where the dispatcher
    has already enforced the bound.  A kernel-side assert is the better long
-   term fix and does not exist on the Triton backend today; see the
-   `hl.device_assert` proposal (pytorch/helion#4532).
+   term fix and does not exist on the Triton backend today; the
+   `hl.device_assert` proposal (pytorch/helion#4532) was closed without
+   implementation, so a device-visible capacity violation remains an open
+   gap.
 2. **The M block size divides `cap`** (and for `dW`, the block over the
    weight's row dimension must divide `W.size(1)` — `N` for `[E, N, K]`
    weights, `K` for `[E, K, N]`).  Otherwise `tile.begin // cap` is not

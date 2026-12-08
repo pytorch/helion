@@ -744,9 +744,9 @@ def collect(module: str, shape_index: int) -> list[Case]:
                     (8, 128, 512, 512),
                     (16, 256, 1024, 1024),
                 ][i]
-                # Deterministic skewed counts spanning empty (0) through
-                # exactly-full (cap) groups, as the capacity-dispatched
-                # regime guarantees.
+                # Deterministic skewed counts spanning empty (0) groups up
+                # to exactly-full (cap) groups across the three shapes, as
+                # the capacity-dispatched regime guarantees.
                 counts = [(cap // 4) * (j % 5) for j in range(groups)]
                 starts = [0]
                 for count in counts:

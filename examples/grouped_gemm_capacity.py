@@ -109,6 +109,11 @@ def gg_capacity_fwd(
     total_M, K = A.shape
     E = group_offsets.size(0) - 1
     N = W.size(1) if trans_b else W.size(2)
+    assert cap % block_m == 0, (
+        f"block_m ({block_m}) must divide cap ({cap}); the tile-space "
+        "group id `tile_m.begin // cap` is only constant within a tile "
+        "when it does"
+    )
     out = torch.empty(
         [total_M, N],
         dtype=torch.promote_types(A.dtype, W.dtype),
@@ -155,6 +160,11 @@ def gg_capacity_dw(
     total_M, N = dOut.shape
     K = A.size(1)
     E = group_offsets.size(0) - 1
+    assert N % block_n == 0, (
+        f"block_n ({block_n}) must divide the weight rows N ({N}); the "
+        "flat-space expert id `tile_n.begin // N` is only constant "
+        "within a tile when it does"
+    )
     dW = torch.empty(
         [E, N, K],
         dtype=torch.promote_types(dOut.dtype, A.dtype),
@@ -174,12 +184,14 @@ def gg_capacity_dw(
         for tile_m in hl.tile(torch.clamp(count, min=1)):
             rows = start + tile_m.index
             m_ok = rows < end
-            # Zero masked lanes with ``where`` rather than trusting the
-            # backend's masked-load fill value: every lane of a loaded tile
-            # feeds every output element of this reduction, and at least one
-            # Triton backend (Intel XPU) is known to leave masked-out lanes
-            # as garbage instead of the requested zeros, poisoning the
-            # accumulator with NaNs.
+            # Zero the masked M rows explicitly rather than relying on the
+            # masked-load fill: every row of the loaded tile multiplies into
+            # every output element of this reduction, so a garbage row would
+            # poison the whole weight tile.  Only the M axis is masked here;
+            # the K and N tail tiles of both kernels (and the fwd kernel)
+            # rely on the documented masked-load zero fill, which is what
+            # every matmul example in `examples/` relies on.  This recipe is
+            # validated on the CUDA and ROCm Triton backends.
             g_blk = hl.load(dOut, [rows, n], extra_mask=m_ok[:, None])
             g_blk = torch.where(m_ok[:, None], g_blk, 0.0).transpose(-2, -1)
             a_blk = hl.load(A, [rows, tile_k], extra_mask=m_ok[:, None])

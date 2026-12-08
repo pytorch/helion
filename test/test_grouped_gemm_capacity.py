@@ -161,6 +161,15 @@ class TestGroupedGemmCapacity(TestCase):
         with self.assertRaisesRegex(ValueError, "must equal the packed row"):
             gg.grouped_gemm_capacity(A[:12], W, go, cap)
 
+    def test_no_dividing_block_size_raises(self) -> None:
+        # cap=48 is divisible by none of the candidate block sizes the
+        # wrapper pins (128, 64, 32); without a dividing block the flat
+        # group id is not constant within a tile, so the wrapper must
+        # refuse rather than launch a wrong-grouped kernel.
+        A, W, go, _, _, _ = self._make([32, 3, 0, 21])
+        with self.assertRaisesRegex(ValueError, "no candidate block size"):
+            gg.grouped_gemm_capacity(A, W, go, 48)
+
     def test_check_capacity_false_skips_sync_guard(self) -> None:
         A, W, go, cap, offsets, _ = self._make([32, 3, 0, 21])
         guarded = gg.grouped_gemm_capacity(A, W, go, cap)
@@ -172,9 +181,12 @@ class TestGroupedGemmCapacity(TestCase):
         )
 
     def test_pinned_config_matches(self) -> None:
-        # A fixed config must reproduce the default implicit-config result,
-        # and pinning the M block to a divisor of cap is what keeps the
-        # `tile_m.begin // cap` group id exact.
+        # A fixed config must reproduce the default implicit-config result.
+        # Note the `block_sizes` below reach only the autotunable axes:
+        # the invariant axis (the M block of fwd / the weight-row block of
+        # dW) is a kernel-level ``block_size`` argument, so no config -
+        # pinned, searched, or pretuned - can violate the divisibility the
+        # ``tile.begin // cap`` group id relies on.
         A, W, go, cap, offsets, _ = self._make([32, 0, 19, 6])
         out = gg.grouped_gemm_capacity(
             A,

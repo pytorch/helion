@@ -3963,6 +3963,38 @@ class TestExamples(RefEagerTestBase, TestCase):
             fla_attr="chunk_simple_gla",
         )
 
+    @onlyBackends(["triton"])
+    def test_grouped_gemm_capacity(self):
+        # Forward kernel of the padded-capacity grouped GEMM example
+        # (examples/grouped_gemm_capacity.py); the host wrapper's guards are
+        # covered in test/test_grouped_gemm_capacity.py.
+        torch.manual_seed(0)
+        counts = [40, 64, 0, 30]  # includes a full group and an empty group
+        cap = 64
+        K, N = 64, 64
+        dtype = torch.bfloat16
+        group_A = [torch.randn(rows, K, device=DEVICE, dtype=dtype) for rows in counts]
+        starts = [0]
+        for rows in counts:
+            starts.append(starts[-1] + rows)
+        group_offsets = torch.tensor(starts, device=DEVICE, dtype=torch.int32)
+        A_packed = torch.cat(group_A, dim=0).contiguous()
+        for trans_b in (True, False):
+            with self.subTest(trans_b=trans_b):
+                shape = (len(counts), N, K) if trans_b else (len(counts), K, N)
+                W = torch.randn(*shape, device=DEVICE, dtype=dtype) * 0.05
+                expected = torch.cat(
+                    [a @ (W[i].T if trans_b else W[i]) for i, a in enumerate(group_A)],
+                    dim=0,
+                )
+                check_example(
+                    "grouped_gemm_capacity",
+                    # block_m pinned to cap: the kernel asserts it divides.
+                    (A_packed, W, group_offsets, cap, cap, trans_b),
+                    expected,
+                    fn_name="gg_capacity_fwd",
+                )
+
 
 instantiate_parametrized_tests(TestExamples)
 
