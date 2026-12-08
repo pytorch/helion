@@ -3028,11 +3028,23 @@ def _shift_rows_exp(
 def test_pointwise_heuristic_skips_the_hoist_where_no_rows_fit(
     cpu_only: None,
 ) -> None:
-    """Neither outer axis fits the seed's rows beside the other axis's
-    smallest tile: 16 images beside the spatial rows (and 8 spatial rows
-    under the images' 16), 16 query rows beside the heads (and no operand
-    along the columns that the query rows leave out).  A thread walking
-    those tiles would hold 1024 elements, so there is no seed."""
+    """When no outer axis fits the hoist (on gpt-oss's sink softmax normalize,
+    16 query rows beside 16 column lanes leave no thread for the heads, and on
+    ``outer[-1]`` both ``scores`` and ``mask[tile_q, tile_k]`` vary over
+    ``tile_q`` so no column operand is row-invariant), there is no seed."""
+    scores = torch.empty(64, 1000, 1000, dtype=torch.bfloat16)
+    mask = torch.empty(1000, 1000, dtype=torch.bfloat16)
+    row_max = torch.empty(64, 1000, dtype=torch.float32)
+    assert _hoist_seeds(cpu_bind(_shift_rows_exp, (scores, mask, row_max))) == []
+
+
+def test_pointwise_heuristic_falls_back_to_min_size_batch_for_3d_broadcast_hoist(
+    cpu_only: None,
+) -> None:
+    """On a 3-D tile where the search floor ``fragments[other].low`` leaves no
+    room for the rows (e.g. 16 images on a 512-image batch),
+    ``_broadcast_hoist_seeds`` retries the innermost outer axis ``outer[-1]``
+    with the batch axis at its true ``min_size`` (one image per CTA)."""
     grn = (
         torch.empty(512, 196, 256, dtype=torch.bfloat16),
         torch.empty(256),
@@ -3040,11 +3052,40 @@ def test_pointwise_heuristic_skips_the_hoist_where_no_rows_fit(
         torch.empty(512, 256),
         torch.empty(512),
     )
-    assert _hoist_seeds(cpu_bind(_grn_apply, grn)) == []
-    scores = torch.empty(64, 1000, 1000, dtype=torch.bfloat16)
-    mask = torch.empty(1000, 1000, dtype=torch.bfloat16)
-    row_max = torch.empty(64, 1000, dtype=torch.float32)
-    assert _hoist_seeds(cpu_bind(_shift_rows_exp, (scores, mask, row_max))) == []
+    grn_bound = cpu_bind(_grn_apply, grn)
+    (grn_seed,) = _hoist_seeds(grn_bound)
+    assert (
+        grn_seed["block_sizes"],
+        grn_seed["num_threads"],
+        grn_seed.get("cute_min_blocks_per_mp"),
+    ) == ([1, 64, 128], [1, 8, 16], 3)
+    grn_code = grn_bound.to_code(
+        grn_bound.config_spec.normalized_config(helion.Config(**grn_seed))
+    )
+    assert "_vsink_vec" in grn_code
+    grn_rows = ast.unparse(_loop(grn_code, "lane_1"))
+    for operand in ("gx", "beta", "gamma", "denom"):
+        assert f"{operand}.iterator" not in grn_rows
+
+    # Non-power-of-two channel count (``C=72``) on a 512-image batch also falls
+    # back to ``block_sizes[0] == 1`` with consecutive spatial rows.
+    grn72 = (
+        torch.empty(512, 784, 72, dtype=torch.bfloat16),
+        torch.empty(72),
+        torch.empty(72),
+        torch.empty(512, 72),
+        torch.empty(512),
+    )
+    grn72_bound = cpu_bind(_grn_apply, grn72)
+    (grn72_seed,) = _hoist_seeds(grn72_bound)
+    assert (grn72_seed["block_sizes"], grn72_seed["num_threads"]) == (
+        [1, 128, 64],
+        [1, 16, 8],
+    )
+    grn72_code = grn72_bound.to_code(
+        grn72_bound.config_spec.normalized_config(helion.Config(**grn72_seed))
+    )
+    assert "_vsink_vec" in grn72_code
 
 
 def test_pointwise_heuristic_skips_the_hoist_when_every_operand_varies_by_row(
@@ -4247,6 +4288,48 @@ def test_split_sums_without_polynomial_math_get_no_half_width_seed(
     ]
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gated_col_sum_kernel(
+    x: torch.Tensor, g: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    n, r, c = x.size()
+    out = torch.empty([n, c], dtype=x.dtype, device=x.device)
+    for tile_y, tile_x in hl.tile([n, c]):
+        s = (
+            x[tile_y, :, tile_x].to(torch.float32)
+            * g[tile_y, :, tile_x].to(torch.float32)
+        ).sum(-2)
+        gv = gate[tile_y, tile_x].to(torch.float32)
+        out[tile_y, tile_x] = torch.where((gv > -3.0) & (gv < 3.0), s, 0.0).to(x.dtype)
+    return out
+
+
+_GATED_COL_SUM_CONFIG: dict[str, Any] = {
+    "block_sizes": [1, 128],
+    "num_threads": [1, 16, 8],
+    "reduction_loops": [64],
+    "cute_vector_widths": [1, 1, 8],
+    "cute_vloop_sink": True,
+}
+
+
+def test_operator_comparison_fragment_sinks_across_reduction(
+    cpu_only: None,
+) -> None:
+    """``operator.gt`` / ``operator.lt`` values live across a reduction loop
+    resolve to ``cutlass.Boolean`` fragments so ``cute_vloop_sink`` widens
+    the reduction loads instead of falling back to scalar loads."""
+    x = torch.empty(16, 64, 72, dtype=torch.bfloat16)
+    g = torch.empty_like(x)
+    gate = torch.empty(16, 72, dtype=torch.bfloat16)
+    bound = cpu_bind(_gated_col_sum_kernel, (x, g, gate))
+    cfg = helion.Config.from_dict(_GATED_COL_SUM_CONFIG)
+    code = bound.to_code(bound.config_spec.normalized_config(cfg))
+    assert "cute.make_rmem_tensor(8, cutlass.Boolean)" in code
+    assert "_cute_load_v16b_if(" in code
+    assert ".load()" not in code
+
+
 # GPU numerics for grid vector-loop sinking (``cute_vloop_sink``).
 #
 # Partial tiles on both axes, the interleaved (rows above columns) thread
@@ -4934,12 +5017,35 @@ class TestCuteVloopSink(TestCase):
     def test_grn_apply_hoist_seed(self) -> None:
         """The three-axis seeds match eager, and their output is bitwise the
         knob-off kernel's: on ragged spatial rows, with four images on
-        threads beside them (128 images), and with the rows moved to the
-        images (512 images of 64 rows)."""
-        for images, rows, channels in ((8, 196, 256), (128, 196, 256), (512, 64, 512)):
+        threads beside them (128 images), with the rows moved to the
+        images (512 images of 64 rows), and with the ``min_size`` fallback
+        putting one image per CTA (512 images of 196 rows)."""
+        for images, rows, channels in (
+            (8, 196, 256),
+            (128, 196, 256),
+            (512, 64, 512),
+            (512, 196, 256),
+        ):
             args = _grn_args(DEVICE, images=images, rows=rows, channels=channels)
             seed = _hoist_seeds(_grn_apply.bind(args))[0]
             x, beta, gamma, gx, denom = (t.float() for t in args)
             nx = (gx / denom[:, None])[:, None, :]
             expected = x + torch.addcmul(beta, gamma, x * nx)
             self._check_hoist(_grn_apply, args, seed, expected)
+
+    def test_operator_comparison_fragment_sink_gpu_numerics(self) -> None:
+        """GPU numerics for ``operator.*`` boolean fragment sinking across a
+        column reduction."""
+        x = torch.randn(16, 64, 72, dtype=torch.bfloat16, device=DEVICE)
+        g = torch.randn_like(x)
+        gate = torch.randn(16, 72, dtype=torch.bfloat16, device=DEVICE) * 4.0
+        bound = _gated_col_sum_kernel.bind((x, g, gate))
+        cfg = helion.Config.from_dict(_GATED_COL_SUM_CONFIG)
+        code = bound.to_code(bound.config_spec.normalized_config(cfg))
+        assert "cute.make_rmem_tensor(8, cutlass.Boolean)" in code
+        assert "_cute_load_v16b_if(" in code
+        out = bound.compile_config(cfg)(x, g, gate)
+        s_ref = (x.float() * g.float()).sum(dim=1)
+        gv = gate.float()
+        ref = torch.where((gv > -3.0) & (gv < 3.0), s_ref, 0.0).to(x.dtype)
+        torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2)
