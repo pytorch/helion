@@ -3400,6 +3400,32 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @parametrize("allow_torch_compile_fusion", (True, False))
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_shared_dim_in_device_ir(self, allow_torch_compile_fusion):
+        """Two inputs sharing a dynamic dim used in device IR match fingerprints."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_add_n(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            n = a.size(0)
+            out = torch.empty_like(a)
+            for tile in hl.tile(n):
+                out[tile] = a[tile] + b[tile] + n
+            return out
+
+        def f(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return k_add_n(a, b) + 1.0
+
+        a = torch.randn(8, device=DEVICE, dtype=torch.float32)
+        b = torch.randn(8, device=DEVICE, dtype=torch.float32)
+        self._run_compile_test(
+            f,
+            (a, b),
+            kernels=[k_add_n],
+            dynamic=True,
+            allow_torch_compile_fusion=allow_torch_compile_fusion,
+        )
+
+    @parametrize("allow_torch_compile_fusion", (True, False))
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_size_one_input(self, allow_torch_compile_fusion):
         """Test: a dynamic kernel first compiled at a size-1 input carries a
         guard fact in its dispatch key, which dynamo must be able to trace."""

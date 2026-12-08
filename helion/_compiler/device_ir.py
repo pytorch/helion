@@ -1330,11 +1330,32 @@ class DeviceIR:
 
     def semantic_debug_str(self) -> str:
         """Render graph operations without layout-dependent FX metadata."""
-        return "\n\n".join(
-            f"{type(graph_info).__name__} {graph_info.name}\n"
-            f"{graph_info.graph.python_code('self').src}"
-            for graph_info in self.graphs
-        )
+        env = CompileEnvironment.current() if CompileEnvironment.has_current() else None
+        parts: list[str] = []
+        for graph_info in self.graphs:
+            names = {node: f"%{i}" for i, node in enumerate(graph_info.graph.nodes)}
+            lines = [f"{type(graph_info).__name__} {graph_info.name}"]
+            for node in graph_info.graph.nodes:
+                if (
+                    env is not None
+                    and node.target is _tracing_ops._get_symnode
+                    and isinstance(
+                        val := node.meta.get("val"), proxy_tensor.py_sym_types
+                    )
+                ):
+                    args: object = (env.sympy_debug(val._sympy_()),)
+                else:
+                    args = torch.fx.node.map_arg(node.args, names.__getitem__)
+                kwargs = torch.fx.node.map_arg(node.kwargs, names.__getitem__)
+                if hasattr(node.target, "__qualname__"):
+                    target = f"{node.target.__module__}.{node.target.__qualname__}"
+                else:
+                    target = node.target
+                lines.append(
+                    f"{names[node]} = {node.op}[{target}]({args!r}, {kwargs!r})"
+                )
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
 
     def add_graph(
         self,
