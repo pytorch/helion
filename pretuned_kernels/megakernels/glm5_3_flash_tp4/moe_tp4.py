@@ -34,11 +34,13 @@ Roots, in launch order (one persistent CTA per SM, TMA ring, dynamic dispatch):
      NVFP4 activation;
   5. routed W13 per (128-row tile, distinct-expert slot j): the window's j-th
      distinct expert (ascending), full K, clamped SwiGLU, NVFP4 activation of
-     every window token; slots past the distinct count find none;
+     every window token; slots past the distinct count find none; over 32 token
+     lanes two tiles a task;
   6. shared W2 (32 tiles of 128 rows, K = 512) -> shared output;
   7. routed W2 per (eighth of the hidden, slot j): 4 tiles of 128 rows, K = 512
      (one MMA step), each row stored at its hidden column in the row of each
-     token's pick, in a part-major scratch [eighth, pick, token, 512];
+     token's pick, in a part-major scratch [eighth, pick, token, 512]; over 32
+     token lanes two eighths (8 tiles) a task;
   8. the boundary's comb made final per 8 rows (raw: its Sinkhorn, once a tile
      where the W2 root's last tasks leave workers idle) -> ``comb_s``;
   9. combine per quarter of an eighth of the hidden: each token's 8 pick rows
@@ -105,7 +107,7 @@ TOP_K = 8
 ROUTE_LANES = 512  # the routing's expert lanes (a power of two >= 288)
 WORDS = ROUTE_LANES // 32  # int32 words of a token's expert bitmap
 ROUTER_CHUNKS = 16  # the router's K splits
-W2_PARTS = 8  # routed W2 tasks per expert (4 tiles of 128 rows each)
+W2_PARTS = 8  # routed W2 parts per expert (4 tiles of 128 rows; a task takes two over 32 lanes)
 
 
 @helion.kernel(
@@ -201,6 +203,13 @@ def glmf_moe_tp4(
     w13_tiles = twice_intermediate // 128
     w2_tiles = hidden // 128
     w2_part_tiles = w2_tiles // w2_parts
+    # Over 32 token lanes (5-8 requests) a routed W13 task takes two 128-row
+    # tiles and a routed W2 task two parts (8 tiles): half the tasks, so half the
+    # per-task cost (claim, readiness, the producer's gap between tasks), which at
+    # 64 lanes the epilogue-bound W2 does not hide
+    w13_tasks = w13_tiles // 2 if padded_rows > 32 else w13_tiles
+    w2_tasks = w2_parts // 2 if padded_rows > 32 else w2_parts
+    w2_task_tiles = w2_tiles // w2_tasks
     w13_view = w13.view(experts, twice_intermediate, w13_steps, 256)
     w2_rows = w2.view(experts, w2_tiles, 128, packed_intermediate)
     sw13_view = sw13.view(twice_intermediate, w13_steps, 256)
@@ -311,7 +320,7 @@ def glmf_moe_tp4(
     # token. Tiles first: an expert's 8 tiles go to 8 workers, the live slots
     # lead.
     for p_tile, p_t, p_j in hl.tile(
-        [w13_tiles, tokens, slots], block_size=[1, padded_rows, 1]
+        [w13_tasks, tokens, slots], block_size=[1, padded_rows, 1]
     ):
         p_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         p_counts = popcount(p_words)
@@ -322,32 +331,64 @@ def glmf_moe_tp4(
             p_expert = expert_of(p_words, p_counts, p_before, p_j.begin)
             p_alpha = alpha1[p_expert]
             p_limit = clamp1[p_expert]
-            p_acc = hl.zeros([128, p_t], dtype=torch.float32)
-            for p_s in hl.tile(w13_steps, block_size=1):
-                p_acc = hl.dot_scaled(
-                    w13_view[
-                        p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
-                    ],
-                    scale_tile(
-                        w13_scale[p_expert, p_tile.begin * w13_steps + p_s.begin, :, :]
-                    ),
-                    "e2m1",
-                    input_q_steps[p_t, p_s.begin, :].T,
-                    input_scale_steps[p_t, p_s.begin, :],
-                    "e2m1",
-                    acc=p_acc,
-                    out_dtype=torch.float32,
+            if w13_tasks == w13_tiles:
+                p_acc = hl.zeros([128, p_t], dtype=torch.float32)
+                for p_s in hl.tile(w13_steps, block_size=1):
+                    p_acc = hl.dot_scaled(
+                        w13_view[
+                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
+                        ],
+                        scale_tile(
+                            w13_scale[
+                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
+                            ]
+                        ),
+                        "e2m1",
+                        input_q_steps[p_t, p_s.begin, :].T,
+                        input_scale_steps[p_t, p_s.begin, :],
+                        "e2m1",
+                        acc=p_acc,
+                        out_dtype=torch.float32,
+                    )
+                # FlashInfer's gatedSilu: the raw accumulators clamped (gate <=
+                # limit, |up| <= limit), then the alpha
+                p_up, p_gate = up_gate(p_acc)
+                p_packed, p_bs = swiglu_nvfp4(
+                    torch.minimum(torch.maximum(p_up, -p_limit), p_limit) * p_alpha,
+                    torch.minimum(p_gate, p_limit) * p_alpha,
+                    p_gs,
                 )
-            # FlashInfer's gatedSilu: the raw accumulators clamped (gate <=
-            # limit, |up| <= limit), then the alpha
-            p_up, p_gate = up_gate(p_acc)
-            p_packed, p_bs = swiglu_nvfp4(
-                torch.minimum(torch.maximum(p_up, -p_limit), p_limit) * p_alpha,
-                torch.minimum(p_gate, p_limit) * p_alpha,
-                p_gs,
-            )
-            activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
-            activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
+                activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
+                activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
+            else:  # two tiles a task
+                for p_u in hl.tile(2, block_size=1):
+                    p_w = p_tile.begin * 2 + p_u.begin
+                    p_acc = hl.zeros([128, p_t], dtype=torch.float32)
+                    for p_s in hl.tile(w13_steps, block_size=1):
+                        p_acc = hl.dot_scaled(
+                            w13_view[
+                                p_expert, p_w * 128 + hl.arange(128), p_s.begin, :
+                            ],
+                            scale_tile(
+                                w13_scale[p_expert, p_w * w13_steps + p_s.begin, :, :]
+                            ),
+                            "e2m1",
+                            input_q_steps[p_t, p_s.begin, :].T,
+                            input_scale_steps[p_t, p_s.begin, :],
+                            "e2m1",
+                            acc=p_acc,
+                            out_dtype=torch.float32,
+                        )
+                    # FlashInfer's gatedSilu: the raw accumulators clamped (gate <=
+                    # limit, |up| <= limit), then the alpha
+                    p_up, p_gate = up_gate(p_acc)
+                    p_packed, p_bs = swiglu_nvfp4(
+                        torch.minimum(torch.maximum(p_up, -p_limit), p_limit) * p_alpha,
+                        torch.minimum(p_gate, p_limit) * p_alpha,
+                        p_gs,
+                    )
+                    activation_q_groups[p_j.begin, p_t, p_w, :, :] = p_packed
+                    activation_scale_groups[p_j.begin, p_t, p_w, :] = p_bs
 
     # 6. shared W2: 128-row tiles, K = 512 (one MMA step); after the routed W13
     # in claim order, so that its tasks do not hold workers waiting for the
@@ -374,7 +415,7 @@ def glmf_moe_tp4(
     # for every window token that picked the expert, stored in the token's row
     # of its pick (physical row b*32 + 8 c + m holds hidden b*32 + 4 m + c).
     for q_part, q_t, q_j in hl.tile(
-        [w2_parts, tokens, slots], block_size=[1, padded_rows, 1]
+        [w2_tasks, tokens, slots], block_size=[1, padded_rows, 1]
     ):
         q_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         q_counts = popcount(q_words)
@@ -390,8 +431,8 @@ def glmf_moe_tp4(
             q_used = (torch.sum(q_hits.to(torch.int32), dim=1) > 0) & (
                 q_t.index < tokens
             )
-            for q_n in hl.tile(w2_part_tiles, block_size=1):
-                q_row_tile = q_part.begin * w2_part_tiles + q_n.begin
+            for q_n in hl.tile(w2_task_tiles, block_size=1):
+                q_row_tile = q_part.begin * w2_task_tiles + q_n.begin
                 q_acc = hl.zeros([128, q_t], dtype=torch.float32)
                 for _q_k in hl.tile(1, block_size=1):
                     q_acc = hl.dot_scaled(
@@ -407,16 +448,29 @@ def glmf_moe_tp4(
                 q_values = (q_acc.T * q_alpha).to(torch.bfloat16)
                 q_phys = hl.arange(128)
                 q_hidden = (q_phys // 32) * 32 + (q_phys % 8) * 4 + (q_phys % 32) // 8
-                hl.store(
-                    routed_rows,
-                    [
-                        q_part.begin,
-                        (q_where * tokens + q_t.index)[:, None],
-                        (q_n.begin * 128 + q_hidden)[None, :],
-                    ],
-                    q_values,
-                    extra_mask=q_used[:, None],
-                )
+                if w2_tasks == w2_parts:
+                    hl.store(
+                        routed_rows,
+                        [
+                            q_part.begin,
+                            (q_where * tokens + q_t.index)[:, None],
+                            (q_n.begin * 128 + q_hidden)[None, :],
+                        ],
+                        q_values,
+                        extra_mask=q_used[:, None],
+                    )
+                else:  # (two parts a task) the tile's part and its columns there
+                    hl.store(
+                        routed_rows,
+                        [
+                            q_part.begin * (w2_parts // w2_tasks)
+                            + q_n.begin // w2_part_tiles,
+                            (q_where * tokens + q_t.index)[:, None],
+                            ((q_n.begin % w2_part_tiles) * 128 + q_hidden)[None, :],
+                        ],
+                        q_values,
+                        extra_mask=q_used[:, None],
+                    )
 
     # The tail's code toward L2 again: the experts' weight stream evicted it
     # (runs where workers reach the combine, in the ring's idle MMA partition).
