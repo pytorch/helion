@@ -24,6 +24,7 @@ from helion._testing.metal_words import words_attention
 from helion._testing.metal_words import words_attention_whole
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
+from helion._testing.metal_words import words_rhs_k_specialized
 from helion._testing.metal_words import words_rhs_k_tiled
 from helion._testing.metal_words import words_rhs_n
 from helion._testing.metal_words import words_two_matmuls
@@ -169,6 +170,19 @@ class TestStackedOperands(unittest.TestCase):
         with self.subTest(config=config):
             ref = q.to(F64) @ codes_of(words).to(F64).T
             _exact(_run_mpp(words_rhs_k, (q, words), config), ref)
+
+    def test_parts_over_a_specialized_dim(self) -> None:
+        """words_rhs_k under dynamic shapes, the words' dim fixed by
+        hl.specialize: one binding at two key counts."""
+        q = _signs(37, 128, seed=9)
+        config = _mpp(block_sizes=[16, 32], num_warps=4)
+        keys = [_words(n, 16, seed=n) for n in (100, 75)]
+        for words in keys:
+            with self.subTest(n=words.size(0)):
+                ref = q.to(F64) @ codes_of(words).to(F64).T
+                _exact(_run_mpp(words_rhs_k_specialized, (q, words), config), ref)
+        bound = words_rhs_k_specialized.bind((q.to(DEVICE), keys[0].to(DEVICE)))
+        assert words_rhs_k_specialized.bind((q.to(DEVICE), keys[1].to(DEVICE))) is bound
 
 
 @_requires_mps
