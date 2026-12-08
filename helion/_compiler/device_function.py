@@ -268,7 +268,7 @@ class TensorArg(Argument):
 
 @dataclasses.dataclass
 class TensorDescriptorArg(TensorArg):
-    # Permutation applied to make stride==1 dimension last
+    # Permutation applied to put scalar dims first and stride==1 dimension last
     permutation: list[int] | None = None
 
     def host_str(self) -> str:
@@ -287,6 +287,27 @@ class TensorDescriptorArg(TensorArg):
         for i, p in enumerate(permutation):
             inverse_perm[p] = i
         return inverse_perm
+
+
+def descriptor_dim_order(
+    ndim: int,
+    stride_one_dim: int,
+    block_size: list[int | torch.SymInt],
+    env: CompileEnvironment,
+) -> list[int]:
+    """Order tensor dims for a hardware descriptor: scalar dims first, then
+    remaining tiled dims in original order, with ``stride_one_dim`` last."""
+    scalar_dims = [
+        d
+        for d in range(ndim)
+        if d != stride_one_dim and env.known_equal(block_size[d], 1)
+    ]
+    tile_dims = [
+        d
+        for d in range(ndim)
+        if d != stride_one_dim and not env.known_equal(block_size[d], 1)
+    ]
+    return [*scalar_dims, *tile_dims, stride_one_dim]
 
 
 @dataclasses.dataclass
@@ -1521,15 +1542,13 @@ class DeviceFunction:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
         slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales."""
         host_function = HostFunction.current()
+        env = CompileEnvironment.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
         # A gluon plain descriptor is the ring's swizzled one: one per box (an
         # unswizzled scale slot keeps its own).
-        gluon = CompileEnvironment.current().backend_name == "gluon"
+        gluon = env.backend_name == "gluon"
         swizzle = True if gluon and ring_swizzle is None else ring_swizzle
-        use_host = (
-            force_host
-            or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
-        )
+        use_host = force_host or env.backend.host_tensor_descriptors(self.config)
         key = (fake_value, block_size_expr, swizzle, use_host)
         if key not in self._tensor_descriptor_args:
             origin = host_function.tensor_argument_origin(fake_value)
@@ -1537,7 +1556,6 @@ class DeviceFunction:
                 origin.suggest_var_name()
                 + ("_desc" if ring_swizzle is None else "_ring_desc")
             )
-            env = CompileEnvironment.current()
 
             # Find which dimension has stride==1
             layout_signature = env.tensor_descriptor_layout_signature(fake_value)
@@ -1545,23 +1563,15 @@ class DeviceFunction:
             stride_one_dim = layout_signature[0]
             assert stride_one_dim is not None
 
-            # Determine if we need permutation (stride==1 dimension is not last)
-            permutation = None
-            if stride_one_dim != fake_value.ndim - 1:
-                # Create permutation to move stride==1 dimension to last position
-                permutation = [*range(fake_value.ndim)]
-                permutation.pop(stride_one_dim)
-                permutation.append(stride_one_dim)
-
-            # Apply permutation if needed
+            ordered = descriptor_dim_order(
+                fake_value.ndim, stride_one_dim, block_size, env
+            )
+            permutation = None if ordered == [*range(fake_value.ndim)] else ordered
             if permutation is not None:
                 block_size = [block_size[i] for i in permutation]
-                # Update block_size_expr for the permuted order
                 block_size_expr = ", ".join(map(self.literal_expr, block_size))
+            descriptor_dims = ordered
 
-            descriptor_dims = (
-                permutation if permutation is not None else [*range(fake_value.ndim)]
-            )
             assert descriptor_dims[-1] == stride_one_dim
             if use_host:
                 tensor_host = origin.host_str()

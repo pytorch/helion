@@ -32,6 +32,7 @@ from .compile_environment import _symint_expr
 from .compile_environment import _to_sympy
 from .compile_environment import warning
 from .device_function import DeviceFunction
+from .device_function import descriptor_dim_order
 from .dtype_utils import cast_ast
 from .host_function import HostFunction
 from .loop_dependency_checker import RESTORES_ITSELF_META
@@ -39,6 +40,7 @@ from .utils import compute_slice_size
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import TileBeginOrigin
+from .variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -842,10 +844,12 @@ def _scalar_symint_can_codegen_as_scalar(k: torch.SymInt) -> bool:
         if isinstance(origin, BlockSizeOrigin):
             return False
         if isinstance(origin, GridOrigin):
-            # Exact GridOrigin (hl.grid()) and TileBeginOrigin (tile.begin)
-            # already represent the loop offset. Other GridOrigin subclasses
-            # such as tile.end/count/id need different math, so fall back.
-            if type(origin) is GridOrigin or isinstance(origin, TileBeginOrigin):
+            # Exact GridOrigin (hl.grid()), TileBeginOrigin (tile.begin), and
+            # TileIdOrigin (tile.id) all lower to scalar loop offsets/indices.
+            # Other GridOrigin subclasses such as tile.end/count fall back.
+            if type(origin) is GridOrigin or isinstance(
+                origin, (TileBeginOrigin, TileIdOrigin)
+            ):
                 continue
             return False
 
@@ -2054,7 +2058,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         exceed = env.backend.tiles_exceed_extents
 
         def valid_block_size(block_size: int | torch.SymInt | None, idx: int) -> bool:
-            """``idx``: the tensor dimension."""
+            """Basic per-dimension checks before the descriptor axis order is known."""
             if (
                 not isinstance(block_size, int)
                 or block_size <= 0
@@ -2095,23 +2099,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             # raise a block above a small dynamic dim, which would otherwise
             # build an invalid descriptor and crash with a misaligned-address
             # error.
-            if not exceed and block_size > env.size_hint(fake_tensor.size(idx)):
-                return False
-
-            # Tensor-descriptor path (TMA + WGMMA / stmatrix writes)
-            # moves data in 16-byte chunks. Enforce a 16-byte minimum so the
-            # generated stores stay aligned and avoid misaligned-address errors.
-            # Leading batch dims sit outside the 2D smem tile and need only fit:
-            # the tile is the descriptor's last two dims (the contiguous one
-            # moved last).
-            order = [d for d in range(fake_tensor.ndim) if d != stride_one_dim]
-            batch = idx in order[: fake_tensor.ndim - 2]
-            # TMA itself constrains only the contiguous box dimension; a load's
-            # other tile dimension needs only a swizzle atom of rows.
-            outer_load = (
-                exceed and not for_store and idx != stride_one_dim and block_size >= 8
-            )
-            return batch or outer_load or block_size * element_size >= 16
+            return exceed or block_size <= env.size_hint(fake_tensor.size(idx))
 
         # 4) Validate subscript forms and collect the descriptor block_shape in
         # tensor-dimension order. Scalar indices become block_shape=1, which is
@@ -2208,11 +2196,40 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
 
         if len(descriptor_block_shape) != fake_tensor.ndim:
             return False
-        # Triton requires the descriptor's contiguous dimension to cover at
-        # least 16 bytes. This catches cases like g[batch, tile_t, head], where
-        # scalar head indexing would emit block_shape=[1, block_t, 1] and the
-        # stride-one dimension would move only one element.
-        return valid_block_size(descriptor_block_shape[stride_one_dim], stride_one_dim)
+        # Tensor-descriptor path (TMA + WGMMA / stmatrix writes)
+        # moves data in 16-byte chunks. Enforce a 16-byte minimum on the inner
+        # tile dimensions so the generated stores stay aligned and avoid
+        # misaligned-address errors. Leading batch/scalar dims sit outside the
+        # 2D smem tile once ordered first (with the contiguous one last) and
+        # need only fit.
+        order = descriptor_dim_order(
+            fake_tensor.ndim, stride_one_dim, descriptor_block_shape, env
+        )
+        batch_dims = set(order[: fake_tensor.ndim - 2])
+        for idx, bsize in enumerate(descriptor_block_shape):
+            assert isinstance(bsize, int)
+            # TMA itself constrains only the contiguous box dimension; a load's
+            # other tile dimension needs only a swizzle atom of rows.
+            outer_load = (
+                exceed and not for_store and idx != stride_one_dim and bsize >= 8
+            )
+            if not (idx in batch_dims or outer_load or bsize * element_size >= 16):
+                return False
+        return True
+
+    @staticmethod
+    def _permutation_reorders_non_unit_dims(
+        permutation: list[int],
+        block_shape: list[int | torch.SymInt],
+        env: CompileEnvironment,
+    ) -> bool:
+        non_unit = [
+            d for d in range(len(block_shape)) if not env.known_equal(block_shape[d], 1)
+        ]
+        permuted_non_unit = [
+            d for d in permutation if not env.known_equal(block_shape[d], 1)
+        ]
+        return non_unit != permuted_non_unit
 
     def codegen_load(
         self,
@@ -2249,24 +2266,34 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         # A whole-box origin needs no guard: a dead box reads zeros from TMA.
         guarded = not whole_box_descriptor(state, indexing, subscript)
         # Load from tensor descriptor with permuted offsets
-        backend = CompileEnvironment.current().backend
+        desc_arg = indexing.tensor_descriptor_arg(state)
+        env = CompileEnvironment.current()
+        backend = env.backend
         load_expr = expr_from_string(
             backend.descriptor_call(
                 "load",
-                indexing.tensor_descriptor(state),
-                indexing.offsets_str_permuted(state),
+                desc_arg.name,
+                indexing.offsets_str_permuted(state, desc_arg),
             )
         )
 
-        # Apply inverse permutation to the loaded result if needed
-        desc_arg = indexing.tensor_descriptor_arg(state)
+        # Apply inverse permutation only if non-unit dimensions were reordered
+        loaded_shape: list[int | torch.SymInt]
         if desc_arg.permutation is not None:
-            load_expr = expr_from_string(
-                f"tl.permute({{load_result}}, {desc_arg.inverse_permutation!r})",
-                load_result=load_expr,
-            )
+            if self._permutation_reorders_non_unit_dims(
+                desc_arg.permutation, indexing.block_shape, env
+            ):
+                load_expr = expr_from_string(
+                    f"tl.permute({{load_result}}, {desc_arg.inverse_permutation!r})",
+                    load_result=load_expr,
+                )
+                loaded_shape = indexing.block_shape
+            else:
+                loaded_shape = [indexing.block_shape[d] for d in desc_arg.permutation]
+        else:
+            loaded_shape = indexing.block_shape
 
-        result = indexing.reshape_load(state, load_expr)
+        result = indexing.reshape_load(state, load_expr, current_shape=loaded_shape)
         if guarded and (native := indexing.native_descriptor_box()):
             fallback = PointerIndexingStrategy(wide_offsets=True).codegen_load(
                 state,
@@ -2323,19 +2350,30 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             for statement in state.device_function.async_store_drain():
                 state.add_statement(statement)
 
-        # Apply permutation to the value being stored if needed
         desc_arg = indexing.tensor_descriptor_arg(state)
-        store_value = indexing.reshape_store(state, value)
-        store_value = cast_ast(store_value, fake_tensor.dtype)
-
+        env = CompileEnvironment.current()
+        # Apply permutation only if non-unit dimensions were reordered
         if desc_arg.permutation is not None:
-            # Apply permutation to the value
-            store_value = expr_from_string(
-                f"tl.permute({{store_val}}, {desc_arg.permutation!r})",
-                store_val=store_value,
-            )
+            if self._permutation_reorders_non_unit_dims(
+                desc_arg.permutation, indexing.block_shape, env
+            ):
+                store_value = indexing.reshape_store(state, value)
+                store_value = cast_ast(store_value, fake_tensor.dtype)
+                store_value = expr_from_string(
+                    f"tl.permute({{store_val}}, {desc_arg.permutation!r})",
+                    store_val=store_value,
+                )
+            else:
+                target_shape = [indexing.block_shape[d] for d in desc_arg.permutation]
+                store_value = indexing.reshape_store(
+                    state, value, target_shape=target_shape
+                )
+                store_value = cast_ast(store_value, fake_tensor.dtype)
+        else:
+            store_value = indexing.reshape_store(state, value)
+            store_value = cast_ast(store_value, fake_tensor.dtype)
 
-        backend = CompileEnvironment.current().backend
+        backend = env.backend
         store = expr_from_string(
             backend.descriptor_call(
                 "store",
@@ -2400,16 +2438,26 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             warp_specialized=_in_warp_specialized_loop(state)
         )
         desc_arg = indexing.tensor_descriptor_arg(state)
-        atomic_value = indexing.reshape_store(state, value)
-
+        env = CompileEnvironment.current()
         if desc_arg.permutation is not None:
-            atomic_value = expr_from_string(
-                f"tl.permute({{value}}, {desc_arg.permutation!r})",
-                value=atomic_value,
-            )
+            if self._permutation_reorders_non_unit_dims(
+                desc_arg.permutation, indexing.block_shape, env
+            ):
+                atomic_value = indexing.reshape_store(state, value)
+                atomic_value = expr_from_string(
+                    f"tl.permute({{value}}, {desc_arg.permutation!r})",
+                    value=atomic_value,
+                )
+            else:
+                target_shape = [indexing.block_shape[d] for d in desc_arg.permutation]
+                atomic_value = indexing.reshape_store(
+                    state, value, target_shape=target_shape
+                )
+        else:
+            atomic_value = indexing.reshape_store(state, value)
 
         atomic = expr_from_string(
-            f"{indexing.tensor_descriptor(state)}.{op}({indexing.offsets_str_permuted(state)}, {{value}})",
+            f"{desc_arg.name}.{op}({indexing.offsets_str_permuted(state, desc_arg)}, {{value}})",
             value=atomic_value,
         )
 
@@ -3379,9 +3427,7 @@ class BlockedSubscriptIndexing:
         )
 
     def tensor_descriptor(self, state: CodegenState) -> str:
-        return state.device_function.tensor_descriptor_arg(
-            self.base, self.block_shape
-        ).name
+        return self.tensor_descriptor_arg(state).name
 
     def tensor_descriptor_arg(self, state: CodegenState) -> TensorDescriptorArg:
         return state.device_function.tensor_descriptor_arg(self.base, self.block_shape)
@@ -3389,9 +3435,12 @@ class BlockedSubscriptIndexing:
     def offsets_str(self) -> str:
         return f"[{', '.join(self.offsets)}]"
 
-    def offsets_str_permuted(self, state: CodegenState) -> str:
+    def offsets_str_permuted(
+        self, state: CodegenState, desc_arg: TensorDescriptorArg | None = None
+    ) -> str:
         """Get offsets string with permutation applied if needed."""
-        desc_arg = self.tensor_descriptor_arg(state)
+        if desc_arg is None:
+            desc_arg = self.tensor_descriptor_arg(state)
         offsets = self.offsets
         if desc_arg.permutation is not None:
             offsets = [offsets[i] for i in desc_arg.permutation]
@@ -3495,28 +3544,46 @@ class BlockedSubscriptIndexing:
             return repr(result)
         return "None"
 
-    def need_reshape(self, node: ast.AST) -> bool:
+    def need_reshape(
+        self,
+        node: ast.AST,
+        other_shape: Sequence[int | torch.SymInt] | None = None,
+    ) -> bool:
         if isinstance(node, ast.Constant):
             # Don't reshape scalar constants - they will be broadcast automatically
             return False
-        if len(self.reshaped_size) != len(self.block_shape):
+        target = self.block_shape if other_shape is None else other_shape
+        if len(self.reshaped_size) != len(target):
             return True
         env = CompileEnvironment.current()
-        for a, b in zip(self.reshaped_size, self.block_shape, strict=True):
+        for a, b in zip(self.reshaped_size, target, strict=True):
             if not env.known_equal(a, b):
                 return True
         return False
 
-    def reshape_load(self, state: CodegenState, node: ast.AST) -> ast.AST:
-        if not self.need_reshape(node):
+    def reshape_load(
+        self,
+        state: CodegenState,
+        node: ast.AST,
+        *,
+        current_shape: Sequence[int | torch.SymInt] | None = None,
+    ) -> ast.AST:
+        if not self.need_reshape(node, current_shape):
             return node
         shape = state.tile_strategy.shape_str(self.reshaped_size)
         return expr_from_string(f"tl.reshape({{node}}, {shape})", node=node)
 
-    def reshape_store(self, state: CodegenState, node: ast.AST) -> ast.AST:
-        if not self.need_reshape(node):
+    def reshape_store(
+        self,
+        state: CodegenState,
+        node: ast.AST,
+        *,
+        target_shape: Sequence[int | torch.SymInt] | None = None,
+    ) -> ast.AST:
+        target = self.block_shape if target_shape is None else target_shape
+        if not self.need_reshape(node, target):
             return node
-        shape = state.tile_strategy.shape_str(self.block_shape)
+        shape = state.tile_strategy.shape_str(target)
         return expr_from_string(f"tl.reshape({{node}}, {shape})", node=node)
 
     @staticmethod
@@ -3755,6 +3822,47 @@ class BlockedSubscriptIndexing:
                 ):
                     res.proven_descriptor_axes.add(dim)
 
+        def record_tile_id(block: int) -> None:
+            if not records_axes:
+                return
+            loops = state.codegen.active_device_loops.get(block)
+            if not loops:
+                return
+            info = loops[-1].block_id_to_info.get(block)
+            width = env.block_sizes[block].from_config(state.device_function.config)
+            if (
+                info is None
+                or info.begin_expr is None
+                or not isinstance(width, int)
+                or width <= 0
+            ):
+                return
+            dim = len(res.offsets)
+            size = fake_value.size(dim)
+            if width == 1 and info.begin_expr == 0 and info.is_end_matching_keyed(size):
+                res.proven_descriptor_axes.add(dim)
+                return
+            end = (
+                info.grid_end_expr if info.grid_end_expr is not None else info.end_expr
+            )
+            if end is None:
+                return
+            b_s = env.specialize_expr(info.begin_expr)
+            e_s = env.specialize_expr(end)
+            lim_s = env.specialize_expr(_to_sympy(size))
+            if all(isinstance(v, sympy.Integer) for v in (b_s, e_s, lim_s)):
+                b_i, e_i, lim_i = int(b_s), int(e_s), int(lim_s)
+                if b_i >= 0 and e_i > b_i and (e_i - 1) // width < lim_i:
+                    res.proven_descriptor_axes.add(dim)
+            elif (
+                env.known_nonnegative(b_s)
+                and env.known_multiple(e_s, width)
+                and env.known_nonnegative(
+                    lim_s * sympy.Integer(width) - e_s  # pyrefly: ignore[unsupported-operation]
+                )
+            ):
+                res.proven_descriptor_axes.add(dim)
+
         for n, k in enumerate(index):
             if k is None:
                 pass  # handled by reshaped_size
@@ -3806,8 +3914,8 @@ class BlockedSubscriptIndexing:
                         res.offsets.append("0")
                         res.block_shape.append(1)
                 else:
-                    # A bare hl.grid or tile.begin is the defining loop's
-                    # origin. Its arithmetic and scalar tensor indices are not.
+                    # A bare hl.grid, tile.begin, or tile.id can be proven
+                    # in-bounds against the tensor dimension.
                     symbol = _symint_expr(k)
                     if records_axes and isinstance(symbol, sympy.Symbol):
                         source = HostFunction.current().expr_to_origin.get(symbol)
@@ -3816,6 +3924,10 @@ class BlockedSubscriptIndexing:
                             origin, TileBeginOrigin
                         ):
                             record_matched_tile(
+                                _resolve_codegen_block_id(state, origin.block_id)
+                            )
+                        elif isinstance(origin, TileIdOrigin):
+                            record_tile_id(
                                 _resolve_codegen_block_id(state, origin.block_id)
                             )
                     # Arithmetic on a grid index or tile.begin carries its
