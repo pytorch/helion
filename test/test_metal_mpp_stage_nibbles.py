@@ -565,6 +565,26 @@ def test_stepped_words_carried_only_over_fixed_rows() -> None:
     assert "_g0w0_0;" in loop and "? 128 : _kk" not in loop
 
 
+def test_stepped_rows_past_the_live_ones_masked_by_word() -> None:
+    """An M that the tile doesn't divide (508 rows over 64) zeroes the
+    gathered rows past the live ones with one mask per row, ANDed into each
+    of the row's words, not a select per element; a whole M has no mask."""
+    config = helion.Config(
+        block_sizes=[64, 64],
+        num_warps=4,
+        metal_mpp_stage_nibbles=3,
+        metal_mpp_stage_buffers=2,
+    )
+    partial = render_msl(w4a8_steps, _w4a8_args(508), config)
+    assert "const uint _g0mk0 = " in partial and "const uint _g0mk1 = " in partial
+    # One AND per word, into a masked copy the extracts read.
+    assert "_g0w0_0m = _g0w0_0 & _g0mk0;" in partial
+    assert "as_type<char4>(_g0w0_0m)." in partial
+    assert "(char)0" not in partial
+    whole = render_msl(w4a8_steps, _w4a8_args(512), config)
+    assert "_g0mk" not in whole
+
+
 def test_stepped_form_refuses_a_k_tail() -> None:
     """The gather reads whole K steps of the activation's rows: a K loop
     with a partial last tile is refused, saying so."""
