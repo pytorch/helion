@@ -551,8 +551,9 @@ class _Held:
     pending: str
     next: str
     high: str
-    # A claimed root whose held keys all end in its final wave releases them
-    # once after its loop, with no per-task tests (``held_publication``).
+    # A claimed root's hold: its keys all end in its final wave and it
+    # releases them once after its loop, with no per-task tests
+    # (``held_publication``).
     end_only: bool = False
 
 
@@ -6428,15 +6429,18 @@ def emit_cross_loop_schedule(
         key's at the earliest program point where it proves that none of its
         own later tasks arrives on it, i.e. that its next position is past the
         key's last (``last_ordinal_by_source``), and every held key at the
-        end of its loop.  Its next position after task p is p + ``task_step``
-        statically and at least p + 1 under claims: when every task's keys
-        end within that, each task's end proves it and nothing is held.  A
-        claimed worker's next position is otherwise known only once claimed,
-        and when every key ends in the final wave only a claim in that wave
-        can pass one: its loop's end, at most its final-wave tasks later,
-        proves it with no test a task (``end_only``).  Else the worker tests
-        its next position after each task.  One drain and one vector release
-        then publish what several tasks wrote.  Every wait
+        end of its loop.  Under static dispatch its next position after task
+        p is p + ``task_step``, known at p's end: when every task's keys end
+        within that, each task's end proves it and nothing is held; else the
+        worker tests it after each task.  A claimed worker's next position is
+        known only once its next claim returns, a round trip after its task.
+        A key ending before the root's final wave completes while the root
+        runs, so its consumers would wait on that round trip: such a root
+        holds nothing and each task releases its own arrivals.  When every
+        key ends in the final wave, only a claim in that wave can pass one:
+        the loop's end, at most its final-wave tasks later, proves it with no
+        test a task (``end_only``).  One drain and one vector release then
+        publish what several tasks wrote.  Every wait
         is an equality on the total, so counts may rise by more than one.  The
         root-barrier arrival (``barrier``) is one more lane, held until the
         worker's last task.
@@ -6444,7 +6448,9 @@ def emit_cross_loop_schedule(
         A consumer waiting on a held key holds nothing that the holder waits
         for: a worker holding key k at position p has positions up to p
         behind it, and it waits only for keys whose last position is before
-        p, which their holders have released.
+        p, which their holders have released.  An end-only hold is claimed,
+        and claimed dispatch admits no counter within a root, so its holder
+        waits only on earlier roots.
 
         Not for counters whose arrival runs a continuation (one arrival a
         task), roots publishing to peers, claim groups, warp specialization
@@ -6484,18 +6490,23 @@ def emit_cross_loop_schedule(
                 return None
             held.append((plan, producer, lanes, last))
             lanes += size
+        if lanes + barrier > cta_threads(device_function):
+            return None
         claimed = root in claim_indices and guarded_extents.get(root) is not None
-        advance = 1 if claimed else task_step
-        if lanes + barrier > cta_threads(device_function) or all(
-            keys_end_within(root, advance, producer, last)
+        if claimed:
+            final_wave = (
+                static_pipeline_plan.execution_orders[root].task_count - task_step
+            )
+            if not all(
+                (bounds := last.value_bounds()) is not None and bounds[0] >= final_wave
+                for _plan, _producer, _lane, last in held
+            ):
+                return None
+        elif all(
+            keys_end_within(root, task_step, producer, last)
             for _plan, producer, _lane, last in held
         ):
             return None
-        final_wave = static_pipeline_plan.execution_orders[root].task_count - task_step
-        end_only = claimed and all(
-            (bounds := last.value_bounds()) is not None and bounds[0] >= final_wave
-            for _plan, _producer, _lane, last in held
-        )
         return _Held(
             root,
             tuple(held),
@@ -6505,7 +6516,7 @@ def emit_cross_loop_schedule(
             device_function.new_var("tile_dependency_held", dce=False),
             device_function.new_var("tile_dependency_held_next", dce=False),
             device_function.new_var("tile_dependency_held_high", dce=False),
-            end_only,
+            claimed,
         )
 
     def keys_end_within(
@@ -6648,11 +6659,9 @@ def emit_cross_loop_schedule(
             )
         return result
 
-    def held_release(held: _Held, position: str, *, ran: bool) -> list[ast.stmt]:
+    def held_release(held: _Held, position: str) -> list[ast.stmt]:
         """Release the held keys no position after ``position`` reaches (the
-        worker's next position; ``ran``: the position it just ran; past every
-        position: the end of the loop)."""
-        compare = "<=" if ran else "<"
+        worker's next position; past every position: the end of the loop)."""
         lanes = held.lanes
         last = (
             f"tl.where({lanes} == {held.barrier}, -1, {_NO_POSITION})"
@@ -6693,7 +6702,7 @@ def emit_cross_loop_schedule(
         some = [
             statement_from_string(f"{lasts} = {last}"),
             statement_from_string(
-                f"{released} = ({held.pending} > 0) & ({lasts} {compare} {position})"
+                f"{released} = ({held.pending} > 0) & ({lasts} < {position})"
             ),
             release(released),
             statement_from_string(
@@ -6707,7 +6716,7 @@ def emit_cross_loop_schedule(
         return [
             create(
                 ast.If,
-                test=expr_from_string(f"{held.next} {compare} {position}"),
+                test=expr_from_string(f"{held.next} < {position}"),
                 body=[
                     *ordered_release_sync(held.root),
                     *(
@@ -6716,9 +6725,7 @@ def emit_cross_loop_schedule(
                         else [
                             create(
                                 ast.If,
-                                test=expr_from_string(
-                                    f"{held.high} {compare} {position}"
-                                ),
+                                test=expr_from_string(f"{held.high} < {position}"),
                                 body=every,
                                 orelse=some,
                             )
@@ -7157,9 +7164,7 @@ def emit_cross_loop_schedule(
                 f"{claim_indices[root] * _CROSS_LOOP_COUNTER_ALIGNMENT_WORDS}, "
                 f"{tasks}, {launch_worker_count}, {task_count_value})"
             )
-            # A held key is released once a worker ran its last position,
-            # then once the claim is past it (the failing claim is past every
-            # key), before the next task's waits.
+            # A claimed root's held keys are released after its loop.
             task_loop = create(
                 ast.While,
                 test=expr_from_string(f"{index} < {task_count_value}"),
@@ -7168,17 +7173,7 @@ def emit_cross_loop_schedule(
                         f"{strategy.virtual_pid_var} = {segment_begin} + {index}"
                     ),
                     *task_body,
-                    *(
-                        []
-                        if held is None or held.end_only
-                        else held_release(held, f"({local_task})", ran=True)
-                    ),
                     statement_from_string(take),
-                    *(
-                        []
-                        if held is None or held.end_only
-                        else held_release(held, index, ran=False)
-                    ),
                 ],
                 orelse=[],
             )
@@ -7192,7 +7187,7 @@ def emit_cross_loop_schedule(
             if held is not None:
                 task_body = [
                     *task_body,
-                    *held_release(held, f"({local_task}) + {task_step}", ran=False),
+                    *held_release(held, f"({local_task}) + {task_step}"),
                 ]
             task_loop = create(
                 ast.For,
@@ -7236,12 +7231,11 @@ def emit_cross_loop_schedule(
             *skipped_marks,
             *([] if held is None else held_init(held)),
             task_loop,
-            # A guarded loop may end before a held key's last position.
+            # A guarded loop may end before a held key's last position (a
+            # claimed root's hold is due here).
             *(
-                held_release(held, str(_NO_POSITION), ran=False)
-                if held is not None
-                and extent is not None
-                and (not claimed or held.end_only)
+                held_release(held, str(_NO_POSITION))
+                if held is not None and extent is not None
                 else []
             ),
             *no_task_waits,
