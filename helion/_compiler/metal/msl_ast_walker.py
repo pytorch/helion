@@ -302,6 +302,34 @@ class EmitState:
     #: (:func:`_pipeline_nibble_stages`), by tile name: the registers its copy
     #: reads ahead into and the loop that alternates its two tiles.
     nibble_pipes: dict[str, NibblePipe] = dataclasses.field(default_factory=dict)
+    #: The quotients a kernel indexed in 32 bits divides in 32 bits
+    #: (:func:`index_quotients`): each name to the loop offset it divides and
+    #: the divisor.
+    quotients: dict[str, tuple[str, int]] = dataclasses.field(default_factory=dict)
+    #: Whether the kernel, one with stepped runs, indexes in 32 bits
+    #: (``_constants.INDEX_32_GLOBAL``) and every tensor's elements lie
+    #: within 2**31 of its base (``metal_jit._spans_fit``): the stepped
+    #: form's views then offset their pointers in 32 bits
+    #: (:func:`_view_bounds`' ``narrow``).
+    index32: bool = False
+    #: The kernel's block sizes (``_BLOCK_SIZE_*``), by name.
+    block_sizes: dict[str, int] = dataclasses.field(default_factory=dict)
+    #: Whether the range loop being emitted is versioned on its views'
+    #: alignment (:func:`_emit_for`): the stepped form's gather and prefetch
+    #: then write both versions of their reads (:data:`_PLAIN`).
+    versioning: bool = False
+    #: The kernel's identifiers, its parameters' and its body's
+    #: (:meth:`fresh`).
+    taken: frozenset[str] = frozenset()
+
+    def fresh(self, root: str) -> str:
+        """``root``, with an underscore added until none of the kernel's
+        identifiers starts with it: the staged and stepped forms name what
+        they declare from such roots, so their names can't take one of the
+        kernel's own."""
+        while any(name.startswith(root) for name in self.taken):
+            root += "_"
+        return root
 
     def barrier(self, parts: list[str], pad: str) -> None:
         """Emit a threadgroup barrier at this point of the body."""
@@ -472,6 +500,95 @@ def _cast_type(value: ast.expr) -> str | None:
     return None
 
 
+def _is_range(it: ast.expr) -> bool:
+    """Whether a loop's iterator is ``range(...)`` or ``tl.range(...)``, the
+    loops :func:`_emit_for` writes with an ``int`` offset."""
+    if not isinstance(it, ast.Call):
+        return False
+    func = it.func
+    if isinstance(func, ast.Name):
+        return func.id == "range"
+    return (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "tl"
+        and func.attr == "range"
+    )
+
+
+def index_quotients(stmts: list[ast.stmt]) -> dict[str, tuple[str, int]]:
+    """The quotients a kernel indexed in 32 bits divides in 32 bits: names
+    assigned once to ``static_cast(long, x) // d``, the 64-bit floor
+    division of a range loop's ``int`` offset ``x`` by a positive literal
+    ``d`` (``tk.begin // 256``, a K tile's group), and read only as indices:
+    in a load's arguments, a store's address and mask, or an MPP run's
+    views.  Such a quotient fits in 32 bits as ``x`` does, and so do the
+    indices it enters under the kernel's 32-bit indexing, whose arithmetic
+    stays in 32 bits once the quotient is an ``int`` (the per-element group
+    loads of a K tile's fold)."""
+    tree = ast.Module(body=list(stmts), type_ignores=[])
+    loops = {
+        node.target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and _is_range(node.iter)
+    }
+    stores: Counter[str] = Counter(
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    found: dict[str, tuple[str, int]] = {}
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and stores[node.targets[0].id] == 1
+        ):
+            continue
+        value = node.value
+        if not (
+            isinstance(value, ast.BinOp)
+            and isinstance(value.op, ast.FloorDiv)
+            and _cast_type(value.left) == "long"
+            and isinstance(value.right, ast.Constant)
+            and type(value.right.value) is int
+            and value.right.value > 0
+        ):
+            continue
+        assert isinstance(value.left, ast.Call)
+        x = value.left.args[1]
+        if isinstance(x, ast.Name) and x.id in loops and stores[x.id] == 1:
+            found[node.targets[0].id] = (x.id, value.right.value)
+    outside: set[str] = set()
+
+    def visit(node: ast.AST, index: bool) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and not index and node.id in found:
+                outside.add(node.id)
+            return
+        if tl_load(node) is not None or _is_call_to(node, "_helion_mpp_run"):
+            for child in ast.iter_child_nodes(node):
+                visit(child, True)
+            return
+        store = tl_store(node)
+        if store is not None:
+            for at, arg in enumerate(store.args):
+                visit(arg, index if at == 1 else True)
+            for keyword in store.keywords:
+                visit(keyword.value, True)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, index)
+
+    if found:
+        for stmt in stmts:
+            visit(stmt, False)
+    return {name: q for name, q in found.items() if name not in outside}
+
+
 def _sum_terms(expr: ast.expr) -> list[ast.expr] | None:
     """The terms of a sum (through ``+`` only), integer literals among them;
     None for a sum with a non-integer literal."""
@@ -571,7 +688,15 @@ def _emit_stmts(
                 parts.append(f"{pad}{element} {target.id}[{extent}];")
                 state.declare(target.id)
                 continue
-            val_msl = _ast_expr_to_msl(value, subs=subs)
+            quotient = state.quotients.get(target.id)
+            if quotient is None:
+                val_msl = _ast_expr_to_msl(value, subs=subs)
+            else:
+                offset = _ast_expr_to_msl(ast.Name(quotient[0], ast.Load()), subs=subs)
+                val_msl = (
+                    f"c10::metal::floor_divide(static_cast<int>({offset}), "
+                    f"{quotient[1]})"
+                )
             if state.is_declared(target.id):
                 parts.append(f"{pad}{target.id} = {val_msl};")
             else:
@@ -956,11 +1081,21 @@ def _view_bounds(
     views: set[str],
     whole: tuple[bool, bool],
     subs: dict[str, str] | None = None,
+    narrow: bool = False,
 ) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
-    """A device view's 64-bit declarations, the terms that test it is live,
-    each dim's live length from its origin capped at its block, each dim's
-    stride, and the terms of its origin's offset (:func:`_coop_view`), its
-    names read through ``subs``; the buffer it views joins ``views``."""
+    """A device view's 64-bit (or ``narrow``) declarations, the terms that
+    test it is live, each dim's live length from its origin capped at its
+    block, each dim's stride, and the terms of its origin's offset
+    (:func:`_coop_view`), its names read through ``subs``; the buffer it
+    views joins ``views``.
+
+    ``narrow``, where every tensor's elements lie within 2**31 of its base
+    (``EmitState.index32``), sums the offset's terms as ``uint``: a live
+    view's offset is at most its tensor's span, and twice that for a 4-bit
+    view counted in codes, which a ``uint`` holds.  The bounds and the
+    tests that the view is live keep 64 bits, as their runtime operands may
+    not fit; a view that isn't live may offset its pointer past its tensor,
+    where nothing reads it."""
     root = args[0]
     while isinstance(root, ast.BinOp):
         root = root.left
@@ -998,14 +1133,17 @@ def _view_bounds(
         live.append(f"{ov} < {ev}")
         origins.append(ov)
         extents.append(f"(int)metal::min({ev} - {ov}, (long){blocks[d]})")
-    terms = [f"{origins[0]} * {strides[0]}", f"{origins[1]} * {strides[1]}"]
+    pairs = [(origins[0], strides[0]), (origins[1], strides[1])]
     for j, entry in enumerate(outer):
         assert isinstance(entry, ast.Tuple)
         idx, size, stride = (_ast_expr_to_msl(a, subs=subs) for a in entry.elts)
         xv = f"{var}_x{j}"
         decls.append(f"long {xv} = (long)({idx});")
         live.append(f"0 <= {xv} && {xv} < (long)({size})")
-        terms.append(f"{xv} * {stride}")
+        pairs.append((xv, stride))
+    terms = [
+        f"(uint)({o}) * (uint)({st})" if narrow else f"{o} * {st}" for o, st in pairs
+    ]
     return decls, live, extents, strides, terms
 
 
@@ -1050,6 +1188,9 @@ class _NibbleStage:
         whole: tuple[bool, bool],
         halves: bool = False,
         threads: int | None = None,
+        narrow: bool = False,
+        quotients: dict[str, tuple[str, int]] | None = None,
+        nx: str = "_nx",
     ) -> None:
         self.args, self.tile_dims, self.blocks, self.outer = (
             args,
@@ -1058,6 +1199,16 @@ class _NibbleStage:
             outer,
         )
         self.views, self.whole, self.var = views, whole, var
+        self.narrow = narrow
+        #: The kernel's 32-bit quotients (``EmitState.quotients``), which the
+        #: prefetch computes again at the next tile's offset as the body does.
+        self.quotients = quotients or {}
+        #: The root of the prefetch's names (``EmitState.fresh``): the next
+        #: tile's offset, and the loop's definitions computed again at it.
+        self.nx = nx
+        #: Whether its reads inside the loop write both versions
+        #: (:func:`_both_versions`), set where the loop is versioned.
+        self.versioned = False
         _, _, self.extents, self.strides, _ = self._bounds(None)
         self.k = 0 if self.strides[0] == "1" else 1
         assert self.strides[self.k] == "1", "a 4-bit view without a unit stride on K"
@@ -1094,6 +1245,7 @@ class _NibbleStage:
             self.views,
             self.whole,
             subs,
+            self.narrow,
         )
 
     def declarations(self) -> list[str]:
@@ -1108,13 +1260,14 @@ class _NibbleStage:
         v, k = self.var, self.k
         decls, live, extents, strides, terms = self._bounds(subs)
         ptr = _ast_expr_to_msl(self.args[0], subs=subs)
+        w, two = ("uint", "2u") if self.narrow else ("long", "2")
         return [
             *decls,
             (
                 f"device const uchar* {v}_src = (device const uchar*)({ptr}) + "
-                f"(({' + '.join(terms)}) / 2);"
+                f"(({' + '.join(terms)}) / {two});"
             ),
-            f"const long {v}_row = (long)({strides[1 - k]}) / 2;",
+            f"const {w} {v}_row = ({w})({strides[1 - k]}) / {two};",
             f"const bool {v}_ok = {' && '.join(live) or 'true'};",
             f"const int {v}_k = {extents[k]};",
             f"const int {v}_n = {extents[1 - k]};",
@@ -1140,6 +1293,11 @@ class _NibbleStage:
         """Read chunk ``(_r, _c)``'s 16 bytes into ``dst``, zeros past the
         view."""
         v = self.var
+        at = (
+            f"{v}_src + (_r * {v}_row + _c * 16u)"
+            if self.narrow
+            else f"{v}_src + (long)_r * {v}_row + (long)(_c * 16u)"
+        )
         if all(self.whole):
             # A whole tile (``mpp_matmul.whole_dims``) has every chunk inside
             # the view, so a chunk whose base isn't 16-byte aligned reads its
@@ -1154,19 +1312,24 @@ class _NibbleStage:
             # A branch, not a select: under a select the compiler issued the
             # byte loads beside every aligned word load, and the copy ran
             # slower on the M5 Max.
+            read = [
+                f"    if ({v}_vec) {dst} = *(device const uint4*)_p;",
+                f"    else {dst} = uint4({bytes_});",
+            ]
+            if self.versioned:
+                read = _both_versions(read, [f"    {dst} = *(device const uint4*)_p;"])
             return [
                 f"{dst} = uint4(0u);",
                 f"if ({v}_ok) {{",
-                f"    device const uchar* _p = {v}_src + (long)_r * {v}_row + (long)(_c * 16u);",
-                f"    if ({v}_vec) {dst} = *(device const uint4*)_p;",
-                f"    else {dst} = uint4({bytes_});",
+                f"    device const uchar* _p = {at};",
+                *read,
                 "}",
             ]
         return [
             "const int _k0 = (int)(_c * 32u);",
             f"{dst} = uint4(0u);",
             f"if ({v}_ok && (int)_r < {v}_n && _k0 < {v}_k) {{",
-            f"    device const uchar* _p = {v}_src + (long)_r * {v}_row + (long)(_c * 16u);",
+            f"    device const uchar* _p = {at};",
             f"    if ({v}_vec && _k0 + 32 <= {v}_k) {{",
             f"        {dst} = *(device const uint4*)_p;",
             "    } else {",
@@ -1283,12 +1446,18 @@ class _NibbleStage:
         its half ``half``, read into the registers ``regs``: the body's
         definitions ``defs`` the view reads, and its bounds, computed at
         that offset."""
-        loop_var = self.loop_var
-        subs = {loop_var: "_nx"}
-        lines = [f"const int _nx = {at};"]
+        loop_var, nx = self.loop_var, self.nx
+        subs = {loop_var: nx}
+        lines = [f"const int {nx} = {at};"]
         for name, value in defs:
-            lines.append(f"auto {name}_nx = {_ast_expr_to_msl(value, subs=subs)};")
-            subs[name] = f"{name}_nx"
+            quotient = self.quotients.get(name)
+            text = (
+                f"c10::metal::floor_divide(static_cast<int>({nx}), {quotient[1]})"
+                if quotient is not None and quotient[0] == loop_var
+                else _ast_expr_to_msl(value, subs=subs)
+            )
+            lines.append(f"auto {nx}_{name} = {text};")
+            subs[name] = f"{nx}_{name}"
         if half is not None:
             return [
                 *lines,
@@ -1349,12 +1518,16 @@ class _NibbleStage:
         # into the registers while it has one, else the next K tile's first:
         # one load, at an offset and a half computed here, not one versioned.
         last = f"({half}) + 1 == {halves}"
+        # No underscore after the root: the recomputed definitions take
+        # ``{nx}_{name}``, and no identifier of the kernel starts with the
+        # root, so neither name can be one of theirs.
+        at, at_half = f"{self.nx}t", f"{self.nx}h"
         return [
             *lines,
-            f"const int _nt = {last} ? {nxt} : {self.loop_var};",
-            f"const int _nh = {last} ? 0 : ({half}) + 1;",
-            f"if (_nt < {self.end}) {{",
-            *(f"    {line}" for line in self.prefetch(regs, "_nt", defs, "_nh")),
+            f"const int {at} = {last} ? {nxt} : {self.loop_var};",
+            f"const int {at_half} = {last} ? 0 : ({half}) + 1;",
+            f"if ({at} < {self.end}) {{",
+            *(f"    {line}" for line in self.prefetch(regs, at, defs, at_half)),
             "}",
         ]
 
@@ -1420,7 +1593,7 @@ def _nibble_run(call: ast.Call, state: EmitState) -> _NibbleRun | None:
     assert isinstance(outer, ast.List)
     stage = _NibbleStage(
         call.args[2 + 9 * i : 11 + 9 * i],
-        ("_mpp_a", "_mpp_b")[i],
+        state.fresh(("_mpp_a", "_mpp_b")[i]),
         (tile_dims[2 * i], tile_dims[2 * i + 1]),
         (blocks[2 * i], blocks[2 * i + 1]),
         outer.elts,
@@ -1430,6 +1603,9 @@ def _nibble_run(call: ast.Call, state: EmitState) -> _NibbleRun | None:
         whole=(wholes[2 * i], wholes[2 * i + 1]),
         halves=form == 3 and buffers == 2,
         threads=state.threads,
+        narrow=form == 3 and state.index32,
+        quotients=state.quotients,
+        nx=state.fresh("_nx"),
     )
     return _NibbleRun(i, _ast_expr_to_msl(tile_name), stage, buffers, form)
 
@@ -1449,6 +1625,10 @@ class NibblePipe:
     #: its K tiles (:func:`_emit_step_run`), read before the loop for the
     #: first.
     gather: bool = False
+    #: The tests, computed before the loop, that the view's chunks
+    #: (``stage``) and the carried gather's words (``gather``) are aligned at
+    #: every K tile where they are at the first (:func:`_aligned_steps`).
+    aligned: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _pure(expr: ast.expr) -> bool:
@@ -1475,6 +1655,77 @@ def _pure(expr: ast.expr) -> bool:
                 ast.cmpop,
                 ast.expr_context,
             ),
+        ):
+            return False
+    return True
+
+
+#: The marker lines of a read written in both versions inside a range loop
+#: versioned on its views' alignment (:func:`_emit_for`): the lines after
+#: ``_PLAIN`` read as the loop's own copy does, testing each K tile's
+#: alignment; those after ``_ALIGNED``, up to ``_END``, as its aligned copy
+#: does, with no test.  :func:`_versions` keeps one version.
+_PLAIN = "//@helion-version-plain"
+_ALIGNED = "//@helion-version-aligned"
+_END = "//@helion-version-end"
+
+
+def _both_versions(plain: list[str], aligned: list[str]) -> list[str]:
+    """``plain`` and ``aligned`` as the two versions of a read
+    (:data:`_PLAIN`)."""
+    return [_PLAIN, *plain, _ALIGNED, *aligned, _END]
+
+
+def _versions(lines: list[str], aligned: bool) -> list[str]:
+    """``lines`` with the reads written in both versions (:data:`_PLAIN`)
+    kept in one: the aligned copy's or the loop's own."""
+    out: list[str] = []
+    keep = None
+    for line in lines:
+        tag = line.strip()
+        if tag in (_PLAIN, _ALIGNED, _END):
+            # The versions never nest: each read writes its own pair.
+            assert (keep is None) == (tag == _PLAIN), (tag, keep)
+            keep = None if tag == _END else (tag == _ALIGNED) == aligned
+            continue
+        if keep is not False:
+            out.append(line)
+    return out
+
+
+def _literal_int(expr: ast.expr) -> int | None:
+    """``expr``'s value if it is an integer literal."""
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return expr.value
+    return None
+
+
+def _aligned_steps(
+    terms: list[tuple[ast.expr, ast.expr]],
+    loop_var: str,
+    step: int | None,
+    varying: set[str],
+    unit: int,
+) -> bool:
+    """Whether a view's address moves by a multiple of ``unit`` elements from
+    one iteration of a loop to the next, so that it is as aligned at every
+    iteration as at the first: each of its terms, an origin or an outer
+    index times its stride, that reads a name the loop changes
+    (``varying``, its offset among them) has a literal stride that is a
+    multiple of ``unit``, or a unit stride under the loop's offset itself,
+    which the loop steps by a multiple of ``unit``."""
+    for origin, stride in terms:
+        if not _names(origin) & varying:
+            continue
+        literal = _literal_int(stride)
+        if literal is not None and literal % unit == 0:
+            continue
+        if not (
+            literal == 1
+            and isinstance(origin, ast.Name)
+            and origin.id == loop_var
+            and step is not None
+            and step % unit == 0
         ):
             return False
     return True
@@ -1527,20 +1778,47 @@ def _pipeline_nibble_stages(
         if defs is None:
             continue
         stage.loop_var, stage.step, stage.end = loop
-        regs = f"{nibble.tile}_pf"
+        root = state.fresh(f"{nibble.tile}_")
+        regs = f"{root}pf"
         half = "0" if stage.halves else None
+        pipe = state.nibble_pipes[nibble.tile] = NibblePipe(regs, defs, loop, start)
+        first = stage.prefetch(regs, start, defs, half)
+        terms = [(stage.args[1 + 4 * d], stage.args[4 + 4 * d]) for d in range(2)]
+        terms += [
+            (e.elts[0], e.elts[2]) for e in stage.outer if isinstance(e, ast.Tuple)
+        ]
+        test = f"{root}kal"
+        # A chunk is 16 bytes, 32 codes: where the view's address moves by
+        # whole chunks from one K tile to the next, every K tile's chunks are
+        # as aligned as the first's, whose test the copy before the loop makes.
+        if (
+            nibble.form == 3
+            and all(stage.whole)
+            and _aligned_steps(
+                terms, loop_var, _loop_step(loop[1], state), {loop_var, *assigned}, 32
+            )
+        ):
+            before.append(f"{pad}bool {test} = false;")
+            first = [*first, f"{test} = {stage.var}_vec;"]
+            pipe.aligned["stage"] = test
         before += [
             f"{pad}uint4 {regs}[{stage.per_thread()}];",
             f"{pad}if ({start} < {end}) {{",
-            *(f"{pad}    {line}" for line in stage.prefetch(regs, start, defs, half)),
+            *(f"{pad}    {line}" for line in first),
             f"{pad}}}",
         ]
-        pipe = state.nibble_pipes[nibble.tile] = NibblePipe(regs, defs, loop, start)
         if nibble.form == 3:
             before += _carry_step_words(
                 stmt.value, body[:at], pipe, pad, state, assigned
             )
     return before
+
+
+def _loop_step(step: str, state: EmitState) -> int | None:
+    """A range loop's step as an integer: a literal or a block size."""
+    if step.isdigit():
+        return int(step)
+    return state.block_sizes.get(step)
 
 
 def _carry_step_words(
@@ -1620,16 +1898,33 @@ def _carry_step_words(
         or k_reads & set(assigned)
     ):
         return []
-    subs = {loop_var: "_ax"}
-    lines = [f"const int _ax = {pipe.start};"]
-    gather = _StepGather(state, atom, *view, m0, f"_g{gid}", subs)
+    ax = state.fresh("_ax")
+    subs = {loop_var: ax}
+    lines = [f"const int {ax} = {pipe.start};"]
+    gather = _StepGather(state, atom, *view, m0, state.fresh(f"_g{gid}"), subs)
     pipe.gather = True
     first = gather.versions(lambda al: gather.load("w", "0", al))
+    declared = [*gather.declare("w")]
+    setup = gather.setup()
+    # Only K's origin, the loop's offset at unit stride, moves the words'
+    # address from one K tile to the next (the test above): stepping by whole
+    # words, it keeps every K tile's words as aligned as the first's.
+    if gather.width > 1 and _aligned_steps(
+        [(view[0][5], view[0][8])],
+        loop_var,
+        _loop_step(pipe.loop[1], state),
+        {loop_var},
+        gather.width,
+    ):
+        test = f"{gather.p}kal"
+        declared.append(f"bool {test} = false;")
+        setup = [*setup, f"{test} = {gather.p}al;"]
+        pipe.aligned["gather"] = test
     return [
-        *(f"{pad}{line}" for line in gather.declare("w")),
+        *(f"{pad}{line}" for line in declared),
         f"{pad}if ({pipe.start} < {pipe.loop[2]}) {{",
         *(f"{pad}    {line}" for line in lines),
-        *(f"{pad}    {line}" for line in gather.setup()),
+        *(f"{pad}    {line}" for line in setup),
         *(f"{pad}    {line}" for line in _guarded(gather.live, first)),
         f"{pad}}}",
     ]
@@ -1813,6 +2108,7 @@ class _StepGather:
         subs: dict[str, str] | None = None,
     ) -> None:
         self.p = prefix
+        self.narrow = state.index32
         self.decls, self.live, extents, strides, terms = _view_bounds(
             args,
             f"{prefix}v",
@@ -1825,6 +2121,7 @@ class _StepGather:
             state.device_views,
             whole,
             subs,
+            self.narrow,
         )
         if strides[1] != "1":
             raise exc.BackendUnsupported(
@@ -1897,10 +2194,11 @@ class _StepGather:
         rb = "0" if self.row_base is None else self.row_base
         kb = "0" if self.k_base is None else self.k_base
         p = self.p
+        w = "int" if self.narrow else "long"
         lines = [
             *self.decls,
             f"device const int8_t* {p}a = {self.origin};",
-            f"const long {p}s = (long)({self.stride});",
+            f"const {w} {p}s = ({w})({self.stride});",
             (
                 f"const bool {p}al = ((((ulong){p}a) | (ulong){p}s) & "
                 f"{self.width - 1}) == 0;"
@@ -1908,9 +2206,11 @@ class _StepGather:
         ]
         for i, r in enumerate(self.rows):
             row = f"{self.m0} + {rb} + {r}"
+            first = f"metal::min({row}, ({self.rows_live}) - 1)"
             lines.append(
-                f"device const int8_t* {p}r{i} = {p}a + (long)metal::min("
-                f"{row}, ({self.rows_live}) - 1) * {p}s + 2 * {kb};"
+                f"device const int8_t* {p}r{i} = {p}a + ({first} * {p}s + 2 * {kb});"
+                if self.narrow
+                else f"device const int8_t* {p}r{i} = {p}a + (long){first} * {p}s + 2 * {kb};"
             )
             if not self.rows_whole:
                 lines.append(
@@ -1951,20 +2251,28 @@ class _StepGather:
                     ]
         return lines
 
-    def versions(self, body: Callable[[bool], list[str]]) -> list[str]:
+    def versions(
+        self, body: Callable[[bool], list[str]], versioned: bool = False
+    ) -> list[str]:
         """``body(aligned)`` under a uniform test of the rows' alignment:
         one branch around the steps rather than one per word, whose
         fallback's loops kept the hot loop's loads apart (1.3x the GEMM at
-        128 rows, M5 Max)."""
+        128 rows, M5 Max).  ``versioned``, in a loop versioned on the words'
+        alignment (:func:`_emit_for`), writes the aligned body alone as the
+        aligned copy's version."""
         if self.width == 1:
             return body(True)
-        return [
+        aligned = body(True)
+        lines = [
             f"if ({self.p}al) {{",
-            *(f"    {line}" for line in body(True)),
+            *(f"    {line}" for line in aligned),
             "} else {",
             *(f"    {line}" for line in body(False)),
             "}",
         ]
+        if versioned:
+            return _both_versions(lines, ["{", *(f"    {x}" for x in aligned), "}"])
+        return lines
 
     def fill(self, tensor: str, prefix: str) -> list[str]:
         """``tensor``'s elements from the words ``{prefix}...``, each word ANDed
@@ -2029,7 +2337,7 @@ def _emit_step_run(
             "metal",
             "metal_mpp_stage_nibbles=3 over a K loop whose tiles aren't all whole",
         )
-    p = f"_g{gid}"
+    p = state.fresh(f"_g{gid}")
     gather = _StepGather(state, atom, *view, m0, p)
     stage, tile = nibble.stage, nibble.tile
     pipe = state.nibble_pipes.get(tile)
@@ -2052,35 +2360,37 @@ def _emit_step_run(
             assert pipe is not None
             loop_var, step_k, end = pipe.loop
             following = (
-                f"(_kk + {STEP_K} < {stage.codes}) ? _kk + {STEP_K} : "
-                f"(({loop_var}) + ({step_k}) < ({end}) ? {stage.codes} : _kk)"
+                f"({p}kk + {STEP_K} < {stage.codes}) ? {p}kk + {STEP_K} : "
+                f"(({loop_var}) + ({step_k}) < ({end}) ? {stage.codes} : {p}kk)"
             )
         else:
-            following = f"metal::min(_kk + {STEP_K}, {last})"
+            following = f"metal::min({p}kk + {STEP_K}, {last})"
 
         def body(aligned: bool) -> list[str]:
             step = [
-                f"const int _kk = {base} + _s * {STEP_K};",
-                f"const int _kn = {following};",
+                f"const int {p}kk = {base} + {p}st * {STEP_K};",
+                f"const int {p}kn = {following};",
                 *gather.declare("n"),
-                *gather.load("n", "_kn", aligned),
+                *gather.load("n", f"{p}kn", aligned),
                 *gather.fill(f"{p}c", "w"),
                 (
-                    f"auto _mpp_b = {b_type}((threadgroup int8_t*)({tile_at}) + "
-                    f"_s * {STEP_K}, extents<int32_t, {STEP_K}, {columns}>(), "
+                    f"auto {p}b = {b_type}((threadgroup int8_t*)({tile_at}) + "
+                    f"{p}st * {STEP_K}, extents<int32_t, {STEP_K}, {columns}>(), "
                     f"metal::array<int32_t, 2>({{1, {pitch}}}));"
                 ),
-                f"{op}.run({p}c, _mpp_b, {src.id});",
+                f"{op}.run({p}c, {p}b, {src.id});",
                 *gather.moves(),
             ]
             return [
                 "#pragma clang loop unroll(full)",
-                f"for (int _s = 0; _s < {_STEP_GROUP}; _s++) {{",
+                f"for (int {p}st = 0; {p}st < {_STEP_GROUP}; {p}st++) {{",
                 *(f"    {line}" for line in step),
                 "}",
             ]
 
-        lines = gather.versions(body)
+        lines = gather.versions(
+            body, state.versioning and pipe is not None and "gather" in pipe.aligned
+        )
         if gather.live:
             lines = [
                 f"if ({' && '.join(gather.live)}) {{",
@@ -2114,12 +2424,12 @@ def _emit_step_run(
             # as long (mpp_matmul.steps_nibbles), so a half's four steps are
             # the body and the halves the loop.
             "#pragma clang loop unroll(disable)",
-            f"for (int _sq = 0; _sq < {quads}; _sq++) {{",
+            f"for (int {p}q = 0; {p}q < {quads}; {p}q++) {{",
             *(
                 f"    {line}"
                 for line in steps(
-                    f"_sq * {STEP_HALF}",
-                    f"(threadgroup int8_t*)({tile}) + _sq * {STEP_HALF}",
+                    f"{p}q * {STEP_HALF}",
+                    f"(threadgroup int8_t*)({tile}) + {p}q * {STEP_HALF}",
                 )
             ),
             "}",
@@ -2127,26 +2437,28 @@ def _emit_step_run(
         ]
     else:
         stage.loop_var, stage.step, stage.end = pipe.loop
+        stage.versioned = state.versioning and "stage" in pipe.aligned
         halves = stage.codes // STEP_HALF
         # The tiles alternate by half, over the K tiles' halves in turn: an
         # odd count of halves a K tile makes the parity read the K tile's
         # index too, so consecutive halves never share a tile.
-        parity = "(_h & 1)"
+        h, cur = f"{p}h", f"{p}cur"
+        parity = f"({h} & 1)"
         if halves % 2:
             tile_index = f"((({stage.loop_var}) - ({pipe.start})) / ({stage.step}))"
-            parity = f"(({tile_index} * {halves} + _h) & 1)"
+            parity = f"(({tile_index} * {halves} + {h}) & 1)"
         lines += [
             "#pragma clang loop unroll(disable)",
-            f"for (int _h = 0; _h < {halves}; _h++) {{",
-            f"    threadgroup uint* _cur = {tile} + {parity} * {stage.slots()}u;",
+            f"for (int {h} = 0; {h} < {halves}; {h}++) {{",
+            f"    threadgroup uint* {cur} = {tile} + {parity} * {stage.slots()}u;",
             "    {",
             *(
                 f"        {line}"
-                for line in stage.write_half(pipe.regs, "_cur", pipe.defs, "_h")
+                for line in stage.write_half(pipe.regs, cur, pipe.defs, h)
             ),
             "    }",
             f"    {barrier}",
-            *(f"    {line}" for line in steps(f"_h * {STEP_HALF}", "_cur")),
+            *(f"    {line}" for line in steps(f"{h} * {STEP_HALF}", cur)),
             "}",
         ]
     parts.append(f"{pad}{{")
@@ -2191,7 +2503,8 @@ def _emit_coop_run(
     stage_lines: list[str] = []
     current: list[str] = []
     handles: list[tuple[list[str], list[str], str]] = []
-    for i, var in enumerate(("_mpp_a", "_mpp_b")):
+    operands = [state.fresh(var) for var in ("_mpp_a", "_mpp_b")]
+    for i, var in enumerate(operands):
         args = call.args[2 + 9 * i : 11 + 9 * i]
         dims = (blocks[2 * i], blocks[2 * i + 1])
         dtype = dtypes[i]
@@ -2210,7 +2523,7 @@ def _emit_coop_run(
                 # the other tile's reads being the previous run's.
                 stage.loop_var, stage.step, stage.end = pipe.loop
                 start = pipe.start
-                cur = f"{tile_name}_cur"
+                cur = f"{state.fresh(f'{tile_name}_')}cur"
                 parity = f"(((({stage.loop_var}) - ({start})) / ({stage.step})) & 1)"
                 current.append(
                     f"threadgroup uint* {cur} = {tile_name} + {parity} * {stage.slots()}u;"
@@ -2235,7 +2548,11 @@ def _emit_coop_run(
             )
     (a_decls, a_live, a_handle), (b_decls, b_live, b_handle) = handles
     inner = pad + "    "
-    body = [a_handle, b_handle, f"_mpp_op_{gid}.run(_mpp_a, _mpp_b, {src.id});"]
+    body = [
+        a_handle,
+        b_handle,
+        f"_mpp_op_{gid}.run({operands[0]}, {operands[1]}, {src.id});",
+    ]
     # An op whose staged tiles are all staged before its loop
     # (``mpp_matmul._hoist_invariant``) reads tiles nothing writes in the
     # loop: the barriers around the loop (:func:`_emit_for`) order them.
@@ -2514,17 +2831,7 @@ def _emit_for(
 
     it = stmt.iter
     # range(end) / range(start, end) / range(start, end, step)
-    if not isinstance(it, ast.Call):
-        raise exc.BackendUnsupported("metal", f"for loop iter: {ast.unparse(it)}")
-    func = it.func
-    is_range = isinstance(func, ast.Name) and func.id == "range"
-    is_tl_range = (
-        isinstance(func, ast.Attribute)
-        and isinstance(func.value, ast.Name)
-        and func.value.id == "tl"
-        and func.attr == "range"
-    )
-    if not (is_range or is_tl_range):
+    if not isinstance(it, ast.Call) or not _is_range(it):
         raise exc.BackendUnsupported("metal", f"for loop iter: {ast.unparse(it)}")
     args = it.args
     if len(args) == 1:
@@ -2591,16 +2898,40 @@ def _emit_for(
     if invariant:
         state.barrier(parts, pad)
     cond = _range_condition(loop_var, end, args[2] if len(args) >= 3 else None)
-    parts.append(
-        f"{pad}for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
+    header = f"for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
+    # The stepped form's reads whose alignment at the first K tile holds at
+    # every one (NibblePipe.aligned) version the loop: one uniform test
+    # before it picks a copy whose reads take no per-tile test or fallback,
+    # or the loop as it is.  The fallbacks' code in the loop, never run,
+    # still cost the M5 Max 2-4% of the W4A8 GEMMs at 128 and 512 rows.
+    tests = sorted(
+        {
+            test
+            for buf in set(state.nibble_pipes) - piped_nibbles
+            for test in state.nibble_pipes[buf].aligned.values()
+        }
     )
-    parts += top + tile_top
+    lines: list[str] = []
     # The writes of the body's last iteration reach its start.
     state.tg_written = None
+    saved_versioning, state.versioning = state.versioning, bool(tests)
     with state.block_scope():
         state.declare(loop_var)
-        _emit_stmts(stmt.body, parts, indent=indent + 4, state=state, subs=subs)
-    parts.append(f"{pad}}}")
+        _emit_stmts(stmt.body, lines, indent=indent + 4, state=state, subs=subs)
+    state.versioning = saved_versioning
+    if tests and any(line.strip() == _PLAIN for line in lines):
+        parts.append(f"{pad}if ({' && '.join(tests)}) {{")
+        for aligned in (True, False):
+            parts.append(f"{pad}    {header}")
+            parts += [f"    {line}" for line in top + tile_top]
+            parts += [f"    {line}" for line in _versions(lines, aligned)]
+            parts.append(f"{pad}    }}")
+            parts.append(f"{pad}}} else {{" if aligned else f"{pad}}}")
+    else:
+        parts.append(f"{pad}{header}")
+        parts += top + tile_top
+        parts += _versions(lines, False)
+        parts.append(f"{pad}}}")
     state.tg_written = None
     if invariant:
         state.barrier(parts, pad)

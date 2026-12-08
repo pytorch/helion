@@ -23,6 +23,15 @@ FAST_MATH_GLOBAL = "_METAL_FAST_MATH"
 #: a separately written float multiply and add into an FMA.
 NO_FP_CONTRACTION_GLOBAL = "_METAL_NO_FP_CONTRACTION"
 
+#: The module global that marks a kernel compiled with static shapes whose
+#: ``index_dtype`` is at most int32's range
+#: (``MetalBackend.launcher_keyword_args``): where every tensor's
+#: elements also lie within 2**31 of its base, MSL emission offsets the
+#: stepped form's views in 32 bits (``EmitState.index32``) and divides a K
+#: tile's offset in 32 bits where only indices read the quotient
+#: (``EmitState.quotients``).
+INDEX_32_GLOBAL = "_METAL_INDEX_32"
+
 # Metal SIMD-group width on all Apple GPUs.  ``c10/metal/reduction_utils.h``
 # hardcodes the same assumption (see its "simdgroup is 32" comment).
 SIMD_WIDTH = 32
