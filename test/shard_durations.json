@@ -570,7 +570,7 @@
  "test/test_runtime_sequence_selection.py": 5.8,
  "test/test_scalar_float_opmath.py": 3.2,
  "test/test_specialize.py": 51.6,
- "test/test_stack_tensor.py": 3.0,
+ "test/test_stack_tensor.py": 70.5,
  "test/test_stack_tensor_store_call.py": 5.6,
  "test/test_storage_alias_keys.py": 0.1,
  "test/test_tensor_descriptor.py": 0.0,

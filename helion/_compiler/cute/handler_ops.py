@@ -15,8 +15,11 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch._inductor.virtualized import V
+from torch._prims_common import is_integer_dtype
+from torch.utils import _pytree as pytree
 
 from ...language import _tracing_ops
+from ...language.view_ops import split
 from ...language.view_ops import subscript
 from ..ast_extension import expr_from_string
 from ..backend import HandlerOpOverrides
@@ -24,8 +27,10 @@ from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..host_function import HostFunction
 from ..inductor_lowering import _unpack_opsvalue
+from ..inductor_lowering import division_dtype
 from .math_templates import nan_extremum_expr
 from .state import cute_codegen_state
+from .state import cute_env_state
 
 if TYPE_CHECKING:
     from torch.fx import Node
@@ -112,6 +117,8 @@ _ROUNDINGS = frozenset(
 # back.
 _NEGATION = torch.ops.aten.neg.default
 _CONVERSION = torch.ops.prims.convert_element_type.default
+_UNSIGNED_MEMBER_CAST = "cute_unsigned_member_cast"
+_INTEGER_STACK_UNBIND = "cute_widened_integer_unbind"
 
 
 class CuteHandlerOpOverrides(HandlerOpOverrides):
@@ -130,9 +137,25 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
             return handler._lift(cast_expr)
         x_ast = handler._to_ast(x)
         device_function = handler.cg.device_function
-        converted = integer_to_float_expr(x_ast, dtype, src_dtype, device_function)
+        carrier = (
+            unsigned_word_numeric_type(
+                src_dtype, device_function, member_cast=V.current_node
+            )
+            if src_dtype != dtype
+            else None
+        )
+        value = (
+            expr_from_string(f"{carrier}({{x}})", x=x_ast)
+            if carrier is not None
+            else x_ast
+        )
+        converted = integer_to_float_expr(value, dtype, src_dtype, device_function)
         if converted is not None:
             return handler._lift(converted)
+        if carrier is not None:
+            return handler._lift(
+                CompileEnvironment.current().backend.cast_ast(value, dtype)
+            )
         if dtype is torch.float32:
             # A 16-bit value the mma_dag emitters hold exactly in fp32 (an
             # unpacked tile element, a widening side load) widens to that
@@ -177,9 +200,72 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
             expr_from_string(f"cute.math.rsqrt({{x}}{suffix})", x=handler._to_ast(x))
         )
 
-    def integer_shift(
+    def _unsigned_binary(
         self, handler: GenerateASTFromInductor, name: str, x: object, y: object
     ) -> str | None:
+        dtype = handler._expected_tensor_dtype()
+        if dtype is None or dtype not in (torch.uint8, torch.uint32):
+            return None
+        if name == "remainder" and dtype is torch.uint8:
+            # The narrow Python-remainder lowering already types both operands.
+            return None
+        fx = V.current_node
+        if fx is None or len(fx.args) < 2:
+            return None
+        carrier = unsigned_word_numeric_type(dtype, handler.cg.device_function)
+        modulus = 1 << torch.iinfo(dtype).bits
+        if carrier is None:
+            return None
+        if division_dtype(fx) != dtype:
+            # An in-place update may compute in a signed or wider type and
+            # only cast back when it assigns the result.
+            return None
+
+        def numeric(value: object, source: object) -> object:
+            if type(source) is int:
+                wrapped = source % modulus
+                if source != wrapped:
+                    return handler._lift(expr_from_string(f"{carrier}({wrapped})"))
+            if isinstance(source, torch.fx.Node):
+                val = source.meta.get("val")
+                if isinstance(val, torch.Tensor) and val.dtype == dtype:
+                    return handler._lift(
+                        expr_from_string(
+                            f"{carrier}({{value}})", value=handler._to_ast(value)
+                        )
+                    )
+            return value
+
+        function = getattr(handler.parent_handler, name)
+        if name == "truncdiv":
+            # Unsigned truncating and floor division agree. The general
+            # truncating form decomposes into several other operations.
+            function = handler.parent_handler.floordiv
+        fixed = handler._parse_op(
+            function(numeric(x, fx.args[0]), numeric(y, fx.args[1]))
+        )
+        if name == "bitwise_right_shift" and dtype is torch.uint8:
+            # The narrow-shift lowerer already gives the result its FX dtype.
+            return handler._lift(handler._create_cast_expr(fixed, dtype))
+        # A raw join or loop carry after this operation still needs the
+        # physical type the DSL originally inferred. The old pure expression
+        # supplies that type at trace time and emits no live device work.
+        prior = handler._parse_op(function(x, y))
+        return handler._lift(
+            expr_from_string(
+                "_cute_join_cast({value}, {like})", value=fixed, like=prior
+            )
+        )
+
+    def integer_binary(
+        self, handler: GenerateASTFromInductor, name: str, x: object, y: object
+    ) -> str | None:
+        if name in ("floordiv", "truncdiv", "mod", "remainder", "bitwise_right_shift"):
+            converted = self._unsigned_binary(handler, name, x, y)
+            if converted is not None:
+                return converted
+        if name not in ("bitwise_left_shift", "bitwise_right_shift"):
+            return None
         dtype = handler._expected_tensor_dtype()
         if dtype is None or dtype not in (
             torch.int8,
@@ -481,6 +567,272 @@ def has_fp32_extrema(device_ir: DeviceIR) -> bool:
     return any(
         is_fp32_extremum(node) for info in device_ir.graphs for node in info.graph.nodes
     )
+
+
+def _has_promoted_integer_half(node: torch.fx.Node) -> bool:
+    """An unbind whose integer input takes the promoted stack element type."""
+    if node.target is not split or not isinstance(
+        source := node.args[0], torch.fx.Node
+    ):
+        return False
+    from .view_subtile import unbound_stack
+
+    stack = unbound_stack(source)
+    if stack is None:
+        return False
+    result = stack.meta.get("val")
+    inputs = stack.args[0]
+    if not isinstance(result, torch.Tensor):
+        return False
+    assert isinstance(inputs, (tuple, list))
+    return any(
+        isinstance(arg, torch.fx.Node)
+        and isinstance(value := arg.meta.get("val"), torch.Tensor)
+        and (is_integer_dtype(value.dtype) or value.dtype is torch.bool)
+        and value.dtype != result.dtype
+        for arg in inputs
+    )
+
+
+def prepare_integer_promotions(device_ir: DeviceIR, env: CompileEnvironment) -> None:
+    """Identify numeric word conversions and the computations they may change."""
+    from ...language.memory_ops import load
+    from ...language.memory_ops import store
+    from ..loop_dependency_checker import graph_accesses
+    from ..loop_dependency_checker import implicit_index_reads
+
+    nodes = [op for graph in device_ir.graphs for op in graph.graph.nodes]
+    reads = [op for op in nodes if op.target is load]
+
+    def private_output_is_unread(
+        output: torch.Tensor, member_read: torch.fx.Node
+    ) -> bool:
+        origins = env.tensor_storage_provenance(output)
+        if not origins or not all(fresh for _, fresh in origins):
+            # Separate caller inputs can overlap on a later invocation.
+            return False
+        storages = {storage for storage, _ in origins}
+
+        def may_read_output(tensor: torch.Tensor) -> bool:
+            sources = env.tensor_storage_provenance(tensor)
+            return sources is None or any(storage in storages for storage, _ in sources)
+
+        host = HostFunction.current()
+        tensors: dict[int, torch.Tensor] = {}
+        for root in device_ir.root_ids:
+            accesses = graph_accesses(device_ir.graphs, root, tensors=tensors)
+            for access in accesses.accesses:
+                if any(
+                    may_read_output(index)
+                    for index in implicit_index_reads(access.node, host)
+                ):
+                    return False
+                if access.node is member_read or access.kind == "write":
+                    continue
+                # Atomics read their destination. A second indirect target
+                # or an opaque pointer effect has no particular tensor here.
+                tensor = tensors.get(access.storage)
+                if tensor is None or may_read_output(tensor):
+                    return False
+        return True
+
+    protect_masks = False
+    for read in reads:
+        member = read.meta.get("val")
+        if (
+            not isinstance(read.args[0], tuple)
+            or not isinstance(member, torch.Tensor)
+            or member.dtype not in (torch.uint8, torch.uint32)
+        ):
+            continue
+        # Same-width raw copies need no numeric conversion. A cast followed
+        # only by a store to a provably private, unread output changes that
+        # store's word, but cannot change the other computation in a kernel.
+        pending = [(read, False)]
+        seen: set[tuple[torch.fx.Node, bool]] = set()
+        while pending and not protect_masks:
+            source, converted = pending.pop()
+            if (source, converted) in seen:
+                continue
+            seen.add((source, converted))
+            for user in source.users:
+                if user.target in (_tracing_ops._new_var, torch.ops.aten.alias.default):
+                    pending.append((user, converted))
+                elif user.target is _CONVERSION:
+                    changes = converted or user.args[1] != member.dtype
+                    # Stores add their own conversion when their destination has
+                    # a different dtype. If only a private output observes it,
+                    # restore the word here, leaving other casts and factories alone.
+                    user.meta[_UNSIGNED_MEMBER_CAST] = True
+                    pending.append((user, changes))
+                elif (
+                    user.target is store
+                    and user.args[2] is source
+                    and all(
+                        value is not source
+                        for value in pytree.tree_leaves(
+                            (user.args[0], user.args[1], user.args[3:])
+                        )
+                    )
+                    and isinstance(target := user.args[0], torch.fx.Node)
+                    and isinstance(output := target.meta.get("val"), torch.Tensor)
+                ):
+                    if not converted and output.dtype == member.dtype:
+                        continue
+                    if not converted or not private_output_is_unread(output, read):
+                        protect_masks = True
+                        break
+                else:
+                    # Arithmetic, a numerical address, atomics, control flow,
+                    # raw joins with unknown use, and stores to indirect targets
+                    # can carry a changed word into another calculation.
+                    protect_masks = True
+                    break
+        if protect_masks:
+            break
+    cute_env_state(env).uses_unsigned_member_values = protect_masks
+    # A virtual integer stack may independently change a branch or a stored
+    # checkpoint, even if this kernel never accesses a pointer-table member.
+    # Enable numerical promotion at that unbind, separately from member rules.
+    for node in nodes:
+        if _has_promoted_integer_half(node):
+            node.meta[_INTEGER_STACK_UNBIND] = True
+            protect_masks = True
+    cute_env_state(env).protect_numeric_coordinates = protect_masks
+    from .table_column_masks import prepare_column_mask
+
+    for read in reads:
+        prepare_column_mask(read, protected=protect_masks)
+    if protect_masks:
+        for node in nodes:
+            value = node.meta.get("val")
+            if (
+                node.op in ("call_function", "placeholder")
+                and node.target is not load
+                and isinstance(value, torch.Tensor)
+                and (
+                    value.dtype.is_floating_point
+                    or value.dtype in (torch.int16, torch.int32, torch.int64)
+                )
+            ):
+                # A runtime loop can receive its computed K operand in a
+                # placeholder instead of in the node that produced it.
+                node.meta["preserve_computed_numeric_padding"] = True
+
+
+def unsigned_word_numeric_type(
+    dtype: torch.dtype | None,
+    device_function: DeviceFunction,
+    *,
+    member_cast: Node | None = None,
+) -> str | None:
+    """The declared word type when CuTe can hold a numeric input signed or widened."""
+    if (
+        dtype is None
+        or dtype not in (torch.uint8, torch.uint32)
+        or not isinstance(device_function, DeviceFunction)
+    ):
+        return None
+    env = CompileEnvironment.current()
+    return (
+        env.backend.dtype_str(dtype)
+        if cute_env_state(env).uses_unsigned_member_values
+        or (member_cast is not None and member_cast.meta.get(_UNSIGNED_MEMBER_CAST))
+        else None
+    )
+
+
+_UNSIGNED_ORDERED_OPS = frozenset(
+    {
+        torch.ops.aten.gt.Tensor,
+        torch.ops.aten.gt.Scalar,
+        torch.ops.aten.ge.Tensor,
+        torch.ops.aten.ge.Scalar,
+        torch.ops.aten.lt.Tensor,
+        torch.ops.aten.lt.Scalar,
+        torch.ops.aten.le.Tensor,
+        torch.ops.aten.le.Scalar,
+        torch.ops.aten.eq.Tensor,
+        torch.ops.aten.eq.Scalar,
+        torch.ops.aten.ne.Tensor,
+        torch.ops.aten.ne.Scalar,
+        torch.ops.aten.sign.default,
+        torch.ops.prims.gt.default,
+        torch.ops.prims.ge.default,
+        torch.ops.prims.lt.default,
+        torch.ops.prims.le.default,
+        torch.ops.prims.eq.default,
+        torch.ops.prims.ne.default,
+        torch.ops.prims.sign.default,
+    }
+)
+
+
+def unsigned_member_ordered_operand(
+    value: ast.AST, dtype: torch.dtype, op: object, device_function: DeviceFunction
+) -> ast.AST:
+    if op not in _UNSIGNED_ORDERED_OPS:
+        return value
+    return unsigned_word_numeric_expr(value, dtype, device_function)
+
+
+def unsigned_word_numeric_expr(
+    expr: ast.AST, dtype: torch.dtype | None, device_function: DeviceFunction
+) -> ast.AST:
+    carrier = unsigned_word_numeric_type(dtype, device_function)
+    if carrier is None:
+        return expr
+    return expr_from_string(f"{carrier}({{value}})", value=expr)
+
+
+def promoted_stack_operands(
+    values: list[ast.AST],
+    dtypes: list[torch.dtype],
+    result_dtype: torch.dtype,
+    device_function: DeviceFunction,
+    *,
+    has_type_witness: bool = False,
+    unbind: Node | None = None,
+) -> list[ast.AST] | None:
+    """Numerical inputs to a stack that widens an unsigned word, or its user."""
+    widened = any(dtype != result_dtype for dtype in dtypes)
+    member_promotion = widened and (
+        unbind is not None
+        or any(dtype in (torch.uint8, torch.uint32) for dtype in dtypes)
+    )
+    if not has_type_witness and not member_promotion:
+        return None
+    env = CompileEnvironment.current()
+    backend = env.backend
+    member_values = cute_env_state(env).uses_unsigned_member_values
+    integer_unbind = unbind is not None and unbind.meta.get(_INTEGER_STACK_UNBIND)
+    if not (has_type_witness or integer_unbind or (member_values and member_promotion)):
+        return None
+    promoted: list[ast.AST] = []
+    for value, dtype in zip(values, dtypes, strict=True):
+        if not member_values and dtype == result_dtype:
+            promoted.append(value)
+            continue
+        operand = unsigned_word_numeric_expr(value, dtype, device_function)
+        if dtype is torch.uint64 and result_dtype.is_floating_point:
+            # Global uint64 tensors travel in signed Int64 registers. Give a
+            # numerical conversion the unsigned word before converting to float.
+            operand = expr_from_string("cutlass.Uint64({value})", value=value)
+        elif not member_values or (
+            dtype in (torch.float16, torch.bfloat16) and dtype != result_dtype
+        ):
+            # Materialize the input's declared width before extending a narrow
+            # integer or a 16-bit float held in a wider pointwise register.
+            operand = backend.cast_ast(operand, dtype)
+        conversion = integer_to_float_expr(
+            operand, result_dtype, dtype, device_function
+        )
+        promoted.append(
+            conversion
+            if conversion is not None
+            else backend.cast_ast(operand, result_dtype)
+        )
+    return promoted
 
 
 def integer_to_float_expr(

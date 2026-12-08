@@ -19,9 +19,12 @@ from ..language._decorators import is_api_func
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import NodeVisitor
+from .ast_extension import clone_ast
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
+from .ast_read_writes import ReadWrites
+from .ast_read_writes import ast_rename
 from .ast_read_writes import dead_assignment_elimination
 from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import definitely_does_not_have_side_effects
@@ -236,6 +239,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # The backend's per-pass state (``Backend.new_codegen_state``); the
         # CuTe backend reads it through ``cute.state.cute_codegen_state``.
         self.backend_state: object | None = backend.new_codegen_state()
+        # A lowering may retain a prior expression to validate the type of
+        # a raw selection. Named device-register copies keep that witness.
+        self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         config = backend.codegen_config(config)
         self.codegen_graphs = (
             func.device_ir.build_codegen_graphs(config)
@@ -546,6 +552,14 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                 self.device_function.mark_generated_module_statement(statement)
             self.module_statements.append(statement)
 
+    def type_witness(self, value: ast.AST) -> ast.AST:
+        key = value.id if isinstance(value, ast.Name) else value
+        return self._type_witnesses.get(key, value)
+
+    def record_type_witness(self, value: str | ast.AST, original: ast.AST) -> None:
+        key = value.id if isinstance(value, ast.Name) else value
+        self._type_witnesses[key] = original
+
     def append_statement(
         self,
         body: list[ast.AST],
@@ -561,6 +575,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         if isinstance(stmt, str):
             stmt = statement_from_string(stmt)
         body.append(stmt)
+        if self._type_witnesses and isinstance(stmt, ast.Assign):
+            original = self.type_witness(stmt.value)
+            if original is not stmt.value:
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        self.record_type_witness(target, original)
         owner_node = self._statement_owner_fx_node
         if owner_node is not None and self._track_statement_owners:
             self._statements_by_owner_node_id.setdefault(id(owner_node), []).append(
@@ -681,6 +701,26 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         )
 
         return [import_stmt, seed_buffer_stmt]
+
+    def lift_pointwise(self, expr: ast.AST) -> ast.Name:
+        result = self.lift(expr)
+        if not self._type_witnesses or isinstance(expr, ast.Name):
+            return result
+        # Only pure scalar operations come through this method. Rebuild
+        # them with their previous carriers for a later raw selection;
+        # address calculations, loads, stores and side effects stay on
+        # their normal emission paths. Named intermediate expressions
+        # keep the witness linear for a repeatedly used pointwise value.
+        renames: dict[str, str] = {}
+        for name in ReadWrites.from_ast(expr).reads:
+            source = self._type_witnesses.get(name)
+            if source is not None:
+                renames[name] = self.lift(source, dce=True, prefix="type_source").id
+        if renames:
+            raw_expr = ast_rename(cast("ast.AST", clone_ast(expr)), renames)
+            raw = self.lift(raw_expr, dce=True, prefix="type_source")
+            self.record_type_witness(result, raw)
+        return result
 
     def lift(self, expr: ast.AST, *, dce: bool = False, prefix: str = "v") -> ast.Name:
         if isinstance(expr, ast.Name):

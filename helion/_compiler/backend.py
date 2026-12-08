@@ -198,7 +198,7 @@ class HandlerOpOverrides:
         ``ops.div_rn`` (``GenerateASTFromInductor.div_rn``)."""
         return None
 
-    def integer_shift(
+    def integer_binary(
         self, handler: GenerateASTFromInductor, name: str, x: object, y: object
     ) -> str | None:
         return None
@@ -1275,6 +1275,22 @@ class Backend(abc.ABC):
     def supports_lane_loop_reductions(self) -> bool:
         """Whether reductions may be carried by a tile strategy's lane loop."""
         return False
+
+    def numeric_pointwise_operand(
+        self,
+        value: ast.AST,
+        operand: torch.dtype,
+        op: object,
+        device_function: DeviceFunction,
+    ) -> ast.AST:
+        """The scalar tensor value consumed by a pointwise operator."""
+        return value
+
+    def numeric_reduction_operand(
+        self, name: str, dtype: torch.dtype, device_function: DeviceFunction
+    ) -> str:
+        """Materialize the numeric value consumed by a reduction."""
+        return name
 
     def validate_reduction_input(self, block_index: int, value: torch.Tensor) -> None:
         """Validate a value before lowering its reduction."""

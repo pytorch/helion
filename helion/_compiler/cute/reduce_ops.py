@@ -285,6 +285,9 @@ def _reduce_along(
         with env.fake_mode:
             fake_output = _fake_reduce_tensor(fake_input, dim, keep_dims=False)
         input_name = state.codegen.lift(value, dce=True, prefix=prefix).id
+        input_name = env.backend.numeric_reduction_operand(
+            input_name, fake_input.dtype, state.device_function
+        )
         persistent = isinstance(emitter, CutePersistentReductionEmitter)
         if persistent:
             emitter.padded_range_filled = filled

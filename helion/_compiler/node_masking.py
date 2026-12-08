@@ -189,6 +189,8 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
     for node in graph.find_nodes(op="call_function", target=_mask_to):
         input_node, masked_value0 = node.args
         assert isinstance(input_node, torch.fx.Node)
+        if input_node.meta.get("preserve_computed_numeric_padding"):
+            continue
         masked_value1 = cached_masked_value(input_node)
         if _same_masked_value(masked_value0, masked_value1):
             value = input_node.meta.get("val")
@@ -1201,7 +1203,8 @@ class LaneReads:
         ):
             return False
         return (
-            cached_masked_value(operand) != identity
+            operand.meta.get("preserve_computed_numeric_padding", False)
+            or cached_masked_value(operand) != identity
             or broadcasts_onto_masked_lanes(operand, op, blocks)
             or any(
                 leaf.op == "placeholder" for leaf in self.leaves(operand, body, blocks)

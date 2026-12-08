@@ -79,6 +79,7 @@ from .cute_fx_walk import build_inner_outputs_index
 from .cute_fx_walk import reach_matmul_anchors
 from .cute_fx_walk import reach_tcgen05_matmul_anchors
 from .cute_reshape import _resolve_tile_extent
+from .cute_reshape import _subscript_slot_dims
 from .cute_reshape import check_memory_mask_rebound
 from .cute_reshape import codegen_cute_load_mask_rebound
 from .cute_reshape import codegen_cute_store_rebound_value
@@ -119,12 +120,14 @@ from .emitters.memory_access import _cute_index_tuple
 from .emitters.memory_access import _cute_resolve_subscript
 from .emitters.memory_access import _cute_scalar_load_expr
 from .emitters.memory_access import _cute_scalar_pointer_expr
+from .emitters.memory_access import _cute_scalar_storage_dtype
 from .emitters.memory_access import _cute_tag_access_regions
 from .emitters.memory_access import _cute_tensor_dim_size_expr
 from .emitters.memory_access import _cute_unique_graph_block_id
 from .emitters.memory_access import _matching_block_ids
 from .emitters.memory_access import _maybe_codegen_cute_packed_affine_lhs_load
-from .emitters.memory_access import resolve_scalar_index_args
+from .emitters.memory_access import protect_numeric_coordinates
+from .emitters.memory_access import resolve_tensor_index_args
 from .gathered_bounds import mask_bounded_gather_positions
 from .gathered_bounds import proven_gather_positions
 from .indexing import CUTE_SCALAR_LOAD_SITE_META
@@ -135,9 +138,14 @@ from .indexing import match_cute_lane_remainder
 from .indexing import match_cute_shifted_tile_index
 from .indexing import unwrap_cute_broadcast_index
 from .iota_utils import cute_free_arange_lanes
+from .state import cute_codegen_state
 from .store_only_loads import load_fill_is_dead
 from .store_only_loads import reduction_lane_fill_is_dead
 from .store_only_loads import rolled_reduction_copies
+from .table_column_masks import capture_load as capture_table_mask_load
+from .table_column_masks import column_axis as table_mask_column_axis
+from .table_column_masks import member_columns
+from .table_column_masks import serial_table_destination
 from .tcgen05.row_placement_store import codegen_row_placement_store
 from .tcgen05.store_epilogue import _codegen_cute_store_tcgen05_tile
 from .tcgen05.worklist_program_store import codegen_worklist_program_store
@@ -965,12 +973,6 @@ def _maybe_codegen_cute_packed_rhs_load(
         f"({{value}} if {' and '.join(mask_terms)} else {zero}(0))",
         value=load_expr,
     )
-
-
-def _cute_scalar_storage_dtype(dtype: torch.dtype) -> str:
-    if dtype in (torch.float4_e2m1fn_x2, torch.float8_e4m3fn):
-        return "cutlass.Uint8"
-    return CompileEnvironment.current().backend.dtype_str(dtype)
 
 
 def _cute_masked_value_expr(
@@ -1848,7 +1850,7 @@ def _cute_stack_tensor_mask_expr(
     extra_mask: ast.AST | None,
     *,
     for_store: bool = False,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     terms = []
     tensor_mask = _cute_combined_mask(
         state,
@@ -1868,9 +1870,8 @@ def _cute_stack_tensor_mask_expr(
     )
     if stack_mask is not None and stack_mask not in terms:
         terms.append(stack_mask)
-    if not terms:
-        return None
-    return " and ".join(f"({term})" for term in terms)
+    mask = " and ".join(f"({term})" for term in terms) if terms else None
+    return tensor_mask, mask
 
 
 def _cute_stack_tensor_pointer_expr(
@@ -1950,9 +1951,43 @@ class StackTensorAddress:
                     )
                 ):
                     mask_indices[dim.pos] = dim
-        mask = _cute_stack_tensor_mask_expr(
+        member_mask, mask = _cute_stack_tensor_mask_expr(
             state, tensor_like, dev_ptrs, mask_indices, extra_mask, for_store=for_store
         )
+        if (
+            not for_store
+            and dev_ptrs.ndim == 2
+            and state.fx_node is not None
+            and (
+                protect_numeric_coordinates(state)
+                or any(
+                    isinstance(index, torch.Tensor) and index.ndim == 0
+                    for index in subscript
+                )
+            )
+        ):
+            # The store can follow a branch or loop which rebinds the
+            # names in these expressions. Give the source site its own values.
+            if table_mask_column_axis(state.fx_node) is not None:
+                # A replay changes columns. Its member-index bound still
+                # applies, but the current lane's explicit mask does not.
+                member_mask = _cute_combined_mask(
+                    state,
+                    mask_indices,
+                    None,
+                    tensor=tensor_like,
+                    include_tensor_index_masks=False,
+                )
+            offset = state.device_function.new_var("member_offset", dce=True)
+            state.add_statement(statement_from_string(f"{offset} = {offset_expr}"))
+            if member_mask is not None:
+                bound = state.device_function.new_var("member_valid", dce=True)
+                state.add_statement(statement_from_string(f"{bound} = {member_mask}"))
+                member_mask = bound
+            cute_codegen_state(state.codegen).table_load_coordinates[state.fx_node] = (
+                offset,
+                member_mask,
+            )
         return cls(target_dtype, pointer, mask)
 
 
@@ -2208,6 +2243,62 @@ def _cute_member_copy_broadcasts_to_destination(
     return True
 
 
+def _table_copy_has_own_lanes(
+    state: CodegenState,
+    pointer_load: torch.fx.Node,
+    pointers: torch.Tensor,
+    destination: torch.Tensor,
+    coordinates: Sequence[str],
+    loaded: torch.Tensor,
+) -> bool:
+    """Whether the two table dimensions own independent, complete store axes."""
+    site = pointer_load.meta.get(CUTE_SCALAR_LOAD_SITE_META)
+    if not isinstance(site, CuteScalarLoadSite) or site.index_exprs != tuple(
+        coordinates[:2]
+    ):
+        return False
+    env = CompileEnvironment.current()
+    assert state.fx_node is not None
+    selected = SubscriptIndexing.node_shape(state.fx_node)
+    if len(selected) != loaded.ndim or any(
+        not env.known_equal(a, b) for a, b in zip(selected, loaded.shape, strict=True)
+    ):
+        return False
+    # A gathered coordinate is a register name. Its tensor's logical lane,
+    # rather than its spelled expression, can be the pointer table's column.
+    slots = state.proxy_arg(1)
+    assert isinstance(slots, (tuple, list))
+    dims, blocks = _subscript_slot_dims(state, destination, slots)
+    if len(dims) != len(selected):
+        return False
+    owners: set[int] = set()
+    coordinates_in_use = set(coordinates[2:])
+    for size, block in zip(dims[2:], blocks[2:], strict=True):
+        if not env.known_equal(size, 1):
+            if block is None:
+                return False
+            owners.add(env.canonical_block_id(block))
+    for dim, owner in enumerate(site.output_dims):
+        size = pointers.shape[dim]
+        if not env.known_equal(size, destination.shape[dim]):
+            return False
+        if env.known_equal(size, 1):
+            continue
+        if owner is None or owner[1] is None:
+            return False
+        coordinate = site.index_exprs[dim]
+        block = env.canonical_block_id(owner[1])
+        if block in owners or coordinate in coordinates_in_use:
+            return False
+        owners.add(block)
+        coordinates_in_use.add(coordinate)
+        size = _cute_static_size(env, state.config, size)
+        width = state.device_function.resolved_block_size(owner[1])
+        if not isinstance(size, int) or not isinstance(width, int) or width < size:
+            return False
+    return True
+
+
 def _codegen_cute_store_stack_load(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -2262,31 +2353,27 @@ def _codegen_cute_store_stack_load(
         dev_ptrs.ndim == 2
         and len(ptr_subscript) == 2
         and all(isinstance(idx, slice) and idx == slice(None) for idx in ptr_subscript)
-        and len(subscript) >= 3
-        and isinstance(subscript[0], slice)
-        and subscript[0] == slice(None)
-        and isinstance(subscript[1], slice)
-        and subscript[1] == slice(None)
+        and serial_table_destination(subscript)
     ):
         stack_value_subscript = value_node.args[1]
         if not isinstance(stack_value_subscript, (list, tuple)):
             return None
-        stack_value_subscript_proxy = map_arg(
-            stack_value_subscript, lambda arg: arg.meta["val"]
+        captured = cute_codegen_state(state.codegen).table_load_coordinates.get(
+            value_node
         )
-        stack_value_subscript_ast = map_arg(
-            stack_value_subscript, lambda arg: state.env[arg]
-        )
-        tensor_offset_expr = _cute_stack_tensor_offset_expr(
-            state,
-            tensor_like,
-            _cute_stack_tensor_resolution(
+        member_mask = None
+        if captured is not None:
+            tensor_offset_expr, member_mask = captured
+        else:
+            proxy_indices = map_arg(stack_value_subscript, lambda arg: arg.meta["val"])
+            ast_indices = map_arg(stack_value_subscript, lambda arg: state.env[arg])
+            tensor_offset_expr = _cute_stack_tensor_offset_expr(
                 state,
                 tensor_like,
-                [*stack_value_subscript_proxy],
-                [*stack_value_subscript_ast],
-            ).index_exprs,
-        )
+                _cute_stack_tensor_resolution(
+                    state, tensor_like, [*proxy_indices], [*ast_indices]
+                ).index_exprs,
+            )
         target_index_exprs = _cute_index_exprs(
             state,
             [*subscript],
@@ -2298,6 +2385,17 @@ def _codegen_cute_store_stack_load(
         if len(target_index_exprs) != tensor.ndim:
             return None
         _cute_refuse_table_longer_than_destination(state, dev_ptrs, tensor, value_node)
+        if captured is not None and _table_copy_has_own_lanes(
+            state,
+            ptr_node,
+            dev_ptrs,
+            tensor,
+            target_index_exprs,
+            value_node.meta["val"],
+        ):
+            # Each destination lane has already loaded its own table entry
+            # and evaluated its own mask. Keep that value across the copy.
+            return None
         first_stack_index = target_index_exprs[0]
         target_tail = target_index_exprs[2:]
         loop_var = state.device_function.new_var("stack_dim", dce=True)
@@ -2319,11 +2417,16 @@ def _codegen_cute_store_stack_load(
             f"cute.AddressSpace.gmem) + ({tensor_offset_expr}))"
         )
         target_indices = [first_stack_index, loop_var, *target_tail]
-        store_expr = _cute_scalar_store_expr(
-            tensor_name,
-            target_indices,
-            f"({stack_ptr_expr}).load()",
-        )
+        member_value = f"({stack_ptr_expr}).load()"
+        column_masks = member_columns(state, value_node)
+        if column_masks is not None:
+            by_column = f"({column_masks}[{loop_var}] != cutlass.Uint8(0))"
+            member_mask = (
+                f"({member_mask}) and {by_column}" if member_mask else by_column
+            )
+        if member_mask is not None:
+            member_value = f"{target_dtype}({member_value}) if {member_mask} else {target_dtype}(0)"
+        store_expr = _cute_scalar_store_expr(tensor_name, target_indices, member_value)
         mask_expr = _cute_combined_mask(
             state, [*subscript], extra_mask, tensor=tensor, for_store=True
         )
@@ -4084,7 +4187,12 @@ def _load_access_site(
     guarded = state.config.config.get("cute_guarded_lanes") is True
     sink = state.config.config.get("cute_vloop_sink") is True
     proven_index_bounds = (
-        proven_gather_positions(state, tensor, subscript)
+        proven_gather_positions(
+            state,
+            tensor,
+            subscript,
+            require_nonnegative=protect_numeric_coordinates(state),
+        )
         if guarded or sink
         else frozenset()
     )
@@ -4096,7 +4204,12 @@ def _load_access_site(
     # Under ``cute_predicated_element_loads`` neither does one whose bound
     # the load's own ``extra_mask`` states.
     if state.config.config.get("cute_predicated_element_loads") is True:
-        proven_index_bounds |= mask_bounded_gather_positions(state, tensor, subscript)
+        proven_index_bounds |= mask_bounded_gather_positions(
+            state,
+            tensor,
+            subscript,
+            require_nonnegative=protect_numeric_coordinates(state),
+        )
     mask_expr = _cute_resolved_load_mask(
         state, tensor, subscript, index_exprs, extra_mask, proven_index_bounds
     )
@@ -4189,7 +4302,7 @@ def _(state: CodegenState) -> ast.AST:
             raise tcgen05_rebound_store_error(state, rebound)
         drain_deferred_rebound_checks()
 
-    state = resolve_scalar_index_args(state)
+    state = resolve_tensor_index_args(state)
     tensor = state.proxy_arg(0)
     subscript = state.proxy_arg(1)
     assert isinstance(subscript, (list, tuple))
@@ -8298,7 +8411,7 @@ def _record_cute_scalar_load_site(
     tensor_name: str,
     index_exprs: Sequence[str],
     mask_expr: str | None,
-    has_extra_mask: bool,
+    extra_mask: ast.AST | None,
     eviction_suffix: str,
 ) -> None:
     """Remember the scalar address so ``hl.split`` can re-read this tile."""
@@ -8306,17 +8419,21 @@ def _record_cute_scalar_load_site(
     value = state.fx_node.meta.get("val")
     if "None" in index_exprs or not isinstance(value, torch.Tensor):
         return
+    capture_table_mask_load(
+        state, tensor, subscript, tensor_name, index_exprs, mask_expr, extra_mask
+    )
     output_dims = _cute_load_output_dims(state, tensor, subscript, index_exprs)
     if output_dims is None or len(output_dims) != value.ndim:
         return
-    state.fx_node.meta[CUTE_SCALAR_LOAD_SITE_META] = CuteScalarLoadSite(
+    site = CuteScalarLoadSite(
         tensor_name=tensor_name,
         index_exprs=tuple(index_exprs),
         mask_expr=mask_expr,
-        has_extra_mask=has_extra_mask,
+        has_extra_mask=extra_mask is not None,
         eviction_suffix=eviction_suffix,
         output_dims=output_dims,
     )
+    state.fx_node.meta[CUTE_SCALAR_LOAD_SITE_META] = site
 
 
 def _apply_cute_value_coord_meta(
@@ -8810,7 +8927,7 @@ def _(state: CodegenState) -> object:
         # the accesses after it take none of their own.
         return None
 
-    state = resolve_scalar_index_args(state)
+    state = resolve_tensor_index_args(state)
     tensor = state.proxy_arg(0)
     subscript = state.proxy_arg(1)
     assert isinstance(subscript, (list, tuple))
@@ -8976,7 +9093,7 @@ def _(state: CodegenState) -> object:
             site.tensor_name,
             site.index_exprs,
             site.mask_expr,
-            extra_mask is not None,
+            extra_mask,
             eviction_suffix,
         )
     load_expr: str | None = None

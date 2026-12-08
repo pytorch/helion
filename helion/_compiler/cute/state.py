@@ -116,6 +116,9 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
+CUTE_MASK_COLUMN_VALUES = "cute_mask_column_values"
+
+
 @dataclasses.dataclass(frozen=True)
 class CuteSearchFacts:
     """Facts collected from the completed IR for both search and code generation."""
@@ -126,6 +129,11 @@ class CuteSearchFacts:
 @dataclasses.dataclass
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
+
+    # An unsigned pointer-table word is consumed numerically in this bind.
+    uses_unsigned_member_values: bool = False
+    # A member or virtual integer stack can change previously live indices.
+    protect_numeric_coordinates: bool = False
 
     # The proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``), set by the expose pass.
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
@@ -226,6 +234,14 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # Original offset and bounds of a source read replayed by a pointer-table copy.
+    table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    # Captured columns of each source or pointwise operand of a table-copy mask.
+    table_mask_values: dict[tuple[torch.fx.Node, int, int], str] = dataclasses.field(
+        default_factory=dict
+    )
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
