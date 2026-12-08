@@ -829,17 +829,26 @@ class MetalBackend(Backend):
 
     def reserved_device_names(self) -> frozenset[str]:
         # The phase helpers' namespace, the helpers a kernel body calls by
-        # name, Metal's scalar and vector type names and the other words the
-        # MSL spells unqualified: an argument or local of such a name reaches
-        # the kernel renamed, so it can't hide them.
+        # name, the kernel's thread-position parameters, Metal's scalar and
+        # vector type names and the other words the MSL spells unqualified:
+        # an argument or local of such a name reaches the kernel renamed, so
+        # it can't hide them.
+        from .fragment_mma import LANE
         from .lane_vectors import VECTOR_ALIGNED
         from .lane_vectors import VECTOR_LOADS
         from .lane_vectors import VECTOR_STORE
         from .mpp_matmul import ROUND
+        from .mpp_registers import LANE as REGISTER_LANE
+        from .operand_elements import SIMDGROUP
 
         return frozenset(
             {
                 PHASE_NAMESPACE,
+                "tgid",
+                "tid",
+                LANE,
+                REGISTER_LANE,
+                SIMDGROUP,
                 BF16_CAST,
                 BF16_TRUNC,
                 MASKED_LOAD,
