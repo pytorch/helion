@@ -5,9 +5,13 @@ layer's TP4 shard (16 heads of 128) for up to 8 requests of T <= 8 draft tokens
 each, from the layer's mHC pre output to the FFN's input (the attention -> FFN
 mHC boundary folded into its tail), writing the per-token recurrent states
 (``intermediate_ssm``) and conv windows that SGLang's commit reads
-(``_setup.kda_reference`` has the PyTorch reference). The rows of several
-requests are ``_common.window_rows``': request b's token t at row 8 b + t, the
-lanes past its window dead (one request: its T rows).
+(``_setup.kda_reference`` has the PyTorch reference). Under SGLang's ReplaySSM
+spec-verify (``--enable-linear-replayssm-spec``) ``issm`` is instead the layer's
+rings (raw v, pre-norm k, log decay, beta per window token, at each request's
+state slot): the kernel writes the window's raw inputs there and no states, and
+SGLang's commit replays the accepted tokens into the recurrent state. The rows
+of several requests are ``_common.window_rows``': request b's token t at row
+8 b + t, the lanes past its window dead (one request: its T rows).
 
 Roots, in launch order (one persistent CTA per SM, TMA ring):
   1. f_a projection in 8 K splits of 512 (8 tasks); each task also computes its
@@ -25,7 +29,10 @@ Roots, in launch order (one persistent CTA per SM, TMA ring):
      task, which computes its decay and beta): the causal conv of q, k (all
      128 channels) and v (the task's rows), the q/k L2 norm and the delta rule
      over the request's T tokens in order; each token's conv window and
-     recurrent state (a padding request's slot, -1: zero state, no writes).
+     recurrent state (a padding request's slot, -1: zero state, no writes)
+     (ReplaySSM: the window's conv outputs v and k, decays and betas into the
+     rings instead of the states; the decays and betas up to 4 requests from
+     3b).
   5. gated RMSNorm per (request, head) (16 tasks a request) with the gate
      G_B(g_a) (past 4 requests after the head's delta rule, which the
      recurrence task leaves to it), the BF16 operand of
@@ -66,6 +73,7 @@ synthetic weights; ``main()`` runs it, then times the kernel with cold weights::
 from __future__ import annotations
 
 import functools
+from itertools import starmap
 import os
 import sys
 from typing import Any
@@ -189,7 +197,10 @@ def glmf_kda_tp4(
     conv_state,  # [P, 3, 6144] bf16 (read only)
     rec_state,  # [P, 16, 128, 128] fp32 (read only)
     state_idx,  # [B] int32: each request's mamba slot (-1: padding)
-    issm,  # [R, T, 16, 128, 128] fp32: per-token recurrent states (written)
+    # [R, T, 16, 128, 128] fp32: per-token recurrent states (written); ReplaySSM:
+    # SGLang's rings (rawv [P, 16, L, 128] bf16, rawk [P, 16, L, 128] bf16, g [P, 16, L,
+    # 128] fp32, beta [P, 16, L] fp32), written at each request's slot, tokens t < T
+    issm,
     iconv,  # [R, T, 3, 6144] bf16: per-token conv windows (written)
     iconv_idx,  # [B] int32: each request's intermediate row
     norm_w,  # [128] fp32: the gated norm's weight
@@ -260,8 +271,9 @@ def glmf_kda_tp4(
     hl.specialize(rec_state.stride())
     hl.specialize(state_idx.size())
     hl.specialize(state_idx.stride())
-    hl.specialize(issm.size())
-    hl.specialize(issm.stride())
+    if not isinstance(issm, tuple):  # (ReplaySSM: the rings' shapes stay symbolic)
+        hl.specialize(issm.size())
+        hl.specialize(issm.stride())
     hl.specialize(iconv.size())
     hl.specialize(iconv.stride())
     hl.specialize(iconv_idx.size())
@@ -489,6 +501,26 @@ def glmf_kda_tp4(
             logd = lower_bound * torch.sigmoid(torch.exp(al) * graw)
             hl.store(sdec, [rh, tt[:, None], d[None, :]], torch.exp(logd))
             hl.store(sbeta, [rh, tt[:, None]], beta)
+            if isinstance(issm, tuple):
+                # ReplaySSM: the window's log decays and betas into the rings at
+                # the request's state slot (a padding request: none)
+                _ring_v, _ring_k, ring_g, ring_beta = issm
+                if reqs == 1:
+                    slot = hl.load(state_idx, [0])
+                else:
+                    slot = hl.load(state_idx, [tile_r.id])
+                ok = slot >= 0
+                sl = torch.where(ok, slot, 0)
+                okt = ((zt + ok) != 0) & live[:, None]
+                hl.store(
+                    ring_g,
+                    [sl + zt, h + zt, tt[:, None], d[None, :]],
+                    logd,
+                    extra_mask=okt,
+                )
+                hl.store(
+                    ring_beta, [sl + zt, h + zt, tt[:, None]], beta, extra_mask=okt
+                )
 
     # 4. per (request, head, value rows: 16 a request, a power of two): (past 4
     # requests the F_B decay and beta,) the conv (q, k all channels; v this
@@ -610,6 +642,33 @@ def glmf_kda_tp4(
         yq = silu_conv(q_3, q_2, q_1, q_0, wq0, wq1, wq2, wq3)
         yk = silu_conv(k_3, k_2, k_1, k_0, wk0, wk1, wk2, wk3)
         yv = silu_conv(v_3, v_2, v_1, v_0, wv0, wv1, wv2, wv3)  # [8, vt]
+        if isinstance(issm, tuple):
+            # ReplaySSM: the window's conv outputs into the rings at the slot, in
+            # BF16: v (this task's rows) and pre-norm k (its share of the
+            # channels); past 4 requests the log decays and betas too
+            ring_v, ring_k, ring_g, ring_beta = issm
+            hl.store(
+                ring_k,
+                [sl + zt, h + zt, tt[:, None], d[None, :]],
+                yk.to(torch.bfloat16),
+                extra_mask=okt & mine[None, :],
+            )
+            hl.store(
+                ring_v,
+                [sl + zt, h + zt, tt[:, None], vr[None, :]],
+                yv.to(torch.bfloat16),
+                extra_mask=okt,
+            )
+            if reqs > 4:
+                hl.store(
+                    ring_g,
+                    [sl + zt, h + zt, tt[:, None], d[None, :]],
+                    logd,
+                    extra_mask=okt,
+                )
+                hl.store(
+                    ring_beta, [sl + zt, h + zt, tt[:, None]], beta, extra_mask=okt
+                )
         hl.store(
             stg,
             [task + zt, zt, tt[:, None], d[None, :]],
@@ -630,12 +689,13 @@ def glmf_kda_tp4(
                     stg, sdec, sbeta, task, rh, d, t, vt
                 )
                 st, o_t = delta_step(st, q_t, k_t, e_t, v_t, b_t)
-                hl.store(
-                    issm,
-                    [row + z2, t + z2, h + z2, vr[:, None], d[None, :]],
-                    st,
-                    extra_mask=okv,
-                )
+                if not isinstance(issm, tuple):  # (ReplaySSM: no states)
+                    hl.store(
+                        issm,
+                        [row + z2, t + z2, h + z2, vr[:, None], d[None, :]],
+                        st,
+                        extra_mask=okv,
+                    )
                 if reqs == 1:
                     hl.store(opre, [t + z2, h * 128 + vr[:, None]], o_t)
                 else:
@@ -712,12 +772,13 @@ def glmf_kda_tp4(
                 kv = torch.sum(torch.sum(st * k_t, dim=0), dim=1)  # chunks first
                 st = st + (b_t * (v_t - kv[None, :, None])) * k_t
                 o_t = torch.sum(torch.sum(st * q_t, dim=0), dim=1)
-                hl.store(
-                    issm,
-                    [row + z3, tok.begin + z3, h + z3, v3, k3],
-                    st,
-                    extra_mask=okv,
-                )
+                if not isinstance(issm, tuple):  # (ReplaySSM: no states)
+                    hl.store(
+                        issm,
+                        [row + z3, tok.begin + z3, h + z3, v3, k3],
+                        st,
+                        extra_mask=okv,
+                    )
                 hl.store(opre, [tile_r.begin + tok.begin, h * 128 + vs], o_t)
         # SGLang's verify rounds the recurrence output to BF16 before the norm
         if reqs == 1:
@@ -1038,7 +1099,10 @@ def _args(t: dict, partial, mhc, out, group_name, raw=False) -> tuple:
         t["conv_state"],
         t["recurrent_state"],
         t["state_indices"],
-        t["intermediate_ssm"],
+        # ReplaySSM: SGLang's rings in place of the per-token states
+        tuple(t[n] for n in _setup.KDA_RINGS)
+        if "replayssm_rawv" in t
+        else t["intermediate_ssm"],
         t["intermediate_conv"],
         t["intermediate_indices"],
         partial,
@@ -1052,13 +1116,18 @@ def _args(t: dict, partial, mhc, out, group_name, raw=False) -> tuple:
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
+# GLMF_RSSM=1: SGLang's ReplaySSM spec-verify form (the rings, no per-token states)
+RSSM = os.environ.get("GLMF_RSSM") == "1"
+
 
 def _inputs(seed: int, padded: bool = False, device="cuda") -> dict:
     """``_setup.kda_inputs``' layer for ``_setup.B`` requests of ``_setup.T`` tokens
     (one request: as is): request b's window in rows 8 b + t (``_setup.pad_rows``,
     dead lanes zero), its own state slot and scratch row (``padded``: every odd
     request a padding slot, -1), the scratch rows in reverse order."""
-    t = _setup.kda_inputs(seed=seed, padded=padded and _setup.B == 1, device=device)
+    t = _setup.kda_inputs(
+        seed=seed, padded=padded and _setup.B == 1, device=device, rings=RSSM
+    )
     B, T = _setup.B, _setup.T
     if B == 1:
         return t
@@ -1105,9 +1174,9 @@ def _reference(t: dict) -> torch.Tensor:
 def _writes_correct(candidate: dict, reference: dict) -> bool:
     """``_setup.kda_writes_correct`` for every request: the scratch rows of the
     padding requests (and of none) unchanged, the requests' rows within
-    tolerance."""
+    tolerance (ReplaySSM: the conv windows, and the rings by ``_rings_correct``)."""
     ok = True
-    for name in _setup.KDA_WRITES:
+    for name in ("intermediate_conv",) if RSSM else _setup.KDA_WRITES:
         value, want = candidate[name], reference[name]
         untouched = torch.ones(value.shape[0], dtype=torch.bool, device=value.device)
         for slot, row in zip(
@@ -1120,6 +1189,146 @@ def _writes_correct(candidate: dict, reference: dict) -> bool:
         atol, rtol = (2e-3, 8e-3) if name == "intermediate_conv" else (3e-4, 2e-2)
         ok &= torch.allclose(value.float(), want.float(), atol=atol, rtol=rtol)
     return ok
+
+
+def _ring_written(candidate: dict, name: str) -> torch.Tensor:
+    """The ring entries a step writes: the live requests' slots, window tokens."""
+    value = candidate[name]
+    written = torch.zeros(value.shape[:3], dtype=torch.bool, device=value.device)
+    for slot in candidate["state_indices"].tolist():
+        if slot >= 0:
+            written[slot, :, : _setup.T] = True
+    return written
+
+
+def _ulps(a: torch.Tensor, b: torch.Tensor) -> int:
+    """The largest distance in BF16 ulps between same-shape BF16 tensors."""
+    if not a.numel():
+        return 0
+    ia, ib = a.view(torch.int16).int(), b.view(torch.int16).int()
+    # sign-magnitude -> a monotonic integer line
+    ia = torch.where(ia < 0, -32768 - ia, ia)
+    ib = torch.where(ib < 0, -32768 - ib, ib)
+    return int((ia - ib).abs().max())
+
+
+def _rings_correct(candidate: dict, reference: dict) -> tuple[bool, list]:
+    """ReplaySSM: every ring against the reference's: the entries the step must
+    leave alone unchanged, the written ones within the tolerance of the
+    projections' rounding (each ring value derives from a BF16 projection the
+    kernel sums in another order: rawv / rawk as the conv windows, atol 2e-3 rtol
+    8e-3; the log decay g from the BF16 F_B(f_a) dot, atol and rtol 1e-2; beta atol 1e-3).
+    Returns (ok, report rows: the share of bitwise-equal entries, the largest
+    difference, BF16 ulps)."""
+    tol = {
+        "replayssm_rawv": (2e-3, 8e-3),
+        "replayssm_rawk": (2e-3, 8e-3),
+        "replayssm_g": (1e-2, 1e-2),
+        "replayssm_beta": (1e-3, 0.0),
+    }
+    ok, rows = True, []
+    for name in _setup.KDA_RINGS:
+        value, want = candidate[name], reference[name]
+        written = _ring_written(candidate, name)
+        untouched = torch.equal(value[~written], want[~written])
+        a, b = value[written], want[written]
+        same = (a == b).float().mean().item() if a.numel() else 1.0
+        diff = (a.float() - b.float()).abs().max().item() if a.numel() else 0.0
+        atol, rtol = tol[name]
+        good = untouched and torch.allclose(a.float(), b.float(), atol=atol, rtol=rtol)
+        ok &= good
+        ulp = f", {_ulps(a, b)} ulp" if value.dtype == torch.bfloat16 else ""
+        rows.append(
+            f"  {name:<22} {'ok' if good else 'DIFFER  <-- FAIL'}: bitwise "
+            f"{100 * same:.2f}%, max |d| {diff:.2e}{ulp}"
+            + ("" if untouched else ", entries it must not write CHANGED")
+        )
+    return ok, rows
+
+
+def _sglang_fold():
+    """SGLang's ReplaySSM commit kernel (``commit_kda_replayssm_spec``), or None
+    without SGLang on the path."""
+    try:
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            commit_kda_replayssm_spec,
+        )
+    except ImportError:
+        return None
+    return commit_kda_replayssm_spec
+
+
+def _replay_correct(candidate: dict, reference: dict) -> tuple[bool, list]:
+    """ReplaySSM: the state SGLang's commit makes of the kernel's rings, for every
+    accept length 1..T of every live request (SGLang's fold kernel when SGLang is
+    on the path, else its torch mirror ``_setup.kda_replay``): against the same
+    replay of the reference's rings at the per-token states' tolerance (atol
+    3e-4, rtol 2e-2: the rings differ by the projections' rounding), and against
+    the reference's FP32 state after that token (atol 4e-3, rtol 2e-2: the replay
+    reads BF16 k / v). With SGLang, the torch mirror against its kernel on the
+    kernel's rings too (atol 1e-5, rtol 1e-4)."""
+    fold = _sglang_fold()
+    live = [
+        (s, r)
+        for s, r in zip(
+            candidate["state_indices"].tolist(),
+            candidate["intermediate_indices"].tolist(),
+            strict=True,
+        )
+        if s >= 0
+    ]
+    rings = [candidate[n] for n in _setup.KDA_RINGS]
+    ref_rings = [reference[n] for n in _setup.KDA_RINGS]
+    h0 = candidate["recurrent_state"]
+    ok = True
+    worst = dict.fromkeys(("vs replayed ref rings", "vs ref state", "mirror"), 0.0)
+
+    def replay(ring, a):
+        """{slot: state} of every live slot after a tokens of ``ring``."""
+        if fold is None:
+            return {
+                s: _setup.kda_replay(h0[s], *(x[s] for x in ring), a) for s, _ in live
+            }
+        idx = torch.tensor([s for s, _ in live], device=h0.device, dtype=torch.int32)
+        state = h0.clone()
+        fold(
+            state,
+            *ring,
+            idx,
+            torch.full_like(idx, a),
+            _setup.RING_LEN,
+            _setup.KDA_HEADS,
+            null_block_id=-1,
+        )
+        return {s: state[s] for s, _ in live}
+
+    def note(key, got, want, atol, rtol):
+        nonlocal ok
+        ok &= torch.allclose(got, want, atol=atol, rtol=rtol)
+        worst[key] = max(worst[key], (got - want).abs().max().item())
+
+    for a in range(1, _setup.T + 1):
+        if not live:
+            break
+        got, ref = replay(rings, a), replay(ref_rings, a)
+        for s, r in live:
+            note("vs replayed ref rings", got[s], ref[s], 3e-4, 2e-2)
+            note(
+                "vs ref state",
+                got[s],
+                reference["intermediate_ssm"][r, a - 1],
+                4e-3,
+                2e-2,
+            )
+            if fold is not None:
+                mirror = _setup.kda_replay(h0[s], *(x[s] for x in rings), a)
+                note("mirror", mirror, got[s], 1e-5, 1e-4)
+    src = "SGLang fold kernel" if fold is not None else "NO SGLang: torch replay"
+    rows = [
+        f"  {'replayed state':<22} {'ok' if ok else 'DIFFER  <-- FAIL'} ({src}, "
+        f"accept 1..{_setup.T}): " + ", ".join(f"{k} {v:.2e}" for k, v in worst.items())
+    ]
+    return ok, rows
 
 
 def _dead_lanes_ok(out) -> bool:
@@ -1147,15 +1356,22 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     t = _setup.boundary_inputs(seed=11, device=device)
     launches, ok = [], True
-    for name, padded, raw in (
+    writes = _setup.KDA_WRITES + (_setup.KDA_RINGS if RSSM else ())
+    cases = [
         ("request", False, False),
         ("padding", True, False),
         ("request, raw combs", False, True),
-    ):
+    ]
+    if RSSM and _setup.B > 1:
+        cases.append(("request 0 alone", "alone", True))
+    first = None  # the first case's request-0 outputs and rings
+    for name, padded, raw in cases:
         if raw:  # the comb as logits
             t = dict(t, comb=_setup.comb_logits(seed=5, device=device))
-        inputs = _inputs(seed=3 + rank, padded=padded, device=device)
-        reference = {**inputs, **{n: inputs[n].clone() for n in _setup.KDA_WRITES}}
+        inputs = _inputs(seed=3 + rank, padded=padded is True, device=device)
+        if padded == "alone":  # every request but request 0 a padding slot
+            inputs["state_indices"][1:] = -1
+        reference = {**inputs, **{n: inputs[n].clone() for n in writes}}
         out = _mhc.new_outputs(t["r"])
         args = _args(
             inputs, partial, _mhc.boundary_operands(t), out, group.group_name, raw
@@ -1165,17 +1381,46 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         torch.cuda.synchronize()
         rows = []
         ok &= _setup.report_boundary(rows, out, _reference(reference), t, group, raw)
-        writes = _writes_correct(inputs, reference)
-        rows.append(f"  {'cache writes':<22} {'ok' if writes else 'DIFFER  <-- FAIL'}")
+        good = _writes_correct(inputs, reference)
+        rows.append(f"  {'cache writes':<22} {'ok' if good else 'DIFFER  <-- FAIL'}")
+        if RSSM:
+            ring_ok, ring_rows = _rings_correct(inputs, reference)
+            replay_ok, replay_rows = _replay_correct(inputs, reference)
+            rows += ring_rows + replay_rows
+            good &= ring_ok and replay_ok
+            if _setup.B > 1:
+                s0 = int(inputs["state_indices"][0])
+                live0 = slice(0, _setup.T)  # request 0's rows
+                mine = [o[live0].clone() for o in out[:2]] + [
+                    inputs[n][s0, :, : _setup.T].clone() for n in _setup.KDA_RINGS
+                ]
+                if first is None and name == "request, raw combs":
+                    first = mine
+                if padded == "alone":
+                    alone = first is not None and all(
+                        starmap(torch.equal, zip(mine, first, strict=True))
+                    )
+                    rows.append(
+                        f"  {'vs all requests':<22} "
+                        f"{'bitwise' if alone else 'DIFFER  <-- FAIL'} (li, R', rings)"
+                    )
+                    good &= alone
         dead = _dead_lanes_ok(out)
         rows.append(
             f"  {'finite, dead lanes 0':<22} {'ok' if dead else 'NO  <-- FAIL'}"
         )
-        ok &= writes and dead
-        written = [inputs[n] for n in _setup.KDA_WRITES]
+        ok &= good and dead
+        written = (
+            [inputs[n] for n in ("intermediate_conv", *_setup.KDA_RINGS)]
+            if RSSM
+            else [inputs[n] for n in _setup.KDA_WRITES]
+        )
         launches.append((functools.partial(kernel, *args), [*out, *written]))
         if verbose or not ok:
-            say(f"rank{rank} B={_setup.B} T={_setup.T} {name}\n" + "\n".join(rows))
+            say(
+                f"rank{rank} B={_setup.B} T={_setup.T}{' ReplaySSM' if RSSM else ''} "
+                f"{name}\n" + "\n".join(rows)
+            )
     poisoned = [
         *launches[-1][1][:4],
         *scratch(device, T).values(),
@@ -1222,8 +1467,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     median, minimum = graph_time(step, layers, reps)
     if verbose:
         say(
-            f"rank{rank} B={_setup.B} T={_setup.T} rows={T} us/launch med {median:.2f} "
-            f"min {minimum:.2f}"
+            f"rank{rank} B={_setup.B} T={_setup.T}{' ReplaySSM' if RSSM else ''} rows={T} "
+            f"us/launch med {median:.2f} min {minimum:.2f}"
         )
     return {T: {"latency_us": median, "min_latency_us": minimum}}
 

@@ -248,16 +248,24 @@ GA_ROW = FA_ROW + KDA_HEAD_DIM
 FUSED_ROWS = GA_ROW + KDA_HEAD_DIM
 # The buffers a verify step writes (besides its output).
 KDA_WRITES = ("intermediate_ssm", "intermediate_conv")
+# SGLang's ReplaySSM spec-verify rings (--enable-linear-replayssm-spec), written in
+# place of intermediate_ssm: raw v, pre-norm k (BF16), log decay, beta (FP32) per
+# window token at the request's state slot ([slots, heads, RING_LEN, ...]).
+KDA_RINGS = ("replayssm_rawv", "replayssm_rawk", "replayssm_g", "replayssm_beta")
+RING_LEN = 16  # --linear-replayssm-cache-len (SGLang's default)
 
 
-def kda_inputs(seed: int = 0, padded: bool = False, device="cuda") -> dict:
+def kda_inputs(
+    seed: int = 0, padded: bool = False, device="cuda", rings: bool = False
+) -> dict:
     """A KDA layer's per-rank weights, states and verify window in SGLang's layouts
     (``Glm5NextLinearAttention``): the fused a projection [6416, 4096] (q | k | v
     by head, b, f_a | g_a replicated), F_B / G_B [2, 2048, 128], the causal conv
     weights [6144, 4] FP32, A_log, dt_bias, the gated norm weight, o_proj
     [4096, 2048]; the conv [slots, 3, 6144] and recurrent [slots, 16, 128, 128]
-    states (read only) and the step's per-token writes (filled with 42). The
-    request uses state slot 5 and scratch row 1; ``padded``: a padding slot (-1)."""
+    states (read only) and the step's per-token writes (filled with 42; ``rings``:
+    the ReplaySSM rings too). The request uses state slot 5 and scratch row 1;
+    ``padded``: a padding slot (-1)."""
     g = torch.Generator(device=device).manual_seed(seed)
 
     def randn(*shape, dtype=torch.bfloat16, scale=0.1):
@@ -265,7 +273,17 @@ def kda_inputs(seed: int = 0, padded: bool = False, device="cuda") -> dict:
 
     f32, D = torch.float32, KDA_HEAD_DIM
     slots, rows = 8, 3
+    ring = {}
+    if rings:
+        shape = (slots, KDA_HEADS, RING_LEN)
+        ring = {
+            "replayssm_rawv": torch.full((*shape, D), 42.0, device=device).bfloat16(),
+            "replayssm_rawk": torch.full((*shape, D), 42.0, device=device).bfloat16(),
+            "replayssm_g": torch.full((*shape, D), 42.0, device=device),
+            "replayssm_beta": torch.full(shape, 42.0, device=device),
+        }
     return {
+        **ring,
         "hidden_states": randn(T, HIDDEN, scale=1.0),
         "fused_weight": randn(FUSED_ROWS, HIDDEN, scale=0.02),
         "fg_b": randn(2, SEGMENT, D, scale=0.05),
@@ -290,7 +308,9 @@ def kda_reference(t: dict) -> torch.Tensor:
     (q | k | v, beta = sigmoid(b), f = f_a F_B^T, g = g_a G_B^T), the conv output
     and the recurrence in FP32, the recurrence output rounded to BF16 before the
     gated norm rms(o) w sigmoid(g) (as SGLang's verify). Writes the step's caches
-    into ``t``; returns the o_proj partial (BF16 [T, 4096])."""
+    into ``t`` (and the ReplaySSM rings when ``t`` has them: the conv output v and
+    pre-norm k in BF16, the log decay and beta); returns the o_proj partial (BF16
+    [T, 4096])."""
     S, H, D = SEGMENT, KDA_HEADS, KDA_HEAD_DIM
     fused = (t["hidden_states"].float() @ t["fused_weight"].float().T).to(
         torch.bfloat16
@@ -316,6 +336,11 @@ def kda_reference(t: dict) -> torch.Tensor:
             window = four[1:].clone()
             t["intermediate_conv"][row, step] = window.to(torch.bfloat16)
             q, k, v = conv.unbind(0)
+            if "replayssm_rawv" in t:
+                t["replayssm_rawv"][slot, :, step] = v.to(torch.bfloat16)
+                t["replayssm_rawk"][slot, :, step] = k.to(torch.bfloat16)
+                t["replayssm_g"][slot, :, step] = log_decay[step]
+                t["replayssm_beta"][slot, :, step] = beta[step]
             q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * D**-0.5
             k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
             state = state * torch.exp(log_decay[step])[:, None, :]
@@ -330,6 +355,22 @@ def kda_reference(t: dict) -> torch.Tensor:
     return F.linear(out.view(T, S).float(), t["output_weight"].float()).to(
         torch.bfloat16
     )
+
+
+def kda_replay(state, rawv, rawk, g, beta, n: int) -> torch.Tensor:
+    """SGLang's ReplaySSM commit (``kda_replayssm_exact_fold_kernel``) in torch: the
+    recurrent state [H, v, k] after replaying the first ``n`` window tokens of one
+    slot's rings (rawv / rawk / g [H, L, D], beta [H, L]): k's L2 norm in division
+    form, the decay, the delta rule, the rank-1 update, in FP32."""
+    state = state.clone().float()
+    for step in range(n):
+        k = rawk[:, step].float()
+        k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        state = state * torch.exp(g[:, step].float())[:, None, :]
+        v = rawv[:, step].float() - (state * k[:, None, :]).sum(-1)
+        v = v * beta[:, step].float()[:, None]
+        state = state + v[:, :, None] * k[:, None, :]
+    return state
 
 
 def kda_writes_correct(candidate: dict, reference: dict) -> bool:
