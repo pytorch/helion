@@ -56,6 +56,7 @@ from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import grid_softmax
 from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import mpp_only
+from helion._testing.metal import mul_add_without_contraction
 from helion._testing.metal import render_msl
 from helion._testing.metal import row_sums_of_float2
 from helion._testing.metal import run_with_msl
@@ -17222,16 +17223,6 @@ class TestMetalMultiRoot(unittest.TestCase):
         torch.testing.assert_close(out_y, y * 0.5, rtol=0, atol=0)
 
 
-@helion.kernel(backend="metal", static_shapes=True, fp_contraction=False)
-def _mul_add_without_contraction(
-    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-) -> torch.Tensor:
-    out = torch.empty_like(a)
-    for tile in hl.tile(a.size(0)):
-        out[tile] = a[tile] * b[tile] + c[tile]
-    return out
-
-
 @unittest.skipUnless(
     sys.platform == "darwin" and torch.backends.mps.is_available(), "requires MPS"
 )
@@ -17243,7 +17234,7 @@ class TestMetalFpContraction(unittest.TestCase):
         c = torch.full((32,), -(1 + 2**-11), device=DEVICE)
         config = helion.Config(block_sizes=[32])
         args = (a, a, c)
-        out = _mul_add_without_contraction.bind(args).compile_config(config)(*args)
+        out = mul_add_without_contraction.bind(args).compile_config(config)(*args)
         torch.testing.assert_close(out, torch.zeros_like(a), rtol=0, atol=0)
 
 

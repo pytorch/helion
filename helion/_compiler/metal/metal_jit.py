@@ -1107,7 +1107,8 @@ def _generate_msl_kernel(
         "",
         "using namespace metal;",
     ]
-    c10_at = 1
+    # The placeholder's index: the pragma, when present, comes first.
+    c10_at = msl_parts.index("")
     reduction_at = preamble_at = None
     referenced = names_in(body_stmts)
     if PHILOX_UNIFORM in referenced:
