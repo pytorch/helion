@@ -22,6 +22,8 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.codegen import common
+from torch._inductor.codegen.mps import MetalScheduling
 from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
@@ -76,6 +78,8 @@ from helion.inductor.choices import rdim_operand_bytes
 from helion.inductor.choices import reads_masked_parts
 from helion.inductor.choices import sums_16bit_reads
 from helion.inductor.codegen.kernel import partials_sum_source
+from helion.inductor.codegen.scheduling import HelionScheduling
+from helion.inductor.codegen.scheduling import Unsupported
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -226,6 +230,7 @@ class TestDynamoBackend(TestCase):
             ("cute", "cute"),
             ("triton", "triton"),
             ("tileir", "triton"),
+            ("metal", "triton"),
         ):
             with patch.dict(os.environ):
                 os.environ.pop("HELION_BACKEND", None)
@@ -237,6 +242,63 @@ class TestDynamoBackend(TestCase):
             self.assertRaisesRegex(ValueError, "HELION_BACKEND must be one of"),
         ):
             helion_config._default_backend()
+
+
+class TestMpsScheduling(TestCase):
+    """The MPS device's scheduling under helion.inductor (_register_mps()),
+    and what HelionScheduling refuses where Inductor's MetalScheduling would."""
+
+    def test_follows_the_options(self):
+        # Helion's kernels under cuda_backend "helion" and helion.backend
+        # "metal", else Inductor's Metal kernels; a class either way, which
+        # is_triton() asks of an MPS scheduling.
+        scheduling = common.get_scheduling_for_device("mps")
+        for cuda_backend, backend, expected in (
+            ("helion", "metal", HelionScheduling),
+            ("helion", "triton", MetalScheduling),
+            ("triton", "metal", MetalScheduling),
+        ):
+            with (
+                self.subTest(cuda_backend=cuda_backend, backend=backend),
+                config.patch(cuda_backend=cuda_backend),
+                helion_config.patch(backend=backend),
+            ):
+                self.assertIsInstance(scheduling(None), expected)
+                self.assertFalse(ir.is_triton("mps"))
+
+    def test_keeps_another_backends_scheduling(self):
+        # Only Inductor's own MetalScheduling is replaced.
+        class Other(MetalScheduling):
+            pass
+
+        for registered, expected in (
+            (MetalScheduling, helion.inductor._MpsScheduling),
+            (Other, Other),
+        ):
+            with (
+                patch.dict(common.device_codegens),
+                patch.dict(common.custom_backend_passes),
+                patch.dict(common.custom_backend_codegen_configs),
+            ):
+                stock = common.device_codegens["mps"]
+                common.register_backend_for_device(
+                    "mps", registered, stock.wrapper_codegen
+                )
+                helion.inductor._register_mps()
+                self.assertIs(common.get_scheduling_for_device("mps"), expected)
+
+    def test_template_needs_the_python_wrapper(self):
+        # Refused before the template renders: rendering is where a
+        # @helion.kernel autotunes.
+        for wrapper in ("cpp_wrapper", "fx_wrapper"):
+            graph = SimpleNamespace(cpp_wrapper=False, fx_wrapper=False)
+            setattr(graph, wrapper, True)
+            with (
+                self.subTest(wrapper),
+                V.set_graph_handler(graph),
+                self.assertRaisesRegex(Unsupported, wrapper),
+            ):
+                HelionScheduling(None).codegen_template(SimpleNamespace(), [], [])
 
 
 class TestTunerProcess(TestCase):

@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import pytest
 import torch
-from torch._inductor.codegen import common
 from torch._inductor.utils import run_and_get_code
 
 from helion._compat import requires_torch_version
@@ -21,38 +19,31 @@ DEVICE = "mps"
 pytestmark = [
     skipUnlessBackends(["metal"]),
     pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS"),
-    pytest.mark.skipif(
-        not requires_torch_version("2.16"), reason="requires torch 2.16"
-    ),
 ]
 
+if not requires_torch_version("2.16"):
+    pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
-def run_emulated(
-    fn: Callable[..., torch.Tensor], *args: torch.Tensor
+# Registers the MPS device's scheduling.
+import helion.inductor  # noqa: E402, F401
+
+
+def run_metal(
+    fn: Callable[..., torch.Tensor],
+    *args: torch.Tensor,
+    emulate_precision_casts: bool = True,
 ) -> tuple[torch.Tensor, list[str]]:
-    """fn(*args) compiled with emulate_precision_casts by helion.inductor,
-    whose HelionScheduling is registered for the mps device here, and the
-    output code."""
-    from helion.inductor import HelionScheduling
-
-    common.init_backend_registration()
-    with patch.dict(common.device_codegens), patch.dict(common.custom_backend_passes):
-        stock = common.device_codegens["mps"]
-        common.register_backend_for_device(
-            "mps", HelionScheduling, stock.wrapper_codegen
-        )
-        opts = {
-            "cuda_backend": "helion",
-            "helion.backend": "metal",
-            "helion.autotune_effort": "none",
-            "helion.tune_in_subprocess": False,
-            "helion.tune_in_sequence": False,
-            "helion.native_matmul": False,
-            "emulate_precision_casts": True,
-            "fx_graph_cache": False,
-        }
-        compiled = torch.compile(fn, fullgraph=True, options=opts)
-        actual, sources = run_and_get_code(compiled, *args)
+    """fn(*args) compiled into Helion's Metal kernels, by default under
+    emulate_precision_casts, and the output code."""
+    opts = {
+        "cuda_backend": "helion",
+        "helion.backend": "metal",
+        "helion.autotune_effort": "none",
+        "emulate_precision_casts": emulate_precision_casts,
+        "fx_graph_cache": False,
+    }
+    compiled = torch.compile(fn, fullgraph=True, options=opts)
+    actual, sources = run_and_get_code(compiled, *args)
     assert any('@helion.kernel(backend="metal"' in src for src in sources)
     return actual, sources
 
@@ -71,7 +62,7 @@ def test_lowp_pointwise_preserves_every_round(
     x = torch.full((23, 29), midpoint, dtype=dtype, device=DEVICE).T
     delta = torch.zeros_like(x, dtype=torch.float32)
     delta[::2, ::3] = 4.0
-    actual, _ = run_emulated(fn, x, delta)
+    actual, _ = run_metal(fn, x, delta)
     torch.testing.assert_close(actual, fn(x, delta), rtol=0, atol=0)
 
 
@@ -82,7 +73,7 @@ def test_bitcast_reads_the_rounded_bits() -> None:
         return (x + 1).bfloat16().view(torch.int16).int()
 
     x = torch.randn(64, 33, device=DEVICE)
-    actual, _ = run_emulated(fn, x)
+    actual, _ = run_metal(fn, x)
     torch.testing.assert_close(actual, fn(x), rtol=0, atol=0)
 
 
@@ -95,5 +86,18 @@ def test_bitcast_of_a_bitcast_reads_16_bits() -> None:
     # Bits that are finite numbers as both bf16 and fp16.
     x = torch.arange(0x3C00, 0x3C00 + 64 * 33, device=DEVICE)
     x = x.to(torch.int16).view(64, 33)
-    actual, _ = run_emulated(fn, x)
+    actual, _ = run_metal(fn, x)
+    torch.testing.assert_close(actual, fn(x), rtol=0, atol=0)
+
+
+def test_casts_round_without_emulation() -> None:
+    # A cast to bf16 rounds to nearest even without the mode too, as eager's
+    # and stock MPS's: bf16 steps by 2 here, so 257.0 is 256 and 259.0 is 260,
+    # where truncation would give 258.
+    x = torch.arange(256.0, 512.0, 0.25, device=DEVICE)
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return x.bfloat16().float() * 2
+
+    actual, _ = run_metal(fn, x, emulate_precision_casts=False)
     torch.testing.assert_close(actual, fn(x), rtol=0, atol=0)
