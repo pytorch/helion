@@ -1794,8 +1794,10 @@ class _StepGather:
     two 4-byte ones), which it reads, the next step's before this step's
     run, and takes its bytes from; a word whose address isn't aligned is read
     a byte at a time.  A row past the view's live rows reads the last live
-    one's words, an address inside the view, and its elements take 0, as
-    the view's zero fill gives them."""
+    one's words, an address inside the view, which its row's mask (0 there,
+    ~0 for a live row, set once per K tile) zeroes as the view's zero fill
+    would: one AND per word, which a select per element in every step ran
+    2-8% slower than at 508 rows (M5 Max)."""
 
     def __init__(
         self,
@@ -1911,7 +1913,9 @@ class _StepGather:
                 f"{row}, ({self.rows_live}) - 1) * {p}s + 2 * {kb};"
             )
             if not self.rows_whole:
-                lines.append(f"const bool {p}in{i} = {row} < ({self.rows_live});")
+                lines.append(
+                    f"const uint {p}mk{i} = {row} < ({self.rows_live}) ? ~0u : 0u;"
+                )
         return lines
 
     def declare(self, prefix: str) -> list[str]:
@@ -1963,16 +1967,21 @@ class _StepGather:
         ]
 
     def fill(self, tensor: str, prefix: str) -> list[str]:
-        """``tensor``'s elements from the words ``{prefix}...``."""
+        """``tensor``'s elements from the words ``{prefix}...``, each word ANDed
+        with its row's mask first where M's tiles aren't all whole."""
         lines = []
+        if not self.rows_whole:
+            for i, words in enumerate(self.words):
+                for j in range(len(words)):
+                    word = f"{self.p}{prefix}{i}_{j}"
+                    lines.append(
+                        f"const {self._type()} {word}m = {word} & {self.p}mk{i};"
+                    )
         for e, (i, j, b) in enumerate(self.elements):
-            word = f"{self.p}{prefix}{i}_{j}"
+            word = f"{self.p}{prefix}{i}_{j}" + ("" if self.rows_whole else "m")
             if self.width == 8:
                 word += ".x" if b < 4 else ".y"
-            value = f"as_type<char4>({word}).{'xyzw'[b % 4]}"
-            if not self.rows_whole:
-                value = f"{self.p}in{i} ? {value} : (char)0"
-            lines.append(f"{tensor}[{e}] = {value};")
+            lines.append(f"{tensor}[{e}] = as_type<char4>({word}).{'xyzw'[b % 4]};")
         return lines
 
     def moves(self) -> list[str]:
