@@ -231,8 +231,9 @@ def test_reread_tiles_never_step_a_pass_counter_past_int_max() -> None:
 
 
 def test_streaming_default_keeps_the_packed_seed() -> None:
-    # The passes' fragments cap their tiles at 1024, the streaming width:
-    # a 512-thread re-read seed clamped to it must not become the default.
+    # The passes' fragments cap their tiles at 1024, below the streaming
+    # default's 4096: its default is the packed seed's, and a 512-thread
+    # re-read seed clamped to the same width must not become it.
     x = torch.empty(256, 131072, dtype=torch.bfloat16)
     spec = registered_center.bind((x,)).config_spec
     # Block order: the two registered pass blocks, then the rows.
@@ -297,8 +298,8 @@ def registered_center_after_loop(x: torch.Tensor) -> torch.Tensor:
 
 def test_reread_seeds_leave_a_pass_reduced_after_its_loop_alone() -> None:
     # The pass reduced after its loop seeds one shape, 1 row x 1024 threads x
-    # 1 lane, which the streaming default does not take (it promotes only its
-    # 128-thread layout); the re-read heuristic seeds nothing for it either.
+    # 1 lane; the streaming default skips such a pass, and the re-read
+    # heuristic seeds nothing for it either.
     x = torch.empty(256, 131072, dtype=torch.bfloat16)
     bound = registered_center_after_loop.bind((x,))
     spec = bound.config_spec
