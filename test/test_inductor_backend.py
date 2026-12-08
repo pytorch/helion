@@ -610,6 +610,129 @@ class InductorBackendTestCase(TestCase):
             return F.leaky_relu(a @ b)
 
         self.compile(mm_leaky, a, b, expected=mm_leaky(a, b), tol=1e-2, backend=backend)
+        # Mixed finiteness check + continuous amax of a stored bf16 buffer:
+        # bf16 shares float32's 8-bit exponent range, so the kernel keeps the
+        # unrounded float32 sum (7.46875 + 0.015625 = 7.484375, the midpoint of
+        # bf16 7.46875 and 7.5), matching stock Inductor's persistent kernel.
+        a = torch.full((16, 64), 7.46875, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.full((16, 64), 0.015625, device=DEVICE, dtype=torch.bfloat16)
+
+        def finiteness_and_amax(x, y):
+            s = (x + y).to(x.dtype)
+            sf = s.float()
+            finite = torch.isfinite(sf * 0.125).all(-1)
+            return s, finite, sf.amax(-1)
+
+        stock_s, stock_finite, stock_amax = self.stock_persistent(
+            finiteness_and_amax, a, b
+        )
+        self.compile(
+            finiteness_and_amax,
+            a,
+            b,
+            expected=(stock_s, stock_finite, stock_amax),
+            tol=0,
+            backend=backend,
+        )
+        # Same kernel in fp16 where 40000 + 40000 = 80000 overflows fp16 to
+        # inf: the finiteness check still sees the fp16-rounded inf, while the
+        # independent continuous amax keeps the unrounded float32 sum.
+        a16 = torch.ones((16, 64), device=DEVICE, dtype=torch.float16)
+        b16 = torch.ones((16, 64), device=DEVICE, dtype=torch.float16)
+        a16[::3, 7] = 40000.0
+        b16[::3, 7] = 40000.0
+        eager_s, eager_finite, _ = finiteness_and_amax(a16, b16)
+        self.compile(
+            finiteness_and_amax,
+            a16,
+            b16,
+            expected=(eager_s, eager_finite, (a16.float() + b16.float()).amax(-1)),
+            tol=0,
+            backend=backend,
+        )
+        # Guard and guarded expression stay consistent (both read the rounded
+        # value, in one node, with an earlier guard node, and with an earlier
+        # materialized branch node): float32 -5e-9 * 2 = -1e-8 rounds to fp16
+        # -0.0, passing `y >= 0`, so `sqrt(y)` must also read -0.0 (not -1e-8,
+        # which would produce NaN); and bf16 2.498046875 * 2 + 1 = 5.99609375
+        # rounds to 6.0, giving 0 rather than -0.00390625.
+        neg_tiny = torch.full((32, 32), -5e-9, device=DEVICE)
+
+        def guarded_sqrt(x):
+            y = (x * 2.0).to(torch.float16)
+            return y, torch.where(y >= 0, torch.sqrt(y.float()), 0.0)
+
+        def split_guarded_sqrt(x):
+            y = (x * 2.0).to(torch.float16)
+            cond = y >= 0
+            return y, cond, torch.where(cond, torch.sqrt(y.float()), 0.0)
+
+        for fn in (guarded_sqrt, split_guarded_sqrt):
+            self.compile(fn, neg_tiny, expected=fn(neg_tiny), tol=0, backend=backend)
+
+        near_six = torch.full((32, 32), 2.498046875, device=DEVICE)
+
+        def guarded_sub(x):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.where(y >= 6, y.float() - 6, 0.0)
+
+        def earlier_branch_where(x):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            branch = y.float() - 6.0
+            cond = y >= 6
+            return y, branch, cond, torch.where(cond, branch, 0.0)
+
+        for fn in (guarded_sub, earlier_branch_where):
+            self.compile(fn, near_six, expected=fn(near_six), tol=0, backend=backend)
+
+        # bf16 finiteness after arithmetic that shifts finite values into NaN
+        # or Inf (`sqrt(y - 6)` at 5.99609375 -> 6.0, `exp(y)` at 88.74 ->
+        # 88.5) still rounds before the finiteness test.
+        def isnan_of_sqrt(x):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.isnan(torch.sqrt(y.float() - 6.0))
+
+        self.compile(
+            isnan_of_sqrt,
+            near_six,
+            expected=isnan_of_sqrt(near_six),
+            tol=0,
+            backend=backend,
+        )
+        near_exp_ovf = torch.full((32, 32), 43.87, device=DEVICE)
+
+        def isinf_of_exp(x):
+            y = (x * 2.0 + 1.0).to(torch.bfloat16)
+            return y, torch.isinf(torch.exp(y.float()))
+
+        self.compile(
+            isinf_of_exp,
+            near_exp_ovf,
+            expected=isinf_of_exp(near_exp_ovf),
+            tol=0,
+            backend=backend,
+        )
+        # Masked subblock read of a stored bf16 buffer (slice_scatter src)
+        # compared in the parent graph: 2.495 * 2 + 1 = 5.99 rounds to bf16
+        # 6.0, so the comparison in the masked slice must see 6.0.
+        x_sc = torch.full((16, 64), 2.495, device=DEVICE)
+        b_sc = torch.ones(64, device=DEVICE)
+        z_sc = torch.zeros((16, 64), device=DEVICE, dtype=torch.bfloat16)
+
+        def slice_scatter_cmp(x, b, z):
+            y = (x * 2.0 + b).to(torch.bfloat16)
+            s = torch.slice_scatter(z, y[:, :8], dim=-1, start=0, end=8)
+            return y, s >= 6
+
+        self.compile(
+            slice_scatter_cmp,
+            x_sc,
+            b_sc,
+            z_sc,
+            expected=slice_scatter_cmp(x_sc, b_sc, z_sc),
+            tol=0,
+            backend=backend,
+        )
 
     def check_padded_softmax(self, backend):
         """Swin's windowed attention pads the softmax of its scores, a bias
