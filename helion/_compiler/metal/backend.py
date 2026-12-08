@@ -927,6 +927,8 @@ class MetalBackend(Backend):
         # an argument or local of such a name reaches the kernel renamed, so
         # it can't hide them.
         from .fragment_mma import LANE
+        from .lane_vectors import RUN_LOADS
+        from .lane_vectors import RUN_STORE
         from .lane_vectors import VECTOR_ALIGNED
         from .lane_vectors import VECTOR_BF16_BITS
         from .lane_vectors import VECTOR_LOADS
@@ -953,6 +955,8 @@ class MetalBackend(Backend):
                 VECTOR_BF16_BITS,
                 *VECTOR_LOADS,
                 VECTOR_STORE,
+                *RUN_LOADS,
+                RUN_STORE,
                 REDUCTION_NAMESPACE,
                 *_MSL_TYPE_NAMES,
                 *_MSL_RESERVED_WORDS,
