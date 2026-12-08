@@ -86,6 +86,17 @@ def up_gate(acc):
     return hl.split(acc.T.reshape(tokens, 4, 2, 2, 8).permute(0, 1, 4, 2, 3))
 
 
+def hidden_order(values):
+    """A W2 tile's values [T, 128 trtllm-gen rows] in hidden order: physical row
+    ``32 b + 8 c + m`` of the tile holds hidden ``32 b + 4 m + c``. A register
+    permute; stored at contiguous columns, the tile goes out as 16-byte row stores
+    (through a shared-memory layout change) rather than a 2-byte store per (token,
+    row) at the rows' hidden columns."""
+    tokens = values.size(0)
+    # [T, 4 blocks, c, m] -> [T, 4, m, c]
+    return values.reshape(tokens, 4, 4, 8).permute(0, 1, 3, 2).reshape(tokens, 128)
+
+
 def nvfp4_pairs(low, high, amax, global_scale):
     """NVFP4 of [R, G] groups of 16 values given as their even / odd halves ``low`` /
     ``high`` [R, G, 8] (FP32) and each group's amax [R, G]: packed bytes [R, G, 8]

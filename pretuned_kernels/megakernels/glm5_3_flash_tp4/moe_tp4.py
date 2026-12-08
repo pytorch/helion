@@ -86,6 +86,7 @@ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_til
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import clamped_swiglu_nvfp4
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import hidden_order
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes as token_lanes
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import live
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import nvfp4_pairs
@@ -448,7 +449,8 @@ def glmf_moe_tp4(
                 q_values = (q_acc.T * q_alpha).to(torch.bfloat16)
                 q_phys = hl.arange(128)
                 q_hidden = (q_phys // 32) * 32 + (q_phys % 8) * 4 + (q_phys % 32) // 8
-                if w2_tasks == w2_parts:
+                if padded_rows <= 8:
+                    # (one request) each physical row at its hidden column
                     hl.store(
                         routed_rows,
                         [
@@ -459,13 +461,19 @@ def glmf_moe_tp4(
                         q_values,
                         extra_mask=q_used[:, None],
                     )
-                else:
-                    # (two parts a task) the tile's part and its columns there.
-                    # The values go to hidden order in registers ([T, 4 blocks,
-                    # 4 c, 8 m] -> [T, 4, m, c]) for contiguous columns: 16-byte
-                    # row stores instead of a 2-byte store per token at the
-                    # q_hidden columns (64 a thread a tile over 32 lanes)
-                    q_tokens = q_values.size(0)
+                elif w2_tasks == w2_parts:
+                    # the values in hidden order (``hidden_order``): row stores
+                    hl.store(
+                        routed_rows,
+                        [
+                            q_part.begin,
+                            (q_where * tokens + q_t.index)[:, None],
+                            (q_n.begin * 128 + q_phys)[None, :],
+                        ],
+                        hidden_order(q_values),
+                        extra_mask=q_used[:, None],
+                    )
+                else:  # (two parts a task) the tile's part and its columns there
                     hl.store(
                         routed_rows,
                         [
@@ -474,9 +482,7 @@ def glmf_moe_tp4(
                             (q_where * tokens + q_t.index)[:, None],
                             ((q_n.begin % w2_part_tiles) * 128 + q_phys)[None, :],
                         ],
-                        q_values.reshape(q_tokens, 4, 4, 8)
-                        .permute(0, 1, 3, 2)
-                        .reshape(q_tokens, 128),
+                        hidden_order(q_values),
                         extra_mask=q_used[:, None],
                     )
 
