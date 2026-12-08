@@ -2931,7 +2931,9 @@ class WalkDeviceAST(NodeVisitor):
         func_type = func_node._type_info
         assert isinstance(func_type, CallableType)
         assert func_type.value in (hl.jagged_tile, hl.tile, hl.grid, builtins.range)
-        if any(keyword.arg is None for keyword in call_node.keywords):
+        if func_type.value is hl.jagged_tile or any(
+            keyword.arg is None for keyword in call_node.keywords
+        ):
             args, _ = self._visit_call_args(call_node)
             kwargs, _ = self._visit_call_keywords(call_node)
             callee = hl.grid if func_type.value is builtins.range else func_type.value
@@ -3141,9 +3143,10 @@ class WalkDeviceAST(NodeVisitor):
                     assert isinstance(end, torch.Tensor)
                     jagged_parent = end
 
-                    # The first lifted loop input must be the jagged parent tensor.
-                    # _setup_mask uses that parent tensor to recover each lane's true end.
-                    assert inputs.flat_values[0] is jagged_parent
+                    inputs.set_jagged_parent(
+                        jagged_parent,
+                        (self.scope.get(name) for name in self._rebound(rw)),
+                    )
 
                     # Flatten so the global max becomes a single-axis reduction —
                     # Inductor only supports one reduction dim per buffer.
@@ -4203,9 +4206,11 @@ class LiftGraphArgs:
     flat_values: list[object]
     spec: pytree.TreeSpec
     graph_indices: list[int]
+    leading_tensor: torch.Tensor | None
 
     def __init__(self, values: dict[str, object]) -> None:
         self.values = values
+        self.leading_tensor = None
         self.flat_values, self.spec = pytree.tree_flatten(values)
         # Host float expressions crossing a device branch need scalar SSA
         # inputs/outputs, even though they do not have tensor metadata.
@@ -4218,9 +4223,36 @@ class LiftGraphArgs:
     def unflatten(self) -> dict[str, object]:
         return pytree.tree_unflatten(self.flat_values, self.spec)
 
+    def set_jagged_parent(
+        self, parent: torch.Tensor, rebound: Iterable[object]
+    ) -> None:
+        # The per-lane mask reads slot zero on every iteration. If a phi
+        # can rebind the named tensor or one of its SSA copies, capture the
+        # original value in a separate outer variable for the mask.
+        state = HostFunction.current().compiler_state
+        parent_storages = state.ssa_storages(parent)
+        if any(
+            isinstance(value, torch.Tensor)
+            and not isinstance(value, Tile)
+            and not parent_storages.isdisjoint(state.ssa_storages(value))
+            for item in rebound
+            for value in pytree.tree_leaves(item)
+        ):
+            self.leading_tensor = _new_var(parent)
+            return
+        for position, index in enumerate(self.graph_indices):
+            if self.flat_values[index] is parent:
+                self.graph_indices.insert(0, self.graph_indices.pop(position))
+                return
+        self.leading_tensor = parent
+
     def replace_graph_args(
         self, args: Sequence[object], *, copy_tensors: bool = True
     ) -> dict[str, object]:
+        # The implicit header argument has a graph placeholder but no name
+        # in the Python body. Named inputs still unflatten in their own order.
+        if self.leading_tensor is not None:
+            args = args[1:]
         flat_values = [*self.flat_values]
         assert len(self.graph_indices) == len(args)
         for i, v in zip(self.graph_indices, args, strict=False):
@@ -4228,7 +4260,10 @@ class LiftGraphArgs:
         return pytree.tree_unflatten(flat_values, self.spec)
 
     def get_graph_args(self) -> list[object]:
-        return [self.flat_values[i] for i in self.graph_indices]
+        args = [self.flat_values[i] for i in self.graph_indices]
+        if self.leading_tensor is not None:
+            args.insert(0, self.leading_tensor)
+        return args
 
     def get_node_args(
         self, tracer: proxy_tensor.PythonKeyTracer

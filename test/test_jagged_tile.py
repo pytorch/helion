@@ -17,6 +17,88 @@ from helion.runtime.settings import _get_backend
 
 @onlyBackends(["triton", "cute"])
 class TestJaggedTile(RefEagerTestDisabled, TestCase):
+    def test_inline_jagged_parent(self):
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[2, 4]))
+        def copy(x, lengths, biases, out, from_tuple: hl.constexpr):
+            for rows in hl.tile(x.size(0)):
+                bias = biases[rows]
+                if from_tuple:
+                    captures = (bias, lengths[rows])
+                    for cols in hl.jagged_tile(captures[1]):
+                        out[rows, cols] = x[rows, cols] + captures[0][:, None]
+                else:
+                    for cols in hl.jagged_tile(lengths[rows]):
+                        out[rows, cols] = x[rows, cols] + bias[:, None]
+
+        x = torch.arange(48, device=DEVICE, dtype=torch.int32).reshape(6, 8)
+        lengths = torch.tensor([0, 0, 2, 4, 5, 8], device=DEVICE, dtype=torch.int32)
+        biases = torch.tensor([3, 5, 7, 11, 13, 17], device=DEVICE, dtype=torch.int32)
+        expected = torch.full((6, 10), -71, device=DEVICE, dtype=torch.int32)
+        valid = torch.arange(8, device=DEVICE) < lengths[:, None]
+        expected[:, 1:9] = torch.where(valid, x + biases[:, None], -71)
+        for from_tuple in (False, True):
+            backing = torch.full_like(expected, -71)
+            copy(x, lengths, biases, backing[:, 1:9], from_tuple)
+            torch.testing.assert_close(backing, expected, rtol=0, atol=0)
+
+    def test_jagged_parent_is_evaluated_before_the_body_rebinds_it(self):
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[2, 4]))
+        def copy(x, lengths, out, remaining, from_tuple: hl.constexpr):
+            for rows in hl.tile(x.size(0)):
+                ends = lengths[rows]
+                if from_tuple:
+                    pair = (ends + 1, ends)
+                    for cols in hl.jagged_tile(pair[1]):
+                        out[rows, cols] = x[rows, cols]
+                        ends = ends - 4
+                else:
+                    for cols in hl.jagged_tile(ends):
+                        out[rows, cols] = x[rows, cols]
+                        ends = ends - 4
+                remaining[rows] = ends
+
+        x = torch.arange(32, device=DEVICE, dtype=torch.int32).reshape(4, 8)
+        lengths = x.new_tensor([8, 5, 0, 0])
+        valid = torch.arange(8, device=DEVICE) < lengths[:, None]
+        expected = torch.full((4, 10), -71, device=DEVICE, dtype=torch.int32)
+        expected[:, 1:9] = torch.where(valid, x, -71)
+        for from_tuple in (False, True):
+            backing = torch.full_like(expected, -71)
+            remaining = torch.full_like(lengths, -71)
+            copy(x, lengths, backing[:, 1:9], remaining, from_tuple)
+            torch.testing.assert_close(backing, expected, rtol=0, atol=0)
+            torch.testing.assert_close(remaining, x.new_tensor([0, -3, 0, 0]))
+
+    def test_jagged_header_argument_spellings_without_other_captures(self):
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[2, 4]))
+        def copy(x, lengths, out, spelling: hl.constexpr):
+            for rows in hl.tile(x.size(0)):
+                if spelling == "tile_alias":
+                    ends = lengths[rows]
+                    idx = rows
+                    for cols in hl.jagged_tile(ends):
+                        idx = rows
+                        out[idx, cols] = x[idx, cols]
+                elif spelling == "keyword":
+                    for cols in hl.jagged_tile(parent=lengths[rows]):
+                        out[rows, cols] = x[rows, cols]
+                elif spelling == "star":
+                    for cols in hl.jagged_tile(*(lengths[rows],)):
+                        out[rows, cols] = x[rows, cols]
+                else:
+                    for cols in hl.jagged_tile(lengths[rows]):
+                        out[rows, cols] = x[rows, cols]
+
+        x = torch.arange(16, device=DEVICE, dtype=torch.int32).reshape(2, 8)
+        lengths = x.new_tensor([8, 5])
+        expected = torch.where(
+            torch.arange(8, device=DEVICE) < lengths[:, None], x, -71
+        )
+        for spelling in ("keyword", "star", "positional", "tile_alias"):
+            out = torch.full_like(x, -71)
+            copy(x, lengths, out, spelling)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
     def test_jagged_tile_jagged_sum(self):
         @helion.kernel(autotune_effort="none")
         def jagged_row_sum(
