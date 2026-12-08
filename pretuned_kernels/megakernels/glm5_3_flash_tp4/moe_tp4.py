@@ -484,12 +484,13 @@ def glmf_moe_tp4(
     # wait for this root's task: a chunk task waiting for it cost the one-request
     # step more than the tail it saves there)
     for cs_t in hl.tile(tokens, block_size=8):
-        cs_c = comb[cs_t, :, :]
-        if comb_in_raw:
-            cs_c = _mhc.sinkhorn_init(cs_c)
-            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
-                cs_c = _mhc.sinkhorn_step(cs_c)
-        comb_s[cs_t, :, :] = cs_c
+        if requests_of(tokens) > 1:  # one request: an empty task
+            cs_c = comb[cs_t, :, :]
+            if comb_in_raw:
+                cs_c = _mhc.sinkhorn_init(cs_c)
+                for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                    cs_c = _mhc.sinkhorn_step(cs_c)
+            comb_s[cs_t, :, :] = cs_c
     # 9. combine per quarter of a W2 part (an eighth of the hidden: the routed
     # scratch is part-major, so at one request a task waits only for its part's
     # W2 tasks; over 8 rows for the whole W2 root): each token's pick rows

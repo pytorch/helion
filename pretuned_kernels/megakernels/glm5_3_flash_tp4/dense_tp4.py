@@ -218,12 +218,13 @@ def glmf_dense_tp4(
     # wait for this root's task: a chunk task waiting for it cost the one-request
     # step more than the tail it saves there)
     for cs_t in hl.tile(tokens, block_size=8):
-        cs_c = comb[cs_t, :, :]
-        if comb_in_raw:
-            cs_c = _mhc.sinkhorn_init(cs_c)
-            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
-                cs_c = _mhc.sinkhorn_step(cs_c)
-        comb_s[cs_t, :, :] = cs_c
+        if requests_of(tokens) > 1:  # one request: an empty task
+            cs_c = comb[cs_t, :, :]
+            if comb_in_raw:
+                cs_c = _mhc.sinkhorn_init(cs_c)
+                for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                    cs_c = _mhc.sinkhorn_step(cs_c)
+            comb_s[cs_t, :, :] = cs_c
     hl.pdl_launch_dependents()
     # 5-7. the mHC boundary (``_mhc``): the all-reduce of the ranks' split
     # partials, hc_post, the next layer's hc_attn_pre -> its input, R', post',
