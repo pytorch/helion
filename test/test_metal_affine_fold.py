@@ -19,6 +19,8 @@ from helion._compiler.metal.affine_fold import remainder
 from helion._compiler.metal.affine_fold import render
 from helion._compiler.metal.fragment_mma import _assigned_from
 from helion._compiler.metal.fragment_mma import _early_load
+from helion._compiler.metal.msl_ast_walker import _aligned_steps
+from helion._compiler.metal.msl_ast_walker import index_quotients
 from helion._compiler.metal.operand_elements import kernel_constants
 from helion._testing import skipUnlessBackends
 
@@ -267,6 +269,86 @@ class TestAffineFold(unittest.TestCase):
         self.assertEqual(out, "a = (row - 8) / 4\nb = row / 4\nc = row / 4 - 2")
         stmts = ast.parse("b = (row + 8) / 16").body
         self.assertEqual(_src(fold(stmts, {}, dict(FACTS))), "b = 0")
+
+
+class TestIndexQuotients(unittest.TestCase):
+    """The quotients a kernel indexed in 32 bits divides in 32 bits
+    (``msl_ast_walker.index_quotients``): a range loop's offset over a
+    positive literal, read only as indices."""
+
+    LOOP = """
+        for offset_2 in tl.range(0, 512, _BLOCK_SIZE_2):
+            floordiv = static_cast(long, offset_2) // 256
+            load = tl.load(s + (floordiv * 256 + indices_1 * 1), None)
+            dot = _helion_mpp_run(acc, 0, outer=[[(floordiv, 2, 65536, v_1)]])
+            tl.store(out + (floordiv * 64 + indices_1), load, None)
+    """
+
+    def quotients(self, extra: str = "") -> dict[str, tuple[str, int]]:
+        return index_quotients(ast.parse(textwrap.dedent(self.LOOP) + extra).body)
+
+    def test_read_as_indices(self) -> None:
+        self.assertEqual(self.quotients(), {"floordiv": ("offset_2", 256)})
+
+    def test_read_as_a_value(self) -> None:
+        """A store of the quotient, or arithmetic on it, reads it as a
+        value, which keeps its 64 bits."""
+        for extra in (
+            "    tl.store(out + indices_1, floordiv, None)\n",
+            "    v_2 = floordiv * 3\n",
+        ):
+            self.assertEqual(self.quotients(extra), {}, extra)
+
+    def test_not_a_loop_offset(self) -> None:
+        """Only a range loop's offset, assigned once, is known to be an
+        ``int``; a quotient of anything else, or by a name, keeps 64 bits."""
+        for old, new in (
+            ("static_cast(long, offset_2)", "static_cast(long, pid_0)"),
+            ("// 256", "// _BLOCK_SIZE_2"),
+            ("// 256", "// -256"),
+            ("static_cast(long, offset_2)", "static_cast(int, offset_2)"),
+        ):
+            stmts = ast.parse(textwrap.dedent(self.LOOP).replace(old, new)).body
+            self.assertEqual(index_quotients(stmts), {}, new)
+
+
+class TestAlignedSteps(unittest.TestCase):
+    """Whether a view's address moves by whole units from one iteration of
+    a loop to the next (``msl_ast_walker._aligned_steps``), so that every
+    iteration's reads are as aligned as the first's."""
+
+    @staticmethod
+    def terms(*pairs: str) -> list[tuple[ast.expr, ast.expr]]:
+        out = []
+        for pair in pairs:
+            origin, stride = (ast.parse(p, mode="eval").body for p in pair.split("|"))
+            out.append((origin, stride))
+        return out
+
+    def check(self, pairs: tuple[str, ...], step: int | None, unit: int = 8) -> bool:
+        varying = {"offset_2", "floordiv"}
+        return _aligned_steps(self.terms(*pairs), "offset_2", step, varying, unit)
+
+    def test_moves_by_whole_units(self) -> None:
+        # A unit stride under the loop's offset, stepping by a multiple; an
+        # outer index the loop changes, at a stride of whole units; terms
+        # the loop doesn't change, at any stride.
+        self.assertTrue(self.check(("offset_2|1", "floordiv|65536", "pid_0|3"), 256))
+        self.assertTrue(self.check(("offset_1|7",), None))
+
+    def test_refused(self) -> None:
+        for pairs, step in (
+            # A stride that isn't a multiple of the unit.
+            (("floordiv|12",), 256),
+            # A stride that isn't a literal.
+            (("floordiv|stride_0",), 256),
+            # A step that isn't a multiple, or isn't known.
+            (("offset_2|1",), 260),
+            (("offset_2|1",), None),
+            # A unit stride under another expression of the offset.
+            (("offset_2 + 4|1",), 256),
+        ):
+            self.assertFalse(self.check(pairs, step), pairs)
 
 
 if __name__ == "__main__":
