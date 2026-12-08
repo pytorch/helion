@@ -246,8 +246,9 @@ def define_partials_sum(splits: int, rnumel: int) -> str:
 
 class HelionScheduling(SIMDScheduling):
     """Inductor's CUDA scheduling for cuda_backend "helion", as HalideScheduling
-    is for "halide": every kernel is a Helion kernel, and a kernel HelionKernel
-    cannot emit fails the compile with Unsupported."""
+    is for "halide", and the MPS device's under helion.backend "metal"
+    (helion.inductor._register_mps()): every kernel is a Helion kernel, and a
+    kernel HelionKernel cannot emit fails the compile with Unsupported."""
 
     kernel_type = HelionKernel  # pyrefly: ignore [bad-assignment]
 
@@ -539,6 +540,11 @@ class HelionScheduling(SIMDScheduling):
         prologue_nodes: Sequence[BaseSchedulerNode],
         **kwargs: Any,  # noqa: ANN401
     ) -> str | None:
+        # Refused before rendering, which autotunes the Helion kernel: the
+        # source it emits is Python (MetalScheduling refuses a C++ wrapper
+        # there too).
+        if not python_wrapper():
+            raise Unsupported("cpp_wrapper" if V.graph.cpp_wrapper else "fx_wrapper")
         # A @helion.kernel called in the compiled function is Helion's own
         # template, which renders its Helion kernel and emits it through
         # TritonScheduling (emit_kernel_override), as with cuda_backend "triton".
