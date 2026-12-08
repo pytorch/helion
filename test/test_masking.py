@@ -4,11 +4,13 @@ import types
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
 from helion import _compat
 from helion._compiler.aten_lowering import matmul_masked_value
+from helion._compiler.aten_lowering import stack_masked_value
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
@@ -19,6 +21,54 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 import helion.language as hl
 from helion.runtime.settings import _get_backend
+
+
+@pytest.mark.cpu_only
+def test_stack_fill_accounts_for_dtype_and_physical_selector_lanes() -> None:
+    for source_dtype, result_dtype, value, count, expected in (
+        (torch.float16, torch.float32, 0.5, 2, 0.5),
+        (torch.float16, torch.float32, -float("inf"), 2, -float("inf")),
+        (torch.float16, torch.float32, 131008, 2, None),
+        (torch.bfloat16, torch.bfloat16, 257, 2, None),
+        (torch.int32, torch.float32, 16777217, 2, None),
+        (torch.int16, torch.int16, 1, 3, None),
+        (torch.int16, torch.int16, 0, 3, 0),
+    ):
+        graph = torch.fx.Graph()
+        x = graph.call_function(hl.full, ([1], value, source_dtype))
+        y = graph.call_function(hl.full, ([1], value, result_dtype))
+        x.meta.update(val=torch.empty(1, dtype=source_dtype), masked_value=value)
+        y.meta.update(val=torch.empty(1, dtype=result_dtype), masked_value=value)
+        tensors = [x] * (count - 1) + [y]
+        stack = graph.call_function(torch.ops.aten.stack.default, (tensors,))
+        stack.meta["val"] = torch.empty((count, 1), dtype=result_dtype)
+        with patch.object(
+            CompileEnvironment,
+            "current",
+            return_value=types.SimpleNamespace(codegen_name="triton"),
+        ):
+            assert stack_masked_value(stack) == expected
+
+
+@pytest.mark.cpu_only
+def test_stack_keeps_same_dtype_facts_when_it_emits_no_cast() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    value = graph.call_function(torch.ops.aten.sub.Scalar, (x, 1))
+    stack = graph.call_function(torch.ops.aten.stack.default, ([value, value],))
+    for codegen_name, dtype, expected in (
+        ("triton", torch.float32, -1),
+        ("triton", torch.float16, None),
+        ("cute", torch.float16, -1),
+    ):
+        value.meta.update(val=torch.empty(1, dtype=dtype), masked_value=-1)
+        stack.meta["val"] = torch.empty((2, 1), dtype=dtype)
+        with patch.object(
+            CompileEnvironment,
+            "current",
+            return_value=types.SimpleNamespace(codegen_name=codegen_name),
+        ):
+            assert stack_masked_value(stack) == expected
 
 
 class TestMatmulMaskedValue(unittest.TestCase):

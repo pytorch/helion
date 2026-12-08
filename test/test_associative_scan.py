@@ -33,6 +33,10 @@ def add_combine_fn(x, y):
     return x + y
 
 
+def product_and_sum(left_product, left_sum, right_product, right_sum):
+    return left_product * right_product, left_sum + right_sum
+
+
 def max_combine_fn(x, y):
     """Maximum combine function for prefix maximum."""
     return torch.maximum(x, y)
@@ -1135,6 +1139,262 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
 
         # Verify reverse parameter is used
         self.assertIn("reverse=True", code)
+
+    @onlyBackends(["triton"])
+    def test_partial_reverse_maximum_carries_validity(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def suffix(x):
+            out = torch.empty_like(x)
+            for rows, cols in hl.tile([x.size(0), x.size(1)], block_size=[1, 16]):
+                out[rows, cols] = hl.associative_scan(
+                    torch.maximum, x[rows, cols], 1, reverse=True
+                )
+            return out
+
+        # The zero padding must not win a maximum over negative values.
+        x = -torch.arange(1, 27, device=DEVICE, dtype=torch.float32).reshape(2, 13)
+        _, actual = code_and_output(suffix, (x,))
+        expected = x.flip([1]).cummax(1).values.flip([1])
+        torch.testing.assert_close(actual, expected)
+
+    @onlyBackends(["triton"])
+    @skipIfTileIR("TileIR does not lower tl.gather")
+    def test_reverse_add_preserves_negative_zero_on_a_literal_axis(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def suffix(x):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel(), block_size=8):
+                value = x[tile]
+                rows = torch.stack((value, value, value)) * -2.0
+                scan = hl.associative_scan(torch.add, rows, 0, reverse=True)
+                out[tile] = torch.gather(
+                    scan, 0, (tile.index % 3).long()[None, :]
+                ).squeeze(0)
+            return out
+
+        x = torch.zeros(8, device=DEVICE)
+        _, actual = code_and_output(suffix, (x,))
+        torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+        self.assertTrue(torch.all(torch.signbit(actual)))
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks the registered scan's generated padding operand")
+    def test_registered_reverse_add_preserves_both_zero_signs(self):
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4, 32]))
+        def suffix(x):
+            out = torch.empty_like(x)
+            for rows, cols in hl.tile([x.size(0), x.size(1)]):
+                out[rows, cols] = hl.associative_scan(
+                    torch.add, x[rows, cols], 1, reverse=True
+                )
+            return out
+
+        x = torch.zeros((4, 17), device=DEVICE)
+        x[0].fill_(-0.0)
+        x[2].fill_(-1.5)
+        x[3].fill_(1.5)
+        code, result = code_and_output(suffix, (x,), block_sizes=[4, 32])
+        scans = [
+            n
+            for n in ast.walk(ast.parse(code))
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "associative_scan"
+        ]
+        self.assertEqual(len(scans), 1)
+        self.assertNotIsInstance(scans[0].args[0], ast.Tuple)
+        expected = x.clone()
+        for col in range(15, -1, -1):
+            expected[:, col] = x[:, col] + expected[:, col + 1]
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        self.assertTrue(torch.equal(torch.signbit(result), torch.signbit(expected)))
+
+    @onlyBackends(["triton"])
+    @onlyOn(["xpu"])
+    def test_xpu_registered_reverse_add_preserves_bfloat16_negative_zeros(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+        def suffix(x, out):
+            for tile in hl.tile(x.numel(), block_size=8):
+                out[tile] = hl.associative_scan(torch.add, x[tile], 0, reverse=True)
+
+        x = torch.full((7,), -32768, dtype=torch.int16, device=DEVICE).view(
+            torch.bfloat16
+        )
+        out = torch.empty_like(x)
+        suffix(x, out)
+        torch.testing.assert_close(
+            out.view(torch.int16), torch.full_like(x, -32768, dtype=torch.int16)
+        )
+
+    @onlyBackends(["triton"])
+    @skipIfTileIR("TileIR does not lower tl.gather")
+    def test_partial_reverse_add_on_a_padded_stack_keeps_live_negative_zero(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def suffix(x):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel(), block_size=8):
+                value = x[tile]
+                rows = torch.stack((value, value, value))
+                sums = hl.associative_scan(torch.add, rows, 1, reverse=True)
+                out[tile] = torch.gather(
+                    sums, 0, (tile.index % 3).long()[None, :]
+                ).squeeze(0)
+            return out
+
+        zeros = torch.full((7,), -0.0, device=DEVICE)
+        values = torch.arange(1, 8, device=DEVICE, dtype=zeros.dtype)
+        for x, expected in ((zeros, zeros), (values, values.flip(0).cumsum(0).flip(0))):
+            _, out = code_and_output(suffix, (x,))
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            torch.testing.assert_close(torch.signbit(out), torch.signbit(expected))
+
+    @onlyBackends(["triton"])
+    @skipIfTileIR("TileIR does not lower tl.gather")
+    def test_reverse_scan_skips_padding_on_an_unregistered_literal_stack_axis(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def selected_suffix(x):
+            product = torch.empty_like(x)
+            maximum = torch.empty_like(x)
+            for tile in hl.tile(x.numel(), block_size=8):
+                v = x[tile] + 1
+                rows = torch.stack((v, v, v))
+                cols = (tile.index % 3).long()[None, :]
+                rev = hl.associative_scan(torch.mul, rows, 0, reverse=True)
+                revmax = hl.associative_scan(torch.maximum, -rows, 0, reverse=True)
+                product[tile] = torch.gather(rev, 0, cols).squeeze(0)
+                maximum[tile] = torch.gather(revmax, 0, cols).squeeze(0)
+            return product, maximum
+
+        x = torch.ones(8, device=DEVICE)
+        _, (product, maximum) = code_and_output(selected_suffix, (x,))
+        torch.testing.assert_close(
+            product,
+            torch.tensor([8, 4, 2, 8, 4, 2, 8, 4], device=DEVICE, dtype=x.dtype),
+        )
+        torch.testing.assert_close(maximum, torch.full_like(x, -2))
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks the physical suffix beyond the logical five values")
+    def test_literal_reverse_scan_keeps_original_physical_suffix(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def scan(
+            x,
+            products,
+            sums,
+            offset: hl.constexpr,
+            mixed: hl.constexpr,
+            factory_first: hl.constexpr,
+        ):
+            for row in hl.grid(x.numel()):
+                v = x[row]
+                values = torch.stack((v, v, v, v, v)) + offset
+                if mixed:
+                    fill = hl.full([5], offset, torch.int32)
+                    if factory_first:
+                        a, b = fill, values
+                    else:
+                        a, b = values, fill
+                else:
+                    a, b = values, values
+                product, total = hl.associative_scan(
+                    product_and_sum, (a, b), 0, reverse=True
+                )
+                hl.store(products, [row, hl.arange(8)], product)
+                hl.store(sums, [row, hl.arange(8)], total)
+
+        x = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+        for offset, order in (
+            (0, "stack"),
+            (2, "stack"),
+            (2, "factory_first"),
+            (2, "factory_last"),
+        ):
+            products = torch.full((2, 10), -79, dtype=x.dtype, device=DEVICE)
+            sums = products.clone()
+            scan(
+                x,
+                products[:, 1:9],
+                sums[:, 1:9],
+                offset,
+                order != "stack",
+                order == "factory_first",
+            )
+            powers = torch.arange(5, 0, -1, device=DEVICE)
+            live = (x + offset)[:, None]
+            expected_products = torch.full_like(products, -79)
+            expected_sums = torch.full_like(sums, -79)
+            expected_products[:, 1:6] = (
+                offset if order == "factory_first" else live
+            ) ** powers
+            expected_sums[:, 1:6] = (
+                offset if order == "factory_last" else live
+            ) * powers
+            expected_products[:, 6:9] = torch.tensor(
+                [offset**3, offset**2, offset], dtype=x.dtype, device=DEVICE
+            )
+            expected_sums[:, 6:9] = torch.tensor(
+                [3 * offset, 2 * offset, offset], dtype=x.dtype, device=DEVICE
+            )
+            torch.testing.assert_close(products, expected_products)
+            torch.testing.assert_close(sums, expected_sums)
+
+    @onlyBackends(["triton"])
+    def test_unrelated_reduction_keeps_both_tuple_operand_orders(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def scan(x, y, products, totals, other, factory_first: hl.constexpr):
+            for row in hl.grid(x.numel()):
+                v = x[row]
+                stack = torch.stack((v, v, v, v, v)) + 2
+                fill = hl.full([5], 2, torch.int32)
+                if factory_first:
+                    a, b = fill, stack
+                else:
+                    a, b = stack, fill
+                product, total = hl.associative_scan(
+                    product_and_sum, (a, b), 0, reverse=True
+                )
+                hl.store(products, [row, hl.arange(5)], product)
+                hl.store(totals, [row, hl.arange(5)], total)
+                other[row] = y[row, :].sum()
+
+        x = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+        y = torch.arange(10, dtype=x.dtype, device=DEVICE).reshape(2, 5)
+        powers = torch.arange(5, 0, -1, dtype=x.dtype, device=DEVICE)
+        values = (x + 2)[:, None]
+        for first in (False, True):
+            products = torch.full((2, 7), -79, dtype=x.dtype, device=DEVICE)
+            totals = products.clone()
+            other = torch.zeros_like(x)
+            scan(x, y, products[:, 1:6], totals[:, 1:6], other, first)
+            expected_products = torch.full_like(products, -79)
+            expected_totals = torch.full_like(totals, -79)
+            expected_products[:, 1:6] = (2 if first else values) ** powers
+            expected_totals[:, 1:6] = (values if first else 2) * powers
+            torch.testing.assert_close(products, expected_products)
+            torch.testing.assert_close(totals, expected_totals)
+            torch.testing.assert_close(other, y.sum(1, dtype=y.dtype))
+
+    @onlyBackends(["triton"])
+    def test_declared_block_size_in_tuple_scan_keeps_its_full_width(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def scan(products, totals):
+            for row in hl.grid(products.size(0)):
+                for tile in hl.tile(5, block_size=8):
+                    a = hl.full([8], 2, torch.int32)
+                    b = hl.full([tile.block_size], 3, torch.int32)
+                    p, s = hl.associative_scan(product_and_sum, (a, b), 0, reverse=True)
+                    hl.store(products, [row, hl.arange(8)], p)
+                    hl.store(totals, [row, hl.arange(8)], s)
+
+        products = torch.full((2, 10), -79, dtype=torch.int32, device=DEVICE)
+        totals = products.clone()
+        scan(products[:, 1:9], totals[:, 1:9])
+        powers = torch.arange(8, 0, -1, dtype=products.dtype, device=DEVICE)
+        expected = torch.full_like(products, -79)
+        expected[:, 1:9] = 2**powers
+        torch.testing.assert_close(products, expected)
+        expected[:, 1:9] = 3 * powers
+        torch.testing.assert_close(totals, expected)
 
     @skipIfRefEager(
         "the tiles kernel scans each 32-wide tile, so the result depends on"

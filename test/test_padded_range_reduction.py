@@ -11,6 +11,8 @@ whose reductions mask the lanes past the range.
 
 from __future__ import annotations
 
+import ast
+from concurrent.futures import ThreadPoolExecutor
 import re
 
 import pytest
@@ -18,6 +20,8 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.triton.tracing_ops import _bfloat16_mask_bits
+from helion._compiler.triton.tracing_ops import _typed_mask_literal
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import cpu_render_target
@@ -30,6 +34,7 @@ from helion._testing.padded_range_kernels import grid_padded_range_sum_and_max
 from helion._testing.padded_range_kernels import grid_padded_range_sum_scales_a_row
 from helion._testing.padded_range_kernels import grid_padded_range_sums_accumulated
 from helion._testing.padded_range_kernels import grid_store_through_a_view_of_the_range
+from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -471,6 +476,11 @@ def test_reverse_scans_of_the_range_match_eager() -> None:
     torch.testing.assert_close(maxes, row.cummax(-1).values.sum(-1))
 
 
+# FX normalizes this user combine to caf__0 on the tested graph.
+def café(left, right):  # noqa: FURB118, PLC2401
+    return left * right
+
+
 def _sum_combine(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:  # noqa: FURB118
     return a + b
 
@@ -512,9 +522,883 @@ def test_hl_reduce_takes_its_other_past_the_range() -> None:
     else:
         pattern = (
             r"tl\.reduce\(tl\.where\(tl\.arange\(0, 256\) < 200, \w+, "
-            r"(0|float\('-inf'\)|1\.0)\)"
+            r"tl\.full\(\[\], (0|float\('-inf'\)|1\.0), tl\.float32\)\)"
         )
     assert re.findall(pattern, code) == ["0", "float('-inf')", "1.0"], code
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets generated Triton code; ref mode has none")
+def test_padded_bfloat16_reduction_identity_in_the_interpreter(
+    tmp_path, monkeypatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def products(x, y, out):
+        for row in hl.grid(x.size(0)):
+            a = hl.load(x, [row, hl.arange(200)])
+            b = hl.load(y, [row, hl.arange(200)])
+            # The padding value rounds to exactly one at bf16 precision.
+            out[row] = hl.reduce(torch.mul, a / b, dim=0, other=0.999)
+        return out
+
+    x = torch.ones((2, 200), dtype=torch.bfloat16)
+    out = torch.zeros(2, dtype=x.dtype)
+    args = (x, x.clone(), out)
+    with cpu_render_target():
+        bound = cpu_bind(products, args)
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    result = interpret_triton_selection(
+        code, args, tmp_path / "products.py", monkeypatch
+    )
+    assert isinstance(result, torch.Tensor)
+    torch.testing.assert_close(result, torch.ones_like(out))
+
+
+@onlyBackends(["triton"])
+def test_bfloat16_mask_literal_is_independent_of_host_denormal_mode() -> None:
+    value = 2.0**-127 + 2.0**-155
+
+    def word(flush: bool) -> int | None:
+        if not torch.set_flush_denormal(flush):
+            return None
+        return _bfloat16_mask_bits(value)
+
+    # The CPU denormal mode belongs to a thread. The worker exits without
+    # changing the floating environment used by subsequent pytest cases.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        modes = [worker.submit(word, flush).result() for flush in (False, True)]
+    if None in modes:
+        pytest.skip("the host does not support changing its denormal mode")
+    assert modes == [0x0040, 0x0040]
+
+
+def _sum_and_word_product(left_int, left_word, right_int, right_word):
+    return left_int + right_int, left_word * right_word
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("executes Triton's bfloat16 word interpreter")
+@helion._testing.skipIfRefEager("checks the interpreter's encoded bfloat16 scan slots")
+def test_interpreted_bfloat16_product_rounds_live_words(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def interpreted_bf16_mul(x, output):
+        for row in hl.grid(x.numel()):
+            _helion_interpreted_bf16_mul_ = x[row]
+            v = _helion_interpreted_bf16_mul_
+            values = torch.stack((v, v, v))
+            product = hl.associative_scan(torch.mul, values, 0, reverse=True)
+            hl.store(output, [row, hl.arange(4)], product)
+        return output
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def mixed_suffix(x, output, counts):
+        for row in hl.grid(x.numel()):
+            v = x[row]
+            values = torch.stack((v, v, v))
+            integers = hl.full([3], 1, torch.int32)
+            sums, product = hl.associative_scan(
+                _sum_and_word_product, (integers, values), 0, reverse=True
+            )
+            hl.store(output, [row, hl.arange(4)], product)
+            hl.store(counts, [row, hl.arange(4)], sums)
+        return output, counts
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def _helion_interpreted_bf16_mul__(interpreted_bf16_mul, output):
+        for row in hl.grid(interpreted_bf16_mul.numel()):
+            value = interpreted_bf16_mul[row]
+            v = hl.triton_kernel(
+                "@triton.jit\ndef triton(_helion_interpreted_bf16_mul, _helion_interpreted_bf16_mul_):\n"
+                "    return interpreted_bf16_mul(_helion_interpreted_bf16_mul)\n"
+                "def interpreted_bf16_mul(value):\n    return value",
+                args=(value, value),
+                output_like=value,
+            )
+            triplet = torch.stack((v, v, v))
+            product = hl.associative_scan(torch.mul, triplet, 0, reverse=True)
+            result = hl.triton_kernel(
+                "len: int\nTAG = (interpreted_bf16_combine_word := tl.constexpr(7))\n"
+                "def max(value, limit=max(2, len((1, 2, 3)))):\n"
+                "    return take(value, limit) if interpreted_bf16_combine_word == 7 else -value\n"
+                "def take(value, interpreted_bf16_combine_word):\n"
+                "    return value if interpreted_bf16_combine_word == 3 else -value",
+                args=(product,),
+                output_like=product,
+            )
+            hl.store(output, [row, hl.arange(4)], result)
+        return output
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def later_inline_entry(x, output, aligned):
+        for row in hl.grid(x.numel()):
+            value = x[row]
+            # Both the raw device local and the following user function are
+            # live. Each must retain its original spelling across the scan.
+            f = hl.inline_triton("{value}", args={"value": value}, output_like=value)
+            value = hl.inline_triton(
+                "mul_0_bf16_scan = 0\n"
+                "mul_0_bf16_scan_val{0:.1}d_lanes = 0\n"
+                "i{0} = {0}\n"
+                "i{0} if mul_0_bf16_scan == 0 and mul_0_bf16_scan_val{0:.1}d_lanes == 0 else -i{0}",
+                args=(f,),
+                output_like=f,
+            )
+            four = torch.stack((value, value, value, value))
+            entire = hl.associative_scan(torch.mul, four, 0, reverse=True)
+            hl.store(aligned, [row, hl.arange(4)], entire)
+            values = torch.stack((value, value, value))
+            product = hl.associative_scan(torch.mul, values, 0, reverse=True)
+            result = hl.triton_kernel(
+                "def interpreted\uff3fbf16_mul(value):\n"
+                "    return mul_0_bf16_scan__valid_lanes(value)\n"
+                "def mul_0_bf16_scan__valid_lanes(value, n=len(interpreted\uff3fbf16_mul.arg_names)):\n"
+                "    return value if n == 1 else -value\n"
+                "LABEL = f'{(interpreted_bf16_array := 2)}'",
+                args=(product,),
+                output_like=product,
+            )
+            hl.store(output, [row, hl.arange(4)], result)
+        return output, aligned
+
+    words = torch.tensor(
+        [1, -32767, 16256, -16512, -32768, 32640, -128, 32705, 0x3F89],
+        dtype=torch.int16,
+    )
+    x = words.view(torch.bfloat16)
+    expected = torch.tensor(
+        [
+            [0, 0, 1],
+            [-32768, 0, -32767],
+            [16256, 16256, 16256],
+            [-16512, 16256, -16512],
+            [-32768, 0, -32768],
+            [32640, 32640, 32640],
+            [-128, 32640, -128],
+            [32704, 32704, 32705],
+            [0x3F9D, 0x3F93, 0x3F89],
+        ],
+        dtype=torch.int16,
+    )
+    output = torch.full((len(words), 4), -79, dtype=x.dtype)
+    args = (x, output)
+    with cpu_render_target():
+        bound = cpu_bind(interpreted_bf16_mul, args)
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    actual = interpret_triton_selection(
+        code, args, tmp_path / "product.py", monkeypatch
+    )
+    assert isinstance(actual, torch.Tensor)
+    torch.testing.assert_close(actual[:, :3].view(torch.int16), expected)
+    inline_args = (x, torch.full_like(output, -83))
+    with cpu_render_target():
+        inline_bound = cpu_bind(_helion_interpreted_bf16_mul__, inline_args)
+        inline_code = inline_bound.to_code(
+            inline_bound.config_spec.default_config(), output_origin_lines=False
+        )
+    inline_result = interpret_triton_selection(
+        inline_code, inline_args, tmp_path / "inline_names.py", monkeypatch
+    )
+    assert isinstance(inline_result, torch.Tensor)
+    torch.testing.assert_close(inline_result[:, :3].view(torch.int16), expected)
+
+    later_args = (x, torch.full_like(output, -89), torch.full_like(output, -91))
+    with cpu_render_target():
+        later_bound = cpu_bind(later_inline_entry, later_args)
+        later_code = later_bound.to_code(
+            later_bound.config_spec.default_config(), output_origin_lines=False
+        )
+    (array_helper,) = (
+        node.name
+        for node in ast.parse(later_code).body
+        if isinstance(node, ast.FunctionDef)
+        and [arg.arg for arg in node.args.args]
+        == ["output", "left", "right", "multiply"]
+    )
+    assert array_helper != "interpreted_bf16_array"
+    later_result = interpret_triton_selection(
+        later_code, later_args, tmp_path / "later.py", monkeypatch
+    )
+    assert isinstance(later_result, tuple)
+    torch.testing.assert_close(later_result[0][:, :3].view(torch.int16), expected)
+    torch.testing.assert_close(later_result[1][:, 1:].view(torch.int16), expected)
+
+    # Invoke the emitted operator on an actual two-by-four broadcast, with
+    # the helper name chosen in the presence of both host and local shadows.
+    word_op = next(
+        node.name
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef)
+        and [arg.arg for arg in node.args.args] == ["left", "right"]
+        and any(
+            isinstance(op, ast.BinOp) and isinstance(op.op, ast.Mult)
+            for op in ast.walk(node)
+        )
+    )
+    vector_code = (
+        code
+        + f"""
+@triton.jit
+def _word_broadcast(left, right, out):
+    rows = tl.arange(0, 2)
+    cols = tl.arange(0, 4)
+    a = tl.load(left + rows)[:, None]
+    b = tl.load(right + cols)[None, :]
+    tl.store(out + rows[:, None] * 6 + cols[None, :], {word_op}(a, b))
+def run_broadcast(left, right, out, *, _launcher=None):
+    _launcher(_word_broadcast, (1,), left, right, out, num_warps=4, num_stages=1)
+    return out
+"""
+    )
+    left = torch.tensor([1, 0x3F89], dtype=torch.int16).view(torch.bfloat16)
+    right = torch.tensor([1, 0x3F80, 0x3F89, -32768], dtype=torch.int16).view(
+        torch.bfloat16
+    )
+    backing = torch.full((2, 6), -79, dtype=torch.int16)
+    interpret_triton_selection(
+        vector_code,
+        (left, right, backing[:, 1:5].view(torch.bfloat16)),
+        tmp_path / "vector.py",
+        monkeypatch,
+    )
+    torch.testing.assert_close(
+        backing,
+        torch.tensor(
+            [[-79, 0, 1, 1, -32768, -79], [-79, 1, 0x3F89, 0x3F93, -32768, -79]],
+            dtype=torch.int16,
+        ),
+    )
+    mixed_args = (
+        x,
+        torch.full((len(words), 4), -79, dtype=x.dtype),
+        torch.full((len(words), 4), -83, dtype=torch.int32),
+    )
+    with cpu_render_target():
+        bound = cpu_bind(mixed_suffix, mixed_args)
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    mixed = interpret_triton_selection(
+        code, mixed_args, tmp_path / "tuple.py", monkeypatch
+    )
+    assert isinstance(mixed, tuple)
+    torch.testing.assert_close(mixed[0][:, :3].view(torch.int16), expected)
+    torch.testing.assert_close(
+        mixed[1][:, :3],
+        torch.tensor([3, 2, 1], dtype=torch.int32).expand(len(words), 3),
+    )
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("runs a Triton interpreter callback")
+@helion._testing.skipIfRefEager("executes generated raw Triton statements")
+def test_raw_local_keeps_its_value_beside_a_forward_scan(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def forward(x, output, totals):
+        for row in hl.grid(x.numel()):
+            value = x[row]
+            local = hl.inline_triton(
+                "mul_0 = 0\n{0} + mul_0", args=(value,), output_like=value
+            )
+            four = torch.stack((local, local, local, local))
+            result = hl.associative_scan(torch.mul, four, 0)
+            hl.store(output, [row, hl.arange(4)], result)
+            totals[row] = hl.reduce(torch.mul, four, dim=0)
+        return output, totals
+
+    x = torch.tensor([-2, 0, 3], dtype=torch.int32)
+    backing = torch.full((3, 6), -79, dtype=torch.int32)
+    totals = torch.full((5,), -81, dtype=torch.int32)
+    args = (x, backing[:, 1:-1], totals[1:-1])
+    with cpu_render_target():
+        bound = cpu_bind(forward, args)
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    interpret_triton_selection(code, args, tmp_path / "forward.py", monkeypatch)
+    expected = torch.full_like(backing, -79)
+    expected[:, 1:-1] = torch.stack((x, x * x, x * x * x, x * x * x * x), 1)
+    torch.testing.assert_close(backing, expected)
+    torch.testing.assert_close(
+        totals, torch.tensor([-81, 16, 0, 81, -81], dtype=x.dtype)
+    )
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("runs a Triton interpreter callback")
+@helion._testing.skipIfRefEager("executes the generated inline and scan functions")
+def test_normalized_scan_callback_leaves_an_inline_secondary_unchanged(
+    tmp_path, monkeypatch
+):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def normalized(x, output):
+        for row in hl.grid(x.numel()):
+            v = x[row]
+            observed = hl.triton_kernel(
+                "def entry(value):\n    return caf__0(value)\n"
+                "def caf__0(value):\n    return value + 1",
+                args=(v,),
+                output_like=v,
+            )
+            four = torch.stack((v, v, v, v))
+            values = hl.associative_scan(café, four, 0)
+            hl.store(output, [row, hl.arange(4)], values)
+            output[row, 4] = observed
+        return output
+
+    x = torch.tensor([-2, 0, 3], dtype=torch.int32)
+    backing = torch.full((3, 7), -79, dtype=torch.int32)
+    args = (x, backing[:, 1:6])
+    with cpu_render_target():
+        bound = cpu_bind(normalized, args)
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    interpret_triton_selection(code, args, tmp_path / "normalized.py", monkeypatch)
+    expected = torch.full_like(backing, -79)
+    expected[:, 1:6] = torch.stack((x, x * x, x * x * x, x * x * x * x, x + 1), 1)
+    torch.testing.assert_close(backing, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets the Triton mask literal")
+def test_bfloat16_mask_literal_preserves_signed_zero_and_subnormals(
+    tmp_path, monkeypatch
+) -> None:
+    # This integer sits one above an fp32 midpoint that itself rounds onto
+    # a bf16 midpoint. Converting the Python integer to fp64 loses that one.
+    midpoint = 2**60 + 2**52 + 2**36 + 1
+    values = (
+        -(2.0**-140),
+        2.0**-127 + 2.0**-155,
+        -0.0,
+        0.999,
+        midpoint,
+        -midpoint,
+        -float("inf"),
+        -float("nan"),
+    )
+    writes = "\n".join(
+        f"    tl.store(out + {i}, tl.cast({_typed_mask_literal(value, torch.bfloat16)}, tl.uint16, bitcast=True))"
+        for i, value in enumerate(values)
+    )
+    code = f"""
+import triton
+import triton.language as tl
+@triton.jit
+def kernel(out):
+{writes}
+def wrapper(out, *, _launcher):
+    _launcher(kernel, (1,), out)
+    return out
+"""
+    out = torch.empty(len(values), dtype=torch.uint16)
+    result = interpret_triton_selection(code, (out,), tmp_path / "bits.py", monkeypatch)
+    assert isinstance(result, torch.Tensor)
+    assert result.tolist() == [
+        0x8000,
+        0x0040,
+        0x8000,
+        0x3F80,
+        0x5D81,
+        0xDD81,
+        0xFF80,
+        0x7FC0,
+    ]
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+def _bfloat16_range_extrema(
+    x, y, lo, hi, low_fill: hl.constexpr, high_fill: hl.constexpr
+):
+    for row in hl.grid(x.size(0)):
+        cols = hl.arange(x.size(1))
+        lo[row] = hl.reduce(
+            torch.minimum, hl.load(x, [row, cols]), dim=0, other=low_fill
+        )
+        hi[row] = hl.reduce(
+            torch.maximum, hl.load(y, [row, cols]), dim=0, other=high_fill
+        )
+    return lo, hi
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+def _pairwise_extrema_reference(x, lo, hi):
+    for row in hl.tile(x.size(0), block_size=8):
+        left = x[row, 0]
+        right = x[row, 1]
+        lo[row] = torch.minimum(left, right)
+        hi[row] = torch.maximum(left, right)
+    return lo, hi
+
+
+def _bfloat16_range_extrema_cases(device: torch.device | str):
+    # Equal zeros choose the second operand. A NaN on the left wins; a NaN
+    # on the right is selected when the left is a number.
+    pairs = torch.tensor(
+        [
+            [0xBF80, 0x3F80],
+            [0, 0x8000],
+            [0x8000, 0],
+            [0x7FC1, 0x3F80],
+            [0x3F80, 0xFFC2],
+            [0x7FC1, 0xFFC2],
+            [0xFFC2, 0x7FC1],
+            [0x0040, 0x8040],
+        ],
+        dtype=torch.uint16,
+        device=device,
+    ).view(torch.bfloat16)
+    pair_out = torch.empty(pairs.size(0), dtype=pairs.dtype, device=device)
+    yield (
+        (pairs, pairs, pair_out, torch.empty_like(pair_out), 0.0, 0.0),
+        [0xBF80, 0x8000, 0, 0x7FC1, 0xFFC2, 0x7FC1, 0xFFC2, 0x8040],
+        [0x3F80, 0x8000, 0, 0x7FC1, 0xFFC2, 0x7FC1, 0xFFC2, 0x0040],
+    )
+    x = torch.ones((2, 200), dtype=pairs.dtype, device=device)
+    x[1, 0] = -2.0
+    row_out = torch.empty(2, dtype=x.dtype, device=device)
+    yield (
+        (x, -x, row_out, torch.empty_like(row_out), -(2.0**-140), 2.0**-127),
+        [0x8000, 0xC000],
+        [0x0040, 0x4000],
+    )
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises the Triton bf16 comparison helper")
+@helion._testing.skipIfRefEager("interprets the compiled Triton reduction helper")
+def test_bfloat16_range_extrema_compare_values_and_select_the_original_words(
+    tmp_path, monkeypatch
+) -> None:
+    for i, (args, low, high) in enumerate(_bfloat16_range_extrema_cases("cpu")):
+        with cpu_render_target():
+            bound = cpu_bind(_bfloat16_range_extrema, args)
+            code = bound.to_code(
+                bound.config_spec.default_config(), output_origin_lines=False
+            )
+        actual = interpret_triton_selection(
+            code, args, tmp_path / f"extrema_{i}.py", monkeypatch
+        )
+        assert isinstance(actual, tuple)
+        if args[0].size(1) == 2:
+            # The installed comparison helper decides the sign on an equal
+            # pair: older releases select the right word; newer min/max
+            # intrinsics prefer negative/positive zero respectively.
+            zeros = args[0][1:3].float()
+            reference_args = (zeros, torch.empty(2), torch.empty(2))
+            with cpu_render_target():
+                reference = cpu_bind(_pairwise_extrema_reference, reference_args)
+                source = reference.to_code(
+                    reference.config_spec.default_config(), output_origin_lines=False
+                )
+            zero_lo, zero_hi = interpret_triton_selection(
+                source, reference_args, tmp_path / "fp32_zero_order.py", monkeypatch
+            )
+            assert torch.all(zero_lo == 0) and torch.all(zero_hi == 0)
+            low[1:3] = zero_lo.to(torch.bfloat16).view(torch.uint16).tolist()
+            high[1:3] = zero_hi.to(torch.bfloat16).view(torch.uint16).tolist()
+        assert actual[0].view(torch.uint16).tolist() == low
+        assert actual[1].view(torch.uint16).tolist() == high
+
+
+def _capped_bfloat16_minimum(left, right):
+    cap = torch.minimum(left[1], right[1])
+    return torch.minimum(torch.minimum(left[0], right[0]), cap), cap
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+def _bfloat16_mixed_minimum(x, y, threshold, out, cap_out):
+    for row in hl.grid(x.size(0)):
+        cols = hl.arange(2)
+        quotient = hl.load(x, [row, cols]) / hl.load(y, [row, cols])
+        cap = hl.load(threshold, [row, cols])
+        low, selected_cap = hl.reduce(
+            _capped_bfloat16_minimum, (quotient, cap), dim=0, other=(1.0, 1.0)
+        )
+        out[row] = low
+        cap_out[row] = selected_cap
+    return out, cap_out
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises the Triton bf16 comparison helper")
+@helion._testing.skipIfRefEager("interprets the compiled Triton reduction helper")
+def test_bfloat16_extrema_order_subnormals_in_both_denormal_modes(tmp_path) -> None:
+    bits = [
+        [0x40, 0],
+        [0, 0x40],
+        [0x8040, 0x8000],
+        [0x8000, 0x8040],
+        [0x41, 0x40],
+        [0x40, 0x3F80],
+        [0xBF80, 0x8040],
+    ]
+    x = torch.tensor(bits, dtype=torch.uint16).view(torch.bfloat16)
+    out = torch.empty(len(bits), dtype=x.dtype)
+    args = (x, x, out, torch.empty_like(out), 0.0, 0.0)
+    with cpu_render_target():
+        bound = cpu_bind(_bfloat16_range_extrema, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+
+    def check(flush: bool) -> None:
+        if not torch.set_flush_denormal(flush) and flush:
+            pytest.skip("the host does not support changing its denormal mode")
+        with pytest.MonkeyPatch.context() as local:
+            values = interpret_triton_selection(
+                source, args, tmp_path / f"order_{flush}.py", local
+            )
+        assert isinstance(values, tuple)
+        assert values[0].view(torch.uint16).tolist() == [
+            0,
+            0,
+            0x8040,
+            0x8040,
+            0x40,
+            0x40,
+            0xBF80,
+        ]
+        assert values[1].view(torch.uint16).tolist() == [
+            0x40,
+            0x40,
+            0x8000,
+            0x8000,
+            0x41,
+            0x3F80,
+            0x8040,
+        ]
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for flush in (False, True):
+            worker.submit(check, flush).result()
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises the Triton bf16 comparison helper")
+@helion._testing.skipIfRefEager("interprets the compiled Triton reduction helper")
+def test_bfloat16_extrema_keep_a_subnormal_in_an_fp32_tuple_slot(tmp_path) -> None:
+    cap = torch.full((2, 2), 0x8040, dtype=torch.uint16).view(torch.bfloat16)
+    args = (
+        torch.zeros_like(cap),
+        torch.ones_like(cap),
+        cap,
+        torch.empty(2, dtype=torch.float32),
+        torch.empty(2, dtype=torch.bfloat16),
+    )
+    with cpu_render_target():
+        bound = cpu_bind(_bfloat16_mixed_minimum, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+
+    def check() -> None:
+        # Triton's generic FP32 reducer serializes each scalar through
+        # Python. Exercise its supported non-flushing FP32 arithmetic.
+        torch.set_flush_denormal(False)
+        with pytest.MonkeyPatch.context() as local:
+            values = interpret_triton_selection(
+                source, args, tmp_path / "mixed.py", local
+            )
+        assert isinstance(values, tuple)
+        assert values[0].view(torch.uint32).tolist() == [0x80400000, 0x80400000]
+        assert values[1].view(torch.uint16).tolist() == [0x8040, 0x8040]
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(check).result()
+
+
+def _or_bf16_words(a, b):
+    return (a.view(torch.int16) | b.view(torch.int16)).view(torch.bfloat16)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
+@helion._testing.skipIfRefEager("interprets a Triton binary-add scan")
+def test_interpreted_bfloat16_suffix_adds_values_instead_of_word_encodings(
+    tmp_path,
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def divmod(x, suffix, prefix):  # noqa: A001 - exercise the generated host name
+        for tile in hl.tile(x.numel(), block_size=8):
+            values = x[tile]
+            suffix[tile] = hl.associative_scan(torch.add, values, 0, reverse=True)
+            prefix[tile] = hl.associative_scan(torch.add, values, 0)
+        return suffix, prefix
+
+    x = torch.empty(7, dtype=torch.bfloat16)
+    args = (x, torch.empty_like(x), torch.empty_like(x))
+    with cpu_render_target():
+        bound = cpu_bind(divmod, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    # Forward and reverse scans share the same scalar-word rounder. Other
+    # constexpr helpers may construct vector results or resolve a builtin.
+    rounders = [
+        fn.name
+        for fn in ast.parse(source).body
+        if isinstance(fn, ast.FunctionDef)
+        and [arg.arg for arg in fn.args.args] == ["left", "right", "multiply"]
+        and any(
+            isinstance(dec, ast.Attribute) and dec.attr == "constexpr_function"
+            for dec in fn.decorator_list
+        )
+    ]
+    assert len(rounders) == 1
+    negative_sums = [0xBFC0, 0xC040, 0xC090, 0xC0C0, 0xC0F0, 0xC110, 0xC128]
+    cases = (
+        ([0x8000] * 7, [0x8000] * 7, [0x8000] * 7),
+        ([0xBFC0] * 7, negative_sums[::-1], negative_sums),
+        (
+            [0x3F80, 0x3B80, 0x3B80, 0, 0, 0, 0],
+            [0x3F81, 0x3C00, 0x3B80, 0, 0, 0, 0],
+            [0x3F80] * 7,
+        ),
+        ([1] * 7, list(range(7, 0, -1)), list(range(1, 8))),
+        (
+            [0x7F7F, 0x7F7F, 0, 0, 0, 0, 0],
+            [0x7F80, 0x7F7F, 0, 0, 0, 0, 0],
+            [0x7F7F] + [0x7F80] * 6,
+        ),
+        (
+            [0x7F80, 0xFF80, 0, 0, 0, 0, 0],
+            [0x7FC0, 0xFF80, 0, 0, 0, 0, 0],
+            [0x7F80] + [0x7FC0] * 6,
+        ),
+    )
+
+    def check(flush: bool) -> None:
+        if not torch.set_flush_denormal(flush) and flush:
+            return
+        with pytest.MonkeyPatch.context() as patch:
+            for words, suffix, prefix in cases:
+                x.view(torch.uint16).copy_(torch.tensor(words, dtype=torch.uint16))
+                result = interpret_triton_selection(
+                    source, args, tmp_path / "add.py", patch
+                )
+                assert isinstance(result, tuple)
+                assert result[0].view(torch.uint16).tolist() == suffix
+                assert result[1].view(torch.uint16).tolist() == prefix
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for flush in (False, True):
+            worker.submit(check, flush).result()
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("checks Intel Triton's physical padding word")
+@helion._testing.skipIfRefEager("inspects generated Triton code")
+def test_xpu_transports_a_rounded_negative_zero_as_an_integer(monkeypatch) -> None:
+    args, _, _ = next(
+        case
+        for case in _bfloat16_range_extrema_cases("cpu")
+        if case[0][0].size(1) == 200
+    )
+    with cpu_render_target():
+        bound = cpu_bind(_bfloat16_range_extrema, args)
+        monkeypatch.setattr(bound.env, "device", torch.device("xpu"))
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    low, high = [line for line in source.splitlines() if " = tl.reduce(" in line]
+    # The chosen word has the actual register's width, including a wider
+    # physical fp32 slot. The positive subnormal keeps the normal bf16 path.
+    assert ".dtype.primitive_bitwidth" in low and "bitcast=True" in low
+    assert (
+        "tl.full([], 64, tl.uint16)" in high and ".dtype.primitive_bitwidth" not in high
+    )
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_kernel_named_hasattr_keeps_the_scan_and_extremum_handle_checks(
+    tmp_path, monkeypatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def hasattr(x, suffix, lowest, do_scan: hl.constexpr):  # noqa: A001 - exercise the generated host name
+        for tile in hl.tile(x.numel(), block_size=8):
+            value = x[tile]
+            value = hl.triton_kernel(
+                "def _helion_hasattr_(value):\n    return value",
+                args=(value,),
+                output_like=value,
+            )
+            if do_scan:
+                suffix[tile] = hl.associative_scan(torch.add, value, 0, reverse=True)
+            lowest[0] = hl.reduce(torch.minimum, value, dim=0, other=1.0)
+        return suffix, lowest
+
+    x = torch.full((7,), -1.5, dtype=torch.bfloat16)
+    for do_scan in (False, True):
+        args = (x, torch.full_like(x, -71.0), torch.empty(1, dtype=x.dtype), do_scan)
+        with cpu_render_target():
+            bound = cpu_bind(hasattr, args)
+            source = bound.to_code(
+                bound.config_spec.default_config(), output_origin_lines=False
+            )
+        result = interpret_triton_selection(
+            source, args, tmp_path / f"named_{do_scan}.py", monkeypatch
+        )
+        assert isinstance(result, tuple)
+        expected = [-10.5, -9, -7.5, -6, -4.5, -3, -1.5] if do_scan else [-71.0] * 7
+        assert result[0].tolist() == expected
+        assert result[1].tolist() == [-1.5]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("checks Intel Triton's physical padding word")
+@helion._testing.skipIfRefEager("inspects generated Triton code")
+def test_xpu_bfloat16_product_masks_each_padded_axis_once(monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def product(x, out):
+        for i in hl.grid(x.numel()):
+            v = x[i]
+            row = torch.stack((v, v, v))
+            plane = torch.stack((row, row, row))
+            cube = torch.stack((plane, plane, plane))
+            out[i] = hl.reduce(torch.mul, cube, dim=None, other=-0.0)
+
+    x = torch.ones(2, dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(product, (x, torch.empty_like(x)))
+        monkeypatch.setattr(bound.env, "device", torch.device("xpu"))
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    # Each three-element axis contributes its own guard, even though the
+    # integer transport also needs the input's physical dtype.
+    assert source.count("tl.arange(0, 4) < 3") == 3
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+def _bfloat16_padded_words(x, lo, hi, low_fill: hl.constexpr, high_fill: hl.constexpr):
+    for row in hl.grid(x.size(0)):
+        values = hl.load(x, [row, hl.arange(x.size(1))])
+        lo[row] = hl.reduce(_or_bf16_words, values, dim=0, other=low_fill).view(
+            torch.int16
+        )
+        hi[row] = hl.reduce(_or_bf16_words, values, dim=0, other=high_fill).view(
+            torch.int16
+        )
+    return lo, hi
+
+
+@pytest.mark.cuda
+@helion._testing.onlyOn(["cuda", "xpu"])
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises the Triton bf16 comparison helper")
+@helion._testing.skipIfRefEager("checks the compiled Triton reduction's selected words")
+def test_native_bfloat16_range_extrema_preserve_nan_payloads_and_zero_signs() -> None:
+    for args, low, high in _bfloat16_range_extrema_cases(helion._testing.DEVICE):
+        actual = _bfloat16_range_extrema(*args)
+        if args[0].size(1) == 2:
+            # Compare bitwise to native pointwise min/max on the same ordered
+            # inputs, including that backend's NaN canonicalization policy.
+            pair_lo, pair_hi = _pairwise_extrema_reference(
+                args[0], torch.empty_like(args[2]), torch.empty_like(args[3])
+            )
+            low = pair_lo.view(torch.uint16).tolist()
+            high = pair_hi.view(torch.uint16).tolist()
+        else:
+            x, y, lo, hi, low_fill, high_fill = args
+            # Observe the padding independently of floating min/max: every
+            # live word is zero, so OR can return only the actual fill word.
+            raw = torch.empty_like(lo, dtype=torch.int16)
+            words = _bfloat16_padded_words(
+                torch.zeros_like(x), raw, torch.empty_like(raw), low_fill, high_fill
+            )
+            assert words[0].view(torch.uint16).tolist() == [low[0]] * x.size(0)
+            assert words[1].view(torch.uint16).tolist() == [high[0]] * x.size(0)
+            # All live values in the first row are positive. The only
+            # zero the minimum can select is the negative padding word,
+            # regardless of the device's reduction order.
+            width = 1 << (x.size(1) - 1).bit_length()
+            tail = (x.size(0), width - x.size(1))
+            low_tail = words[0].view(x.dtype)[:, None].expand(tail)
+            high_tail = words[1].view(y.dtype)[:, None].expand(tail)
+            materialized_lo, materialized_hi = _bfloat16_range_extrema(
+                torch.cat((x, low_tail), dim=1),
+                torch.cat((y, high_tail), dim=1),
+                torch.empty_like(lo),
+                torch.empty_like(hi),
+                0.0,
+                0.0,
+            )
+            assert materialized_lo.view(torch.uint16).tolist() == low
+            assert materialized_hi.view(torch.uint16).tolist() == high
+        assert actual[0].view(torch.uint16).tolist() == low
+        assert actual[1].view(torch.uint16).tolist() == high
+
+
+def _primitive_minimum(left, right):
+    return torch.ops.prims.minimum.default(left, right)
+
+
+def _primitive_maximum(left, right):
+    return torch.ops.prims.maximum.default(left, right)
+
+
+@pytest.mark.cuda
+@helion._testing.onlyOn(["cuda", "xpu"])
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("checks the physical types of Triton combine slots")
+def test_bfloat16_primitive_extrema_preserve_the_reduction_slot() -> None:
+    @helion.kernel(autotune_effort="none", static_shapes=True, fast_math=False)
+    def extrema(x, low, high):
+        for row in hl.grid(x.size(0)):
+            values = hl.load(x, [row, hl.arange(x.size(1))])
+            low[row] = hl.reduce(_primitive_minimum, values, dim=0, other=0.0)
+            high[row] = hl.reduce(_primitive_maximum, values, dim=0, other=0.0)
+
+    x = torch.tensor(
+        [[-3, 7], [4, -5]], device=helion._testing.DEVICE, dtype=torch.bfloat16
+    )
+    low = torch.empty_like(x[:, 0])
+    high = torch.empty_like(low)
+    extrema(x, low, high)
+    torch.testing.assert_close(low, x.amin(1), atol=0, rtol=0)
+    torch.testing.assert_close(high, x.amax(1), atol=0, rtol=0)
+
+
+def _renarrowed_bfloat16_extrema(left, right):
+    low = torch.minimum(left[0].half().bfloat16(), right[0].half().bfloat16())
+    high = torch.maximum(left[1], right[1])
+    return low, high
+
+
+@pytest.mark.cuda
+@helion._testing.onlyOn(["cuda", "xpu"])
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("checks the physical types of Triton combine slots")
+def test_bfloat16_extremum_returns_the_type_of_each_reduction_slot() -> None:
+    @helion.kernel(autotune_effort="none", static_shapes=True, fast_math=False)
+    def extrema(x, y, cap, out, seen_cap):
+        for row in hl.grid(x.size(0)):
+            cols = hl.arange(2)
+            quotient = hl.load(x, [row, cols]) / hl.load(y, [row, cols])
+            bound = hl.load(cap, [row, cols])
+            low, high = hl.reduce(
+                _renarrowed_bfloat16_extrema, (quotient, bound), dim=0, other=(0.0, 0.0)
+            )
+            out[row] = low
+            seen_cap[row] = high
+        return out, seen_cap
+
+    device = helion._testing.DEVICE
+    x = torch.tensor([[2, 4], [-4, -2]], dtype=torch.bfloat16, device=device)
+    y = torch.ones_like(x)
+    cap = torch.tensor([[1, 3], [-1, -3]], dtype=x.dtype, device=device)
+    out = torch.empty(2, dtype=torch.float32, device=device)
+    seen_cap = torch.empty(2, dtype=x.dtype, device=device)
+    actual, actual_cap = extrema(x, y, cap, out, seen_cap)
+    torch.testing.assert_close(actual, x.amin(1).float(), atol=0, rtol=0)
+    torch.testing.assert_close(actual_cap, cap.amax(1), atol=0, rtol=0)
 
 
 @pytest.mark.cuda
@@ -567,7 +1451,8 @@ def test_hl_reduce_masks_the_range_on_the_physical_dims() -> None:
         bound = _bind(_tile_rows_reduced_by_hl_reduce, (4, 4, 8))
         code = bound.to_code(bound.config_spec.normalized_config(_FLATTENED))
     assert re.search(
-        r"tl\.reduce\(tl\.where\(\(tl\.arange\(0, 8\) < 5\)\[None, :\], \w+, 0\), 1,",
+        r"tl\.reduce\(tl\.where\(\(tl\.arange\(0, 8\) < 5\)\[None, :\], \w+, "
+        r"tl\.full\(\[\], 0, tl\.float32\)\), 1,",
         code,
     ), code
 
@@ -824,3 +1709,51 @@ def test_hl_reduce_of_a_range_beside_a_full_row_matches_eager() -> None:
     # The 3 lanes past the range count ``other``; the row has no padding.
     torch.testing.assert_close(ranged, x[:, :5].sum(-1) + 3.0, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(full, x.sum(-1), rtol=1e-4, atol=1e-4)
+
+
+@onlyBackends(["triton"])
+def test_negative_zero_mask_literal_uses_the_signed_word() -> None:
+    for dtype in (
+        torch.float16,
+        torch.float32,
+        torch.float64,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ):
+        bits = dtype.itemsize * 8
+        expression = _typed_mask_literal(-0.0, dtype)
+        assert f"{1 << (bits - 1)}, tl.uint{bits}" in expression
+        assert "bitcast=True" in expression
+        assert "bitcast=True" not in _typed_mask_literal(0.0, dtype)
+
+
+@pytest.mark.cuda
+@helion._testing.onlyOn(["cuda", "xpu"])
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("ref mode has no padding lanes to multiply")
+def test_negative_zero_padding_survives_custom_product() -> None:
+    @helion.kernel(autotune_effort="none", static_shapes=True, fast_math=False)
+    def product(x, out, negative_first: hl.constexpr):
+        for tile in hl.tile(x.numel(), block_size=32):
+            values = x[tile]
+            # A plain load's default fill is +0. A mask requesting -0 stays.
+            out[0] = hl.reduce(torch.mul, values, dim=0, other=-0.0)
+            changed = values + 1.0
+            # Neither fill equals the computed fill of one. The two masks
+            # cannot be shared, whichever reduction was encountered first.
+            if negative_first:
+                negative = hl.reduce(torch.mul, changed, dim=0, other=-0.0)
+                positive = hl.reduce(torch.mul, changed, dim=0, other=0.0)
+            else:
+                positive = hl.reduce(torch.mul, changed, dim=0, other=0.0)
+                negative = hl.reduce(torch.mul, changed, dim=0, other=-0.0)
+            out[1] = negative
+            out[2] = positive
+
+    device = helion._testing.DEVICE
+    x = torch.ones(31, device=device, dtype=torch.float32)
+    for negative_first in (False, True):
+        backing = torch.full((5,), -377.0, device=device)
+        product(x, backing[1:4], negative_first)
+        assert backing[1:4].view(torch.uint32).tolist() == [0x80000000, 0x80000000, 0]
+        assert backing[0].item() == backing[-1].item() == -377.0

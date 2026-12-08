@@ -27,6 +27,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@skipUnlessBackends(["triton"])
+def test_topk_uses_the_physical_stack_width_at_a_partial_tile() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def first(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.numel(), block_size=8):
+            value = x[tile]
+            stacked = torch.stack((value, value, value), dim=-1)
+            values, indices = torch.topk(stacked, 1)
+            out[tile] = values.squeeze(-1)
+        return out
+
+    x = torch.arange(13, device=DEVICE, dtype=torch.int64) + 1
+    torch.testing.assert_close(first(x), x, rtol=0, atol=0)
+
+
 @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
 def _row_topk(x: torch.Tensor, k: int, largest: hl.constexpr):
     k = hl.specialize(k)

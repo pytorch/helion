@@ -34,6 +34,255 @@ these labelled lines.
 - Why deferred: what a fix would take.
 - Pinned by: the tests that hold the current behavior, or none.
 
+## triton-explicit-range-scans-lose-the-logical-lane-domain
+
+- Area: Triton scans over a load indexed by a non-power-of-two
+  `hl.arange`, their reductions and indexed memory operations.
+- What is wrong: in `for row in hl.grid(x.size(0))`, let
+  `cols = hl.arange(5)` and `v = hl.load(x, [row, cols])`. For negative
+  inputs, `hl.associative_scan(torch.maximum, v, 0, reverse=True)` folds
+  trailing zero lanes into the live suffix. A GB300 comparison with an
+  eager suffix maximum found 20 incorrect elements at 4 by 5 and 800 at
+  4 by 200. All 1,024 elements at 4 by 256 and all output guards matched.
+  For an indexed effect, take one row of zeros and one row of ones, let
+  `p = hl.cumprod(v, 0, reverse=True, dtype=torch.int32)`, optionally
+  replace `p` with `hl.full([5], 1, torch.int32)` under a runtime flag,
+  and call `hl.atomic_add(counts, [row, p], p)` on zeroed two-bin rows.
+  The one row performs zero updates on the scan branch and eight on the
+  factory branch. Five are due on each. A factory deliberately declared
+  with eight lanes does owe eight updates. Replacing its size with
+  `v.size(0)` currently produces the same physical eight in the factory's
+  graph, even though the eager size of the loaded row is five.
+  A reverse BF16 sum over five negative zeros from the same range folds
+  positive-zero padding into every live result. The GB300 returned five
+  positive zeros per row on main and with correct BF16 word arithmetic.
+  The Triton interpreter now agrees with that compiled outcome. Its
+  earlier arithmetic on encoded integers happened to leave three of
+  the five negative signs intact.
+- Since: reproduced on main at `3bf38e354`, and on the same GB300 with
+  the BF16 and stack-padding corrections present.
+- Why deferred: the scan, its consumers and indexed effects need to share
+  a logical lane domain through value and control-flow merges. A single
+  fixed mask cannot cover both sides when a runtime branch chooses a
+  five-lane scan or an eight-lane factory. The compiler must preserve
+  legitimate eight-lane effects, five-lane shape-derived factories, and
+  existing correct conditional gathers while distinguishing source-level
+  logical sizes from their padded representation. A scan-input identity
+  alone can introduce three new updates to the formerly correct zero row.
+  The separate factory and atomic-result shape case is described in
+  `triton-padded-factory-shapes-reach-indexed-effects`.
+- Pinned by: the strict expected failure
+  `test/test_padded_range_reduction.py::test_reverse_scans_of_the_range_match_eager`
+  covers reverse products feeding reductions.
+
+## triton-padded-factory-shapes-reach-indexed-effects
+
+- Area: logical tensor shapes for Triton indexing, atomics and their consumers.
+- What is wrong: inside `for row in hl.grid(counts.size(0))`, create
+  `idx = hl.full([3], 0, torch.int32)` and add 1 with
+  `old = hl.atomic_add(counts, [row, idx], 1)`. Reference mode performs
+  three additions and `old.numel()` is three. Compiled Triton uses four for
+  both. With a loaded zero scalar `delta`, `idx + delta` also gives four
+  destinations. A subtraction can therefore hide two wrong fours on main.
+  With a zero scalar `v = x[row]`, a bare
+  `hl.atomic_add(hits, [row, torch.stack((v, v, v)) + 1], 1)` likewise
+  performs four additions at column one. An unused assignment has the
+  same live effect. On a seven-initialized target the compiled result
+  is eleven and the reference result is ten.
+  With a one-column table and `i = torch.stack((v, v, v))`, a raw
+  `hl.load(table, [row, i])` or `hl.store(table, [row, i], 7)` can
+  instead fail compilation. The singleton pointer's broadcast still
+  requests a non-power-of-two width of three. A zero-valued input
+  `v` has three valid copies of the one column in the reference.
+  Returning a row minimum from a zero-add atomic on a row initialized at
+  seven gives seven. Masking only the fourth write would leave its returned
+  word undefined. The caller's bare or unused assignment must retain the
+  same live effect.
+  The physical suffix of a five-value literal reverse product whose three
+  padded inputs are twos is `[8, 4, 2]`. A separate physically padded
+  factory address can add all three and contribute 14 beyond the live
+  eager sum. The literal scan returns the correct five live products and
+  retains those original physical words.
+- Since: the four additions, four-element reported result and derived
+  factory shapes reproduce at `cf3ff1757` and on GB300. The direct versus
+  derived and direct versus result-size differences remain zero on this
+  revision; an isolated write-only mask changed them to minus one.
+- Why deferred: the indexing and value paths must agree on the original
+  logical geometry through PyTorch factory padding, elementwise address
+  arithmetic, captures and shape consumers. A local write mask changed
+  a correct row minimum from seven to zero and changed a previously
+  correct subtraction, even for a true three-element stack used as the
+  index or addend. Resolving it requires carrying the logical result
+  through ordinary reductions and folded shape queries as well as writes.
+  An arbitrary literal-stack CAS on an unproved padded coordinate stays
+  on its existing path. Its physical width and inactive address must
+  be proved together before exposing another lane to Triton's maskless
+  CAS. The independent safety correction covers singleton pointers
+  and CAS operands with a proven padded iota, empty allocations, and
+  negative inactive offsets. Raw stack load and store admission still
+  needs the missing value-domain proof.
+- Pinned by: none. Direct effect counts, returned values, physical suffixes
+  and their separate eager references were measured on GB300.
+
+## triton-tuple-scan-can-lose-a-later-tile-extent
+
+- Area: reverse Triton tuple scans whose later operand has a tile extent
+  but whose first operand exposes only its padded physical width.
+- What is wrong: in `hl.tile(5, block_size=8)`, scan
+  `(hl.full([5], 2, torch.int32), x[tile] + 2)` in reverse, multiplying
+  the first slot and summing the second. With five input ones, the last
+  live pair can be `(16, 9)` rather than `(2, 3)`. Two distinct tiles
+  over five values likewise produce `(16, 9, 9)` when the two later
+  slots are summed. In contrast, scanning factories declared as `[8]`
+  and `[tile.block_size]` really has eight values. Its position four must
+  give `(16, 12)` for fills two and three and must not be truncated to
+  `(2, 3)`.
+- Since: the known missing bound and the correct full-width control
+  reproduce on GB300 at `cf3ff1757` and with the literal scan
+  correction. The 4,096-row two-tile control has identical results on
+  those revisions.
+- Why deferred: a tile's live extent and its full block size can share
+  the same fake symbol. A valid repair must carry the source distinction
+  through tuple operands and recognize equivalent bounds from separately
+  generated tiles, including their origins and offsets. Borrowing a
+  predicate from a later symbol alone changed the previously correct
+  eight-value program on GB300.
+- Pinned by: `test/test_associative_scan.py::TestAssociativeScan::test_declared_block_size_in_tuple_scan_keeps_its_full_width`
+  protects the previously correct eight-lane case.
+
+## triton-separate-inline-sources-can-share-globals
+
+- Area: multiple independent inline Triton source strings in one generated
+  module.
+- What is wrong: first copy a fragment with `SCALE = tl.constexpr(3)`,
+  an `operation(x, SCALE)` that adds its arguments, and an entry that
+  returns `operation(x, SCALE)`. Then copy a second fragment with
+  `SCALE = tl.constexpr(5)`, a different `operation(x, SCALE)` that
+  multiplies, and an entry returning `operation(x, 2) + SCALE`. Running
+  the second entry on the first entry's result should give `(x + 3)*2 + 5`.
+  Both functions can instead see the second fragment's global bindings.
+  For integer inputs 0 through 65,535 the 65,536 results differ on GB300.
+- Since: reproducible on main at `cf3ff1757` and with the literal-scan
+  correction. Reserving generated scan helper names leaves the source
+  fragments' own globals in their original module namespace.
+- Why deferred: correctly isolating these fragments must preserve
+  definition-time globals and builtins in decorators and defaults, copied
+  dependencies, local/closure bindings and assignments that introduce
+  names. A global rename that fixes the two fragments changed a working
+  builtin default and a Triton decorator in other sources. Isolation of
+  independently supplied modules belongs to the inline emitter.
+- Pinned by: none. The two 65,536-element programs were compared with the
+  independent eager expression and guarded outputs.
+
+## triton-inline-dependencies-can-lose-imports-and-definition-order
+
+- Area: `hl.triton_kernel` source copied into the Triton module.
+- What is wrong: a copied `import triton.language as lang` is dropped, so
+  `return lang.where(v >= 0, v + 2, v - 3)` cannot resolve `lang`. When
+  a fragment defines a helper, assigns `alias = helper`, and uses
+  `n=len(alias.arg_names)` in a second helper's default, the assignment
+  can run before the first helper is defined.
+- Since: both failures reproduce on main at `3bf38e354`, with or without
+  a scan. Retaining all assignments after all definitions still evaluates
+  the second function's default too early.
+- Why deferred: the transitive exporter can put the entry before its
+  dependencies and flatten distinct functions under one name. Simply
+  copying the imports and rebinding aliases after all functions changes
+  `inc(x) - double(x)` into zero when two modules both export a function
+  named `transform`. That experiment gave seven wrong results for inputs
+  -4 through 3. Restoring dependency identities and definition-time
+  evaluation without sharing globals between separate inline calls is
+  an independent change to the source emitter. The same boundary applies
+  to the documented plain Python function object (FX refuses it on main)
+  and a raw source that JIT-wraps an existing constexpr helper. Recovering
+  either one in isolation admitted a neighboring same-named inline helper:
+  for inputs -32,768 through 32,767 it changed a compile error into 65,535
+  or 65,536 wrong integer results, respectively.
+- Pinned by: none. The copied module import, late default and same-named
+  dependency examples were run against the parent and a separate
+  source-emission prototype.
+
+## triton-scalar-view-rank-in-scan-combines
+
+- Area: Triton lowering and debugging of rank-changing temporaries inside
+  a custom scan callback.
+- What is wrong: use `return (a.unsqueeze(0) * b).squeeze(0)` as the
+  reverse-scan combine over three bf16 values. The PyTorch 2.17/Triton
+  3.9 CPU debugger sees a scalar, but the emitted operand indexes it
+  with `param_0[None, :]` and raises “too many indices for tensor of rank
+  0.” Native Triton 3.8 on GB300 can instead reject a `tensor<1xbf16>`
+  combine result where `tt.scan` requires a scalar `bf16`.
+- Since: the debugger failure and native rejection reproduce on main
+  `cf3ff1757` and with the numerical bf16 word operators. The direct
+  `hl.join`/ `hl.split` variant also reaches the existing
+  `NotAllowedInHelperFunction` check before bf16 arithmetic.
+- Why deferred: callback tracing represents slots with a one-element
+  fake shape, whereas the native and interpreter scan regions receive
+  scalars. Correcting shape-changing operators requires preserving
+  true scalar rank through the callback graph and restoring the declared
+  rank at its outputs across both code generators. A numeric helper
+  cannot repair an invalid index emitted before it runs.
+- Pinned by: none. The one-element view rejection was reproduced in the
+  Triton 3.9 CPU interpreter and the Triton 3.8 native verifier.
+
+## triton-interpreter-bfloat16-custom-comparison-and-constant
+
+- Area: CPU `TRITON_INTERPRET=1` execution of user-defined scan combines
+  with bfloat16 comparisons or ordinary mixed scalar constants.
+- What is wrong: scan the bf16 row `[-1, -2, -3]` in reverse with
+  `return torch.where(a > b, a, b)`. The interpreter compares the
+  unsigned storage words and produces `[-3, -3, -3]` instead of
+  `[-1, -2, -3]`. A different callback, `return a + b + 1.0`, on
+  three zeros fails at the generated `tl.full([], 1.0, tl.bfloat16)`
+  because the Triton 3.8 interpreter builder has no `get_bf16`.
+- Since: both forms reproduce with PyTorch 2.14/Triton 3.8 on main
+  `cf3ff1757` and with the scalar and array word-arithmetic fixes.
+- Why deferred: fixing these throughout custom graphs requires interpreting
+  bf16 comparisons with the backend's unordered NaN and signed-zero
+  rules, and the separate typed-constant construction and promotion of
+  mixed operands on supported interpreter versions. The numerical word
+  path for operations receiving two physical bf16 operands handles
+  addition and multiplication. The native Triton programs use their
+  original comparison and constant handling.
+- Pinned by: none. The three-word results and builder exception were
+  reproduced in the real CPU interpreter.
+
+## triton-singleton-tail-value-is-not-broadcast-to-every-write
+
+- Area: Triton indexed writes from a partially occupied tile to a
+  factory with a larger declared width.
+- What is wrong: for `x = [0, 0, 0, 0, 7]`, iterate
+  `for tile in hl.tile(5, block_size=4)` and run
+  `hl.atomic_add(counts, [hl.full([4], 0, torch.int32)], x[tile] + 1)`.
+  The first four lanes contribute four ones. On the second iteration the
+  reference broadcasts 8 to four valid positions and the total is 36.
+  Compiled Triton instead contributes `[8, 1, 1, 1]`, for 15 total.
+  Keeping all four destination lanes preserves the number of writes.
+- Since: reproducible on main at `cf3ff1757` and on the same GB300 with the
+  literal scan producer correction.
+- Why deferred: the source's logical shape can become a singleton on
+  one runtime iteration while the address still has its full physical
+  width. The write lowering must distinguish that broadcast from an
+  ordinary partial tile and distribute the live value, including already
+  computed expressions. Truncating the destination would remove updates.
+- Pinned by: none. The nonzero five-element example was reproduced on
+  GB300 and compared with reference execution.
+
+## triton-saved-reduction-chunk-does-not-slice-a-stack-selector
+
+- Area: Triton reduction rolling over a materialized `torch.stack`.
+- What is wrong: in an eight-element tile of fp32 ones, set
+  `v = x[tile]+1` and store `torch.stack((v,v,v)).prod(0)`. With
+  `reduction_loops=[2]`, SM103a reports ShapeMismatch for the two-row
+  rolled operand and full four-row selector.
+- Since: main as of `1c9e9cbc7`.
+- Why deferred: correcting the dimensions of that saved setting requires
+  coordinated slicing or root-local persistence in the reduction roller,
+  factories and index expressions. Pinning a whole shared slot can make
+  an independent 32768-by-64 row sum exceed Triton's maximum tensor size.
+  Changing an operand's dtype or its initial padding cannot slice it.
+- Pinned by: none for this saved chunk on this revision.
+
 ## generated-kernel-name-can-shadow-a-backend-helper
 
 - Area: generated module names in CuTe, Triton and Gluon.
