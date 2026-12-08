@@ -107,6 +107,9 @@ KERNEL_DEF_PASS_NAMES = [
     "stage_cta_loads",
     "stage_cta_stores",
     "guard_lanes",
+    # After ``guard_lanes`` and ahead of the element-load policy passes: hoist
+    # straddling broadcast scalar loads out of flattened vector loops.
+    "hoist_vector_broadcast_loads",
     # Ahead of the hints: the masked element loads of
     # ``cute_predicated_element_loads``.
     "predicate_element_loads",
