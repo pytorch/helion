@@ -84,8 +84,7 @@ def glmf_mtp_eh(
     input_norm,  # [4096] bf16: the decoder's input_layernorm
     e_in,  # [T, chunks, 4096 / chunks] bf16 scratch: enorm(e) (eh_proj's first K half)
     h_in,  # [T, chunks, 4096 / chunks] bf16 scratch: hnorm(h)
-    e_parts,  # [chunks, T, 4096 / W] fp32 scratch
-    h_parts,  # [chunks, T, 4096 / W] fp32 scratch
+    eh_parts,  # [2 * chunks, T, 4096 / W] fp32 scratch: the e half's K-chunk partials, then the h half's
     symmetric_eh,  # [T, 4096 / W] bf16 symmetric: this rank's eh columns
     residual_out,  # [T, 4096] bf16 out: the eh output (the decoder's residual)
     output,  # [T, 4096] bf16 out: input_layernorm(residual)
@@ -105,10 +104,8 @@ def glmf_mtp_eh(
     hl.specialize(e_in.stride())
     hl.specialize(h_in.size())
     hl.specialize(h_in.stride())
-    hl.specialize(e_parts.size())
-    hl.specialize(e_parts.stride())
-    hl.specialize(h_parts.size())
-    hl.specialize(h_parts.stride())
+    hl.specialize(eh_parts.size())
+    hl.specialize(eh_parts.stride())
     hl.specialize(symmetric_eh.size())
     hl.specialize(symmetric_eh.stride())
     hl.specialize(residual_out.size())
@@ -131,6 +128,10 @@ def glmf_mtp_eh(
     nb = 512 * min(8, 1 + 7 * ((rows - 1) // 8))
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
+    # One workspace for both halves' partials: the publish root reads both
+    # behind one wait.
+    e_parts = eh_parts[:chunks]
+    h_parts = eh_parts[chunks:]
     e_flat = e_in.view(rows, hidden)
     h_flat = h_in.view(rows, hidden)
     remote_eh = torch.ops.symm_mem.get_remote_tensors(symmetric_eh, group_name)
@@ -258,8 +259,7 @@ def scratch(device: torch.device, tokens: int, n_local: int) -> dict[str, torch.
     return {
         "e_in": torch.zeros(tokens, CHUNKS, k, device=device, dtype=bf16),
         "h_in": torch.zeros(tokens, CHUNKS, k, device=device, dtype=bf16),
-        "e_parts": torch.zeros(CHUNKS, tokens, n_local, device=device, dtype=f32),
-        "h_parts": torch.zeros(CHUNKS, tokens, n_local, device=device, dtype=f32),
+        "eh_parts": torch.zeros(2 * CHUNKS, tokens, n_local, device=device, dtype=f32),
     }
 
 
@@ -293,8 +293,7 @@ def kernel_args(
         input_norm,
         sc["e_in"],
         sc["h_in"],
-        sc["e_parts"],
-        sc["h_parts"],
+        sc["eh_parts"],
         sym,
         out[0],
         out[1],
