@@ -7266,9 +7266,10 @@ class TestSmallMReductionGrid(TestCase):
             with self.subTest(case=name):
                 self.assertUnchanged(bound)
 
-    def test_rows_within_one_warp_keep_their_tile(self) -> None:
+    def test_rows_pack_only_past_one_element_a_lane(self) -> None:
         # 32 columns already fit one warp's lanes: no cross-warp reduction to
-        # remove, so the grid keeps its programs.
+        # remove, so the grid keeps its programs. 64 columns, past one element
+        # a lane, pack: the rule's lower edge from both sides.
         def row_sum(x: torch.Tensor) -> torch.Tensor:
             m, _ = x.shape
             out = torch.empty([m], device=x.device, dtype=x.dtype)
@@ -7278,6 +7279,10 @@ class TestSmallMReductionGrid(TestCase):
 
         self.assertUnchanged(
             self._bind(row_sum, torch.randn(1024, 32, device=DEVICE, dtype=HALF_DTYPE))
+        )
+        self.assertPacks(
+            self._bind(row_sum, torch.randn(1024, 64, device=DEVICE, dtype=HALF_DTYPE)),
+            [4],
         )
 
     @staticmethod
@@ -7884,8 +7889,10 @@ class TestSmallMReductionGrid(TestCase):
         # With dynamic shapes a wrapper view of an input can have no owning
         # input; its traced storage offset says nothing of the input's own
         # storage, so it counts as unaligned (a fresh allocation would count).
+        # A row view keeps a plain last extent, so only this rule decides: its
+        # 8-row offset is 16-byte aligned and reads 8 without the rule.
         def head_sum(x: torch.Tensor) -> torch.Tensor:
-            head = x[:, :128]
+            head = x[8:]
             m = head.size(0)
             out = torch.empty([m], device=x.device, dtype=x.dtype)
             for tile_m in hl.tile(m):
