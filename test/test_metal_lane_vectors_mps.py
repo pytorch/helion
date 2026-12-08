@@ -2,19 +2,24 @@
 access (``metal/lane_vectors.py``), on the GPU: rows of whole runs and a
 ragged last run, rows one element off a vector (each such run falling back
 to its lanes), halves, floats and integer outputs, and an RMSNorm's lane
-stash.  Each is bitwise equal to torch where the math is exact."""
+stash; and a thread's straight-line runs of ``hl.static_range`` steps, in
+the vector version and, one element off a vector, the step-by-step one.
+Each is bitwise equal to torch where the math is exact."""
 
 from __future__ import annotations
 
+import math
 import sys
 import unittest
 
 import pytest
 import torch
+from torch._inductor.codecache import PyCodeCache
 
 import helion
 from helion._compiler.metal.mpp_support import mpp_available
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import RUN_QUANT_CONFIG
 from helion._testing.metal import lane_add_int_rows
 from helion._testing.metal import lane_copy
 from helion._testing.metal import lane_copy_of_a_helper_name
@@ -22,6 +27,9 @@ from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
 from helion._testing.metal import lane_scale_rows_into
 from helion._testing.metal import mpp_only
+from helion._testing.metal import run_kept_quads
+from helion._testing.metal import run_quant_groups
+from helion._testing.metal import run_triple_groups
 from helion._testing.metal import run_with_msl
 import helion.language as hl
 from helion.runtime import capture_metal_launches
@@ -52,6 +60,15 @@ def _view(rows: int, cols: int, offset: int, dtype: torch.dtype) -> torch.Tensor
     else:
         base = torch.zeros(rows, stride, device=DEVICE, dtype=dtype)
     return base[:, offset : offset + cols]
+
+
+def _offset_view(
+    shape: tuple[int, ...], offset: int, dtype: torch.dtype
+) -> torch.Tensor:
+    """A contiguous tensor of ``shape`` starting ``offset`` elements into its
+    storage: one element in, none of its vectors is aligned."""
+    base = torch.randn(math.prod(shape) + offset, device=DEVICE).to(dtype)
+    return base[offset:].view(shape)
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -203,6 +220,87 @@ class TestLaneVectorsMPS(unittest.TestCase):
             * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-5)).half()
         ).half()
         torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
+
+    def test_straight_runs(self) -> None:
+        """run_triple_groups with its buffers aligned to a vector (each run
+        one vector access) and x4 one element off (each step its own
+        access), in bfloat16 and float32."""
+        config = helion.Config(block_sizes=[8], num_warps=8)
+        for dtype in (torch.bfloat16, torch.float32):
+            for offset in (0, 1):
+                with self.subTest(dtype=dtype, offset=offset):
+                    x4 = _offset_view((8, 26, 32, 8), offset, dtype)
+                    out, _, msl = run_with_msl(run_triple_groups, (x4,), config)
+                    self.assertIn("_helion_vrun4_at(", msl)
+                    torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
+
+    def test_quant_runs(self) -> None:
+        """run_quant_groups on rows aligned to a vector and on rows one
+        element off: both versions give the same codes, group sums and
+        scales, which match torch's per-row quantization."""
+        g = torch.Generator().manual_seed(0)
+        x = (torch.randn(9, 6656, generator=g) * 3).bfloat16()
+        x[3] = 0  # a zero row takes the smallest scale
+        outs = []
+        for offset in (0, 1):
+            x4 = _offset_view((9, 26, 32, 8), offset, torch.bfloat16)
+            x4.copy_(x.view(9, 26, 32, 8))
+            (xq, sx, xs), _, msl = run_with_msl(
+                run_quant_groups, (x4,), RUN_QUANT_CONFIG
+            )
+            self.assertIn("_helion_vstore_run4(xq", msl)
+            outs.append((xq.cpu(), sx.cpu(), xs.cpu()))
+        for vector, step in zip(*outs, strict=True):
+            torch.testing.assert_close(vector, step, rtol=0, atol=0)
+        xq, sx, xs = outs[0]
+        xf = x.float()
+        sc = torch.clamp(xf.abs().amax(-1) / 127.0, min=2.0**-24).half()
+        torch.testing.assert_close(sx, sc, rtol=1e-3, atol=0)
+        codes = torch.clamp(torch.round(xf / sx.float()[:, None]), -127.0, 127.0)
+        torch.testing.assert_close(xq.view(9, 6656).float(), codes, rtol=0, atol=0)
+        torch.testing.assert_close(
+            xs, xq.view(9, 26, 256).float().sum(-1), rtol=0, atol=0
+        )
+
+    def test_runs_under_their_own_masks(self) -> None:
+        """run_kept_quads with a third of its elements masked off, so most
+        runs mix held and failed masks, aligned to a vector and one element
+        off."""
+        config = helion.Config(block_sizes=[8], num_warps=8)
+        g = torch.Generator().manual_seed(0)
+        keep = (torch.rand(8, 26, 32, 4, generator=g) > 0.3).to(torch.uint8)
+        keep = keep.to(DEVICE)
+        for offset in (0, 1):
+            with self.subTest(offset=offset):
+                x4 = _offset_view((8, 26, 32, 4), offset, torch.bfloat16)
+                out, _, msl = run_with_msl(run_kept_quads, (x4, keep), config)
+                self.assertIn("_helion_vstore_run4(", msl)
+                expected = torch.where(keep != 0, x4 * 3, torch.zeros_like(x4))
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_runs_key_their_plans(self) -> None:
+        """A shader that moves straight-line runs is planned under the
+        arguments' overlaps and sizes, its first call's too: the calls after
+        it find that one plan."""
+        # Imported here, as helion._testing.metal does: Linux imports the
+        # module only to skip it.
+        from helion._compiler.metal.metal_jit import _MetalKernel
+
+        x4 = torch.randn(8, 26, 32, 8, device=DEVICE).bfloat16()
+        args = run_triple_groups.normalize_args(x4)
+        code = run_triple_groups.bind(args).to_code(
+            helion.Config(block_sizes=[8], num_warps=8)
+        )
+        module = PyCodeCache.load(code, "runs_key_their_plans")
+        (kernel,) = [o for o in vars(module).values() if isinstance(o, _MetalKernel)]
+        for _ in range(3):
+            out = module.run_triple_groups(*args)
+            torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
+        self.assertTrue(kernel._keys_runs)
+        (key,) = kernel._plans
+        overlaps, wide = key[-2:]
+        self.assertEqual(overlaps, frozenset())
+        self.assertLessEqual({"x4", "out"}, wide)
 
 
 if __name__ == "__main__":

@@ -87,11 +87,17 @@ from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
 from .lane_reduction import ALIAS_CHECKS_PREFIX
+from .lane_vectors import RUN_LOAD_AT
+from .lane_vectors import RUN_LOADS
+from .lane_vectors import RUN_PREAMBLE
+from .lane_vectors import RUN_STORE
 from .lane_vectors import VECTOR_ALIGNED
+from .lane_vectors import VECTOR_LANES
 from .lane_vectors import VECTOR_LOADS
 from .lane_vectors import VECTOR_PREAMBLE
 from .lane_vectors import VECTOR_STORE
 from .lane_vectors import vector_lane_accesses
+from .lane_vectors import vector_straight_runs
 from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
 from .mpp_lines import EXCHANGE_BYTES_GLOBAL
@@ -173,6 +179,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
 #: The MSL type each runtime scalar's Python type binds as.  torch binds a
 #: Python int as 8 bytes and a float as 4.
@@ -197,6 +204,10 @@ class _MetalKernel:
             tuple[object, ...], tuple[Callable[..., object], tuple[int, ...]]
         ] = {}
         self._keys_overlaps: bool | None = None
+        #: Whether a shader of the kernel has moved straight-line runs
+        #: (``MSLKernel.straight_runs``): its plans key on the facts the runs
+        #: rest on from then on (:meth:`_run_facts`), the first one too.
+        self._keys_runs = False
         self._keys_tiles: bool | None = None
         #: The threadgroup's ``(x, y, z)`` layout where the launch dispatches
         #: its threads as one row (:meth:`lay_out`), else None.
@@ -302,9 +313,19 @@ class _MetalKernel:
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         if self._keys_spans:
             key = (*key, _spans_fit(args))
+        # Straight-line runs move accesses only between buffers apart and read
+        # vectors only of buffers wide enough (``_generate_msl_kernel``).
+        keys_runs = self._keys_runs
+        if keys_runs:
+            key = (*key, *self._run_facts(args))
         plan = self._plans.get(key)
         if plan is None:
-            plan = self._plans[key] = self._plan(block_dims, args, by_value)
+            plan = self._plan(block_dims, args, by_value)
+            if self._keys_runs and not keys_runs:
+                # The first shader with runs: stored under the facts it rests
+                # on, never under the key that lacks them.
+                key = (*key, *self._run_facts(args))
+            self._plans[key] = plan
         fn, dispatched = plan
         bx, by, bz = block_dims
         fn(
@@ -320,6 +341,13 @@ class _MetalKernel:
             "tuple[tuple[str, str, bool], ...]",
             self._fn.__globals__.get(f"{ALIAS_CHECKS_PREFIX}{self._name}", ()),
         )
+
+    def _run_facts(self, args: tuple[object, ...]) -> tuple[object, ...]:
+        """The plan key's entries for a kernel whose shaders move straight-line
+        runs (``_keys_runs``): which arguments may overlap and which hold a
+        vector."""
+        names = self._param_names
+        return _possible_overlaps(names, args), _wide(names, args)
 
     @functools.cached_property
     def _has_atomic_add(self) -> bool:
@@ -475,6 +503,9 @@ class _MetalKernel:
                 f"(indices 0-{MAX_DIRECT_BUFFER_SLOTS - 1}); "
                 "split this kernel into smaller launches",
             )
+        if msl.straight_runs:
+            # Only ever set: a concurrent compile without runs can't clear it.
+            self._keys_runs = True
         source = msl.render()
         self.msl_source = source
         return torch.mps.compile_shader(source), source  # type: ignore[attr-defined]
@@ -625,11 +656,11 @@ def _buffer_access(
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id in (VECTOR_STORE, VECTOR_ALIGNED)
+            and node.func.id in (VECTOR_STORE, RUN_STORE, VECTOR_ALIGNED)
             and isinstance(base := node.args[0], ast.Name)
             and base.id in params
         ):
-            (stores if node.func.id == VECTOR_STORE else unread)[base.id] += 1
+            (unread if node.func.id == VECTOR_ALIGNED else stores)[base.id] += 1
         elif is_atomic_add(node):
             if (base := pointer_base(node.args[0])) in params:
                 assert base is not None
@@ -696,6 +727,13 @@ class MSLKernel:
     #: The threadgroup arrays the body stores four elements at a time
     #: (``EmitState.vector_tiles``), declared aligned to 16 bytes.
     aligned: frozenset[str] = frozenset()
+    #: The buffers a straight-line run reads a vector of at element 0 where
+    #: its mask doesn't hold (``lane_vectors.RUN_LOAD_AT``): each holds that
+    #: many elements at every size the kernel runs at.
+    vector_reads: frozenset[str] = frozenset()
+    #: Whether the body moves straight-line runs, which rest on the
+    #: arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
+    straight_runs: bool = False
 
     def scratch_decl(self, t: str, n: str, slots: int) -> str:
         """The declaration of the threadgroup array ``n``."""
@@ -764,6 +802,35 @@ def _overlapping(
 
 def _overlap(a: tuple[int, int, int], b: tuple[int, int, int]) -> bool:
     return a[0] == b[0] and a[1] < b[2] and b[1] < a[2]
+
+
+def _possible_overlaps(
+    param_names: Sequence[str], args: tuple[object, ...]
+) -> frozenset[str]:
+    """The tensor parameters that may share memory with another argument
+    without sharing its storage, as :func:`_atomic_overlaps` tells them: a
+    straight-line run moves no access across theirs
+    (``lane_vectors.vector_straight_runs``)."""
+    return frozenset(param_names[i] for pair in _atomic_overlaps(args) for i in pair)
+
+
+def _wide(param_names: Sequence[str], args: tuple[object, ...]) -> frozenset[str]:
+    """The tensor parameters with a vector's elements, which their storage
+    holds from their first: a straight-line run reads a vector of one at
+    element 0 where its mask doesn't hold (``lane_vectors.RUN_LOAD_AT``),
+    and an export's runtime keeps it that size (``MSLKernel.vector_reads``)."""
+    return frozenset(
+        name
+        for name, arg in zip(param_names, args, strict=True)
+        if isinstance(arg, torch.Tensor)
+        and min(arg.numel(), _extent(arg)) >= VECTOR_LANES
+    )
+
+
+def _extent(arg: torch.Tensor) -> int:
+    """The elements of *arg*'s storage from its first on."""
+    nbytes = arg.untyped_storage().nbytes()
+    return int(nbytes) // arg.element_size() - int(arg.storage_offset())
 
 
 def _atomic_overlaps(args: tuple[object, ...]) -> tuple[tuple[int, int], ...]:
@@ -1167,18 +1234,32 @@ def _generate_msl_kernel(
         for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
         if isinstance(arg, torch.Tensor) and arg.numel() > 0 and i not in shared
     )
-    if simdgroups == 1 and not uses_phases(body_stmts):
-        # The other SIMD groups of a split kernel don't store, and a phase's
-        # coherent buffers take their own loads and stores
-        # (``msl_phases.vector_coherent_loads``).
+    # The other SIMD groups of a split kernel don't store, and a phase's
+    # coherent buffers take their own loads and stores
+    # (``msl_phases.vector_coherent_loads``).
+    vectors = simdgroups == 1 and not uses_phases(body_stmts)
+    read_only = read_only_buffers(body_stmts, loadable)
+    reserved = {*param_names, *fn_globals, *LAUNCH_DIM_VARS}
+    if vectors:
         body_stmts = vector_lane_accesses(
-            body_stmts,
-            tensor_types,
-            unshared,
-            read_only_buffers(body_stmts, loadable),
-            reserved={*param_names, *fn_globals, *LAUNCH_DIM_VARS},
+            body_stmts, tensor_types, unshared, read_only, reserved=reserved
         )
     body_stmts = branch_masked_steps(body_stmts)
+    if vectors:
+        # After the masked steps' branches, which a version would hide from
+        # each other (``vector_straight_runs``), and before the masked loads'
+        # selects, which take the runs' loads apart.
+        overlaps = _possible_overlaps(param_names, args)
+        body_stmts = vector_straight_runs(
+            body_stmts,
+            tensor_types,
+            unshared - overlaps,
+            # A masked-off thread reads elements another may write through
+            # an argument that shares the bytes but not the storage.
+            read_only - overlaps,
+            _wide(param_names, args),
+            reserved=reserved,
+        )
     body_stmts = select_masked_loads(body_stmts, loadable)
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
@@ -1288,12 +1369,19 @@ def _generate_msl_kernel(
         for node in ast.walk(stmt)
     ):
         msl_parts.append(MASKED_LOAD_PREAMBLE)
-    if any(
-        isinstance(node, ast.Name) and node.id in (*VECTOR_LOADS, VECTOR_STORE)
+    helpers = {
+        node.id
         for stmt in body_stmts
         for node in ast.walk(stmt)
-    ):
+        if isinstance(node, ast.Name)
+        and node.id in (*VECTOR_LOADS, VECTOR_STORE, *RUN_LOADS, RUN_STORE)
+    }
+    if helpers:
+        # A straight-line run's version tests alignment with the lane runs'
+        # helper.
         msl_parts.append(VECTOR_PREAMBLE)
+    if helpers & {*RUN_LOADS, RUN_STORE}:
+        msl_parts.append(RUN_PREAMBLE)
     msl_parts.append("")
 
     params: list[MSLParam] = []
@@ -1484,6 +1572,16 @@ def _generate_msl_kernel(
         body=tuple(body),
         device_views=frozenset(state.device_views),
         aligned=frozenset(state.vector_tiles),
+        straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE}),
+        vector_reads=frozenset(
+            node.args[0].id
+            for stmt in body_stmts
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == RUN_LOAD_AT
+            and isinstance(node.args[0], ast.Name)
+        ),
     )
     c10_lines, reduction_lines = c10_source(kernel.render(), uses_reductions, fast_math)
     filled: list[str | None] = [*preamble]
