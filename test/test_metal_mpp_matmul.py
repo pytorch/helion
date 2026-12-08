@@ -11827,6 +11827,46 @@ class TestMppNibbles(_MppCase):
                 _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
 
     @_mpp_4bit_formats
+    def test_odd_k_keeps_the_codes_computed(self) -> None:
+        """A K loop ending in an odd code takes no 4-bit view, which reads
+        the last byte's other code with the left operand's next element:
+        the codes stay a computed operand, int8 x int4 exact against float64
+        math and half x uint4 within half precision's tolerance, at K tails
+        of 15 and 63 codes."""
+        torch.manual_seed(0)
+        for k, blocks in (
+            (271, [64, 32, 64]),
+            (255, [64, 32, 64]),
+            (271, [64, 32, 32]),
+        ):
+            with self.subTest(k=k, blocks=blocks):
+                xq = torch.randint(-127, 128, (64, k), dtype=torch.int8, device=DEVICE)
+                x = torch.randn(64, k, device=DEVICE).half()
+                wpt = torch.randint(
+                    0, 256, (128, (k + 1) // 2), dtype=torch.uint8, device=DEVICE
+                )
+                config = helion.Config(block_sizes=blocks, num_warps=4)
+                out, _, msl = _run(nibble_int8_acc, (xq, wpt), config)
+                self.assertNotIn("int4b_format", msl)
+                ref = _d(xq) @ _nibble_codes(wpt, signed=True)[:, :k].T
+                torch.testing.assert_close(out.cpu().double(), ref, atol=0, rtol=0)
+                half, _, msl = _run(nibble_half_acc, (x, wpt), config)
+                self.assertNotIn("uint4b_format", msl)
+                _close(half, _d(x) @ _nibble_codes(wpt, signed=False)[:, :k].T)
+        # An odd K long enough for an int8 x int8 op's sum to pass 2**24,
+        # which GPUs before the M5 round, takes no MPP op: exact.
+        xq = torch.randint(-127, 128, (64, 16399), dtype=torch.int8, device=DEVICE)
+        wpt = torch.randint(0, 256, (128, 8200), dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_int8_acc,
+            (xq, wpt),
+            helion.Config(block_sizes=[64, 32, 64], num_warps=4, metal_matmul="mpp"),
+        )
+        self.assertNotIn("matmul2d", msl)
+        ref = _d(xq) @ _nibble_codes(wpt, signed=True)[:, :16399].T
+        torch.testing.assert_close(out.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
     def test_half_by_unsigned_codes(self) -> None:
         torch.manual_seed(0)
         for (m, k, n), config in (

@@ -550,6 +550,11 @@ class _Operand:
     #: the op takes instead (:func:`_invariant_view`), on a staged operand,
     #: or, on a view, the view such a pass takes.
     invariant: View | None = None
+    #: The 4-bit view that an odd (or unknown) K extent alone declines
+    #: (:func:`_nibble_view`), the codes computed instead: beside an int8
+    #: left the op they leave is int8 x int8, which :func:`_int8_sum_exact`
+    #: bounds.
+    odd_codes: View | None = None
 
     @property
     def staged(self) -> bool:
@@ -1293,10 +1298,12 @@ def _operand(
     except _NotAView as not_a_view:
         val = node.meta["val"]
         assert isinstance(val, torch.Tensor)
+        odd_codes = None
         if nibbles and batch is None and left is not None:
             nibble_view = _nibble_view(node, dims, graphs, left)
             if nibble_view is not None:
                 return _Operand(val.dtype, nibble_view)
+            odd_codes = _nibble_view(node, dims, graphs, left, odd_k=True)
         widened = _widened_view(node, dims, batch, graphs)
         if widened is not None and widen and _few_rows(widened):
             return _Operand(val.dtype, widened, few_rows=True)
@@ -1312,7 +1319,9 @@ def _operand(
         if not_a_view.strides is not None and seen is not None:
             name, strided = not_a_view.strides
             seen[name] = tuple(sorted({*seen.get(name, ()), *strided}))
-        return _Operand(val.dtype, widened=widened, invariant=invariant)
+        return _Operand(
+            val.dtype, widened=widened, invariant=invariant, odd_codes=odd_codes
+        )
     return _Operand(view.tensor.dtype, view)
 
 
@@ -1431,11 +1440,46 @@ _NIBBLE_LEFTS = {
 }
 
 
+#: The largest int32 sum an int8 MPP op keeps exact on every GPU measured:
+#: an M4 Pro rounds past 2**24 (KNOWN_GAPS.md,
+#: ``metal-mpp-int8-accumulates-through-float-before-m5``).
+_INT8_EXACT = 1 << 24
+
+
+def _int8_sum_exact(group: MppGroup) -> bool:
+    """Whether an int8 x int8 op over 4-bit codes, each product at most
+    128 x 8 in magnitude, keeps its int32 sum below :data:`_INT8_EXACT`,
+    past which GPUs before the M5 round it: a product the op starts afresh
+    at each K tile (no seed) sums the tile, a static block's or at most an
+    op's; an accumulator the op carries across the K loop from a
+    constant fill sums the fill and the K loop's codes.  A staged seed, an
+    update of the accumulator before each op and a carry across an
+    enclosing loop add what this doesn't count."""
+    from .backend import static_extent
+
+    codes = static_extent(CompileEnvironment.current().block_sizes[group.k_block].size)
+    start = 0
+    if group.seed is None:
+        # A product the op starts afresh sums one K tile: a static block's
+        # codes, else at most an op's widest K (``MAX_OP_TILE``), which
+        # ``_codegen_matmul`` refuses a larger op tile past.
+        tile = _static_tile(group.k_block)
+        codes = tile if tile is not None else MAX_OP_TILE[2]
+    else:
+        if group.seed.target is not full or group.update or len(group.levels) > 1:
+            return False
+        fill = group.seed.args[1]
+        assert isinstance(fill, (int, float))
+        start = abs(int(fill))
+    return codes is not None and start + codes * 128 * 8 < _INT8_EXACT
+
+
 def _nibble_view(
     node: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
     graphs: Graphs,
     left: _Operand,
+    odd_k: bool = False,
 ) -> View | None:
     """The 4-bit view (``View.nibbles``) of a right operand that unpacks
     4-bit codes from bytes packed two to a byte along K, or None.
@@ -1458,7 +1502,10 @@ def _nibble_view(
     the bytes itself, two codes to a byte with the even k in the low nibble,
     as the expression unpacks them, so the codes need no unpacking or
     staging.  The K loop must start at an even k, so that each tile's
-    first code is a low nibble, the bytes' extents must be static, and
+    first code is a low nibble, and end at an even one (``odd_k`` drops
+    that condition alone, for :func:`_operand` to tell codes that an odd K
+    extent alone keeps computed), the bytes' and the loop's extents must be
+    static, and
     their codes must span fewer than 2**31 elements at the widest op tile,
     which an MPP handle indexes in int32.
     Bytes with a dim of size 1 stay a computed operand: Helion's loads
@@ -1568,11 +1615,16 @@ def _nibble_view(
     n_stride = env.known_stride(tensor, n_pos)
     k_size = static_extent(tensor.size(k_pos))
     n_size = static_extent(tensor.size(n_pos))
+    codes = static_extent(env.block_sizes[k_block].size)
     if (
         k_stride != 1
         or n_stride is None
         or k_size is None
         or n_size is None
+        # A view whose K ends in an odd code multiplies the last byte's
+        # other code by the left operand's next element (M5 Max, macOS 27:
+        # 92% of the elements wrong at K = 271): the codes stay computed.
+        or (not odd_k and (codes is None or codes % 2 == 1))
         # The codes' span at the widest op tile, which can pass the
         # tensor's extents (``view_span``, which codegen checks): an MPP
         # handle indexes in int32, while the bytes' loads compute 64-bit
@@ -2009,6 +2061,22 @@ def _plan_matmuls(
             # ``mpp_lines.publish_lines`` checks.
             lines.plan_holds(plan, known)
         for group in plan.groups():
+            odd = group.rhs.odd_codes
+            if (
+                odd is not None
+                # A fold has no op of its own (its product's group is
+                # checked), and bytes the kernel writes stay computed at any
+                # K (:func:`_order_memory`), as they did before.
+                and group.product is None
+                and group.lhs.dtype == torch.int8
+                and StorageWeakRef(odd.tensor.untyped_storage()) not in plan.written
+                and not _int8_sum_exact(group)
+            ):
+                raise metal_unsupported(
+                    "an int8 x 4-bit MPP matmul whose K loop ends in an odd code "
+                    "keeps its codes an int8 operand, and the int8 op's sum could "
+                    "pass 2**24, which GPUs before the M5 round"
+                )
             _stage_epilogue_vecs(group, plan, known)
             _finalize(group, plan, known)
             if fragment is not None:
