@@ -15,6 +15,7 @@ import torch
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_unflatten
 
+from helion._compiler.tensor_utils import exact_tensor
 from helion._dist_utils import _clone_symm_mem_tensor
 from helion._dist_utils import get_signal_pad_ptrs_dev
 from helion._dist_utils import is_symm_mem_tensor
@@ -693,6 +694,35 @@ def _clone_tensor_leaves(args: Sequence[object]) -> Sequence[object]:
     return cast("Sequence[object]", clone_tree(args))
 
 
+def _clone_mps_storage_group(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Clone one backing allocation and reconstruct its plain strided views."""
+    storage = tensors[0].untyped_storage().clone()
+    return [
+        torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+            storage, tensor.storage_offset(), tensor.size(), tensor.stride()
+        )
+        for tensor in tensors
+    ]
+
+
+def _plain_mps_tensor(tensor: torch.Tensor) -> bool:
+    # Don't bypass subclass clone/deepcopy hooks or reconstruct special tensor
+    # state from bytes alone. The whole storage group must use the same path.
+    if not (
+        exact_tensor(tensor)
+        and tensor.device.type == "mps"
+        and not tensor.is_nested
+        and not tensor.is_quantized
+        and not tensor.is_conj()
+        and not tensor.is_neg()
+        and not tensor._is_zerotensor()
+    ):
+        return False
+    # Some PyTorch builds remove named tensors entirely. When present, don't
+    # discard their names by rebuilding a view from storage.
+    return all(name is None for name in getattr(tensor, "names", ()))
+
+
 def _clone_args(
     args: Sequence[object],
     process_group_name: str | None,
@@ -829,16 +859,20 @@ def _clone_args(
         )
         storage_groups.setdefault(key, []).append(tensor)
 
-    for tensors in storage_groups.values():
-        if not preserve_storage and len(tensors) == 1 and tensors[0].is_contiguous():
-            # Retain the ordinary fast path (and its observable clone
-            # semantics) when there is no cross-argument alias topology to
-            # preserve.
-            clones = [tensors[0].detach().clone()]
+    for (kind, _), tensors in storage_groups.items():
+        first = tensors[0]
+        if not preserve_storage and len(tensors) == 1 and first.is_contiguous():
+            # Keep the compact clone for a contiguous singleton, including
+            # slices of a larger allocation.
+            clones = [first.detach().clone()]
+        elif kind == "storage" and all(map(_plain_mps_tensor, tensors)):
+            # MPS Tensor.__deepcopy__ clones views independently, which can
+            # repack strides and split aliases. Copy the storage once instead.
+            clones = _clone_mps_storage_group(tensors)
         else:
-            # Deepcopy aliased detached tensors together: PyTorch memoizes their
-            # storage, preserving cross-view aliases, offsets, strides, and
-            # mixed dtypes. It also preserves a lone non-contiguous layout.
+            # Deepcopy aliased detached tensors together: where PyTorch copies
+            # their storage, its memo preserves cross-view aliases, offsets,
+            # strides, mixed dtypes and a lone non-contiguous layout.
             clones = copy.deepcopy([tensor.detach() for tensor in tensors])
         for tensor, clone in zip(tensors, clones, strict=True):
             clone.requires_grad_(tensor.requires_grad)
