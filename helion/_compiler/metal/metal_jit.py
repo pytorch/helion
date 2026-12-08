@@ -51,6 +51,7 @@ import torch
 from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import FLAT_TID
 from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
@@ -197,6 +198,9 @@ class _MetalKernel:
         ] = {}
         self._keys_overlaps: bool | None = None
         self._keys_tiles: bool | None = None
+        #: The threadgroup's ``(x, y, z)`` layout where the launch dispatches
+        #: its threads as one row (:meth:`lay_out`), else None.
+        self._layout: tuple[int, int, int] | None = None
         #: The persistent counters of a per-tile phased launch, by device
         #: and MPS stream (``metal_launcher.tile_counters``).
         self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
@@ -368,6 +372,16 @@ class _MetalKernel:
             self._keys_tiles = TILE_COMPLETION_GLOBAL in self._fn.__globals__
         return self._keys_tiles
 
+    def lay_out(self, layout: tuple[int, int, int] | None) -> None:
+        """Record that each launch dispatches the threadgroup's threads as
+        one row, which the kernel lays out as ``layout``
+        (``search_surface.METAL_FLAT_THREADGROUP``; the launcher's
+        ``_thread_layout``), or, None, as the launch's own threadgroup.  A
+        kernel's config fixes it, so it never changes once a plan exists."""
+        if layout != self._layout:
+            assert not self._plans, (self._layout, layout)
+            self._layout = layout
+
     @staticmethod
     def _plan_key(
         block_dims: tuple[int, int, int],
@@ -532,6 +546,7 @@ class _MetalKernel:
                 },
                 apart=apart,
                 compensate_sums=compensate_sums,
+                layout=self._layout,
             )
 
         if not compensate_sums:
@@ -812,6 +827,7 @@ def _generate_msl_kernel(
     apart: Mapping[str, frozenset[str]] = _NOTHING_APART,
     *,
     compensate_sums: bool = True,
+    layout: tuple[int, int, int] | None = None,
 ) -> MSLKernel:
     """Generate a kernel's MSL from Python AST body and actual args.
 
@@ -829,6 +845,14 @@ def _generate_msl_kernel(
     from .mpp_matmul import elementize
     from .mpp_matmul import names_read
 
+    # A flat threadgroup dispatches the layout's threads as one row: every
+    # analysis below reads the layout, and only the kernel's attribute and
+    # the threads' positions read the row.
+    dispatched = required_threads_per_threadgroup
+    flat = layout is not None
+    if layout is not None:
+        assert dispatched == (math.prod(layout), 1, 1), (dispatched, layout)
+        required_threads_per_threadgroup = layout
     tensor_dtypes = {
         name: arg.dtype
         for name, arg in zip(param_names, args, strict=True)
@@ -1295,8 +1319,10 @@ def _generate_msl_kernel(
     # lane and SIMD group indices.
     mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
-    if simdgroups == 1:
+    if simdgroups == 1 and not flat:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
+    elif simdgroups == 1:
+        attributes.append(("uint", FLAT_TID, "thread_index_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
     if uses_registers or mpp_line_layouts or stepped:
@@ -1325,6 +1351,15 @@ def _generate_msl_kernel(
     if any(n.startswith(SHARE_PREFIX) for n, _, _ in threadgroup_buffers):
         # The shared tile a shared rhs's run takes (``fragment_mma._share_at``).
         prologue.append(f"    ushort {SHARE_PHASE} = 0;")
+    if simdgroups == 1 and flat:
+        # The row's threads in the layout's order: x fastest, as the layout's
+        # own launch numbers them.
+        assert required_threads_per_threadgroup is not None
+        tx, ty, _ = required_threads_per_threadgroup
+        prologue.append(
+            f"    const uint3 tid = uint3({FLAT_TID} % {tx}, ({FLAT_TID} / {tx}) "
+            f"% {ty}, {FLAT_TID} / {tx * ty});"
+        )
     if simdgroups > 1:
         # Each SIMD group's lanes take the layout's threads, in launch order.
         assert layout is not None
@@ -1369,12 +1404,6 @@ def _generate_msl_kernel(
         on_gpu=any(
             isinstance(arg, torch.Tensor) and arg.device.type == "mps" for arg in args
         ),
-        taken=frozenset(param_names)
-        | {
-            node.id
-            for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
-            if isinstance(node, ast.Name)
-        },
         tensor_types=tensor_types,
         threads=(
             None
@@ -1387,6 +1416,12 @@ def _generate_msl_kernel(
         quotients=index_quotients(body_stmts) if index32 else {},
         index32=index32,
         block_sizes=block_sizes,
+        taken=frozenset(param_names)
+        | {
+            node.id
+            for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
+            if isinstance(node, ast.Name)
+        },
     )
 
     body: list[str] = []
@@ -1437,7 +1472,7 @@ def _generate_msl_kernel(
         ),
         params=tuple(params),
         attributes=tuple(attributes),
-        threads=required_threads_per_threadgroup,
+        threads=dispatched,
         constexprs=tuple(constexprs),
         prologue=tuple(prologue),
         scratch=tuple(scratch),

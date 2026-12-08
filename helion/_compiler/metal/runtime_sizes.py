@@ -189,6 +189,7 @@ def launch_sizes(
         *launch_args: object,
         _block_dims: tuple[int, int, int] = DEFAULT_BLOCK_DIMS,
         _by_value: tuple[int, ...] = (),
+        _thread_layout: tuple[int, int, int] | None = None,
         **kwargs: object,
     ) -> None:
         check_launcher_kwargs(kwargs)

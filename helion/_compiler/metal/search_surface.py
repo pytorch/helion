@@ -146,6 +146,18 @@ STEP_HALF = 128
 METAL_MPP_STAGE_BUFFERS = "metal_mpp_stage_buffers"
 METAL_MPP_STAGE_BUFFERS_CHOICES = (1, 2)
 
+#: Dispatch the launch's threadgroup as one row of threads, ``(x * y * z, 1,
+#: 1)``, each thread taking its place in the ``(x, y, z)`` layout (the
+#: launcher's ``_thread_layout``) from its index in the row, which is its
+#: index in the layout's own launch: the same threads in the same SIMD
+#: groups, so every result is the same.  Only the GPU's placement of the
+#: threadgroups differs.  On the M5 Max, with the
+#: N tiles along the grid's x (``pid_type="xyz"``, ``loop_orders=[[1, 0]]``),
+#: the stepped W4A8 GEMM over MG1.5's qkv projection at 128 rows ran 1.08x
+#: as fast with the row as with its 8 x 16 layout, and 0.98-1.0x on the other
+#: shapes; a 16 x 8 or 32 x 4 layout over the same grid gained nothing.
+METAL_FLAT_THREADGROUP = "metal_flat_threadgroup"
+
 #: The most lanes per thread ``metal_lane_walk`` keeps a row in, at the
 #: config's threadgroup budget: past it the row rolls, as a vocabulary-wide
 #: one (202048 elements, 198 lanes on 1024 threads) does.  Each lane holds
@@ -385,6 +397,11 @@ def metal_mpp_stage_buffers(config: Mapping[str, object]) -> int:
     value = config.get(METAL_MPP_STAGE_BUFFERS, METAL_MPP_STAGE_BUFFERS_CHOICES[0])
     assert isinstance(value, int)
     return value
+
+
+def metal_flat_threadgroup(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_flat_threadgroup``, False when it has none."""
+    return config.get(METAL_FLAT_THREADGROUP, False) is True
 
 
 def metal_lane_walk(config: Mapping[str, object]) -> bool:
@@ -888,6 +905,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_LANE_WALK,
             METAL_MPP_STAGE_NIBBLES,
             METAL_MPP_STAGE_BUFFERS,
+            METAL_FLAT_THREADGROUP,
         }
     )
 
@@ -904,8 +922,9 @@ class MetalSearchSurface(BackendSearchSurface):
         ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
         a reduction's row is wider than its threads and narrow enough to
         walk in lanes (:func:`lane_walk_blocks`); and
-        ``metal_mpp_stage_nibbles`` where an MPP matmul's operand is the 4-bit
-        view of signed codes beside an int8 operand."""
+        ``metal_mpp_stage_nibbles`` and ``metal_flat_threadgroup`` where an
+        MPP matmul's operand is the 4-bit view of signed codes beside an int8
+        operand."""
         fields: dict[str, ConfigSpecFragment] = {}
         if kernel_facts(config_spec).tile_barrier:
             fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
@@ -918,6 +937,7 @@ class MetalSearchSurface(BackendSearchSurface):
             fields[METAL_MPP_STAGE_BUFFERS] = EnumFragment(
                 METAL_MPP_STAGE_BUFFERS_CHOICES
             )
+            fields[METAL_FLAT_THREADGROUP] = EnumFragment((False, True))
         choices = matmul_choices(config_spec)
         if len(choices) == 1:
             return fields
@@ -949,16 +969,19 @@ class MetalSearchSurface(BackendSearchSurface):
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
         """The default config leaves ``metal_matmul``, ``metal_barrier``,
         ``metal_tabulate_max_entries``, ``metal_lane_walk``,
-        ``metal_mpp_stage_nibbles`` and unstaged ``range_num_stages`` out, as
-        before they were searched: a config without them means MPP, a
-        per-tile barrier where one applies, no tables, rolled wide rows,
-        4-bit views read in place and no prefetch."""
+        ``metal_mpp_stage_nibbles``, ``metal_flat_threadgroup`` and unstaged
+        ``range_num_stages`` out, as before they were searched: a config
+        without them means MPP, a per-tile barrier where one applies, no
+        tables, rolled wide rows, 4-bit views read in place, the layout's
+        own threadgroup and no prefetch."""
         if not metal_lane_walk(config.config):
             config.config.pop(METAL_LANE_WALK, None)
         if metal_mpp_stage_nibbles(config.config) == 0:
             config.config.pop(METAL_MPP_STAGE_NIBBLES, None)
         if metal_mpp_stage_buffers(config.config) == 1:
             config.config.pop(METAL_MPP_STAGE_BUFFERS, None)
+        if not metal_flat_threadgroup(config.config):
+            config.config.pop(METAL_FLAT_THREADGROUP, None)
         if metal_matmul(config.config) == METAL_MATMUL_CHOICES[0]:
             config.config.pop(METAL_MATMUL, None)
         if metal_barrier(config.config) == METAL_BARRIER_CHOICES[0]:
@@ -1174,6 +1197,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_STAGE,
             METAL_FRAGMENT_SHARE,
             METAL_LANE_WALK,
+            METAL_FLAT_THREADGROUP,
         ):
             value = config.get(key)
             if value is not None and not isinstance(value, bool):

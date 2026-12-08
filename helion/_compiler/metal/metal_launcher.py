@@ -20,14 +20,18 @@ def default_metal_launcher(
     *args: object,
     _block_dims: tuple[int, int, int] = DEFAULT_BLOCK_DIMS,
     _by_value: tuple[int, ...] = (),
+    _thread_layout: tuple[int, int, int] | None = None,
     **kwargs: object,
 ) -> None:
     """Launch a ``@metal_jit`` kernel: ``grid`` threadgroups of ``_block_dims``.
 
     ``_by_value`` holds the positions in ``args`` of the runtime scalars,
     which codegen passes as Python floats and the kernel binds by value.
+    ``_thread_layout`` is the layout of a threadgroup ``_block_dims``
+    dispatches as one row of threads (``_MetalKernel.lay_out``).
     """
     check_launcher_kwargs(kwargs)
+    metal_kernel.lay_out(_thread_layout)
     metal_kernel.launch(grid, _block_dims, args, _by_value)
 
 
