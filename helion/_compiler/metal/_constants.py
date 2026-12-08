@@ -32,6 +32,11 @@ NO_FP_CONTRACTION_GLOBAL = "_METAL_NO_FP_CONTRACTION"
 #: (``EmitState.quotients``).
 INDEX_32_GLOBAL = "_METAL_INDEX_32"
 
+#: The kernel parameter that holds a thread's index in its threadgroup's row
+#: when ``metal_flat_threadgroup`` dispatches the threads as one row
+#: (``metal_jit._generate_msl_kernel``), from which the kernel lays out ``tid``.
+FLAT_TID = "_flat_tid"
+
 # Metal SIMD-group width on all Apple GPUs.  ``c10/metal/reduction_utils.h``
 # hardcodes the same assumption (see its "simdgroup is 32" comment).
 SIMD_WIDTH = 32

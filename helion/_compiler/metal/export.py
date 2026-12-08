@@ -567,9 +567,11 @@ def record_launches(
         *launch_args: object,
         _block_dims: tuple[int, int, int] = DEFAULT_BLOCK_DIMS,
         _by_value: tuple[int, ...] = (),
+        _thread_layout: tuple[int, int, int] | None = None,
         **kwargs: object,
     ) -> None:
         check_launcher_kwargs(kwargs)
+        metal_kernel.lay_out(_thread_layout)
         launches.append(metal_kernel.capture(grid, _block_dims, launch_args, _by_value))
 
     _run_host(entry, args, record, num_sm)

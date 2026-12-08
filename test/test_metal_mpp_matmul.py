@@ -11987,10 +11987,11 @@ class TestMppNibbles(_MppCase):
         gathered in registers in that order: bit for bit the view's results
         on the same codes, accumulated by the op and folded per K tile,
         row-major and K-step-major, in one tile and in two that take each K
-        tile's halves, at M and N tails, at 32 and 64 columns, over
-        activation rows whose words aren't aligned (read a byte at a time),
-        with every byte value and the int8 extremes in the operands and the
-        weight rows permuted."""
+        tile's halves (and with each threadgroup one row of threads over the
+        N tiles along the grid's x), at M and N tails, at 32 and 64 columns,
+        over activation rows whose words aren't aligned (read a byte at a
+        time, the K loop's copy that tests each K tile), with every byte value
+        and the int8 extremes in the operands and the weight rows permuted."""
         torch.manual_seed(0)
         # (kernel, (M, K, N), block sizes, num_warps, activation offset)
         cases = (
@@ -12024,18 +12025,31 @@ class TestMppNibbles(_MppCase):
                 config = {"block_sizes": blocks, "num_warps": warps}
                 view, _, msl = _run(kernel, args, helion.Config(**config))
                 self.assertIn("tensor<device int4b_format", msl)
-                for buffers in (1, 2):
+                for buffers, flat in ((1, False), (2, False), (2, True)):
+                    # The last: each threadgroup one row of threads, the N
+                    # tiles along the grid's x.
+                    geometry = (
+                        {
+                            "pid_type": "xyz",
+                            "loop_orders": [[1, 0]],
+                            "metal_flat_threadgroup": True,
+                        }
+                        if flat
+                        else {}
+                    )
                     staged, _, msl = _run(
                         kernel,
                         args,
                         helion.Config(
                             **config,
+                            **geometry,
                             metal_mpp_stage_nibbles=3,
                             metal_mpp_stage_buffers=buffers,
                         ),
                     )
                     self.assertIn("execution_simdgroup>", msl)
                     self.assertNotIn("tensor<device int4b_format", msl)
+                    self.assertEqual("_flat_tid" in msl, flat)
                     torch.testing.assert_close(staged, view, atol=0, rtol=0)
                 if kernel is nibble_int8_acc:
                     ref = _d(xq) @ _nibble_codes(wpt, signed=True).T

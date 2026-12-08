@@ -28,6 +28,7 @@ from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import FLAT_TID
 from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
@@ -850,6 +851,7 @@ class MetalBackend(Backend):
                 LANE,
                 REGISTER_LANE,
                 SIMDGROUP,
+                FLAT_TID,
                 BF16_CAST,
                 BF16_TRUNC,
                 MASKED_LOAD,
@@ -2550,6 +2552,7 @@ class MetalBackend(Backend):
         from ..device_function import DeviceFunction
         from .free_arange import check_free_arange_launch
         from .mpp_matmul import check_mpp_launch
+        from .search_surface import metal_flat_threadgroup
 
         if CompileEnvironment.current().settings.fast_math:
             # MSL emission takes the setting's max, min and folds.
@@ -2601,7 +2604,15 @@ class MetalBackend(Backend):
         # The SIMD groups that split fragment or register runs' K loops, or
         # fragment grid rows, each run the tiles' threads: the launch stacks
         # them along z.
-        return [f"_block_dims=({dims[0]}, {dims[1]}, {dims[2] * simdgroups})"]
+        block = (dims[0], dims[1], dims[2] * simdgroups)
+        if metal_flat_threadgroup(config.config) and block[1:] != (1, 1):
+            # The layout's threads dispatched as one row (search_surface's
+            # METAL_FLAT_THREADGROUP), which MSL emission lays out again.
+            return [
+                f"_block_dims={(math.prod(block), 1, 1)!r}",
+                f"_thread_layout={block!r}",
+            ]
+        return [f"_block_dims={block!r}"]
 
     def build_launcher_args(
         self,
