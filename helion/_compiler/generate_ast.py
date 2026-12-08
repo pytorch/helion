@@ -532,7 +532,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             return loops[-1].strategy.mask_var(block_idx)
         return None
 
-    def ensure_module_statements(self, source: str) -> None:
+    def ensure_module_statements(
+        self, source: str, *, generated_helpers: bool = False
+    ) -> None:
         """Append the module-level statements of ``source`` (an import or a
         helper a lowering needs once per generated module) the first time
         they are requested; later requests of the same text are no-ops."""
@@ -540,6 +542,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             return
         self._ensured_module_sources.add(source)
         for statement in ast.parse(source).body:
+            if generated_helpers:
+                self.device_function.mark_generated_module_statement(statement)
             self.module_statements.append(statement)
 
     def append_statement(
@@ -1769,11 +1773,13 @@ def _generate_ast(
                 call_def = [func.codegen_call_function()]
                 main_def = [emit_main_def()]
 
+            # Lowering a helper can request module-level code of its own.
+            helper_functions = codegen.device_function.codegen_helper_functions()
             module_body: list[ast.stmt] = []
             for stmt in (
                 *func.codegen_imports(),
                 *codegen.module_statements,
-                *codegen.device_function.codegen_helper_functions(),
+                *helper_functions,
                 *kernel_def,
                 *post_kernel_metadata_statements,
                 host_def,
@@ -1783,6 +1789,7 @@ def _generate_ast(
                 assert isinstance(stmt, ast.stmt)
                 module_body.append(stmt)
             result = ast.Module(module_body, [])
+            codegen.device_function.finish_module_helper_names(result)
             existing_imports = {
                 ast.unparse(stmt)
                 for stmt in result.body

@@ -111,7 +111,7 @@ def apply_masking(
     for user in node.users:
         if user.op == "call_function" and user.target == _mask_to:
             # A mask made for a later consumer is not defined at this one.
-            if user.args[1] == other and user < base_node:
+            if _same_masked_value(user.args[1], other) and user < base_node:
                 assert user.args[0] is node
                 return user  # reuse existing mask_to node
     from .inductor_lowering import APIFuncLowering
@@ -126,8 +126,18 @@ def apply_masking(
     return new_node
 
 
+def _negative_zero(value: object) -> bool:
+    return isinstance(value, float) and value == 0.0 and math.copysign(1.0, value) < 0
+
+
+def _same_masked_value(left: object, right: object) -> bool:
+    return left == right and _negative_zero(left) == _negative_zero(right)
+
+
 def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
     """Remove unnecessary _mask_to nodes from the graph."""
+    from ..language.memory_ops import load
+    from ..language.reduce_ops import _reduce
     from .inductor_lowering import ReductionLowering
 
     upstream_reduction_cache: dict[torch.fx.Node, bool] = {}
@@ -180,7 +190,20 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
         input_node, masked_value0 = node.args
         assert isinstance(input_node, torch.fx.Node)
         masked_value1 = cached_masked_value(input_node)
-        if masked_value0 == masked_value1:
+        if _same_masked_value(masked_value0, masked_value1):
+            value = input_node.meta.get("val")
+            if (
+                masked_value0 == 0
+                and input_node.target is not load
+                and isinstance(value, torch.Tensor)
+                and value.dtype.is_floating_point
+                and any(user.target is _reduce for user in node.users)
+            ):
+                # A custom combine can observe the sign of its explicit
+                # zero. An arithmetic zero fact (e.g. -x on a padded zero)
+                # does not establish the fill's sign bit. A direct load
+                # fills its inactive lanes with positive zero.
+                continue
             # If the value feeds a reduction and depends on a reduction output,
             # we must preserve the mask to zero-out padded lanes. For example, in
             # `test_layer_norm_nonpow2_reduction`, the 1536-wide reduction tile is padded to
@@ -1641,9 +1664,17 @@ def inductor_masked_value(
 
     def visit(n: torch.fx.Node) -> None:
         val = cached_masked_value(n)
-        if val is None or (pointwise and broadcasts_onto_masked_lanes(n, node)):
+        unknown = val is None or (pointwise and broadcasts_onto_masked_lanes(n, node))
+        meta = n.meta.get("val")
+        if isinstance(meta, torch.Tensor) and meta.dtype is torch.bool:
+            if unknown:
+                input_ranges.append(ValueRanges.unknown_bool())
+            else:
+                input_ranges.append(ValueRanges(bool(val), bool(val)))
+        elif unknown:
             input_ranges.append(ValueRanges.unknown())
         else:
+            assert val is not None
             input_ranges.append(ValueRanges(val, val))
 
     input_ranges: list[ValueRangesAny] = []

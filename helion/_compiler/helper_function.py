@@ -13,6 +13,7 @@ from typing import cast
 import torch
 from torch.utils._pytree import tree_map_only
 
+from .ast_extension import clone_ast
 from .ast_extension import create
 from .ast_extension import create_arg
 from .ast_extension import create_arguments
@@ -153,6 +154,9 @@ class HelperFunctionManager:
         self.helper_functions: dict[str, HelperFunctionGraphInfo] = {}
         self._final_names: dict[str, str] = {}
         self._by_structure: dict[tuple[object, ...], str] = {}
+        self.scan_word_operators: dict[
+            str, tuple[str, dict[type[ast.operator], str]]
+        ] = {}
 
     def register_helper_function(
         self, helper_graph_info: HelperFunctionGraphInfo, final_name: str
@@ -232,6 +236,16 @@ class HelperFunctionManager:
             )
 
             helper_defs.append(func_def)
+            if variant := self.scan_word_operators.get(final_name):
+                from .triton.scan_ops import InterpretedScanArithmetic
+
+                # A reduction in this kernel can share the same traced helper.
+                # Only the scan calls its interpreter-aware variant.
+                name, operations = variant
+                scan_func = cast("ast.FunctionDef", clone_ast(func_def))
+                scan_func.name = name
+                InterpretedScanArithmetic(operations).visit(scan_func)
+                helper_defs.append(scan_func)
 
         return helper_defs  # pyrefly: ignore[bad-return]
 
@@ -252,6 +266,13 @@ class HelperFunctionManager:
             )
             statements = temp_device_function.body.copy()
             self._ensure_return_statement(statements, results, helper_graph_info.name)
+            env = CompileEnvironment.current()
+            if env.backend_name == "triton" and not env.settings.fast_math:
+                from .triton.reduce_ops import match_bfloat16_combine_slots
+
+                match_bfloat16_combine_slots(
+                    helper_graph_info, param_args, statements[-1]
+                )
 
         return cast("list[ast.stmt]", statements)
 

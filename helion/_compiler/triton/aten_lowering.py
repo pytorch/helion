@@ -127,9 +127,7 @@ def codegen_stack(ctx: LoweringContext, node: Node) -> object:
     dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
 
     assert isinstance(tensors, (list, tuple))
-    # pyrefly: ignore [bad-index]
-    tensor_asts = [ctx.env[t] for t in tensors]
-    n = len(tensor_asts)
+    n = len(tensors)
 
     if n == 0:
         raise ValueError("Cannot stack empty tensor list")
@@ -178,10 +176,33 @@ def codegen_stack(ctx: LoweringContext, node: Node) -> object:
     )
     ctx.cg.add_statement(statement_from_string(f"{bidx} = {idx}{pattern}"))
 
-    # Expand each input tensor along the stack dimension
+    # PyTorch rounds a large integer through fp32 on conversion to bf16.
+    # Select in fp32 before the final conversion: adjacent casts can be
+    # folded into one directly rounded integer-to-bf16 instruction.
+    selection_dtype = output_val.dtype
+    if selection_dtype is torch.bfloat16 and any(
+        isinstance(source, Node)
+        and source.meta["val"].dtype
+        in (torch.int32, torch.uint32, torch.int64, torch.uint64)
+        for source in tensors
+    ):
+        selection_dtype = torch.float32
     expanded = [ctx.cg.device_function.new_var(f"expanded_{i}") for i in range(n)]
-    for var, tensor in zip(expanded, tensor_asts, strict=False):
-        tensor_ast = cast("ast.AST", tensor)
+    for var, source in zip(expanded, tensors, strict=True):
+        assert isinstance(source, Node)
+        tensor_ast = cast("ast.AST", ctx.env[source])
+        source_dtype = source.meta["val"].dtype
+        if source_dtype in (torch.float16, torch.bfloat16):
+            # A half-precision tensor division can still be held as fp32.
+            # Materialize the operand's declared value before promoting it.
+            tensor_ast = CompileEnvironment.current().backend.cast_ast(
+                tensor_ast, source_dtype
+            )
+        if source_dtype != selection_dtype:
+            # tl.where's arm promotion can differ from the traced stack dtype.
+            tensor_ast = CompileEnvironment.current().backend.cast_ast(
+                tensor_ast, selection_dtype
+            )
         ctx.cg.add_statement(
             statement_from_string(
                 f"{var} = tl.expand_dims({{t}}, {stack_dim})", t=tensor_ast
@@ -204,7 +225,12 @@ def codegen_stack(ctx: LoweringContext, node: Node) -> object:
             )
         )
 
-    return expr_from_string(result)
+    value = expr_from_string(result)
+    return (
+        value
+        if selection_dtype == output_val.dtype
+        else CompileEnvironment.current().backend.cast_ast(value, output_val.dtype)
+    )
 
 
 @expand_lowering.register_codegen("triton")
@@ -669,7 +695,7 @@ def _selection_valid(
         else shape[-1]
     )
     valid = f"({index}{_last_dim_index(ndim)} < {fn.literal_expr(logical)})"
-    tiles = _tile_mask_expr(fn, shape)
+    tiles = _tile_mask_expr(fn, shape, operand="{tensor}")
     return valid if tiles is None else f"{valid} & {tiles}"
 
 

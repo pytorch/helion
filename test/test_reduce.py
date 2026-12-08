@@ -294,6 +294,38 @@ def jit_add_combine_fn(x, y):
 
 
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("ref mode has no inactive product lanes")
+def test_strict_product_keeps_the_explicit_padding_zero_sign():
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def products(x, out):
+        for tile in hl.tile(x.numel(), block_size=32):
+            positive = x[tile] * -1.1
+            negative = x[tile] * 1.1
+            out[0] = hl.reduce(torch.mul, positive, dim=0, other=0.0)
+            out[1] = hl.reduce(torch.mul, positive, dim=0, other=-0.0)
+            out[2] = hl.reduce(torch.mul, negative, dim=0, other=0.0)
+            out[3] = hl.reduce(torch.mul, negative, dim=0, other=-0.0)
+            out[4] = hl.reduce(torch.mul, -x[tile], dim=0, other=0.0)
+
+    x = torch.full((31,), -1.0, dtype=torch.float32, device=DEVICE)
+    backing = torch.full((7,), -377.0, dtype=x.dtype, device=DEVICE)
+    products(x, backing[:5])
+    expected = torch.stack(
+        [
+            torch.cat((x * factor, torch.full_like(x[:1], fill))).prod()
+            for factor in (-1.1, 1.1)
+            for fill in (0.0, -0.0)
+        ]
+    )
+    expected = torch.cat((expected, torch.zeros_like(expected[:1])))
+    torch.testing.assert_close(backing[:5], expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        backing[:5].signbit(), expected.signbit(), rtol=0, atol=0
+    )
+    assert backing[5:].tolist() == [-377.0, -377.0]
+
+
+@onlyBackends(["triton", "cute"])
 class TestReduce(RefEagerTestBase, TestCase):
     def test_reduce_basic_sum(self):
         """Test basic reduce functionality with sum reduction along a dimension."""

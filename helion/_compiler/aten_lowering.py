@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 import dataclasses
+import math
 from operator import getitem
 import sys
 from typing import TYPE_CHECKING
@@ -21,9 +22,12 @@ from ..language._decorators import BackendDispatchTable
 from ..language._decorators import is_api_func
 from ..language._tracing_ops import EXTENT_VALUE
 from ..language._tracing_ops import _get_symnode
+from ..language._tracing_ops import _mask_to
+from ..language.creation_ops import full
 from ..language.matmul_ops import MATMUL_DIM_BLOCK_IDS_META
 from ..language.matmul_ops import MATMUL_FACT_ID_META
 from ..language.matmul_ops import enforce_dot_requirements
+from ..language.memory_ops import load
 from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
 from .compile_environment import _to_sympy
@@ -703,14 +707,65 @@ permute_lowering = register_lowering(
 )
 
 
+def _stack_fill_fits_dtype(value: float | bool, dtype: torch.dtype) -> bool:
+    """Whether a nonzero masked value survives a stack operand cast."""
+    if dtype.is_floating_point:
+        if abs(value) == math.inf:
+            return dtype in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            )
+        info = torch.finfo(dtype)
+        if not info.tiny <= abs(value) <= info.max:
+            # A target may flush subnormal values.
+            return False
+        number = float(value)
+        mantissa, _ = math.frexp(number)
+        return number == value and (mantissa * (2 / info.eps)).is_integer()
+    if dtype.is_complex:
+        return False
+    if dtype == torch.bool:
+        return value == 1
+    info = torch.iinfo(dtype)
+    return info.min <= value <= info.max and int(value) == value
+
+
 def stack_masked_value(node: Node) -> float | bool | None:
-    # Every input lands in the result, so they must share their masked value
-    values = {
-        cached_masked_value(input_node)
-        for input_node in node.all_input_nodes
-        if isinstance(input_node.meta["val"], torch.Tensor)
-    }
-    return values.pop() if len(values) == 1 else None
+    tensors = node.args[0]
+    assert isinstance(tensors, (tuple, list))
+    inputs = [
+        source
+        for source in node.all_input_nodes
+        if isinstance(source.meta["val"], torch.Tensor)
+    ]
+    values = {cached_masked_value(source) for source in inputs}
+    if len(values) != 1:
+        return None
+    value = values.pop()
+    # This selector and its operand casts belong to Triton's stack lowering.
+    # Other backends can consume the original stack as a virtual operand.
+    if value is None or CompileEnvironment.current().codegen_name != "triton":
+        return value
+    # A non-power-of-two selector also has zero-filled physical lanes.
+    if value != 0 and len(tensors).bit_count() != 1:
+        return None
+    dtypes = {source.meta["val"].dtype for source in inputs}
+    dtypes.add(node.meta["val"].dtype)
+    casts_operands = len(dtypes) > 1 or bool(dtypes & {torch.float16, torch.bfloat16})
+    if casts_operands and any(
+        source.target not in (load, full, _mask_to) for source in inputs
+    ):
+        # A logical fill can look exactly representable after intermediate
+        # arithmetic already lost precision. Only a load or an explicit fill
+        # establishes the lane value directly before materialization or promotion.
+        return None
+    if value == 0:
+        return value
+    return (
+        value if all(_stack_fill_fits_dtype(value, dtype) for dtype in dtypes) else None
+    )
 
 
 stack_lowering = register_lowering(
