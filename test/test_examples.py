@@ -37,6 +37,7 @@ from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfPallas
@@ -1136,6 +1137,35 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="causal_attention_output",
             block_sizes=[1, 64, 32],
         )
+
+    @skipIfCute(
+        "CuTe refuses the online-softmax matmul: no complete staged lane schedule"
+    )
+    @xfailIfPallasInterpret(
+        "pallas-interpret's pipeline slice size is not concrete when the "
+        "key tile does not divide T"
+    )
+    def test_mla_attention(self):
+        """Unequal Q/K vs V width, including a key tile that does not divide T."""
+        mod = import_path(EXAMPLES_DIR / "mla_attention.py")
+        # Use the attention-suite defaults on Pallas.
+        atol, rtol = (1e-1, 1e-2) if _get_backend() == "pallas" else (2e-4, 2e-3)
+        for causal in (False, True):
+            torch.manual_seed(0)
+            q, k, v, dh = mod._make_mla_inputs()
+            self.assertEqual(q.shape[-1], k.shape[-1])
+            self.assertNotEqual(q.shape[-1], v.shape[-1])
+            self.assertEqual(v.shape[-1], dh)
+            self.assertNotEqual(q.shape[-2] % 8, 0)
+            check_example(
+                "mla_attention",
+                (q, k, v, causal),
+                mod._oracle(q, k, v, causal),
+                fn_name="mla_attention",
+                block_sizes=[1, 4, 8],
+                atol=atol,
+                rtol=rtol,
+            )
 
     def test_biased_attention_output(self):
         args = (
