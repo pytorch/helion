@@ -11,6 +11,8 @@ the view's."""
 
 from __future__ import annotations
 
+import functools
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,6 +21,8 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.metal._constants import NIBBLE_PAD
+from helion._compiler.metal.metal_jit import _MetalKernel
+from helion._compiler.metal.metal_jit import _spans_fit
 from helion._compiler.metal.nibble_stage_heuristic import MIN_ROWS
 from helion._compiler.metal.nibble_stage_heuristic import MetalNibbleStageHeuristic
 from helion._compiler.metal.search_surface import METAL_MPP_STAGE_BUFFERS
@@ -28,6 +32,7 @@ from helion._compiler.metal.search_surface import steps_fit
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.metal import render_msl
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
@@ -358,7 +363,7 @@ def test_two_tiles_pipeline_the_copy(kernel: str) -> None:
     assert "const int _nx = offset_2 + _BLOCK_SIZE_2;" in loop
     if kernel == "steps":
         assert (
-            "floordiv_nx = c10::metal::floor_divide(static_cast<long>(_nx), 256)"
+            "_nx_floordiv = c10::metal::floor_divide(static_cast<long>(_nx), 256)"
             in loop
         )
     # The loop's one barrier, after the next K tile's loads, and one after
@@ -367,6 +372,22 @@ def test_two_tiles_pipeline_the_copy(kernel: str) -> None:
     assert body.count("threadgroup_barrier") == 1
     assert body.index("_mpp_nib_pf[_i] = *(device") < body.index("threadgroup_barrier")
     assert after.lstrip().startswith("threadgroup_barrier")
+
+
+@functools.cache
+def _stepped_msl(buffers: int) -> str:
+    """``w4a8_steps``' stepped form at 128 rows over ``buffers`` tiles,
+    rendered once for the module's tests."""
+    return render_msl(
+        w4a8_steps,
+        _w4a8_args(128),
+        helion.Config(
+            block_sizes=[64, 64],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=buffers,
+        ),
+    )
 
 
 @pytest.mark.parametrize("buffers", [1, 2])
@@ -380,16 +401,7 @@ def test_stepped_form(buffers: int) -> None:
     ran 1.4 to 2.6 times as long (M5 Max).  With two tiles each thread
     writes and reads a K tile's halves by row, one barrier a half; with one,
     the copy runs between two barriers."""
-    msl = render_msl(
-        w4a8_steps,
-        _w4a8_args(128),
-        helion.Config(
-            block_sizes=[64, 64],
-            num_warps=4,
-            metal_mpp_stage_nibbles=3,
-            metal_mpp_stage_buffers=buffers,
-        ),
-    )
+    msl = _stepped_msl(buffers)
     assert "tensor<device int4b_format" not in msl
     assert (
         "matmul2d<matmul2d_descriptor(16, 64, 32, false, true, false, "
@@ -398,30 +410,214 @@ def test_stepped_form(buffers: int) -> None:
     assert "_d[0] = ((_u & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;" in msl
     assert "_d[1] = (((_u >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;" in msl
     assert "uint _g0w0_1;" in msl and "if (_g0al) {" in msl
-    loop = "_h" if buffers == 2 else "_sq"
+    loop = "_g0h" if buffers == 2 else "_g0q"
+    # With two tiles, each copy of the loop versioned on its reads'
+    # alignment (test_stepped_loop_versioned_on_alignment) sits one block in.
     rolled = (
         f"#pragma clang loop unroll(disable)\n"
-        f"{' ' * 12}for (int {loop} = 0; {loop} < 2; {loop}++) {{"
+        f"{' ' * (16 if buffers == 2 else 12)}for (int {loop} = 0; {loop} < 2; "
+        f"{loop}++) {{"
     )
     assert rolled in msl
     steps = "#pragma clang loop unroll(full)\n"
-    assert msl.count("for (int _s = 0; _s < 4; _s++) {") == 2
-    assert "_s < 8" not in msl and steps in msl
+    # The aligned copy's steps, and the other copy's two versions of them.
+    assert msl.count("for (int _g0st = 0; _g0st < 4; _g0st++) {") == 2 + (buffers == 2)
+    assert "_g0st < 8" not in msl and steps in msl
     _, loop = msl.split("for (int offset_2", 1)
     body, after = loop.split("\n    }\n", 1)
     if buffers == 2:
         slots = 64 * (128 + NIBBLE_PAD) // 4
         assert f"threadgroup uint _mpp_nib[{2 * slots}]" in msl
-        # One barrier a half, and one after the loop.
-        assert body.count("threadgroup_barrier") == 1
+        # One barrier a half in each copy, and one after the loop.
+        assert body.count("threadgroup_barrier") == 2
         assert after.lstrip().startswith("threadgroup_barrier")
         assert "const uint _r = (tid[0]" in body
         # Each thread's activation words of the next K tile's first step.
-        assert ": (offset_2 + _BLOCK_SIZE_2 < 512 ? 256 : _kk);" in body.replace(
+        assert ": (offset_2 + _BLOCK_SIZE_2 < 512 ? 256 : _g0kk);" in body.replace(
             "(offset_2) + (_BLOCK_SIZE_2) < (512)", "offset_2 + _BLOCK_SIZE_2 < 512"
         )
     else:
         assert body.count("threadgroup_barrier") == 2
+
+
+_STEPPED = helion.Config(
+    block_sizes=[64, 64],
+    num_warps=4,
+    metal_mpp_stage_nibbles=3,
+    metal_mpp_stage_buffers=2,
+)
+
+
+def test_dynamic_shapes_keep_64_bits() -> None:
+    """Only a kernel compiled with static shapes carries the 32-bit marker
+    (``_METAL_INDEX_32``): one compiled with dynamic shapes runs its shader
+    at sizes it can't bound, an export's included."""
+    for static in (True, False):
+        kernel = helion.kernel(
+            w4a8_steps.fn,
+            backend="metal",
+            static_shapes=static,
+            index_dtype=torch.int32,
+        )
+        code = cpu_bind(kernel, _w4a8_args(128)).to_triton_code(_STEPPED)
+        assert ("_METAL_INDEX_32 = True" in code) == static
+
+
+@helion.kernel(**S)
+def w4a8_steps_named(
+    _g0kal: torch.Tensor, _mpp_b_vec: torch.Tensor, _nx: torch.Tensor
+) -> torch.Tensor:
+    """``w4a8_steps`` with its arguments named like the stepped form's
+    alignment flag, its code stage's names and its prefetch's offset."""
+    m, k = _g0kal.size()
+    n = _mpp_b_vec.size(1)
+    out = torch.empty([m, n], dtype=F32, device=_g0kal.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=F32)
+        for tk in hl.tile(k, block_size=256):
+            byte = _mpp_b_vec[tk.begin // 256, tn, (tk.index - tk.begin) // 2].to(I32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(_g0kal[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=I32)
+            acc = acc + d.to(F32) * _nx[tk.begin // 256, tn][None, :]
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def w4a8_steps_temps(
+    _h: torch.Tensor, _nt: torch.Tensor, _cur: torch.Tensor
+) -> torch.Tensor:
+    """``w4a8_steps`` with its arguments named like the temporaries the
+    stepped form's halves loop once declared beside the next K tile's
+    prefetch, which reads the codes' argument."""
+    m, k = _h.size()
+    n = _nt.size(1)
+    out = torch.empty([m, n], dtype=F32, device=_h.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=F32)
+        for tk in hl.tile(k, block_size=256):
+            byte = _nt[tk.begin // 256, tn, (tk.index - tk.begin) // 2].to(I32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(_h[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=I32)
+            acc = acc + d.to(F32) * _cur[tk.begin // 256, tn][None, :]
+        out[tm, tn] = acc
+    return out
+
+
+def test_stepped_names_avoid_the_kernels_own() -> None:
+    """The staged and stepped forms name what they declare beside the
+    kernel's own names from roots that none of the kernel's identifiers
+    starts with (``EmitState.fresh``): arguments named like those names keep
+    theirs, the forms' take longer roots, and every name is declared once."""
+    staged = helion.Config(
+        block_sizes=[64, 64],
+        num_warps=4,
+        metal_mpp_stage_nibbles=2,
+        metal_mpp_stage_buffers=2,
+    )
+    renders = {}
+    for kernel, names in (
+        (w4a8_steps_named, ("_g0kal", "_mpp_b_vec", "_nx")),
+        (w4a8_steps_temps, ("_h", "_nt", "_cur")),
+    ):
+        for form, config in (("stepped", _STEPPED), ("staged", staged)):
+            msl = renders[kernel.name, form] = render_msl(
+                kernel, _w4a8_args(128), config
+            )
+            for name in names:
+                assert re.search(rf"\b{name} \[\[buffer\(\d+\)\]\]", msl), name
+                # Only the argument declares it.
+                assert not re.search(rf"(int|bool|uint\*|auto) {name}\b", msl), name
+    msl = renders[w4a8_steps_named.name, "stepped"]
+    assert "bool _g0_kal = false;" in msl
+    assert "const bool _mpp_b___vec = " in msl
+    assert "const int _nx_ = " in msl
+    # The staged form's op reads its handles by the names they're declared under.
+    msl = renders[w4a8_steps_named.name, "staged"]
+    assert "auto _mpp_b__ = tensor<threadgroup" in msl
+    assert re.search(r"_mpp_op_\d+\.run\(_mpp_a, _mpp_b__, ", msl)
+
+
+def test_stepped_loop_versioned_on_alignment() -> None:
+    """With two tiles, the stepped form's reads are as aligned at every K
+    tile as at the first (K's origin, the loop's offset, steps by a multiple
+    of the words; the codes' outer index moves by whole chunks): the first
+    K tile's tests, made before the loop, pick its copy whose reads take no
+    test or fallback, or the loop as it is.  With one tile the loop isn't
+    versioned."""
+    msl = _stepped_msl(2)
+    before, loops = msl.split("    if (_g0kal && _mpp_nib_kal) {\n", 1)
+    assert "bool _mpp_nib_kal = false;" in before
+    assert "_mpp_nib_kal = _mpp_b_vec;" in before
+    assert "bool _g0kal = false;" in before and "_g0kal = _g0al;" in before
+    aligned, plain = loops.split("\n    } else {\n", 1)
+    assert aligned.count("for (int offset_2") == plain.count("for (int offset_2") == 1
+    assert "if (_g0al)" not in aligned and "if (_mpp_b_vec)" not in aligned
+    assert "_mpp_nib_pf[_i] = *(device const uint4*)_p;" in aligned
+    assert "if (_g0al) {" in plain and "if (_mpp_b_vec)" in plain
+    assert "//@helion" not in msl
+    msl = _stepped_msl(1)
+    assert "_kal" not in msl and "//@helion" not in msl
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_stepped_form_offsets_in_the_kernels_index_width(
+    index_dtype: torch.dtype,
+) -> None:
+    """A kernel indexed in 32 bits offsets the stepped form's activation
+    words and code chunks in 32 bits, its bounds and liveness tests kept in
+    64, and divides its K tile's offset into the group index in 32 bits
+    (``msl_ast_walker.index_quotients``); a 64-bit one keeps them 64-bit."""
+    narrow = index_dtype == torch.int32
+    kernel = with_index_type(w4a8_steps, index_dtype)
+    msl = render_msl(kernel, _w4a8_args(128), _STEPPED)
+    assert ("const int _g0s = (int)(512);" in msl) == narrow
+    assert ("const long _g0s = (long)(512);" in msl) != narrow
+    assert ("(uint)((long)(offset_0)) * (uint)(512)" in msl) == narrow
+    assert ("const uint _mpp_b_row = (uint)(256) / 2u;" in msl) == narrow
+    assert ("_mpp_b_src + (_r * _mpp_b_row + _c * 16u)" in msl) == narrow
+    assert "const bool _mpp_b_ok = 0 <= _mpp_b_x0 && _mpp_b_x0 < (long)(2);" in msl
+    width = "int" if narrow else "long"
+    # The K loop's quotient, and the prefetch's at the next K tile's offset.
+    assert (
+        f"auto floordiv = c10::metal::floor_divide(static_cast<{width}>(offset_2), 256);"
+        in msl
+    )
+    assert (
+        f"auto _nx_floordiv = c10::metal::floor_divide(static_cast<{width}>(_nx), 256);"
+        in msl
+    )
+
+
+def test_stepped_form_keeps_64_bits_past_a_tensors_span() -> None:
+    """32-bit indexing checks a tensor's ``numel``, which a strided view's
+    offsets may pass: with the codes' K steps 2**31 bytes apart, or a K
+    loop over the 4-bit view rather than stepped, the offsets and the
+    quotient keep 64 bits."""
+    kernel = with_index_type(w4a8_steps)
+    xq, wks, s = _w4a8_args(128)
+    # Meta tensors: the view's span, without its storage.
+    meta = torch.device("meta")
+    wide = torch.empty_strided(
+        wks.size(), (2**31, 128, 1), dtype=wks.dtype, device=meta
+    )
+    assert _spans_fit((xq, wks, s)) and not _spans_fit((xq, wide, s))
+    msl = render_msl(kernel, (xq.to(meta), wide, s.to(meta)), _STEPPED)
+    assert "const long _g0s = (long)(512);" in msl
+    assert "static_cast<long>(offset_2), 256)" in msl
+    view = render_msl(kernel, (xq, wks, s), helion.Config(block_sizes=[64, 64]))
+    assert "tensor<device int4b_format" in view
+    assert "static_cast<long>(offset_2), 256)" in view
+    # The launch keys on the spans where the shader depends on them.
+    for config, keyed in (
+        (_STEPPED, True),
+        (helion.Config(block_sizes=[64, 64]), False),
+    ):
+        entry = kernel.bind((xq, wks, s)).compile_config(config)
+        (launched,) = (
+            v for v in entry.__globals__.values() if isinstance(v, _MetalKernel)
+        )
+        assert launched._keys_spans == keyed
 
 
 def test_two_tiles_barrier_before_an_enclosing_loops_next_entry() -> None:
@@ -558,11 +754,11 @@ def test_stepped_words_carried_only_over_fixed_rows() -> None:
     head, loop = fixed.split("for (int offset_2", 1)
     assert "_g0w0_0;" in head
     # The last step reads the next K tile's first words, a block of codes on.
-    assert "? 128 : _kk" in loop
+    assert "? 128 : _g0kk" in loop
     moving = render_msl(codes_acc_moving, _codes_args(64, torch.int8), config)
     head, loop = moving.split("for (int offset_2", 1)
     assert "_g0w0_0;" not in head
-    assert "_g0w0_0;" in loop and "? 128 : _kk" not in loop
+    assert "_g0w0_0;" in loop and "? 128 : _g0kk" not in loop
 
 
 def test_stepped_rows_past_the_live_ones_masked_by_word() -> None:

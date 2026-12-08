@@ -51,6 +51,7 @@ import torch
 from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import NO_FP_CONTRACTION_GLOBAL
@@ -115,6 +116,7 @@ from .mpp_support import mpp_preamble
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
+from .msl_ast_walker import index_quotients
 from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
 from .msl_expr import PHILOX_UNIFORM
@@ -289,6 +291,8 @@ class _MetalKernel:
             key = (*key, tuple(_constant_base(arg) for arg in args))
         if self._completes_tiles():
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
+        if self._keys_spans:
+            key = (*key, _spans_fit(args))
         plan = self._plans.get(key)
         if plan is None:
             plan = self._plans[key] = self._plan(block_dims, args, by_value)
@@ -311,6 +315,15 @@ class _MetalKernel:
     @functools.cached_property
     def _has_atomic_add(self) -> bool:
         return any(is_atomic_add(node) for node in ast.walk(self._fn_def()))
+
+    @functools.cached_property
+    def _keys_spans(self) -> bool:
+        """Whether the shader depends on whether the tensors' spans fit 32
+        bits (:func:`_spans_fit`): a kernel indexed in 32 bits whose stepped
+        form offsets its views in 32 bits where they do."""
+        return self._fn.__globals__.get(INDEX_32_GLOBAL) is True and _stepped_runs(
+            self._fn_def().body
+        )
 
     @functools.cached_property
     def _keys_lane_relations(self) -> bool:
@@ -769,6 +782,23 @@ class _DropTritonHints(ast.NodeTransformer):
 
 class _PairOptimizationUnavailable(exc.BackendUnsupported):
     """An optional compensated render cannot preserve collective participation or fit scratch."""
+
+
+def _spans_fit(args: tuple[object, ...]) -> bool:
+    """Whether every tensor argument's elements lie within 2**31 of its
+    base: the offsets of a kernel indexed in 32 bits then fit wherever its
+    strides lead, not only within its ``numel``, which is what the kernel's
+    index width checks.  The launch keys on it where the shader depends on
+    it (``_MetalKernel._keys_spans``)."""
+    for arg in args:
+        if isinstance(arg, torch.Tensor) and arg.numel():
+            span = sum(
+                (size - 1) * abs(stride)
+                for size, stride in zip(arg.size(), arg.stride(), strict=True)
+            )
+            if span > torch.iinfo(torch.int32).max:
+                return False
+    return True
 
 
 def _generate_msl_kernel(
@@ -1311,6 +1341,10 @@ def _generate_msl_kernel(
     # globals.
     scratch = [(dtype, name, slots) for name, dtype, slots in threadgroup_buffers]
 
+    # The stepped form's kernels only: over the 4-bit view form's W4A8 GEMMs
+    # the 32-bit quotient ran 0.99-1.05x as fast on the M5 Max, but 0.92x on
+    # MG1.5's qkv projection at 32 rows (a split-K GEMM).
+    index32 = fn_globals.get(INDEX_32_GLOBAL) is True and stepped and _spans_fit(args)
     state = EmitState(
         declared={
             *block_sizes,
@@ -1335,6 +1369,12 @@ def _generate_msl_kernel(
         on_gpu=any(
             isinstance(arg, torch.Tensor) and arg.device.type == "mps" for arg in args
         ),
+        taken=frozenset(param_names)
+        | {
+            node.id
+            for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
+            if isinstance(node, ast.Name)
+        },
         tensor_types=tensor_types,
         threads=(
             None
@@ -1344,6 +1384,9 @@ def _generate_msl_kernel(
         mpp_lines=mpp_line_layouts,
         mpp_rows=mpp_line_rows,
         fast_folds=fast_math,
+        quotients=index_quotients(body_stmts) if index32 else {},
+        index32=index32,
+        block_sizes=block_sizes,
     )
 
     body: list[str] = []
