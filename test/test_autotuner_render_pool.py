@@ -59,13 +59,6 @@ def _make_bound(**settings: object) -> tuple[object, tuple[torch.Tensor, torch.T
         "autotune_baseline_fn": operator.add,
         "autotune_random_seed": 1234,
         "autotune_progress_bar": False,
-        # The defaults the tests assume, whatever the environment sets
-        # (HELION_AUTOTUNE_PRECOMPILE, _COMPILE_TIMEOUT, _BUDGET_SECONDS):
-        # render workers need the fork mode, and the tests read the default
-        # timeout and search without a budget.
-        "autotune_precompile": "fork",
-        "autotune_compile_timeout": 60,
-        "autotune_budget_seconds": None,
         **settings,
     }
 
@@ -595,8 +588,7 @@ class TestRenderPool(TestCase):
     def test_worker_errors_fall_back_and_disable_the_workers_after_a_streak(
         self,
     ) -> None:
-        # A worker for every config: a config without one stays pending.
-        bound, args = _make_bound(autotune_precompile_jobs=6)
+        bound, args = _make_bound()
         search = PatternSearch(bound, args, initial_population=6, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -647,7 +639,8 @@ class TestRenderPool(TestCase):
         self.assertIn("tensor data is not readable here", streak[0])
 
     def test_worker_result_that_does_not_load_falls_back_to_the_parent(self) -> None:
-        bound, args = _make_bound()
+        # Render workers are forked: another precompile mode has no pool.
+        bound, args = _make_bound(autotune_precompile="fork")
         search = PatternSearch(bound, args, initial_population=6, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -733,9 +726,7 @@ class TestRenderPool(TestCase):
         self.assertFalse(provider._render_pool_enabled())
 
     def test_budget_cut_cancels_workers_in_flight(self) -> None:
-        # A worker for every config, whatever the host's CPU count or
-        # HELION_AUTOTUNE_PRECOMPILE_JOBS: a config without one stays pending.
-        bound, args = _make_bound(autotune_precompile_jobs=8)
+        bound, args = _make_bound()
         search = PatternSearch(bound, args, initial_population=8, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -773,8 +764,7 @@ class TestRenderPool(TestCase):
         )
 
     def test_exception_in_the_batch_still_stops_the_workers(self) -> None:
-        # A worker for every config: a config without one stays pending.
-        bound, args = _make_bound(autotune_precompile_jobs=6)
+        bound, args = _make_bound()
         search = PatternSearch(bound, args, initial_population=6, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -818,8 +808,7 @@ class TestRenderPool(TestCase):
         parent_renders.assert_not_called()
 
     def test_render_jobs_follow_affinity_and_local_ranks(self) -> None:
-        # The default count, not the one HELION_AUTOTUNE_PRECOMPILE_JOBS may set.
-        bound, args = _make_bound(autotune_precompile_jobs=None)
+        bound, args = _make_bound()
         search = PatternSearch(bound, args, initial_population=2)
         search._prepare()
         provider = search.benchmark_provider
