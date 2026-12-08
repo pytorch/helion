@@ -2,12 +2,10 @@
 Pretuned SM120 config for the NVFP4-KV prefill attention ``nvfp4_kv_attention_sm120`` (Helion CuTe backend).
 
 The kernel lowers to the SM120 attention plan, whose knobs are the key block (``cute_nvfp4_attn_bn``), the sweep
-direction (``cute_nvfp4_attn_rev``: newest keys first) and the warps per CTA (``cute_nvfp4_attn_warps``).  On an
-RTX 5080, of their 16 combinations, BN 64, newest keys first and 4 warps (the plan's defaults) was the fastest, or
-within 1% of it, at each of the entry's four cases (sliding and global layers at kv_len 4096 and 8192; three
-interleaved rounds of ``do_bench`` with the L2 flushed), so both layer kinds take it.  The plan replaces the
-kernel's whole root, so ``block_sizes`` (which a config must still give, one per block size of the kernel) are
-inert: normalization collapses them to their defaults.
+direction (``cute_nvfp4_attn_rev``: newest keys first) and the warps per CTA (``cute_nvfp4_attn_warps``).  Both
+layer kinds take the plan's defaults: BN 64, newest keys first and 4 warps.  The plan replaces the kernel's whole
+root, so ``block_sizes`` (which a config must still give, one per block size of the kernel) are inert:
+normalization collapses them to their defaults.
 
 Provides, for kernel nvfp4_kv_attention_sm120:
 - key_nvfp4_kv_attention_sm120(*args): config index (also the runtime cache key)

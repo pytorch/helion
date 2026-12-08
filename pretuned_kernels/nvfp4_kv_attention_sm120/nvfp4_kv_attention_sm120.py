@@ -8,20 +8,6 @@ device tensor ``[kv_len, q_offset]``, so one compiled kernel serves every chunk 
 a copy of ``helion._testing.nvfp4_kv_attention.nvfp4_kv_prefill_attention`` (its E2M1 decode imported from
 there), kept identical to it by ``test_pretuned_sm120``: the AOT runtime finds a kernel's heuristic beside the file
 that defines it.
-
-On SM120 the CuTe backend proves the kernel op for op (``helion._compiler.cute.nvfp4_attention_sm120``) and
-replaces it with one launch of a flash-attention kernel: f16 ``mma.sync`` with the K and V tiles decoded in
-registers (``cvt.rn.f16x2.e2m1x2``), every decoded tile feeding the ``Hq / Hkv`` q heads of its kv head. The
-checked-in heuristic (``_helion_aot_nvfp4_kv_attention_sm120_cuda_sm120.py``) holds the key block, sweep direction
-and warps that a sweep on an RTX 5080 selected. The entry ships no heuristic for another GPU, so ``pretuned_kernels/run.py`` runs it on
-SM120 alone.
-
-The cases are the model's prefill (32 q / 2 kv heads of 128, 4096 queries; sliding layers a 2048-key window over a
-6143-slot ring, global layers an 8192-position cache) at kv_len 4096 and 8192 (the second 4096-token chunk). The
-baselines read a BF16 copy of the decoded cache in position order with its kv heads expanded to the q heads (made
-once per case, outside the timed region; four times the cache's size, before the expansion): PyTorch's
-``scaled_dot_product_attention`` with a boolean mask of the visible keys, and ``flex_attention`` compiled with the
-same mask as a block mask.
 """
 
 from __future__ import annotations
@@ -244,12 +230,7 @@ def baselines(args: tuple[object, ...]) -> list[tuple[str, Callable[[], object]]
 
 
 def use_cudagraph() -> bool:
-    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py).
-
-    True, as for the SM120 GEMM entries: main() captures each implementation's call in a CUDA graph once per case
-    and times the replays (``_bench.bench_pre_captured_cudagraphs``: the L2 cleared before each replay, the
-    implementations in a balanced order). A prefill call takes milliseconds, so a replay and an uncaptured call read
-    the same."""
+    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py)."""
     return True
 
 

@@ -5,18 +5,6 @@ backend.
 two per byte, low nibble first (``x [M, K / 2]``, ``w [N, K / 2]``, ``uint8``), each 16 consecutive K values
 sharing one E4M3 scale (``sx [M, K / 16]``, ``sw [N, K / 16]``), an FP32 scale per activation row ``g [M]`` and a
 per-tensor weight scale ``pts [1]``: the row-scale form of ExecuTorch's NVFP4 linear.
-
-On SM120 the CuTe backend proves the kernel and lowers it to its native plan
-(``helion._compiler.cute.nvfp4_sm120``): a warp-level block-scaled ``mma.sync`` GEMM (E2M1 x E2M1, UE4M3 scales)
-with TMA operand loads and the scales applied in its epilogue, fed by a kernel that copies the scales into the
-GEMM's blocked layout. The checked-in heuristic (``_helion_aot_nvfp4_gemm_sm120_cuda_sm120.py``) holds the CTA
-tile K (``cute_scaled_tile_k``) that a sweep on an RTX 5080 selected. The entry ships no heuristic for another GPU, so
-``pretuned_kernels/run.py`` runs it on SM120 alone.
-
-The shapes are an ExecuTorch NVFP4 LLM's MLP projections (hidden 6656, intermediate 19968: one half of the
-gate | up projection, N 19968 and K 6656, and the down projection, N 6656 and K 19968) at 16, 512 and 4096
-tokens. The baseline is ``torch._scaled_mm`` (cuBLASLt NVFP4) followed by an in-place multiply of its BF16 output
-by ``g * pts``; its scales are blocked and ``g * pts`` formed once per shape, outside the timed region.
 """
 
 from __future__ import annotations
@@ -162,12 +150,7 @@ def baselines(args: tuple[torch.Tensor, ...]) -> list[tuple[str, Callable[[], ob
 
 
 def use_cudagraph() -> bool:
-    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py).
-
-    True: main() captures each implementation's call in a CUDA graph once per shape and times the replays
-    (``_bench.bench_pre_captured_cudagraphs``: the L2 cleared before each replay, the implementations in a balanced
-    order), as a serving engine replays its decode step; the small shapes would otherwise include the host's
-    launch time."""
+    """Whether main() benchmarks under CUDA graphs (read by pretuned_kernels/run.py)."""
     return True
 
 
