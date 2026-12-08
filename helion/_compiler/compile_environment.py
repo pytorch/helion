@@ -4021,6 +4021,8 @@ class CompileEnvironment:
         assert outer_se is not None
         expr = s.node.expr
         assert isinstance(expr, sympy.Expr)
+        if isinstance(expr, sympy.Integer):
+            return int(expr)
         cache_key = (id(outer_se), expr)
         cached = self._foreign_symint_cache.get(cache_key)
         if cached is not None:

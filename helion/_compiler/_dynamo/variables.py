@@ -10,6 +10,7 @@ from typing import NamedTuple
 from typing import Sequence
 from typing import cast
 
+import sympy
 import torch
 from torch._dynamo import variables
 from torch._dynamo.guards import install_guard
@@ -23,6 +24,7 @@ from torch._dynamo.variables.lists import ListVariable
 from torch._dynamo.variables.lists import TupleVariable
 from torch._prims_common import make_contiguous_strides_for
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import guard_int
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 import torch.utils._pytree as pytree
 
@@ -1494,6 +1496,34 @@ def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | 
     return [None for _ in pytree.tree_leaves(result)]
 
 
+def _guard_specialized_symints(
+    args: Sequence[object], fake_args: Sequence[object]
+) -> bool:
+    """Guard foreign SymInts that Helion specialized into constants."""
+    guarded = False
+    for orig_arg, fake_arg in zip(args, fake_args, strict=True):
+        orig_leaves, orig_spec = pytree.tree_flatten(orig_arg)
+        fake_leaves, fake_spec = pytree.tree_flatten(fake_arg)
+        if orig_spec != fake_spec:
+            continue
+        for orig, fake in zip(orig_leaves, fake_leaves, strict=True):
+            if isinstance(orig, torch.Tensor) and isinstance(fake, torch.Tensor):
+                orig_vals = orig.shape + orig.stride()
+                fake_vals = fake.shape + fake.stride()
+            else:
+                orig_vals, fake_vals = (orig,), (fake,)
+            for orig_s, fake_s in zip(orig_vals, fake_vals, strict=True):
+                if (
+                    isinstance(orig_s, torch.SymInt)
+                    and not isinstance(orig_s.node.expr, sympy.Integer)
+                    and isinstance(fake_s, torch.SymInt)
+                    and isinstance(fake_s.node.expr, sympy.Integer)
+                ):
+                    guard_int(orig_s)
+                    guarded = True
+    return guarded
+
+
 def infer_output_spec(
     kernel: Kernel,
     args: tuple[Any, ...],
@@ -1512,6 +1542,10 @@ def infer_output_spec(
 
     # Dynamo capture must not publish fake-tensor-derived bounds into eager caches.
     bound = kernel._bind_isolated(args)
+    # Propagate Helion specializations to Dynamo's ShapeEnv so Dynamo guards those dims
+    # and capture/lowering agree on their concrete values.
+    if bound.env.specialized_vars and _guard_specialized_symints(args, bound.fake_args):
+        bound = kernel._bind_isolated(args)
     assert bound.host_function, "kernel binding succeeded but host_function is None"
     _refuse_store_calls_on_stack_tensors(bound.host_function.body)
     # Any user global can be rebound or mutated between capture and lowering.

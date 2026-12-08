@@ -3398,6 +3398,40 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                         allow_torch_compile_fusion=allow_torch_compile_fusion,
                     )
 
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_specialize(self):
+        """hl.specialize on dynamic dims installs Dynamo guards and matches lowering."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_add_d(x: torch.Tensor) -> torch.Tensor:
+            m, d = x.shape
+            d = hl.specialize(d)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = x[tile_m, :] + d
+            return out
+
+        torch._dynamo.reset()
+        with fresh_cache():
+            # Start at d=64 (Inductor's placeholder default), then d=32 to catch
+            # both missing Dynamo guards (stale 64) and capture/lowering mismatch.
+            compiled = torch.compile(
+                k_add_d, fullgraph=True, backend="inductor", dynamic=True
+            )
+            for m, d in ((4, 64), (7, 32)):
+                x = torch.randn(m, d, device=DEVICE, dtype=torch.float32)
+                torch.testing.assert_close(compiled(x), x + d)
+
+            compiled_sliced = torch.compile(
+                lambda x: k_add_d(x[:, 1:].contiguous()),
+                fullgraph=True,
+                backend="inductor",
+                dynamic=True,
+            )
+            for m, d in ((4, 17), (6, 33)):
+                x = torch.randn(m, d, device=DEVICE, dtype=torch.float32)
+                torch.testing.assert_close(compiled_sliced(x), x[:, 1:] + (d - 1))
+
     @parametrize("allow_torch_compile_fusion", (True, False))
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_size_one_input(self, allow_torch_compile_fusion):
