@@ -5781,11 +5781,13 @@ def _merged_parts(
             "parts lie over another dim (only a load at a widened hl.arange() or "
             "a torch.stack merged into K is held as parts over K)"
         )
+    # A dim that hl.specialize fixed keeps a SymInt size under dynamic shapes;
+    # what counts is that its length is known to be the tile's.
     if not (
         pos in (0, 1)
         and info.reduction
-        and isinstance(info.size, int)
-        and value.factor * info.size == tile[pos]
+        and isinstance(info.size, (int, torch.SymInt))
+        and env.known_equal(value.factor * info.size, tile[pos])
     ):
         raise metal_unsupported(
             f"a staged MPP operand held as {value.factor} parts over a block of "

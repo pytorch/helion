@@ -28,6 +28,7 @@ from helion._testing.metal_words import words_attention
 from helion._testing.metal_words import words_attention_whole
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
+from helion._testing.metal_words import words_rhs_k_specialized
 from helion._testing.metal_words import words_rhs_k_tiled
 from helion._testing.metal_words import words_rhs_n
 from helion._testing.metal_words import words_two_matmuls
@@ -230,19 +231,22 @@ class TestStackedOperands:
             torch.zeros(100, 16, dtype=I32),
         )
         msl = render_msl(words_rhs_k, args, _mpp(block_sizes=[16, 32], num_warps=4))
-        assert "matmul2d_descriptor(16, 32, 128, false, true, " in msl, msl
-        for r in (0, 4):
-            assert re.search(
-                _STAGE_RUN + r"\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
-                rf"\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\)\)\]\)",
-                msl,
-            ), msl
-        assert re.search(
-            r"_mpp_b = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>"
-            r"\(_mpp_tile, dextents<int32_t, 2>\([^;]*128\), 32\), "
-            r"metal::array<int32_t, 2>\(\{1, 128\}\)\);",
-            msl,
-        ), msl
+        _assert_parts_over_k(msl, "_mpp_tile")
+
+    def test_parts_over_a_specialized_dim(self) -> None:
+        # Under dynamic shapes the words' dim, fixed by hl.specialize, keeps a
+        # SymInt size known to be 16: its parts are still the rhs's whole K,
+        # staged as with static shapes (into a buffer of its own: q is staged
+        # apart under dynamic shapes).
+        args = (
+            torch.zeros(37, 128, dtype=torch.float16),
+            torch.zeros(100, 16, dtype=I32),
+        )
+        config = _mpp(block_sizes=[16, 32], num_warps=4)
+        _assert_parts_over_k(render_msl(words_rhs_k_specialized, args, config))
+        # One binding for another N.
+        other = (args[0], torch.zeros(75, 16, dtype=I32))
+        assert words_rhs_k_specialized.bind(other) is words_rhs_k_specialized.bind(args)
 
 
 class TestKMajor:
@@ -283,6 +287,29 @@ class TestKMajor:
 #: A run of four staging writes stored as one vector
 #: (``msl_ast_walker._stage_runs``), up to its index into the tile.
 _STAGE_RUN = r"\*\(\(threadgroup vec<half, 4>\*\)&_mpp_tile\["
+
+
+def _assert_parts_over_k(msl: str, buffer: str | None = None) -> None:
+    """The rhs of ``words_rhs_k``'s op is its whole K (128), staged K-major
+    and read transposed: parts 0-3 and 4-7 of word w at rows 8 w and 8 w + 4
+    of column n, as runs of four into the staged tile the op's rhs reads
+    (``buffer``, when given)."""
+    assert "matmul2d_descriptor(16, 32, 128, false, true, " in msl, msl
+    rhs = re.search(
+        r"_mpp_b = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>"
+        r"\((_mpp_tile(?:_\d+)?), dextents<int32_t, 2>\([^;]*128\), 32\), "
+        r"metal::array<int32_t, 2>\(\{1, 128\}\)\);",
+        msl,
+    )
+    assert rhs is not None, msl
+    assert buffer is None or rhs.group(1) == buffer, msl
+    for r in (0, 4):
+        assert re.search(
+            rf"\*\(\(threadgroup vec<half, 4>\*\)&{rhs.group(1)}\["
+            r"\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
+            rf"\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\)\)\]\)",
+            msl,
+        ), msl
 
 
 def _dealt(msl: str, axis: int, extent: int) -> list[str]:

@@ -102,7 +102,10 @@ def words_rhs_n(p: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
 def words_rhs_k(q: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
     """q [M, 128] fp16 @ the codes of words [N, 16], transposed to [128, N]:
     each word's 8 codes, stacked into the ``:`` dim of the words, are the
-    rhs's whole K, as attention's dequantized keys."""
+    rhs's whole K, as attention's dequantized keys.  (The ``hl.specialize``
+    calls matter only under dynamic shapes: ``words_rhs_k_specialized``.)"""
+    hl.specialize(q.size(1))
+    hl.specialize(words.size(1))
     m = q.size(0)
     n = words.size(0)
     out = torch.empty([m, n], dtype=F32, device=q.device)
@@ -114,6 +117,13 @@ def words_rhs_k(q: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
         b = torch.stack(nibbles(w, q.dtype), dim=1).reshape([128, w.size(1)])
         out[tile_m, tile_n] = hl.dot(x, b, out_dtype=F32)
     return out
+
+
+# ``words_rhs_k`` under dynamic shapes: the words' ``:`` dim, fixed by
+# ``hl.specialize``, keeps a SymInt size, and one binding serves every N.
+words_rhs_k_specialized = helion.kernel(
+    words_rhs_k.fn, backend="metal", static_shapes=False
+)
 
 
 @helion.kernel(**S)
