@@ -18,9 +18,11 @@ Roots, in launch order (one persistent CTA per SM, TMA ring):
      rows) in 4 K splits of 1024 (12 tasks a head, 192 tasks, head-major), each
      split's partial into ``pq`` at the task's head. Every projection takes all
      rows in one task per weight tile: the weights stream once a step.
+  3b. up to 4 requests, the decay (the F_B projection of f_a) and beta per
+     (request, head), once for the head's recurrence tasks.
   4. recurrence per (request, head, 16 value rows a request) (128 tasks; 3
      requests: 64 rows, 96 tasks; past 4 requests the whole head, 128 rows, a
-     task): the decay (the F_B projection of f_a), the causal conv of q, k (all
+     task, which computes its decay and beta): the causal conv of q, k (all
      128 channels) and v (the task's rows), the q/k L2 norm and the delta rule
      over the request's T tokens in order; each token's conv window and
      recurrent state (a padding request's slot, -1: zero state, no writes).
@@ -109,18 +111,18 @@ def _psum(p, live):
     return torch.sum(p, dim=0).to(torch.bfloat16).to(torch.float32)
 
 
-def _token_operands(stg, sdec, sbeta, task, d, t, vt):
+def _token_operands(stg, sdec, sbeta, task, rh, d, t, vt):
     """Token ``t``'s recurrence operands for a task of ``vt`` value rows: q, k,
     decay [1, 128], v [vt, 1], beta (``kda_mtp``'s ``token_operands`` at any
-    value tile)."""
+    value tile; the decay and beta of the task's (request, head) ``rh``)."""
     zd = d[None, :] * 0
     j = hl.arange(vt)[:, None]
     zj = j * 0
     q = hl.load(stg, [task + zd, zd, zd + t, d[None, :]])
     k = hl.load(stg, [task + zd, zd + 1, zd + t, d[None, :]])
-    e = hl.load(sdec, [task + zd, zd + t, d[None, :]])
+    e = hl.load(sdec, [rh + zd, zd + t, d[None, :]])
     v = hl.load(stg, [task + zj, zj + 2, zj + t, j])
-    b = hl.load(sbeta, [task, t])
+    b = hl.load(sbeta, [rh, t])
     return q, k, e, v, b
 
 
@@ -198,8 +200,8 @@ def glmf_kda_tp4(
     pga,  # [8, L, 128] g_a projection's split-K partials
     pbeta,  # [8, L, 16] beta projection's split-K partials
     stg,  # [128, 3, 8, 128] per recurrence task q, k (normalized), v
-    sdec,  # [128, 8, 128] per recurrence task decay
-    sbeta,  # [128, 8] per recurrence task beta
+    sdec,  # [128, 8, 128] decay per (request, head) (a recurrence task's past 4)
+    sbeta,  # [128, 8] beta per (request, head) (a recurrence task's past 4)
     opre,  # [L, 2048] recurrence output before the gated norm
     ob,  # [T, splits, 2048 / splits] bf16: the gated norm's output (o_proj's K splits)
     symmetric_partial,  # [splits, T, 4096] bf16 symmetric memory: this rank's o_proj K-split partials
@@ -437,9 +439,61 @@ def glmf_kda_tp4(
             )
         pq[kind, sp, tile_n, tile_h.begin, :] = acc.T
 
-    # 4. per (request, head, value rows: 16 a request, a power of two): the F_B
-    # decay and beta, the conv (q, k all channels; v this task's rows), q/k L2
-    # norm, then the delta rule over the window's tokens in order. The operands
+    # 3b. up to 4 requests, per (request, head): the decay exp(-5 sigmoid(
+    # exp(A_log) (F_B(f_a) + dt))) and beta of the window's tokens, once for
+    # the head's recurrence tasks (2-8 of them, each would redo the F_B dot and
+    # reload F_B). It needs f_a only: after the q/k/v projection in source
+    # order its tasks take workers that projection's second wave leaves free.
+    # (Past 4 requests a recurrence task is a whole (request, head): one empty
+    # task here, as a root can't be absent.)
+    for dch in hl.tile(
+        [heads] if reqs == 1 else ([tokens, heads] if reqs <= 4 else [1]),
+        block_size=[1] if reqs == 1 else ([8, 1] if reqs <= 4 else [1]),
+    ):
+        if reqs <= 4:
+            h = dch[-1].begin
+            tt = hl.arange(8)
+            d = hl.arange(128)
+            zt = tt[:, None] * 0
+            live = tt < win
+            s8 = hl.arange(8)[:, None, None]
+            if reqs == 1:
+                lanes_r = tt
+                rh = h + zt
+            else:
+                tile_r = dch[0]  # the request: its 8 lanes
+                lanes_r = tile_r.index
+                rh = tile_r.id * heads + h + zt
+            fa = torch.sum(
+                hl.load(
+                    pfa,
+                    [s8, lanes_r[None, :, None], d[None, None, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )
+            braw = torch.sum(
+                hl.load(
+                    pbeta,
+                    [s8, lanes_r[None, :, None], h + zt[None, :, :]],
+                    extra_mask=live[None, :, None],
+                ),
+                dim=0,
+            )  # [8, 1]
+            fb = hl.load(f_b, [h * 128 + d[:, None], d[None, :]])  # [d, j]
+            dtb = hl.load(dt_bias, [h * 128 + zt + d[None, :]])
+            al = hl.load(a_log, [h])
+            beta = torch.sigmoid(braw.to(torch.bfloat16).to(torch.float32))
+            gate = hl.dot(fa.to(torch.bfloat16), fb.T)  # [8, 128] fp32
+            graw = gate.to(torch.bfloat16).to(torch.float32) + dtb
+            logd = lower_bound * torch.sigmoid(torch.exp(al) * graw)
+            hl.store(sdec, [rh, tt[:, None], d[None, :]], torch.exp(logd))
+            hl.store(sbeta, [rh, tt[:, None]], beta)
+
+    # 4. per (request, head, value rows: 16 a request, a power of two): (past 4
+    # requests the F_B decay and beta,) the conv (q, k all channels; v this
+    # task's rows), q/k L2 norm, then the delta rule over the window's tokens
+    # in order. The operands
     # go through task-private scratch (the compiler places the CTA barriers
     # between) so the chain runs in the state's layout: key vectors [1, 128],
     # value columns [vt, 1]. Several requests: the request is a tile of 8 rows
@@ -469,31 +523,18 @@ def glmf_kda_tp4(
         # int64 through the loaded slot: the scratch addresses need no widening
         if reqs == 1:
             task = h * 8 + tile_v.id + slot * 0
+            rh = h + slot * 0
         else:
             task = (tile_r.id * heads + h) * (head // vt) + tile_v.id + slot * 0
+            rh = tile_r.id * heads + h + slot * 0
         mine = (d >= v0) & (d < v0 + vt)
         okt = ((zt + ok) != 0) & live[:, None]
-        # every global load first; the f_a and beta sums are this task's first
-        # reads of a projection: it waits for f_a here, for q/k/v at _psum
-        s8 = hl.arange(8)[:, None, None]
-        if reqs == 1:
-            fa = torch.sum(
-                hl.load(
-                    pfa,
-                    [s8, tt[None, :, None], d[None, None, :]],
-                    extra_mask=live[None, :, None],
-                ),
-                dim=0,
-            )
-            braw = torch.sum(
-                hl.load(
-                    pbeta,
-                    [s8, tt[None, :, None], h + zt[None, :, :]],
-                    extra_mask=live[None, :, None],
-                ),
-                dim=0,
-            )  # [8, 1]
-        else:
+        # every global load first: past 4 requests the f_a and beta sums are
+        # this task's first reads of a projection (it waits for f_a there), up
+        # to 4 the first token's decay (its head's decay root task); q/k/v at
+        # _psum
+        if reqs > 4:
+            s8 = hl.arange(8)[:, None, None]
             fa = torch.sum(
                 hl.load(
                     pfa,
@@ -510,9 +551,9 @@ def glmf_kda_tp4(
                 ),
                 dim=0,
             )
-        fb = hl.load(f_b, [h * 128 + d[:, None], d[None, :]])  # [d, j]
-        dtb = hl.load(dt_bias, [h * 128 + zt + d[None, :]])
-        al = hl.load(a_log, [h])
+            fb = hl.load(f_b, [h * 128 + d[:, None], d[None, :]])  # [d, j]
+            dtb = hl.load(dt_bias, [h * 128 + zt + d[None, :]])
+            al = hl.load(a_log, [h])
         wq0, wq1, wq2, wq3 = conv_weights(conv_w, 0, h * 128 + d)
         wk0, wk1, wk2, wk3 = conv_weights(conv_w, 1, h * 128 + d)
         wv0, wv1, wv2, wv3 = conv_weights(conv_w, 2, h * 128 + vr)
@@ -521,12 +562,13 @@ def glmf_kda_tp4(
             [sl + z2, h + z2, vr[:, None], d[None, :]],
             extra_mask=(z2 + ok) != 0,
         )  # [vt v, 128 k]
-        beta = torch.sigmoid(braw.to(torch.bfloat16).to(torch.float32))  # [8, 1]
-        gate = hl.dot(fa.to(torch.bfloat16), fb.T)  # [8, 128] fp32
-        graw = gate.to(torch.bfloat16).to(torch.float32) + dtb
-        logd = lower_bound * torch.sigmoid(torch.exp(al) * graw)  # [8, 128]
-        hl.store(sdec, [task + zt, tt[:, None], d[None, :]], torch.exp(logd))
-        hl.store(sbeta, [task + zt, tt[:, None]], beta)
+        if reqs > 4:
+            beta = torch.sigmoid(braw.to(torch.bfloat16).to(torch.float32))
+            gate = hl.dot(fa.to(torch.bfloat16), fb.T)  # [8, 128] fp32
+            graw = gate.to(torch.bfloat16).to(torch.float32) + dtb
+            logd = lower_bound * torch.sigmoid(torch.exp(al) * graw)  # [8, 128]
+            hl.store(sdec, [task + zt, tt[:, None], d[None, :]], torch.exp(logd))
+            hl.store(sbeta, [task + zt, tt[:, None]], beta)
         cq = h * 128 + d
         ck = seg + cq
         cv = 2 * seg + h * 128 + vr
@@ -585,7 +627,7 @@ def glmf_kda_tp4(
         if reqs <= 4:
             for t in hl.static_range(win):
                 q_t, k_t, e_t, v_t, b_t = _token_operands(
-                    stg, sdec, sbeta, task, d, t, vt
+                    stg, sdec, sbeta, task, rh, d, t, vt
                 )
                 st, o_t = delta_step(st, q_t, k_t, e_t, v_t, b_t)
                 hl.store(
