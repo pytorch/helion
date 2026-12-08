@@ -51,6 +51,7 @@ import torch
 from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
@@ -203,10 +204,13 @@ class _MetalKernel:
         args: tuple[object, ...],
         by_value: tuple[int, ...],
     ) -> MetalLaunch:
-        """The launch :meth:`launch` would dispatch, with the MSL it would
-        compile, as data: nothing is compiled or dispatched.  A grid that
-        :meth:`launch` refuses (:func:`_grid_dims`) is captured; exporting
-        it refuses it (``MetalLaunch.to_mlx``)."""
+        """Describe the launch as data, without compiling or dispatching it.
+
+        Native grid and binding limits are checked at launch, not here: an
+        exporter binds the launch its own way and checks its own limits
+        (``MetalLaunch.to_mlx`` binds no runtime scalar, but binds the input
+        shapes that sizes read at run time come from).
+        """
         gx, gy, gz = (*grid, 1, 1)[:3]
         _check_runtime_scalars(args, by_value)
         msl = self._msl(args, by_value, block_dims)
@@ -426,9 +430,18 @@ class _MetalKernel:
 
         Returns the library and its source, which this launch reads rather
         than ``msl_source``: another launch's plan may replace that."""
-        source = self._msl(
-            args, by_value, block_dims, compensate_sums=compensate_sums
-        ).render()
+        msl = self._msl(args, by_value, block_dims, compensate_sums=compensate_sums)
+        # Exports such as MLX bind no runtime scalar; only enforce the full
+        # binding count for a native launch.
+        if len(msl.params) > MAX_DIRECT_BUFFER_SLOTS:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"kernel {msl.name!r} requires {len(msl.params)} direct buffer "
+                f"slots, but Metal has {MAX_DIRECT_BUFFER_SLOTS} "
+                f"(indices 0-{MAX_DIRECT_BUFFER_SLOTS - 1}); "
+                "split this kernel into smaller launches",
+            )
+        source = msl.render()
         self.msl_source = source
         return torch.mps.compile_shader(source), source  # type: ignore[attr-defined]
 
@@ -655,7 +668,7 @@ class MSLKernel:
         return f"threadgroup {t} {n}[{slots}]{align};"
 
     def render(self) -> str:
-        """The complete MSL source of the ``kernel void``."""
+        """Render the ``kernel void``, without checking native dispatch limits."""
         sig = ",\n    ".join(
             [
                 *(f"{p.decl()} [[buffer({i})]]" for i, p in enumerate(self.params)),
