@@ -475,6 +475,13 @@ class HelionScheduling(SIMDScheduling):
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> FusedSchedulerNode:
         if HelionChoices.mix_order_reductions(node1, node2):
+            # Reached only without BackendFeature.MIX_ORDER_REDUCTION (before
+            # PyTorch 2.17): from then on mix_order_reductions() is False and
+            # super().fuse() builds the node from Inductor's plan. The
+            # constructor's required row_groups came later
+            # (https://github.com/pytorch/pytorch/pull/208218), so this
+            # two-argument call matches every torch that reaches it.
+            # pyrefly: ignore [missing-argument]
             return FusedMixOrderReductions(node1, node2)
         fused = super().fuse(node1, node2)
         fused_reindex(fused)
