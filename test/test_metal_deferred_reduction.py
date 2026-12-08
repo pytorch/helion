@@ -6,7 +6,6 @@ from __future__ import annotations
 import ast
 import math
 import re
-import struct
 import textwrap
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -317,7 +316,7 @@ def test_pair_guard_selects_by_logical_group_after_collectives() -> None:
 
 
 def _f32(value: float) -> float:
-    return struct.unpack("f", struct.pack("f", value))[0]
+    return torch.tensor(value, dtype=torch.float32).item()
 
 
 def _rounding_error(a: float, b: float, total: float) -> float:
