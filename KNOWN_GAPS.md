@@ -6641,3 +6641,45 @@ these labelled lines.
   `_invalidate_cute_flash_rebenchmark_failures`) to every search, which
   changes which configs reach the final selection on every backend.
 - Pinned by: none.
+
+## jagged-hstu-attention-drops-the-diagonal
+
+- Area: `examples/jagged_hstu_attn.py`, `_helion_jagged_attention_kernel`,
+  on every backend; and the `ragged_attention` benchmark of
+  `benchmarks/run.py`, which is to time it.
+- What is wrong: the kernel's causal mask, `tile_q.index.unsqueeze(1) >
+  tile_kv.index.unsqueeze(0)`, drops the diagonal, which the example's
+  `reference_jagged_hstu_kernel_pytorch` (`torch.tril(..., diagonal=0)`)
+  and TritonBench's HSTU kernels (`offs_m == offs_n` or `offs_n < offs_m`)
+  keep. With `q` and `k` all 4, `v` all 1, one head of dimension 16, alpha
+  1/256 and sequences of 4 and 2 tokens (`max_seq_len` 4), the reference's
+  rows are 0.18, 0.37, 0.55, 0.73, 0.18, 0.37 and the kernel's 0, 0.18,
+  0.37, 0.55, 0, 0.18 (Triton backend, default config, an MI350, at
+  `4c10a917f`). With the random inputs of `test_jagged_hstu_attn` (head
+  dimension 32, `max_seq_len` 64) a score is about 4e-5 (√32 · 1/32² ·
+  1/2 · 1/64: alpha 1/d², the SiLU's slope near 0, scale 1/max_seq_len),
+  far below the test's tolerance of 1e-2, so it does not see the missing
+  term. The benchmark does not reach the kernel or its accuracy check yet:
+  the TritonBench that Benchmark CI pins calls
+  `ragged_attention_tritonbench` with an eighth argument, the input's
+  sequence sparsity, and every shape fails with "takes 7 positional
+  arguments but 8 were given".
+- Since: on `main` when this entry was added.
+- Why deferred: the CuTe backend's flash-gated lowering of this kernel is
+  built and tested for the strict mask: `test/test_cute_flash_gated.py`
+  checks the KV bound that "the strict causal term" gives in the generated
+  code and the column bitmasks of `row > col`, and its references keep
+  `r > c` (`_causal_keep`), noting that the example's reference keeps the
+  diagonal and the kernel does not; `test/test_cute_flash_gated_row_mma.py`
+  uses the same reference. Keeping the diagonal changes that generated code
+  and those tests, which take the CuTe DSL to generate and a Blackwell GPU
+  to run, and has to be timed on the CuTe benchmarks of this kernel. The
+  benchmark's wrapper waits for that fix (accepting the sparsity argument
+  is a one-line change): fixed alone, it would make the benchmark time the
+  kernel as it is.
+- Pinned by: `test/test_cute_flash_gated.py::test_hstu_selects_gated_body_at_fused_tiles`
+  (the `flash_kv_end` bound and the bitmask of `row > col`),
+  `test_gated_hstu_matches_reference_at_jagged_lengths`,
+  `test_gated_exact_math_matches_reference_on_gpu` and
+  `test/test_cute_flash_gated_row_mma.py` (references with
+  `_causal_keep`).
