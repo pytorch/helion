@@ -65,6 +65,11 @@ _SIMD_GROUPS_PER_THREADGROUP = 4
 # lanes each takes so the tile covers the row in few steps.
 _REREAD_THREADS = (512, 1024)
 _REREAD_MAX_LANES = 64
+# The streaming default's pass layout: a threadgroup of threads of 4
+# consecutive 2-byte lanes, 8 bytes a thread a tile, over 4096-element pass
+# blocks.
+_STREAM_THREADS = MAX_THREADS_PER_THREADGROUP
+_STREAM_LANES = 4
 # Rows a re-read seed needs, one threadgroup each, to occupy the GPU.
 _REREAD_MIN_ROWS = 64
 
@@ -530,13 +535,14 @@ class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
     """Use a group per outer element for very long contiguous streaming passes.
 
     Serializing an entire inner extent in one thread gives adjacent lanes the
-    stride of the outer dimension. Keep the existing four-SIMD contiguous
-    lane seed as the no-search schedule when there is enough outer work.
-    The seed's 1024-element pass block is 128 threads of 8 lanes, the 16-byte
-    width ``metal_row_reduction`` gives a 2-byte load, so only rows whose
-    passes load nothing but 2-byte elements qualify, and only where the
-    passes' ``int`` counters cannot step past ``INT_MAX``
-    (``steps_fit_int``).
+    stride of the outer dimension. When there is enough outer work, the
+    no-search schedule is one row per threadgroup of 1024 threads, each
+    taking 4 consecutive lanes of a 4096-element pass block
+    (``_stream_config``); where that layout does not fit, it is the row
+    seed's 128 threads of 8 lanes over 1024-element pass blocks.  Both are
+    sized for 2-byte elements, so only rows whose passes load nothing but
+    2-byte elements qualify, and only where the passes' ``int`` counters
+    cannot step past ``INT_MAX`` (``steps_fit_int``).
     """
 
     name = "metal_streaming_reduction"
@@ -560,8 +566,8 @@ class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
             blocks.get(p, 0) < 128 * 1024 for p in passes
         ):
             return []
-        # The seed's 8 lanes a thread are one 16-byte load of 2-byte elements:
-        # every load the passes index must be one.
+        # Both layouts are sized for 2-byte elements: every load the passes
+        # index must be one.
         loads = [
             m
             for m in spec.memory_op_facts
@@ -590,6 +596,8 @@ class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
             ):
                 if bid in passes and stride * scale not in (0, 1):
                     return []
+        if (stream := cls._stream_config(env, device_ir, outer, passes)) is not None:
+            return [stream]
         # Reuse the established row candidate, not a parallel second tiler:
         # its 1024-element pass blocks of 128 threads, never a one-row re-read
         # seed whose tile a pass's fragment clamped to the same width.
@@ -603,3 +611,53 @@ class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
             and config.num_threads
             == [0 if b.block_id == outer else 128 for b in spec.num_threads]
         ]
+
+    @staticmethod
+    def _stream_config(
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        outer: int,
+        passes: tuple[int, ...],
+    ) -> Config | None:
+        """One row per threadgroup of 1024 threads of 4 lanes over 4096-element
+        pass blocks, where it fits: the passes reduce 2-byte loads
+        (``_pass_load_itemsize``); as for the row seeds, the kernel's blocks
+        are the row and its passes, with no matmul or rolled reduction; no pass
+        is reduced after its loop, which needs one element per thread
+        (``MetalBlockReductionStrategy._needs_loop_carried_accumulator``); no
+        reduction axis reserves threads of its own; the passes' counters stay
+        in ``int`` at that width; and the pass blocks admit the width and the
+        row block one row."""
+        spec = env.config_spec
+        items = {b.block_id: b for b in spec.block_sizes}
+        width = _STREAM_THREADS * _STREAM_LANES
+        if (
+            _pass_load_itemsize(env, passes) != 2
+            or spec.matmul_facts
+            or spec.reduction_loops
+            or set(items) != {outer, *passes}
+            or _reduces_pass_after_loop(device_ir, passes)
+            or not steps_fit_int(device_ir, dict.fromkeys(passes, width))
+        ):
+            return None
+        backend = env.backend
+        assert isinstance(backend, MetalBackend)
+        full = Config.from_dict(
+            {
+                **spec.default_config().config,
+                "num_warps": MAX_THREADS_PER_THREADGROUP // SIMD_WIDTH,
+            }
+        )
+        if backend._reserved_reduction_threads(full, device_ir=device_ir) != 1:
+            return None
+        if items[outer]._fragment(spec).low > 1 or not all(
+            (f := items[p]._fragment(spec)).low <= width <= f.high for p in passes
+        ):
+            return None
+        return Config(
+            block_sizes=[1 if b.block_id == outer else width for b in spec.block_sizes],
+            num_threads=[
+                0 if b.block_id == outer else _STREAM_THREADS for b in spec.num_threads
+            ],
+            num_warps=_STREAM_THREADS // SIMD_WIDTH,
+        )
