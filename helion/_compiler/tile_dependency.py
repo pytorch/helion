@@ -5405,6 +5405,13 @@ class TileDependencyGraph:
     # (root, allocation id) of each hint load (``TileAccess.hint``) that a
     # later write in its phase overlaps: without hints that write would wait.
     unordered_hint_reads: frozenset[tuple[int, int]] = frozenset()
+    # The roots an explicit hl.barrier() precedes in a megakernel: a same-rank
+    # dependency crossing one is ordered by a root barrier (``barrier_ordered``).
+    barrier_starts: frozenset[int] = frozenset()
+
+    def barrier_ordered(self, producer_root: int, consumer_root: int) -> bool:
+        """Whether an hl.barrier() lies between the two roots in source order."""
+        return any(producer_root < s <= consumer_root for s in self.barrier_starts)
 
     def __post_init__(self) -> None:
         if tuple(site.site_id for site in self.execution_sites) != tuple(
@@ -5549,6 +5556,8 @@ class TileDependencyGraph:
                 and not load.hint
                 and load.owner_rank is None
                 and load.root > stores[0].root
+                # The author's barrier orders the pair (``barrier_ordered``).
+                and not self.barrier_ordered(stores[0].root, load.root)
             )
         return tuple(candidates)
 
@@ -5591,6 +5600,8 @@ class TileDependencyGraph:
                 for access in self.accesses
             ),
             edges=edges,
+            # An hl.barrier() orders same-rank dependencies only.
+            barrier_starts=frozenset(),
         )
 
     def rank_digest(
