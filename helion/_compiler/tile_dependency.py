@@ -5265,6 +5265,8 @@ class TileAccess:
     # (``CompileEnvironment.layout_is_non_overlapping``).
     layout_is_injective: bool = False
     graph_node_index: int = -1
+    # Position in codegen's lowering order of memory ops (program order).
+    program_index: int = -1
     # A later analysis may prove that a non-affine-looking subscript is still
     # one exact dense span.  Keep that distinct from a genuinely unknown
     # indirect index, which this module must conservatively widen.
