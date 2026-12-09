@@ -19,7 +19,9 @@ from torch._inductor.codecache import PyCodeCache
 import helion
 from helion._compiler.metal.mpp_support import mpp_available
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import MPS_PROVES_BUFFERS_APART
 from helion._testing.metal import RUN_QUANT_CONFIG
+from helion._testing.metal import kernel_body
 from helion._testing.metal import lane_add_int_rows
 from helion._testing.metal import lane_copy
 from helion._testing.metal import lane_copy_of_a_helper_name
@@ -231,7 +233,10 @@ class TestLaneVectorsMPS(unittest.TestCase):
                 with self.subTest(dtype=dtype, offset=offset):
                     x4 = _offset_view((8, 26, 32, 8), offset, dtype)
                     out, _, msl = run_with_msl(run_triple_groups, (x4,), config)
-                    self.assertIn("_helion_vrun4_at(", msl)
+                    self.assertEqual(
+                        "_helion_vrun4_at(" in kernel_body(msl),
+                        MPS_PROVES_BUFFERS_APART,
+                    )
                     torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
 
     def test_quant_runs(self) -> None:
@@ -248,7 +253,9 @@ class TestLaneVectorsMPS(unittest.TestCase):
             (xq, sx, xs), _, msl = run_with_msl(
                 run_quant_groups, (x4,), RUN_QUANT_CONFIG
             )
-            self.assertIn("_helion_vstore_run4(xq", msl)
+            self.assertEqual(
+                "_helion_vstore_run4(xq" in kernel_body(msl), MPS_PROVES_BUFFERS_APART
+            )
             outs.append((xq.cpu(), sx.cpu(), xs.cpu()))
         for vector, step in zip(*outs, strict=True):
             torch.testing.assert_close(vector, step, rtol=0, atol=0)
@@ -274,7 +281,13 @@ class TestLaneVectorsMPS(unittest.TestCase):
             with self.subTest(offset=offset):
                 x4 = _offset_view((8, 26, 32, 4), offset, torch.bfloat16)
                 out, _, msl = run_with_msl(run_kept_quads, (x4, keep), config)
-                self.assertIn("_helion_vstore_run4(", msl)
+                # x4's four loads come before every store, so they are one run
+                # either way; out's stores only with the buffers proven apart
+                body = kernel_body(msl)
+                self.assertIn("_helion_vrun4(x4", body)
+                self.assertEqual(
+                    "_helion_vstore_run4(out" in body, MPS_PROVES_BUFFERS_APART
+                )
                 expected = torch.where(keep != 0, x4 * 3, torch.zeros_like(x4))
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
@@ -282,6 +295,8 @@ class TestLaneVectorsMPS(unittest.TestCase):
         """A shader that moves straight-line runs is planned under the
         arguments' overlaps and sizes, its first call's too: the calls after
         it find that one plan."""
+        if not MPS_PROVES_BUFFERS_APART:
+            self.skipTest("this Torch can't prove its MPS buffers apart: no runs")
         # Imported here, as helion._testing.metal does: Linux imports the
         # module only to skip it.
         from helion._compiler.metal.metal_jit import _MetalKernel

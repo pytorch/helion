@@ -934,6 +934,8 @@ class MetalBackend(Backend):
         from .mpp_matmul import ROUND
         from .mpp_registers import LANE as REGISTER_LANE
         from .operand_elements import SIMDGROUP
+        from .staged_stores import STAGE_HELPERS
+        from .staged_stores import STAGE_TILE
 
         return frozenset(
             {
@@ -954,6 +956,8 @@ class MetalBackend(Backend):
                 VECTOR_STORE,
                 *RUN_LOADS,
                 RUN_STORE,
+                *STAGE_HELPERS,
+                STAGE_TILE,
                 REDUCTION_NAMESPACE,
                 *_MSL_TYPE_NAMES,
                 *_MSL_RESERVED_WORDS,

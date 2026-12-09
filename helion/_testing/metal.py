@@ -793,6 +793,103 @@ def run_kept_quads(x4: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
     return out
 
 
+#: Whether this Torch can tell which MPS buffers its allocator owns
+#: (``torch._C._mps_host_alias_storage``).  Without it no two MPS buffers are
+#: proven apart, so on an MPS call the passes that would move an access
+#: across another argument's (straight-line runs, staged stores) leave it
+#: in place; a run that moves none still forms.
+MPS_PROVES_BUFFERS_APART = (
+    getattr(torch._C, "_mps_host_alias_storage", None) is not None
+)
+
+
+def kernel_body(msl: str) -> str:
+    """A rendered kernel's function, without the helpers defined before it."""
+    return msl[msl.index("kernel void") :]
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows(x: torch.Tensor) -> torch.Tensor:
+    """int8 codes ``clamp(round(4 x), -127, 127)`` of x [M, G, P, L], each
+    thread one lane of a group's P rows, the rows' byte stores a lane apart
+    (the fused producers' layout): with L the SIMD width and P >= 8, they
+    are staged (``staged_stores``)."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """stage_codes_rows into out, which may start anywhere in its storage."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_pair(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """stage_codes_rows's codes and their negations, each row's two stores
+    side by side: two groups whose stores interleave."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    neg = torch.empty_like(out)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+            neg[tm, tg, a, :] = (-q).to(torch.int8)
+    return out, neg
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_looped(x: torch.Tensor) -> torch.Tensor:
+    """stage_codes_rows with each threadgroup looping over a row's groups:
+    the SIMD groups reuse their staged rows from one step to the next."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    for tm in hl.tile(m, block_size=1):
+        for tg in hl.tile(ng):
+            for a in hl.static_range(per):
+                q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+                out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_2d(x: torch.Tensor) -> torch.Tensor:
+    """stage_codes_rows with both the rows and the groups tiled by the
+    config: a threadgroup of 32 x groups x rows threads."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    for tm, tg in hl.tile([m, ng]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+#: stage_codes_rows's config: 8 groups a threadgroup, one SIMD group each.
+STAGE_CONFIG = helion.Config(block_sizes=[8], num_warps=8)
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def run_quant_groups(
     x4: torch.Tensor,
