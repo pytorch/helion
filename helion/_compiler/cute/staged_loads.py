@@ -719,6 +719,20 @@ def _thread_index_subscripted_only(body: Sequence[ast.stmt]) -> bool:
     return True
 
 
+def _scaled_bound_limit(
+    diff_vals: np.ndarray, axis_vals: np.ndarray, mult: int
+) -> int | None:
+    """Return ``limit`` when ``ceil((mult * axis_vals - diff_vals) / mult)``
+    is a single in-range integer across every thread (so ``diff_vals < 0`` holds
+    if and only if ``axis_vals < limit``), else None."""
+    offset = mult * axis_vals - diff_vals
+    limits = (offset + (mult - 1)) // mult
+    limit = int(limits.min())
+    if int(limits.max()) != limit or not _INDEX_RANGE[0] <= limit < _INDEX_RANGE[1]:
+        return None
+    return limit
+
+
 def _match_axis_bound(
     diff: _Affine, axis_part: _Affine, shape: tuple[int, ...], grid: _Grid
 ) -> int | None:
@@ -728,9 +742,13 @@ def _match_axis_bound(
     When ``axis_part = k * diff + limit + delta`` with integer ``k >= 1`` and
     ``0 <= delta < k`` for every thread (e.g. ``indices_2 < 116`` where
     ``col = 2 * indices_2 + indices_3`` and ``indices_3 in {0, 1}``),
-    ``diff < 0`` holds if and only if ``axis_part < limit``.  Grid-constant
-    symbols (such as a single-tile ``tile_offset_3 == 0``) fold into the
-    constant offset before matching.
+    ``diff < 0`` holds if and only if ``axis_part < limit``.  Dually, when
+    ``diff = m * axis_part - offset`` with integer ``m >= 2`` and a single
+    ``ceil(offset / m)`` across threads (e.g. ``2 * indices_2 + 1 < 58`` on a
+    transposed channel-shuffle load), ``diff < 0`` holds if and only if
+    ``axis_part < (offset + m - 1) // m``.  Grid-constant symbols (such as a
+    single-tile ``tile_offset_3 == 0``) fold into the constant offset before
+    matching.
     """
     diff_syms: dict[str, int] = {}
     diff_const_shift = 0
@@ -754,37 +772,78 @@ def _match_axis_bound(
         return None
     if not diff_syms:
         # Both sides folded to CTA-constant symbols (e.g. a full non-pow2 axis
-        # fitting inside one CTA with pid == 0): exact match when axis - diff
-        # is one constant bound across every thread.
-        rem = (
-            np.broadcast_to(np.asarray(axis_part.const), shape) + axis_const_shift
-        ) - (np.broadcast_to(np.asarray(diff.const), shape) + diff_const_shift)
-        limit = int(rem.min())
-        if int(rem.max()) != limit or not _INDEX_RANGE[0] <= limit < _INDEX_RANGE[1]:
+        # fitting inside one CTA with pid == 0): match ``diff = m * axis - offset``
+        # (``m >= 1``) when ``ceil(offset / m)`` is one constant across threads
+        # (allowing ``offset`` to vary within one ``m``-wide bucket), so sibling
+        # strided sub-lanes (e.g. even vs odd lanes of ``2*col + 1 < 58``) agree
+        # on the same canonical bound ``(offset + m - 1) // m``.
+        diff_vals = (
+            np.broadcast_to(np.asarray(diff.const, dtype=object), shape)
+            + diff_const_shift
+        )
+        axis_vals = (
+            np.broadcast_to(np.asarray(axis_part.const, dtype=object), shape)
+            + axis_const_shift
+        )
+        a_min, a_max = int(axis_vals.min()), int(axis_vals.max())
+        d_min, d_max = int(diff_vals.min()), int(diff_vals.max())
+        mult_c: int | None = None
+        if a_max == a_min:
+            mult_c = 1
+        elif (d_max - d_min) % (a_max - a_min) == 0:
+            candidate = (d_max - d_min) // (a_max - a_min)
+            if candidate >= 1:
+                mult_c = candidate
+        if mult_c is None:
             return None
-        return limit
+        return _scaled_bound_limit(diff_vals, axis_vals, mult_c)
     scale: int | None = None
     for name, dc in diff_syms.items():
         ac = axis_syms[name]
         if dc == 0 or ac % dc != 0:
-            return None
+            scale = None
+            break
         k = ac // dc
         if k < 1 or (scale is not None and k != scale):
-            return None
+            scale = None
+            break
         scale = k
-    assert scale is not None
-    rem = (
-        np.broadcast_to(np.asarray(axis_part.const), shape) + axis_const_shift
-    ) - scale * (np.broadcast_to(np.asarray(diff.const), shape) + diff_const_shift)
-    # Round down to a multiple of scale when scale > 1 so sibling loads for
-    # different sub-lanes (e.g. lane_3=0 giving 116 and lane_3=1 giving 117
-    # with scale=2) produce the same canonical bound 116.
-    limit = (int(rem.min()) // scale) * scale
-    if int(rem.max()) >= limit + scale:
-        return None
-    if not _INDEX_RANGE[0] <= limit < _INDEX_RANGE[1]:
-        return None
-    return limit
+    if scale is not None:
+        rem = (
+            np.broadcast_to(np.asarray(axis_part.const, dtype=object), shape)
+            + axis_const_shift
+        ) - scale * (
+            np.broadcast_to(np.asarray(diff.const, dtype=object), shape)
+            + diff_const_shift
+        )
+        # Round down to a multiple of scale when scale > 1 so sibling loads for
+        # different sub-lanes (e.g. lane_3=0 giving 116 and lane_3=1 giving 117
+        # with scale=2) produce the same canonical bound 116.
+        limit = (int(rem.min()) // scale) * scale
+        if int(rem.max()) >= limit + scale:
+            return None
+        if not _INDEX_RANGE[0] <= limit < _INDEX_RANGE[1]:
+            return None
+        return limit
+
+    mult: int | None = None
+    for name, dc in diff_syms.items():
+        ac = axis_syms[name]
+        if ac == 0 or dc % ac != 0:
+            return None
+        q = dc // ac
+        if q < 2 or (mult is not None and q != mult):
+            return None
+        mult = q
+    assert mult is not None
+    diff_vals = (
+        np.broadcast_to(np.asarray(diff.const, dtype=object), shape) + diff_const_shift
+    )
+    axis_vals = (
+        np.broadcast_to(np.asarray(axis_part.const, dtype=object), shape)
+        + axis_const_shift
+    )
+    return _scaled_bound_limit(diff_vals, axis_vals, mult)
 
 
 def _match_const_bool_bound(mask_arr: np.ndarray, axis_const: np.ndarray) -> int | None:
