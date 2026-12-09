@@ -31,6 +31,7 @@ from helion._compiler.cross_loop_scheduler import StaticPipelinePlan
 from helion._compiler.cross_loop_scheduler import _barrier_reasons
 from helion._compiler.cross_loop_scheduler import _segmented_nested_loop_counter
 from helion._compiler.cross_loop_scheduler import _select_root_barrier_edges
+from helion._compiler.cross_loop_scheduler import _WaitPlacement
 from helion._compiler.cross_loop_scheduler import build_static_pipeline_plan
 from helion._compiler.cross_loop_scheduler import choose_final_arrival_continuations
 from helion._compiler.cross_loop_scheduler import choose_readiness_counters
@@ -252,6 +253,74 @@ def test_views_with_another_element_size_order_their_roots() -> None:
     assert "grid_barrier(" in code, code
 
 
+def _chunked_down(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    batch, k = x.size()
+    n = w.size(0)
+    act = torch.empty_like(x)
+    out = torch.empty([n, batch], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(k, block_size=64):
+        act[:, tile_c] = x[:, tile_c] * 2
+    for tile_n in hl.tile(n, block_size=64):
+        acc = hl.zeros([tile_n, batch], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=128):
+            acc = hl.dot(w[tile_n, tile_k], act[:, tile_k].T, acc=acc)
+        out[tile_n, :] = acc
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_rebuilt_counter_keeps_its_root_entry_wait() -> None:
+    """Finalization rebuilds the counters it keeps once it drops a producer or
+    a wait: a new producer tuple (a subset, here all of them; the counter then
+    carries order) and new consumers (their obligations may grow).  The K
+    loop's exact counter still reduces to the root-entry wait before the loop,
+    keyed by no K step, and still carries order."""
+    finalize = cross_loop_scheduler._without_counter_ordered_waits
+
+    def rebuilt(counters: Any, *args: Any) -> Any:
+        return tuple(
+            dataclasses.replace(
+                plan,
+                producers=(*plan.producers,),  # a new tuple
+                consumers=tuple(dataclasses.replace(c) for c in plan.consumers),
+                carries_ordered_roots=True,
+            )
+            for plan in finalize(counters, *args)
+        )
+
+    plans: list[StaticPipelinePlan] = []
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with (
+        mock.patch.object(
+            cross_loop_scheduler, "_without_counter_ordered_waits", rebuilt
+        ),
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_chunked_down, static_shapes=True)
+        args = (
+            torch.empty(16, 1024, dtype=torch.bfloat16),
+            torch.empty(512, 1024, dtype=torch.bfloat16),
+        )
+        code = kernel.bind(args).to_triton_code(config)
+    waits = re.findall(r"tile_dependency_nested_loop_wait = .*", code)
+    assert waits, code
+    assert not any("offset_" in wait for wait in waits), code
+    (nested,) = [
+        counter
+        for counter in plans[0].readiness_counters
+        if counter.consumers[0].consumer_site_id is not None
+    ]
+    assert nested.carries_ordered_roots, nested
+
+
 def _group_keyed_beside_per_token(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     tokens, hidden = x.size()
     chunks = 4
@@ -303,6 +372,101 @@ def test_a_group_keyed_producer_beside_per_token_keys_its_groups() -> None:
         for counter in plans[0].readiness_counters
         if [p.producer_root for p in counter.producers] == [1]
     ] == [(8, 16)], plans[0]
+
+
+def _barrier_chain_read_first(x: torch.Tensor) -> torch.Tensor:
+    rows, width = x.size()
+    head = torch.empty_like(x)
+    total = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for h_r in hl.tile(rows, block_size=1):
+        head[h_r.begin, :] = x[h_r.begin, :] + 1
+    for t_r in hl.tile(rows, block_size=1):
+        total[t_r.begin, :] = torch.sum(head[:, :], dim=0) + x[t_r.begin, :]
+    for o_r in hl.tile(rows, block_size=1):
+        early = torch.sum(head[:, :], dim=0)
+        out[o_r.begin, :] = early + torch.sum(total[:, :], dim=0)
+    return out
+
+
+def _barrier_chain_read_last(x: torch.Tensor) -> torch.Tensor:
+    rows, width = x.size()
+    head = torch.empty_like(x)
+    total = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for h_r in hl.tile(rows, block_size=1):
+        head[h_r.begin, :] = x[h_r.begin, :] + 1
+    for t_r in hl.tile(rows, block_size=1):
+        total[t_r.begin, :] = torch.sum(head[:, :], dim=0) + x[t_r.begin, :]
+    for o_r in hl.tile(rows, block_size=1):
+        late = torch.sum(total[:, :], dim=0)
+        out[o_r.begin, :] = late + torch.sum(head[:, :], dim=0)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_transitive_barrier_elides_only_a_later_read() -> None:
+    """Every task of root 2 reads all of roots 0 and 1, and root 1 all of root
+    0: three all-to-all pairs, and 0 -> 1 -> 2 orders 0 before 2.  Root 2's
+    wait on root 1 sits at its first read of root 1's data, so it stands in
+    for the 0 -> 2 barrier only if that read comes first; read root 0's data
+    first and 0 -> 2 keeps its own barrier, at that read."""
+
+    def plan_of(fn: Callable[..., torch.Tensor]) -> tuple[StaticPipelinePlan, str]:
+        plans: list[StaticPipelinePlan] = []
+
+        def plan(**kwargs: Any) -> StaticPipelinePlan:
+            plans.append(build_static_pipeline_plan(**kwargs))
+            return plans[-1]
+
+        config = helion.Config(
+            pid_type="persistent_blocked", cross_loop_pipeline="static"
+        )
+        with (
+            mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+            cuda_metadata_trace(),
+        ):
+            kernel = helion.kernel(fn, static_shapes=True)
+            code = kernel.bind((torch.empty(8, 16),)).to_triton_code(config)
+        return plans[0], code
+
+    def spins(code: str) -> tuple[str, dict[int, int]]:
+        """Root 2's body, and where in it it spins on each producer's barrier
+        (roots 0 and 1 arrive in program order)."""
+        main = code[code.index("def _helion_") :]
+        slots = re.findall(
+            r"tl\.atomic_add\((tile_dependency_state[^,]*), 1, sem='release'", main
+        )
+        body = code[code.index("def tile_dependency_root_2(") : code.index(main)]
+        at = {}
+        for producer, slot in enumerate(slots[:2]):
+            wait = re.search(
+                r"(tile_dependency_root_barrier_wait\w*) = tl\.inline_asm_elementwise"
+                r"\(asm='ld\.acquire[^']*', constraints='=r,l', args=\["
+                + re.escape(slot)
+                + r"\]",
+                body,
+            )
+            if wait is not None:
+                at[producer] = body.index(f"while {wait.group(1)} ")
+        return body, at
+
+    first, code = plan_of(_barrier_chain_read_first)
+    assert first.root_barrier_edges == {(0, 1), (0, 2), (1, 2)}, first
+    body, at = spins(code)
+    # Root 0's own barrier, waited at the read of its data.
+    assert at.keys() == {0, 1}, body
+    assert at[0] < body.index("tl.load(head") < at[1] < body.index("tl.load(total"), (
+        body
+    )
+    last, code = plan_of(_barrier_chain_read_last)
+    assert last.root_barrier_edges == {(0, 1), (1, 2)}, last
+    body, at = spins(code)
+    # Root 1's wait, at the first read, covers root 0's data too.
+    assert at.keys() == {1}, body
+    assert at[1] < body.index("tl.load(total") < body.index("tl.load(head"), body
 
 
 def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
@@ -931,19 +1095,19 @@ def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
     pair_obligations = {(0, 2): frozenset({first}), (1, 2): frozenset({carried})}
     counters = (counter(0, first), counter(1, carried))
     (kept,) = cross_loop_scheduler._without_counter_ordered_waits(
-        counters, {(0, 1)}, pair_obligations
+        counters, {(0, 1)}, pair_obligations, _WaitPlacement()
     )
     assert kept.producers[0].producer_root == 1
     assert kept.consumers[0].covered_obligations == {first, carried}
     assert kept.carries_ordered_roots
     unordered = cross_loop_scheduler._without_counter_ordered_waits(
-        counters, set(), pair_obligations
+        counters, set(), pair_obligations, _WaitPlacement()
     )
     assert unordered == counters
     partial = (counter(0, first), counter(1, carried, pairs[:3]))
     assert (
         cross_loop_scheduler._without_counter_ordered_waits(
-            partial, {(0, 1)}, pair_obligations
+            partial, {(0, 1)}, pair_obligations, _WaitPlacement()
         )
         == partial
     )
@@ -959,7 +1123,7 @@ def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
         ),
     )
     (single,) = cross_loop_scheduler._without_counter_ordered_waits(
-        (join,), {(0, 1)}, pair_obligations
+        (join,), {(0, 1)}, pair_obligations, _WaitPlacement()
     )
     assert [producer.producer_root for producer in single.producers] == [1]
     assert single.consumers == join.consumers
@@ -2626,6 +2790,8 @@ class TestCrossLoopScheduler(TestCase):
             _select_root_barrier_edges(
                 obligations_by_root_pair=obligations,
                 covered_obligations=frozenset(),
+                wait_placement=_WaitPlacement(),
+                cover_sources={},
             ),
             frozenset(((0, 1), (1, 2))),
         )
@@ -2633,4 +2799,6 @@ class TestCrossLoopScheduler(TestCase):
             _select_root_barrier_edges(
                 obligations_by_root_pair=(((1, 0), frozenset(((3, None, None),))),),
                 covered_obligations=frozenset(),
+                wait_placement=_WaitPlacement(),
+                cover_sources={},
             )
