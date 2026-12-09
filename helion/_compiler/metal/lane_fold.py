@@ -369,6 +369,12 @@ MASKED_LOAD = "_helion_masked"
 #: consecutive (``msl_ast_walker.select_masked_loads``).
 INSIDE_LOAD = "_helion_inside"
 
+#: The prefix of a module global holding ``(buffer, index)`` for a load's
+#: full ``:`` slice of the buffer that no mask bounds (``memory_ops``):
+#: its index walks positions 0 to the dim's size
+#: (``msl_ast_walker.select_masked_loads``).
+INSIDE_SLICE_GLOBAL = "_METAL_INSIDE_SLICE_"
+
 
 def tl_load(node: ast.AST) -> ast.Call | None:
     """*node* if it is a ``tl.load`` call: a read of device memory."""

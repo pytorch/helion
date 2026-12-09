@@ -8019,7 +8019,7 @@ these labelled lines.
 - Area: Metal backend, masked loads that `select_masked_loads`
   (`helion/_compiler/metal/msl_ast_walker.py`) makes unconditional, in a
   kernel whose launch plans don't key on `lane_arg_relations` (no lane
-  loops, slice epilogues or visible-max replays,
+  loops, slice epilogues, kept slice positions or visible-max replays,
   `metal_jit._MetalKernel._plan_keys_relations`), called with tensors whose
   storages the call cannot prove apart: any two MPS tensors on Torch 2.9 to 2.11, which lack
   `torch._C._mps_host_alias_storage`, or a foreign `MTLBuffer` that DLPack
@@ -8048,7 +8048,9 @@ these labelled lines.
   `out[6]`.
 - Since: on `main` when this entry was added. "[metal] Move bfloat lane runs
   four lanes at a time as their bits" loads such buffers under their masks
-  in the kernels whose launch plans key on `lane_arg_relations`.
+  in the kernels whose launch plans key on `lane_arg_relations`; a kernel
+  whose masked loads keep their slice positions keys on them ("[metal] Deal
+  slice lanes in blocks; keep a masked load's unmasked positions").
 - Why deferred: the same check in every kernel keys every kernel's launch
   plan on `lane_arg_relations` (about 2 us more host time a launch on an
   M4 Pro) and changes the generated code of masked loads in kernels that

@@ -77,6 +77,7 @@ from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
 from .lane_fold import BF16_TRUNC
 from .lane_fold import BF16_TRUNC_PREAMBLE
+from .lane_fold import INSIDE_SLICE_GLOBAL
 from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import is_lane_loop
@@ -383,11 +384,15 @@ class _MetalKernel:
         """Whether a launch plan keys on which buffers the call proves apart
         (``buffer_overlap.lane_arg_relations``), so the shader may depend on
         them: its scalar masked loads, too, then select only buffers apart
-        from every written one (``_generate_msl_kernel``)."""
+        from every written one (``_generate_msl_kernel``). A kernel that
+        keeps a masked load's slice positions (``INSIDE_SLICE_GLOBAL``)
+        keys on them too: a masked-off lane reads along its slice, not
+        only at element 0."""
         return (
             self._keys_lane_relations
             or self._may_replay_visible_max
             or self._has_lane_loops
+            or bool(_read_inside_slices(self._fn.__globals__))
         )
 
     @functools.cached_property
@@ -1019,6 +1024,10 @@ def _generate_msl_kernel(
             )
     hints = _DropTritonHints()
     body_stmts = [hints.visit(s) for s in body_stmts]
+    # Codegen's names, before any pass copies a statement (elementize's
+    # element jam among them): a name the kernel itself gave that ends like
+    # a lane copy's is never taken for one by select_masked_loads.
+    codegen_names = names_in(body_stmts)
     # The non-tensor arguments are baked in (``scalar_preamble``): a
     # reduction loop's step among them, and a dynamic-shape kernel's strides,
     # whose values the vector passes read too.
@@ -1209,6 +1218,7 @@ def _generate_msl_kernel(
             taken=taken,
         )
     )
+    lane_copies = frozenset(names_in(body_stmts) - codegen_names)
     body_stmts = round_bf16_scalar_casts(
         body_stmts,
         frozenset(by_value),
@@ -1352,7 +1362,13 @@ def _generate_msl_kernel(
             if param_names[i] in written or param_names[j] in written
             for k in (i, j)
         }
-    body_stmts = select_masked_loads(body_stmts, selectable)
+    body_stmts = select_masked_loads(
+        body_stmts,
+        selectable,
+        uniform=frozenset({*param_names, *fn_globals, *LAUNCH_DIM_VARS}),
+        inside_slices=_read_inside_slices(fn_globals),
+        lane_copies=lane_copies,
+    )
     planned_bytes = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
     stage_tile = None
     if vectors and layout is not None and not any(_matmul_kinds(body_stmts)):
@@ -1460,7 +1476,7 @@ def _generate_msl_kernel(
             body_stmts, coherent, metal_dtypes, param_names
         )
         body_stmts = vector_coherent_loads(
-            body_stmts, coherent_alias_types(phase_aliases), fn_globals
+            body_stmts, coherent_alias_types(phase_aliases), fn_globals, param_names
         )
     # A register run writes its bfloat operands' elements through BF16_CAST
     # (``msl_ast_walker``'s put).
@@ -2295,6 +2311,21 @@ def _fragment_row_split(body_stmts: list[ast.stmt]) -> tuple[int, str, bool]:
     # block, in one grid.
     (rows,) = {grid[0] for grid in grids}
     return split, f" + {SIMDGROUP} * {8 * rows}", nax
+
+
+def _read_inside_slices(
+    fn_globals: dict[str, object],
+) -> dict[str, frozenset[str]]:
+    """Each buffer's full ``:`` slices that no mask bounds, from the module
+    globals ``memory_ops`` records (``INSIDE_SLICE_GLOBAL``)."""
+    inside: dict[str, set[str]] = {}
+    for name, value in fn_globals.items():
+        # The host function of a kernel named with the prefix is a global
+        # too; only the recorded ``(buffer, index)`` pairs are slices.
+        if name.startswith(INSIDE_SLICE_GLOBAL) and isinstance(value, tuple):
+            buffer, index = cast("tuple[str, str]", value)
+            inside.setdefault(buffer, set()).add(index)
+    return {buffer: frozenset(indices) for buffer, indices in inside.items()}
 
 
 def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:

@@ -98,6 +98,7 @@ from .search_surface import STEP_K
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     from .affine_fold import Fact
     from .coop_layout import Atom
@@ -3754,7 +3755,11 @@ def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
 
 
 def select_masked_loads(
-    stmts: list[ast.stmt], candidates: frozenset[str]
+    stmts: list[ast.stmt],
+    candidates: frozenset[str],
+    uniform: frozenset[str],
+    inside_slices: Mapping[str, frozenset[str]],
+    lane_copies: frozenset[str],
 ) -> list[ast.stmt]:
     """Rewrite each masked ``tl.load(buf + offset, mask, other)`` of a buffer
     in *candidates* to ``_helion_masked(tl.load(buf + (offset if mask else
@@ -3765,11 +3770,23 @@ def select_masked_loads(
     with each masked position moved inside its dim) loads at that pointer
     instead.
 
+    Where the offset reads a full ``:`` slice of the buffer that no mask
+    bounds, that index stays out of the select
+    (:func:`_masked_positions_moved`): ``k[(mask ? b * s + i * d : 0) + e]``
+    for a head dim ``e`` beside a key ``i`` the mask bounds.  A thread's
+    consecutive elements along ``e`` then keep consecutive addresses, which
+    Metal loads together, where a select of the whole offset makes each
+    element's address its own.
+
     *candidates* are the buffers with an element 0 that no other parameter
-    shares storage with.  A candidate's loads still stay conditional where
-    the kernel uses it other than through ``tl.load`` (a store, an atomic, an
-    MPP operand), since another thread may write element 0 while a
-    masked-off lane reads it.
+    shares storage with; *uniform* names what every thread of the launch
+    reads the same value of (the parameters and declared constants), and
+    *inside_slices* each buffer's full ``:`` slices that no mask bounds
+    (``INSIDE_SLICE_GLOBAL``), and *lane_copies* the names the lane passes
+    made (``indices_4__lane1``), none of codegen's.  A candidate's loads
+    still stay conditional where the kernel uses it other than through
+    ``tl.load`` (a store, an atomic, an MPP operand), since another thread
+    may write element 0 while a masked-off lane reads it.
 
     A load that stands alone ahead of a loop stays conditional too
     (:func:`standalone_loads`): the only load of its run of statements,
@@ -3810,6 +3827,16 @@ def select_masked_loads(
                 # offset to 0, so a lane's consecutive elements stay
                 # consecutive and Metal can load them together.
                 safe = inside
+            elif (
+                moved := _masked_positions_moved(
+                    ptr.right,
+                    mask,
+                    inside_slices.get(ptr.left.id, frozenset()),
+                    uniform,
+                    lane_copies,
+                )
+            ) is not None:
+                safe = ast.BinOp(left=ptr.left, op=ast.Add(), right=moved)
             else:
                 safe = ast.BinOp(
                     left=ptr.left,
@@ -3829,6 +3856,84 @@ def select_masked_loads(
             )
 
     return [Select().visit(stmt) for stmt in stmts]
+
+
+def _inside_term(
+    term: ast.expr,
+    inside: frozenset[str],
+    uniform: frozenset[str],
+    lane_copies: frozenset[str],
+) -> bool:
+    """Whether *term* is a slice's index in *inside*, or a lane pass's copy
+    of one (``indices_4__lane1`` in *lane_copies*), times a stride of
+    parameters and constants or plus zeros."""
+    if isinstance(term, ast.Name):
+        return term.id in inside or (
+            term.id in lane_copies and re.sub(r"__lane\d+$", "", term.id) in inside
+        )
+    if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult):
+        return any(
+            all(
+                isinstance(n, (ast.Constant, ast.BinOp, ast.operator, ast.Load))
+                or (isinstance(n, ast.Name) and n.id in uniform)
+                for n in ast.walk(b)
+            )
+            and _inside_term(a, inside, uniform, lane_copies)
+            for a, b in ((term.left, term.right), (term.right, term.left))
+        )
+    if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Add):
+        return any(
+            isinstance(b, ast.Constant)
+            and b.value == 0
+            and _inside_term(a, inside, uniform, lane_copies)
+            for a, b in ((term.left, term.right), (term.right, term.left))
+        )
+    return False
+
+
+def _masked_positions_moved(
+    offset: ast.expr,
+    mask: ast.expr,
+    inside: frozenset[str],
+    uniform: frozenset[str],
+    lane_copies: frozenset[str],
+) -> ast.expr | None:
+    """*offset* as ``(mask ? moved : 0) + kept``, so a masked-off element
+    loads at the positions *kept* alone, position 0 along every other dim
+    (:func:`select_masked_loads`); None where it keeps or moves nothing.
+
+    A term is kept where it is the index of one of the buffer's full ``:``
+    slices that no mask bounds (*inside*, ``INSIDE_SLICE_GLOBAL``), or a
+    lane pass's copy of one (*lane_copies*), times its stride: such an
+    index walks positions 0 to the dim's size, inside the dim whatever the
+    masks, the branches or the loops around the load.  Every other term
+    moves."""
+    terms = _sum_terms(offset)
+    if terms is None:
+        return None
+    kept: list[ast.expr] = []
+    moved: list[ast.expr] = []
+    for term in terms:
+        if isinstance(term, ast.Constant) and term.value == 0:
+            continue
+        inner = _inside_term(term, inside, uniform, lane_copies)
+        (kept if inner else moved).append(term)
+    if not kept or not moved:
+        return None
+
+    def total(parts: list[ast.expr]) -> ast.expr:
+        out = copy.deepcopy(parts[0])
+        for part in parts[1:]:
+            out = ast.BinOp(left=out, op=ast.Add(), right=copy.deepcopy(part))
+        return out
+
+    return ast.BinOp(
+        left=ast.IfExp(
+            test=copy.deepcopy(mask), body=total(moved), orelse=ast.Constant(0)
+        ),
+        op=ast.Add(),
+        right=total(kept),
+    )
 
 
 #: What Inductor's ``constant_repr`` emits for non-finite float constants.

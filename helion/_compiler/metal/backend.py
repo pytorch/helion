@@ -281,6 +281,19 @@ def _lane_walk_rows(device_ir: DeviceIR, config_spec: ConfigSpec) -> frozenset[i
     return frozenset(rows)
 
 
+def _slice_reductions() -> frozenset[int]:
+    """``MetalKernelFacts.slice_reductions``: the kernel's reduction dims,
+    which ``create_reduction_strategy`` may keep persistent and walk in
+    lanes where a config fixes their extent."""
+    from ..compile_environment import CompileEnvironment
+
+    return frozenset(
+        info.block_id
+        for info in CompileEnvironment.current().block_sizes
+        if info.reduction
+    )
+
+
 def _widen_k(config: Config, block: int) -> bool:
     """Whether a fragment K loop over ``block`` may run a few-row matmul's
     transposed form (``mpp_matmul._widen``): its tiles are whole, the K
@@ -1317,6 +1330,10 @@ class MetalBackend(Backend):
         if lane_walk_rows:
             config_spec.backend_facts = dataclasses.replace(
                 kernel_facts(config_spec), lane_walk_rows=lane_walk_rows
+            )
+        if slice_reductions := _slice_reductions():
+            config_spec.backend_facts = dataclasses.replace(
+                kernel_facts(config_spec), slice_reductions=slice_reductions
             )
 
     def _register_search_surface(
@@ -2555,9 +2572,13 @@ class MetalBackend(Backend):
                 isinstance(strategy, MetalPersistentReductionStrategy)
                 and extent is not None
             ):
+                from .search_surface import metal_blocked_slices
+
                 # Lanes cover the real extent: covering its power-of-two
                 # padding would only add fully masked lanes.
-                strategy.serialize_lanes(extent)
+                strategy.serialize_lanes(
+                    extent, blocked=metal_blocked_slices(fn.config)
+                )
                 if _reduction_contracted(
                     block_id,
                     _contracted_reduction_blocks(HostFunction.current().device_ir),

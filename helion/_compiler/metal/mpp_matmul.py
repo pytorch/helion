@@ -5347,7 +5347,7 @@ class _BlockLayout:
     of ``axis`` (None when one thread holds the block) and on lane ``l`` of
     the lane loop ``lane``.  A tile's lanes are blocked (``t = e / lanes``,
     ``l = e % lanes``); a ``:`` slice's are strided (``t = e % threads``,
-    ``l = e / threads``)."""
+    ``l = e / threads``) unless ``metal_blocked_slices`` blocks them too."""
 
     #: This thread's index within the tile.
     local: str
@@ -5408,8 +5408,9 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
             f"({cg.index_var(block)} - {cg.offset_var(block)})",
             axis,
             lane,
+            lanes=strategy.lane_extent,
             threads=threads,
-            strided=True,
+            strided=not strategy.blocks_lanes,
         )
     states = cg.active_device_loops.get(block)
     if not states:
