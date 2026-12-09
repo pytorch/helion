@@ -699,9 +699,70 @@ def _cluster_capacity(index: int, cluster_size: int) -> int:
         error, clusters = cuda_driver.cuOccupancyMaxActiveClusters(
             function, _cluster_launch_config(cuda_driver, cluster_size, 128, shared)
         )
+    if error == cuda_driver.CUresult.CUDA_ERROR_INVALID_CLUSTER_SIZE:
+        raise ClusterQueryRefused(f"CUDA cluster occupancy query failed: {error}")
     if error != cuda_driver.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"CUDA cluster occupancy query failed: {error}")
     return int(clusters) * cluster_size
+
+
+class ClusterQueryRefused(RuntimeError):
+    """The driver answered the occupancy query of ``_cluster_capacity`` with
+    ``CUDA_ERROR_INVALID_CLUSTER_SIZE``: the device does not launch clusters
+    of that size. (Its other errors stay plain ``RuntimeError``: they need
+    not be the device's answer for the size.)"""
+
+
+class ClusterCapacityNotCaptured(Exception):
+    """A process forked from one that initialized CUDA was asked for a cluster
+    capacity that ``capture_cluster_capacities`` did not record. Not a
+    ``RuntimeError``: callers take that as the device's answer."""
+
+
+def capture_cluster_capacities(
+    device: torch.device,
+) -> dict[tuple[int, int], int | str]:
+    """What ``get_cluster_capacity`` answers on ``device`` for every cluster
+    size above 1: the capacity, or the message of the driver's refusal
+    (``ClusterQueryRefused``: a size the device cannot launch). For a process
+    about to fork: the query needs the driver, which a child forked after
+    CUDA was initialized cannot ask (``serve_cluster_capacities``). A size
+    whose query fails in another way (the probe kernel did not load, another
+    error of the query) is left out: that failure need not repeat, and this
+    process asks again at its next render."""
+    index = torch.cuda.current_device() if device.index is None else device.index
+    captured: dict[tuple[int, int], int | str] = {}
+    for cluster_size in range(2, MAX_CLUSTER_SIZE + 1):
+        try:
+            captured[index, cluster_size] = _cluster_capacity(index, cluster_size)
+        except ClusterQueryRefused as error:
+            captured[index, cluster_size] = str(error)
+        except Exception:
+            continue
+    return captured
+
+
+def serve_cluster_capacities(captured: dict[tuple[int, int], int | str]) -> None:
+    """Answer ``get_cluster_capacity`` from ``captured`` for the rest of this
+    process, a forked child that cannot ask the driver: the capacity, the
+    refusal the query raised in the parent, or
+    ``ClusterCapacityNotCaptured`` for a query the parent has no answer to.
+    (Without this the child's query fails with torch's "Cannot re-initialize
+    CUDA in forked subprocess", a ``RuntimeError`` like the device's own
+    refusals.)"""
+    global _cluster_capacity
+
+    def served(index: int, cluster_size: int) -> int:
+        answer = captured.get((index, cluster_size))
+        if answer is None:
+            raise ClusterCapacityNotCaptured(
+                f"clusters of {cluster_size} on CUDA device {index}"
+            )
+        if isinstance(answer, str):
+            raise ClusterQueryRefused(answer)
+        return answer
+
+    _cluster_capacity = served
 
 
 def _cluster_launch_config(
