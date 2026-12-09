@@ -508,6 +508,7 @@ class _Evaluator:
         self.loops = loops
         self.cache: dict[torch.fx.Node, _Value] = {}
         self.graph_info = {info.graph: info for info in self.host.device_ir.graphs}
+        self.carried = td.loop_carried(self.host.device_ir.graphs)
 
     def constant(self, value: int) -> _Value:
         return _Value(np.full(self.points.count, int(value), np.int64))
@@ -625,7 +626,10 @@ class _Evaluator:
                 if isinstance(val, (int, torch.SymInt)):
                     return self.scalar(val)
                 raise Skip("a placeholder without an outer argument")
-            return self.value(info.placeholder_to_outer_arg(node))
+            outer = info.placeholder_to_outer_arg(node)
+            if outer in self.carried.get(info.graph_id, ()):
+                raise _DataDependent(node.name)
+            return self.value(outer)
         if target is memory_ops.load and not _reads_memory(node.args[0]):
             # A device value's subscript (``tile.index[:, None]``) is a view.
             return self._subscript(node.args[0], node.args[1])

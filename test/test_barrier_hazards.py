@@ -418,6 +418,243 @@ def _reads_the_other_row_after_the_loop(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _stores_a_slot_per_token(x: torch.Tensor) -> torch.Tensor:
+    for tile_b in hl.tile(x.size(0), block_size=1):
+        columns = hl.arange(128)
+        zeros = columns * 0
+        for tile_t in hl.tile(x.size(1), block_size=1):
+            # The token's slot, through a zero-stride broadcast (KDA's state).
+            index = [tile_b.begin + zeros, tile_t.begin + zeros, columns]
+            hl.store(x, index, columns.to(x.dtype))
+    return x
+
+
+def _reads_what_a_carried_index_stored(x: torch.Tensor) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        columns = hl.arange(64)
+        for _ in hl.tile(4):
+            # The loop carries the index: the second iteration stores the
+            # upper half, from other threads, which the third reads.
+            upper = x[tile_m, hl.arange(64) + 64]
+            x[tile_m, columns] = upper + 1.0
+            columns = 127 - columns
+    return x
+
+
+def _mirrors_what_a_sibling_loop_stored(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    block = hl.register_block_size(16, 16)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        for tile in hl.tile(0, 64, block_size=block):
+            x[g, tile] = columns.to(x.dtype)
+        # One block size, another begin: lane j reads what lane 15 - j stored.
+        for tile in hl.tile(64, 128, block_size=block):
+            out[g, tile] = x[g, 127 - tile.index]
+    return out
+
+
+def _mirrors_its_tile_beside_a_root_sharing_its_block(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    block = hl.register_block_size(16, 16)
+    for tile in hl.tile(0, 64, block_size=block):
+        x[0, tile] = tile.index.to(x.dtype)
+        out[0, tile] = x[0, 15 - hl.arange(16)]
+    # Another root's loop over the block begins at 64.
+    for g in hl.grid(4):
+        for later in hl.tile(64, 128, block_size=block):
+            out[g + 1, later] = x[g + 1, later] * 2
+    return out
+
+
+def _reads_a_slot_down_a_grid(x: torch.Tensor, step: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        # A step of -1 counts down to the slots other lanes store.
+        for i in hl.grid(63, -1, step):
+            x[g, columns] = columns.to(x.dtype) + i
+            out[g, i] = x[g, i]
+    return out
+
+
+def _reads_the_slot_of_its_tile_id(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(4)
+        x[g, columns + 4] = columns.to(x.dtype)
+        # The tiles begin at 64, so their ids count from 4.
+        for tile in hl.tile(64, 128, block_size=16):
+            out[g, tile] = x[g, tile.id] + tile.index.to(x.dtype) * 0
+    return out
+
+
+def _reads_through_a_bool(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        one = (columns * 0 + 5).to(torch.bool).to(torch.int32)
+        x[g, columns] = columns.to(x.dtype)
+        out[g, columns] = x[g, one * 16 - columns]
+    return out
+
+
+def _reads_where_its_index_wraps(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        x[g, columns] = columns.to(x.dtype)
+        # 2**30 * 4 wraps to 0 in 32 bits: the slots the other lanes stored.
+        out[g, columns] = x[g, (columns * 0 + 2**30) * 4 + 15 - columns]
+    return out
+
+
+def _reads_a_digit_inside_a_quotient(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        # ((g % 16) // 2) % 16 is (g // 2) % 16 less 8 from g = 16 on.
+        shift = ((g % 16) // 2) % 16 - (g // 2) % 16 + 8
+        x[g, columns] = columns.to(x.dtype)
+        out[g, columns] = x[g, 4 * shift + 15 - columns]
+    return out
+
+
+def _reads_a_wrapped_index_widened(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        x[g, columns] = columns.to(x.dtype)
+        # The 32-bit sum wraps before the 64-bit zero widens it.
+        wrapped = (columns * 0 + 2**30) * 4 + 15 - columns
+        out[g, columns] = x[g, wrapped + columns.to(torch.int64) * 0]
+    return out
+
+
+def _reads_a_quotient_of_a_grid_from_the_minimum(x: torch.Tensor) -> torch.Tensor:
+    for g in hl.grid(x.size(0)):
+        columns = hl.arange(16)
+        for i in hl.grid(-(2**31) + 16, 2**31 - 2**28, 2**28):
+            x[g, 16 + columns] = columns.to(x.dtype)
+            # From iteration 8 on, i + 2**31 - 16 wraps: the slot is 16 + c.
+            slot = (columns * 0 + i + 2**31 - 16) // 2**28 + 32
+            x[g, columns] = x[g, slot]
+    return x
+
+
+def _reads_through_a_wrapped_iota(x: torch.Tensor) -> torch.Tensor:
+    for g in hl.grid(x.size(0)):
+        lanes = hl.arange(16)
+        x[g, lanes] = lanes.to(x.dtype)
+        # int32 lanes 16 and up wrap negative: (w >> 27) + 16 is 0 there.
+        w = hl.arange(2**31 - 16, 2**31 + 16)
+        x[g, hl.arange(32) + 32] = x[g, (w >> 27) + 16]
+    return x
+
+
+def _reads_through_an_int_argument(x: torch.Tensor, k: int) -> torch.Tensor:
+    for g in hl.grid(x.size(0)):
+        lanes = hl.arange(16)
+        x[g, lanes] = lanes.to(x.dtype)
+        # k = 2**31 is -2**31 in int32: the slot is 15 - lanes.
+        x[g, lanes + 32] = x[g, (lanes * 0 + max(k, 0)) // 2**27 + 31 - lanes]
+    return x
+
+
+def _reads_a_tile_shifted_by_an_int_argument(x: torch.Tensor, u: int) -> torch.Tensor:
+    buf = torch.empty([x.size(0), 64], dtype=x.dtype, device=x.device)
+    for g in hl.grid(x.size(0)):
+        lanes = hl.arange(4)
+        buf[g, lanes] = lanes + 100
+        for t in hl.tile(60 - u):
+            # u may be negative: u = -2 reads buf[g, 2:4] in the first tile.
+            x[g, t] = buf[g, t.index + u + 4]
+    return buf
+
+
+def _reads_through_a_shifted_grid_index(x: torch.Tensor) -> torch.Tensor:
+    for g in hl.grid(x.size(0)):
+        lanes = hl.arange(16)
+        x[g, lanes] = lanes.to(x.dtype)
+        # g << 28 wraps in int32 from g = 8 on: the slot dips below 16.
+        k = (g << 28) // 3
+        x[g, lanes + 64] = x[g, k // 89478485 + 31 - lanes]
+    return x
+
+
+def _reads_through_a_wrapped_clamp_bound(x: torch.Tensor) -> torch.Tensor:
+    for g in hl.grid(x.size(0)):
+        lanes = hl.arange(16)
+        x[g, lanes] = lanes.to(x.dtype)
+        # For odd g the int32 bound is -2**31 + 16: the slot is 15 - lanes.
+        x[g, lanes + 32] = x[g, torch.clamp(15 - lanes, min=g * 2**31 + 16)]
+    return x
+
+
+def _reads_through_a_one_iteration_grid_index(x: torch.Tensor) -> torch.Tensor:
+    for r in hl.grid(x.size(0)):
+        lanes = hl.arange(16)
+        for g in hl.grid(2**30, 2**30 + 1):
+            x[r, lanes] = lanes.to(x.dtype)
+            # The int32 2 g + 1 is -2**31 + 1: its quotient is -16, the slot
+            # 15 - lanes.
+            k = (g * 2 + 1) // 2**27 + 16
+            x[r, lanes + 64] = x[r, k + 15 - lanes]
+    return x
+
+
+def _reads_past_a_wrapped_tile_count(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    for g in hl.grid(y.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(x.size(0), block_size=1024):
+            y[g, 16 + lanes] = lanes.to(y.dtype)
+            # cdiv(2**31 - 1 + 1023, 1024) wraps in int32: m is 0, not 16.
+            m = torch.clamp(lanes * 0 + t.count, 0, 16)
+            y[g, lanes + 48] = y[g, 31 - lanes + m]
+    return y
+
+
+def _reads_past_a_wrapped_tile_end(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    for g in hl.grid(y.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(x.size(0), block_size=1024):
+            y[g, 16 + lanes] = lanes.to(y.dtype)
+            # The last tile's begin + 1024 wraps in int32: m is 0, not 16.
+            m = torch.clamp(lanes * 0 + t.end, 0, 16)
+            y[g, lanes + 48] = y[g, 31 - lanes + m]
+    return y
+
+
+def _reads_past_a_count_from_a_negative_begin(
+    x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    hl.specialize(y.size(1))
+    z = torch.zeros([4, 128], dtype=torch.float32, device=x.device)
+    w = torch.zeros([4, 16], dtype=torch.float32, device=x.device)
+    for g in hl.grid(4):
+        lanes = hl.arange(16)
+        z[g, lanes] = lanes.to(z.dtype)
+        for t in hl.tile(-x.size(0), y.size(0), block_size=8):
+            # For x.size(0) == 2**31 - 1 and y.size(0) == 8 the int32
+            # end - begin wraps: the count is -2**28 + 2, c >> 25 is -8.
+            c = lanes * 0 + t.count
+            w[g, lanes] = z[g, lanes + 16 + (c >> 25)]
+    return w
+
+
+def _reads_through_a_minimum_of_a_one_iteration_index(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    for g in hl.grid(x.size(0)):
+        lanes = hl.arange(16)
+        for h in hl.grid(4096, 4097):
+            x[g, lanes] = lanes.to(x.dtype)
+            # The device's int32 h * 2**20 is 0: q is 0, not 31.
+            q = min(h * 2**20, 2**31 - 1) // 2**26
+            x[g, lanes + 64] = x[g, 16 - lanes + q]
+    return x
+
+
 def _reads_three_then_overwrites_two(
     x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
 ) -> torch.Tensor:
@@ -468,6 +705,7 @@ _ARGS: dict[object, tuple[object, ...]] = {
         torch.tensor([3], dtype=torch.int32),
     ),
     _reads_three_then_overwrites_two: (*_pair(), torch.randn(32, 128)),
+    _stores_a_slot_per_token: (torch.randn(4, 6, 128),),
 }
 
 
@@ -541,6 +779,89 @@ def _tma_code(fn: object, indexing: list[str]) -> str:
         (_reads_what_the_last_iteration_stored, None, "tl.load(scratch", ()),
         (_writes_a_shifted_view, None, "tl.load(scratch", ()),
         (_stores_reversed_every_other_iteration, None, "tl.store(x", ()),
+        (_reads_what_a_carried_index_stored, None, "tl.load(x", ()),
+        # A loop's begin, step or tile id another loop's would misplace.
+        (_mirrors_what_a_sibling_loop_stored, "tl.store(x", "tl.load(x", ()),
+        (
+            _reads_a_slot_down_a_grid,
+            None,
+            "tl.load(x",
+            (torch.randn(4, 128), -1),
+        ),
+        (_reads_the_slot_of_its_tile_id, "tl.store(x", "tl.load(x", ()),
+        (
+            _mirrors_its_tile_beside_a_root_sharing_its_block,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(8, 128),),
+        ),
+        (_reads_through_a_bool, "tl.store(x", "tl.load(x", ()),
+        # An index the device's integers wrap, a remainder inside a quotient.
+        (_reads_where_its_index_wraps, "tl.store(x", "tl.load(x", ()),
+        (_reads_a_digit_inside_a_quotient, "tl.store(x", "tl.load(x", ()),
+        (_reads_a_wrapped_index_widened, "tl.store(x", "tl.load(x", ()),
+        (
+            _reads_a_quotient_of_a_grid_from_the_minimum,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 64),),
+        ),
+        # Values the device's integers wrap: an iota, an int argument, a
+        # shifted grid index, a clamp bound.
+        (
+            _reads_through_a_wrapped_iota,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 64),),
+        ),
+        (
+            _reads_through_an_int_argument,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 64), 2**31),
+        ),
+        (
+            _reads_a_tile_shifted_by_an_int_argument,
+            "tl.store(buf",
+            "tl.load(buf",
+            (torch.zeros(2, 64, dtype=torch.int32), 0),
+        ),
+        (
+            _reads_through_a_shifted_grid_index,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(16, 128),),
+        ),
+        (
+            _reads_through_a_one_iteration_grid_index,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 128),),
+        ),
+        (
+            _reads_past_a_wrapped_tile_count,
+            "tl.store(y",
+            "tl.load(y",
+            (torch.empty(2**31 - 1, 0), torch.randn(4, 64)),
+        ),
+        (
+            _reads_past_a_wrapped_tile_end,
+            "tl.store(y",
+            "tl.load(y",
+            (torch.empty(2**31 - 1, 0), torch.randn(4, 64)),
+        ),
+        (
+            _reads_through_a_minimum_of_a_one_iteration_index,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 128),),
+        ),
+        (
+            _reads_through_a_wrapped_clamp_bound,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(16, 64),),
+        ),
         # Another iteration's loop index, and a window that begins elsewhere.
         (_reads_the_slot_the_last_iteration_stored, None, "tl.load(x", ()),
         (_stores_windows_that_overlap, None, "tl.store(x", ()),
@@ -562,6 +883,23 @@ def test_accesses_that_may_meet_follow_a_barrier(
     if first is not None:
         assert code.index(first) < barrier, code
     assert barrier < code.index(second, barrier), code
+
+
+@skipUnlessTritonBarriers
+def test_a_count_from_a_negative_begin_is_read_where_it_wraps() -> None:
+    """A dynamic kernel computes a tile count as ``cdiv(end - begin, block)``
+    in int32: from a negative begin, ``end - begin`` passes 2**31 though the
+    loop's begins and end fit."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(
+                _reads_past_a_count_from_a_negative_begin, static_shapes=False
+            ),
+            (torch.randn(64), torch.randn(8, 16)),
+        )
+        code = bound.to_code(bound.config_spec.default_config())
+    barrier = code.index(_BARRIER)
+    assert code.index("tl.store(z") < barrier < code.index("tl.load(z", barrier), code
 
 
 def _stores_rows_of_a_zeros_like(x: torch.Tensor) -> torch.Tensor:
@@ -635,6 +973,8 @@ def test_a_torch_laid_out_allocation_takes_no_barrier(
         # loop stored.
         _sibling_loop_reads_the_other_row,
         _reads_the_other_row_after_the_loop,
+        # Another iteration's slot, whatever the index's spelling.
+        _stores_a_slot_per_token,
     ],
 )
 def test_accesses_that_never_meet_take_no_barrier(fn: object) -> None:

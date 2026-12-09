@@ -32,6 +32,7 @@ from .host_function import HostFunction
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import TensorSizeOrigin
+from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileCountOrigin
 from .variable_origin import TileEndOrigin
 from .variable_origin import TileExtentOrigin
@@ -40,8 +41,11 @@ from .variable_origin import TileIdOrigin
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .device_ir import DeviceIR
+    from .device_ir import GraphInfo
 
 log = logging.getLogger(__name__)
 
@@ -6030,6 +6034,17 @@ class Range:
         value = sympy.sympify(value)
         return Range(value, value + 1)
 
+    def xreplace(self, values: Mapping[sympy.Basic, sympy.Expr]) -> Range:
+        """The same values with the symbols of ``values`` taking theirs."""
+        if not values:
+            return self
+        return dataclasses.replace(
+            self,
+            lo=self.lo.xreplace(values),
+            hi=self.hi.xreplace(values),
+            cap=None if self.cap is None else self.cap.xreplace(values),
+        )
+
 
 @dataclasses.dataclass(frozen=True)
 class Footprint:
@@ -6353,44 +6368,68 @@ def _arithmetic(operation: str, first: Range, second: Range) -> Range:
 
 
 class _Evaluator:
-    """The ranges of one index graph's values over the tasks of a domain."""
+    """The ranges of one index graph's values over the tasks of a domain,
+    with ``blocks`` the block sizes it knows (the domain's by default; a
+    symbol stands for a size no config has picked)."""
 
-    def __init__(self, domain: CoordinateDomain) -> None:
+    def __init__(
+        self,
+        domain: CoordinateDomain,
+        blocks: Mapping[int, sympy.Expr | int] | None = None,
+        graphs: Sequence[GraphInfo] | None = None,
+        begins: Mapping[int, object] | None = None,
+        renames: Mapping[sympy.Basic, sympy.Expr] | None = None,
+    ) -> None:
         self.domain = domain
         self.host = HostFunction.current()
         self.env = CompileEnvironment.current()
         self.counts = domain.axis_count_expressions
-        self.blocks = domain.block_sizes
+        self.blocks = domain.block_sizes if blocks is None else blocks
         self.cache: dict[torch.fx.Node, Range] = {}
-        self.graph_info = {info.graph: info for info in self.host.device_ir.graphs}
+        self.graphs = self.host.device_ir.graphs if graphs is None else graphs
+        self.graph_info = {info.graph: info for info in self.graphs}
+        self.begins = {} if begins is None else begins
+        self._carried: dict[int, set[torch.fx.Node]] | None = None
         self._extent_cache: dict[int, sympy.Expr] | None = None
         self._uppers: dict[sympy.Basic, sympy.Expr] | None = None
+        # The runtime's values as the device reads them (``_device_symbols``).
+        self.renames = dict(renames or {})
+        self.originals = {new: old for old, new in self.renames.items()}
         hints = shape_env_var_hints(self.env.shape_env)
         # Block sizes a config picks: the compiler's integers, not the device's.
         self.constants: set[sympy.Basic] = {
             symbol
             for block in self.blocks.values()
             for symbol in sympy.sympify(block).free_symbols
-            if symbol not in hints
+            if self.originals.get(symbol, symbol) not in hints
         }
 
     def block(self, block_id: int) -> sympy.Expr:
         if block_id in self.blocks:
-            return sympy.Integer(self.blocks[block_id])
+            return sympy.sympify(self.blocks[block_id])
         raise Unsupported(f"block {block_id} has no size in the task domain")
 
     def extent(self, block_id: int) -> sympy.Expr:
-        size = self.env.block_sizes[block_id].size
-        if isinstance(size, int):
-            return sympy.Integer(size)
-        if isinstance(size, torch.SymInt):
-            return sympy.sympify(size._sympy_())
-        raise Unsupported(f"block {block_id} has no extent")
+        if (extent := _size(self.env.block_sizes[block_id].size)) is None:
+            raise Unsupported(f"block {block_id} has no extent")
+        return extent.xreplace(self.renames)
+
+    def origin(self, block_id: int) -> sympy.Expr:
+        """Where the loop over ``block_id`` begins its tiles: 0 for a loop from
+        0 in unit steps, else its begin (``begins``; an opaque symbol for one
+        the rules do not model)."""
+        if block_id not in self.host.device_ir.noncanonical_task_origin_block_ids:
+            return sympy.Integer(0)
+        if block_id not in self.begins:
+            raise Unsupported("a loop that does not start at 0 or steps")
+        with contextlib.suppress(Unsupported):
+            if (begin := self.exact(self.begins[block_id])).point:
+                return begin.lo
+        return sympy.Symbol(f"origin_{block_id}", integer=True)
 
     def coordinate(self, block_id: int) -> sympy.Expr | None:
         """The task coordinate of a domain axis (None: no domain axis)."""
-        if block_id in self.host.device_ir.noncanonical_task_origin_block_ids:
-            raise Unsupported("a loop that does not start at 0 or steps")
+        self.origin(block_id)
         if block_id not in self.counts:
             return None
         if sympy.sympify(self.counts[block_id]) == 1:
@@ -6399,27 +6438,50 @@ class _Evaluator:
 
     def tile_begin(self, block_id: int) -> Range:
         coordinate = self.coordinate(block_id)
+        origin = self.origin(block_id)
         if coordinate is None:
             # Every tile of a loop the task runs whole.
             return Range(
-                sympy.Integer(0), self.extent(block_id), 1, "bounded", frozenset({-1})
+                # pyrefly: ignore [unsupported-operation]
+                origin,
+                origin + self.extent(block_id),
+                1,
+                "bounded",
+                frozenset({-1}),
             )
         # pyrefly: ignore [unsupported-operation]
-        return Range.at(coordinate * self.block(block_id))
+        return Range.at(origin + coordinate * self.block(block_id))
 
     def tile_index(self, block_id: int) -> Range:
         extent = self.extent(block_id)
         coordinate = self.coordinate(block_id)
+        origin = self.origin(block_id)
         if coordinate is None:
             # The union of a whole loop's tiles.
-            return Range(sympy.Integer(0), extent, 1, "exact", frozenset({-1}))
+            # pyrefly: ignore [unsupported-operation]
+            return Range(origin, origin + extent, 1, "exact", frozenset({-1}))
         block = self.block(block_id)
         # pyrefly: ignore [unsupported-operation]
-        begin = coordinate * block
-        whole = extent.is_Integer and int(extent) % int(block) == 0
-        return Range(
-            begin, begin + block, 1, "exact", frozenset({-1}), None if whole else extent
-        )
+        begin = origin + coordinate * block
+        whole = block.is_Integer and extent.is_Integer and int(extent) % int(block) == 0
+        # pyrefly: ignore [unsupported-operation]
+        end = None if whole else origin + extent
+        return Range(begin, begin + block, 1, "exact", frozenset({-1}), end)
+
+    def tile_id(self, block_id: int) -> sympy.Expr:
+        """The tile index code generation computes: the begin over the block
+        size, the coordinate for a loop from 0."""
+        coordinate = self.coordinate(block_id)
+        if coordinate is None:
+            raise Unsupported("a tile id outside the task domain")
+        origin = self.origin(block_id)
+        if origin == 0:
+            return coordinate
+        # pyrefly: ignore [unsupported-operation]
+        begin = origin + coordinate * self.block(block_id)
+        if not _holds(begin, self.domain):
+            raise Unsupported("a tile id of a negative begin")
+        return FloorDiv(begin, self.block(block_id))
 
     def scalar(self, value: object) -> Range:
         """A SymInt with no FX producer: its expression over origins."""
@@ -6436,10 +6498,7 @@ class _Evaluator:
             if isinstance(origin, (TileEndOrigin, TileCountOrigin, TileExtentOrigin)):
                 raise Unsupported(f"a scalar of {type(origin).__name__}")
             if isinstance(origin, TileIdOrigin):
-                coordinate = self.coordinate(origin.block_id)
-                if coordinate is None:
-                    raise Unsupported("a tile id outside the task domain")
-                replacements[symbol] = coordinate
+                replacements[symbol] = self.tile_id(origin.block_id)
             elif isinstance(origin, GridOrigin):  # (a grid index, a tile begin)
                 begin = self.tile_begin(origin.block_id)
                 if not begin.point:
@@ -6448,12 +6507,16 @@ class _Evaluator:
                 replacements[symbol] = begin.lo
             elif isinstance(origin, BlockSizeOrigin):
                 replacements[symbol] = self.block(origin.block_id)
+            elif isinstance(origin, TensorStrideOrigin):
+                # A dynamic binding serves every stride, 0 too: no sign.
+                replacements[symbol] = sympy.Symbol(symbol.name, integer=True)
             elif (block_id := self.env.get_block_id(symbol)) is not None:
                 replacements[symbol] = self.block(block_id)
         if varying:
             if expression.is_Symbol:
                 return varying[0]
             raise Unsupported("an expression of a loop the task runs whole")
+        replacements.update(self.renames)
         result = expression.xreplace(replacements)
         if not (result.free_symbols and result.free_symbols <= self.constants):
             # The device computes it in int32 (an argument below 2**31 is
@@ -6559,7 +6622,7 @@ class _Evaluator:
         if block_id is None:
             return False
         try:
-            origin = sympy.Integer(0)
+            origin = self.origin(block_id)
             extent = self.extent(block_id)
             spans = [(origin, origin + extent)]
             # A tile's end passes through a begin plus the block; the count,
@@ -6646,13 +6709,14 @@ class _Evaluator:
                     fixed = math.prod(int(o) for o in others if o.is_Integer)
                     spread = fixed > 0 and all(o.is_Integer for o in others)
                     bound = info.max // fixed if spread else info.max
-                    self._uppers[size] = min(
-                        self._uppers.get(size, sympy.Integer(info.max)),
+                    key = self.renames.get(size, size)
+                    self._uppers[key] = min(
+                        self._uppers.get(key, sympy.Integer(info.max)),
                         sympy.Integer(bound),
                     )
         if symbol in self._uppers:
             return self._uppers[symbol]
-        origin = self.host.expr_to_origin.get(symbol)
+        origin = self.host.expr_to_origin.get(self.originals.get(symbol, symbol))
         if not self.env.wide_empty_grid and isinstance(
             None if origin is None else origin.origin, TensorSizeOrigin
         ):
@@ -6685,7 +6749,12 @@ class _Evaluator:
                 if isinstance(val, (int, torch.SymInt)):
                     return self.scalar(val)
                 raise Unsupported("a placeholder without an outer argument")
-            return self.value(info.placeholder_to_outer_arg(node))
+            outer = info.placeholder_to_outer_arg(node)
+            if self._carried is None:
+                self._carried = loop_carried(self.graphs)
+            if outer in self._carried.get(info.graph_id, ()):
+                return Range(sympy.Integer(0), sympy.Integer(0), 1, "data")
+            return self.value(outer)
         if target is memory_ops.load:
             source = node.args[0]
             if isinstance(source, torch.fx.Node) and not (
@@ -6720,10 +6789,14 @@ class _Evaluator:
             if not begin.point:
                 raise Unsupported("a tile id or end of a loop the task runs whole")
             if target is tile_ops.tile_id:
-                return Range.at(_floordiv(begin.lo, int(self.block(block_id))))
+                return Range.at(self.tile_id(block_id))
             return Range.at(
-                # pyrefly: ignore [unsupported-operation]
-                sympy.Min(begin.lo + self.block(block_id), self.extent(block_id))
+                sympy.Min(
+                    # pyrefly: ignore [unsupported-operation]
+                    begin.lo + self.block(block_id),
+                    # pyrefly: ignore [unsupported-operation]
+                    self.origin(block_id) + self.extent(block_id),
+                )
             )
         if isinstance(val, (int, torch.SymInt)) and not isinstance(val, bool):
             if target in _ARITHMETIC and len(node.args) == 2:
@@ -6769,10 +6842,10 @@ class _Evaluator:
                 operand.axes,
             )
         if target is torch.ops.prims.iota.default:
-            length = node.args[0]
-            count = sympy.sympify(
-                length if isinstance(length, int) else self.exact(length).lo
-            )
+            length = self.exact(node.args[0])
+            if not length.point:
+                raise Unsupported("an iota of varying length")
+            count = length.lo
             start = node.kwargs.get("start", 0)
             step = node.kwargs.get("step", 1)
             if not (isinstance(start, int) and isinstance(step, int) and step >= 1):
@@ -6810,9 +6883,10 @@ class _Evaluator:
                 "dtype", node.args[1] if len(node.args) > 1 else None
             )
             operand = self.exact(node.args[0])
-            if dtype not in (None, torch.bool) and not self.fits(
-                operand, cast("torch.dtype", dtype)
-            ):
+            if dtype is torch.bool:
+                kind = _join("bounded", operand.kind)
+                return Range(sympy.Integer(0), sympy.Integer(2), 1, kind, operand.axes)
+            if dtype is not None and not self.fits(operand, cast("torch.dtype", dtype)):
                 raise Unsupported(f"a cast that may wrap to {dtype}")
             return operand
         if base_name in _PASS_THROUGH or base_name == "scalar_tensor":
@@ -6876,6 +6950,119 @@ class _Evaluator:
         )
 
 
+def loop_carried(graphs: Sequence[GraphInfo]) -> dict[int, set[torch.fx.Node]]:
+    """Per graph a loop runs (its body or condition), the outer values the
+    loop carries: those a phi after it merges with its outputs.  A body's
+    placeholder of one holds what the earlier iterations computed (data),
+    not the outer value."""
+    from ..language._tracing_ops import _phi
+    from ..language._tracing_ops import _while_loop
+    from ..language._tracing_ops import is_for_loop_target
+    from .device_ir import control_flow_child_graph_ids
+
+    carried: dict[int, set[torch.fx.Node]] = {}
+    for info in graphs:
+        for loop in info.graph.nodes:
+            if is_for_loop_target(loop.target) or loop.target is _while_loop:
+                merged = {
+                    phi.args[0]
+                    for output in loop.users
+                    for phi in output.users
+                    if phi.target is _phi and phi.args[1] is output
+                }
+                for child in control_flow_child_graph_ids(loop):
+                    carried[child] = merged
+    return carried
+
+
+def kernel_evaluator(
+    graphs: Sequence[GraphInfo] = (),
+    copies: Callable[[int], tuple[int, ...]] = lambda axis: (axis,),
+) -> _Evaluator:
+    """The evaluator of a kernel's index values in one iteration of every
+    loop over ``graphs`` (the device IR's by default): a coordinate per tile
+    of each loop (root grids and device loops), on each axis of
+    ``copies(block_id)``.  A block size no config fixes is a positive symbol,
+    so the values hold for every config; one fixed to a value not provably
+    positive (a step), or a reduction's (its chunks, or the whole dim), has
+    none.  A reduction is no loop here: its tile is its whole dim."""
+    from ..language._tracing_ops import is_for_loop_target
+    from .compile_environment import FixedBlockSizeSource
+    from .device_ir import ForLoopGraphInfo
+
+    env = CompileEnvironment.current()
+    device_ir = HostFunction.current().device_ir
+    graphs = graphs or device_ir.graphs
+    renames = _device_symbols(env)
+    blocks: dict[int, sympy.Expr] = {}
+    for info in env.block_sizes:
+        source = info.block_size_source
+        if info.reduction:
+            continue
+        if isinstance(source, FixedBlockSizeSource):
+            fixed = _size(source.value)
+            fixed = None if fixed is None else fixed.xreplace(renames)
+            if fixed is not None and _nonnegative(fixed - 1):
+                blocks[info.block_id] = fixed
+        else:
+            name = f"block_{info.symbol().name}"
+            blocks[info.block_id] = sympy.Symbol(name, integer=True, positive=True)
+    loops = {block_id for ids in device_ir.grid_block_ids for block_id in ids}
+    # A loop that does not begin at 0 begins at its begin, when every loop
+    # over its block begins at that one (None: not known, as a root's).
+    begins: dict[int, list[object]] = {block_id: [None] for block_id in loops}
+    for info in graphs:
+        if isinstance(info, ForLoopGraphInfo):
+            loops.update(info.block_ids)
+        for call in info.graph.nodes:
+            if call.op == "call_function" and is_for_loop_target(call.target):
+                block_ids = graphs[call.args[0]].block_ids
+                for block_id, begin in zip(block_ids, call.args[1], strict=True):
+                    begins.setdefault(block_id, []).append(begin)
+    loops -= {info.block_id for info in env.block_sizes if info.reduction}
+    origins: dict[int, object] = {}
+    for block_id in loops & device_ir.noncanonical_task_origin_block_ids:
+        first, *rest = begins.get(block_id, [None])
+        same = all(b is first or (type(b) is int and b == first) for b in rest)
+        origins[block_id] = first if same else None
+    counts: list[tuple[int, sympy.Expr]] = []
+    for block_id in sorted(loops):
+        block = blocks.get(block_id)
+        count = _size(env.block_sizes[block_id].size)
+        count = None if count is None else count.xreplace(renames)
+        if count is None or block is None:
+            count = sympy.Symbol(f"count_{block_id}", integer=True, positive=True)
+        elif count.is_Integer and block.is_Integer:
+            count = sympy.Integer(-(-int(count) // int(block)))
+        # The tiles never outnumber the extent; an empty loop issues nothing.
+        count = count if _nonnegative(count - 1) else sympy.Max(count, 1)
+        counts += [(axis, count) for axis in copies(block_id)]
+    domain = CoordinateDomain(
+        tuple(axis for axis, _count in counts), tuple(counts), kind="value"
+    )
+    return _Evaluator(domain, blocks, graphs, origins, renames)
+
+
+def _device_symbols(env: CompileEnvironment) -> dict[sympy.Basic, sympy.Expr]:
+    """The shape environment's symbols as a kernel reads them: a dynamic
+    kernel serves sizes 0 and 1 too, so one the shape environment declares
+    positive is only nonnegative."""
+    return {
+        symbol: sympy.Symbol(symbol.name, integer=True, nonnegative=True)
+        for symbol in shape_env_var_hints(env.shape_env)
+        if symbol.is_positive
+    }
+
+
+def _size(value: object) -> sympy.Expr | None:
+    """A block's size or extent as an expression (None: no integer)."""
+    if isinstance(value, int):
+        return sympy.Integer(value)
+    if isinstance(value, torch.SymInt):
+        return sympy.sympify(value._sympy_())
+    return None
+
+
 def _moved(
     operand: Range, rank: int, new_rank: int, where: Callable[[int], int]
 ) -> Range:
@@ -6935,9 +7122,15 @@ def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
     return result
 
 
-def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
-    """Per dimension of ``access``'s view, the indices one task of ``domain``
-    may touch (raises ``Unsupported``).  Indexing in bounds is the language's
+def index_ranges(
+    evaluator: _Evaluator,
+    node: torch.fx.Node,
+    shape: list[sympy.Expr],
+    rank_invariant: bool = False,
+) -> tuple[list[object], list[Range]]:
+    """The index entries of the memory op ``node`` (new axes dropped) and,
+    per dimension of its tensor of ``shape``, the indices one task may touch
+    (raises ``Unsupported``).  Indexing in bounds is the language's
     contract, so each range is clipped to its dimension; one that ``wraps``
     must lie within it (the language keeps every dimension in the index
     dtype, so its values there are the device's).  Only loads, stores and
@@ -6947,15 +7140,10 @@ def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
     from ..language.atomic_ops import ATOMIC_OPS
     from .loop_dependency_checker import flat_offset_loads
 
-    node = _access_node(access)
+    domain = evaluator.domain
+    shape = [sympy.sympify(size).xreplace(evaluator.renames) for size in shape]
     if node.target in flat_offset_loads():
-        return Footprint(
-            tuple(
-                Range(sympy.Integer(0), sympy.sympify(size), 1, "bounded")
-                for size in access.tensor_shape
-            ),
-            False,
-        )
+        return [], [Range(sympy.Integer(0), size, 1, "bounded") for size in shape]
     if node.target not in (memory_ops.load, memory_ops.store, *ATOMIC_OPS):
         raise Unsupported(f"{node.target} indexes no dimension")
     index = node.args[1] if len(node.args) > 1 else None
@@ -6967,10 +7155,8 @@ def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
         raise Unsupported("an ellipsis in an index")
     # A new axis (None) adds a result dim and indexes none of the tensor's.
     index = [entry for entry in index if entry is not None]
-    shape = [sympy.sympify(size) for size in access.tensor_shape]
     if len(index) > len(shape):
         raise Unsupported("more indices than dimensions")
-    evaluator = _Evaluator(domain)
     dims = []
     for position, size in enumerate(shape):
         entry = index[position] if position < len(index) else slice(None)
@@ -6994,9 +7180,22 @@ def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
         if item.lo == 0 and item.step == 1 and _holds(item.end - size, domain):
             # One tile overshooting the whole dimension: its mask keeps it in.
             item = Range(sympy.Integer(0), size, 1, item.kind, item.axes)
-        if access.rank_invariant and not _rank_free(evaluator, item, size):
+        if rank_invariant and not _rank_free(evaluator, item, size):
             item = Range(sympy.Integer(0), size, 1, "bounded")
         dims.append(item)
+    return index, dims
+
+
+def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
+    """Per dimension of ``access``'s view, the indices one task of ``domain``
+    may touch (``index_ranges``)."""
+    evaluator = _Evaluator(domain)
+    index, dims = index_ranges(
+        evaluator,
+        _access_node(access),
+        [sympy.sympify(size) for size in access.tensor_shape],
+        access.rank_invariant,
+    )
     # Tensor indices of more than one dim broadcast as a group: dims whose
     # indices vary along one of its axes are coupled (a diagonal).
     fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in index]
