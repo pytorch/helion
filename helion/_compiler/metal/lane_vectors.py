@@ -56,9 +56,9 @@ as before.  The values are the same either way.
 What qualifies:
 
 - a masked load ``n = tl.load(buf + offset, mask, other)`` at the top level
-  of the loop's body, assigned once there, of a ``half``, ``float``,
-  ``int`` or ``uint`` buffer, whose value has the buffer's type: an integer
-  fill, or a ``float`` buffer's fill;
+  of the loop's body, assigned once there, of a ``half``, ``bfloat`` (moved
+  as its bits), ``float``, ``int`` or ``uint`` buffer, whose value has the
+  buffer's type: an integer fill, or a ``float`` buffer's fill;
 - a masked store ``tl.store(buf + offset, value, mask)`` at the top level
   of the body, of a buffer of floats or of integers up to 32 bits;
 - each with an offset and a mask computed from the lane, from names the
@@ -70,7 +70,7 @@ What qualifies:
 
 A run moves its loads ahead of its other lanes and its stores after them.
 So every buffer the body stores is stored once in it, isn't loaded in it,
-and shares no storage with another argument (``unshared``); the loop keeps
+and is proven apart from every other argument (``unshared``); the loop keeps
 its lanes otherwise.
 """
 
@@ -105,10 +105,18 @@ VECTOR_LOAD_SELECTED = "_helion_vload4_selected"
 VECTOR_LOADS = frozenset({VECTOR_LOAD, VECTOR_LOAD_SELECTED})
 VECTOR_STORE = "_helion_vstore4"
 VECTOR_ALIGNED = "_helion_valigned4"
+#: A ``bfloat`` pointer as ``ushort`` bits in its own address space: a
+#: ``bfloat`` run moves its elements' bits, since Metal can lower scalar
+#: ``bfloat`` accesses in vector staging through float, which flushes
+#: subnormals and canonicalizes NaN payloads.  (The bfloat-into-``ushort``
+#: miscompile that ``lane_fold.widen_bfloat_lane_arrays`` works around needs
+#: large per-thread arrays; a run stages 8 bytes.)
+VECTOR_BF16_BITS = "_helion_bf16_bits"
 #: The element types whose runs load as one vector: those a masked load's
 #: fill keeps (``m ? v : 0`` of a narrower integer is an ``int``; of an
-#: ``int`` or ``uint`` it keeps the element's type).
-_VECTOR_TYPES = frozenset({"half", "float", "int", "uint"})
+#: ``int`` or ``uint`` it keeps the element's type), and ``bfloat``, as its
+#: bits (:data:`VECTOR_BF16_BITS`).
+_VECTOR_TYPES = frozenset({"half", "bfloat", "float", "int", "uint"})
 #: The element types whose runs store as one vector: a store converts its
 #: value to the element type, as a run's array does.
 _STORE_TYPES = _VECTOR_TYPES | frozenset({"char", "uchar", "short", "ushort"})
@@ -118,7 +126,7 @@ _LANE_ARRAY_CALLS = frozenset({LANE_PUT, "_metal_lane_get"})
 
 VECTOR_PREAMBLE = """template <typename P>
 inline bool _helion_valigned4(P base, long o) {
-    return ((ulong)(base + o) & (4 * sizeof(base[0]) - 1)) == 0;
+    return (((ulong)base + (ulong)o * sizeof(base[0])) & (4 * sizeof(base[0]) - 1)) == 0;
 }
 // Read a vector in the pointer's own address space: MLX binds a short input
 // in constant memory.
@@ -185,6 +193,15 @@ inline void _helion_vstore4(P base, long o, bool aligned, thread T (&v)[4], bool
             base[o + 3] = v[3];
         }
     }
+}
+inline device ushort* _helion_bf16_bits(device bfloat* p) {
+    return reinterpret_cast<device ushort*>(p);
+}
+inline device const ushort* _helion_bf16_bits(device const bfloat* p) {
+    return reinterpret_cast<device const ushort*>(p);
+}
+inline constant ushort* _helion_bf16_bits(constant bfloat* p) {
+    return reinterpret_cast<constant ushort*>(p);
 }"""
 
 
@@ -199,10 +216,11 @@ def vector_lane_accesses(
     """*stmts* with each lane loop that qualifies run four lanes at a time,
     its consecutive loads and stores one vector access per run (the module
     docstring).  ``tensor_types`` maps each buffer argument to its MSL
-    element type; ``unshared`` names those that share no storage with
-    another argument, and ``read_only`` those with an element 0 that the
-    kernel only loads, whose runs that can't move together load each lane
-    at a safe index and select its fill after, as
+    element type; ``unshared`` names those the call proves apart from every
+    other argument (a run loads before it stores), and ``read_only`` those
+    with an element 0 that the kernel only loads, which no other argument
+    may write, whose runs that can't move together load each lane at a safe
+    index and select its fill after, as
     ``msl_ast_walker.select_masked_loads`` loads them.  A run's temporaries
     take names that neither ``reserved`` (the parameters and the shader's
     other declarations) nor the body uses."""
@@ -293,12 +311,13 @@ class _LaneLoop:
                 and (lanes := self._lanes(load[2], load[3], values, run)) is not None
             ):
                 name, buf, _, _, other = load
+                element, pointer, bits = self._staging(buf)
                 array = self._fresh(f"{name}_run")
                 is_aligned = self._fresh(f"{array}_aligned")
                 aligned.append(_aligned(is_aligned, buf, lanes[0]))
                 before.extend(
                     [
-                        _array(array, self.tensor_types[buf]),
+                        _array(array, element),
                         ast.Expr(
                             _call(
                                 VECTOR_LOAD_SELECTED
@@ -306,22 +325,23 @@ class _LaneLoop:
                                 else VECTOR_LOAD,
                                 [
                                     _name(array),
-                                    _name(buf),
+                                    pointer,
                                     lanes[1],
                                     _name(is_aligned),
                                     *lanes[2:],
-                                    other,
+                                    _to_bits(other) if bits else other,
                                 ],
                             )
                         ),
                     ]
                 )
+                element = ast.Subscript(_name(array), self._in_run(run), ast.Load())
                 body.append(
                     ast.Assign(
                         targets=[ast.Name(name, ast.Store())],
-                        value=ast.Subscript(
-                            _name(array), self._in_run(run), ast.Load()
-                        ),
+                        value=_call("as_type", [_name("bfloat"), element])
+                        if bits
+                        else element,
                         lineno=0,
                     )
                 )
@@ -329,19 +349,21 @@ class _LaneLoop:
                 lanes := self._lanes(store[1], store[3], values, run)
             ) is not None:
                 buf, _, value, _ = store
+                element, pointer, bits = self._staging(buf)
                 array = self._fresh(f"{run}_v{index}")
                 is_aligned = self._fresh(f"{array}_aligned")
                 aligned.append(_aligned(is_aligned, buf, lanes[0]))
-                before.append(_array(array, self.tensor_types[buf]))
+                before.append(_array(array, element))
+                put = _to_bits(value) if bits else value
                 body.append(
-                    ast.Expr(_call(LANE_PUT, [_name(array), self._in_run(run), value]))
+                    ast.Expr(_call(LANE_PUT, [_name(array), self._in_run(run), put]))
                 )
                 after.append(
                     ast.Expr(
                         _call(
                             VECTOR_STORE,
                             [
-                                _name(buf),
+                                pointer,
                                 lanes[1],
                                 _name(is_aligned),
                                 _name(array),
@@ -423,9 +445,17 @@ class _LaneLoop:
                     return False
         return True
 
+    def _staging(self, buf: str) -> tuple[str, ast.expr, bool]:
+        """A run's element type for *buf*, the pointer it accesses *buf*
+        through, and whether it moves bits: a ``bfloat`` buffer's runs stage
+        ``ushort`` bits through :data:`VECTOR_BF16_BITS`."""
+        if self.tensor_types[buf] == "bfloat":
+            return "ushort", _bits_of(buf), True
+        return self.tensor_types[buf], _name(buf), False
+
     def _stores_apart(self) -> bool:
         """Whether each buffer the body stores is stored once, isn't loaded,
-        and shares no storage with another argument."""
+        and is apart from every other argument (``unshared``)."""
         stored: list[str] = []
         loaded: set[str] = set()
         for stmt in self.loop.body:
@@ -655,6 +685,31 @@ def _array(name: str, dtype: str) -> ast.stmt:
             "_metal_lane_array", [ast.Constant(dtype), ast.Constant(VECTOR_LANES)]
         ),
         lineno=0,
+    )
+
+
+def run_buffer(arg: ast.expr) -> ast.expr:
+    """The buffer a run's vector access names: *arg*, or the ``bfloat``
+    buffer it reaches as bits (``_helion_bf16_bits(buf)``)."""
+    if (
+        isinstance(arg, ast.Call)
+        and isinstance(arg.func, ast.Name)
+        and arg.func.id == VECTOR_BF16_BITS
+        and len(arg.args) == 1
+    ):
+        return arg.args[0]
+    return arg
+
+
+def _bits_of(buf: str) -> ast.expr:
+    """``_helion_bf16_bits(buf)``: the ``bfloat`` buffer as ``ushort`` bits."""
+    return _call(VECTOR_BF16_BITS, [_name(buf)])
+
+
+def _to_bits(value: ast.expr) -> ast.expr:
+    """The bits of *value* converted to ``bfloat`` as a store converts it."""
+    return _call(
+        "as_type", [_name("ushort"), _call("static_cast", [_name("bfloat"), value])]
     )
 
 
