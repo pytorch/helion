@@ -2613,12 +2613,11 @@ class _Vectorizer:
                     whole[position] = width * itemsize
                 if site.store:
                     values = self.fresh("_helion_affine_store")
-                    before.append(
-                        ast.Assign(
-                            targets=[ast.Name(id=values, ctx=ast.Store())],
-                            value=ast.List(elts=[], ctx=ast.Load()),
-                        )
-                    )
+                    # Parsed, so that it has a location: ``ast.unparse`` reads
+                    # an assignment's (for a type comment), and the affine
+                    # vectorizer clones the packet vectorizer's result
+                    # through it when it takes an enclosing loop.
+                    before.extend(ast.parse(f"{values} = []").body)
                     replacements[id(site.call)] = ast.Call(
                         func=ast.Attribute(
                             value=ast.Name(id=values, ctx=ast.Load()),
@@ -2921,8 +2920,14 @@ class _Vectorizer:
                     ast.If(
                         test=mask,
                         body=[
-                            ast.Assign(
-                                targets=[ast.Name(name, ast.Store())], value=check
+                            # Located, as the store buffer's assignment is:
+                            # the affine vectorizer clones an enclosing loop
+                            # through ``ast.unparse``, which reads it.
+                            ast.fix_missing_locations(
+                                ast.Assign(
+                                    targets=[ast.Name(name, ast.Store())],
+                                    value=check,
+                                )
                             )
                         ],
                         orelse=[],
@@ -3753,8 +3758,10 @@ def vectorize_affine_tile_lanes(
     ):
         # ``_Vectorizer.body`` rewrites only such loops; without one, skip the
         # binding, register-read and integer-fact analyses it would consume.
-        # Keep the location fix-up the full path applies: later passes unparse
-        # statements the packetizer created without locations.
+        # Keep the location fix-up the full path applies, so that both
+        # callers (the pipeline's entry and the Philox lowering's
+        # ``vectorize_packet``) get the same tree either way: the packetizer's
+        # ``ast.If`` and the expressions it builds have no location until then.
         return ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])).body
     originals = _split_chunked_lanes(body)
     private_accesses: frozenset[str] = frozenset()

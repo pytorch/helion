@@ -603,6 +603,30 @@ these labelled lines.
   maximum in 8 of 8 rows where reference mode has zero, on Triton (its
   CPU interpreter) and on CuTe (a B200), and so it does with `detach` in
   the place of `clone`.
+
+  The copy that `c = e` makes is wrong where the statement updates the
+  tensor in place: in eager mode `c` is a second name of that one tensor
+  and sees the update. With `x` fp32 of m x n and `flag` a one-element
+  tensor:
+
+  ```python
+  for tile in hl.tile(m):
+      e = x[tile, 0] + 0.0
+      for j in hl.grid(n):
+          c = e
+          if flag[0] > 0:
+              e.add_(1.0)
+          out[tile, 2] = c
+      out[tile, 1] = e
+  ```
+
+  `out[:, 2]` differs from reference mode in 8 of 8 rows where the branch
+  is taken, on both backends (generated code at the default config,
+  executed on the CPU as above, on a random 8 x 6 input), and `out[:, 1]`
+  is right; with `e = e + 1.0` in the place of the update both columns
+  are right. A fix takes the decision under "Why deferred" and then knows
+  which names hold one tensor, through copies, views, the merges of loops
+  and branches and every call.
 - Since: on `main` when this entry was added.
 - Why deferred: the statement has to take a copy of the value for the
   name it rebinds wherever the value has another holder that is read
@@ -3003,34 +3027,6 @@ these labelled lines.
   the launch planning of every reduction strategy, whose generated code
   and timing for kernels that work today would need measurements of their
   own.
-- Pinned by: none.
-
-## fused-product-drops-carried-binding
-
-- Area: CuTe backend, `fuse_fma`, default configs included.
-- What is wrong: a product that one addition reads is fused into that
-  addition and its statement deleted, also when its name is read again
-  after the loop.
-
-  ```python
-  other = hl.zeros([tile_m], dtype=torch.float32)
-  last = hl.full([tile_m], 100.0, dtype=torch.float32)
-  for tile_n in hl.tile(n):
-      v = x[tile_m, tile_n]
-      last = torch.amin(v, dim=-1) * 0.01
-      other = last + 0.5
-  out[tile_m] = other * 1000.0 + last
-  ```
-
-  At the default config the tile loop holds
-  `other = cute.math.fma(amin, v_0, v_2)` and no statement that binds
-  `last`, which keeps its initial 100. With the pass replaced by the
-  identity the statement is there.
-- Since: on `main` when this entry was added.
-- Why deferred: the pass counts a product's reads by name, ahead of the pass
-  that renames loop-carried values. A fix changes which products contract,
-  and with that the floating-point results of kernels that compile today,
-  so it needs a census of generated code and a GPU run of its own.
 - Pinned by: none.
 
 ## carried-update-repeats-per-lane

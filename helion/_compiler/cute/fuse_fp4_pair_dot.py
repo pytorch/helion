@@ -38,6 +38,15 @@ the position of the final add by::
 conversions, eight ``fma.rn.f16x2``, two conversions and one add).  The
 vector loads and the zero initialisation stay where they are; anything that
 does not match exactly is left alone.
+
+Names are not yet variables here: the pass runs ahead of ``ast_rename``,
+which makes one variable of the names a loop's or branch's carried value has
+(the rename groups).  What the fusion relies on is asked of variables: the
+sum starts at zero only if no name of its variable is bound between the zero
+and the first add (a loop that adds to the sum binds another name of it),
+and what the fusion deletes or reads later (the intermediate values, the two
+vectors) has to be a variable with one binding, read as often as the match
+reads it.
 """
 
 from __future__ import annotations
@@ -45,9 +54,14 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import dataclasses
+from typing import TYPE_CHECKING
 
 from ..ast_extension import statement_from_string
 from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import loop_target_names
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 DECODE_FN = "_cute_float4_e2m1fn_x2_to_float32"
 DOT_FN = "_cute_float4_e2m1fn_x16_dot_float32"
@@ -134,12 +148,30 @@ def _is_byte_vector_load(value: ast.expr) -> bool:
     )
 
 
-def _writes(stmt: ast.stmt) -> set[str]:
-    """Every name a statement (with its nested statements) assigns."""
+@dataclasses.dataclass(frozen=True)
+class _Names:
+    """How often the body loads and binds each name and each variable (a
+    rename group's name; a name that no rename merges is its own)."""
+
+    canon: Mapping[str, str]
+    name_defs: Counter[str]
+    variable_reads: Counter[str]
+    variable_defs: Counter[str]
+
+    def variable(self, name: str) -> str:
+        return self.canon.get(name, name)
+
+
+def _writes(stmt: ast.stmt, names: _Names) -> set[str]:
+    """Every variable a statement (with its nested statements) binds.  A
+    generated loop target may carry no Store context
+    (``loop_target_names``)."""
+    targets = {id(name) for name in loop_target_names(stmt)}
     return {
-        node.id
+        names.variable(node.id)
         for node in ast.walk(stmt)
-        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.Name)
+        and (id(node) in targets or not isinstance(node.ctx, ast.Load))
     }
 
 
@@ -154,14 +186,16 @@ class _Facts:
     mul: dict[str, tuple[str, str]]
     add: dict[str, tuple[str, str]]
     vector: set[str]
-    # Statement index -> the name assigned to a zero f32 literal there.
+    # Statement index -> the variable assigned a zero f32 literal there.
     zero_at: dict[int, str]
-    # Statement index -> every name it writes (nested statements included).
+    # Statement index -> every variable it binds (nested statements included).
     writes_at: list[set[str]]
 
 
-def _collect(block: list[ast.stmt], defs: Counter[str]) -> _Facts:
-    facts = _Facts({}, {}, {}, {}, {}, {}, set(), {}, [_writes(s) for s in block])
+def _collect(block: list[ast.stmt], names: _Names) -> _Facts:
+    facts = _Facts(
+        {}, {}, {}, {}, {}, {}, set(), {}, [_writes(s, names) for s in block]
+    )
     for position, stmt in enumerate(block):
         name = assigned_name(stmt)
         if name is None:
@@ -169,8 +203,8 @@ def _collect(block: list[ast.stmt], defs: Counter[str]) -> _Facts:
         assert isinstance(stmt, ast.Assign)
         value = stmt.value
         if _is_zero_f32(value):
-            facts.zero_at[position] = name
-        if defs[name] != 1:
+            facts.zero_at[position] = names.variable(name)
+        if names.name_defs[name] != 1:
             continue
         facts.index[name] = position
         if _is_zero_f32(value):
@@ -267,22 +301,18 @@ def _match_chain(
 
 
 def _zero_base(facts: _Facts, base: str, first_add: int, visible: set[str]) -> bool:
-    """Whether ``base`` reads as a zero f32 literal at statement ``first_add``:
-    the nearest earlier assignment of it in this block is a zero literal, or
-    an enclosing block assigned it zero and nothing here writes it before."""
+    """Whether the variable ``base`` reads as a zero f32 literal at statement
+    ``first_add``: the nearest earlier binding of it in this block is a zero
+    literal, or an enclosing block bound it to zero and nothing here binds it
+    before."""
     for position in range(first_add - 1, -1, -1):
         if base in facts.writes_at[position]:
             return facts.zero_at.get(position) == base
     return base in visible
 
 
-def _fuse_block(
-    block: list[ast.stmt],
-    reads: Counter[str],
-    defs: Counter[str],
-    visible: set[str],
-) -> None:
-    facts = _collect(block, defs)
+def _fuse_block(block: list[ast.stmt], names: _Names, visible: set[str]) -> None:
+    facts = _collect(block, names)
     # Zeros that reach a nested statement: assigned zero in this or an
     # enclosing block and not written again before it, nor by it.
     for position, stmt in enumerate(block):
@@ -298,7 +328,7 @@ def _fuse_block(
         for field in ("body", "orelse", "finalbody"):
             child = getattr(stmt, field, None)
             if isinstance(child, list) and child and isinstance(child[0], ast.stmt):
-                _fuse_block(child, reads, defs, nested)
+                _fuse_block(child, names, nested)
     if not facts.vector or len(facts.add) < 2 * GROUP_BYTES:
         return
     halves = _decoded_halves(facts)
@@ -313,17 +343,23 @@ def _fuse_block(
         if match is None:
             continue
         w, x, consumed, base, first_add = match
-        if not _zero_base(facts, base, first_add, visible):
+        if not _zero_base(facts, names.variable(base), first_add, visible):
             continue
         consumed_set = set(consumed)
         # Each intermediate value is read only by the matched statements
-        # (a decoded pair by its two half extracts, everything else once);
-        # the final sum keeps its name and its readers.
+        # (a decoded pair by its two half extracts, everything else once),
+        # under any name of its variable, and nothing else binds that
+        # variable; the final sum keeps its name and its readers.  The two
+        # vectors are read at the final add in place of the byte extracts:
+        # nothing else binds them either.
         pairs = {halves[name][4] for name in consumed_set if name in halves}
+        intermediates = consumed_set - {final}
         if any(
-            reads[name] != (2 if name in pairs else 1)
-            for name in consumed_set
-            if name != final
+            names.variable_defs[names.variable(name)] != 1
+            for name in (*intermediates, w, x)
+        ) or any(
+            names.variable_reads[names.variable(name)] != (2 if name in pairs else 1)
+            for name in intermediates
         ):
             continue
         removed.update(consumed_set - {final})
@@ -344,8 +380,14 @@ def _fuse_block(
     block[:] = new_block
 
 
-def fuse_fp4_pair_dot(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Apply the fusion to every block of ``body`` (mutates in place)."""
+def fuse_fp4_pair_dot(
+    body: list[ast.stmt], rename_groups: Mapping[str, str] | None = None
+) -> list[ast.stmt]:
+    """Apply the fusion to every block of ``body`` (mutates in place).
+
+    ``rename_groups`` maps each name that ``ast_rename`` merges with others
+    to its group's name."""
+    canon = rename_groups or {}
     module = ast.Module(body=body, type_ignores=[])
     if not any(
         isinstance(node, ast.Name) and node.id == DECODE_FN for node in ast.walk(module)
@@ -354,13 +396,14 @@ def fuse_fp4_pair_dot(body: list[ast.stmt]) -> list[ast.stmt]:
         # a decode call has nothing to fuse; skip the name counts and the
         # per-block fact tables.
         return body
-    reads: Counter[str] = Counter()
-    defs: Counter[str] = Counter()
+    names = _Names(canon, Counter(), Counter(), Counter())
+    targets = {id(name) for name in loop_target_names(module)}
     for node in ast.walk(module):
         if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load):
-                reads[node.id] += 1
+            if isinstance(node.ctx, ast.Load) and id(node) not in targets:
+                names.variable_reads[names.variable(node.id)] += 1
             else:
-                defs[node.id] += 1
-    _fuse_block(body, reads, defs, set())
+                names.name_defs[node.id] += 1
+                names.variable_defs[names.variable(node.id)] += 1
+    _fuse_block(body, names, set())
     return body
