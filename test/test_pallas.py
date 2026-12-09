@@ -2531,6 +2531,31 @@ class TestPallas(TestCase):
         self.assertIn("[:1024]", code)
         torch.testing.assert_close(result, torch.ones_like(x))
 
+    def test_a_sum_over_a_fill_is_masked_where_its_lanes_are_not_known(self) -> None:
+        """The lanes of a fill past the tile's extent hold what the fill
+        holds.  A float16 fill of 2049 holds 2048, so the sum of ``fill -
+        2049`` over three elements in a block of four needs its mask (-4
+        without it); a NaN fill under a reduction raised ``TypeError`` in
+        the mask analysis; a sum of -0.0 is eager's +0.0."""
+
+        @helion.kernel(backend="pallas", static_shapes=True, autotune_effort="none")
+        def sums(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(0), block_size=4):
+                rounded = torch.full_like(x[tile], 2049)
+                out[0, tile] = (rounded.float() - 2049).sum()
+                nan = torch.full_like(x[tile], float("nan"))
+                out[1, tile] = (nan.float() * 2).sum()
+                out[2, tile] = torch.full_like(x[tile], -0.0).float().sum()
+            return out
+
+        x = torch.zeros(3, device=DEVICE, dtype=torch.float16)
+        out = torch.ones((3, 3), device=DEVICE, dtype=torch.float32)
+        result = sums(x, out)
+        self.assertEqual(result[0].tolist(), [-3.0] * 3)
+        self.assertTrue(torch.isnan(result[1]).all())
+        self.assertEqual(result[2].tolist(), [0.0] * 3)
+        self.assertFalse(torch.signbit(result[2]).any())
+
     def test_store_slice_2d(self) -> None:
         """Store value sliced on the dim where block_size > tensor dim (2D)."""
 

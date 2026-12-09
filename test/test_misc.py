@@ -2214,6 +2214,116 @@ class TestMisc(RefEagerTestBase, TestCase):
                     self.assertTrue(torch.equal(result, expected))
 
     @skipIfNotCUDA()
+    @skipUnlessBackends(["triton"])
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    def test_narrow_integer_quotients_wrap_as_their_dtype_does(self):
+        # Inductor's Triton text for an integer floor division types its
+        # constants int32, so the quotient of narrower operands was an int32:
+        # the least int8 by -1 was 128, which a store into an int8 tensor
+        # wraps and which a wider tensor, a shift, a comparison or a second
+        # division read as it was.  The int64 rows of the output hold each
+        # value as the operands' dtype has it.
+        @helion.kernel(autotune_effort="none")
+        def quotients(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros([5, x.size(0)], dtype=torch.int64, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[0, tile] = x[tile] // -1
+                out[1, tile] = ((x[tile] // 1) + 100) >> 1
+                out[2, tile] = (x[tile] // -1) >> 1
+                out[3, tile] = torch.where(x[tile] // -1 > 0, 1, 0)
+                out[4, tile] = (x[tile] // y[tile]) // 2
+            return out
+
+        # KNOWN_GAPS.md, negation-of-the-least-int16-read-wider-is-32768: the
+        # assembler of some Triton builds keeps +32768 for the negation of
+        # an int16 -32768 that is stored wider or shifted, and under PyTorch
+        # 2.13 and 2.14 the floor division by -1 compiles to that negation.
+        # This kernel is the entry's reproducer: where the device returns
+        # 32768 for it, the two quotient cells that the negation reaches
+        # may hold the entry's numbers.
+        @helion.kernel(autotune_effort="none")
+        def negated(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros([x.size(0)], dtype=torch.int64, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = -x[tile]
+            return out
+
+        operands = {
+            torch.int8: ([-128, 127, 100, 12, -100, 7, -1, 3], -1),
+            torch.uint8: ([0, 255, 250, 12, 200, 7, 1, 3], 3),
+            torch.int16: ([-(2**15), 2**15 - 1, 100, 12, -100, 7, -1, 3], -1),
+            torch.int32: ([-(2**31), 2**31 - 1, 100, 12, -100, 7, -1, 3], -1),
+        }
+        least = torch.tensor(operands[torch.int16][0], dtype=torch.int16, device=DEVICE)
+        negation_keeps_32768 = int(negated(least)[0]) == 2**15
+        for dtype, (values, divisor) in operands.items():
+            with self.subTest(dtype=str(dtype)):
+                x = torch.tensor(values, dtype=dtype, device=DEVICE)
+                y = torch.full_like(x, divisor)
+                _, result = code_and_output(quotients, (x, y))
+                rows = (
+                    x // -1,
+                    ((x // 1) + 100) >> 1,
+                    (x // -1) >> 1,
+                    torch.where(x // -1 > 0, 1, 0),
+                    (x // y) // 2,
+                )
+                expected = torch.stack([row.to(torch.int64) for row in rows])
+                if dtype == torch.int16 and negation_keeps_32768:
+                    # -32768 // -1 stored wider, and shifted before the store
+                    for row, listed in ((0, 2**15), (2, 2**14)):
+                        if int(result[row, 0]) == listed:
+                            expected[row, 0] = listed
+                self.assertTrue(torch.equal(result, expected))
+
+    @skipIfNotCUDA()
+    @skipUnlessBackends(["triton"])
+    def test_ldexp_of_a_float_narrower_than_float64_matches_eager(self):
+        # libdevice has ldexp for float32 and float64, and Inductor's Triton
+        # text handed it the operand as it was: Triton's compiler refused a
+        # float16 or bfloat16 one, and the float32 function returned twice a
+        # subnormal operand whatever the exponent.  The operand is scaled in
+        # float64 and rounded once.  Each number with each exponent: below,
+        # in and above the dtype's exponents, with subnormal operands and
+        # results.
+        @helion.kernel(autotune_effort="none")
+        def scaled(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.ldexp(x[tile], n[tile])
+            return out
+
+        # The exponent of the least subnormal and of the greatest number.
+        dtypes = (
+            (torch.float16, -24, 15),
+            (torch.bfloat16, -133, 127),
+            (torch.float32, -149, 127),
+        )
+        for dtype, low, high in dtypes:
+            finfo = torch.finfo(dtype)
+            least = 2.0**low
+            numbers = [1.0, -1.5, 0.3, finfo.max, -finfo.max, finfo.tiny, -finfo.tiny]
+            numbers += [least, -least, finfo.tiny / 2, -finfo.tiny * 0.75]
+            numbers += [0.0, -0.0, float("inf"), float("-inf"), float("nan")]
+            span = high - low + 1
+            exponents = [-(2**31), -100000, -span - 5, -span, 2 - span, low, -3, -1]
+            exponents += [0, 1, 3, high, span - 2, span, span + 5, 100000, 2**31 - 1]
+            values = [value for value in numbers for _ in exponents]
+            scales = [exponent for _ in numbers for exponent in exponents]
+            x = torch.tensor(values, dtype=torch.float64, device=DEVICE).to(dtype)
+            for exponent_dtype in (torch.int32, torch.int64):
+                with self.subTest(dtype=str(dtype), n=str(exponent_dtype)):
+                    n = torch.tensor(scales, dtype=exponent_dtype, device=DEVICE)
+                    _, result = code_and_output(scaled, (x, n))
+                    got, want = result.float(), torch.ldexp(x, n).float()
+                    same = (got == want) & (torch.signbit(got) == torch.signbit(want))
+                    self.assertTrue(bool((same | (got.isnan() & want.isnan())).all()))
+                    self.assertEqual(result.dtype, dtype)
+
+    @skipIfNotCUDA()
     @skipIfRefEager("eager has no power for these dtypes")
     @skipIfFbTriton(
         "fbtriton crashes the test worker on 8- and 16-bit integer math "

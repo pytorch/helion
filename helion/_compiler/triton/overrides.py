@@ -6,6 +6,8 @@ import torch
 from torch._inductor import config as inductor_config
 from torch._inductor.codegen.triton import TritonOverrides
 from torch._inductor.codegen.triton import triton_compute_type
+from torch._inductor.utils import device_supports_fp64
+from torch._inductor.utils import triton_type
 from torch._inductor.virtualized import V
 from torch._prims_common import is_integer_dtype
 
@@ -60,6 +62,12 @@ def _static_integer(value: object) -> int | None:
             value, DeviceFunction.current().config
         )
     return None
+
+
+# The integer dtypes that Triton promotes to int32 beside an int32 value.
+_NARROWER_THAN_INT32 = frozenset({torch.int8, torch.uint8, torch.int16, torch.uint16})
+# The float dtypes whose ``ldexp`` is scaled in float64.
+_NARROWER_THAN_FLOAT64 = frozenset({torch.float16, torch.bfloat16, torch.float32})
 
 
 def _is_provably_non_negative(
@@ -228,6 +236,39 @@ def compared_fp8_number(value: bool | float, dtype: torch.dtype) -> float | None
     return number.to(dtype).to(torch.float32).item()
 
 
+def stored_fp8_number(value: object, dtype: torch.dtype) -> float | None:
+    """The float to write for the number ``value`` that the kernel stores
+    into a tensor of the fp8 ``dtype``, or None to write the value as it is.
+
+    Triton stores a float into an fp8 tensor and no integer (``cannot
+    cast``), and it converts the float through fp32: a number beside a tie
+    of two values of the dtype, nearer to the tie than fp32 tells, is
+    rounded twice.  Eager stores a number within the dtype's finite values
+    as the value of the dtype that the number converts to, rounded once,
+    which is the float written here; fp32 holds it exactly, and Triton
+    compiles a constant that the dtype holds.  The conversion is the
+    installed PyTorch's: 2.13 and 2.14 convert a float64 through fp32
+    themselves, and the float written under them is their value.
+
+    A number past the largest finite value stays as it is written: eager
+    refuses to store it (``value cannot be converted to type
+    c10::Float8_e4m3fn without overflow``).  PyTorch 2.13 and 2.14 store
+    what a tensor's conversion gives instead, which is what the kernel
+    stores for a float that stays written; an integer that stays written
+    does not compile.  An infinity and a NaN stay as they are written too,
+    and so does a number that is not written in the kernel (an argument),
+    whose value is not known here."""
+    if dtype not in _FP8 or type(value) not in (int, bool, float):
+        return None
+    assert isinstance(value, (int, float))
+    # False for a NaN as well.
+    if not abs(value) <= torch.finfo(dtype).max:
+        return None
+    # On the CPU, whatever the default device is (``compared_fp8_number``).
+    number = torch.tensor(value, dtype=torch.float64, device="cpu")
+    return number.to(dtype).to(torch.float32).item()
+
+
 class HelionTritonOverrides(TritonOverrides):
     """Helion Triton op overrides.
 
@@ -296,17 +337,103 @@ class HelionTritonOverrides(TritonOverrides):
         )
 
     @staticmethod
+    def _narrow_quotient_dtype() -> torch.dtype | None:
+        """The dtype of the floor division being lowered where Inductor's
+        sequence for it computes an int32 and the quotient is narrower: an
+        int8, uint8, int16 or uint16 one of operands that Inductor divides
+        in that dtype.  Otherwise None.
+
+        The sequence writes its constants 0 and 1 as int32, and its selects,
+        differences and sum with them promote a narrower operand.  An int32
+        or wider operand keeps its dtype.
+
+        An element (a value without a dim) beside a symbolic integer, a
+        loop's index or an int argument, is not such a quotient: Inductor
+        promotes the two to int64 before the sequence divides them, which is
+        the listed gap of every such operation (``KNOWN_GAPS.md``,
+        ``integer-element-with-a-symbolic-int-computed-in-int64``).  A
+        symbolic bool beside an element is declared a bool, which leaves the
+        pair the element's dtype: that quotient is one.
+        """
+        node = V.current_node
+        dtype = HelionTritonOverrides._node_dtype()
+        if node is None or dtype not in _NARROWER_THAN_INT32:
+            return None
+        operands = [
+            arg.meta["val"] for arg in node.args[:2] if isinstance(arg, torch.fx.Node)
+        ]
+        by_a_symbolic_integer = any(
+            isinstance(value, (int, torch.SymInt)) and not isinstance(value, bool)
+            for value in operands
+        )
+        of_an_element = all(
+            value.ndim == 0 for value in operands if isinstance(value, torch.Tensor)
+        )
+        if by_a_symbolic_integer and of_an_element:
+            return None
+        return dtype
+
+    @staticmethod
     def floordiv(a: str, b: str) -> str:
-        """Simplified floor division for non-negative integer operands.
+        """Floor division of integers.
 
         Triton's ``//`` is truncation division, which equals floor division
         when both operands are non-negative.  Emits ``a // b`` directly
-        instead of Inductor's defensive sequence that handles negative
+        then, instead of Inductor's defensive sequence that handles negative
         operands and division-by-zero.
+
+        That sequence computes the quotient of operands narrower than int32
+        as an int32 (``_narrow_quotient_dtype``).  A store wraps it to the
+        buffer's dtype, but an operation that reads it first, a shift, a
+        comparison or another division, computed with a number that did not
+        wrap: ``((x // 1) + 100) >> 1`` was 100 for an int8 100, where eager
+        has -28.  The quotient is converted to its dtype, which wraps it as
+        eager's division in that dtype does.
         """
         if HelionTritonOverrides._can_simplify_div():
             return f"{a} // {b}"
-        return TritonOverrides.floordiv(a, b)
+        quotient = TritonOverrides.floordiv(a, b)
+        dtype = HelionTritonOverrides._narrow_quotient_dtype()
+        if dtype is not None:
+            return f"tl.cast({quotient}, {triton_type(dtype)})"
+        return quotient
+
+    @staticmethod
+    def ldexp(x: str, n: str) -> str:
+        """``x * 2**n`` for a float ``x`` and an integer ``n``.
+
+        libdevice has ``ldexp`` for a float32 and for a float64 operand, and
+        Inductor hands it the operand as it is.  Triton refused a kernel
+        with a float16 or a bfloat16 one, and the float32 function does not
+        scale a subnormal operand: on a B200 it returns twice the operand
+        whatever the exponent is (2.8e-45 for 1.4e-45, where eager has
+        1.4e-45 * 2**n, a zero or an infinity only for an exponent past the
+        dtype's).  The float64 function scales every operand.
+
+        An operand narrower than float64 is scaled in float64 and the result
+        rounded once to its dtype, which is what eager's scaling of the
+        value gives: float64 holds the operand and every scaled value that
+        the dtype rounds to something other than a zero or an infinity.
+
+        The bfloat16 result is rounded through float32, which holds every
+        scaled value that is not below bfloat16's numbers: that is one
+        rounding as well, and Triton's CPU interpreter has no other
+        conversion to bfloat16.
+
+        A device without float64 keeps Inductor's text, which is what it
+        had.
+        """
+        dtype = HelionTritonOverrides._node_dtype()
+        if (
+            dtype is None  # for the type checker: no member of the set
+            or dtype not in _NARROWER_THAN_FLOAT64
+            or not device_supports_fp64(CompileEnvironment.current().device)
+        ):
+            return TritonOverrides.ldexp(x, n)
+        scaled = f"libdevice.ldexp(tl.cast({x}, tl.float64), {n}.to(tl.int32))"
+        if dtype == torch.bfloat16:
+            scaled = f"tl.cast({scaled}, tl.float32)"
+        return f"tl.cast({scaled}, {triton_type(dtype)})"
 
     @staticmethod
     def mod(x: str, y: str) -> str:

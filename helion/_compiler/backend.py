@@ -2132,6 +2132,36 @@ class Backend(abc.ABC):
         """Expression of a ``shape_dims`` tensor filled with ``value_expr`` in ``dtype``."""
         raise exc.BackendUnsupported(self.name, "full tensor creation")
 
+    def filled_number_expr(self, value: bool | float, dtype: torch.dtype) -> str | None:
+        """Another expression than the number itself for ``value``, a number
+        that the kernel writes as the fill of a ``dtype`` tensor
+        (``hl.full``, ``torch.full_like``, the number beside a tensor in
+        ``torch.where``), where the backend's compiler does not take the
+        number as it is written; None to write the number.  A backend
+        refuses here a number that its fill cannot hold."""
+        return None
+
+    def filled_scalar_expr(
+        self,
+        cg: CodegenInterface,
+        value: ast.AST,
+        traced: object,
+        dtype: torch.dtype,
+        *,
+        rounded: bool = False,
+    ) -> ast.AST:
+        """The expression to fill a ``dtype`` tensor with for ``value``, a
+        value of the kernel that is not a written number: ``traced`` is
+        what the tracer holds for it, a symbolic scalar (a float, int or
+        bool argument, or an expression of scalars) or a 0-d tensor.
+        ``rounded`` says that ``value`` is not the scalar itself but its
+        float rounding (``DeviceFunction.float_rounding_expr``).
+        ``value`` itself, unless the backend's fill converts such a value
+        otherwise than eager does; ``cg`` takes the statements of another
+        conversion.  A backend refuses here a value that its fill cannot
+        convert."""
+        return value
+
     def widen_reduction_acc_dtype(
         self, reduction_type: str, dtype: torch.dtype
     ) -> torch.dtype:

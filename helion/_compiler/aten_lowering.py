@@ -32,6 +32,8 @@ from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
 from .compile_environment import _to_sympy
 from .compile_environment import shape_env_var_hints
+from .fill_value import fill_masked_value
+from .fill_value import fill_value_ast
 from .host_function import HostFunction
 from .node_masking import apply_masking
 from .node_masking import broadcasts_onto_masked_lanes
@@ -371,9 +373,7 @@ def codegen_getitem(ctx: LoweringContext, node: Node) -> object:
 
 full_lowering = register_lowering(
     torch.ops.aten.full.default,
-    masked_value_fn=lambda n: (
-        n.args[1] if isinstance(n.args[1], (int, float, bool)) else None
-    ),
+    masked_value_fn=lambda n: fill_masked_value(n.args[1], n.meta["val"].dtype),
 )
 
 
@@ -406,19 +406,14 @@ def codegen_where(ctx: LoweringContext, node: Node) -> object:
 
 
 def _number_ast(ctx: LoweringContext, arg: object, dtype: torch.dtype) -> ast.AST:
-    """The number ``arg`` that fills a tensor of ``dtype``.  One rounding
-    of float scalars to an integer is the float rounding for a float dtype,
-    with no integer in between
-    (``DeviceFunction.float_rounding_expr``)."""
-    if isinstance(arg, Node) and dtype.is_floating_point:
-        text = ctx.cg.device_function.float_rounding_expr(arg.meta["val"])
-        if text is not None:
-            return expr_from_string(text)
-    value = _env_arg(ctx, arg) if isinstance(arg, Node) else arg
-    if isinstance(value, (int, float, bool)):
-        value = expr_from_string(constant_repr(value))
-    assert isinstance(value, ast.AST), value
-    return value
+    """The value ``arg`` that fills a tensor of ``dtype``: a number written
+    in the kernel, or the node of a scalar or of a 0-d tensor
+    (``fill_value.fill_value_ast``)."""
+    if not isinstance(arg, Node):
+        return fill_value_ast(ctx.cg, arg, arg, dtype, constant_repr)
+    return fill_value_ast(
+        ctx.cg, arg.meta["val"], _env_arg(ctx, arg), dtype, constant_repr
+    )
 
 
 @full_lowering.register_codegen("common")

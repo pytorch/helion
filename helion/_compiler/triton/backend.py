@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..emitter_protocols import RetryPolicy
+    from ..helper_function import CodegenInterface
     from ..inductor_lowering import GenerateASTFromInductor
     from ..inductor_lowering import GraphInterpreter
     from ..tile_dispatch import TileStrategyDispatch
@@ -1021,6 +1022,142 @@ class TritonBackend(Backend):
             f"{full}([{', '.join(shape_dims)}], {value_expr}, {self.dtype_str(dtype)})"
         )
 
+    def filled_number_expr(self, value: bool | float, dtype: torch.dtype) -> str | None:
+        # Triton compiles a constant of an fp8 dtype only for a value that
+        # the dtype holds.  Eager fills with the value of the dtype that the
+        # number converts to, and refuses a number past the dtype (on the
+        # device also as the operand of ``torch.where``).  A number that
+        # the dtype holds stays as it is written.
+        from .overrides import stored_fp8_number
+
+        if dtype not in _FP8:
+            return None
+        if isinstance(value, float) and math.isnan(value):
+            # Eager fills with the NaN of the number's sign, the byte 0x7F
+            # or 0xFF in either dtype.  No NaN constant of fp8e4nv compiles,
+            # and Triton's NaN constant of fp8e5 is another byte.
+            bits = 0xFF if math.copysign(1.0, value) < 0 else 0x7F
+            fp8 = self.dtype_str(dtype)
+            return f"tl.full([], {bits}, tl.uint8).to({fp8}, bitcast=True)"
+        if _is_infinity_of(value, dtype):
+            return None
+        largest = torch.finfo(dtype).max
+        if abs(value) > largest:
+            # The number is compared as it is written: Triton would round
+            # one that lies less than half an fp32 step past the largest
+            # value onto it and fill with that, and fails in its compiler
+            # (``PassManager::run failed``) on every other one.
+            raise exc.BackendUnsupported(
+                self.name,
+                f"a fill of a {dtype} tensor with {value!r}, which is past "
+                f"the largest finite value of the dtype, {largest!r}: eager "
+                "refuses to fill with a number that the dtype cannot hold",
+            )
+        number = stored_fp8_number(value, dtype)
+        assert number is not None
+        if number == 0 and value != 0 and math.copysign(1.0, number) < 0:
+            # The dtype rounds the number to -0.0, as eager's fill does.
+            # Triton makes the constant from the number's fp32 value.
+            # Where that is -0.0 already (-1e-100) the fill compiled and
+            # held -0.0: the number stays as it is written.  Where fp32
+            # holds another value (-1e-9) Triton failed in its compiler,
+            # so no kernel filled with such a number; a sum over lanes
+            # that all hold -0.0 is -0.0 where eager's is +0.0
+            # (KNOWN_GAPS.md, sum-of-negative-zeros-is-negative-zero), and
+            # none newly reaches that through this number.
+            single = torch.tensor(value, dtype=torch.float32, device="cpu")
+            if single.item() == 0:
+                return None
+            raise exc.BackendUnsupported(
+                self.name,
+                f"a fill of a {dtype} tensor with {value!r}, which the dtype "
+                "rounds to -0.0 and float32 does not: Triton compiles no "
+                "such constant",
+            )
+        return None if number == value else repr(number)
+
+    def filled_scalar_expr(
+        self,
+        cg: CodegenInterface,
+        value: ast.AST,
+        traced: object,
+        dtype: torch.dtype,
+        *,
+        rounded: bool = False,
+    ) -> ast.AST:
+        # Triton's fill converts its value with the cast of its compiler,
+        # which is not eager's conversion into an fp8 dtype for every kind
+        # of value, and is no conversion at all for some
+        # (``TritonHandlerOpOverrides.to_dtype``).
+        from .printer import scalar_float_type
+
+        if (
+            isinstance(traced, torch.Tensor)
+            and traced.dtype in _HALVES
+            and traced.dtype != dtype
+        ):
+            # A 16-bit value that the kernel computed may be held in fp32
+            # until what reads it casts it (the quotient of two 16-bit
+            # tensors).  Eager fills with the value of the 16-bit dtype:
+            # from the fp32 value a float32 tile would hold a number that
+            # is no value of that dtype, and an int32 tile the integer
+            # below a quotient that the dtype rounds up to one.  Into a
+            # tile of the value's own dtype the fill's conversion is that
+            # rounding.
+            value = cg.lift(self.cast_ast(value, traced.dtype))
+        if dtype not in _FP8:
+            return value
+        if rounded:
+            # The float rounding of a float scalar is a value of the type
+            # that scalar math computes in (``float_rounding_expr``): fp64
+            # where the device has it, which Triton converts to no fp8
+            # dtype.  The float of a rounding that a host statement
+            # computed is the host's integer instead; the conversion of an
+            # fp64 value takes an integer as well.
+            wide = scalar_float_type() == "tl.float64"
+            source = torch.float64 if wide else torch.float32
+            value = cg.lift(value)
+        elif isinstance(traced, torch.SymFloat):
+            # A float scalar of the kernel is an fp32.  Into float8_e5m2
+            # an infinity is the largest finite value, where eager fills
+            # with the infinity.
+            if dtype == torch.float8_e5m2:
+                return float8_e5m2_of_number(value)
+            return value
+        elif isinstance(traced, torch.Tensor):
+            source = traced.dtype
+            if source == dtype:
+                return value
+            if source not in _FP8_PARTNERS:
+                # Triton converts no float64, bool or integer value and no
+                # value of the other fp8 dtype to this one.  Converted as a
+                # tensor's elements are, an element past the dtype would
+                # fill with a value, where eager's fill refuses the number;
+                # a kernel learns the element when it runs and cannot.
+                raise exc.BackendUnsupported(
+                    self.name,
+                    f"a fill of a {dtype} tensor with an element of a "
+                    f"{source} tensor: eager refuses an element past the "
+                    "dtype, which a kernel cannot do; fill a tensor of the "
+                    "element's dtype and convert it, or make the tensor on "
+                    "the host",
+                )
+        elif isinstance(traced, torch.SymBool):
+            source = torch.bool
+        else:
+            # An int scalar: Triton has no cast of an integer to an fp8
+            # dtype and the kernel does not compile, as with the store of
+            # one (KNOWN_GAPS.md, integer-number-stored-into-an-fp8-tensor).
+            return value
+        # A float16, bfloat16 or float32 element, a bool or a rounding: the
+        # conversion of a tensor's elements.
+        from ..inductor_lowering import GenerateASTFromInductor
+
+        converted = self.handler_op_overrides().to_dtype(
+            GenerateASTFromInductor(cg, {}), value, dtype, source
+        )
+        return value if converted is None else expr_from_string(converted)
+
     def effective_num_warps(self, config: Config) -> int:
         # Workaround for triton bug: warp_specialize requires at least 4 warps
         # See: https://github.com/triton-lang/triton/issues/7354
@@ -1395,6 +1532,58 @@ _TESTED_IN_FP32 = {
 }
 
 
+# The float dtypes that Triton converts an fp8 value to and from.
+_FP8_PARTNERS = frozenset({torch.float16, torch.bfloat16, torch.float32})
+# The floats whose conversion to uint8 goes through int64, as eager's does.
+_FLOATS_OF_STANDARD_WIDTH = _FP8_PARTNERS | {torch.float64}
+# The tie of float8_e5m2's largest finite value, 57344, and 2**16: eager
+# rounds a value from here on to an infinity.
+_E5M2_FIRST_INFINITE = 61440.0
+# The byte of float8_e5m2's infinity; 0x80 is the sign.
+_E5M2_INFINITY = 0x7C
+
+
+def _is_bool_or_integer(dtype: torch.dtype) -> bool:
+    return not (dtype.is_floating_point or dtype.is_complex)
+
+
+def _is_infinity_of(value: bool | float, dtype: torch.dtype) -> bool:
+    """Whether ``value`` is an infinity and the fp8 ``dtype`` has one:
+    float8_e5m2 does, float8_e4m3fn has none."""
+    return dtype == torch.float8_e5m2 and isinstance(value, float) and math.isinf(value)
+
+
+def _e5m2_byte(f: ast.AST, converted: ast.AST) -> ast.AST:
+    """The byte of the ``float8_e5m2`` value of the fp32 ``f``, whose
+    conversion by Triton is ``converted``.
+
+    Triton's fp32 -> fp8e5 gives the largest finite value, 57344, for every
+    value past it, an infinity included.  Eager rounds: from the tie of
+    57344 and 2**16 on the result is the infinity of the value's sign."""
+    return expr_from_string(
+        f"tl.where(tl.abs({{f}}) >= {_E5M2_FIRST_INFINITE!r}, "
+        f"tl.where({{f}} < 0, {_E5M2_INFINITY | 0x80}, {_E5M2_INFINITY}), "
+        "tl.cast({converted}, tl.uint8, bitcast=True))",
+        f=f,
+        converted=converted,
+    )
+
+
+def _e5m2_of_byte(bits: ast.AST) -> ast.AST:
+    return expr_from_string(
+        "tl.cast(tl.cast({bits}, tl.uint8), tl.float8e5, bitcast=True)", bits=bits
+    )
+
+
+def float8_e5m2_of_number(value: ast.AST) -> ast.AST:
+    """The ``float8_e5m2`` value of the float number ``value``, a name or a
+    constant, for a store: Triton's conversion of the number, with the
+    infinity of its sign from 61440 on, as a tensor's elements are
+    converted (``_e5m2_byte``)."""
+    converted = expr_from_string("tl.cast({f}, tl.float8e5)", f=value)
+    return _e5m2_of_byte(_e5m2_byte(value, converted))
+
+
 class TritonHandlerOpOverrides(HandlerOpOverrides):
     @staticmethod
     def _bf16_helper_extremum(
@@ -1507,6 +1696,135 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:
         return self._bf16_helper_extremum(handler, a, b, maximum=False)
+
+    def to_dtype(
+        self,
+        handler: GenerateASTFromInductor,
+        x: object,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype | None,
+    ) -> str | None:
+        # A conversion to or from an fp8 dtype that Triton holds as a float.
+        # Triton converts such a value to and from fp16, bf16 and fp32.  It
+        # refuses a conversion between an fp8 dtype and a bool or an integer
+        # (``cannot cast``), and one to or from fp64 or the other fp8 dtype
+        # fails in its compiler (``PassManager::run failed``): these go
+        # through fp32, which holds each fp8 value.  Two of the conversions
+        # that Triton has are not eager's, and are corrected.
+        #
+        # A float16, bfloat16, float32 or float64 value converted to uint8
+        # goes through int64, as eager's does; the conversions of these
+        # floats to the other integer dtypes stay Triton's casts.
+        #
+        # ``src_dtype`` is None where a lowering converts a value without
+        # naming its dtype: that conversion stays the single cast it was.
+        if src_dtype is None or src_dtype == dtype:
+            return None
+        if dtype in _FP8:
+            return self._to_fp8(handler, x, dtype, src_dtype)
+        if src_dtype in _FP8:
+            return self._from_fp8(handler, x, dtype, src_dtype)
+        if dtype == torch.uint8 and src_dtype in _FLOATS_OF_STANDARD_WIDTH:
+            return self._float_to_uint8(handler, x)
+        return None
+
+    def _from_fp8(
+        self,
+        handler: GenerateASTFromInductor,
+        x: object,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype,
+    ) -> str | None:
+        if dtype == torch.bfloat16:
+            # Triton's fp8e5 -> bf16 turns the infinities and the NaNs of
+            # float8_e5m2 into finite values.
+            if src_dtype != torch.float8_e5m2:
+                return None
+        elif dtype != torch.float64 and not _is_bool_or_integer(dtype):
+            return None
+        # fp32 holds the fp8 value, and Triton converts fp32 to each of
+        # these dtypes.
+        widened = handler._lift(handler._create_cast_expr(x, torch.float32))
+        if dtype == torch.uint8:
+            return self._float_to_uint8(handler, widened)
+        return handler._lift(handler._create_cast_expr(widened, dtype))
+
+    @staticmethod
+    def _float_to_uint8(handler: GenerateASTFromInductor, x: object) -> str:
+        """The uint8 of the float ``x``.  Eager converts a float to uint8
+        through int64 and keeps the low byte
+        (``static_cast_with_inter_type<uint8_t, ...>`` of its
+        ``TypeCast.h``): -1.0 is 255 and 65536.0 is 0.  Triton's cast of a
+        float to uint8 is 0 for -1.0 or less and 255 for 65536.0 or more.
+        ``x`` is converted to int64 as it is: a float64 value is not rounded
+        to fp32 on the way, which does not hold each integer that it has."""
+        whole = handler._lift(handler._create_cast_expr(x, torch.int64))
+        return handler._lift(handler._create_cast_expr(whole, torch.uint8))
+
+    def _to_fp8(
+        self,
+        handler: GenerateASTFromInductor,
+        x: object,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype,
+    ) -> str | None:
+        if src_dtype == torch.float64:
+            widened = self._fp64_rounded_to_odd(handler, x)
+        elif src_dtype in _FP8_PARTNERS:
+            if dtype != torch.float8_e5m2:
+                return None
+            widened = handler._lift(handler._create_cast_expr(x, torch.float32))
+        elif src_dtype in _FP8 or _is_bool_or_integer(src_dtype):
+            # An integer below 2**24 is an fp32 value; from 2**24 on the
+            # integer and its fp32 value are both past the largest finite
+            # value of either fp8 dtype.
+            widened = handler._lift(handler._create_cast_expr(x, torch.float32))
+        else:
+            return None
+        converted = handler._lift(handler._create_cast_expr(widened, dtype))
+        if dtype != torch.float8_e5m2:
+            return converted
+        bits = handler._lift(
+            _e5m2_byte(expr_from_string(widened), expr_from_string(converted))
+        )
+        return handler._lift(_e5m2_of_byte(expr_from_string(bits)))
+
+    def _fp64_rounded_to_odd(self, handler: GenerateASTFromInductor, x: object) -> str:
+        """The fp32 value that an fp64 ``x`` is rounded to an fp8 dtype from.
+
+        Eager rounds an fp64 value to the fp8 dtype once.  Rounded to the
+        nearest fp32 value first, a value beside a tie of two fp8 values
+        becomes the tie, and is then rounded to the even neighbour whichever
+        side it was on.  It is rounded to odd instead, as eager rounds it
+        (``round_to_odd_float`` of its ``TypeCast.h``): the fp32 value
+        toward zero, with its last bit set when ``x`` is not that value.
+        fp32 has more than two bits beyond either fp8 dtype's, so one
+        rounding of that value to the fp8 dtype is the rounding of ``x``.
+        Triton's conversion of an fp32 value is one rounding: a single
+        instruction from compute capability 8.9 on, and below it, where
+        only ``float8_e5m2`` exists, a truncation to fp16 of the value with
+        a sticky bit set."""
+        nearest = handler._lift(handler._create_cast_expr(x, torch.float32))
+        back = handler._lift(handler._create_cast_expr(nearest, torch.float64))
+        # The bits of a float count up with its magnitude under either sign.
+        toward_zero = handler._lift(
+            expr_from_string(
+                "tl.cast({nearest}, tl.int32, bitcast=True)"
+                " - tl.cast(tl.abs({back}) > tl.abs({x}), tl.int32)",
+                nearest=expr_from_string(nearest),
+                back=expr_from_string(back),
+                x=handler._to_ast(x),
+            )
+        )
+        return handler._lift(
+            expr_from_string(
+                "tl.cast({toward_zero} | tl.cast({back} != {x}, tl.int32), "
+                "tl.float32, bitcast=True)",
+                toward_zero=expr_from_string(toward_zero),
+                back=expr_from_string(back),
+                x=handler._to_ast(x),
+            )
+        )
 
     def pow(self, handler: GenerateASTFromInductor, a: object, b: object) -> str | None:
         # Inductor's ``TritonOverrides.pow`` picks the function and the casts

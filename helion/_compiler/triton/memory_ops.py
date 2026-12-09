@@ -40,12 +40,14 @@ from ..indexing_strategy import _has_active_codegen_block
 from ..indexing_strategy import _resolve_codegen_block_id
 from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import mask_without_leading_ones
+from .backend import float8_e5m2_of_number
 from .distributed_ops import inband_load_codegen
 from .distributed_ops import inband_store_codegen
 from .distributed_ops import tagged_access
 from .distributed_ops import tagged_store_codegen
 from .dsmem import dsmem_load_codegen
 from .dsmem import dsmem_store_codegen
+from .overrides import stored_fp8_number
 from .packed_mxfp8 import flat_output_descriptor_store
 from .prefetch import TENSOR_MAP_ACQUIRE_ASM
 from .prefetch import prefetch_asm
@@ -89,6 +91,31 @@ def _(state: CodegenState) -> ast.AST:
         text = state.device_function.float_rounding_expr(state.proxy_arg(2))
         if text is not None:
             value = expr_from_string(text)
+        # A number written in the kernel for an fp8 tensor: Triton stores
+        # a float there and no integer, and rounds the float twice.  The
+        # float that stands for the number is written as the backend's
+        # scalar literal, which for a number that the dtype rounds to
+        # -0.0 (-1e-100) is that zero's bits: an older Triton builds a
+        # constant that equals 0 without its sign.  The written -0.0
+        # itself, the number that is a zero, stays as it is written, as
+        # on `main`: such a Triton stores +0.0 for it, as it does for
+        # every other written -0.0 (KNOWN_GAPS.md,
+        # written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8).
+        stored = state.proxy_arg(2)
+        number = stored_fp8_number(stored, tensor.dtype)
+        if number is not None:
+            assert isinstance(stored, (int, float))
+            if stored != 0 or math.copysign(1.0, stored) > 0:
+                backend = CompileEnvironment.current().backend
+                value = expr_from_string(backend.scalar_literal_expr(number))
+        elif tensor.dtype == torch.float8_e5m2 and isinstance(
+            stored, (float, torch.SymFloat)
+        ):
+            # Another float number, an infinity or a float argument among
+            # them: Triton's store gives the largest finite value for an
+            # infinity, where eager stores the infinity.
+            assert isinstance(value, ast.AST)
+            value = float8_e5m2_of_number(value)
     extra_mask = state.ast_args[3]
     assert isinstance(extra_mask, (type(None), ast.AST))
     extra_mask = mask_without_leading_ones(
