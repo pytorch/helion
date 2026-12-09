@@ -109,6 +109,7 @@ from .ref_mode import RefModeContext
 from .ref_mode import is_ref_mode_enabled
 from .settings import Settings
 from .settings import default_autotuner_fn
+from .settings import default_dot_precision
 from .settings import runs_default_search
 from .structural_policy import SelectedConfig
 from .structural_policy import StructuralConfig
@@ -4739,6 +4740,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         generated for calls that hold fewer facts than the binding's own
         launches (an Inductor render, ``inductor_call_facts``) keys by those
         facts: a config tuned for one set of calls may be refused for another.
+        Non-default math codegen settings (``fast_math``, ``fp_contraction``,
+        ``dot_precision``) also alter the generated instructions and optimal
+        schedule for the same kernel source and arguments, so they are folded
+        into the key when set away from their static defaults.
         """
         policy = self.kernel.cute_structural_policy
         key = "" if policy is None else f"cute_structural_policy:{policy.identity()}"
@@ -4749,6 +4754,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 f"call_facts:{env.input_alignment_limit}:"
                 f"{env.dispatch_guards_enforced}:{strides}"
             )
+        settings = env.settings
+        math_parts: list[str] = []
+        if settings.fast_math:
+            math_parts.append("fast_math=1")
+        if not settings.fp_contraction:
+            math_parts.append("fp_contraction=0")
+        mapped_dot = env.backend.map_dot_precision(settings.dot_precision)
+        ref_dot = (
+            default_dot_precision(settings.backend, device=env.device)
+            if env.device.type == "cuda"
+            else settings._host_default_dot_precision
+        )
+        default_dot = env.backend.map_dot_precision(ref_dot)
+        if mapped_dot != default_dot:
+            math_parts.append(f"dot_precision={mapped_dot}")
+        if math_parts:
+            key += f"math_settings:{','.join(math_parts)}"
         return key
 
     def supports_subprocess_benchmark(self) -> bool:
