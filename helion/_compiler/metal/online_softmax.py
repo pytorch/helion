@@ -97,6 +97,7 @@ from .deferred_reduction import _ascending_range
 from .deferred_reduction import _assigned
 from .deferred_reduction import _reads
 from .deferred_reduction import _target
+from .msl_expr import PHILOX_UNIFORM
 from .msl_reduction import REDUCTION_NAMESPACE
 
 if TYPE_CHECKING:
@@ -127,9 +128,9 @@ MAX_INLINED_NODES = 1024
 _NO_CONSTANTS: Mapping[str, int] = types.MappingProxyType({})
 #: The exps a term may take; the rescale uses the term's own.
 _EXPS = frozenset({"metal.fast.exp", "metal.precise.exp"})
-#: The calls a loop body may make: reads, casts and Metal math, none of which
-#: writes memory or synchronizes threads.
-_PURE_CALLS = frozenset({"tl.load", "static_cast", "float", "int"})
+#: The calls a loop body may make: reads, casts, Metal math and the uniform
+#: Philox draw, none of which writes memory or synchronizes threads.
+_PURE_CALLS = frozenset({"tl.load", "static_cast", "float", "int", PHILOX_UNIFORM})
 _PURE_PREFIXES = ("metal.", "c10.metal.")
 
 

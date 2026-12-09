@@ -39,7 +39,7 @@ def _sliced(x: torch.Tensor, seed: torch.Tensor, out: torch.Tensor) -> None:
         out[row, :] = draw + values.sum(-1).reshape([-1, 1])
 
 
-@helion.kernel(backend="metal", static_shapes=True)
+@helion.kernel(backend="metal", static_shapes=True, fp_contraction=True)
 def _draw_multiply_adds(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
     for tile in hl.tile(x.size(0)):
         draw = hl.rand([tile], seed=7)
@@ -87,7 +87,7 @@ def test_explicit_uniform_codegen(offset_dtype: torch.dtype) -> None:
         assert src.count("helion_philox_uniform(") == 2  # helper and one shared draw
         assert "static_cast<uint>(offset >> 32)" in src
         assert "static_cast<uint>(seed_bits >> 32)" in src
-        assert "metal::mulhi(" in src
+        assert "static_cast<ulong>(a) * A" in src
         assert "static_cast<bfloat>" in src
 
 
