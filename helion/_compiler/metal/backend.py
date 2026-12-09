@@ -28,6 +28,7 @@ from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
@@ -2658,6 +2659,17 @@ class MetalBackend(Backend):
         if not CompileEnvironment.current().settings.fp_contraction:
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{NO_FP_CONTRACTION_GLOBAL} = True"
+            )
+        # Static shapes only: a kernel compiled with dynamic ones runs one
+        # shader at many sizes (an export's included), whose spans the
+        # shader's render can't bound (``metal_jit._spans_fit``).
+        env = CompileEnvironment.current()
+        if (
+            env.settings.static_shapes
+            and torch.iinfo(env.index_dtype).max <= torch.iinfo(torch.int32).max
+        ):
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{INDEX_32_GLOBAL} = True"
             )
         dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:
