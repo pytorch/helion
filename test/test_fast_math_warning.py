@@ -69,6 +69,27 @@ def _row_max(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _exponentials(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = torch.exp2(x[tile]) + torch.exp(x[tile])
+    return out
+
+
+def _divide_by_a_number(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] / 4.0
+    return out
+
+
+def _divide_by_a_tensor(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] / (x[tile] + 1.0)
+    return out
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfTileIR(
     "TileIR keeps the exact forms under fast_math; the warning is not emitted"
@@ -134,6 +155,49 @@ class TestFastMathWarning(TestCase):
         self.assertIn("WARNING[FastMathUnused]", text)
         self.assertIn("exp, fp32 division", text)
         self.assertIn("fast_math=True", text)
+
+    @skipIfRefEager("Warning emitted in compile mode only")
+    @onlyBackends(["triton"])
+    def test_division_by_a_number_does_not_count_on_triton(self) -> None:
+        # Inductor lowers a division by a Python number to a multiply by its
+        # reciprocal on a GPU (div_prim), which fast_math leaves as it is, so
+        # the warning leaves it out; a division by a tensor is still one that
+        # fast_math changes.
+        x = torch.rand([64, 128], device=DEVICE) + 1
+        for fast_math in (False, True):
+            buffer = io.StringIO()
+            with contextlib.redirect_stderr(buffer):
+                code, out = code_and_output(
+                    helion.kernel(
+                        _divide_by_a_number, static_shapes=True, fast_math=fast_math
+                    ),
+                    (x,),
+                )
+            torch.testing.assert_close(out, x / 4.0)
+            self.assertNotIn("FastMathUnused", buffer.getvalue())
+            self.assertNotIn("fast_dividef", code)
+            self.assertNotRegex(code, r"= \w+ / \w+\b")
+        buffer = io.StringIO()
+        with contextlib.redirect_stderr(buffer):
+            _, out = code_and_output(
+                helion.kernel(_divide_by_a_tensor, static_shapes=True, fast_math=False),
+                (x,),
+            )
+        torch.testing.assert_close(out, x / (x + 1.0))
+        self.assertIn("This kernel computes fp32 division,", buffer.getvalue())
+
+    @skipIfRefEager("Warning emitted in compile mode only")
+    def test_float64_exponentials_do_not_warn(self) -> None:
+        # Neither backend has a float64 approximate exponential: a float64
+        # exp or exp2 lowers the same way with or without fast_math.
+        x = torch.randn([64, 128], device=DEVICE, dtype=torch.float64)
+        buffer = io.StringIO()
+        with contextlib.redirect_stderr(buffer):
+            _, out = code_and_output(
+                helion.kernel(_exponentials, static_shapes=True), (x,)
+            )
+        torch.testing.assert_close(out, torch.exp2(x) + torch.exp(x))
+        self.assertNotIn("FastMathUnused", buffer.getvalue())
 
     @skipIfRefEager("Warning emitted in compile mode only")
     def test_fast_math_kernel_does_not_warn(self) -> None:

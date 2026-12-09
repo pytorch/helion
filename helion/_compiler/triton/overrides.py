@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import torch
-from torch._inductor import config as inductor_config
 from torch._inductor.codegen.triton import TritonOverrides
+from torch._inductor.codegen.triton import maybe_upcast_float32
 from torch._inductor.codegen.triton import triton_compute_type
 from torch._inductor.virtualized import V
 from torch._prims_common import is_integer_dtype
@@ -142,6 +142,74 @@ def _is_provably_positive_divisor(node: object, dtype: torch.dtype) -> bool:
     )
 
 
+# The dtypes whose exp is computed in fp32 (fp16 and bf16 are upcast for it).
+_FAST_EXP_DTYPES = frozenset({torch.float32, torch.float16, torch.bfloat16})
+
+
+def _fast_expf_function() -> str:
+    """The function a ``fast_math`` fp32 exp calls: libdevice's ``fast_expf``,
+    under that name unless the kernel's host or device function or its
+    inline Triton code can take it.
+
+    On the Triton backend it is a module-level ``@triton.jit`` wrapper whose
+    constexpr branch runs ``tl.exp`` (Inductor's ``tl_math.exp``) under
+    Triton's interpreter, where libdevice's functions are stubs that return
+    None, so that a module rendered for the GPU also runs interpreted (the
+    bf16 combine helpers of ``TritonHandlerOpOverrides`` test for an
+    interpreter tensor the same way); compiled, the branch folds away and
+    the call inlines to libdevice's ``fast_expf``.  Gluon imports the
+    function itself (``libdevice_import``).
+    """
+    from ..inductor_lowering import libdevice_import
+    from .inline_triton_ops import inline_module_names
+    from .reduce_ops import interpreter_hasattr
+
+    if CompileEnvironment.current().backend_name != "triton":
+        return libdevice_import("fast_expf", "_helion_libdevice_fast_expf")
+    fn = DeviceFunction.current()
+    # ``fast_expf`` is one of the library names that the device namespace
+    # reserves, but an ``hl.triton_kernel`` source's functions after the first
+    # keep their names, and a raw ``hl.inline_triton`` snippet's locals can
+    # take it; another name is reserved against the inline Triton code's
+    # names (a marker under raw snippets), as ``interpreter_hasattr``
+    # reserves its helper.
+    names = inline_module_names(fn)
+    name = "fast_expf"
+    if (
+        name in names
+        or fn.codegen.device_function._has_raw_inline
+        or fn.module_helper_name(name, "_helion_fast_expf") != name
+    ):
+        name = fn.reserve_module_helper_name(
+            "_helion_fast_expf",
+            "_helion_fast_expf_",
+            _fast_expf_function,
+            source_names=names,
+            libdevice="fast_expf",
+        )
+    # The wrapper reads no module that a kernel could be named after but
+    # ``tl``: libdevice's function under a name of its own (the one
+    # ``libdevice_import`` gives it), and ``tl.exp``, which is Inductor's
+    # ``tl_math.exp``.
+    native = fn.reserve_module_helper_name(
+        "_helion_libdevice_fast_expf",
+        "_helion_libdevice_fast_expf_",
+        libdevice_import,
+        source_names=names,
+        libdevice="fast_expf",
+    )
+    check = interpreter_hasattr(fn)
+    fn.codegen.ensure_module_statements(
+        f"from triton.language.extra.libdevice import fast_expf as {native}\n"
+        f"@triton.jit\ndef {name}(x):\n"
+        f"    if tl.constexpr({check}(x, 'handle') and {check}(x.handle, 'data')):\n"
+        "        return tl.exp(x)\n"
+        f"    return {native}(x)",
+        generated_helpers=True,
+    )
+    return name
+
+
 # The bit pattern of -nan in each float compute type.
 _NEGATIVE_NAN_BITS = {
     "tl.float32": ("tl.uint32", 0xFFC00000),
@@ -171,14 +239,65 @@ class HelionTritonOverrides(TritonOverrides):
         return TritonOverrides._shaped_constant(value, dtype, shape)
 
     @staticmethod
+    def exp(x: str) -> str:
+        """Inductor's exp, except that under ``fast_math`` fp32 math on the
+        Triton compiler takes ``fast_expf``: the hardware exponential of
+        ``x * log2(e)`` (``ex2.approx.ftz`` on NVIDIA GPUs, ``v_exp_f32`` on
+        AMD GPUs), whose results below the normal range are 0 there (Intel
+        XPU's ``fast_expf`` can keep the subnormal).
+
+        Inductor's ``tl_math.exp`` is that exponential on NVIDIA GPUs
+        (``ex2.approx.f32``, without the flush), but on AMD GPUs LLVM expands
+        it with an extended-precision range reduction and a denormal rescale:
+        seven vector instructions per element on gfx950, against two.  fp16
+        and bf16 values reach the exp as fp32; fp64 keeps Inductor's.
+        """
+        # The kernel's own setting, as Inductor's use_fast_math is while
+        # Helion lowers (``_patched_inductor_config``).
+        env = CompileEnvironment.current()
+        node = V.current_node
+        val = node.meta.get("val") if node is not None else None
+        if (
+            env.settings.fast_math
+            and isinstance(val, torch.Tensor)
+            and val.dtype in _FAST_EXP_DTYPES
+            and env.backend.uses_triton_compiler
+        ):
+            return f"{_fast_expf_function()}({x})"
+        return TritonOverrides.exp(x)
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def exp2(x: str) -> str:
+        """``libdevice.exp2``; under ``fast_math``, the hardware ``tl.exp2``.
+
+        Inductor's ``exp2`` keeps libdevice under ``use_fast_math`` (its
+        ``exp`` switches to ``tl_math.exp``).  On fp32, ``tl.exp2`` (which
+        Gluon's namespace has too) is a bare ``v_exp_f32`` on AMD GPUs and
+        ``ex2.approx`` on NVIDIA GPUs; libdevice wraps the instruction in a
+        rescaling that keeps results below the normal range (``x < -126``).
+        On those GPUs the hardware form flushes them to zero; on MI350 it
+        matches libdevice bit for bit on every other fp32 input.  fp64 calls
+        libdevice either way.
+        """
+        # The kernel's own setting, as for exp.
+        if CompileEnvironment.current().settings.fast_math:
+            return f"tl.exp2({x})"
+        return f"libdevice.exp2({x})"
+
+    @staticmethod
     def maximum(a: str, b: str) -> str:
-        if inductor_config.use_fast_math:
+        """``tl.maximum`` without NaN propagation under the kernel's
+        ``fast_math``, as the max/min reductions (``reduction_expr``);
+        Inductor's NaN-propagating form otherwise."""
+        if CompileEnvironment.current().settings.fast_math:
             return f"tl.maximum({a}, {b})"
         return TritonOverrides.maximum(a, b)
 
     @staticmethod
     def minimum(a: str, b: str) -> str:
-        if inductor_config.use_fast_math:
+        """``tl.minimum`` under the kernel's ``fast_math``, as ``maximum``."""
+        if CompileEnvironment.current().settings.fast_math:
             return f"tl.minimum({a}, {b})"
         return TritonOverrides.minimum(a, b)
 

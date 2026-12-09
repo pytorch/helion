@@ -58,13 +58,14 @@ def interpreter_hasattr(function: DeviceFunction) -> str:
 def match_bfloat16_combine_slots(
     helper: HelperFunctionGraphInfo, parameters: list[ast.AST], returned: ast.AST
 ) -> None:
-    """A Triton bf16 extremum combine must return in each physical slot's dtype."""
-    from torch._inductor import config as inductor_config
+    """A Triton bf16 extremum combine must return in each physical slot's dtype.
 
+    Its caller runs it only for kernels without ``fast_math``, whose combine
+    functions get the strict extremum
+    (``TritonHandlerOpOverrides._bf16_helper_extremum``, which reads the
+    same setting): it runs after the lowering, outside the patch that sets
+    Inductor's ``use_fast_math`` to the kernel's (``_patched_inductor_config``)."""
     from ..ast_extension import expr_from_string
-
-    if inductor_config.use_fast_math:
-        return
 
     def bfloat16_tensor(node: object) -> bool:
         value = node.meta.get("val") if isinstance(node, torch.fx.Node) else None

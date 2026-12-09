@@ -409,8 +409,9 @@ Suppress any of the compiler warning classes below by including it in
 
 .. autoclass:: FastMathUnused
 
-   Warns when a kernel uses operations (fp32 division, exp, rsqrt, erf, on CuTe
-   also sqrt, log, log2, sin, cos and tanh, and on Triton sigmoid and max/min, ...)
+   Warns when a kernel uses operations (fp32 division, exp, on CuTe also
+   reciprocal, rsqrt, erf, sqrt, log, log2, sin, cos and tanh, and on Triton
+   sigmoid and max/min, ...)
    that the ``fast_math`` setting would lower to faster approximate forms, but
    the setting is off. Enable it with ``@helion.kernel(fast_math=True)`` or
    ``HELION_FAST_MATH=1`` when the kernel's consumers tolerate the approximations.

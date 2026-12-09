@@ -79,6 +79,38 @@ def logsumexp_row(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, fast_math=True)
+def logsumexp_row_inline(x: torch.Tensor) -> torch.Tensor:
+    """logsumexp_row through an ``hl.inline_triton`` snippet whose local
+    takes the exp wrapper's reserved name: the kernel calls its fast_math exp
+    under another name."""
+    n, _v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :].to(torch.float32)
+        m = torch.amax(row, dim=1)
+        lse = m + torch.log(torch.sum(torch.exp(row - m[:, None]), dim=1))
+        out[tile_n] = hl.inline_triton(
+            "_helion_fast_expf = {value}\n_helion_fast_expf",
+            args={"value": lse},
+            output_like=lse,
+        )
+    return out
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
+def logsumexp_row_named(x: torch.Tensor) -> torch.Tensor:
+    """logsumexp_row whose output takes the name ``fast_expf``: without raw
+    code the kernel calls its fast_math exp under a plain reserved name."""
+    n, _v = x.shape
+    fast_expf = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :].to(torch.float32)
+        m = torch.amax(row, dim=1)
+        fast_expf[tile_n] = m + torch.log(torch.sum(torch.exp(row - m[:, None]), dim=1))
+    return fast_expf
+
+
+@helion.kernel(static_shapes=True, fast_math=True)
 def torch_logsumexp(x: torch.Tensor) -> torch.Tensor:
     """torch.logsumexp subtracts the max with its infinities zeroed: no fold."""
     n, _v = x.shape
@@ -171,9 +203,10 @@ def test_cross_entropy_reads_row_once(shape, config):
     code = _render("cross_entropy", shape, torch.float32, **config)
     assert _loops(code) == 1
     assert code.count("tl.load(logits + ") == 1
-    # One exp per element in the loop; the lanes' rescale to the row's max.
+    # One exp per element in the loop (fast_math's fast_expf, as the second
+    # loop's terms); the lanes' rescale to the row's max.
     loop = code[code.index("for roffset_1 ") : code.index("_row = tl.max(")]
-    assert loop.count("tl_math.exp(") == 1
+    assert loop.count("fast_expf(") == 1
     assert "tl.fma(" in loop
     assert "tl.expand_dims(max_logits_acc_row, 1)" in code
 
@@ -265,6 +298,52 @@ def test_persistent_reduction_unchanged():
 def test_kernels(kernel, dtype, loops):
     code = _render(kernel, (16, 1000), dtype, **ROLLED)
     assert _loops(code) == loops
+
+
+@skipIfTileIR("the fold runs on the Triton backend; TileIR keeps the loops")
+def test_fold_with_inline_triton():
+    """In a kernel with raw ``hl.inline_triton`` code the fast_math exp
+    calls its wrapper under a reserved name, which the snippet's local
+    pushes to ``_helion_fast_expf_``: the pair still folds, and the rescales
+    call the wrapper as the term does."""
+    code = _render("logsumexp_row_inline", (16, 1000), torch.float32, **ROLLED)
+    assert _loops(code) == 1
+    assert "def _helion_fast_expf_(x):" in code
+    calls = [
+        node.func.id
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and "fast_expf" in node.func.id
+    ]
+    # The loop's one exp per element and the lanes' rescale to the row's
+    # max; the wrapper's libdevice call.
+    assert sorted(calls) == [
+        "_helion_fast_expf_",
+        "_helion_fast_expf_",
+        "_helion_libdevice_fast_expf",
+    ], code
+
+
+@skipIfTileIR("the fold runs on the Triton backend; TileIR keeps the loops")
+def test_fold_with_a_kernel_local_named_fast_expf():
+    """A kernel local named ``fast_expf`` gives the wrapper the plain name
+    ``_helion_fast_expf``, which the fold takes for the compiler's exp."""
+    code = _render("logsumexp_row_named", (16, 1000), torch.float32, **ROLLED)
+    assert _loops(code) == 1
+    assert "def _helion_fast_expf(x):" in code
+    calls = [
+        node.func.id
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and "fast_expf" in node.func.id
+    ]
+    assert sorted(calls) == [
+        "_helion_fast_expf",
+        "_helion_fast_expf",
+        "_helion_libdevice_fast_expf",
+    ], code
 
 
 @skipIfTileIR("the fold runs on the Triton backend; TileIR keeps the loops")
