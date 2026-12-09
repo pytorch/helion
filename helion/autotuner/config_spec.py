@@ -1837,8 +1837,11 @@ class ConfigSpec:
         self.cute_mma_dag_derived: EnumFragment | None = None
         # The tensor-memory region programs' epilogue layout
         # (``cute_mma_dag_epilogue``: one row per thread on four warps, or
-        # the row's columns split over a warp pair on eight).
+        # the row's columns split over a warp pair on eight, or ``chain``
+        # for the 6-warp persistent vertical-chain schedule).
         self.cute_mma_dag_epilogue: EnumFragment | None = None
+        # N-tile work-unit splitting for ``cute_mma_dag_epilogue='chain'``.
+        self.cute_mma_dag_chain_groups: EnumFragment | None = None
         # The region programs' ring-loop schedule (``cute_mma_dag_lookahead``:
         # the one dot of the loop issued one iteration ahead of its epilogue).
         self.cute_mma_dag_lookahead: EnumFragment | None = None

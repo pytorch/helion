@@ -176,6 +176,7 @@ if TYPE_CHECKING:
     from .cute_mma_dag import MmaDagProgram
     from .cute_mma_dag import Operand
     from .cute_mma_dag_emitter_base import Coords
+    from .cute_mma_dag_tcgen05_vertical import VerticalChainFacts
 
 # The epilogue warps' own barrier (cross-warp vector reductions inside the
 # ``md_epi`` blocks; the CTA barrier would hang the store warps).
@@ -2071,7 +2072,14 @@ def region_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         )
         if not any(step.loop < 0 for step in program.derived)
         else (),
+        vertical_chain=_analyze_vertical_chain(program),
     )
+
+
+def _analyze_vertical_chain(program: MmaDagProgram) -> VerticalChainFacts | None:
+    from .cute_mma_dag_tcgen05_vertical import analyze_vertical_chain
+
+    return analyze_vertical_chain(program)
 
 
 def streamed_loop_facts(program: MmaDagProgram) -> tuple[StreamedLoopFacts, ...]:

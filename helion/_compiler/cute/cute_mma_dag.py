@@ -73,6 +73,8 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from ... import exc
+from ...language._gelu_tanh_approx import _gelu_erf
+from ...language._gelu_tanh_approx import _gelu_tanh_approx
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from . import target_facts
@@ -123,6 +125,7 @@ if TYPE_CHECKING:
     from .cute_mma_dag_tcgen05 import StreamedLoopFacts
     from .cute_mma_dag_tcgen05 import Tcgen05Facts
     from .cute_mma_dag_tcgen05 import Tcgen05Plan
+    from .cute_mma_dag_tcgen05_vertical import Tcgen05VerticalChainPlan
     from .paged_attention_transport import PagedAttentionSchedule
     from .paged_attention_transport import PagedAttentionScheduleFacts
 
@@ -1103,6 +1106,9 @@ MMA_DAG_EPILOGUE_KEY = "cute_mma_dag_epilogue"
 MMA_DAG_EPILOGUE_ROW = "row"
 MMA_DAG_EPILOGUE_SPLIT = "split"
 MMA_DAG_EPILOGUE_STREAMED = "streamed"
+MMA_DAG_EPILOGUE_CHAIN = "chain"
+MMA_DAG_CHAIN_GROUPS_KEY = "cute_mma_dag_chain_groups"
+MMA_DAG_CHAIN_GROUPS_CHOICES: tuple[int, ...] = (1, 2, 4, 8)
 # How the tensor-memory region programs' epilogue threads hold a fragment:
 # ``row`` keeps one row per thread on four epilogue warps (half a row at the
 # 64-row tiles, whose 16x32bx2 loads split the row over the lane halves);
@@ -1125,6 +1131,7 @@ MMA_DAG_EPILOGUE_CHOICES: tuple[str, ...] = (
     MMA_DAG_EPILOGUE_ROW,
     MMA_DAG_EPILOGUE_SPLIT,
     MMA_DAG_EPILOGUE_STREAMED,
+    MMA_DAG_EPILOGUE_CHAIN,
 )
 # Local fp32 columns per thread above which the seeds stream the epilogue
 # (two 64-column chunks fit the registers; four spill).
@@ -1212,6 +1219,7 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_SPLIT_KEY,
     MMA_DAG_DERIVED_KEY,
     MMA_DAG_EPILOGUE_KEY,
+    MMA_DAG_CHAIN_GROUPS_KEY,
     MMA_DAG_LOOKAHEAD_KEY,
 )
 # ``load_eviction_policies`` value of a staged operand tile -> the L2 cache
@@ -2819,8 +2827,11 @@ class MmaDagPlan:
     split_axis: int = -1
     split_mode: str = MMA_DAG_SPLIT_CLUSTER
     # ``MMA_DAG_EPILOGUE_KEY``: the region renderer's root epilogue reads
-    # its fragment rows whole (``row`` / ``split``) or streamed chunk by chunk.
+    # its fragment rows whole (``row`` / ``split``) or streamed chunk by chunk,
+    # or runs the 6-warp persistent vertical-chain schedule (``chain``).
     epilogue: str = MMA_DAG_EPILOGUE_ROW
+    vertical_chain: Tcgen05VerticalChainPlan | None = None
+    chain_groups: int = 1
     # Dots contracting over a varying-bound loop axis whose bound leaves
     # some CTA a partial last trip: dot node -> the role of the load operand
     # whose pass zeroes the elements past the bound (``mma_dag_bound_masks``).
@@ -4121,6 +4132,7 @@ def mma_dag_config_reason(
     aux: str = MMA_DAG_AUX_REGISTER,
     persistent: bool = False,
     pass_warps: str = MMA_DAG_PASS_WARPS_OFF,
+    chain_groups: int = 1,
 ) -> Reason | None:
     """Why the block sizes / warps / stages cannot run the program in
     ``mode`` (None: they can).
@@ -4250,8 +4262,16 @@ def mma_dag_config_reason(
                     for record in facts.aux_loads
                 )
             )
+            chain_tma_tail = (
+                mode == MMA_DAG_TCGEN05
+                and epilogue == MMA_DAG_EPILOGUE_CHAIN
+                and facts.tcgen05 is not None
+                and facts.tcgen05.vertical_chain is not None
+                and not axis.dynamic
+            )
             if (
                 not attention_padding
+                and not chain_tma_tail
                 and not ((axis.ragged or tail) and mode == MMA_DAG_WARP)
                 and not (bounded and mode == MMA_DAG_WARP)
             ):
@@ -4333,6 +4353,7 @@ def mma_dag_config_reason(
             lookahead=lookahead,
             persistent=persistent,
             pass_warps=pass_warps,
+            chain_groups=chain_groups,
         )
     if epilogue != MMA_DAG_EPILOGUE_ROW:
         return Reason(
@@ -5419,6 +5440,8 @@ def _is_pointwise(node: Node) -> bool:
     return node.op == "call_function" and node.target in (
         torch.ops.aten.where.self,
         torch.ops.aten.scalar_tensor.default,
+        _gelu_tanh_approx,
+        _gelu_erf,
     )
 
 
@@ -7187,7 +7210,12 @@ class _Matcher:
         raise _NotMine
 
     def trace_source(
-        self, node: Node, vecs: list[Node] | None = None
+        self,
+        node: Node,
+        vecs: list[Node] | None = None,
+        _branch_memo: dict[Node, tuple[Node, bool, tuple[object, ...]]] | None = None,
+        *,
+        allow_multi_branch: bool = False,
     ) -> tuple[Node, bool, list[Access], tuple[object, ...], bool]:
         """Follow the single 2-D source path under ``node``.
 
@@ -7249,12 +7277,65 @@ class _Matcher:
                 raise _NotMine
             pointwise = True
             inputs = _node_inputs(current)
-            # One source, however often the op reads it (``c * c``).
+            # One source, however often the op reads it (``c * c``), or a
+            # multi-branch pointwise DAG whose branches all resolve to the same
+            # single source leaf with identical transpose parity (e.g.
+            # ``silu(x) = x / (1 + exp(-x))``).
             sources = list(
                 dict.fromkeys(inp for inp in inputs if self.has_source(inp, memo))
             )
-            if len(sources) != 1:
+            if not sources:
                 raise _NotMine
+            if len(sources) > 1:
+                if not allow_multi_branch:
+                    raise _NotMine
+                if _branch_memo is None:
+                    _branch_memo = {}
+                for inp in inputs:
+                    if inp not in sources:
+                        self.aux_dag(inp, aux, seen, vecs)
+                branch_results: list[tuple[Node, bool, tuple[object, ...]]] = []
+                for src_inp in sources:
+                    if src_inp in _branch_memo:
+                        branch_results.append(_branch_memo[src_inp])
+                        continue
+                    b_leaf, b_swap, b_aux, b_chain, _b_pw = self.trace_source(
+                        src_inp, vecs, _branch_memo, allow_multi_branch=True
+                    )
+                    for a_acc in b_aux:
+                        if a_acc.node not in seen:
+                            seen.add(a_acc.node)
+                            aux.append(a_acc)
+                    res_tuple = (b_leaf, b_swap, b_chain)
+                    _branch_memo[src_inp] = res_tuple
+                    branch_results.append(res_tuple)
+                leaf0, swap0, _ = branch_results[0]
+                if any(
+                    bl is not leaf0 or bs != swap0 for bl, bs, _ in branch_results[1:]
+                ):
+                    raise _NotMine
+                branch_key_map = {
+                    src_inp: b_chain
+                    for src_inp, (_, _, b_chain) in zip(
+                        sources, branch_results, strict=True
+                    )
+                }
+                chain.append(
+                    (
+                        ("dag", current.target),
+                        tuple(
+                            ("branch", branch_key_map[arg])
+                            if isinstance(arg, torch.fx.Node) and arg in branch_key_map
+                            else _chain_arg(arg, current)
+                            for arg in current.args
+                        ),
+                        tuple(sorted((k, repr(v)) for k, v in current.kwargs.items())),
+                        tuple(inp for inp in inputs if inp not in branch_key_map),
+                    )
+                )
+                if swap0:
+                    chain.append(("permute",))
+                return leaf0, swap != swap0, aux, _chain_key(chain), True
             for inp in inputs:
                 if inp is not sources[0]:
                     self.aux_dag(inp, aux, seen, vecs)
@@ -7308,7 +7389,9 @@ class _Matcher:
         expected = (m_or_n, k) if role == "a" else (k, m_or_n)
         if operand_dims != expected:
             raise _NotMine
-        source, swap, aux, chain, pointwise = self.trace_source(value)
+        source, swap, aux, chain, pointwise = self.trace_source(
+            value, allow_multi_branch=True
+        )
         if self.is_frag_leaf(source):
             source_dims = self.slot_dims(source)
             swap = self.register_swap(source, swap)
@@ -10507,6 +10590,15 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         raise _decline(
             f"{MMA_DAG_EPILOGUE_KEY} {epilogue!r} must be one of {MMA_DAG_EPILOGUE_CHOICES}"
         )
+    chain_groups = cast("int", get(MMA_DAG_CHAIN_GROUPS_KEY, 1))
+    if (
+        type(chain_groups) is not int
+        or chain_groups not in MMA_DAG_CHAIN_GROUPS_CHOICES
+    ):
+        raise _decline(
+            f"{MMA_DAG_CHAIN_GROUPS_KEY} {chain_groups!r} must be one of "
+            f"{MMA_DAG_CHAIN_GROUPS_CHOICES}"
+        )
     lookahead = get(MMA_DAG_LOOKAHEAD_KEY, MMA_DAG_LOOKAHEAD_OFF)
     if lookahead not in MMA_DAG_LOOKAHEAD_CHOICES:
         raise _decline(
@@ -10546,6 +10638,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         aux=cast("str", aux_mode),
         persistent=persistent > 0,
         pass_warps=cast("str", pass_warps),
+        chain_groups=chain_groups,
     )
     if reason is not None:
         raise _decline(reason)
@@ -10650,6 +10743,31 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         if schedule is None:
             raise _decline("the selected plan cannot run the attention schedule")
         return dataclasses.replace(selected, attention=schedule)
+    if mode == MMA_DAG_TCGEN05 and epilogue == MMA_DAG_EPILOGUE_CHAIN:
+        from .cute_mma_dag_tcgen05_vertical import plan_tcgen05_vertical_chain
+
+        if persistent:
+            raise _decline(
+                f"{MMA_DAG_EPILOGUE_KEY}={MMA_DAG_EPILOGUE_CHAIN!r} manages its "
+                f"own persistent loop (set {MMA_DAG_PERSISTENT_KEY}=0)"
+            )
+        vc_plan = plan_tcgen05_vertical_chain(
+            program, facts, sizes, stages, n_groups=chain_groups
+        )
+        return MmaDagPlan(
+            program=program,
+            sizes=sizes,
+            warps=warps,
+            stages=stages,
+            routes={},
+            staged_stores=(vc_plan.store,),
+            exchange_mode=cast("str", exchange_mode),
+            compute=MMA_DAG_TCGEN05,
+            epilogue=MMA_DAG_EPILOGUE_CHAIN,
+            vertical_chain=vc_plan,
+            chain_groups=chain_groups,
+            blocks=blocks,
+        )
     layouts, routes = solve_mma_dag_layouts(program, facts, sizes, warps)
     bound_masks = mma_dag_bound_masks(program, sizes)
     if mma_dag_vec_violations(facts, sizes, layouts, warps):
@@ -11111,6 +11229,8 @@ __all__ = [
     "MMA_DAG_AUX_MAX_BYTES",
     "MMA_DAG_AUX_REGISTER",
     "MMA_DAG_AUX_RING",
+    "MMA_DAG_CHAIN_GROUPS_CHOICES",
+    "MMA_DAG_CHAIN_GROUPS_KEY",
     "MMA_DAG_CLUSTER_CHOICES",
     "MMA_DAG_CLUSTER_KEY",
     "MMA_DAG_CLUSTER_MAX",
@@ -11120,6 +11240,7 @@ __all__ = [
     "MMA_DAG_DERIVED_EXCHANGE",
     "MMA_DAG_DERIVED_KEY",
     "MMA_DAG_DERIVED_PASS",
+    "MMA_DAG_EPILOGUE_CHAIN",
     "MMA_DAG_EPILOGUE_CHOICES",
     "MMA_DAG_EPILOGUE_KEY",
     "MMA_DAG_EPILOGUE_ROW",
