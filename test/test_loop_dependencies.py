@@ -13,7 +13,9 @@ from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import is_cuda
+from helion._testing import is_rocm
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
@@ -298,7 +300,10 @@ class TestTileDependencyAnalysis(TestCase):
 
     @skipIfRefEager("Loop dependency checks are not performed in ref eager mode")
     def test_implicit_dependency_lowering_is_rejected_when_unsupported(self) -> None:
-        if _get_backend() in ("triton", "cute") and is_cuda():
+        backend = _get_backend()
+        if (backend in ("triton", "cute") and is_cuda()) or (
+            backend == "triton" and is_rocm()
+        ):
             self.skipTest("implicit dependency lowering is supported")
 
         x = torch.arange(8, device=DEVICE, dtype=torch.float32)
@@ -311,7 +316,7 @@ class TestTileDependencyAnalysis(TestCase):
 
 @onlyBackends(["triton", "cute"])
 @skipIfTileIR("implicit tile-dependency lowering is unavailable on TileIR")
-@skipIfNotCUDA()
+@onlyOn(["cuda", "rocm"])
 @skipIfRefEager("tile-dependency lowering is unavailable in ref eager mode")
 class TestTileDependencyBarrierLowering(TestCase):
     def assertGridBarrier(self, code: str) -> None:
@@ -328,18 +333,19 @@ class TestTileDependencyBarrierLowering(TestCase):
         fragment = bound.config_spec._flat_fields()["cross_loop_pipeline"]
         self.assertIsInstance(fragment, EnumFragment)
         assert isinstance(fragment, EnumFragment)
-        # The static/dynamic pipelines are Triton codegen.
+        # The static/dynamic pipelines are Triton codegen (NVIDIA PTX waits);
+        # the CuTe backend and ROCm Triton lower only the grid barrier.
         self.assertEqual(
             fragment.choices,
             ("barrier",)
-            if _get_backend() == "cute"
+            if _get_backend() == "cute" or is_rocm()
             else ("barrier", "static", "dynamic"),
         )
         self.assertEqual(
             bound.config_spec.default_config()["cross_loop_pipeline"],
             "barrier",
         )
-        if _get_backend() == "cute":
+        if _get_backend() == "cute" or is_rocm():
             with self.assertRaisesRegex(
                 exc.InvalidConfig, r"must be one of \('barrier',\), got 'static'"
             ):

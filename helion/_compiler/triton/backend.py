@@ -296,11 +296,15 @@ class TritonBackend(Backend):
     def supports_config_key(self, key: str) -> bool:
         if key == "host_tensor_descriptors":
             return self.name == "triton" and _compat.supports_host_tensor_descriptor()
-        if key in (
-            "cross_loop_pipeline",
+        if key == "cross_loop_pipeline":
+            # Barrier mode is portable Triton (inductor x_grid_barrier plus a
+            # cooperative launch, which ROCm exposes via
+            # hipDeviceAttributeCooperativeLaunch); the static/dynamic
+            # pipelines emit PTX waits and stay NVIDIA-only, see
+            # cross_loop_pipelines().
+            return self.uses_triton_compiler
+        if key == "cross_loop_inband_protocol":
             # distributed_ops lowers the in-band transport.
-            "cross_loop_inband_protocol",
-        ):
             return self.uses_triton_compiler and not _compat.is_hip()
         if key in ("load_cache_modifiers", "store_cache_modifiers"):
             return True
@@ -326,6 +330,16 @@ class TritonBackend(Backend):
         from ..autotuner_heuristics.triton import TRITON_HEURISTICS
 
         return TRITON_HEURISTICS
+
+    def cross_loop_pipelines(self) -> tuple[str, ...]:
+        if _compat.is_hip():
+            # static/dynamic arrival-counter waits lower to PTX spins
+            # (ld.acquire.gpu.global, bar.warp.sync, redux.sync.min); only the
+            # barrier lowering is target-portable today.  Inherited by Gluon
+            # and TileIR, which do not run on HIP today; the narrowing is
+            # correct for them too when they do.
+            return ("barrier",)
+        return super().cross_loop_pipelines()
 
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         from ..._compat import get_mtia_tunable_fragments

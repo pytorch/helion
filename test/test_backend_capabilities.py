@@ -13,6 +13,7 @@ import torch
 from torch.fx import Graph
 
 import helion
+from helion import _compat
 from helion import exc
 from helion._compiler import backend_registry
 from helion._compiler.aten_lowering import AtenLowering
@@ -25,6 +26,7 @@ from helion._compiler.device_ir import iter_loop_graph_nodes
 from helion._compiler.per_thread_planning import _graph_used_block_ids
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import cpu_bind
+from helion.autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import NumThreadsSpec
@@ -95,6 +97,23 @@ class TestCapabilityHooks(unittest.TestCase):
                         pid_type in ("flat", "persistent_interleaved")
                         and name == "cute",
                     )
+                # cross_loop_pipelines: cute lowers only the grid barrier;
+                # the Triton family adds the PTX static/dynamic pipelines on
+                # NVIDIA and narrows to the barrier on HIP.  Every other
+                # backend keeps the base default.
+                if name == "cute":
+                    expected_pipelines: tuple[str, ...] = ("barrier",)
+                elif name in ("triton", "gluon", "tileir"):
+                    expected_pipelines = (
+                        ("barrier",) if _compat.is_hip() else VALID_CROSS_LOOP_PIPELINES
+                    )
+                else:
+                    expected_pipelines = VALID_CROSS_LOOP_PIPELINES
+                self.assertEqual(backend.cross_loop_pipelines(), expected_pipelines)
+                if name in ("triton", "gluon", "tileir"):
+                    # the HIP narrowing, pinned platform-independently
+                    with patch("helion._compat.is_hip", return_value=True):
+                        self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
                 self.assertEqual(

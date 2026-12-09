@@ -1922,15 +1922,21 @@ class TestConfigAPI(TestCase):
         # through the range nor the sum over it masks them again.
         self.assertNotIn("tl.arange(0, 256) < 200", code)
 
-    def test_cross_loop_pipeline_is_not_supported_on_amd(self) -> None:
+    def test_cross_loop_pipeline_is_barrier_only_on_amd(self) -> None:
         with patch("helion._compat.is_hip", return_value=True):
-            spec = ConfigSpec(backend=TritonBackend())
-            self.assertFalse(spec.supports_config_key("cross_loop_pipeline"))
-            with self.assertRaisesRegex(
-                exc.InvalidConfig,
-                "is not supported by backend",
-            ):
-                spec.enable_cross_loop_pipeline()
+            backend = TritonBackend()
+            # Barrier mode lowers to portable Triton (grid barrier plus a
+            # cooperative launch); static/dynamic emit PTX counter waits.
+            self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
+            spec = ConfigSpec(backend=backend)
+            self.assertTrue(spec.supports_config_key("cross_loop_pipeline"))
+            spec.enable_cross_loop_pipeline(choices=backend.cross_loop_pipelines())
+            fragment = spec._flat_fields()["cross_loop_pipeline"]
+            self.assertIsInstance(fragment, EnumFragment)
+            assert isinstance(fragment, EnumFragment)
+            self.assertEqual(fragment.choices, ("barrier",))
+            # The in-band multi-rank transport is still NVIDIA-only.
+            self.assertFalse(spec.supports_config_key("cross_loop_inband_protocol"))
 
     def test_cross_loop_pipeline_is_not_supported_on_xpu(self) -> None:
         with patch("helion._compat.is_hip", return_value=False):
