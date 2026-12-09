@@ -40,6 +40,7 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..variable_origin import GridOrigin
 from ..variable_origin import NameOrigin
+from ._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
 from ._ast_pass_utils import own_nodes
 from .atomic_pointer import cute_coord_pointer_expr
 from .atomic_privatization import privatizes
@@ -813,6 +814,11 @@ def _cute_vector_atomic_site(
             HELION_ATOMIC_THREAD_AXES_ATTR,
             getattr(atomic_expr, HELION_ATOMIC_THREAD_AXES_ATTR),
         )
+        setattr(
+            flush_call,
+            HELION_ATOMIC_INDEXED_AXES_ATTR,
+            getattr(atomic_expr, HELION_ATOMIC_INDEXED_AXES_ATTR, frozenset()),
+        )
         flush_stmt: ast.stmt = ast.Expr(value=flush_call)
         if guard:
             guard_expr = expr_from_string(guard)
@@ -1409,6 +1415,11 @@ def _cute_unindexed_leader_axes(
         HELION_ATOMIC_THREAD_AXES_ATTR,
         frozenset(active_thread_axes | leader_axes),
     )
+    setattr(
+        atomic_expr,
+        HELION_ATOMIC_INDEXED_AXES_ATTR,
+        frozenset(indexed_thread_axes - leader_axes),
+    )
     return leader_axes
 
 
@@ -1712,8 +1723,9 @@ def _resolve_tensor_index_iota_node(
 
 _DERIVED_ARANGE_INDEX = (
     "an atomic index computed from hl.arange (arithmetic on it, a gather by "
-    "it, or a second index component beside it) is not lowered: the per-thread "
-    "form would repeat the atomic across the tile; index with the bare "
+    "it, or a second index component beside it) is not lowered unless every "
+    "hl.arange spans an active reduction axis: the per-thread form would "
+    "repeat the atomic across the tile; index with the bare "
     "hl.arange(start, end, step)"
 )
 _USED_ARANGE_ATOMIC_RESULT = (
@@ -1736,37 +1748,48 @@ _IOTA_TARGETS = frozenset(
 )
 
 
-def _index_derives_from_iota(state: CodegenState, node: torch.fx.Node) -> bool:
-    """Whether ``node``'s value is computed from an ``hl.arange`` (an iota).
+def _derived_iota_nodes(
+    state: CodegenState, node: torch.fx.Node
+) -> tuple[list[torch.fx.Node], bool]:
+    """Every ``hl.arange`` (iota) node feeding ``node``, and whether an
+    unresolved non-root placeholder was encountered along the way.
 
     Walks the inputs in this graph and, through a placeholder, the enclosing
     graph's argument, as :func:`_resolve_tensor_index_iota_node` does for the
-    bare chain; bounded, so an unrelated deep expression is not an iota.
+    bare chain.
     """
     from ..device_ir import NodeArgsGraphInfo
+    from ..device_ir import RootGraphInfo
 
     pending = [node]
     seen: set[torch.fx.Node] = set()
-    while pending and len(seen) < 64:
+    iotas: list[torch.fx.Node] = []
+    unresolved_placeholder = False
+    while pending:
         current = pending.pop()
         if current in seen:
             continue
         seen.add(current)
         if current.target in _IOTA_TARGETS:
-            return True
+            iotas.append(current)
+            continue
         if current.op == "placeholder":
             graph_infos = [
                 graph_info
                 for graph_info in state.codegen.codegen_graphs
                 if graph_info.graph is current.graph
             ]
+            if len(graph_infos) == 1 and isinstance(graph_infos[0], RootGraphInfo):
+                continue
             if len(graph_infos) == 1 and isinstance(graph_infos[0], NodeArgsGraphInfo):
                 outer = graph_infos[0].placeholder_to_outer_arg(current)
                 if isinstance(outer, torch.fx.Node):
                     pending.append(outer)
+                continue
+            unresolved_placeholder = True
             continue
         pending.extend(current.all_input_nodes)
-    return False
+    return iotas, unresolved_placeholder
 
 
 def _active_reduction_axis_of_iota(
@@ -1800,6 +1823,51 @@ def _active_reduction_axis_of_iota(
     return block_id
 
 
+def _active_reduction_axes_of_derived_iotas(
+    state: CodegenState,
+    iotas: list[torch.fx.Node],
+    unresolved_placeholder: bool,
+    tensor_index: torch.Tensor | None = None,
+) -> set[int] | None:
+    """Resolved active reduction axes of every ``hl.arange`` in ``iotas``.
+
+    Returns ``None`` when ``iotas`` is empty, when an unresolved non-root
+    placeholder was seen, when any reachable iota does not span an active
+    reduction axis (:func:`_active_reduction_axis_of_iota`), or when any
+    spanned reduction axis appears more than once in ``tensor_index.shape``
+    (for example, broadcasting ``hl.arange(rdim)`` onto two dimensions).  When
+    every reachable iota spans an active reduction axis present at most once in
+    the index tensor, each thread already holds its coordinate along those
+    axes, so the per-thread atomic form addresses one element per active lane
+    rather than repeating across an unrelated tile.
+    """
+    from ..compile_environment import CompileEnvironment
+
+    if not iotas or unresolved_placeholder:
+        return None
+    axes: set[int] = set()
+    for iota in iotas:
+        block_id = _active_reduction_axis_of_iota(state, iota)
+        if block_id is None:
+            return None
+        axes.add(block_id)
+    if tensor_index is not None and state.fx_node is not None:
+        env = CompileEnvironment.current()
+        axis_counts: dict[int, int] = {}
+        for size in tensor_index.shape:
+            dim_block_id = env.resolve_block_id(size)
+            if dim_block_id is None:
+                continue
+            dim_block_id = env.resolve_codegen_block_id(
+                dim_block_id, state.codegen, state.fx_node.graph
+            )
+            if dim_block_id in axes:
+                axis_counts[dim_block_id] = axis_counts.get(dim_block_id, 0) + 1
+                if axis_counts[dim_block_id] > 1:
+                    return None
+    return axes
+
+
 def _codegen_tensor_index_common_cute(
     cute_func: str,
     state: CodegenState,
@@ -1824,18 +1892,25 @@ def _codegen_tensor_index_common_cute(
     if len(index) != 1 or len(fx_index) != 1:
         # A second component beside an arange keeps the generic per-thread
         # form from here, whose iota is the matcher's per-thread fold: not a
-        # lowering of the tile-uniform index, unless each arange spans its
-        # own active reduction axis (``_active_reduction_axis_of_iota``).
-        axis_blocks: list[int] = []
-        for component in fx_index:
-            if not isinstance(component, torch.fx.Node) or not _index_derives_from_iota(
-                state, component
-            ):
+        # lowering of the tile-uniform index, unless every arange feeding a
+        # component spans an active reduction axis disjoint from other
+        # components' axes (``_active_reduction_axes_of_derived_iotas``).
+        axis_blocks: set[int] = set()
+        for component_val, component in zip(index, fx_index, strict=False):
+            if not isinstance(component, torch.fx.Node):
                 continue
-            block_id = _active_reduction_axis_of_iota(state, component)
-            if block_id is None or block_id in axis_blocks:
+            iotas, unresolved = _derived_iota_nodes(state, component)
+            if not iotas:
+                continue
+            component_tensor = (
+                component_val if isinstance(component_val, torch.Tensor) else None
+            )
+            component_blocks = _active_reduction_axes_of_derived_iotas(
+                state, iotas, unresolved, component_tensor
+            )
+            if component_blocks is None or not component_blocks.isdisjoint(axis_blocks):
                 raise exc.BackendUnsupported("cute", _DERIVED_ARANGE_INDEX)
-            axis_blocks.append(block_id)
+            axis_blocks |= component_blocks
         return None
     tensor_index = index[0] if isinstance(index[0], torch.Tensor) else None
     index_node = fx_index[0]
@@ -1843,8 +1918,15 @@ def _codegen_tensor_index_common_cute(
         return None
     iota_node = _resolve_tensor_index_iota_node(state, index_node)
     if iota_node is None:
-        if _index_derives_from_iota(state, index_node):
-            raise exc.BackendUnsupported("cute", _DERIVED_ARANGE_INDEX)
+        iotas, unresolved = _derived_iota_nodes(state, index_node)
+        if iotas:
+            if (
+                _active_reduction_axes_of_derived_iotas(
+                    state, iotas, unresolved, tensor_index
+                )
+                is None
+            ):
+                raise exc.BackendUnsupported("cute", _DERIVED_ARANGE_INDEX)
         return None
     iota_val = iota_node.meta.get("val")
     if isinstance(iota_val, torch.Tensor) and iota_val.ndim == 1:

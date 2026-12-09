@@ -11,7 +11,12 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
+from helion._compiler.cute.lane_loops.owner_guards import (
+    _redundant_thread_axis_owner_exprs,
+)
 from helion._compiler.cute.lane_loops.owner_guards import _store_thread_axes
+from helion._compiler.cute.lane_loops.owner_guards import _StoreThreadAxes
 from helion._compiler.cute.lane_loops.owner_guards import _update_thread_axis_names
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
@@ -154,3 +159,75 @@ def test_a_one_group_shared_reduce_drops_the_thread_axes_it_reduces(
     ).body[0]
     _update_thread_axis_names(stmt, names, definitions)
     assert names["r"] == frozenset(expected)
+
+
+def test_atomic_value_varying_sibling_axis_requires_logical_coverage():
+    """Plain stores and atomics whose value reports an unaddressed sibling axis
+    outside ``atomic_indexed_axes`` (e.g. a scan duplicate or over-reported
+    lane_idx / multi-group reduce axis) remain rejected; only a sibling axis
+    explicitly covered by the atomic's logical blocks is exempted."""
+    marker = _LaneReduceMarker(
+        result_var="r",
+        input_name="v",
+        reduction_type="sum",
+        identity_expr="cutlass.Float32(0)",
+        threads_in_group=4,
+        wrap_template="HELION_FINALIZED",
+        group_span=4,
+        group_pre=1,
+        group_count=8,
+        group_lane_expr=_LANE[32],
+    )
+    plain_store = _StoreThreadAxes(
+        value={0, 1},
+        address={0},
+        predicate=set(),
+        unique_predicate=set(),
+        zero_safe_predicate=set(),
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match="lane reduction store aliases a value-varying thread axis",
+    ):
+        _redundant_thread_axis_owner_exprs([(0, marker)], plain_store)
+
+    # An atomic whose value provenance over-reports sibling axis 1, while only
+    # axis 0 is logically covered by the atomic, must still be rejected.
+    atomic_uncovered_value_axis = _StoreThreadAxes(
+        value={0, 1},
+        address={0},
+        predicate=set(),
+        unique_predicate=set(),
+        zero_safe_predicate=set(),
+        atomic_indexed_axes=frozenset({0}),
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match="lane reduction store aliases a value-varying thread axis",
+    ):
+        _redundant_thread_axis_owner_exprs([(0, marker)], atomic_uncovered_value_axis)
+
+    atomic_covered_value_axis = _StoreThreadAxes(
+        value={0, 1},
+        address={0},
+        predicate=set(),
+        unique_predicate=set(),
+        zero_safe_predicate=set(),
+        atomic_indexed_axes=frozenset({0, 1}),
+    )
+    assert (
+        _redundant_thread_axis_owner_exprs([(0, marker)], atomic_covered_value_axis)
+        == []
+    )
+
+    atomic_unused_sibling = _StoreThreadAxes(
+        value={0},
+        address={0},
+        predicate=set(),
+        unique_predicate=set(),
+        zero_safe_predicate=set(),
+        atomic_indexed_axes=frozenset({0}),
+    )
+    assert _redundant_thread_axis_owner_exprs([(0, marker)], atomic_unused_sibling) == [
+        "cutlass.Int32(cute.arch.thread_idx()[1]) == 0"
+    ]

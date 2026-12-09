@@ -12,11 +12,14 @@ existed for host-tensor values only and rejected a scalar value and a list
 index; every bare arange index takes it now, on the leader thread of every
 launch axis, the exited and the argument-sized ones included (the ghost
 clauses).  An index computed from an arange (arithmetic on it, a second
-component beside it) declines instead of taking the per-thread form.
+component beside it) declines instead of taking the per-thread form, unless
+every arange feeding it spans an active reduction axis whose per-thread
+coordinate already covers the range.
 """
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 
 import pytest
@@ -25,6 +28,7 @@ import torch
 import helion
 from helion import exc
 from helion._testing import DEVICE
+from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -416,3 +420,289 @@ def test_the_literal_twin_and_the_tile_of_one_add_once_per_tile() -> None:
     torch.testing.assert_close(literal(x), torch.full([4], 2.0, device=DEVICE))
     once = _kernel(_count_entries_in_a_tile_of_one).bind((x,))
     torch.testing.assert_close(once(x), torch.ones([4], device=DEVICE))
+
+
+def _scatter_add_reduction_row(
+    x: torch.Tensor, row_idx: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_x in hl.tile(x.size(0)):
+        rdim = x[tile_x, :].size(1)
+        row = x[tile_x, :]
+        s = torch.sum(row, -1)
+        scaled = row - s.reshape([tile_x, 1])
+        idx = row_idx[tile_x]
+        hl.atomic_add(out, [hl.arange(rdim) + rdim * idx.reshape([tile_x, 1])], scaled)
+
+
+def _scatter_add_broadcast_sibling_axis(
+    x: torch.Tensor, row_idx: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_y, tile_x in hl.tile([x.size(0), x.size(1)]):
+        rdim = x[tile_y, tile_x, :].size(2)
+        row = x[tile_y, tile_x, :]
+        s = torch.sum(row, -1)
+        scaled = row - s.reshape([tile_y, tile_x, 1])
+        idx = row_idx[tile_x]
+        flat = (hl.arange(rdim) + rdim * idx.reshape([tile_x, 1])).expand(
+            tile_y, tile_x, rdim
+        )
+        hl.atomic_add(out, [flat], scaled)
+
+
+def _scatter_add_two_component_reduction_row(
+    x: torch.Tensor, row_idx: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_x in hl.tile(x.size(0)):
+        rdim = x[tile_x, :].size(1)
+        row = x[tile_x, :]
+        s = torch.sum(row, -1)
+        scaled = row - s.reshape([tile_x, 1])
+        idx = row_idx[tile_x]
+        hl.atomic_add(out, [idx.reshape([tile_x, 1]), hl.arange(rdim) + 1], scaled)
+
+
+def _scatter_add_non_reduction_arange_beside_reduction(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_x in hl.tile(x.size(0)):
+        _ = torch.sum(x[tile_x, :], -1)
+        hl.atomic_add(out, [hl.arange(4) + 1], 1.0)
+
+
+def _scatter_add_mixed_reduction_and_non_reduction_arange(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    # Put the active-reduction component first so it enters ``axis_blocks``
+    # before the non-reduction component triggers the refusal.
+    for tile_x in hl.tile(x.size(0)):
+        rdim = x[tile_x, :].size(1)
+        _ = torch.sum(x[tile_x, :], -1)
+        hl.atomic_add(out, [hl.arange(rdim) + 2, hl.arange(4) + 1], 1.0)
+
+
+def _enclosing_if_guards_for_atomics(code: str) -> list[tuple[ast.Call, list[str]]]:
+    """Return ``(atomic_call, [guard_sources])`` for every ``atomic_add`` in ``code``."""
+    tree = ast.parse(code)
+    found: list[tuple[ast.Call, list[str]]] = []
+
+    def walk(node: ast.AST, guards: list[str]) -> None:
+        if isinstance(node, ast.If):
+            test_src = ast.unparse(node.test)
+            for child in node.body:
+                walk(child, [*guards, test_src])
+            for child in node.orelse:
+                walk(child, [*guards, f"not ({test_src})"])
+            return
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "atomic_add"
+        ):
+            found.append((node, guards))
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child, guards)
+
+    walk(tree, [])
+    return found
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("width", "overrides", "expect_mask", "coord_prefix"),
+    [
+        pytest.param(
+            128,
+            {"block_sizes": [1], "reduction_loops": [None]},
+            False,
+            "indices_1",
+            id="persistent_pow2",
+        ),
+        pytest.param(
+            96,
+            {"block_sizes": [1], "reduction_loops": [None]},
+            True,
+            "indices_1",
+            id="persistent_non_pow2",
+        ),
+        pytest.param(
+            256,
+            {"block_sizes": [1], "reduction_loops": [64]},
+            False,
+            "rindex_1",
+            id="rolled",
+        ),
+    ],
+)
+def test_derived_active_reduction_arange_atomic_renders(
+    width: int,
+    overrides: dict[str, object],
+    expect_mask: bool,
+    coord_prefix: str,
+) -> None:
+    """``hl.arange(rdim) + stride * idx`` over an active reduction axis lowers per-thread (persistent and rolled) using the reduction coordinate without a reduction-axis leader guard."""
+    x = torch.empty((16, width), dtype=torch.float32)
+    row_idx = torch.empty((16,), dtype=torch.int64)
+    out = torch.empty((8 * width,), dtype=torch.float32)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(
+            helion.kernel(
+                _scatter_add_reduction_row,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+            ),
+            (x, row_idx, out),
+        )
+        code = bound.to_code(_config(bound, **overrides))
+    atomics = _enclosing_if_guards_for_atomics(code)
+    assert len(atomics) == 1
+    _call, guards = atomics[0]
+    assert coord_prefix in code
+    assert not any("== 0" in g for g in guards), guards
+    if expect_mask:
+        assert any("mask_" in g for g in guards), guards
+
+
+@pytest.mark.cpu_only
+def test_two_component_derived_active_reduction_arange_atomic_renders() -> None:
+    """A multi-component index ``[row_idx, hl.arange(rdim) + 1]`` where the derived arange spans an active reduction axis lowers per-thread."""
+    x = torch.empty((16, 128), dtype=torch.float32)
+    row_idx = torch.empty((16,), dtype=torch.int64)
+    out = torch.empty((8, 129), dtype=torch.float32)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(
+            helion.kernel(
+                _scatter_add_two_component_reduction_row,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+            ),
+            (x, row_idx, out),
+        )
+        code = bound.to_code(bound.config_spec.default_config())
+    atomics = _enclosing_if_guards_for_atomics(code)
+    assert len(atomics) == 1
+    assert not any("== 0" in g for g in atomics[0][1])
+
+
+@pytest.mark.cpu_only
+def test_broadcast_sibling_axis_atomic_renders_at_default_config() -> None:
+    """A 2-D tile atomic whose index broadcasts over the outer sibling axis (``expand(tile_y, tile_x, rdim)``) while its value varies on ``tile_y`` is not rejected by owner_guards."""
+    x = torch.empty((8, 64, 128), dtype=torch.float32)
+    row_idx = torch.empty((64,), dtype=torch.int64)
+    out = torch.empty((4 * 128,), dtype=torch.float32)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(
+            helion.kernel(
+                _scatter_add_broadcast_sibling_axis,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+            ),
+            (x, row_idx, out),
+        )
+        code = bound.to_code(bound.config_spec.default_config())
+    atomics = _enclosing_if_guards_for_atomics(code)
+    assert len(atomics) == 1
+    assert not any("== 0" in g for g in atomics[0][1])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("fn", "out_shape"),
+    [
+        pytest.param(
+            _scatter_add_non_reduction_arange_beside_reduction,
+            (16,),
+            id="non_reduction_arange",
+        ),
+        pytest.param(
+            _scatter_add_mixed_reduction_and_non_reduction_arange,
+            (32, 16),
+            id="mixed_reduction_and_non_reduction",
+        ),
+    ],
+)
+def test_non_reduction_derived_arange_in_atomic_index_stays_declined(
+    fn: Callable[..., None], out_shape: tuple[int, ...]
+) -> None:
+    """A derived ``hl.arange`` that does not span an active reduction axis stays declined even when an active reduction is in scope."""
+    x = torch.empty((8, 16), dtype=torch.float32)
+    out = torch.empty(out_shape, dtype=torch.float32)
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=232448),
+        pytest.raises(exc.BackendUnsupported, match="computed from hl.arange"),
+    ):
+        bound = cpu_bind(
+            helion.kernel(
+                fn,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+            ),
+            (x, out),
+        )
+        bound.to_code(bound.config_spec.default_config())
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("width", "overrides"),
+    [
+        pytest.param(
+            128, {"block_sizes": [1], "reduction_loops": [None]}, id="persistent_pow2"
+        ),
+        pytest.param(
+            96,
+            {"block_sizes": [1], "reduction_loops": [None]},
+            id="persistent_non_pow2",
+        ),
+        pytest.param(256, {"block_sizes": [1], "reduction_loops": [64]}, id="rolled"),
+    ],
+)
+def test_derived_active_reduction_arange_atomic_numerics(
+    width: int, overrides: dict[str, object]
+) -> None:
+    """Derived active-reduction-axis ``hl.atomic_add`` matches eager scatter-add across persistent, non-power-of-2, and rolled reductions."""
+    torch.manual_seed(width)
+    rows, vocab = 32, 6
+    x = torch.randn((rows, width), dtype=torch.float32, device=DEVICE)
+    row_idx = torch.randint(0, vocab, (rows,), dtype=torch.int64, device=DEVICE)
+    out = torch.zeros((vocab * width,), dtype=torch.float32, device=DEVICE)
+    kernel = helion.kernel(
+        _scatter_add_reduction_row,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    bound = kernel.bind((x, row_idx, out))
+    compiled = bound.compile_config(_config(bound, **overrides))
+    compiled(x, row_idx, out)
+
+    expected = torch.zeros((vocab, width), dtype=torch.float32, device=DEVICE)
+    scaled = x - x.sum(dim=-1, keepdim=True)
+    expected.index_add_(0, row_idx, scaled)
+    torch.testing.assert_close(out.view(vocab, width), expected, rtol=1e-4, atol=1e-4)
+
+
+@requires_cuda
+def test_broadcast_sibling_axis_atomic_numerics() -> None:
+    """2-D tile ``hl.atomic_add`` with ``expand(tile_y, tile_x, rdim)`` accumulates every ``tile_y`` slice."""
+    torch.manual_seed(0)
+    b, s, width, vocab = 8, 64, 128, 4
+    x = torch.randn((b, s, width), dtype=torch.float32, device=DEVICE)
+    row_idx = torch.randint(0, vocab, (s,), dtype=torch.int64, device=DEVICE)
+    out = torch.zeros((vocab * width,), dtype=torch.float32, device=DEVICE)
+    kernel = helion.kernel(
+        _scatter_add_broadcast_sibling_axis,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    kernel(x, row_idx, out)
+
+    expected = torch.zeros((vocab, width), dtype=torch.float32, device=DEVICE)
+    scaled = (x - x.sum(dim=-1, keepdim=True)).sum(dim=0)
+    expected.index_add_(0, row_idx, scaled)
+    torch.testing.assert_close(out.view(vocab, width), expected, rtol=1e-3, atol=1e-3)
