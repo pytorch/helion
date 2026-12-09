@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import re
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ from helion._compiler.metal.metal_jit import _MetalKernel
 from helion._compiler.metal.metal_jit import _spans_fit
 from helion._compiler.metal.nibble_stage_heuristic import MIN_ROWS
 from helion._compiler.metal.nibble_stage_heuristic import MetalNibbleStageHeuristic
+from helion._compiler.metal.search_surface import METAL_FLAT_THREADGROUP
 from helion._compiler.metal.search_surface import METAL_MPP_STAGE_BUFFERS
 from helion._compiler.metal.search_surface import METAL_MPP_STAGE_NIBBLES
 from helion._compiler.metal.search_surface import kernel_facts
@@ -33,6 +35,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import with_index_type
+from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
@@ -151,32 +154,46 @@ def test_search_offers_staging_beside_an_int8_lhs() -> None:
     buffers = spec._flat_fields()[METAL_MPP_STAGE_BUFFERS]
     assert isinstance(buffers, EnumFragment)
     assert buffers.choices == (1, 2)
+    flat = spec._flat_fields()[METAL_FLAT_THREADGROUP]
+    assert isinstance(flat, EnumFragment)
+    assert flat.choices == (False, True)
     half = cpu_bind(codes_acc, _codes_args(64, torch.float16)).config_spec
     assert not kernel_facts(half).nibble_matmuls
     assert METAL_MPP_STAGE_NIBBLES not in half._flat_fields()
+    assert METAL_FLAT_THREADGROUP not in half._flat_fields()
     int8 = cpu_bind(codes_acc, _codes_args(64, torch.int8)).config_spec
     assert METAL_MPP_STAGE_NIBBLES in int8._flat_fields()
 
 
 def test_seeds_from_min_rows() -> None:
     """Once M reaches MIN_ROWS the seeds step each SIMD group's op over the
-    staged codes in two tiles, over each of the heuristic's tiles; the
-    default config leaves the key out, reading the view as before the key,
-    and below MIN_ROWS the heuristic offers nothing."""
+    staged codes in two tiles, over each of the heuristic's tiles, and over
+    the first once more with the N tiles along the grid's x, each
+    threadgroup one row of threads; the default config leaves the keys out,
+    reading the view as before the key, and below MIN_ROWS the heuristic
+    offers nothing."""
     spec = cpu_bind(w4a8_steps, _w4a8_args(128)).config_spec
     assert METAL_MPP_STAGE_NIBBLES not in spec.default_config().config
     assert MetalNibbleStageHeuristic.name in spec.autotuner_heuristics
+    assert METAL_FLAT_THREADGROUP not in spec.default_config().config
     staged = [
         (
             c.config["block_sizes"][:2],
             c.config["num_warps"],
             c.config[METAL_MPP_STAGE_NIBBLES],
             c.config[METAL_MPP_STAGE_BUFFERS],
+            c.config["pid_type"],
+            c.config["loop_orders"],
+            c.config.get(METAL_FLAT_THREADGROUP, False),
         )
         for c in spec.compiler_seed_configs
         if c.config.get(METAL_MPP_STAGE_NIBBLES)
     ]
-    assert staged == [([64, 64], 4, 3, 2), ([128, 64], 8, 3, 2)]
+    assert staged == [
+        ([64, 64], 4, 3, 2, "flat", [[0, 1]], False),
+        ([128, 64], 8, 3, 2, "flat", [[0, 1]], False),
+        ([64, 64], 4, 3, 2, "xyz", [[1, 0]], True),
+    ]
     small = cpu_bind(w4a8_steps, _w4a8_args(MIN_ROWS - 1)).config_spec
     assert MetalNibbleStageHeuristic.name not in small.autotuner_heuristics
     assert not any(
@@ -211,6 +228,8 @@ def test_normalize() -> None:
         helion.Config(block_sizes=[64, 64], metal_mpp_stage_buffers=2)
     )
     assert METAL_MPP_STAGE_BUFFERS not in unstaged.config
+    with pytest.raises(exc.InvalidConfig, match="metal_flat_threadgroup"):
+        spec.normalize(helion.Config(block_sizes=[64, 64], metal_flat_threadgroup=1))
 
 
 def test_config_without_the_key_reads_the_view() -> None:
@@ -618,6 +637,64 @@ def test_stepped_form_keeps_64_bits_past_a_tensors_span() -> None:
             v for v in entry.__globals__.values() if isinstance(v, _MetalKernel)
         )
         assert launched._keys_spans == keyed
+
+
+def test_flat_threadgroup() -> None:
+    """``metal_flat_threadgroup`` launches the 8 x 16 layout's threads as one
+    row of 128 (the launcher's ``_block_dims``, beside the layout in its
+    ``_thread_layout``), and each thread takes its place in the layout from
+    its index in the row, x fastest; with the N tiles along the grid's x the
+    layout is 16 x 8.  Without the key the launch is the layout's own."""
+    config = {
+        "block_sizes": [64, 64],
+        "num_warps": 4,
+        "metal_mpp_stage_nibbles": 3,
+        "metal_mpp_stage_buffers": 2,
+    }
+    args = _w4a8_args(128)
+    code, msl = render_code_and_msl(w4a8_steps, args, helion.Config(**config))
+    assert "_block_dims=(8, 16, 1)" in code
+    assert "uint3 tid [[thread_position_in_threadgroup]]" in msl
+    assert "_flat_tid" not in msl
+    for extra, (tx, ty) in (
+        ({}, (8, 16)),
+        ({"pid_type": "xyz", "loop_orders": [[1, 0]]}, (16, 8)),
+    ):
+        code, msl = render_code_and_msl(
+            w4a8_steps,
+            args,
+            helion.Config(**config, **extra, metal_flat_threadgroup=True),
+        )
+        assert f"_block_dims=(128, 1, 1), _thread_layout=({tx}, {ty}, 1)" in code
+        assert "[[required_threads_per_threadgroup(128, 1, 1)]]" in msl
+        assert "uint _flat_tid [[thread_index_in_threadgroup]]" in msl
+        assert (
+            f"const uint3 tid = uint3(_flat_tid % {tx}, (_flat_tid / {tx}) % {ty}, "
+            "_flat_tid / 128);"
+        ) in msl
+        assert f"constexpr uint _TG_SIZE_X = {tx};" in msl
+        assert f"constexpr uint _TG_SIZE_Y = {ty};" in msl
+        assert "thread_position_in_threadgroup" not in msl
+    # A recorder that wraps the launch with its four arguments, as MLX export
+    # tooling does, sees the row and captures the shader that lays it out.
+    recorded = []
+
+    def record(
+        self: _MetalKernel,
+        grid: tuple[int, ...],
+        block_dims: tuple[int, int, int],
+        launch_args: tuple[object, ...],
+        by_value: tuple[int, ...],
+    ) -> None:
+        recorded.append(self.capture(grid, block_dims, launch_args, by_value))
+
+    flat = helion.Config(**config, metal_flat_threadgroup=True)
+    entry = w4a8_steps.bind(args).compile_config(flat)
+    with patch.object(_MetalKernel, "launch", record):
+        entry(*args)
+    (launch,) = recorded
+    assert launch.threadgroup == (128, 1, 1)
+    assert "_flat_tid % 8, (_flat_tid / 8) % 16" in launch.source
 
 
 def test_two_tiles_barrier_before_an_enclosing_loops_next_entry() -> None:
