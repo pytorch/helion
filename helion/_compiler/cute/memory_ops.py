@@ -4002,7 +4002,7 @@ def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
             "cute", "tcgen05 row-reduction store has no matmul epilogue"
         )
     rides = cute_state.tcgen05.row_reduction_rides
-    embedded = tcgen05_rides_embeddable(state, value)
+    embedded = tcgen05_rides_embeddable(state, value, (sink,))
     emitted = cute_state.tcgen05.emitted_row_reduction_stores
     if embedded and store in rides:
         # The tile store it rides folds it in its own walk, before or after

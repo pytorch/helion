@@ -48,6 +48,7 @@ from ..compile_environment import shape_env_var_hints
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from . import grouped_static_tail
 from .aux_tensor import host_function_has_tcgen05_aux_kernel_pattern
+from .aux_tensor import host_function_has_tcgen05_col_reduction_sink
 from .aux_tensor import host_function_has_tcgen05_exact_shape_aux_kernel_pattern
 from .aux_tensor import host_function_has_tcgen05_non_broadcast_aux_load
 from .aux_tensor import host_function_matmul_has_non_tcgen05_operand
@@ -210,6 +211,9 @@ def record_host_structural_facts(
     )
     config_spec.tcgen05.rowvec_aux_facts = host_function_tcgen05_rowvec_aux_facts(
         host_function
+    )
+    config_spec.tcgen05.has_col_reduction_sink = (
+        host_function_has_tcgen05_col_reduction_sink(host_function)
     )
 
 

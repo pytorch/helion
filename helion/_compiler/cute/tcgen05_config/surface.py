@@ -658,6 +658,8 @@ def allow_cluster_m2_search(
     edge_pair128_only: bool = False,
     whole_k: bool = False,
 ) -> None:
+    if state.has_col_reduction_sink:
+        return
     assert static_k > 0, "static_k is required for cluster_m=2 K-cap checks"
     assert max_k_tiles > 0, "cluster_m=2 max K tiles must be positive"
     assert allow_one_wave_tiles or not one_wave_only
@@ -1714,9 +1716,12 @@ def optional_fragments(
     cluster_n_choices: tuple[int, ...] = (
         (1, 2) if not for_search or cluster_n_searchable else (1,)
     )
-    if for_search and state.config_spec.has_explicit_pdl:
+    if for_search and (
+        state.config_spec.has_explicit_pdl or state.has_col_reduction_sink
+    ):
         # Pin unrestricted defaults and N-edge cluster facts as well as
-        # heuristic-restricted choices: explicit markers own one launch.
+        # heuristic-restricted choices: explicit markers own one launch, and
+        # column-reduction sinks reduce 128 rows inside a single CTA.
         cluster_m_choices = cluster_n_choices = (1,)
     if for_search:
         # Pinned (``TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES``) unless the

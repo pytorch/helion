@@ -62,6 +62,7 @@ from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
+from ..tcgen05_constants import TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
@@ -1004,11 +1005,16 @@ def default_layout_smem_bytes(
         + stage_bytes
         + aux_ring_bytes
         + mailbox_bytes
-        # the bm=128 pair's row-reduction hand-off
+        # the bm=128 pair's row-reduction hand-off, or the single-CTA 128-row
+        # column-reduction warp-exchange buffer
         + (
             state.pipeline_smem_facts.exchange_bytes
             if state.pipeline_smem_facts is not None and cluster_m == 2 and bm == 128
-            else 0
+            else (
+                TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
+                if state.has_col_reduction_sink and cluster_m == 1 and bm == 128
+                else 0
+            )
         )
         + tcgen05_fixed_smem_overhead_bytes(
             ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m

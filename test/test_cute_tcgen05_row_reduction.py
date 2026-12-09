@@ -119,14 +119,14 @@ def test_row_statistics_are_three_sinks() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _column_sums(x: torch.Tensor, w: torch.Tensor, part: torch.Tensor) -> None:
+def _column_mins(x: torch.Tensor, w: torch.Tensor, part: torch.Tensor) -> None:
     m, k = x.size()
     _, n = w.size()
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
-        part[tile_m.id, tile_n] = torch.sum(acc, 0)
+        part[tile_m.id, tile_n] = torch.amin(acc, 0)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -214,8 +214,8 @@ def _not_sink_cases() -> dict[str, tuple[object, tuple[torch.Tensor, ...]]]:
             _sum_beside_residual,
             (x, w, res, res[:, :8]),
         ),
-        # The reduction runs over the tile's rows: threads must combine.
-        "column_sums": (_column_sums, (x, w, torch.empty(16, 512))),
+        # ``amin`` is not among the lowered reduction ops.
+        "column_mins": (_column_mins, (x, w, torch.empty(16, 512))),
         # The sum has a second user besides its store.
         "stored_twice": (_sum_stored_twice, (x, w, parts, torch.empty_like(parts))),
         # The store's column is not the N tile's index.

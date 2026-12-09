@@ -24,6 +24,7 @@ import torch
 
 from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_fragment import IntegerFragment
+from ....autotuner.config_fragment import PowerOfTwoFragment
 from ....exc import InvalidConfig
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_BLOCK_KS
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_TILE_M
@@ -9570,6 +9571,76 @@ def _normalize_member_group(
     config.update(fixes)
 
 
+def _normalize_col_reduction_sink(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Enforce single-CTA 128-row geometry for column-reduction sinks (axis=0).
+
+    A column-reduction sink reduces 128 rows across the 4 epilogue warps of one
+    CTA (``_ownership == "thread"``, ``cluster_m == 1``), so ``cluster_m=2`` or
+    ``bm != 128`` cannot run it; ``cluster_n`` is also pinned to ``1`` to keep
+    the validated search surface single-CTA.
+    """
+    if not state.has_col_reduction_sink or not state.search_enabled:
+        return
+    if (
+        config.get("tcgen05_cluster_m", 1) != 1
+        or config.get("tcgen05_cluster_n", 1) != 1
+    ):
+        if fix_invalid:
+            config["tcgen05_cluster_m"] = 1
+            config["tcgen05_cluster_n"] = 1
+            if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two":
+                config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+        else:
+            raise InvalidConfig(
+                "tcgen05 column-reduction sinks require tcgen05_cluster_m=1 "
+                "and tcgen05_cluster_n=1"
+            )
+    if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two":
+        if fix_invalid:
+            config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+        else:
+            raise InvalidConfig(
+                "tcgen05 column-reduction sinks require a single-CTA schedule "
+                "(tcgen05_cta_group != 'two')"
+            )
+    block_sizes = config.get("block_sizes")
+    if state.matmul_block_ids is not None:
+        m_block_id = state.matmul_block_ids[0]
+        m_index = facts._config_block_index(state, m_block_id)
+        m_fixed = state.matmul_fixed_block_sizes[0]
+        if (
+            m_index is not None
+            and isinstance(block_sizes, list)
+            and m_index < len(block_sizes)
+        ):
+            bm = block_sizes[m_index]
+            if type(bm) is int and bm != TCGEN05_ONE_CTA_MAX_BLOCK_M:
+                m_spec = state.config_spec.block_sizes[m_index]
+                m_frag = m_spec._fragment(state.config_spec)
+                if (
+                    fix_invalid
+                    and isinstance(m_frag, PowerOfTwoFragment)
+                    and m_frag.low <= TCGEN05_ONE_CTA_MAX_BLOCK_M <= m_frag.high
+                ):
+                    block_sizes[m_index] = TCGEN05_ONE_CTA_MAX_BLOCK_M
+                elif not fix_invalid:
+                    raise InvalidConfig(
+                        "tcgen05 column-reduction sinks require "
+                        f"bm={TCGEN05_ONE_CTA_MAX_BLOCK_M}, got {bm}"
+                    )
+        elif (
+            m_fixed is not None
+            and m_fixed != TCGEN05_ONE_CTA_MAX_BLOCK_M
+            and not fix_invalid
+        ):
+            raise InvalidConfig(
+                "tcgen05 column-reduction sinks require "
+                f"bm={TCGEN05_ONE_CTA_MAX_BLOCK_M}, got {m_fixed}"
+            )
+
+
 def normalize_pre_pid_type(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -9915,6 +9986,7 @@ def normalize_pre_pid_type(
                         "exceeds per-CTA shared memory"
                     )
     _normalize_epi_tma(state, config, fix_invalid=fix_invalid)
+    _normalize_col_reduction_sink(state, config, fix_invalid=fix_invalid)
     _validate_int_enum_config(
         state,
         config,
@@ -10531,6 +10603,7 @@ def _apply_paired_pipeline_surface(
 def _fix_search_config_body(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
+    _normalize_col_reduction_sink(state, config, fix_invalid=True)
     _fix_cp_async_a_search_config(state, config)
     # (independent GEMM roots: ``_normalize_region_aligned_n``)
     if config.get(TILE_N_KEY, 0) != 0 and not state.materialized_matmul_block_ids:
@@ -10644,6 +10717,7 @@ def _fix_search_config_body(
     # default widens the pair to ``cta_group="auto"``); re-judge its AB
     # stages on the final geometry.
     _normalize_epi_tma(state, config, fix_invalid=True)
+    _normalize_col_reduction_sink(state, config, fix_invalid=True)
     # CLC admission depends on the projected cluster/pid/strategy tuple
     # above, including the scheduler/c-input warp fix-ups.
     _fix_clc_persistence_search_config(state, config)

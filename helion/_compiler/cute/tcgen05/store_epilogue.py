@@ -1089,7 +1089,7 @@ def _codegen_cute_store_tcgen05_tile(
         if store_node is not None and df.cute_state.tcgen05.matmul_fx_nodes
         else ()
     )
-    if riders and tcgen05_rides_embeddable(state, tcgen05_value):
+    if riders and tcgen05_rides_embeddable(state, tcgen05_value, riders):
         if fragment_epilogue is not None or grouped_tail_epilogue is not None:
             raise exc.BackendUnsupported(
                 "cute",
