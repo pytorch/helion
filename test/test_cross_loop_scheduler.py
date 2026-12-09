@@ -254,6 +254,59 @@ def test_views_with_another_element_size_order_their_roots() -> None:
     assert "grid_barrier(" in code, code
 
 
+def _group_keyed_beside_per_token(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    tokens, hidden = x.size()
+    chunks = 4
+    scaled = torch.empty_like(x)
+    parts = torch.empty([tokens, chunks, hidden], dtype=x.dtype, device=x.device)
+    out = torch.empty_like(x)
+    for tile_t, tile_h in hl.tile([tokens, hidden], block_size=[1, 64]):
+        scaled[tile_t, tile_h] = x[tile_t, tile_h] * 2
+    for tile_m, tile_c, tile_n in hl.tile(
+        [tokens, chunks, hidden], block_size=[None, 1, 16]
+    ):
+        parts[tile_m, tile_c, tile_n] = (
+            x[tile_m, tile_n] * w[tile_c.begin, tile_n][None, :]
+        )[:, None, :]
+    for tile_t, tile_h in hl.tile([tokens, hidden], block_size=[1, 64]):
+        out[tile_t, tile_h] = scaled[tile_t, tile_h] + torch.sum(
+            parts[tile_t, :, tile_h], dim=1
+        )
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_group_keyed_producer_beside_per_token_keys_its_groups() -> None:
+    """Root 2's tasks are (token, group); root 0's relation keys both, root
+    1's (whose task covers every token) only the group, so in their joint keys
+    each root-1 task feeds every token's key.  Its event's keys coarsen to one,
+    which is no all-to-all relation: the ladder plans root 1 apart, keyed by
+    group (16 of its 128 tasks a key), and no root barrier orders the pair."""
+    plans: list[StaticPipelinePlan] = []
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(
+        block_sizes=[4], pid_type="persistent_blocked", cross_loop_pipeline="static"
+    )
+    with (
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_group_keyed_beside_per_token, static_shapes=True)
+        kernel.bind((torch.empty(4, 512), torch.empty(4, 512))).to_triton_code(config)
+    assert not plans[0].root_barrier_edges, plans[0]
+    assert [
+        (counter.readiness_key_domain.size, counter.uniform_arrival_count())
+        for counter in plans[0].readiness_counters
+        if [p.producer_root for p in counter.producers] == [1]
+    ] == [(8, 16)], plans[0]
+
+
 def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
     (n,) = x.size()
     out = torch.empty_like(x)

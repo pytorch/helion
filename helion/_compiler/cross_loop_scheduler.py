@@ -52,6 +52,7 @@ _OUT_OF_BUDGET = "the scheduler's work budget ran out"
 _NOT_PROGRESS_SAFE = "the schedule with its counter is not progress-safe"
 _NO_DISPATCH = "the {} dispatch admits no schedule with its counter"
 _CHOSEN_BARRIERS = (_ALL_TO_ALL, _OUT_OF_BUDGET, _NOT_PROGRESS_SAFE)
+_COARSENED_TO_ONE = "its event's readiness keys coarsen to one key"
 
 
 def _new_relation_work_budget() -> Callable[[int], bool]:
@@ -2126,7 +2127,15 @@ def choose_readiness_counters(
             if candidate.is_root_barrier_equivalent(
                 readiness_graph.root_domains, charge
             ):
-                skip(retained_consumers, _ALL_TO_ALL)
+                # An event of several keys that its lowering coarsens to one is
+                # a dropped event, not an all-to-all relation: a form failure,
+                # which the ladder retries apart.
+                skip(
+                    retained_consumers,
+                    _ALL_TO_ALL
+                    if event.readiness_key_domain.size == 1
+                    else _COARSENED_TO_ONE,
+                )
                 continue
             selected.append(candidate)
     selected_continuation_count = sum(
