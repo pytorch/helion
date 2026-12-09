@@ -4,11 +4,14 @@ import ast
 import builtins
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import dis
 import functools
+import itertools
 import sys
 import threading
 import types
 from types import SimpleNamespace
+from typing import Any
 from typing import cast
 import unittest
 from unittest.mock import MagicMock
@@ -19,7 +22,10 @@ import torch
 
 import helion
 from helion._compiler.backend import read_launcher_source
+from helion._compiler.output_code_utils import dependency_free_runtime_source
 from helion._compiler.output_code_utils import private_module_statements
+from helion._compiler.pallas.backend import PallasBackend
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
@@ -45,6 +51,34 @@ pytestmark = pytest.mark.cpu_only
 if triton_launcher.triton is not None:
     import triton
     import triton.language as tl
+
+    @triton.jit
+    def _specialized(x, n, f, b, none, c: tl.constexpr):
+        """Arguments of every kind a cached launch keys."""
+
+    @triton.jit(do_not_specialize=["y", "n"], do_not_specialize_on_alignment=["x", "m"])
+    def _unspecialized(x, y, n, m):
+        """Arguments that Triton does not specialize (``y``, ``n``) or not on
+        their alignment (``x``, ``m``)."""
+
+    @triton.jit
+    def _add_into(x, y, out, n, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < n
+        tl.store(
+            out + offsets,
+            tl.load(x + offsets, mask=mask) + tl.load(y + offsets, mask=mask),
+            mask=mask,
+        )
+
+    # A global that ``_scale_into`` reads, which a test changes.
+    _SCALE = tl.constexpr(2)
+
+    @triton.jit
+    def _scale_into(x, out, n, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < n
+        tl.store(out + offsets, tl.load(x + offsets, mask=mask) * _SCALE, mask=mask)
 
     @triton.jit
     def _clock(dummy):
@@ -175,6 +209,48 @@ class TestRuntimeGetNumSm(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "sm_90"),
         ):
             helion.runtime.get_num_sm(device, cluster_size=2)
+
+    def test_device_counts_are_queried_once_a_device(self) -> None:
+        """The generated host code of a persistent or ``xcd_remap`` config
+        asks for the device's SM and XCD counts on every launch: torch's
+        query runs once a device, one patched in its place on every call."""
+        properties = {
+            3: SimpleNamespace(multi_processor_count=256, gcnArchName="gfx950:xnack-"),
+            4: SimpleNamespace(multi_processor_count=32, gcnArchName="gfx950"),
+        }
+        queries: list[int] = []
+
+        def query(device: torch.device | int) -> SimpleNamespace:
+            index = device if isinstance(device, int) else device.index
+            assert index is not None
+            queries.append(index)
+            return properties[index]
+
+        def available() -> bool:
+            return True
+
+        with (
+            patch("torch.cuda.get_device_properties", query),
+            patch("torch.cuda.is_available", available),
+            patch.object(triton_launcher, "_CUDA_PROPERTIES", query),
+            patch.object(triton_launcher, "_CUDA_IS_AVAILABLE", available),
+            patch.dict(triton_launcher._CUDA_SM_COUNTS, clear=True),
+            patch.dict(triton_launcher._CUDA_XCD_COUNTS, clear=True),
+        ):
+            for _ in range(3):
+                device = torch.device("cuda", 3)
+                self.assertEqual(helion.runtime.get_num_sm(device), 256)
+                self.assertEqual(helion.runtime.get_num_xcd(device), 8)
+                self.assertEqual(helion.runtime.get_num_xcd(4), 1)
+            self.assertEqual(sorted(queries), [3, 3, 4])
+            other = SimpleNamespace(multi_processor_count=76, gcnArchName="gfx942")
+            with patch("torch.cuda.get_device_properties", return_value=other):
+                self.assertEqual(helion.runtime.get_num_sm(device), 76)
+                self.assertEqual(helion.runtime.get_num_xcd(device), 2)
+            with patch("torch.cuda.is_available", return_value=False):
+                self.assertEqual(helion.runtime.get_num_xcd(device), 1)
+            self.assertEqual(helion.runtime.get_num_sm(device), 256)
+            self.assertEqual(len(queries), 3)
 
     def test_cluster_capacity_of_the_current_device(self) -> None:
         """A device without an index is the current one, for the capacity's
@@ -728,6 +804,68 @@ class TestTritonLauncher(unittest.TestCase):
         self.assertEqual((buffers[0].numel(), buffers[0].dtype), (16, torch.int8))
 
 
+class TestInlinedRuntime(unittest.TestCase):
+    def test_the_inlined_runtime_binds_every_builtin_it_reads(self) -> None:
+        """A dependency-free export defines its kernel after the inlined
+        runtime and host helpers, under the kernel's own name, which may be a
+        builtin's (``enumerate``, ``type``) and then hides that builtin from
+        the module's globals: their factories bind every builtin their code
+        reads, so none of that code reads a builtin from the globals."""
+        public = {name for name in dir(builtins) if not name.startswith("_")}
+        empty = ast.Module(body=[], type_ignores=[])
+        triton_backend = TritonBackend()
+        inlined = {
+            name: dependency_free_runtime_source(
+                backend.dependency_free_launcher_info, empty
+            )
+            for name, backend in (
+                ("TritonBackend", triton_backend),
+                ("PallasBackend", PallasBackend()),
+            )
+        }
+        # The host helpers that a Triton export inlines beside it.
+        inlined["tensor maps"] = triton_backend.embedded_helper_source(
+            "helion_tensor_maps.prefetch_map(x, [16])"
+        )
+        exported: dict[str, str] = {}
+        for name, inlined_source in inlined.items():
+            # As the export has it, whose annotations are not evaluated.
+            exported[name] = source = (
+                f"from __future__ import annotations\n{inlined_source}"
+            )
+            read: set[str] = set()
+            codes = [compile(source, "<inlined runtime>", "exec")]
+            while codes:
+                code = codes.pop()
+                codes.extend(
+                    const
+                    for const in code.co_consts
+                    if isinstance(const, types.CodeType)
+                )
+                read.update(
+                    instruction.argval
+                    for instruction in dis.get_instructions(code)
+                    if instruction.opname
+                    in ("LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS")
+                )
+            with self.subTest(inlined=name):
+                self.assertEqual(read & public, set())
+
+        namespace: dict[str, object] = {"types": types}
+        exec(compile(exported["TritonBackend"], "<inlined runtime>", "exec"), namespace)
+
+        def taken(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the inlined runtime named a builtin")
+
+        # Every builtin's name is the kernel's.
+        namespace.update(dict.fromkeys(public, taken))
+        runtime = cast("types.SimpleNamespace", namespace["helion"]).runtime
+        for device in (3, torch.device("cuda", 3)):
+            self.assertEqual(
+                runtime.get_num_xcd(device), triton_launcher.get_num_xcd(device)
+            )
+
+
 @pytest.mark.cuda
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestPersistentTritonState(unittest.TestCase):
@@ -868,6 +1006,459 @@ class TestStreamQueue(unittest.TestCase):
         self.assertEqual(inlined_queue.stream_queue(2), mine)
         self.assertNotEqual(mine, theirs)
         self.assertEqual(inlined_queue.stream_queue(7), 7)
+
+
+@unittest.skipIf(triton_launcher.triton is None, "requires Triton")
+class TestCachedLaunchKey(unittest.TestCase):
+    def test_the_key_gives_what_run_specializes_on(self) -> None:
+        """Arguments that give one launch key are specialized alike by
+        Triton's own binder, on ROCm with buffer operations on and off and on
+        CUDA, and the check that a key gives run's specialization holds for
+        each of them: a tensor's dtype, alignment and storage within 2 GB, an
+        integer's 1, divisibility and width, a constexpr's value and type."""
+        from triton import knobs
+        from triton.backends.compiler import GPUTarget
+        from triton.runtime.jit import create_function_from_signature
+
+        # A Triton build may ship the backends of its own platforms only.
+        backends: list[tuple[Any, bool]] = []
+        with contextlib.suppress(ImportError):
+            from triton.backends.amd.compiler import HIPBackend
+
+            target = GPUTarget("hip", "gfx950", 64)
+            backends += [(HIPBackend(target), True), (HIPBackend(target), False)]
+        with contextlib.suppress(ImportError):
+            from triton.backends.nvidia.compiler import CUDABackend
+
+            backends.append((CUDABackend(GPUTarget("cuda", 90, 32)), False))
+        if not backends:
+            self.skipTest("this Triton has neither the HIP nor the CUDA backend")
+
+        base = torch.randn(64)
+        # Meta storage: past 2 GB without allocating it.
+        big = torch.empty(2**31 + 64, dtype=torch.uint8, device=torch.device("meta"))
+        tensors = (base, base[1:], base[4:], base.half(), big[:64].view(torch.float32))
+        ints = (1, 0, 16, 17, -16, 2**31 - 1, 2**31, 2**31 + 16, 2**63)
+        constexprs = (1, 2, True, None, "s")
+        fn = _specialized
+        for backend, buffer_ops in backends:
+            hip = backend.target.backend == "hip"
+            binder = create_function_from_signature(fn.signature, fn.params, backend)
+            specializations: dict[object, object] = {}
+            with self.subTest(hip=hip, buffer_ops=buffer_ops), knobs.amd.scope():
+                knobs.amd.use_buffer_ops = buffer_ops
+                for args in itertools.product(
+                    tensors, ints, (1.0, 2.5), (True, False), (None,), constexprs
+                ):
+                    _bound, specialization, _options = binder(*args)
+                    self.assertTrue(
+                        triton_launcher._specialized_as_keyed(
+                            fn, args, specialization, buffer_ops
+                        ),
+                        (args, specialization),
+                    )
+                    arg_key = triton_launcher._arg_key_function(fn, args, hip)
+                    assert arg_key is not None
+                    key = (tuple(type(arg) for arg in args), arg_key(args))
+                    expected = specializations.setdefault(key, specialization)
+                    self.assertEqual(specialization, expected, args)
+                # Tensors (3 apart, 4 on ROCm with buffer operations), integers
+                # (5) and constexprs (5) key apart.
+                self.assertGreaterEqual(len(specializations), 3 * 5 * 5)
+
+    def test_unspecialized_parameters_key_as_run_specializes_them(self) -> None:
+        """A parameter that Triton does not specialize, or not on its
+        alignment (as Helion marks dynamic sizes), is keyed on what run
+        specializes it on alone: one key is one specialization of Triton's
+        binder, and back."""
+        from triton import knobs
+        from triton.backends.compiler import GPUTarget
+        from triton.runtime.jit import create_function_from_signature
+
+        backends: list[tuple[Any, bool]] = []
+        with contextlib.suppress(ImportError):
+            from triton.backends.amd.compiler import HIPBackend
+
+            # With buffer operations off, run does not specialize on the 2 GB
+            # bound that a key on ROCm reads.
+            backends.append((HIPBackend(GPUTarget("hip", "gfx950", 64)), True))
+        with contextlib.suppress(ImportError):
+            from triton.backends.nvidia.compiler import CUDABackend
+
+            backends.append((CUDABackend(GPUTarget("cuda", 90, 32)), False))
+        if not backends:
+            self.skipTest("this Triton has neither the HIP nor the CUDA backend")
+        base = torch.randn(64)
+        big = torch.empty(2**31 + 64, dtype=torch.uint8, device=torch.device("meta"))
+        tensors = (base, base[1:], base.half(), big[:64].view(torch.float32))
+        ints = (1, 0, 16, 17, 2**31, 2**63)
+        fn = _unspecialized
+        for backend, buffer_ops in backends:
+            hip = backend.target.backend == "hip"
+            binder = create_function_from_signature(fn.signature, fn.params, backend)
+            by_key: dict[object, object] = {}
+            with self.subTest(hip=hip), knobs.amd.scope():
+                knobs.amd.use_buffer_ops = buffer_ops
+                for args in itertools.product(tensors, tensors, ints, ints):
+                    _bound, specialization, _options = binder(*args)
+                    self.assertTrue(
+                        triton_launcher._specialized_as_keyed(
+                            fn, args, specialization, buffer_ops
+                        ),
+                        (args, specialization),
+                    )
+                    arg_key = triton_launcher._arg_key_function(fn, args, hip)
+                    assert arg_key is not None
+                    key = (tuple(type(arg) for arg in args), arg_key(args))
+                    self.assertEqual(
+                        by_key.setdefault(key, specialization), specialization, args
+                    )
+                specializations = {repr(spec) for spec in by_key.values()}
+                self.assertEqual(len(by_key), len(specializations))
+                # x: dtype and 2 GB (on ROCm) apart, y: dtype apart, n: width
+                # apart, m: 1 and width apart.
+                self.assertEqual(len(by_key), (3 if hip else 2) * 2 * 3 * 4)
+
+    def test_direct_launch_only_of_a_kernel_without_scratch(self) -> None:
+        """A cached launch calls past ROCm's launcher only for a kernel that
+        takes no global or profile scratch, which the launcher would
+        allocate; another launcher class is always called."""
+
+        class Launcher:
+            def __init__(self, global_scratch: int, profile_scratch: int) -> None:
+                self.global_scratch_size = global_scratch
+                self.profile_scratch_size = profile_scratch
+                self.launch = object()
+                self.launch_cooperative_grid = False
+                self.warp_size = 64
+                self.arg_annotations = ()
+                self.kernel_signature = b""
+
+        runtime = cast(
+            "triton_launcher._LaunchRuntime", SimpleNamespace(hip_launcher=Launcher)
+        )
+        plain = Launcher(0, 0)
+        self.assertEqual(
+            triton_launcher._direct_launch(runtime, SimpleNamespace(run=plain)),
+            (plain.launch, False, 64, (), b""),
+        )
+        for launcher in (Launcher(256, 0), Launcher(0, 128)):
+            self.assertIsNone(
+                triton_launcher._direct_launch(runtime, SimpleNamespace(run=launcher))
+            )
+        other = cast(
+            "triton_launcher._LaunchRuntime", SimpleNamespace(hip_launcher=None)
+        )
+        self.assertIsNone(
+            triton_launcher._direct_launch(other, SimpleNamespace(run=plain))
+        )
+
+    def test_unkeyed_arguments_and_mismatches(self) -> None:
+        """A constexpr that is not a scalar, an argument of a kind no key
+        reads or a count other than the parameters' leaves the function to
+        run, as does a specialization that the key does not give; the key of
+        an argument of another type than the first launch's is None."""
+        fn = _specialized
+        x = torch.randn(4)
+        args = (x, 3, 1.0, True, None, 2)
+        arg_key = triton_launcher._arg_key_function(fn, args, True)
+        assert arg_key is not None
+        self.assertIsNone(arg_key((x, 3.0, 1.0, True, None, 2)))
+        self.assertIsNone(arg_key((x, 3, 1.0, True, None, 2.0)))
+        self.assertIsNotNone(arg_key((x[1:], 4, 2.0, False, None, 3)))
+        for unkeyed in (
+            (x, 3, 1.0, True, None, (1, 2)),
+            (x, 3, 1.0, True, object(), 2),
+            (x, 3, 1.0, True, None),
+        ):
+            self.assertIsNone(triton_launcher._arg_key_function(fn, unkeyed, True))
+        spec = [("*fp32", "DS"), ("i32", ""), ("fp32", None), ("u1", None)]
+        spec += [("constexpr", None), ("constexpr", 2)]
+        aligned = x.data_ptr() % 16 == 0
+        self.assertEqual(
+            triton_launcher._specialized_as_keyed(fn, args, spec, True), aligned
+        )
+        for index, other in ((0, ("*fp32", "DSX")), (1, ("i64", "")), (5, ("x", 2))):
+            changed = [*spec]
+            changed[index] = other
+            self.assertFalse(
+                triton_launcher._specialized_as_keyed(fn, args, changed, True)
+            )
+
+
+@pytest.mark.cuda
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@onlyBackends(["triton"])
+@skipIfRefEager("ref eager mode launches no Triton kernel")
+class TestCachedLaunches(unittest.TestCase):
+    def setUp(self) -> None:
+        from triton import knobs
+
+        # Another test of the process may leave a launch hook installed (a
+        # profiler's): these launches see Triton's defaults.
+        scope = knobs.runtime.scope()
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+        chain = getattr(knobs, "HookChain", None)
+        knobs.runtime.launch_enter_hook = None if chain is None else chain()
+        knobs.runtime.launch_exit_hook = None if chain is None else chain(True)
+        knobs.runtime.add_stages_inspection_hook = None
+        # A function of the test's own, whose cached launches no other test
+        # of the process made.
+        self.kernel: Any = triton.jit(_add_into.fn)
+
+    def _launch(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        helion.runtime.default_launcher(
+            self.kernel,
+            (triton.cdiv(x.numel(), 64),),
+            x,
+            y,
+            out,
+            x.numel(),
+            64,
+            num_warps=4,
+            num_stages=1,
+        )
+        return out
+
+    def _launches(self, kernel: object = None) -> triton_launcher._CachedLaunches:
+        """The cached launches of ``kernel`` (the test's own by default),
+        which a Triton whose run they reproduce keeps."""
+        if triton_launcher._launch_runtime() is None:
+            self.skipTest("this Triton's launches are not cached")
+        launches = triton_launcher._cached_launches(
+            self.kernel if kernel is None else kernel
+        )
+        assert launches is not None
+        self.assertIsNot(launches._arg_key, False)
+        return launches
+
+    def test_a_seen_key_launches_without_run(self) -> None:
+        """A launch of a key seen before launches its kernel without run; a
+        misaligned tensor and an integer argument of 1 go through run to
+        kernels of their own, and every result is right."""
+        base = torch.randn(4096, device=DEVICE)
+        other = torch.randn(4096, device=DEVICE)
+        cases = ((base, other), (base[1:], other[1:]), (base[:1], other[:1]))
+        for x, y in cases:
+            torch.testing.assert_close(self._launch(x, y), x + y)
+        launches = self._launches()
+        jit_function = type(self.kernel)
+        with patch.object(
+            jit_function, "run", side_effect=AssertionError("a seen key ran")
+        ):
+            for _ in range(2):
+                for x, y in cases:
+                    torch.testing.assert_close(self._launch(x, y), x + y)
+        entries = next(iter(launches._devices.values()))[1].values()
+        # Aligned, misaligned, and n == 1 (a constexpr to Triton).
+        self.assertEqual(len({id(kernel) for kernel, _direct in entries}), 3)
+        # On ROCm a kernel without scratch launches past its launcher, where
+        # this Triton's is one that the launches reproduce.
+        runtime = triton_launcher._launch_runtime()
+        assert runtime is not None
+        direct = [direct is not None for _kernel, direct in entries]
+        self.assertEqual(direct, [runtime.hip_launcher is not None] * len(direct))
+
+    def test_past_the_kept_keys_a_launch_only_runs(self) -> None:
+        """Once a function keeps its most keys on a device, a launch of
+        another key goes through run without the work of keeping it (Triton's
+        binder called again and its specialization checked), and is right."""
+        base = torch.randn(4096, device=DEVICE)
+        other = torch.randn(4096, device=DEVICE)
+        with patch.object(triton_launcher, "_CACHED_LAUNCH_KEYS", 1):
+            torch.testing.assert_close(self._launch(base, other), base + other)
+            launches = self._launches()
+            jit_function = type(self.kernel)
+            with (
+                patch.object(
+                    triton_launcher,
+                    "_specialized_as_keyed",
+                    side_effect=AssertionError("checked past the limit"),
+                ),
+                patch.object(jit_function, "run", wraps=self.kernel.run) as run,
+            ):
+                for _ in range(2):
+                    torch.testing.assert_close(
+                        self._launch(base[1:], other[1:]), base[1:] + other[1:]
+                    )
+                    torch.testing.assert_close(self._launch(base, other), base + other)
+            # The misaligned key's launches only.
+            self.assertEqual(run.call_count, 2)
+        self.assertIsNot(launches._arg_key, False)
+        self.assertEqual(len(next(iter(launches._devices.values()))[1]), 1)
+
+    def test_past_the_kept_keys_a_launch_takes_the_globals_run_checked(
+        self,
+    ) -> None:
+        """Triton replaces the globals that run checks (``used_global_vals``)
+        when it hashes the function again: a launch through run past the
+        kept keys takes them, so that a launch of a kept key whose global has
+        changed since goes through run, which refuses it."""
+        base = torch.randn(4096, device=DEVICE)
+        other = torch.randn(4096, device=DEVICE)
+        namespace: dict[str, object] = {"G": tl.constexpr(1)}
+        with patch.object(triton_launcher, "_CACHED_LAUNCH_KEYS", 1):
+            torch.testing.assert_close(self._launch(base, other), base + other)
+            self._launches()
+            with patch.object(
+                self.kernel,
+                "used_global_vals",
+                {("G", id(namespace)): (tl.constexpr(1), namespace)},
+            ):
+                torch.testing.assert_close(
+                    self._launch(base[1:], other[1:]), base[1:] + other[1:]
+                )
+                namespace["G"] = tl.constexpr(2)
+                with self.assertRaisesRegex(RuntimeError, "has changed"):
+                    self._launch(base, other)
+
+    def test_hooks_and_cleared_caches_launch_through_run(self) -> None:
+        """Launch hooks (as hooks or added to Triton's chains), pre-run hooks
+        and Triton's device caches cleared (the autotuner's ephemeral cache)
+        send launches through run."""
+        from triton import knobs
+
+        x = torch.randn(256, device=DEVICE)
+        y = torch.randn(256, device=DEVICE)
+        torch.testing.assert_close(self._launch(x, y), x + y)
+        self._launches()
+        jit_function = type(self.kernel)
+        entered: list[object] = []
+        with knobs.runtime.scope():
+            knobs.runtime.launch_exit_hook = entered.append
+            with patch.object(jit_function, "run", wraps=self.kernel.run) as run:
+                torch.testing.assert_close(self._launch(x, y), x + y)
+            run.assert_called_once()
+        self.assertEqual(len(entered), 1)
+        # Triton's default hooks are chains; one with a hook added (a
+        # profiler's) sees every launch.
+        chain = knobs.runtime.launch_enter_hook
+        if hasattr(chain, "add"):
+            chain.add(entered.append)
+            try:
+                with patch.object(jit_function, "run", wraps=self.kernel.run) as run:
+                    torch.testing.assert_close(self._launch(x, y), x + y)
+                run.assert_called_once()
+            finally:
+                chain.remove(entered.append)
+            self.assertEqual(len(entered), 2)
+        self.kernel.add_pre_run_hook(lambda *args, **kwargs: entered.append(args))
+        try:
+            with patch.object(jit_function, "run", wraps=self.kernel.run) as run:
+                torch.testing.assert_close(self._launch(x, y), x + y)
+            run.assert_called_once()
+        finally:
+            self.kernel.pre_run_hooks.clear()
+        self.kernel.device_caches.clear()
+        with patch.object(jit_function, "run", wraps=self.kernel.run) as run:
+            torch.testing.assert_close(self._launch(x, y), x + y)
+            torch.testing.assert_close(self._launch(x, y), x + y)
+        # Recompiled into the new caches, then launched without run.
+        run.assert_called_once()
+        self.assertTrue(any(caches[0] for caches in self.kernel.device_caches.values()))
+
+    def test_a_stages_hook_keys_the_launch_by_its_pipeline(self) -> None:
+        """Run keys a launch by a stages-inspection hook's pipeline hash (one
+        that ``hl.prefetch_code`` installs): a hash seen before launches
+        without run, another goes through run to a kernel of its own."""
+        from triton import knobs
+
+        x = torch.randn(512, device=DEVICE)
+        y = torch.randn(512, device=DEVICE)
+        torch.testing.assert_close(self._launch(x, y), x + y)
+        self._launches()
+        pipeline = ["first"]
+
+        def hook(*args: object) -> tuple[str, str] | None:
+            # No arguments: run asks for the pipeline's key and hash.
+            return None if args else ("stages", pipeline[0])
+
+        jit_function = type(self.kernel)
+        knobs.runtime.add_stages_inspection_hook = hook
+        for name, runs in (("first", 1), ("first", 0), ("second", 1), ("second", 0)):
+            pipeline[0] = name
+            with patch.object(jit_function, "run", wraps=self.kernel.run) as run:
+                torch.testing.assert_close(self._launch(x, y), x + y)
+            self.assertEqual(run.call_count, runs, name)
+
+    def test_capture_replays_a_cached_launch(self) -> None:
+        """A cached launch under graph capture launches on the capture stream:
+        the replay computes the inputs' sum again."""
+        x = torch.randn(1024, device=DEVICE)
+        y = torch.randn(1024, device=DEVICE)
+        for _ in range(2):
+            torch.testing.assert_close(self._launch(x, y), x + y)
+        self._launches()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = self._launch(x, y)
+        x.add_(1)
+        graph.replay()
+        torch.testing.assert_close(out, x + y)
+
+    def test_a_warmup_launches_nothing(self) -> None:
+        """A warmup compiles and launches nothing, the second time as well,
+        and keeps no kernel for the launches after it."""
+        x = torch.ones(256, device=DEVICE)
+        out = torch.zeros_like(x)
+        for _ in range(2):
+            helion.runtime.default_launcher(
+                self.kernel,
+                (4,),
+                x,
+                x,
+                out,
+                256,
+                64,
+                num_warps=4,
+                num_stages=1,
+                warmup=True,
+            )
+            torch.testing.assert_close(out, torch.zeros_like(x))
+        launches = triton_launcher._cached_launches(self.kernel)
+        self.assertFalse(launches is not None and launches._devices)
+        torch.testing.assert_close(self._launch(x, x), x + x)
+
+    def test_a_changed_global_launches_through_run(self) -> None:
+        """A global that the kernel read, changed in place or rebound since
+        its compile, sends the launch through run, which refuses it as it
+        does without a cached kernel; put back, the cached kernel launches."""
+        global _SCALE
+        kernel = triton.jit(_scale_into.fn)
+        x = torch.randn(256, device=DEVICE)
+
+        def launch() -> torch.Tensor:
+            out = torch.empty_like(x)
+            helion.runtime.default_launcher(
+                kernel, (4,), x, out, 256, 64, num_warps=4, num_stages=1
+            )
+            return out
+
+        for _ in range(2):
+            torch.testing.assert_close(launch(), x * 2)
+        self._launches(kernel)
+        scale = _SCALE
+        try:
+            scale.value = 3
+            with self.assertRaisesRegex(RuntimeError, "has changed"):
+                launch()
+        finally:
+            scale.value = 2
+        try:
+            _SCALE = tl.constexpr(2)
+            # Equal to what the kernel was compiled with: no change.
+            torch.testing.assert_close(launch(), x * 2)
+            _SCALE = tl.constexpr(3)
+            with self.assertRaisesRegex(RuntimeError, "has changed"):
+                launch()
+        finally:
+            _SCALE = scale
+        with patch.object(
+            type(kernel), "run", side_effect=AssertionError("a seen key ran")
+        ):
+            torch.testing.assert_close(launch(), x * 2)
 
 
 @pytest.mark.cuda

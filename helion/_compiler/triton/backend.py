@@ -632,10 +632,13 @@ class TritonBackend(Backend):
         if "helion_tensor_maps." in body:
             from ...runtime.triton import tensor_maps
 
+            # Host code, which the kernel defined after it may hide a builtin
+            # from (a kernel named ``tuple``).
             statements += private_module_statements(
                 inspect.getsource(tensor_maps),
                 "_make_helion_tensor_maps",
                 ["prefetch_map"],
+                bind_builtins=True,
             )
             statements += ast.parse(
                 "helion_tensor_maps = _make_helion_tensor_maps()"

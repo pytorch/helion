@@ -3189,10 +3189,15 @@ these labelled lines.
   or a library that compiles a function of the module, looks up in the
   module gets the kernel in place of the builtin: in the host code and the
   device code that the compiler writes, in text that the user gives
-  `hl.inline_triton`, and in the launcher and the helpers that an export
-  carries ahead of the kernel. A parameter of that name does the same to
-  the loads inside the host function. Each kernel below runs under names
-  that are no builtin's. Measured on a B200, on main at `20a27a1f3`:
+  `hl.inline_triton`, in the helpers that the standalone CuTe export
+  carries ahead of the kernel and in the dispatchers of the AOT standalone
+  files, and in the functions of the Pallas launcher that the pure-JAX
+  module carries at module level. (The launcher and the tensor-map helpers
+  that a dependency-free Triton export inlines, and the launcher of the
+  Pallas torch standalone, bind the builtins they read in their own
+  scope.) A parameter of that name does the same to the loads inside the
+  host function. Each kernel below runs under names that are no builtin's.
+  Measured on a B200, on main at `20a27a1f3`:
   - In the process, CuTe. `@helion.kernel(autotune_effort="none",
     static_shapes=True) def max(x, y)` with `m, k = x.size()`,
     `k2, n = y.size()`,
@@ -3233,23 +3238,20 @@ these labelled lines.
     program id with `min`), and one named `len` that returns two values
     from `hl.inline_triton` (the device code checks their count with
     `len`), raise `CompilationError` as well.
-  - Exported. The dependency-free Triton export of
-    `def enumerate(x, y)` that stores `x[tile] + y[tile]`, run in an
-    interpreter without helion, fails in its first launch with
-    `TypeError: enumerate() missing 1 required positional argument: 'y'`
-    (the inlined launcher calls `enumerate` in every launch). The
-    standalone CuTe export of the same kernel named `zip` fails with
+  - Exported. The standalone CuTe export of `def zip(x, y)` that stores
+    `x[tile] + y[tile]`, run in an interpreter without helion, fails with
     `TypeError: zip() got an unexpected keyword argument 'strict'` in
     `_standalone_validate_args`. The AOT standalone file of the kernel
     named `tuple` with a static dispatch key fails in its dispatcher
     (`TypeError: missing a required argument: 'y'`), and the structural
     writer's file of the kernel named `int` raises
     `ValueError: AOT key returned an invalid config index`.
-  - Under the Pallas interpreter. The torch standalone of the add kernel
-    named `len` fails in `_pallas_prepare_args`
-    (`TypeError: len() missing 1 required positional argument: 'y'`) and its
-    pure-JAX module in the kernel's own entry
-    (`ValueError: zip() argument 2 is shorter than argument 1`).
+  - Under the Pallas interpreter (on the CPU of an MI350 host). The
+    pure-JAX module of the add kernel named `len`, `set`, `enumerate` or
+    `sorted` fails with `ValueError: zip() argument 2 is shorter than
+    argument 1`: the launcher functions it carries at module level
+    (`_pallas_prepare_args`, `_pallas_tensor_pos_map`) call the kernel's
+    own entry in place of the builtin.
 - Since: on `main` when the entry was added.
 - Why deferred: the fix gives each such load the builtin again, which takes
   a pass over every generated module that follows Python's scoping, the
