@@ -341,9 +341,9 @@ def _stage(
         if analyzed is None or analyzed[1] is not mma:
             return None
         chain = analyzed[0]
-        if chain.runtime_scalars:
-            # The row-resident helper module sees only its own arguments, so
-            # it cannot render lifted scalar args or rank-0 loads inline.
+        if chain.runtime_scalars or chain.uses_tensor_only_ops:
+            # The row-resident helper module sees only its own arguments, and
+            # renders per-element scalar code via ``_scalar_epilogue``.
             return None
         for aux in chain.auxiliary_tensor_loads:
             if (

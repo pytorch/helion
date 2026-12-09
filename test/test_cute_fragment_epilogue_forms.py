@@ -995,8 +995,9 @@ def test_loop_that_does_not_begin_at_zero_is_declined() -> None:
 def shifted_program(
     a: torch.Tensor, w: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
-    """Two functions of the rounded accumulator, stored at the begin of a
-    batch tile whose loop begins at 1: none of the later forms."""
+    """Two float64 functions of the accumulator (outside the TensorSSA epilogue
+    chain), stored at the begin of a batch tile whose loop begins at 1: none of
+    the later forms."""
     for batch, m, n in hl.tile(
         [1, 0, 0],
         [a.shape[0] + 1, a.shape[1], w.shape[2]],
@@ -1006,8 +1007,8 @@ def shifted_program(
         acc = hl.zeros([m, n], dtype=torch.float32)
         for k in hl.tile(a.shape[2]):
             acc = torch.addmm(acc, a[e, m, k], w[e, k, n])
-        v = acc.to(torch.bfloat16)
-        out[e, m, n] = torch.sin(v) + torch.cos(v)
+        v = acc.to(torch.float64)
+        out[e, m, n] = (torch.sin(v) + torch.cos(v)).to(torch.bfloat16)
     return out
 
 
@@ -1086,9 +1087,10 @@ def _paired_gate(acc: torch.Tensor, m: hl.Tile, n: hl.Tile) -> torch.Tensor:
 
 
 def _two_functions(acc: torch.Tensor) -> torch.Tensor:
-    """Two functions of the rounded accumulator: none of the later forms."""
-    v = acc.to(torch.bfloat16)
-    return torch.sin(v) + torch.cos(v)
+    """Two float64 functions of the accumulator: outside the TensorSSA epilogue
+    chain and none of the later forms."""
+    v = acc.to(torch.float64)
+    return (torch.sin(v) + torch.cos(v)).to(torch.bfloat16)
 
 
 @helion.kernel(backend="cute", static_shapes=True, fast_math=False)
@@ -1754,9 +1756,9 @@ def stored_at_a_scalar(
     out: torch.Tensor,
     where: hl.constexpr,  # type: ignore[valid-type]
 ) -> torch.Tensor:
-    """A program of two functions of the rounded accumulator (no chain of
-    single operations, which is planned apart), stored at a scalar of the
-    unit batch tile: its begin, or its end, id or count, or the tile's
+    """A program of two float64 functions of the accumulator (outside the
+    TensorSSA epilogue chain, which is planned apart), stored at a scalar of
+    the unit batch tile: its begin, or its end, id or count, or the tile's
     block size in three spellings (``mixed`` with an index tensor for the
     columns)."""
     for batch, m, n in hl.tile(
@@ -1766,8 +1768,8 @@ def stored_at_a_scalar(
         acc = hl.zeros([m, n], dtype=torch.float32)
         for k in hl.tile(a.shape[2]):
             acc = torch.addmm(acc, a[e, m, k], w[e, k, n])
-        v = acc.to(torch.bfloat16)
-        result = torch.sin(v) + torch.cos(v)
+        v = acc.to(torch.float64)
+        result = (torch.sin(v) + torch.cos(v)).to(torch.bfloat16)
         if where == "end":
             out[batch.end, m, n] = result
         elif where == "id":

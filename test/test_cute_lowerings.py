@@ -7950,25 +7950,14 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertGreater(first_step, first_load)
         self.assertGreater(first_vec, first_step)
 
-    def test_tcgen05_fused_chain_rejects_alpha_kwarg(self) -> None:
-        """G3.1.1 must reject ``aten.add.Tensor(carrier, scalar, alpha=k)``
-        and similar kwarg-bearing scalar binary ops, falling back to
-        the G3.1.0 ``BackendUnsupported`` raise.
-
-        Silently rendering ``carrier + scalar`` when the FX node is
-        ``add(carrier, scalar, alpha=2.0)`` would emit incorrect
-        arithmetic — ``alpha`` scales the second argument, so the
-        correct rendering is ``carrier + 2.0 * scalar``. The
-        conservative response is to bail; an explicit residual-add
-        with alpha is rare enough that requiring the user to express
-        it as ``carrier + alpha_times_scalar`` (a constant fold the
-        user is expected to do at lambda-build time) is acceptable.
+    def test_tcgen05_fused_chain_fuses_alpha_kwarg(self) -> None:
+        """``aten.add.Tensor(carrier, scalar, alpha=k)`` fuses via Inductor's
+        general :class:`PointwiseLowering` and applies the ``alpha`` scaling.
 
         Also assert the FX node the analyzer actually sees has
-        ``kwargs == {'alpha': 2.0}`` so this test exercises the
-        kwarg-reject branch (and not a constant-folded version
-        upstream decomp might produce, which would silently leave the
-        analyzer believing the test passed for the wrong reason).
+        ``kwargs == {'alpha': 2.0}`` so this test exercises the general
+        kwarg-bearing ``PointwiseLowering`` path rather than an upstream
+        constant-folded form.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8020,27 +8009,26 @@ class TestCuteLowerings(unittest.TestCase):
         x = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         y = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         with (
-            self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
             patch.object(cute_epilogue, "analyze_tcgen05_unary_epilogue_chain", spy),
             patch.object(memory_ops, "analyze_tcgen05_unary_epilogue_chain", spy),
         ):
-            cute_matmul_add_alpha.bind((x, y)).set_config(
+            bound = cute_matmul_add_alpha.bind((x, y))
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
                 )
             )
-            cute_matmul_add_alpha(x, y)
-        self.assertIn("tcgen05 MMA path", str(cm.exception))
-        # The analyzer must have seen at least one `aten.add.Tensor`
-        # node carrying the `alpha` kwarg — otherwise the test is
-        # passing because of some other unrelated rejection (e.g.,
-        # the residual was constant-folded), not because the
-        # kwarg-reject path fired.
+            out = cute_matmul_add_alpha(x, y)
+        # The analyzer must have seen `aten.add.Tensor` carrying `alpha=2.0`,
+        # and general PointwiseLowering fusion must apply the alpha scaling
+        # (`acc + 2.0`, not `acc + 1.0`).
         self.assertTrue(seen_fx_kwargs, "analyzer never saw aten.add.Tensor")
         self.assertIn("alpha", seen_fx_kwargs[0])
         self.assertEqual(seen_fx_kwargs[0]["alpha"], 2.0)
+        expected = torch.add(x.float() @ y.float(), 1.0, alpha=2.0).to(x.dtype)
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=2e-2)
 
     def test_tcgen05_fused_chain_preserves_intermediate_cast_dtype_mismatch(
         self,

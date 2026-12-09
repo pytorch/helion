@@ -1290,7 +1290,9 @@ def cute_batched_dot_unsupported_epilogue_tcgen05(
                 acc=acc,
             )
         out[tile_b, tile_m, tile_n] = (
-            acc + torch.sin(residual[tile_b, tile_m, tile_n])
+            acc
+            + residual[tile_b, tile_m, tile_n]
+            + tile_m.index[None, :, None].to(torch.float32) * 0.01
         ).to(torch.bfloat16)
     return out
 
@@ -1316,7 +1318,9 @@ def cute_batched_dot_fixed_m_fragment_epilogue_tcgen05(
                 acc=acc,
             )
         out[tile_b, tile_m, tile_n] = (
-            acc + torch.sin(residual[tile_b, tile_m, tile_n])
+            acc
+            + residual[tile_b, tile_m, tile_n]
+            + tile_m.index[None, :, None].to(torch.float32) * 0.01
         ).to(torch.bfloat16)
     return out
 
@@ -1339,7 +1343,9 @@ def cute_batched_dot_literal_fragment_epilogue_tcgen05(
                 acc=acc,
             )
         out[tile_b, tile_m, tile_n] = (
-            acc + torch.sin(residual[tile_b, tile_m, tile_n])
+            acc
+            + residual[tile_b, tile_m, tile_n]
+            + tile_m.index[None, :, None].to(torch.float32) * 0.01
         ).to(torch.bfloat16)
     return out
 
@@ -13782,7 +13788,10 @@ class TestCuteBackend(TestCase):
             self.assertFalse(bound.config_spec.tcgen05.search_enabled)
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertNotIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -13800,7 +13809,10 @@ class TestCuteBackend(TestCase):
             self.assertTrue(bound.config_spec.tcgen05.search_enabled)
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -13816,7 +13828,10 @@ class TestCuteBackend(TestCase):
             config = bound.config_spec.default_config()
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertNotIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -13834,7 +13849,10 @@ class TestCuteBackend(TestCase):
             config = bound.config_spec.default_config()
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 

@@ -3843,10 +3843,10 @@ def _try_splice_tcgen05_unary_epilogue(
     store value has a backing FX node, the store target is a 2-D
     ``torch.Tensor``, and the chain analyzer accepts the value chain
     (returning ``(chain, anchor)`` for a non-empty chain rooted at
-    a tcgen05 matmul). Chains the whitelist rejects (broadcast aux
-    loads, reductions, kwarg-bearing binaries, etc.) leave the
-    analyzer returning ``None`` and the splice does not fire — the
-    loud-failure backstop then catches them.
+    a tcgen05 matmul). Chains the analyzer declines (unsupported aux
+    load shapes, reductions, index remapping, non-floating store
+    destinations, etc.) leave the analyzer returning ``None`` and the
+    splice does not fire — the loud-failure backstop then catches them.
     """
     cute_state = state.device_function.cute_state
     if not cute_state.tcgen05.matmul_fx_nodes:

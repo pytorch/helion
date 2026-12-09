@@ -855,6 +855,8 @@ def warp_mma_store_matches(
         raise _decline("every store of the accumulator must be a supported epilogue")
     stores: list[WarpMmaStoreMatch] = []
     for store_node, chain in analyzed:
+        if chain.uses_tensor_only_ops:
+            raise _decline("epilogue uses TensorSSA-only operations")
         out_node = store_node.args[0]
         out_fake = (
             out_node.meta.get("val") if isinstance(out_node, torch.fx.Node) else None
