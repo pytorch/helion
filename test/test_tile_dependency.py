@@ -545,6 +545,12 @@ class TestTileDependency(TestCase):
             relation(sympy.Mod(tile, 3), sympy.Mod(tile, 3) + 1, 1),
             relation(tile, tile + 1, 1),
         )
+        # A quotient and a remainder by one divisor recombine into their
+        # dividend (d * (x // d) + x % d = x); by different divisors they do not.
+        euclid = 2 * FloorDiv(tile, 2) + sympy.Mod(tile, 2)
+        self.assertEqual(relation(euclid, euclid + 1, 1), relation(tile, tile + 1, 1))
+        mixed = 2 * FloorDiv(tile, 2) + sympy.Mod(tile, 3)
+        self.assertNotEqual(relation(mixed, mixed + 1, 1), relation(tile, tile + 1, 1))
 
     def test_relation_axis_renaming_preserves_positional_coordinates(self) -> None:
         source = CoordinateDomain((10, 20), ((10, 2), (20, 3)))

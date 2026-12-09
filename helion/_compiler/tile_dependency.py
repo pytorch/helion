@@ -821,6 +821,13 @@ class _CoordinateRelationPiece:
         )
 
 
+def _recombined(expression: sympy.Expr) -> sympy.Expr:
+    """Euclid at one sum: d * (x // d) + x % d is x."""
+    while (collapsed := _exact_quotient_remainder_replacement(expression)) is not None:
+        expression = collapsed
+    return expression
+
+
 @_memoized
 def _canonical_piece(
     piece: _CoordinateRelationPiece, source_domain: CoordinateDomain
@@ -896,7 +903,11 @@ def _canonical_piece(
             bound = _simplify_logical_expression(
                 bound, source_domain, cast("ConcreteRelationBounds", source_bounds)
             )
-        return cast("sympy.Expr", bound.replace(lambda e: e.func in clips, unclipped))
+        bound = cast("sympy.Expr", bound.replace(lambda e: e.func in clips, unclipped))
+        # One spelling for one bound, at every sum in it.
+        return cast(
+            "sympy.Expr", bound.replace(lambda e: e.func is sympy.Add, _recombined)
+        )
 
     folded = _CoordinateRelationPiece(
         source_bounds,
