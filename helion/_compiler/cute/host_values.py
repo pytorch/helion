@@ -412,8 +412,8 @@ def refuse_unheld_launches(
     the torch modes of a call, so a later call with an instance of a tensor
     subclass, or under a torch mode, reaches the bind that was made for a
     plain call; and the kernel keeps a bind under more keys than its own (a
-    call that leaves a default out is looked up by a shorter key, read
-    before the bind's own: KNOWN_GAPS.md,
+    call that leaves out a default that keys the same in every call is
+    looked up by a shorter key, read before the bind's own: KNOWN_GAPS.md,
     bind-kept-under-a-shorter-key-that-disagrees-with-its-own). Such a call
     of a held bind is refused here (``exc.BackendUnsupported``) before
     anything of it runs. Every call is asked
@@ -770,14 +770,18 @@ def _key_not_held() -> str | None:
     key of a call is taken, before the bind is made, with the arguments in
     its hands. No bind of such a kernel is held.
 
-    A call that leaves an argument out is keyed by the arguments that it
+    A call that leaves out a default that keys the same in every call
+    (``kernel._default_key_is_fixed``) is keyed by the arguments that it
     passes: ``Kernel._bind`` makes the bind of the call with the defaults
-    applied and stores it under the shorter key as well. So no key holds a
-    default, and every call that leaves it out gets that bind, whatever
-    the default has become since (a list that grew in place), whichever
-    call made the bind. A default is held where it can become nothing
-    else: a value of the kinds that the trace takes as they are
-    (``_constant``); a kernel with any other default has no held bind. The
+    applied and stores it under the shorter key as well. So the shorter
+    key holds nothing of such a default, and every call that leaves it out
+    gets that bind, whichever call made the bind (a function among them,
+    while it has the code object that the bind was traced over:
+    ``Kernel._default_codes``). (A call that leaves another default out,
+    as a list that grows in place, is keyed as the call that passes it.)
+    A default is held where it can become nothing else: a value of the
+    kinds that the trace takes as they are (``_constant``); a kernel with
+    any other default has no held bind. The
     shorter key is read before the arguments are completed and the bind's
     own key after, and only the bind's own key is compared with the trace
     (``_keyed_as_traced``): where code of the caller's changes an argument

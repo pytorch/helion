@@ -474,6 +474,7 @@ class LocalAutotuneCache(AutotuneCacheBase):
                 self.kernel,
                 tuple(self.args),
                 self.kernel.kernel._base_specialization_key(self.args),
+                persistent=True,
             )
             specialization_key = in_memory_cache_key.specialization_key
             extra_results = in_memory_cache_key.extra_results

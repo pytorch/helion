@@ -21,6 +21,9 @@ These tests pin down:
    extractor exact metadata implies.
 7. A prepared call's extra guards (``_partition_prepared_extra_guards``) drop
    the same extractors, looking through omitted-default aliases.
+8. The device of the call is in the key and in the prepared argument guard
+   where the arguments leave it open: an index-less accelerator device, or a
+   dict whose insertion order decides among several devices.
 
 The key checks run on CPU. Fragment integration tests also bind kernels and
 render generated source under a CPU target; callable-default checks inspect
@@ -63,6 +66,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import helion
 from helion._argument_device import _ArgumentDeviceResolver
 from helion._argument_device import _find_argument_device
+from helion._compat import _CudaUnavailable
 from helion._compiler.compile_environment import (
     _concrete_tensor_satisfies_alignment_guard,
 )
@@ -3574,8 +3578,10 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
         fill = self._indexless_device_kernel()
         x = torch.empty(64)
         indexless = (torch.device("cuda"), x)
-        # The argument loop decides: such a call costs no memo lookup, schema
-        # build or device walk on every launch.
+        # The argument loop decides: such a call costs no memo lookup or
+        # schema build on every launch.  (It resolves its device, which the
+        # key holds:
+        # ``test_device_of_the_call_is_keyed_where_the_arguments_leave_it_open``.)
         with patch.object(
             fill,
             "_memoized_fast_dispatch_key",
@@ -3642,6 +3648,176 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
         self.assertEqual(fill._fast_dispatch_key(cpu), _unmemoized_key(fill, cpu))
         self.assertEqual(len(fill._fast_dispatch_schemas), 1)  # type: ignore[attr-defined]
 
+    def test_device_of_the_call_is_keyed_where_the_arguments_leave_it_open(
+        self,
+    ) -> None:
+        """The device of a call is the first that the lookup finds, and the
+        full key reads its capability and its SM count.  The values of the
+        arguments leave it open in two cases: an accelerator device without
+        an index ahead of every tensor is resolved against the current
+        device, and the insertion order of a dict decides which of several
+        devices the lookup finds.  The fast key and the prepared guard hold
+        the device then, and ask nothing of a call whose arguments fix it."""
+
+        @helion.kernel(static_shapes=False)
+        def fill(device: object, x: object) -> torch.Tensor:
+            out = torch.empty(64)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = 1.0
+            return out
+
+        x = torch.empty(64)
+        meta = torch.empty(64, device=torch.device("meta"))
+        cuda = torch.device("cuda")
+        cuda0, cuda1 = torch.device("cuda", 0), torch.device("cuda", 1)
+        current = [0]
+
+        def keys_and_guards(
+            args: tuple[object, ...],
+        ) -> tuple[list[tuple[Hashable, ...] | None], list[bool]]:
+            current[0] = 0
+            guard = _make_prepared_arg_guard(fill, args)
+            keys, guards = [], []
+            for index in (0, 1, 0):
+                current[0] = index
+                keys.append(fill._fast_dispatch_key(args))
+                self.assertEqual(keys[-1], _unmemoized_key(fill, args))
+                guards.append(guard(args))
+            return keys, guards
+
+        with (
+            patch(
+                "helion._argument_device._current_device_index",
+                lambda device_type: current[0],
+            ),
+            # The devices are names here, on a machine with one GPU or none:
+            # the key reads no capability and no hardware record of an index
+            # the machine may lack (the second for a backend whose heuristics
+            # name their targets).
+            patch(
+                "helion._compat._target_device_capability",
+                side_effect=_CudaUnavailable,
+            ),
+            patch("helion._hardware.get_hardware_info", side_effect=RuntimeError),
+        ):
+            # The device follows the current one.
+            for args in ((cuda, x), ([cuda, 3], x), ({"on": cuda}, x)):
+                with self.subTest(args=args):
+                    keys, guards = keys_and_guards(args)
+                    self.assertEqual(keys[0], keys[2])
+                    self.assertNotEqual(keys[0], keys[1])
+                    for key, index in zip(keys, (0, 1, 0), strict=True):
+                        assert key is not None
+                        self.assertIn(
+                            ("argument_device", torch.device("cuda", index)), key
+                        )
+                    self.assertEqual(guards, [True, False, True])
+            # It does not: a tensor or a device with an index comes first.
+            for args in (
+                (x, cuda),
+                (cuda1, x),
+                ([x, cuda], x),
+                (torch.device("cpu"), x),
+            ):
+                with self.subTest(args=args):
+                    keys, guards = keys_and_guards(args)
+                    self.assertEqual(len(set(keys)), 1)
+                    self.assertEqual(guards, [True, True, True])
+            # A dict's insertion order decides which of its devices the
+            # lookup finds, and no other check of the guard pins it: the
+            # guard and the key of one order are not those of the other,
+            # unless both orders come to one device (the second device of
+            # the first pair is the one that is current then).
+            for first, second, same_device in (
+                (
+                    {"fixed": cuda1, "current": cuda},
+                    {"current": cuda, "fixed": cuda1},
+                    (False, True),
+                ),
+                (
+                    {"a": cuda0, "b": cuda1, "c": cuda},
+                    {"b": cuda1, "a": cuda0, "c": cuda},
+                    (False, False),
+                ),
+                ({"a": x, "b": meta}, {"b": meta, "a": x}, (False, False)),
+                (
+                    {"a": [x], "b": {"c": meta}},
+                    {"b": {"c": meta}, "a": [x]},
+                    (False, False),
+                ),
+            ):
+                with self.subTest(first=first):
+                    for index in (0, 1):
+                        current[0] = index
+                        guards = [
+                            _make_prepared_arg_guard(fill, (order, x))
+                            for order in (first, second)
+                        ]
+                        keys = [
+                            fill._fast_dispatch_key((order, x))
+                            for order in (first, second)
+                        ]
+                        self.assertTrue(guards[0]((first, x)))
+                        self.assertTrue(guards[1]((second, x)))
+                        self.assertIs(guards[0]((second, x)), same_device[index])
+                        self.assertIs(guards[1]((first, x)), same_device[index])
+                        self.assertIs(keys[0] == keys[1], same_device[index])
+            # Only a call whose arguments leave its device open pays for the
+            # lookup: not one with a leading tensor, a list, or a dict
+            # whose values are on one device, whatever comes behind it.
+            with (
+                patch.object(
+                    kernel_module,
+                    "_resolved_argument_device",
+                    side_effect=AssertionError("looked up a device that is fixed"),
+                ),
+                patch.object(
+                    kernel_module,
+                    "_argument_device",
+                    side_effect=AssertionError("looked up a device that is fixed"),
+                ),
+            ):
+                for args in (
+                    ([x, x], x),
+                    ({"a": [x], "b": torch.device("cpu")}, x),
+                    ({"a": x, "b": x}, x),
+                    ({"a": x, "b": x}, meta),
+                    (x, cuda),
+                    (x, [cuda]),
+                    (x, {"a": x, "b": meta}),
+                    (torch.device("cpu"), [x]),
+                ):
+                    with self.subTest(args=args):
+                        self.assertIsNotNone(fill._fast_dispatch_key(args))
+                for args in (
+                    ([x, x], x),
+                    ({"a": x, "b": x}, x),
+                    ({"a": x, "b": x}, meta),
+                    (x, x),
+                ):
+                    with self.subTest(args=args):
+                        self.assertTrue(_make_prepared_arg_guard(fill, args)(args))
+
+    def test_dict_devices_differ(self) -> None:
+        differ = kernel_module._dict_devices_differ
+        x = torch.empty(64)
+        meta = torch.empty(64, device=torch.device("meta"))
+        cuda, cuda0 = torch.device("cuda"), torch.device("cuda", 0)
+        for mapping, expected in (
+            ({"a": x, "b": x, "n": 3}, False),
+            ({"a": x, "b": torch.device("cpu")}, False),
+            ({"a": 1, "b": "s"}, False),
+            ({"a": x, "b": meta}, True),
+            ({"a": cuda0, "n": 3, "b": cuda}, True),
+            # Through the containers that the lookup walks.
+            ({"a": [x], "b": {"c": (x,)}}, False),
+            ({"a": [x], "b": {"c": (meta,)}}, True),
+            # ``_find_device`` skips what a ConstExpr wraps.
+            ({"a": x, "b": ConstExpr(meta)}, False),
+        ):
+            with self.subTest(mapping=mapping):
+                self.assertIs(differ(mapping), expected)
+
     def test_argument_device_is_fixed(self) -> None:
         is_fixed = kernel_module._argument_device_is_fixed
         x = torch.empty(64)
@@ -3662,8 +3838,9 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
 
     def test_dict_device_insertion_order_is_not_memoized(self) -> None:
         """The prefix sorts dict entries while ``_find_device`` follows their
-        insertion order, so with tensors on two devices two dicts share a
-        prefix but not a base signature; neither may be memoized."""
+        insertion order, so with tensors on two devices two dicts differ in
+        their base signature, and in the prefix by the device of the call
+        alone; neither may be memoized."""
 
         @helion.kernel(static_shapes=False)
         def first(d: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -3686,7 +3863,12 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             for args in (cpu_first, meta_first):
                 keys.append(first._fast_dispatch_key(args))
                 self.assertEqual(keys[-1], _unmemoized_key(first, args))
-            self.assertEqual(keys[0][:-1], keys[1][:-1])  # type: ignore[index]
+            devices = [key[-2] for key in keys]  # type: ignore[index]
+            self.assertEqual(
+                devices,
+                [("argument_device", cpu.device), ("argument_device", meta.device)],
+            )
+            self.assertEqual(keys[0][:-2], keys[1][:-2])  # type: ignore[index]
             self.assertNotEqual(keys[0][-1], keys[1][-1])  # type: ignore[index]
         self.assertFalse(first._fast_dispatch_schemas)  # type: ignore[attr-defined]
         # On one device, insertion order cannot change the signature.

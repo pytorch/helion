@@ -55,6 +55,7 @@ from .._argument_device import _ArgumentDeviceResolver
 from .._argument_device import _canonicalize_argument_device
 from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
+from .._argument_device import _follows_current_device
 from .._compat import shape_env_size_hint
 from .._compat import target_device_capability
 from .._compile_time import measure
@@ -85,6 +86,8 @@ from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
 from .._compiler.output_header import assert_no_conflicts
 from .._compiler.runtime_tensor_guards import _CanonicalLayoutClassifier
+from .._compiler.tensor_utils import _holds_none_of_its_own
+from .._compiler.tensor_utils import exact_tensor
 from .._compiler.tensor_utils import function_modes_trusted
 from .._compiler.tensor_utils import host_modes_trusted
 from .._compiler.variable_origin import ArgumentOrigin
@@ -325,9 +328,20 @@ _function_walk = _FunctionWalk()
 
 
 def _nested_fast_dispatch_key(
-    value: object, *, specialize_numeric: bool = False
+    value: object,
+    *,
+    specialize_numeric: bool = False,
+    device_lookups: list[object] | None = None,
 ) -> tuple[Hashable, bool, bool] | None:
-    """Return a safe key, tensor presence, and canonicalized fragment presence."""
+    """Return a safe key, tensor presence, and canonicalized fragment presence.
+
+    ``device_lookups`` collects what the device of a call can depend on
+    beyond this key, among the lists, tuples and dicts of ``value`` that
+    the device lookup walks: the accelerator devices without an index,
+    which follow the current device, and the dicts of more than one entry,
+    whose insertion order the key does not hold
+    (``Kernel._fast_dispatch_key``).
+    """
     value_type = type(value)
     if value_type is torch.Tensor or value_type is torch.nn.Parameter:
         if specialize_numeric:
@@ -375,15 +389,22 @@ def _nested_fast_dispatch_key(
         return (value_type, constexpr_key), False, constexpr_key is not value
     if value is None:
         return None, False, False
-    if value_type is torch.dtype or value_type is torch.device:
+    if value_type is torch.dtype:
         return cast("Hashable", value), False, False
+    if value_type is torch.device:
+        device = cast("torch.device", value)
+        if device_lookups is not None and _follows_current_device(device):
+            device_lookups.append(device)
+        return device, False, False
     if value_type is tuple or value_type is list:
         items: list[Hashable] = []
         has_tensor = False
         has_fragment = False
         for item in cast("Sequence[object]", value):
             nested = _nested_fast_dispatch_key(
-                item, specialize_numeric=specialize_numeric
+                item,
+                specialize_numeric=specialize_numeric,
+                device_lookups=device_lookups,
             )
             if nested is None:
                 return None
@@ -396,11 +417,16 @@ def _nested_fast_dispatch_key(
         entries: list[tuple[str | int, Hashable]] = []
         has_tensor = False
         has_fragment = False
-        for item_key, item_value in cast("dict[object, object]", value).items():
+        mapping = cast("dict[object, object]", value)
+        if device_lookups is not None and len(mapping) > 1:
+            device_lookups.append(mapping)
+        for item_key, item_value in mapping.items():
             if type(item_key) not in (str, int):
                 return None
             nested = _nested_fast_dispatch_key(
-                item_value, specialize_numeric=specialize_numeric
+                item_value,
+                specialize_numeric=specialize_numeric,
+                device_lookups=device_lookups,
             )
             if nested is None:
                 return None
@@ -515,6 +541,7 @@ _TensorMetadataPathStep = (
     tuple[Literal["sequence"], type[object], int]
     | tuple[Literal["mapping"], type[object], type[object], Hashable]
     | tuple[Literal["dataclass"], type[object], str]
+    | tuple[Literal["closure"], int]
 )
 
 
@@ -563,12 +590,238 @@ def _walk_input_tensors(
             )
 
 
-def _input_tensor_metadata(values: Sequence[object]) -> tuple[Hashable, ...]:
-    """Return exact tensor metadata keyed by deterministic structural roles."""
+def _exact_tensor_metadata(
+    path: tuple[_TensorMetadataPathStep, ...], tensor: torch.Tensor
+) -> Hashable:
+    """The exact sizes and strides of ``tensor`` under its role ``path``,
+    with None for the one that the tensor does not answer for.
+
+    The walk of a call's arguments reaches tensors that nothing else in a
+    bind reads.  No trace converts or types a field beside the ``fn`` of an
+    argument that the trace takes by that function
+    (``CompileEnvironment.to_fake``), or a field of a callable argument of
+    a constexpr parameter (``TypeInfo.from_example``), and the key of a
+    dynamic-shape bind does not ask a tensor for its strides
+    (``_dynamic_tensor_key``).  Such a tensor need not answer: a sparse CSR
+    tensor raises when it is asked for its strides, a nested tensor when it
+    is asked for its sizes, and a tensor of the caller's own class raises
+    what its class raises.  So this read raises nothing, and a bind that
+    reads no fact of such a tensor is not refused for it here.
+
+    A tensor that a trace converts has answered: for its sizes to the key,
+    and for its strides, where its layout has strides, to the conversion
+    (``describe_tensor`` in ``torch._subclasses.meta_utils``).  So a None
+    stands for nothing that code depends on, and it equals the sizes or
+    the strides of no tensor that answers.
+    """
+    try:
+        sizes = _hashable_dims(tensor.size())
+    except Exception:
+        sizes = None
+    try:
+        strides = _hashable_dims(tensor.stride())
+    except Exception:
+        strides = None
+    return path, sizes, strides
+
+
+def _walk_input_and_closure_tensors(
+    value: object,
+    path: tuple[_TensorMetadataPathStep, ...] = (),
+    inside: tuple[object, ...] = (),
+) -> Generator[tuple[tuple[_TensorMetadataPathStep, ...], torch.Tensor], None, None]:
+    """``_walk_input_tensors``, with the same roles, and the tensors that a
+    function argument captures among them, by the index of their cell: the
+    trace lifts the cells of such a function as inputs of the kernel
+    (``lift_closures``), and ``_function_key`` keys them like arguments.
+    (To the alias partition and to the device lookup a function is flat.)
+    A Helion API function is flat here as well (``is_api_func_itself``):
+    the trace takes it as it is and lifts none of its cells
+    (``CompileEnvironment.to_fake``), which are its decorator's and hold
+    the function itself.
+
+    ``inside`` is empty until the walk enters a function, and then holds
+    that function and what the walk is inside in its cells.  None of them
+    is entered again from inside itself: a function that calls itself
+    captures itself, and a cell can hold a list that holds itself.
+    (Outside a function nothing is tracked, as in ``_walk_input_tensors``,
+    which does not return from an argument that holds itself either.)
+
+    In a cell, a tensor is left out where it could answer for its sizes
+    or strides with code of the caller's (``_captured_tensor_is_plain``;
+    KNOWN_GAPS.md,
+    exact-metadata-does-not-ask-a-captured-tensor-through-caller-code).
+    """
+    if isinstance(value, torch.Tensor):
+        if not inside or _captured_tensor_is_plain(value):
+            yield path, value
+        return
+    if isinstance(value, ConstExpr):
+        return
+    if inside:
+        for entered in inside:
+            if entered is value:
+                return
+        inside = (*inside, value)
+    container_type = type(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            yield from _walk_input_and_closure_tensors(
+                getattr(value, field.name),
+                (*path, ("dataclass", container_type, field.name)),
+                inside,
+            )
+    elif isinstance(value, (tuple, list)):
+        for index, item in enumerate(value):
+            yield from _walk_input_and_closure_tensors(
+                item,
+                (*path, ("sequence", container_type, index)),
+                inside,
+            )
+    elif isinstance(value, dict):
+        for key, item in sorted(
+            value.items(),
+            key=lambda entry: _mapping_metadata_sort_key(entry[0]),
+        ):
+            yield from _walk_input_and_closure_tensors(
+                item,
+                (
+                    *path,
+                    ("mapping", container_type, type(key), cast("Hashable", key)),
+                ),
+                inside,
+            )
+    elif container_type is types.FunctionType and not is_api_func_itself(value):
+        inside = inside or (value,)
+        for index, cell in enumerate(
+            cast("types.FunctionType", value).__closure__ or ()
+        ):
+            filled, contents = _read_cell(cell)
+            if filled:
+                yield from _walk_input_and_closure_tensors(
+                    contents, (*path, ("closure", index)), inside
+                )
+
+
+def _input_tensor_metadata(
+    values: Sequence[object], constexpr_params: frozenset[int] = frozenset()
+) -> tuple[Hashable, ...]:
+    """Return exact tensor metadata keyed by deterministic structural roles:
+    of every tensor whose sizes and strides the trace takes from the
+    arguments ``values`` of a call, those in the closure of a function
+    argument included.
+
+    ``constexpr_params`` are the positions of the parameters that are
+    annotated ``hl.constexpr`` (``Kernel._constexpr_params``).  The trace
+    takes the argument of such a parameter as it is and lifts no cell of a
+    function in it (``BoundKernel.__init__``), so those cells hold no
+    input, and its key holds that function by its identity, whatever is
+    in them.  Such an argument is walked as ``_walk_input_tensors`` walks
+    it, to which a function is flat.
+
+    A tensor in a cell of another function argument, which has a closure
+    step in its path, is read by ``_captured_tensor_metadata``, and every
+    other tensor by ``_exact_tensor_metadata``.
+    """
+    sequence_type = type(values)
     return tuple(
-        (path, _hashable_dims(tensor.size()), _hashable_dims(tensor.stride()))
-        for path, tensor in _walk_input_tensors(values)
+        _captured_tensor_metadata(path, tensor)
+        if len(path) > 1 and any(step[0] == "closure" for step in path)
+        else _exact_tensor_metadata(path, tensor)
+        for index, value in enumerate(values)
+        for path, tensor in (
+            _walk_input_tensors
+            if index in constexpr_params
+            else _walk_input_and_closure_tensors
+        )(value, (("sequence", sequence_type, index),))
     )
+
+
+# The readers of a captured tensor (``_captured_tensor_metadata``), from the
+# ``__dict__`` of the C base class of ``torch.Tensor``.  That class cannot be
+# assigned to, where ``torch.Tensor.stride`` is whatever the caller has
+# assigned to ``torch.Tensor``, also before this module was imported.
+_tensor_size = torch._C.TensorBase.__dict__["size"]
+_tensor_stride = torch._C.TensorBase.__dict__["stride"]
+_tensor_layout = torch._C.TensorBase.__dict__["layout"].__get__
+_dispatch_keys = torch._C._dispatch_keys
+_PYTHON_DISPATCH_KEY = torch._C.DispatchKey.Python
+
+
+def _captured_tensor_is_plain(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor``, in a cell of a function argument, answers for
+    its sizes and strides with the code of ``torch.Tensor`` alone: its
+    class is ``torch.Tensor`` or ``nn.Parameter`` itself, by identity
+    (``exact_tensor``), it holds no ``size`` and no ``stride`` of its
+    own, which an assignment to the tensor would put before the method,
+    and it is not marked for Python dispatch.  A tensor of another class
+    can answer through its ``__torch_function__``, its
+    ``__torch_dispatch__`` or a method of its own.  So can one that was
+    made of a class with a ``__torch_dispatch__`` and strides or a layout
+    of its own and then assigned the class ``torch.Tensor``: it keeps the
+    dispatch key, and asked for its strides it calls a torch dispatch mode
+    of the caller's, or raises where there is none.  The trace takes what
+    such code reports, and the exact metadata cannot ask it
+    (``_captured_tensor_metadata``).  (What the caller assigns to the
+    class ``torch.Tensor`` or ``nn.Parameter`` itself is not told apart
+    here.  The reading looks none of it up, and the trace does:
+    KNOWN_GAPS.md,
+    exact-metadata-does-not-ask-a-captured-tensor-through-caller-code.)"""
+    return (
+        exact_tensor(tensor)
+        and _holds_none_of_its_own(tensor, "size")
+        and _holds_none_of_its_own(tensor, "stride")
+        and not _dispatch_keys(tensor).has(_PYTHON_DISPATCH_KEY)
+    )
+
+
+def _captured_tensor_metadata(
+    path: tuple[_TensorMetadataPathStep, ...], tensor: torch.Tensor
+) -> Hashable:
+    """The exact metadata of a tensor in a cell of a function argument,
+    which ``_captured_tensor_is_plain`` holds.
+
+    The key of such an argument takes every tensor that has sizes, and
+    with dynamic shapes it asks a captured tensor for its sizes and never
+    for its strides or its layout (``_dynamic_tensor_key``).  So this
+    reading must run no code of the caller's: such code would run here
+    where no reading of a key ran it (KNOWN_GAPS.md,
+    bind-kept-under-a-shorter-key-that-disagrees-with-its-own).  A torch
+    function mode of the caller's would see what the tensor is asked, so
+    torch functions are disabled while it is, and the sizes, the strides
+    and the layout are asked of the C base class of ``torch.Tensor``, by
+    the methods and the descriptor in its own ``__dict__``
+    (``torch._C.TensorBase``, which cannot be assigned to).  A lookup on
+    the tensor or on ``torch.Tensor`` would find what the caller has
+    assigned to the class ``torch.Tensor`` or ``nn.Parameter``, before
+    this module was imported or since: a ``stride``, a ``layout``
+    property.  (A torch dispatch mode is asked for them by a
+    tensor that is marked for Python dispatch alone, which
+    ``_captured_tensor_is_plain`` leaves out.)  And the strides are None
+    for a layout that has none: a sparse CSR tensor raises when it is
+    asked for them.
+
+    The reading raises nothing, as ``_exact_tensor_metadata`` raises
+    nothing: None stands for the sizes or the strides that the tensor does
+    not give it.  The key took the sizes through the torch function modes
+    of the caller's, which this reading does not ask, so a nested tensor
+    whose sizes such a mode answered has none to give here; and the trace
+    of a function that is never called lifts no cell of it.
+    """
+    with torch._C.DisableTorchFunction():
+        try:
+            sizes = _hashable_dims(_tensor_size(tensor))
+        except Exception:
+            sizes = None
+        try:
+            strides = (
+                _hashable_dims(_tensor_stride(tensor))
+                if _tensor_layout(tensor) is torch.strided
+                else None
+            )
+        except Exception:
+            strides = None
+        return path, sizes, strides
 
 
 def _input_tensor_aliases(
@@ -920,6 +1173,10 @@ def _tensor_aliases(
 class _CompilerSeedSpecializationExtractor:
     fact: CompilerHeuristicSpecializationFact
     reserved_sms: int
+    # The positions of the kernel's ``hl.constexpr`` parameters, whose
+    # arguments the exact metadata reads without their closures
+    # (``_input_tensor_metadata``): the same for every binding of a kernel.
+    constexpr_params: frozenset[int] = frozenset()
 
     def for_device(self, device: torch.device) -> Hashable:
         from . import get_num_sm
@@ -937,7 +1194,7 @@ class _CompilerSeedSpecializationExtractor:
 
     def __call__(self, values: Sequence[object]) -> Hashable:
         if self.fact == "input_tensor_metadata":
-            return self.fact, _input_tensor_metadata(values)
+            return self.fact, _input_tensor_metadata(values, self.constexpr_params)
 
         device = _canonicalize_argument_device(_find_device(tuple(values)))
         return self.for_device(device)
@@ -948,21 +1205,33 @@ def _compiler_seed_specialization_extractors(
     reserved_sms: int,
     *,
     static_shapes: bool,
+    constexpr_params: frozenset[int],
 ) -> tuple[_CompilerSeedSpecializationExtractor, ...]:
     if static_shapes:
         facts = frozenset(fact for fact in facts if fact != "input_tensor_metadata")
     return tuple(
-        _CompilerSeedSpecializationExtractor(fact, reserved_sms)
+        _CompilerSeedSpecializationExtractor(fact, reserved_sms, constexpr_params)
         for fact in sorted(facts)
     )
 
+
+# Marks the extras of a key that names them (``Kernel._extra_result_namer``).
+_NAMED_EXTRAS = "named extras"
 
 # (slot index, extractor) pairs of an extras tuple re-evaluated on every call.
 _PerCallSlots = tuple[tuple[int, Callable[[Sequence[object]], Hashable]], ...]
 
 
 class _SpecializationAlias:
-    """An omitted-default signature backed by a normalized signature."""
+    """An omitted-default signature backed by a normalized signature.
+
+    Only of defaults that give the normalized signature the same part in
+    every call (``_default_key_is_fixed``): a call that leaves another
+    kind out has no signature of its own (``Kernel._keyed_default_args``).
+    Of a function among them, that part is its code object, and the alias
+    is of the code object that the function had when it was made
+    (``Kernel._default_codes``).
+    """
 
     __slots__ = (
         "schemas",
@@ -1087,6 +1356,149 @@ _IMMUTABLE_DEFAULT_TYPES: tuple[type[object], ...] = (
 )
 
 
+def _holds_some(held: object, kind: type[object]) -> bool:
+    """Whether ``held``, the ``__closure__``, the ``__defaults__`` or the
+    ``__kwdefaults__`` of a function, holds something.  None holds nothing,
+    and neither does an empty ``kind`` (a tuple, a dict).  One of a subclass
+    of ``kind`` is taken to hold something: its length and its truth are its
+    class's to answer (``_default_key_is_fixed``)."""
+    return held is not None and (type(held) is not kind or bool(held))
+
+
+def _marked_api_function(function: types.FunctionType) -> bool:
+    """``is_api_func_itself`` of a function among a kernel's defaults, asked
+    without code of the caller's (``_default_key_is_fixed``).  The mark is an
+    entry of the function's ``__dict__``, and a lookup there hashes and
+    compares the keys that the caller has put into it.  So the entries are
+    taken at once, from a ``__dict__`` that is exactly a dict, and the mark
+    is looked for among those whose key is exactly a string: an API
+    function stays one whatever else its ``__dict__`` holds.  A function
+    whose ``__dict__`` is of a subclass is taken for no API function."""
+    attributes = function.__dict__
+    if type(attributes) is not dict:
+        return False
+    for name, value in tuple(attributes.items()):
+        if type(name) is str and name == "_helion_api_function":
+            return value is function
+    return False
+
+
+def _default_key_is_fixed(value: object) -> bool:
+    """Whether ``value``, the default of a parameter, gives the signature of
+    a call the same part in every call that leaves the parameter out.
+
+    It does where nothing changes the value in place: a number, a string,
+    None, a dtype, a builtin, a Helion API function, which keys by itself
+    as a builtin does (``is_api_func_itself``), a device with an index, a
+    tuple of such values, and a function without cells and without
+    defaults of its own, which keys by its code object
+    (``_function_key``).  It does not for a tensor, whose sizes and
+    strides ``resize_`` or ``t_`` change, for a list, a dict or any other
+    object with state, for another function whose cells a ``nonlocal``
+    assignment rebinds or whose defaults are replaced (its
+    ``__kwdefaults__`` is a dict), or for an accelerator device without an
+    index, which each call resolves against the device that is current
+    then (``_canonicalize_argument_device``).  (A function that
+    has no defaults when a call that leaves it out is bound is called with
+    all its arguments; giving it defaults afterwards changes its key and
+    not what it computes.)  An assignment to the ``__code__`` of such a
+    function changes its part of the signature, and is what
+    ``Kernel._default_codes`` holds every call that leaves the function
+    out to: until then that part is the same in every call.
+
+    The tuples that a tuple holds are read in a loop: this runs where the
+    kernel is made and ahead of a bind's reads, and a default that is
+    nested deeper than Python's recursion limit is refused by its name
+    where a call is bound (``_endless_argument_error``).  Each tuple is
+    read once, however many tuples hold it: this also runs for a default
+    that no key is read of, where the kernel is made and for a call whose
+    own signature holds nothing of the default, and tuples that share
+    their tuples then cost their count, not the count of the paths
+    through them.  (A key that holds such a default reads it once for
+    every path: ``KNOWN_GAPS.md``, ``shared-holders-keyed-per-path``.)
+
+    And it runs no code of the caller's, for the same reason: a kernel is
+    made, and a call is keyed, whatever the class of a default that the
+    call may never leave out.  A class is compared by identity, since its
+    ``==`` is its metaclass's to answer, and the cells and the defaults of
+    a function are not asked for their length or their truth where they
+    are of a subclass of tuple or dict (``_holds_some``).  A default of
+    such a class, and such a function, are taken to change.  The mark of
+    an API function is read without a lookup among keys of the caller's
+    (``_marked_api_function``).
+    """
+    pending = [value]
+    read: set[int] = set()
+    while pending:
+        value = pending.pop()
+        value_type = type(value)
+        if value_type is torch.device:
+            if _follows_current_device(cast("torch.device", value)):
+                return False
+        elif value_type is tuple:
+            if id(value) not in read:
+                read.add(id(value))
+                pending.extend(cast("tuple[object, ...]", value))
+        elif value_type is types.FunctionType:
+            function = cast("types.FunctionType", value)
+            if not _marked_api_function(function) and (
+                _holds_some(function.__closure__, tuple)
+                or _holds_some(function.__defaults__, tuple)
+                or _holds_some(function.__kwdefaults__, dict)
+            ):
+                return False
+        elif value_type is not types.BuiltinFunctionType:
+            for fixed in _IMMUTABLE_DEFAULT_TYPES:
+                if value_type is fixed:
+                    break
+            else:
+                return False
+    return True
+
+
+def _default_functions(
+    value: object,
+) -> Generator[types.FunctionType, None, None]:
+    """The functions that ``value``, the default of a parameter, holds:
+    the default itself, or those of a tuple default, through the tuples
+    that it holds.  Each of them once, however many places of the default
+    hold it, and each tuple read once (``_default_key_is_fixed``): the
+    record that this fills is read where the kernel is made and compared
+    in every call that leaves the function out, and a function has one
+    code object to compare.  Where ``_default_key_is_fixed`` holds for
+    the default, each of them keys by its code object: the part of a
+    signature for such a default has the code object in every place of
+    the function (``_function_key``) and ``(tuple, parts)`` in the place
+    of a tuple (``_sequence_key``), which is where
+    ``Kernel._keyed_over_default_codes`` reads it.  (A builtin has no code
+    object and keys by its identity, and so does a Helion API function,
+    ``is_api_func_itself``, which has one: neither is among them.)
+
+    A function with cells or with defaults of its own is among them as
+    well, so that the record has one entry for each function whatever its
+    default keys as by now (``Kernel._read_default_codes``; a function can
+    be given defaults after the kernel is made).  No call compares such an
+    entry: a call that leaves a default of that kind out is keyed with its
+    defaults before anything is compared (``Kernel._keyed_default_args``).
+
+    In the order of the indices that lead to each function first, and in
+    a loop (``_default_key_is_fixed``)."""
+    met: set[int] = set()
+    pending = [value]
+    while pending:
+        value = pending.pop()
+        value_type = type(value)
+        if value_type is tuple:
+            if id(value) not in met:
+                met.add(id(value))
+                pending.extend(reversed(cast("tuple[object, ...]", value)))
+        elif value_type is types.FunctionType:
+            function = cast("types.FunctionType", value)
+            if id(function) not in met and not _marked_api_function(function):
+                met.add(id(function))
+                yield function
+
+
 class _SpecializationAliasDispatch:
     """The per-call part of an omitted-default ``_SpecializationAlias`` slot.
 
@@ -1146,8 +1558,9 @@ def _specialization_alias_per_call(
     alias: _SpecializationAlias,
 ) -> tuple[list[Callable[[Sequence[object]], Hashable]], _PerCallSlots] | None:
     """The canonical schema behind ``alias`` and its slots exact metadata does
-    not imply; None when the whole alias stays per call (a mutable trailing
-    default, or no canonical schema, which makes the alias raise).
+    not imply; None when the whole alias stays per call (a trailing default
+    whose type is none of ``_IMMUTABLE_DEFAULT_TYPES``, such as a tuple or a
+    function, or no canonical schema, which makes the alias raise).
 
     Cached per canonical list: every re-prepared call looks it up.
     """
@@ -1317,10 +1730,11 @@ def _prepared_alias_guard(
     takes the implied slots from ``expected``, the fast key's value for these
     arguments (as the guards of non-alias extractors exact metadata implies
     are dropped unevaluated; evaluating them would cost a few microseconds
-    each time a call re-prepares).  The whole alias stays when its defaults
-    are mutable or its canonical schema is missing, and, failing closed, when
-    ``expected`` does not have the canonical shape or the re-evaluated slots
-    do not reproduce it.
+    each time a call re-prepares).  The whole alias stays when the type of
+    one of its defaults is none of ``_IMMUTABLE_DEFAULT_TYPES`` or its
+    canonical schema is missing, and, failing closed, when ``expected``
+    does not have the canonical shape or the re-evaluated slots do not
+    reproduce it.
     """
     split = _specialization_alias_per_call(alias)
     if split is None or type(expected) is not tuple or len(expected) != len(split[0]):
@@ -1348,8 +1762,8 @@ def _build_prepared_fact_guard(
 
 
 def _is_input_path(prefix: str) -> bool:
-    """Whether the guard path ``prefix`` reaches a value the cache key walks,
-    not one a function argument's closure holds."""
+    """Whether the guard path ``prefix`` reaches a value the alias partition
+    walks, not one a function argument's closure holds."""
     return ".__closure__" not in prefix
 
 
@@ -1427,8 +1841,8 @@ def _make_prepared_arg_guard(
     tensor_paths: list[tuple[str, weakref.ReferenceType[torch.Tensor]]] = []
     # Each tensor's identity relation to each earlier one, and whether the
     # overlap partition leaves it open: either tensor sits in a function
-    # argument's closure, where the cache key does not look
-    # (``_walk_input_tensors``), or both are empty, so they overlap nothing.
+    # argument's closure, where the alias partition does not look
+    # (``_input_tensor_aliases``), or both are empty, so they overlap nothing.
     # Checked after the structural checks (``_append_tensor_alias_checks``).
     identity_checks: list[tuple[str, bool]] = []
     # Tensors whose dtype / device / shape / stride one C++ guard (dynamo's
@@ -1440,6 +1854,25 @@ def _make_prepared_arg_guard(
     # The function arguments whose cells are being guarded, the outermost
     # first (``_FunctionWalk``).
     guarded_functions: list[types.FunctionType] = []
+    # What the device of a call can depend on beyond the checks of its
+    # arguments, where the device lookup walks (it does not enter a
+    # function): the paths of the accelerator devices without an index,
+    # and the dicts of more than one entry.
+    indexless_devices: list[str] = []
+    reorderable_dicts: list[dict[object, object]] = []
+    if len(args) < len(kernel._annotations):
+        # The call leaves defaults out, and its binding was traced over the
+        # code objects that ``Kernel._default_codes`` records for the
+        # functions among them.  The check is of the recorded objects, not
+        # of what the functions hold while this guard is built, which is
+        # after the bind and the launch; and by identity, as it is for a
+        # function that the call passes (below).
+        for position, function, code in kernel._default_codes:
+            if position >= len(args):
+                token = next(counter)
+                namespace[f"default_{token}"] = function
+                namespace[f"default_code_{token}"] = code
+                checks.append(f"default_{token}.__code__ is default_code_{token}")
 
     def append_checks(
         value: object,
@@ -1521,6 +1954,8 @@ def _make_prepared_arg_guard(
         elif value_type is dict:
             mapping = cast("dict[str | int, object]", value)
             checks.append(f"len({prefix}) == {len(mapping)}")
+            if len(mapping) > 1 and ".__" not in prefix:
+                reorderable_dicts.append(cast("dict[object, object]", mapping))
             for item_key, item_value in mapping.items():
                 key_name = f"key_{token}_{len(namespace)}"
                 namespace[key_name] = item_key
@@ -1551,6 +1986,12 @@ def _make_prepared_arg_guard(
         elif value_type in (str, type(None), torch.dtype, torch.device):
             namespace[f"value_{token}"] = value
             checks.append(f"{prefix} == value_{token}")
+            if (
+                value_type is torch.device
+                and ".__" not in prefix
+                and _follows_current_device(cast("torch.device", value))
+            ):
+                indexless_devices.append(prefix)
         elif isinstance(value, ConstExpr):
             inner = value.value
             namespace[f"inner_type_{token}"] = type(inner)
@@ -1665,6 +2106,23 @@ def _make_prepared_arg_guard(
                         f"{prefix}.device == device_{token}",
                     )
                 )
+    if indexless_devices or reorderable_dicts:
+        # The checks above pin the arguments as they are given, and the
+        # binding is that of the device of the call
+        # (``_resolved_argument_device``), which they leave open in two
+        # cases: the lookup finds an accelerator device without an index,
+        # which follows the current device, or it walks a dict whose
+        # values are on more than one device, and whose insertion order no
+        # check pins.  The call is then asked for its device, last, of the
+        # calls that everything else admits.
+        if any(map(_dict_devices_differ, reorderable_dicts)) or (
+            indexless_devices
+            and (found := _argument_device(args)) is not None
+            and _follows_current_device(found)
+        ):
+            namespace["_resolved_argument_device"] = _resolved_argument_device
+            namespace["argument_device"] = _resolved_argument_device(args)
+            checks.append("_resolved_argument_device(args) == argument_device")
     return eval(f"lambda args: {' and '.join(checks)}", namespace)
 
 
@@ -1972,11 +2430,70 @@ def _argument_device_is_fixed(args: Sequence[object]) -> bool:
             device = value_device
         elif value_device != device:
             return False
-    return (
-        device is None
-        or device.index is not None
-        or device.type in ("cpu", "meta", "mps")
-    )
+    return device is None or not _follows_current_device(device)
+
+
+def _dict_devices_differ(mapping: dict[object, object]) -> bool:
+    """Whether the insertion order of ``mapping`` decides which device the
+    lookup takes from it: the values that ``_find_device`` can reach in it
+    are on more than one device.  (Of the exact types that the fast key and
+    the prepared guard admit, as in ``_argument_device_is_fixed``, which
+    walks the values where one of them is a container, and which also
+    counts one accelerator device without an index as open there.)
+    """
+    first: torch.device | None = None
+    for value in mapping.values():
+        value_type = type(value)
+        if value_type is torch.Tensor or value_type is torch.nn.Parameter:
+            device = cast("torch.Tensor", value).device
+        elif value_type is torch.device:
+            device = cast("torch.device", value)
+        elif value_type is tuple or value_type is list or value_type is dict:
+            return not _argument_device_is_fixed(tuple(mapping.values()))
+        else:
+            continue
+        if first is None:
+            first = device
+        elif device != first:
+            return True
+    return False
+
+
+def _device_lookups_are_open(lookups: list[object]) -> bool:
+    """Whether what ``_nested_fast_dispatch_key`` collected leaves the device
+    of a call open: an accelerator device without an index, or a dict whose
+    order decides among several devices."""
+    for lookup in lookups:
+        if type(lookup) is torch.device or _dict_devices_differ(
+            cast("dict[object, object]", lookup)
+        ):
+            return True
+    return False
+
+
+def _argument_device(args: Sequence[object]) -> torch.device | None:
+    """The device that the lookup of a call of ``args`` finds first
+    (``_find_device``), as the arguments give it; None without one."""
+    try:
+        return _find_device(args)
+    except exc.NoTensorArgs:
+        return None
+
+
+def _resolved_argument_device(args: Sequence[object]) -> torch.device | None:
+    """The device of a call of ``args`` as its full key takes it: the first
+    that the lookup finds, an accelerator without an index
+    (``torch.device("cuda")`` ahead of every tensor) resolved against the
+    device that is current at the call (``_canonicalize_argument_device``).
+
+    The base signature holds the compute capability and the named target of
+    that device, and the compiler facts its SM count
+    (``_device_specialization_key``, ``_CompilerSeedSpecializationExtractor``).
+    The values of the arguments do not fix it where it follows the current
+    device, or where a dict's insertion order decides which of several
+    devices the lookup finds.
+    """
+    return _canonicalize_argument_device(_argument_device(args))
 
 
 def _device_specialization_key(
@@ -2108,10 +2625,12 @@ class Kernel(Generic[_R]):
         ] = {}
         self._prepared_call: _PreparedCall | None = None
         # Signature -> its published extractor list.  Writers either fill a
-        # missing (None) slot or bump ``_specialization_generation``, and a
-        # published list is replaced, never mutated in place: memoized fast
-        # dispatch schemas (and any cache keyed by a list's id(), which must
-        # also hold the list) rely on both.
+        # slot that has had no list or bump ``_specialization_generation``,
+        # and a published list is replaced, never mutated in place: memoized
+        # fast dispatch schemas (and any cache keyed by a list's id(), which
+        # must also hold the list) rely on both.  A list is taken away with
+        # a bump as well (``reset``, ``_renew_default_codes``), and so is
+        # the slot filled that a renewal emptied (``_renewed_signatures``).
         self._specialize_extra: dict[
             Hashable, list[Callable[[Sequence[object]], Hashable]]
         ] = {}
@@ -2121,9 +2640,35 @@ class Kernel(Generic[_R]):
         self._specialization_aliases: dict[
             tuple[Hashable, ...], _SpecializationAlias
         ] = {}
+        # The signatures whose published list a renewal of the default
+        # codes took away (``_renew_default_codes``), until a bind publishes
+        # a list for them again.  That bind advances the generation
+        # (``_bind``).  A call of such a signature that was past its own
+        # bind when the list went, on another thread, can have computed its
+        # fast key since: at the generation that the renewal left, and with
+        # no schema, so without the extras and their guards.  Filled in
+        # silence, the slot would leave that key current.  Until then
+        # ``specialization_key`` keys a call of such a signature as the
+        # call that passes its defaults.
+        self._renewed_signatures: set[Hashable] = set()
         self._specialization_generation = 0
         self._reset_generation = 0
         self._has_specialization_extras = False
+        # What the bindings of a signature keyed from their traces, by
+        # descriptor (``BoundKernel._described_specialize_extra``), with the
+        # extractor that the schema holds for it, so each is keyed once: the
+        # first binding of a signature publishes its own
+        # (``_create_bound_kernel_cache_key``), and a later one adds what
+        # the signature lacks (``_extend_bind_specializations``).
+        self._bind_specialization_descriptors: dict[
+            Hashable, dict[Hashable, Callable[[Sequence[object]], Hashable]]
+        ] = {}
+        # The signatures whose schema a later binding changed at its bind:
+        # with a compiler fact (``_extend_compiler_seed_specializations``)
+        # or with what its trace keys (``_extend_bind_specializations``).
+        # A key of such a signature that outlives the process names its
+        # extras (``_extra_result_namer``).
+        self._bind_extended_signatures: set[Hashable] = set()
         # Descriptors of the input-value specializations a backend registered
         # from generated code (``Backend.after_codegen`` / ``after_compile``),
         # per signature, so each is keyed once.
@@ -2158,10 +2703,58 @@ class Kernel(Generic[_R]):
                 self._annotations.append(ConstExpr)
             else:
                 self._annotations.append(ann)
+        # The positions of the parameters annotated ``hl.constexpr``.  The
+        # trace takes their arguments as they are and lifts no cell of a
+        # function among them, so the exact metadata of a call's inputs
+        # leaves those cells out (``_input_tensor_metadata``).
+        self._constexpr_params: frozenset[int] = frozenset(
+            index
+            for index, annotation in enumerate(self._annotations)
+            if annotation is ConstExpr
+        )
 
         # Cache the number of parameters to avoid accessing self.signature.parameters
         # during torch.compile tracing.
         self._num_params: int = len(self.signature.parameters)
+        # A call with fewer arguments than this leaves out a default whose
+        # part of the signature is not the same in every call
+        # (``_default_key_is_fixed``), so that no signature of the arguments
+        # that it gives could stand for it.  It is bound, keyed and
+        # dispatched as the call that passes its defaults.
+        self._keyed_default_args: int = self._count_keyed_default_args()
+        # The functions among the defaults that key by their code objects
+        # (``_default_functions``), each once for a parameter, with the
+        # position of that parameter and the code object that the function
+        # had when this was last read.  A call that leaves
+        # such a function out keeps a signature of its own
+        # (``_default_key_is_fixed``), which holds nothing of the function,
+        # where the signature of the call that passes it holds the code
+        # object.  So the alias of that call, the bindings that the cache
+        # holds under its signature and its fast paths are all of the code
+        # objects recorded here.  The bind that gives the call its alias
+        # sees to that (``_keyed_over_default_codes``), and each path that
+        # serves such a call compares the record with what the functions
+        # hold now (``_default_codes_hold``): a prepared call of the kernel
+        # or of a binding in its guard (``_make_prepared_arg_guard``),
+        # ``__call__`` ahead of the dispatch cache,
+        # ``_prepare_dispatch_entry``, ``_bind``, which then makes the alias
+        # anew (``_renew_default_codes``), and ``specialization_key``.
+        # The comparison is ``function.__code__ is code``, by identity.  It
+        # costs the same for a code object of any size and cannot take one
+        # code object for another, where the hash and the ``==`` of a code
+        # object are computed from its bytecode, constants and names on
+        # each call; and a hash that is kept for the function would be one
+        # more thing that an assignment to ``__code__`` leaves stale.  (An
+        # equal code object that is another object costs one renewal, which
+        # finds the binding again: the signature of the call that passes
+        # the function compares code objects by value.)  Reading
+        # ``__code__`` raises an audit event (``object.__getattr__``), so
+        # each comparison also runs the audit hooks of the process, as the
+        # check of a function that a call passes does.  Empty for a kernel
+        # without such a default, whose calls compare nothing.
+        self._default_codes: tuple[
+            tuple[int, types.FunctionType, types.CodeType], ...
+        ] = self._read_default_codes()
         self._normalize_args_plans: dict[
             tuple[int, tuple[str, ...]],
             tuple[tuple[object, ...], tuple[int, ...]] | None,
@@ -2186,6 +2779,237 @@ class Kernel(Generic[_R]):
             from .pallas._tpu_compile_capture import register_decoration_op
 
             self._capture_op = register_decoration_op(self)
+
+    def _count_keyed_default_args(self) -> int:
+        """The number of arguments below which a call leaves out a default
+        whose part of the signature is not the same in every call
+        (``_default_key_is_fixed``), as the defaults are now."""
+        return max(
+            (
+                index + 1
+                for index, param in enumerate(self.signature.parameters.values())
+                if param.default is not inspect.Parameter.empty
+                and not _default_key_is_fixed(param.default)
+            ),
+            default=0,
+        )
+
+    def _read_keyed_default_args(self) -> int:
+        """Classify the defaults again and return ``_keyed_default_args``,
+        which the call paths compare with.  The bind of a call that leaves
+        a default out does, before it gives the call a signature of its
+        own: a function default can be given defaults of its own between
+        the kernel's decoration and that bind.  (After it they change
+        nothing that the kernel computes: the bind traced a call of the
+        function that needed none.)
+
+        Where the count grows, the calls that it now covers had signatures
+        of their own until this reading, and fast paths can be of them:
+        the kernel's prepared call, the prepared call of a binding, the
+        dispatch of a keyed kernel.  The specialization generation is
+        advanced, which retires them (``_PreparedCall.matches``), so that
+        such a call goes on to the binding that ``bind`` gives it from now
+        on, that of the call with its defaults.  Their entries of the
+        dispatch cache are not looked up again: ``__call__`` adds the
+        defaults first, and ``_prepare_dispatch_entry`` refuses a call
+        that was on its way without them.
+
+        The reading is one step under the bind lock, which the fast paths
+        are published under: ``specialization_key`` reads outside a bind,
+        and what it read before another reading must not be what it
+        writes after it."""
+        with self._bind_lock:
+            keyed = self._count_keyed_default_args()
+            if keyed > self._keyed_default_args:
+                with self._specialize_extra_lock:
+                    self._specialization_generation += 1
+                    self._fast_dispatch_schemas = {}
+            self._keyed_default_args = keyed
+        return keyed
+
+    def _read_default_codes(
+        self,
+    ) -> tuple[tuple[int, types.FunctionType, types.CodeType], ...]:
+        """``_default_codes`` as the defaults are now, in the order of the
+        parameters.  The parameters annotated ``hl.constexpr`` are left
+        out: the signature of a call holds the argument of such a
+        parameter by its own equality (``_constexpr_key``), a function by
+        its identity, so no code object is in it for a call that passes
+        the function either."""
+        return tuple(
+            (index, function, function.__code__)
+            for index, param in enumerate(self.signature.parameters.values())
+            if index not in self._constexpr_params
+            for function in _default_functions(param.default)
+        )
+
+    def _default_codes_hold(self, given: int) -> bool:
+        """Whether every function that a call of ``given`` arguments leaves
+        out among its defaults has the code object that ``_default_codes``
+        records for it, so that the alias and the fast paths of the call
+        are of the functions as they are now."""
+        for position, function, code in self._default_codes:
+            if position >= given and function.__code__ is not code:
+                return False
+        return True
+
+    def _keyed_over_default_codes(self, bound: BoundKernel, given: int) -> bool:
+        """Whether ``bound``, the binding of a call with all its arguments,
+        is keyed over the code objects that ``_default_codes`` records for
+        the functions that a call of ``given`` arguments leaves out.
+
+        ``_bind`` compares the record with the functions before it keys
+        such a call with its defaults, and the key reads the functions
+        again.  An assignment to a ``__code__`` on another thread between
+        the two gives a binding of a code object that the record does not
+        hold; and where the assignment is taken back afterwards, every
+        later comparison of the record with the function passes.  So the
+        signature of ``bound`` is what is compared here, before the call
+        gets an alias for it or an entry under its own signature.
+
+        By value: the cache finds a binding by the value of its signature,
+        so that after an assignment of an equal code object that is another
+        object, the binding of the call is one that was keyed with the
+        object before it.
+
+        In every place of the function: the record has a function once,
+        and the signature read its code object once for each place of the
+        function in a tuple default, through each of the tuples that lead
+        to it (``_sequence_key``).  So the default and its part of the
+        signature are walked together here, by path as the key was read
+        (``KNOWN_GAPS.md``, ``shared-holders-keyed-per-path``): in the bind
+        that read that key, and in no call that is served without one.
+        """
+        recorded: dict[int, dict[types.FunctionType, types.CodeType]] = {}
+        for position, function, code in self._default_codes:
+            if position >= given:
+                recorded.setdefault(position, {})[function] = code
+        if not recorded:
+            return True
+        defaults = [param.default for param in self.signature.parameters.values()]
+        for position, codes in recorded.items():
+            pending: list[tuple[object, Any]] = [
+                (defaults[position], bound._keyed_argument(position))
+            ]
+            while pending:
+                value, keyed = pending.pop()
+                value_type = type(value)
+                if value_type is tuple:
+                    pending.extend(
+                        zip(cast("tuple[object, ...]", value), keyed[1], strict=True)
+                    )
+                elif value_type is types.FunctionType:
+                    code = codes.get(cast("types.FunctionType", value))
+                    if code is not None and keyed != code:
+                        return False
+        return True
+
+    def _renew_default_codes(self) -> None:
+        """Retire what stands for a code object that a function default no
+        longer has, and record the code objects as they are now
+        (``_default_codes``).  Called under the bind lock, by the bind of a
+        call that leaves such a function out.
+
+        An alias that leaves the function out resolves its signature to a
+        binding that was traced over the old code.  It goes, with the
+        schema that is published for its signature, with the bindings that
+        the cache holds under that signature and with the dispatch entries
+        of the bindings of the signature that it resolved to.  The bind
+        then finds no schema for the arguments as they are given: it binds
+        the call that passes its defaults, whose key holds the code as it
+        is now, and makes the alias for that.  The binding of the old code
+        stays in the cache under its own key, for a function that gets its
+        code back.
+
+        A published list goes, so the specialization generation advances,
+        which retires the memoized fast keys, the prepared calls of the
+        kernel and of its bindings, and the dispatch of a keyed kernel
+        (``_PreparedCall.matches``).  The lists of every alias that leaves
+        the function out go, not only that of the call which is bound, and
+        each of those signatures is without one until its own next bind.
+        A call of one of them that is past its bind on another thread
+        computes its fast key from no schema meanwhile, at the generation
+        that this leaves.  So the signatures are remembered
+        (``_renewed_signatures``), and the bind that publishes a list for
+        one of them advances the generation again.
+
+        The functions are read once, first, and that reading is stored
+        last.  What goes and what the record becomes are then of the same
+        code objects: a function that another thread assigns after the
+        reading keeps a record that it does not agree with, so that the
+        aliases which leave it out go with the next bind.  (Read a second
+        time for the record, it would be recorded with a code object that
+        the aliases which leave it out were not made for, and every later
+        comparison would pass.)  And the record is stored last: until
+        then a comparison outside the bind lock (``__call__``, a prepared
+        call) fails, and by then nothing of the old code is left to
+        serve.
+        """
+        renewed = self._read_default_codes()
+        # By parameter and function, not by their place in the record: a
+        # function can have come into the record or left it since (the mark
+        # of an API function is an attribute that the caller can assign).
+        before = {
+            (position, function): code
+            for position, function, code in self._default_codes
+        }
+        now = {(position, function): code for position, function, code in renewed}
+        stale = sorted(
+            {
+                position
+                for position, function in before.keys() | now.keys()
+                if before.get((position, function)) is not now.get((position, function))
+            }
+        )
+        if not stale:
+            return
+        # What goes is selected before anything changes.  The selection
+        # hashes and compares signatures, which hold what a ``key=`` function
+        # returned: one that does not end is the refusal of the bind
+        # (``_bind``), and leaves the kernel as it was.
+        retired = {
+            signature: alias
+            for signature, alias in self._specialization_aliases.items()
+            # An alias leaves out the parameters from this position on.
+            if self._num_params - len(alias.trailing_defaults) <= stale[-1]
+        }
+        canonical = {alias.canonical_signature for alias in retired.values()}
+        bound_keys = [
+            key for key in self._bound_kernels if key.specialization_key in retired
+        ]
+        fast_keys = [
+            fast_key
+            for fast_key, cached in self._dispatch_cache.items()
+            if cached._base_spec_key in canonical
+        ]
+        # The marks as they will be, in a set of their own: it compares
+        # the signatures with those marked before, and nothing has changed
+        # where that does not end.
+        marked = self._renewed_signatures.union(retired)
+        # The marks are made first and the aliases go last, ahead of the
+        # record alone.  Should a step below not finish, a signature that
+        # lost its list is marked, the record still disagrees with the
+        # function, so that the next bind renews again, and what that
+        # renewal selects is the aliases that are left: an alias outlives
+        # nothing that was kept under its signature.  (A mark on a signature
+        # that kept its list costs nothing: ``specialization_key`` keys such
+        # a call as the call that passes its defaults.)
+        with self._specialize_extra_lock:
+            self._renewed_signatures = marked
+            for signature in retired:
+                self._specialize_extra.pop(signature, None)
+                self._compiler_seed_specialize_extra.pop(signature, None)
+            # Removing a published list requires the generation bump.
+            self._specialization_generation += 1
+            self._fast_dispatch_schemas = {}
+        for key in bound_keys:
+            del self._bound_kernels[key]
+        for fast_key in fast_keys:
+            del self._dispatch_cache[fast_key]
+        self._prepared_call = None
+        for signature in retired:
+            del self._specialization_aliases[signature]
+        self._default_codes = renewed
 
     def kernel_source(self) -> str:
         """
@@ -2238,15 +3062,22 @@ class Kernel(Generic[_R]):
         return self._cute_structural_policy
 
     def _get_bound_kernel_cache_key(
-        self, args: tuple[object, ...], signature: tuple[Hashable, ...]
+        self,
+        args: tuple[object, ...],
+        signature: tuple[Hashable, ...],
+        *,
+        persistent: bool = False,
     ) -> BoundKernelInMemoryCacheKey | None:
+        """The key of the bound kernel cache for ``args``, or None for a
+        signature without a schema; with ``persistent`` in the form of a key
+        that outlives the process (``_extra_result_namer``), which the cache
+        does not hold."""
         from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
 
-        extra_results = self._stable_specialization_extra_results(args, signature)
-        if extra_results is None:
-            return None
-        compiler_seed_results = self._stable_compiler_seed_results(args, signature)
-        if compiler_seed_results is None:
+        extra_results, compiler_seed_results = self._stable_schema_results(
+            args, signature, persistent=persistent
+        )
+        if extra_results is None or compiler_seed_results is None:
             return None
         return BoundKernelInMemoryCacheKey(
             signature,
@@ -2254,48 +3085,152 @@ class Kernel(Generic[_R]):
             compiler_seed_results=compiler_seed_results,
         )
 
-    def _stable_specialization_extra_results(
+    def _stable_schema_results(
         self,
         args: Sequence[object],
         signature: tuple[Hashable, ...],
-    ) -> tuple[Hashable, ...] | None:
+        *,
+        persistent: bool = False,
+    ) -> tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]:
+        """The results of the extras and of the compiler facts of
+        ``signature`` for ``args``, each None where the signature has no
+        such schema.
+
+        Both are of one generation of the schemas: a bind that changes one
+        of them between two reads (a compiler fact that a later binding
+        registers, ``_extend_compiler_seed_specializations``) would pair
+        the extras of the schema before it with the facts of the schema
+        after it.  With ``persistent`` the extras are those of a key that
+        outlives the process (``_extra_result_namer``).
+        """
         # Evaluate outside the schema lock because some backend extractors may
         # synchronize device data. Schema changes are finite and retry here.
         while True:
             with self._specialize_extra_lock:
                 extra_fns = self._specialize_extra.get(signature)
+                extractors = self._compiler_seed_specialize_extra.get(signature)
                 generation = self._specialization_generation
+                values = self._compiler_seed_values(args, signature)
+                namer = (
+                    self._extra_result_namer(signature, extra_fns)
+                    if persistent and extra_fns is not None
+                    else None
+                )
             extra_results = (
                 None if extra_fns is None else tuple(fn(args) for fn in extra_fns)
+            )
+            compiler_seed_results = (
+                None
+                if extractors is None
+                else tuple(extractor(values) for extractor in extractors)
             )
             with self._specialize_extra_lock:
                 if (
                     self._specialization_generation == generation
                     and self._specialize_extra.get(signature) is extra_fns
-                ):
-                    return extra_results
-
-    def _stable_compiler_seed_results(
-        self,
-        args: Sequence[object],
-        signature: tuple[Hashable, ...],
-    ) -> tuple[Hashable, ...] | None:
-        while True:
-            with self._specialize_extra_lock:
-                extractors = self._compiler_seed_specialize_extra.get(signature)
-                generation = self._specialization_generation
-            results = (
-                None
-                if extractors is None
-                else tuple(extractor(args) for extractor in extractors)
-            )
-            with self._specialize_extra_lock:
-                if (
-                    self._specialization_generation == generation
                     and self._compiler_seed_specialize_extra.get(signature)
                     is extractors
                 ):
-                    return results
+                    if namer is not None and extra_results is not None:
+                        extra_results = namer(extra_results)
+                    return extra_results, compiler_seed_results
+
+    def _extra_result_namer(
+        self,
+        signature: tuple[Hashable, ...],
+        extra_fns: Sequence[Callable[[Sequence[object]], Hashable]],
+    ) -> Callable[[tuple[Hashable, ...]], tuple[Hashable, ...]] | None:
+        """What turns the results of the schema ``extra_fns`` of
+        ``signature`` into the extras of a key that outlives the process (an
+        autotune cache key, the workload key of ``autotune_multi``,
+        ``specialization_key``), or None where the results are those extras.
+
+        A schema grows in the order in which a process makes its bindings
+        and generates their code, so its results alone do not say what they
+        are results of.  Two processes that bind the classes of a signature
+        in different orders can hold the same results for different
+        extractors, and one would read what the other cached for another
+        program.  Where a later binding changed the schema at its bind
+        (``_bind_extended_signatures``), each result is paired with the
+        name of what its extractor keys (None for an extractor that has
+        none): equal keys then name equal values.  Such a signature has
+        bindings that it would not have without that change, so no key of
+        it is one that an earlier version wrote.  A signature that no later
+        binding changed keeps its results as they are, and with them the
+        keys under which its configs are cached.
+
+        Called with the schema lock held, which every writer of the names
+        holds, and takes the names of ``extra_fns`` there: the results that
+        are read from that list afterwards get the names of that list,
+        whatever becomes of the schema meanwhile.
+        """
+        alias = self._specialization_aliases.get(signature)
+        if alias is not None and len(extra_fns) == 1 and extra_fns[0] is alias:
+            # The one result packs those of the canonical schema.
+            canonical = self._specialize_extra.get(alias.canonical_signature)
+            if canonical is None:
+                return None
+            canonical_namer = self._extra_result_namer(
+                alias.canonical_signature, canonical
+            )
+            if canonical_namer is None:
+                return None
+            count = len(canonical)
+
+            def packed_named(
+                extra_results: tuple[Hashable, ...],
+            ) -> tuple[Hashable, ...]:
+                (packed,) = extra_results
+                if not isinstance(packed, tuple) or len(packed) != count:
+                    return extra_results
+                return (canonical_namer(packed),)
+
+            return packed_named
+        if signature not in self._bind_extended_signatures:
+            return None
+        described: dict[int, str] = {
+            id(extractor): repr(descriptor)
+            for descriptor, extractor in self._bind_specialization_descriptors.get(
+                signature, {}
+            ).items()
+        }
+        described.update(
+            (id(extractor), f"generated code: {descriptor!r}")
+            for descriptor, extractor in self._late_descriptor_extractors.get(
+                signature, {}
+            ).items()
+        )
+
+        def name(extractor: Callable[[Sequence[object]], Hashable]) -> str | None:
+            if isinstance(extractor, _RuntimeInputSpecializationExtractor):
+                return f"runtime input: {extractor.specialization_key}"
+            if isinstance(
+                extractor, PreparedMetadataSpecializationExtractor
+            ) and isinstance(extractor.extractor, _GuardedInputFact):
+                return repr(extractor.extractor)
+            return described.get(id(extractor))
+
+        names = tuple(name(extractor) for extractor in extra_fns)
+
+        def named(extra_results: tuple[Hashable, ...]) -> tuple[Hashable, ...]:
+            return ((_NAMED_EXTRAS, tuple(zip(names, extra_results, strict=True))),)
+
+        return named
+
+    def _compiler_seed_values(
+        self,
+        args: Sequence[object],
+        signature: tuple[Hashable, ...],
+    ) -> Sequence[object]:
+        """The arguments that the compiler facts of ``signature`` are read
+        from.  A signature that leaves trailing defaults out reads them from
+        the arguments with those defaults, as its extras are
+        (``_SpecializationAlias``): its key holds the facts of the canonical
+        signature, and the device that they are read from can be among the
+        defaults.  (A tensor cannot: a call that leaves one out is keyed
+        as the call that passes it, ``_keyed_default_args``.)"""
+        alias = self._specialization_aliases.get(signature)
+        return args if alias is None else (*args, *alias.trailing_defaults)
 
     def _runtime_specialization_extensions(
         self,
@@ -2363,12 +3298,38 @@ class Kernel(Generic[_R]):
         *,
         extra_fns: list[Callable[[Sequence[object]], Hashable]] | None = None,
         snapshot_runtime_results: bool = False,
+        persistent: bool = False,
+        renewed: bool = False,
     ) -> BoundKernelInMemoryCacheKey:
+        """The key of ``bound_kernel`` for ``args``, publishing the schema of
+        ``signature`` where it has none; with ``persistent`` in the form of
+        a key that outlives the process (``_extra_result_namer``), which
+        the bound kernel cache does not hold.
+
+        ``renewed`` says that a renewal of the default codes took the
+        schema of ``signature`` (``_renewed_signatures``): the generation
+        then advances in the step that installs a schema again, ahead of
+        every extractor, so that one which raises leaves no schema behind
+        that a key read from none is still current for."""
         from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
 
+        # What the binding keys from its trace, for the schema of its own
+        # signature when this publishes it.
+        descriptors: dict[Hashable, Callable[[Sequence[object]], Hashable]] | None
+        descriptors = None
         if extra_fns is None:
-            extra_fns = bound_kernel._specialize_extra()
+            described = bound_kernel._described_specialize_extra()
+            extra_fns = [extractor for _descriptor, extractor in described]
+            if signature == bound_kernel._base_spec_key:
+                descriptors = {
+                    descriptor: extractor
+                    for descriptor, extractor in described
+                    if descriptor is not None
+                }
         compiler_seed_fns = bound_kernel._compiler_seed_specialization_extractors
+        # What the binding itself publishes or, retired, keys: ``extra_fns``
+        # becomes the published list below.
+        own_extra_fns = extra_fns
         if not bound_kernel._cache_managed:
             extra_results = tuple(s(args) for s in extra_fns)
             compiler_seed_results = tuple(s(args) for s in compiler_seed_fns)
@@ -2384,18 +3345,42 @@ class Kernel(Generic[_R]):
         while True:
             with self._specialize_extra_lock:
                 if bound_kernel._reset_generation != self._reset_generation:
-                    active_extra_fns = extra_fns
+                    active_extra_fns = own_extra_fns
                     active_compiler_seed_fns = compiler_seed_fns
                     generation = None
                 else:
+                    # The compiler facts of a signature that publishes none
+                    # yet.  A signature that leaves defaults out resolves to
+                    # the bindings of its canonical signature, and is keyed
+                    # on the facts of all of them, which that schema holds
+                    # (``_extend_compiler_seed_specializations``), not on
+                    # those of the one binding that publishes it.
+                    unpublished_compiler_seed_fns = (
+                        compiler_seed_fns
+                        if signature == bound_kernel._base_spec_key
+                        else self._compiler_seed_specialize_extra.get(
+                            bound_kernel._base_spec_key, compiler_seed_fns
+                        )
+                    )
                     published_extra_fns = self._specialize_extra.get(signature)
                     if published_extra_fns is None:
                         # Fills an unpublished slot, which no memoized fast
-                        # dispatch schema references, without a generation bump.
+                        # dispatch schema references, without a generation bump;
+                        # but for a slot that a renewal of the default codes
+                        # emptied, which a fast key can have been read from
+                        # meanwhile.
+                        extra_fns = own_extra_fns
                         self._specialize_extra[signature] = extra_fns
+                        if renewed:
+                            self._specialization_generation += 1
+                            self._fast_dispatch_schemas = {}
                         self._compiler_seed_specialize_extra[signature] = (
-                            compiler_seed_fns
+                            unpublished_compiler_seed_fns
                         )
+                        if descriptors is not None:
+                            self._bind_specialization_descriptors[signature] = (
+                                descriptors
+                            )
                         if extra_fns:
                             self._has_specialization_extras = True
                     else:
@@ -2407,17 +3392,28 @@ class Kernel(Generic[_R]):
                         signature
                     )
                     if active_compiler_seed_fns is None:
-                        active_compiler_seed_fns = compiler_seed_fns
+                        active_compiler_seed_fns = unpublished_compiler_seed_fns
                         self._compiler_seed_specialize_extra[signature] = (
                             active_compiler_seed_fns
                         )
                     generation = self._specialization_generation
                     active_extra_fns = extra_fns
+                compiler_seed_values = self._compiler_seed_values(args, signature)
+                # The names of the schema that is read below.  A binding
+                # that a reset retired keys its own extractors, in the order
+                # of its trace.
+                namer = (
+                    self._extra_result_namer(signature, active_extra_fns)
+                    if persistent and generation is not None
+                    else None
+                )
             extra_results = tuple(s(args) for s in active_extra_fns)
-            compiler_seed_results = tuple(s(args) for s in active_compiler_seed_fns)
+            compiler_seed_results = tuple(
+                s(compiler_seed_values) for s in active_compiler_seed_fns
+            )
             cache_key = BoundKernelInMemoryCacheKey(
                 signature,
-                extra_results,
+                extra_results if namer is None else namer(extra_results),
                 compiler_seed_results=compiler_seed_results,
             )
             if generation is None:
@@ -2437,6 +3433,187 @@ class Kernel(Generic[_R]):
                             extra_results,
                         )
                     return cache_key
+
+    def _extend_compiler_seed_specializations(
+        self, bound_kernel: BoundKernel, signature: tuple[Hashable, ...]
+    ) -> bool:
+        """Key ``signature`` on the compiler facts of ``bound_kernel`` as well.
+
+        The first binding of a signature publishes the facts that its seeds
+        and its code depend on as the signature's schema
+        (``_create_bound_kernel_cache_key``).  A later binding of the
+        signature can trace another program (another ``hl.specialize``d
+        value, another class of a runtime specialization) and register a
+        fact that the schema lacks.  Its key would not hold that fact, and
+        the binding would serve the calls that differ in it: a device with
+        another SM count, inputs of other sizes and strides.  The schema
+        becomes the union of the two.  The bindings that the cache holds for
+        the signature keep their place: none of them depends on a fact that
+        is new to the schema, and each is keyed by what that fact is for the
+        arguments that it was bound with
+        (``BoundKernel._compiler_seed_result_at_bind``).
+
+        Called under the bind lock by the bind that constructs
+        ``bound_kernel``, before the cache holds it.  True when the schema
+        changed.
+        """
+        from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
+
+        own = bound_kernel._compiler_seed_specialization_extractors
+        # A published schema is replaced under the bind lock only.
+        published = self._compiler_seed_specialize_extra.get(signature)
+        if published is None or all(extractor in published for extractor in own):
+            # The first binding of a signature publishes its own facts.
+            return False
+        merged = tuple(
+            sorted(
+                {*published, *own},
+                key=lambda extractor: (extractor.fact, extractor.reserved_sms),
+            )
+        )
+        aliases = {
+            alias_signature
+            for alias_signature, alias in self._specialization_aliases.items()
+            if alias.canonical_signature == signature
+        }
+        # Every new key before anything is published: a fact that cannot be
+        # read leaves the schema and the cache as they were.
+        rekeyed: dict[BoundKernelInMemoryCacheKey, BoundKernelInMemoryCacheKey] = {}
+        for key, cached in self._bound_kernels.items():
+            if key.specialization_key == signature:
+                results = dict(zip(published, key.compiler_seed_results, strict=True))
+                rekeyed[key] = BoundKernelInMemoryCacheKey(
+                    signature,
+                    key.extra_results,
+                    compiler_seed_results=tuple(
+                        results[extractor]
+                        if extractor in results
+                        else cached._compiler_seed_result_at_bind(extractor)
+                        for extractor in merged
+                    ),
+                )
+        with self._specialize_extra_lock:
+            # Replacing a published schema requires the generation bump below.
+            self._compiler_seed_specialize_extra[signature] = merged
+            self._bind_extended_signatures.add(signature)
+            for alias_signature in aliases:
+                if alias_signature in self._compiler_seed_specialize_extra:
+                    self._compiler_seed_specialize_extra[alias_signature] = merged
+            self._specialization_generation += 1
+            self._fast_dispatch_schemas = {}
+        for key in list(self._bound_kernels):
+            # An alias key packs the canonical results; the next call through
+            # it finds the binding again.
+            if key.specialization_key in aliases:
+                del self._bound_kernels[key]
+        for key, new_key in rekeyed.items():
+            self._bound_kernels[new_key] = self._bound_kernels.pop(key)
+        # The fast paths of the signature were resolved under the old schema.
+        for fast_key, cached in list(self._dispatch_cache.items()):
+            if cached._base_spec_key == signature:
+                del self._dispatch_cache[fast_key]
+        self._prepared_call = None
+        return True
+
+    def _bind_specialization_extensions(
+        self, bound_kernel: BoundKernel, signature: tuple[Hashable, ...]
+    ) -> list[tuple[Hashable | None, Callable[[Sequence[object]], Hashable]]]:
+        """The extractors of the trace of ``bound_kernel`` that the schema of
+        ``signature`` lacks, each with its descriptor
+        (``BoundKernel._described_specialize_extra``), for
+        ``_extend_bind_specializations``.  Nothing is published here: a
+        trace that specializes a value which no extractor takes is refused
+        before a schema changes."""
+        known = self._bind_specialization_descriptors.get(signature)
+        pending = bound_kernel._pending_runtime_specialization_keys
+        if known is None and not pending:
+            # The first binding of a signature publishes its own schema.
+            return []
+        extensions: list[
+            tuple[Hashable | None, Callable[[Sequence[object]], Hashable]]
+        ] = []
+        for descriptor, extractor in bound_kernel._described_specialize_extra(
+            later=True
+        ):
+            if descriptor is None:
+                if (
+                    isinstance(extractor, _RuntimeInputSpecializationExtractor)
+                    and extractor.specialization_key in pending
+                ):
+                    extensions.append((None, extractor))
+            elif known is not None and descriptor not in known:
+                extensions.append((descriptor, extractor))
+        return extensions
+
+    def _extend_bind_specializations(
+        self,
+        bound_kernel: BoundKernel,
+        signature: tuple[Hashable, ...],
+        args: Sequence[object],
+        extensions: Sequence[
+            tuple[Hashable | None, Callable[[Sequence[object]], Hashable]]
+        ],
+    ) -> bool:
+        """Key ``signature`` on what the trace of ``bound_kernel`` keys and
+        the schema of the signature lacks: ``extensions``
+        (``_bind_specialization_extensions``).
+
+        The first binding of a signature publishes the extractors of its
+        trace as the signature's schema (``_create_bound_kernel_cache_key``).
+        A later binding of the signature can trace another program and key
+        what that schema does not hold: a value that only its branch
+        ``hl.specialize``s, a tensor descriptor guard of a load that only it
+        makes, the trusted host modes, a runtime input specialization.  Its
+        key would not hold that value, and the binding would serve the calls
+        that differ in it, with the value of its bind in its code.  The
+        schema gets the extractors that it lacks
+        (``BoundKernel._described_specialize_extra`` says which a later
+        binding adds).  The bindings that the cache holds for the signature
+        leave it: what the new extractors give for the arguments that they
+        were bound with is not known, and their calls bind again, against
+        the extended schema.
+
+        Called under the bind lock by the bind that constructs
+        ``bound_kernel``, before the cache holds it.  True when the schema
+        changed.
+        """
+        added = {
+            descriptor: extractor
+            for descriptor, extractor in extensions
+            if descriptor is not None
+        }
+        was_extended = signature in self._bind_extended_signatures
+        if added:
+            # Before the schema holds them: a key that names its extras
+            # (``_extra_result_namer``) finds the name of every extractor of
+            # the schema that it reads.  Not for a runtime input
+            # specialization alone, which a later binding has always added,
+            # in the order of the process's binds.
+            with self._specialize_extra_lock:
+                self._bind_specialization_descriptors[signature].update(added)
+                self._bind_extended_signatures.add(signature)
+        extended = False
+        try:
+            # Publish only after construction succeeds. The existing
+            # extension path invalidates cached/prepared schemas and evicts
+            # earlier bindings whose new facts are unknown.
+            extended = self._extend_bound_kernel_specializations(
+                bound_kernel,
+                signature,
+                [extractor for _descriptor, extractor in extensions],
+                args,
+                creating=True,
+            )
+        finally:
+            if added and not extended:
+                # The schema is as it was: so is what it is known to key.
+                with self._specialize_extra_lock:
+                    known = self._bind_specialization_descriptors[signature]
+                    for descriptor in added:
+                        del known[descriptor]
+                    if not was_extended:
+                        self._bind_extended_signatures.discard(signature)
+        return extended
 
     def _extend_bound_kernel_specializations(
         self,
@@ -2896,6 +4073,11 @@ class Kernel(Generic[_R]):
             # which its metadata in the prefix does not pin, and an index-less
             # accelerator device resolves against the current device.
             memoizable = True
+            # What the device of the call can depend on beyond the key of
+            # the arguments: the accelerator devices without an index among
+            # them, as they are given or in a container, and the dicts of
+            # more than one entry (``_nested_fast_dispatch_key``).
+            device_lookups: list[object] = []
             for index, a in enumerate(args):
                 t = type(a)
                 annotation = (
@@ -2949,12 +4131,9 @@ class Kernel(Generic[_R]):
                     device = cast("torch.device", a)
                     # (Even behind a tensor, which ``_find_device`` would find
                     # first: rare enough to stay conservative.)
-                    if device.index is None and device.type not in (
-                        "cpu",
-                        "meta",
-                        "mps",
-                    ):
+                    if _follows_current_device(device):
                         memoizable = False
+                        device_lookups.append(device)
                 elif (
                     t is tuple
                     or t is list
@@ -2965,6 +4144,7 @@ class Kernel(Generic[_R]):
                     nested = _nested_fast_dispatch_key(
                         a,
                         specialize_numeric=annotation is ConstExpr,
+                        device_lookups=device_lookups,
                     )
                     if nested is None:
                         return None
@@ -3007,6 +4187,16 @@ class Kernel(Generic[_R]):
             if has_fragment:
                 if (fragment_aliases := _input_fragment_aliases(args)) is not None:
                     key.append(("input_fragment_aliases", fragment_aliases))
+            if (
+                device_lookups
+                # (A leading tensor is the device of the call.)
+                and not (tensors and tensors[0] is args[0])
+                and _device_lookups_are_open(device_lookups)
+            ):
+                # The device that the full key resolves now: the binding of
+                # one current device is not that of another, nor is that of
+                # the device that another order of a dict puts first.
+                key.append(("argument_device", _resolved_argument_device(args)))
             prefix = tuple(key)
             if signature is None:
                 if not self._has_specialization_extras:
@@ -3137,8 +4327,11 @@ class Kernel(Generic[_R]):
         Build a cheap dispatch key for the fast-path cache in ``__call__``.
 
         The key records exact per-argument metadata (dtype/shape/stride/device
-        for tensors), exact values for specialized arguments, and types for
-        ordinary runtime numeric values. It refines the full specialization
+        for tensors), exact values for specialized arguments, types for
+        ordinary runtime numeric values, and the device of the call where
+        the arguments leave it open (``_resolved_argument_device``: an
+        index-less accelerator device, or a dict whose order decides among
+        several devices). It refines the full specialization
         key: any two argument lists that produce different full keys also
         produce different fast keys. That makes it safe to map a fast key
         directly to the BoundKernel that a full ``bind()`` resolved for the
@@ -3178,6 +4371,18 @@ class Kernel(Generic[_R]):
     ) -> tuple[_PreparedCall | None, bool] | None:
         """Validate and construct eager fast paths from one runtime snapshot."""
         try:
+            if len(args) < self._keyed_default_args:
+                # The call set out before a reading of the defaults found
+                # that it leaves out one which keys differently by now
+                # (``_read_keyed_default_args``).  No fast path is built
+                # from it: it is bound again, with its defaults.
+                return None
+            if len(args) < self._num_params and not self._default_codes_hold(len(args)):
+                # Nor from a call that leaves out a function whose code
+                # object is no longer the one that its alias, and with it
+                # ``bound``, was made for (``_default_codes``): its next
+                # bind makes the alias anew.
+                return None
             if bound.env.requires_fresh_binding:
                 return None
             if fast_entry.specialization_generation != self._specialization_generation:
@@ -3297,6 +4502,25 @@ class Kernel(Generic[_R]):
         self._validate_structural_policy()
         with measure("Kernel.bind"):
             args = self._validate_bind_args(args)
+            if len(args) < self._num_params:
+                if len(args) < self._read_keyed_default_args():
+                    # No alias: the signature of the arguments as given says
+                    # nothing of a default that keys differently by now.
+                    args = self.normalize_args(*args)
+                elif not self._default_codes_hold(len(args)):
+                    # The alias of the call is of another code object than a
+                    # function that the call leaves out has now.  Without
+                    # that alias the call is bound below as the call that
+                    # passes its defaults, and gets its alias anew.  The
+                    # renewal hashes and compares the signatures of earlier
+                    # calls, which hold what a ``key=`` function returned.
+                    try:
+                        self._renew_default_codes()
+                    except RecursionError as error:
+                        raise self._endless_read(error) from error
+            # Counted once: ``bind`` takes a tuple of a subclass as it is, and
+            # its length is its class's to answer.
+            given = len(args)
             dist_initialized = dist.is_initialized()
             try:
                 is_distributed = self._compute_is_distributed(
@@ -3305,6 +4529,9 @@ class Kernel(Generic[_R]):
                 signature = self._base_specialization_key(
                     args, is_distributed=is_distributed
                 )
+                # Ahead of the lookups of the signature: what they find is
+                # read again below where the generation has moved since.
+                generation = self._specialization_generation
                 # The lookups hash the key and compare it with the keys of
                 # earlier binds, by the ``==`` of a constexpr's value.
                 cache_key = self._get_bound_kernel_cache_key(args, signature)
@@ -3313,21 +4540,55 @@ class Kernel(Generic[_R]):
                     if cache_key is None
                     else self._bound_kernels.get(cache_key, None)
                 )
+                # One more such lookup: whether a renewal of the default
+                # codes left this signature without a list
+                # (``_renewed_signatures``), for the publication below.
+                renewed = (
+                    bool(self._renewed_signatures)
+                    and signature in self._renewed_signatures
+                )
             except RecursionError as error:
                 raise self._endless_read(error) from error
             created = False
             if bound_kernel is None:
                 normalized_args: tuple[object, ...] = self.normalize_args(*args)
                 extra_fns: list[Callable[[Sequence[object]], Hashable]] | None = None
-                if len(normalized_args) != len(args):
+                if len(normalized_args) != given:
                     # we had default args that needed to be applied
                     bound_kernel = self._bind(normalized_args)
                     if bound_kernel.env.requires_fresh_binding:
                         return bound_kernel
+                    if not self._keyed_over_default_codes(bound_kernel, given):
+                        # Another thread assigned to the ``__code__`` of a
+                        # function that the call leaves out, after the
+                        # comparison above: the binding is of the call as
+                        # it was keyed then, and not of the code objects
+                        # that the record holds.  The call gets it without
+                        # an alias and without an entry under its own
+                        # signature, and its next bind compares again.
+                        return bound_kernel
+                    if self._specialization_generation != generation:
+                        # The bind above changed what this signature is
+                        # keyed on.  Or a bind inside this one, which code of
+                        # the caller's can make (a ``key=`` function, the
+                        # class of the arguments), renewed the default codes
+                        # and took this signature's list.  The key and the
+                        # mark are read again, by lookups as above.
+                        try:
+                            if cache_key is not None:
+                                cache_key = self._get_bound_kernel_cache_key(
+                                    args, signature
+                                )
+                            renewed = (
+                                bool(self._renewed_signatures)
+                                and signature in self._renewed_signatures
+                            )
+                        except RecursionError as error:
+                            raise self._endless_read(error) from error
                     canonical_signature = bound_kernel._base_spec_key
                     alias = self._specialization_aliases.get(signature)
                     if alias is None:
-                        trailing_defaults = normalized_args[len(args) :]
+                        trailing_defaults = normalized_args[given:]
                         alias = _SpecializationAlias(
                             self._specialize_extra,
                             canonical_signature,
@@ -3351,21 +4612,20 @@ class Kernel(Generic[_R]):
                     # No nonce or growing cache: opaque identity decisions get
                     # a fresh unmanaged binding for this exact invocation.
                     return bound_kernel
-                if created and bound_kernel._pending_runtime_specialization_keys:
-                    extensions: list[Callable[[Sequence[object]], Hashable]] = [
-                        extractor
-                        for extractor in bound_kernel._specialize_extra()
-                        if isinstance(extractor, _RuntimeInputSpecializationExtractor)
-                        and extractor.specialization_key
-                        in bound_kernel._pending_runtime_specialization_keys
-                    ]
-                    # Publish only after construction succeeds. The existing
-                    # extension path invalidates cached/prepared schemas and
-                    # evicts earlier bindings whose new facts are unknown.
-                    self._extend_bound_kernel_specializations(
-                        bound_kernel, signature, extensions, args, creating=True
+                if created:
+                    # Read before either schema changes: a trace that the
+                    # extras cannot key is refused here.
+                    extensions = self._bind_specialization_extensions(
+                        bound_kernel, signature
                     )
-                    cache_key = self._get_bound_kernel_cache_key(args, signature)
+                    if self._extend_compiler_seed_specializations(
+                        bound_kernel, signature
+                    ):
+                        cache_key = self._get_bound_kernel_cache_key(args, signature)
+                    if self._extend_bind_specializations(
+                        bound_kernel, signature, args, extensions
+                    ):
+                        cache_key = self._get_bound_kernel_cache_key(args, signature)
                 if cache_key is None:
                     cache_key = self._create_bound_kernel_cache_key(
                         bound_kernel,
@@ -3375,7 +4635,24 @@ class Kernel(Generic[_R]):
                         snapshot_runtime_results=(
                             signature == bound_kernel._base_spec_key
                         ),
+                        renewed=renewed,
                     )
+                    if renewed:
+                        # The signature has a list again, where a renewal
+                        # of the default codes left it without one.  What
+                        # was keyed from no schema meanwhile went with the
+                        # generation, which the installing step advanced
+                        # (``_create_bound_kernel_cache_key``).  Taking the
+                        # mark off compares the signature with the
+                        # remembered ones once more.  A comparison that does
+                        # not end leaves the mark, under which
+                        # ``specialization_key`` keys the call as the call
+                        # that passes its defaults, whose binding it gets.
+                        with self._specialize_extra_lock:
+                            try:
+                                self._renewed_signatures.discard(signature)
+                            except RecursionError as error:
+                                raise self._endless_read(error) from error
                 elif signature == bound_kernel._base_spec_key:
                     published_extra_fns = self._specialize_extra.get(signature)
                     if published_extra_fns is not None:
@@ -3510,10 +4787,71 @@ class Kernel(Generic[_R]):
         Returns:
             Hashable: A hashable key representing the specialization of the arguments.
         """
+        # As ``_bind`` keys the call: a tuple, with the defaults that it
+        # leaves out where one of them keys differently by now, or is a
+        # function with another code object than the alias of the call was
+        # made for (``_default_codes``; the next bind makes that alias
+        # anew, and this reads outside a bind).  The tuple is a read of the
+        # caller's sequence, whose iteration is its class's.
+        try:
+            args = tuple(args)
+        except RecursionError as error:
+            raise self._endless_read(error) from error
+        given = len(args)
+        if given < self._num_params and (
+            given < self._read_keyed_default_args()
+            or not self._default_codes_hold(given)
+        ):
+            args = self.normalize_args(*args)
         try:
             base = self._base_specialization_key(args)
-            extra_results = self._stable_specialization_extra_results(args, base)
-            compiler_seed_results = self._stable_compiler_seed_results(args, base)
+            if self._renewed_signatures and base in self._renewed_signatures:
+                # So it is where a bind of another call has read the new code
+                # since, and taken the alias and the schema of this signature
+                # (``_renew_default_codes``): until its own next bind, the call
+                # has neither, and stays the call that passes its defaults.
+                args = self.normalize_args(*args)
+                base = self._base_specialization_key(args)
+            extra_results, compiler_seed_results = self._stable_schema_results(
+                args, base, persistent=True
+            )
+            if len(args) < self._num_params and self._default_codes:
+                # The call kept a signature of its own, of a kernel with
+                # function defaults: it chose that signature above and read its
+                # schema in a second step.  A bind on another thread that read a
+                # new code object between the two took the schema
+                # (``_renew_default_codes``), and the results are then of no
+                # schema, without the values that the kernel specializes.
+                if extra_results is None:
+                    # No schema was read.  A signature that never had one has
+                    # none now and is not among the renewed ones.  One whose
+                    # schema a renewal took is among them, until a bind of the
+                    # call publishes a schema for it again; and that schema
+                    # goes with the next renewal.  Both are changed under the
+                    # schema lock, so both are read in one step under it: read
+                    # one after the other, the signature can be off the renewed
+                    # ones for the first and without a schema for the second.
+                    with self._specialize_extra_lock:
+                        taken = (
+                            base in self._renewed_signatures
+                            or base in self._specialize_extra
+                        )
+                else:
+                    # The schema that was read is of an alias.  A renewal
+                    # since then leaves the call without one.
+                    taken = base in self._renewed_signatures
+                if taken or not self._default_codes_hold(given):
+                    # The call is keyed once more, as the call that passes its
+                    # defaults, whose schema no renewal takes, and nothing is
+                    # read a third time: what else advances the generation (a
+                    # reset, the bind of another signature) is no reason to
+                    # read again, and a ``key=`` function runs in every
+                    # reading.
+                    args = self.normalize_args(*args)
+                    base = self._base_specialization_key(args)
+                    extra_results, compiler_seed_results = self._stable_schema_results(
+                        args, base, persistent=True
+                    )
         except RecursionError as error:
             raise self._endless_read(error) from error
         compiler_seed_key = (
@@ -3805,32 +5143,79 @@ class Kernel(Generic[_R]):
             except RecursionError as error:
                 raise self._endless_read(error) from error
 
+        # The bind of a later case can change what the signature of an earlier
+        # one is keyed on: a compiler fact that its binding registers
+        # (``_extend_compiler_seed_specializations``), a value that its
+        # trace specializes or a runtime specialization
+        # (``_extend_bind_specializations``, which takes the earlier
+        # binding out of the cache).  The inputs of the earlier case can
+        # then be those of another binding than the one that its bind
+        # returned, under another key.  The cases are bound and keyed again
+        # until a pass changes no schema: each is tuned and configured
+        # through the binding that the cache routes its inputs to, under a
+        # workload key that a repeated call computes as well.  A fresh
+        # binding is its case's own, for as long as no ``reset`` retires it.
         cases: list[tuple[BoundKernel[_R], tuple[object, ...]]] = []
         case_keys: list[tuple[object, ...]] = []
         fresh_bounds: list[tuple[BoundKernel[_R], Hashable | None]] = []
-        for case_index, normalized_args in enumerate(normalized_arg_sets):
-            try:
-                bound_kernel = self.bind(normalized_args)
-            except exc.NoTensorArgs as error:
-                raise exc.InvalidAPIUsage(
-                    "autotune_multi requires each argument set to have a device "
-                    f"discoverable by normal kernel binding; arg_sets[{case_index}] did not"
-                ) from error
-            try:
-                signature = self._base_specialization_key(normalized_args)
-                case_key = self._get_bound_kernel_cache_key(normalized_args, signature)
-            except RecursionError as error:
-                raise self._endless_read(error) from error
-            cases.append((bound_kernel, normalized_args))
-            if bound_kernel.env.requires_fresh_binding:
-                # Snapshot compatibility before code generation mutates any
-                # per-config facts. The property retains immutable keys only.
-                fresh_bounds.append((bound_kernel, bound_kernel._fresh_selection_key))
-                # Invocation-local only: the no-I/O wrapper below must not turn
-                # this ordinal into a persistent specialization identity.
-                case_keys.append(("fresh_case", case_index))
-            else:
-                assert case_key is not None
+        generation: int | None = None
+        while generation != self._specialization_generation:
+            generation = self._specialization_generation
+            bound_before = [bound_kernel for bound_kernel, _ in cases]
+            cases, case_keys, fresh_bounds = [], [], []
+            for case_index, normalized_args in enumerate(normalized_arg_sets):
+                bound_kernel = (
+                    bound_before[case_index] if case_index < len(bound_before) else None
+                )
+                if (
+                    bound_kernel is None
+                    or not bound_kernel.env.requires_fresh_binding
+                    or bound_kernel._reset_generation != self._reset_generation
+                ):
+                    try:
+                        bound_kernel = self.bind(normalized_args)
+                    except exc.NoTensorArgs as error:
+                        raise exc.InvalidAPIUsage(
+                            "autotune_multi requires each argument set to have a device "
+                            f"discoverable by normal kernel binding; arg_sets[{case_index}] did not"
+                        ) from error
+                cases.append((bound_kernel, normalized_args))
+                if bound_kernel.env.requires_fresh_binding:
+                    # Snapshot compatibility before code generation mutates any
+                    # per-config facts. The property retains immutable keys only.
+                    fresh_bounds.append(
+                        (bound_kernel, bound_kernel._fresh_selection_key)
+                    )
+                    # Invocation-local only: the no-I/O wrapper below must not
+                    # turn this ordinal into a persistent specialization
+                    # identity.
+                    case_keys.append(("fresh_case", case_index))
+                    continue
+                try:
+                    signature = self._base_specialization_key(normalized_args)
+                    case_key = self._get_bound_kernel_cache_key(
+                        normalized_args, signature, persistent=True
+                    )
+                except RecursionError as error:
+                    raise self._endless_read(error) from error
+                if case_key is None:
+                    # ``reset`` on another thread retired the binding and
+                    # took the schema that its bind published.  It moved the
+                    # generation: the cases are bound again.  Without a
+                    # reset the case has no key because its signature is
+                    # another one than at its bind, as a ``key=`` function
+                    # makes it that answers differently for the same
+                    # arguments.  Binding again would not end: the call
+                    # fails.
+                    if bound_kernel._reset_generation == self._reset_generation:
+                        raise exc.InvalidAPIUsage(
+                            f"autotune_multi could not key arg_sets[{case_index}] "
+                            "after binding it: the specialization key of its "
+                            "arguments changed between the two. A key= function "
+                            "must return the same key for the same arguments"
+                        )
+                    generation = None
+                    break
                 case_keys.append(
                     (
                         case_key.specialization_key,
@@ -4019,15 +5404,38 @@ class Kernel(Generic[_R]):
             and prepared.bound._run is not None
         ):
             return prepared.bound._run(*args)
+        default_codes_hold = True
+        if len(args) < self._num_params:
+            if len(args) < self._keyed_default_args:
+                # The fast paths key and guard the arguments that they are
+                # given, and this call leaves out a default that keys
+                # differently from call to call: it is the call that passes
+                # its defaults.  (Checked behind the prepared call, which is
+                # of all the arguments and matches none that leaves one out,
+                # so that a prepared hit does not pay for the comparison.)
+                return self(*self.normalize_args(*args))
+            if self._default_codes:
+                # The fast key holds nothing of a function that the call
+                # leaves out, and the entries of the dispatch cache are of
+                # the code object that is recorded for it.  Where the
+                # function has another by now, none of them serves the
+                # call (under capture a hit is launched as it is found): it
+                # goes on to its bind, which outside capture makes its
+                # alias anew.
+                default_codes_hold = self._default_codes_hold(len(args))
         # Runtime specialization extractors can inspect pointers/storage offsets.
         # Capture may reuse metadata-only entries; legacy Dynamo integration
         # needs their compiled launchers and cannot trace isolated binding.
-        if self._dispatch_cache and (
-            not is_compiling
-            or all(
-                _capture_safe_specialization(extractor)
-                for extractors in self._specialize_extra.values()
-                for extractor in extractors
+        if (
+            default_codes_hold
+            and self._dispatch_cache
+            and (
+                not is_compiling
+                or all(
+                    _capture_safe_specialization(extractor)
+                    for extractors in self._specialize_extra.values()
+                    for extractor in extractors
+                )
             )
         ):
             # Fast path: repeat call with argument metadata seen before. The
@@ -4127,6 +5535,12 @@ class Kernel(Generic[_R]):
                 return cast("_R", result)
             return self.bind(args)(*args)
         bound = self.bind(args)
+        if len(args) < self._keyed_default_args:
+            # The bind read the defaults again and found one that keys
+            # differently by now (``_read_keyed_default_args``).  It bound
+            # the call that passes its defaults, which is the call to launch
+            # and to publish as well.
+            args = self.normalize_args(*args)
         if bound.env.requires_fresh_binding:
             return bound._call_with_bound_args(*args)
         result = bound(*args)
@@ -4221,6 +5635,9 @@ class Kernel(Generic[_R]):
                 self._specialize_extra = {}
                 self._compiler_seed_specialize_extra = {}
                 self._specialization_aliases = {}
+                self._renewed_signatures = set()
+                self._bind_specialization_descriptors = {}
+                self._bind_extended_signatures = set()
                 self._cute_grouped_static_tail_extra_descriptors = {}
                 self._cute_reduction_extent_descriptors = {}
                 self._late_descriptor_extractors = {}
@@ -4310,6 +5727,20 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 kernel._base_specialization_key(args, is_distributed=is_distributed)
                 if base_spec_key is None
                 else base_spec_key
+            )
+            # The exact sizes and strides of the inputs of the bind, where
+            # the kernel's cache may come to key this binding on them: a
+            # later binding of its signature can register that fact
+            # (``Kernel._extend_compiler_seed_specializations``).  A
+            # static-shape signature holds them already.  A binding of
+            # reference mode traces nothing, so none of its kernel registers
+            # a fact and the record would be read by no one.
+            self._bind_input_tensor_metadata: tuple[Hashable, ...] | None = (
+                _input_tensor_metadata(args, kernel._constexpr_params)
+                if cache_managed
+                and not kernel.settings.static_shapes
+                and not is_ref_mode_enabled(kernel.settings)
+                else None
             )
         except RecursionError as error:
             raise kernel._endless_read(error) from error
@@ -4561,6 +5992,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         | self.env.compiler_fact_specialization_facts,
                         self.settings.persistent_reserved_sms,
                         static_shapes=self.settings.static_shapes,
+                        constexpr_params=kernel._constexpr_params,
                     )
                 )
                 self._compiler_seed_specialization_results = tuple(
@@ -4610,6 +6042,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     size = fake_arg.size(dim)
                     if isinstance(size, torch.SymInt):
                         self.env.specialized_vars.update(_symint_free_symbols(size))
+
+    def _compiler_seed_result_at_bind(
+        self, extractor: _CompilerSeedSpecializationExtractor
+    ) -> Hashable:
+        """What ``extractor`` gives for the arguments of the bind, for the
+        key of a binding that does not hold its fact
+        (``Kernel._extend_compiler_seed_specializations``): their sizes and
+        strides as the bind recorded them, and the SM count of their device,
+        which is asked now and is the same for the life of a process."""
+        if extractor.fact == "input_tensor_metadata":
+            return extractor.fact, self._bind_input_tensor_metadata
+        return extractor.for_device(self.env.device)
 
     @property
     def env(self) -> CompileEnvironment:  # pyrefly: ignore[bad-override]
@@ -5557,6 +7001,36 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         Returns:
             list[Callable[[Sequence[object]], Hashable]]: A list of functions that generate extra specialization keys.
         """
+        # Unbound: a stand-in with the fields of a binding, as tests pass to
+        # this method, has no other method of the class.
+        return [
+            extractor
+            for _descriptor, extractor in BoundKernel._described_specialize_extra(self)
+        ]
+
+    def _described_specialize_extra(
+        self, *, later: bool = False
+    ) -> list[tuple[Hashable | None, Callable[[Sequence[object]], Hashable]]]:
+        """``_specialize_extra`` with a descriptor of what each function
+        keys, which is the same for every binding of the kernel whose trace
+        keys it: the input value that the trace specializes, by its source;
+        a tensor descriptor guard by its source and its classes; the trusted
+        host modes.  A later binding of a signature whose trace keys what
+        the schema of the signature lacks adds it by its descriptor
+        (``Kernel._extend_bind_specializations``).  None for a runtime input
+        specialization, which is compared by its own key
+        (``Kernel._runtime_specialization_extensions``).
+
+        ``later`` is for such a binding, and leaves out a size that its
+        trace collapsed as a singleton (``CompileEnvironment.singleton_vars``)
+        where a guard fact that holds at the bind pins that size to its
+        value: the fact keys it for every binding of the signature
+        (``_guarded_input_facts``), the bindings that the cache holds
+        included, which adding the exact size would take out of it.  A
+        collapsed size that is an expression of an input size (the
+        ``(n + 7) // 8`` elements of ``x[:, ::8]``) has no such fact for
+        ``n``, which is added like any specialized value.
+        """
         tensor_descriptor_layout_guards = self.env.tensor_descriptor_layout_guards
         tensor_descriptor_alignment_guards = getattr(
             self.env, "tensor_descriptor_alignment_guards", {}
@@ -5574,7 +7048,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         def make_extractor(v: Source) -> Callable[[Sequence[object]], Hashable]:
             if isinstance(v, TensorPropertySource):
                 index = v.idx
-                assert index is not None
+                if index is None:
+                    # A storage offset: neither a size nor a stride.
+                    raise exc.SpecializeArgType(v)
                 inner = make_extractor(v.base)
                 if v.prop == TensorProperty.SIZE:
 
@@ -5644,9 +7120,28 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         arg_name_to_index: dict[str, int] = {
             n: i for i, n in enumerate(self.kernel.signature.parameters.keys())
         }
-        extractors: list[Callable[[Sequence[object]], Hashable]] = []
+        extractors: list[
+            tuple[Hashable | None, Callable[[Sequence[object]], Hashable]]
+        ] = []
         extracted_strides: set[TensorPropertySource] = set()
+        # The singleton sizes that a guard fact of this binding pins to a
+        # constant: an equality that holds at the bind.  One that does not
+        # (a masked load's "the size is 0") says only what the size is not.
+        fact_pinned: set[sympy.Expr] = set()
+        if later and self.env.singleton_vars:
+            for fact in self._guarded_input_facts():
+                guard = cast("_GuardedInputFact", fact.extractor)
+                if (
+                    guard.lhs in self.env.singleton_vars
+                    and guard.equal
+                    and not guard.block
+                    and not guard.rhs.free_symbols
+                    and guard.bound_value(self.env) is True
+                ):
+                    fact_pinned.add(guard.lhs)
         for v in sorted(self.env.specialized_vars, key=lambda v: v.name):
+            if v in fact_pinned:
+                continue
             sources = self.env.shape_env.var_to_sources.get(v)
             if not sources:
                 raise exc.TypeInferenceError(
@@ -5658,7 +7153,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             extractor = make_extractor(source)
             if isinstance(source, TensorPropertySource):
                 extractor = PreparedMetadataSpecializationExtractor(extractor)
-            extractors.append(extractor)
+            extractors.append((("value", source), extractor))
             if (
                 isinstance(source, TensorPropertySource)
                 and source.prop == TensorProperty.STRIDE
@@ -5669,7 +7164,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             if source in extracted_strides:
                 continue
             extractors.append(
-                PreparedMetadataSpecializationExtractor(make_extractor(source))
+                (
+                    ("value", source),
+                    PreparedMetadataSpecializationExtractor(make_extractor(source)),
+                )
             )
         candidate_configs: tuple[Config, ...] | None
         if tensor_descriptor_layout_guards or tensor_descriptor_alignment_guards:
@@ -5762,6 +7260,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             if not indexed and not guard.native_packed_mxfp8:
                 continue
             extract_tensor = make_extractor(source)
+            # Only the native lowering reads this guard: it keys the
+            # classes empty, one and more, not every block size's.
+            extent_cap = descriptor_extent_cap(guard) if indexed else 2
 
             def td_layout_extractor(
                 args: Sequence[object],
@@ -5770,11 +7271,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 ] = extract_tensor,
                 _ndim: int = guard.ndim,
                 _element_size: int = guard.element_size,
-                # Only the native lowering reads this guard: it keys the
-                # classes empty, one and more, not every block size's.
-                _extent_cap: int | None = (
-                    descriptor_extent_cap(guard) if indexed else 2
-                ),
+                _extent_cap: int | None = extent_cap,
             ) -> Hashable:
                 tensor = cast("torch.Tensor", _extract_tensor(args))
                 if tensor.ndim != _ndim:
@@ -5799,7 +7296,16 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 )
 
             extractors.append(
-                PreparedMetadataSpecializationExtractor(td_layout_extractor)
+                (
+                    (
+                        "tensor_descriptor_layout",
+                        source,
+                        guard.ndim,
+                        guard.element_size,
+                        extent_cap,
+                    ),
+                    PreparedMetadataSpecializationExtractor(td_layout_extractor),
+                )
             )
 
         for (source, view), guard in sorted(
@@ -5824,7 +7330,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             )
             if descriptor or prefetch:
                 extractors.append(
-                    _TensorDescriptorAlignmentExtractor(make_extractor(source), view)
+                    (
+                        ("tensor_descriptor_alignment", source, view),
+                        _TensorDescriptorAlignmentExtractor(
+                            make_extractor(source), view
+                        ),
+                    )
                 )
 
         for key, specialization in sorted(
@@ -5835,17 +7346,20 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             )
 
             extractors.append(
-                _RuntimeInputSpecializationExtractor(
-                    source_extractors,
-                    specialization.classifier,
-                    frozenset(specialization.reusable_tensor_properties),
-                    key,
-                    specialization.prepared_guard_factory,
-                    specialization,
+                (
+                    None,
+                    _RuntimeInputSpecializationExtractor(
+                        source_extractors,
+                        specialization.classifier,
+                        frozenset(specialization.reusable_tensor_properties),
+                        key,
+                        specialization.prepared_guard_factory,
+                        specialization,
+                    ),
                 )
             )
         if self.env.torch_mode_sensitive:
-            extractors.append(_HostModesTrustedExtractor())
+            extractors.append((("host_modes_trusted",), _HostModesTrustedExtractor()))
         return extractors
 
     def _publish_guarded_input_facts(self) -> None:
@@ -6076,18 +7590,38 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     self, derived_again, runtime_args
                 ):
                     return
-            new_extractors = [
-                make_extractor(descriptor) for descriptor in new_descriptors
-            ]
-            if self.kernel._extend_bound_kernel_specializations(
-                self,
-                signature,
-                new_extractors,
-                runtime_args,
-                outside_call=outside_call,
-            ):
+            # One extractor for a descriptor, which names it; a descriptor
+            # that code generation gives twice gets a slot for each.
+            new_extractors = {
+                descriptor: make_extractor(descriptor) for descriptor in new_descriptors
+            }
+            previous = {
+                descriptor: keyed_by[descriptor]
+                for descriptor in new_extractors
+                if descriptor in keyed_by
+            }
+            # Before the schema holds them, and under the schema lock: a key
+            # that names its extras (``Kernel._extra_result_namer``) finds
+            # the name of every extractor of the schema that it reads.
+            with self.kernel._specialize_extra_lock:
+                keyed_by.update(new_extractors)
+            published = False
+            try:
+                published = self.kernel._extend_bound_kernel_specializations(
+                    self,
+                    signature,
+                    [new_extractors[descriptor] for descriptor in new_descriptors],
+                    runtime_args,
+                    outside_call=outside_call,
+                )
+            finally:
+                if not published:
+                    with self.kernel._specialize_extra_lock:
+                        for descriptor in new_extractors:
+                            del keyed_by[descriptor]
+                        keyed_by.update(previous)
+            if published:
                 seen.update(new_descriptors)
-                keyed_by.update(zip(new_descriptors, new_extractors, strict=True))
 
     def _descriptor_memory_ops(self, config: Config) -> frozenset[int]:
         """The facts' ``indexing_index`` (``memory_op_facts``) of the loads
@@ -6336,13 +7870,25 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             and self._run is not None
         ):
             return self._run(*args)
+        if len(args) < self.kernel._keyed_default_args:
+            # As ``Kernel.__call__``: the call that passes its defaults,
+            # which a prepared call of this binding is built from.
+            return self._call_with_bound_args(*self.kernel.normalize_args(*args))
 
         if self._cache_managed and self._compiler_seed_specialization_extractors:
+            # With the defaults that the call leaves out, as the key of its
+            # signature reads the facts (``Kernel._compiler_seed_values``):
+            # the device and the tensors of the bind can be among them.
+            fact_args = (
+                args
+                if len(args) == self.kernel._num_params
+                else self.kernel.normalize_args(*args)
+            )
             try:
                 device_results: tuple[Hashable | None, ...] | None = None
                 new_compiler_seed_device = False
                 if self._compiler_seed_device_resolver is not None:
-                    device = self._compiler_seed_device_resolver(args)
+                    device = self._compiler_seed_device_resolver(fact_args)
                     device_results = self._compiler_seed_device_results.get(device)
                     if device_results is None:
                         new_compiler_seed_device = True
@@ -6357,7 +7903,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         self._compiler_seed_device_results[device] = device_results
                 compiler_seed_results = tuple(
                     (
-                        extractor(args)
+                        extractor(fact_args)
                         if extractor.fact == "input_tensor_metadata"
                         else cast("tuple[Hashable | None, ...]", device_results)[index]
                     )

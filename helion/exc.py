@@ -261,7 +261,7 @@ class StackTensorDevPtrOnHost(BaseError):
 
 class StackTensorDevPtrDtype(BaseError):
     message = (
-        "StackTensor must be created from a dev_ptr tensor of dtype int64. Got: {0!s}"
+        "StackTensor must be created from a dev_ptr tensor of dtype uint64. Got: {0!s}"
     )
 
 

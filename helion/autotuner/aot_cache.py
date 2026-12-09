@@ -2124,6 +2124,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self.kernel,
             tuple(self.args),
             self.kernel.kernel._base_specialization_key(self.args),
+            persistent=True,
         )
 
     def _list_cache_entries(self) -> Sequence[tuple[str, LooseAutotuneCacheKey]]:
