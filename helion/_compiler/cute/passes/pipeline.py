@@ -1955,6 +1955,40 @@ def _guard_lanes(s: _KernelDefState) -> None:
     )
 
 
+def _renamed_tensors_and_disjoint(
+    s: _KernelDefState,
+) -> tuple[dict[str, torch.Tensor], set[frozenset[str]]]:
+    """Renamed kernel tensor arguments and proven-disjoint tensor pairs."""
+    ctx = s.ctx
+    renamed = ctx.rename_groups
+    tensors = {
+        renamed.get(argument.name, argument.name): argument.fake_value
+        for argument in s.param_args
+        if isinstance(argument, TensorArg)
+        and not isinstance(argument, TensorDescriptorArg)
+    }
+    disjoint = {
+        frozenset(renamed.get(name, name) for name in pair)
+        for pair in ctx.proven_disjoint_tensor_pairs
+    }
+    return tensors, disjoint
+
+
+def _hoist_vector_broadcast_loads(s: _KernelDefState) -> None:
+    from ..hoist_vector_broadcast_loads import hoist_vector_broadcast_loads
+
+    ctx = s.ctx
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+    s.definition.body = hoist_vector_broadcast_loads(
+        s.definition.body,
+        tensors=tensors,
+        proven_disjoint_tensor_pairs=disjoint,
+        constexpr_values=ctx.constexpr_values,
+        launch=_launch_extents(s),
+        new_var=ctx.new_var,
+    )
+
+
 def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
     """The keyword arguments ``stage_cta_loads`` and ``stage_cta_stores``
     share: the kernel's tensors and what codegen proved of them."""
@@ -1964,20 +1998,13 @@ def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
 
     ctx = s.ctx
     renamed = ctx.rename_groups
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
     return {
-        "tensors": {
-            renamed.get(argument.name, argument.name): argument.fake_value
-            for argument in s.param_args
-            if isinstance(argument, TensorArg)
-            and not isinstance(argument, TensorDescriptorArg)
-        },
+        "tensors": tensors,
         "base_aligned": lambda tensor: cute_tensor_base_is_aligned(
             ctx.env, tensor, PACKET_BYTES
         ),
-        "proven_disjoint_tensor_pairs": {
-            frozenset(renamed.get(name, name) for name in pair)
-            for pair in ctx.proven_disjoint_tensor_pairs
-        },
+        "proven_disjoint_tensor_pairs": disjoint,
         "proven_tensor_stride_values": {
             (renamed.get(name, name), dim): value
             for (name, dim), value in ctx.proven_tensor_stride_values.items()
@@ -2543,6 +2570,15 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # Before ``hint_element_loads``: the run ahead of a store ends at a
         # call the relocation proofs do not know, the hinted helpers among
         # them.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "hoist_vector_broadcast_loads",
+        _always,
+        _hoist_vector_broadcast_loads,
+        # After ``guard_lanes`` so packet hoists and store staging stay intact;
+        # before ``predicate_element_loads`` and ``hint_element_loads`` so the
+        # hoisted plain/conditional scalar loads still receive cache policies.
         requires=(RENAMED,),
     ),
     KernelDefPass(
