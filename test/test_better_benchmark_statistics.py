@@ -1,6 +1,7 @@
-"""Batch statistics of the split BatchNorm ports of the better-benchmark study.
+"""Statistics of the better-benchmark ports that take them in fp64.
 
-Inductor's kernels for these repros run Welford recurrences in fp32. The
+Twelve of them are split BatchNorm training ports. Inductor's kernels for
+these repros run Welford recurrences in fp32. The
 ports take each block's sum and its second moment about a pivot in fp64
 instead, pass them on in fp64, and round only what they return or store in
 fp32 (``benchmarks/cute/better_benchmark/PORTING.md``, "Counts and
@@ -10,12 +11,38 @@ statistics a port returns with the float64 statistics of the activation
 (the graph's math, its scalars the fp32 constants they are in the graph's
 fp32 ops): on bf16 activations that are not centered (ReLU outputs, a coarse
 grid, sparse channels, a large offset, small values whose variance is 0.38
-of the eps 1e-5 of three ports and 0.004 of the other two's 1e-3), where fp32
+of the eps 1e-5 of seven ports and 0.004 of the other five's 1e-3), where fp32
 means carry the bias of a rounded reciprocal, fp32 sums of squared
 deviations round one way and fp32 partials lose what few-row blocks need;
 with an infinity, and with finite values whose squares overflow fp32; and on
 partials and fp32 activations whose common offset is a million times their
-spread, where moments that are not taken about a pivot cancel.
+spread, where moments that are not taken about a pivot cancel. One port
+(``var_mean_841c9dfd6146``) takes the statistics of an fp32 sum of two
+activations: its kernels read the same values in fp32.
+
+Six ports take fp64 statistics in other forms and have structures and tests
+of their own, on the same inputs: a BatchNorm whose one kernel loops over
+each channel's elements (``LOOPED_BATCHNORMS``); two LayerNorms whose one
+kernel takes the statistics of each row of an fp32 sum (``LAYERNORMS``); and
+a LayerNorm and two InstanceNorms that split like the BatchNorms and whose
+fp64 statistics end at the fp32 mean and m2 that their combine stores
+(``SPLITS``).
+
+One port sums in fp64 without taking statistics (``LONG_SPLIT_SUM``): its
+split kernels add the fp32 terms of blocks of 55797 elements to fp64
+accumulators, because fp32 accumulators fail the anchored gate at configs
+the search can pick, and
+``test_the_long_split_blocks_sum_to_their_float64_sums_rounded_once`` holds
+every cell of its workspaces to the float64 sum of its block's terms,
+rounded once, at three configs: the default one, one whose CuTe threads fold
+several lanes and are summed across threads, and one that adds a block's
+terms in order.
+
+The split kernels of the BatchNorm backward ports in ``PADDED_SPLIT_SUMS``
+multiply a gradient by an input shifted by a saved mean, in blocks whose last
+one is partial. ``test_a_lane_past_the_data_adds_nothing_to_a_split_sum``
+holds the lanes past the end of a channel's data to adding nothing, also
+where the saved mean is infinite.
 """
 
 from __future__ import annotations
@@ -28,9 +55,11 @@ from benchmarks.cute.better_benchmark import common
 import pytest
 import torch
 
+import helion
 from helion._testing import DEVICE
 from helion._testing import onlyOn
 from helion._testing import output_only
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion.runtime.settings import _get_backend
 
@@ -58,6 +87,11 @@ KEEP = 0.9
 # A level's partials: each block's sum, mean, m2 and count.
 _Partials = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 _Bounds = list[tuple[int, int]]
+# What a looped LayerNorm port returns: the fp32 sum it normalizes, each
+# row's rstd, and each row's mean or, in its place, the normalized sum.
+_RowStatistics = tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None
+]
 
 
 @functools.cache
@@ -113,10 +147,18 @@ def _affine(channels: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _forward_one(
-    mean: int, rstd: int
+    mean: int,
+    rstd: int,
+    *,
+    contiguous: bool = False,
+    max_pool: bool = False,
+    shortcut: bool = False,
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
     """``forward`` of a port with one BatchNorm, whose outputs ``mean`` and
-    ``rstd`` are the batch statistics."""
+    ``rstd`` are the batch statistics; ``max_pool`` for a port whose inputs
+    end with the kernel size and the stride of the max pooling behind it,
+    ``shortcut`` for one whose last input is the block's shortcut, which it
+    adds to the normalized activation."""
 
     def run(
         port: types.ModuleType,
@@ -124,8 +166,51 @@ def _forward_one(
         running_mean: torch.Tensor,
         running_var: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        outputs = port.forward([x, running_mean, running_var, *_affine(x.size(1))])
+        if contiguous:
+            x = x.contiguous()
+        inputs = [x, running_mean, running_var, *_affine(x.size(1))]
+        if max_pool:
+            # The repros' shape parameters: a 3x3 window, stride 2.
+            inputs += [[3, 3], [2, 2]]
+        if shortcut:
+            inputs.append(torch.zeros_like(x))
+        outputs = port.forward(inputs)
         return outputs[mean].reshape(-1), outputs[rstd].reshape(-1)
+
+    return run
+
+
+def _forward_residual(
+    add: int, rstd: int, centered: int
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+    """``forward`` of a port whose BatchNorm reads the fp32 sum of an fp32 and
+    a bf16 activation: here the two halves of the test activation, which
+    both dtypes hold exactly, so that the sum is that activation. The port
+    returns the sum (output ``add``) and ``add - mean`` (``centered``) in
+    fp32 and no mean, which is read back from an element where that
+    subtraction is exact: where the sum is zero, or within a quarter of the
+    mean (Sterbenz)."""
+
+    def run(
+        port: types.ModuleType,
+        x: torch.Tensor,
+        running_mean: torch.Tensor,
+        running_var: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        c = x.size(1)
+        half = (x * 0.5).contiguous(memory_format=torch.channels_last)
+        inputs = [half.to(torch.float32), half, running_mean, running_var]
+        outputs = port.forward([*inputs, *_affine(c)])
+        total, shifted = (
+            outputs[i].permute(0, 2, 3, 1).reshape(-1, c).to(torch.float64)
+            for i in (add, centered)
+        )
+        mean = total - shifted
+        # A channel with an infinity has a NaN mean in every element.
+        exact = (total == 0) | (shifted.abs() <= 0.25 * mean.abs()) | mean.isnan()
+        assert exact.any(dim=0).all()
+        first = exact.to(torch.int8).argmax(dim=0, keepdim=True)
+        return mean.gather(0, first)[0].to(torch.float32), outputs[rstd].reshape(-1)
 
     return run
 
@@ -158,12 +243,78 @@ def _forward_two(
     return run
 
 
+def _forward_layernorm(
+    add: int,
+    rstd: int,
+    *,
+    mean: int | None = None,
+    normalized: int | None = None,
+    rstd_divisor: float = 1.0,
+    dropout: bool = False,
+) -> Callable[..., _RowStatistics]:
+    """``forward`` of a port whose one kernel adds a bf16 ``[rows, hidden]``
+    activation to an fp32 one and normalizes each row of the sum: the fp32
+    sum it stores (output ``add``), each row's rstd (output ``rstd``, which
+    the graph divides by ``rstd_divisor``, a power of two) and its mean
+    (output ``mean``) or, where the graph returns ``(sum - mean) * rstd`` in
+    the mean's place, that product (output ``normalized``). ``dropout`` for a
+    port that drops elements of the bf16 activation first: the random
+    tensor's shape is one more shape parameter, and the mask's seeds are
+    drawn from PyTorch's global generator, which is seeded here."""
+
+    def run(
+        port: types.ModuleType, x: torch.Tensor, residual: torch.Tensor
+    ) -> _RowStatistics:
+        rows, hidden = x.shape
+        stream = [8, rows // 8, hidden]
+        # The shape parameters: of the bf16 activation's view, of the random
+        # tensor, and of the normalized output's view.
+        shapes = [stream, stream] if dropout else [stream]
+        if dropout:
+            torch.manual_seed(hidden)
+        outputs = port.forward(
+            [x, residual.view(stream), *_affine(hidden), *shapes, [rows, hidden]]
+        )
+        return (
+            outputs[add].reshape(rows, hidden),
+            outputs[rstd].reshape(rows) * rstd_divisor,
+            None if mean is None else outputs[mean].reshape(rows),
+            None if normalized is None else outputs[normalized].reshape(rows, hidden),
+        )
+
+    return run
+
+
 # The fp32 reciprocals of the row counts below are off by 0.7 to 1.0 times
 # 2**-24, so a mean or a variance divided with fp32 `/` is biased. Where a
 # block is a dim of a view, `reduction_loops=[8]` adds its rows in eight
 # chains per channel; the looped kernels add chunks of 16 rows and of 2
-# partials, and the last block of each of their levels is partial. The
-# unbiased-variance factors are the graphs' literals.
+# partials. Each eps and unbiased-variance factor is the literal of the
+# port's graph.
+#
+# Twelve ports, one case each: ports share no code. Each module holds its own
+# copy of the statistics kernels, its own scalars and its own `forward`, so
+# only a port's own case holds it to fp64 moments about a pivot. The first
+# five have every variant of the kernels between them: a first level over a
+# dim of a view (42fad1ece813, 0efb69a14422, 5a1b8c788e4b), over looped rows
+# (e790938418f4, its last block partial) and over looped elements that
+# straddle images (5cc92f5d49c1); a second level over a dim of a view
+# (5a1b8c788e4b) and a looped one (e790938418f4, its last block partial); and
+# both last kernels. The other seven repeat those kernels, comments aside,
+# under other graph literals and in other `forward`s, and their cases run
+# them on level structures that the five do not have:
+# - 0e86f1318633 and 302622e401f9 put a first level over a dim of a view
+#   under a looped second level, whose last block is partial in one and the
+#   only block, with fewer partials than it takes, in the other; `forward`
+#   reads a max pooling's sizes;
+# - 2e254a2827d8, 88858c55c3b4 and ceb5c315290a loop both levels: over a
+#   last block of a single row and a second level without a partial block;
+#   over blocks of 500 rows and of 3 partials, a chunk and a half; over
+#   blocks of 12 rows, less than a chunk, and the port's own 119 partials;
+# - 4b4d0668d167 loops over elements in 13 blocks, the port's own count, and
+#   its `forward` has one BatchNorm on a contiguous NCHW activation;
+# - 841c9dfd6146 reads fp32 rows, the sum of two activations that a kernel
+#   of `forward` adds first, and returns no mean.
 PORTS: dict[str, _Port] = {
     # 64 blocks of 120 rows.
     "var_mean_42fad1ece813": _Port(
@@ -249,6 +400,304 @@ PORTS: dict[str, _Port] = {
         image=(4, 32, 32),  # forward: 4 blocks of 1024 elements
         forward_statistics=_forward_two(mean=4, rstd=0, contiguous=True, pooled=False),
     ),
+    # 63 blocks of 61 rows, then 2 blocks of 25 partials and one of 13.
+    "var_mean_0e86f1318633": _Port(
+        rows=63 * 61,
+        levels=[_bounds(63 * 61, 61), _bounds(63, 25)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_row_partials,
+            (x.view(63, 61, x.size(1)),),
+            block_sizes=[4, 16],
+            reduction_loops=[8],
+        ),
+        second_level=lambda port, partials: output_only(
+            port.bn_welford_combine_partials, (*partials, 25), block_sizes=[4, 16, 2]
+        ),
+        last_level="bn_stats_running_update",
+        eps=1e-3,
+        unbias=1.0000003615393043,
+        # forward: 2 blocks of 2016 rows, one of 2 partials. The pooled 2 x 5
+        # images take a default max-pool tile of 4096 elements, as the other
+        # ports' do: (7, 24, 24) took 32768, past the scratch space of an Intel
+        # GPU thread (ocloc: 283008 of 262144 bytes).
+        image=(56, 6, 12),
+        forward_statistics=_forward_one(mean=0, rstd=1, max_pool=True),
+    ),
+    # 95 blocks of 42 rows and one of a single row, its pivot alone; then 4
+    # blocks of 24 partials.
+    "var_mean_2e254a2827d8": _Port(
+        rows=95 * 42 + 1,
+        levels=[_bounds(95 * 42 + 1, 42), _bounds(96, 24)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_row_partials, (x, 42), block_sizes=[16, 16, 16]
+        ),
+        second_level=lambda port, partials: output_only(
+            port.bn_welford_combine_partials, (*partials, 24), block_sizes=[4, 16, 2]
+        ),
+        last_level="bn_stats_running_update",
+        eps=1e-5,
+        unbias=1.0001594642002871,
+        image=(10, 14, 14),  # forward: 2 blocks of 680 rows and one of 600
+        forward_statistics=_forward_one(mean=0, rstd=1),
+    ),
+    # 61 blocks of 64 rows, then one block of the 61 partials, which takes 64.
+    "var_mean_302622e401f9": _Port(
+        rows=61 * 64,
+        levels=[_bounds(61 * 64, 64), _bounds(61, 64)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_row_partials,
+            (x.view(61, 64, x.size(1)),),
+            block_sizes=[4, 16],
+            reduction_loops=[8],
+        ),
+        second_level=lambda port, partials: output_only(
+            port.bn_welford_combine_partials, (*partials, 64), block_sizes=[4, 16, 2]
+        ),
+        last_level="bn_stats_running_update",
+        eps=1e-3,
+        unbias=1.00000154979411,
+        # forward: 568 blocks of 5 rows, then 4 of 114 partials and one of 112
+        image=(71, 5, 8),
+        forward_statistics=_forward_one(mean=0, rstd=1, max_pool=True),
+    ),
+    # 9 images of 441 elements per channel in 13 blocks: twelve of 306
+    # elements and one of 297, which straddle the images.
+    "var_mean_4b4d0668d167": _Port(
+        rows=9 * 441,
+        levels=[_bounds(9 * 441, 306)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_partials,
+            (x.view(9, 441, x.size(1)), 13),
+            block_sizes=[4, 16, 16],
+        ),
+        last_level="bn_welford_combine_update",
+        eps=1e-5,
+        unbias=1.0000049824865598,
+        image=(4, 22, 22),  # forward: 12 blocks of 149 elements and one of 148
+        forward_statistics=_forward_one(mean=0, rstd=1, contiguous=True, max_pool=True),
+    ),
+    # 60 blocks of 67 fp32 rows, then 4 blocks of 15 partials.
+    "var_mean_841c9dfd6146": _Port(
+        rows=60 * 67,
+        levels=[_bounds(60 * 67, 67), _bounds(60, 15)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_row_partials,
+            (x.to(torch.float32).view(60, 67, x.size(1)),),
+            block_sizes=[4, 16],
+            reduction_loops=[8],
+        ),
+        second_level=lambda port, partials: port.bn_welford_combine_partials(
+            *(p.view(4, 15, p.size(1)) for p in partials)
+        ),
+        last_level="bn_stats_running_update",
+        eps=1e-5,
+        unbias=1.0001594642002871,
+        image=(14, 16, 16),  # forward: 512 blocks of 7 rows, 4 of 128 partials
+        forward_statistics=_forward_residual(add=0, rstd=1, centered=3),
+    ),
+    # 7 blocks of 500 rows and one of 315, then 2 blocks of 3 partials and
+    # one of 2.
+    "var_mean_88858c55c3b4": _Port(
+        rows=7 * 500 + 315,
+        levels=[_bounds(7 * 500 + 315, 500), _bounds(8, 3)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_row_partials, (x, 500), block_sizes=[16, 16, 16]
+        ),
+        second_level=lambda port, partials: output_only(
+            port.bn_welford_combine_partials, (*partials, 3), block_sizes=[4, 16, 2]
+        ),
+        last_level="bn_stats_running_update",
+        eps=1e-5,
+        unbias=1.0001220852154804,
+        image=(5, 20, 20),  # forward: 2 blocks of 888 rows and one of 224
+        forward_statistics=_forward_one(mean=0, rstd=1),
+    ),
+    # 323 blocks of 12 rows and one of 8, then 2 blocks of 119 partials and
+    # one of 86.
+    "var_mean_ceb5c315290a": _Port(
+        rows=323 * 12 + 8,
+        levels=[_bounds(323 * 12 + 8, 12), _bounds(324, 119)],
+        first_level=lambda port, x: output_only(
+            port.bn_welford_row_partials, (x, 12), block_sizes=[16, 16, 16]
+        ),
+        second_level=lambda port, partials: output_only(
+            port.bn_welford_combine_partials, (*partials, 119), block_sizes=[4, 16, 2]
+        ),
+        last_level="bn_stats_running_update",
+        eps=1e-3,
+        unbias=1.00000996502277,
+        image=(10, 18, 18),  # forward: 2 blocks of 1360 rows and one of 520
+        forward_statistics=_forward_one(mean=0, rstd=1),
+    ),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class _LoopedBatchNorm:
+    """A BatchNorm port whose one kernel loops over each channel's elements,
+    takes their statistics and normalizes with them. ``eps``, ``unbias``,
+    ``image`` and ``forward_statistics`` are `_Port`'s."""
+
+    eps: float
+    unbias: float
+    image: tuple[int, int, int]
+    forward_statistics: Callable[
+        [types.ModuleType, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor],
+    ]
+
+
+# One more case of the forward test, for a port without split levels; two
+# tests of their own run its kernel at block sizes of their choice.
+LOOPED_BATCHNORMS: dict[str, _LoopedBatchNorm] = {
+    "var_mean_0c1c9fc832f4": _LoopedBatchNorm(
+        eps=1e-5,
+        unbias=1.0001627869119323,
+        image=(7, 17, 17),  # forward: 2023 elements per channel
+        forward_statistics=_forward_one(mean=2, rstd=0, contiguous=True, shortcut=True),
+    ),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class _LayerNorm:
+    """A LayerNorm port whose one kernel adds a bf16 and an fp32 activation,
+    takes the statistics of each row of the fp32 sum and normalizes it.
+    ``hidden`` is a row's length, whose fp32 reciprocal is off like those of
+    the row counts above, and ``eps`` the graph's literal;
+    ``forward_statistics`` runs ``forward`` on the two ``[rows, hidden]``
+    activations."""
+
+    hidden: int
+    eps: float
+    forward_statistics: Callable[
+        [types.ModuleType, torch.Tensor, torch.Tensor], _RowStatistics
+    ]
+
+
+LAYERNORMS: dict[str, _LayerNorm] = {
+    # The graph returns the fp32 sum, (sum - mean) * rstd and rstd / 2048.
+    "var_mean_749a69fc18a5": _LayerNorm(
+        hidden=1920,
+        eps=1e-5,
+        forward_statistics=_forward_layernorm(
+            add=0, rstd=3, normalized=1, rstd_divisor=2048.0
+        ),
+    ),
+    # The graph returns the dropout's seeds and mask, the fp32 sum, the mean
+    # and rstd.
+    "var_mean_bc6c8d6fc71e": _LayerNorm(
+        hidden=1872,
+        eps=1e-5,
+        forward_statistics=_forward_layernorm(add=2, rstd=4, mean=3, dropout=True),
+    ),
+}
+
+# The config of the LayerNorm ports' kernels on Triton: a row per program on
+# eight warps, their default on H100 and B200, where the reduction seed is
+# promoted. On other GPUs (the A10G) Helion's default is its base config, 32
+# rows on four warps, and there var_mean_bc6c8d6fc71e's kernel, which draws a
+# Philox number for each of the 2048 lanes of a row (some 960 int64
+# statements), holds 512 draws per thread: an 11.8 MB PTX, which ptxas takes
+# minutes over.
+_LAYERNORM_CONFIG = helion.Config(block_sizes=[1], num_warps=8)
+
+
+@functools.cache
+def _layernorm_port(repro: str) -> types.ModuleType:
+    """The LayerNorm port of ``repro`` on the backend under test, its kernel
+    at ``_LAYERNORM_CONFIG`` on Triton, loaded once per test process."""
+    port = common.load_port(repro, _get_backend())
+    if _get_backend() == "triton":
+        for name, kernel in common.port_kernels(port).items():
+            pinned = helion.kernel(
+                kernel.fn, config=_LAYERNORM_CONFIG, settings=kernel.settings
+            )
+            setattr(port, name, pinned)
+    return port
+
+
+@dataclasses.dataclass(frozen=True)
+class _Split:
+    """How to run the statistics kernels of a split LayerNorm or
+    InstanceNorm port. Its combine stores each group's mean and m2 (the sum
+    of squared deviations) in fp32, and the fp64 statistics end there: the
+    kernel that normalizes divides m2 by the count, adds eps and takes rsqrt
+    in fp32, the statements of Inductor's kernel on the same fp32 inputs.
+
+    ``rows`` and ``levels`` are `_Port`'s, with one level. ``first_level``
+    runs the partials kernel on a ``[rows, groups]`` activation, whose
+    columns are a LayerNorm's rows or an InstanceNorm's channels, and returns
+    its partials as ``[blocks, groups]``; ``combine`` runs the combine on
+    such partials and returns each group's mean and m2.
+    """
+
+    rows: int
+    levels: list[_Bounds]
+    first_level: Callable[[types.ModuleType, torch.Tensor], _Partials]
+    combine: Callable[[types.ModuleType, _Partials], tuple[torch.Tensor, torch.Tensor]]
+
+
+def _instance_partials(
+    splits: int,
+) -> Callable[[types.ModuleType, torch.Tensor], _Partials]:
+    """The partials kernel of an InstanceNorm port, whose blocks are the rows
+    of the ``[channels * splits, elements]`` view of a contiguous
+    activation."""
+
+    def run(port: types.ModuleType, x: torch.Tensor) -> _Partials:
+        rows, channels = x.shape
+        blocks = x.t().contiguous().view(channels * splits, rows // splits)
+        partials = output_only(
+            port.in_welford_partials, (blocks,), block_sizes=[16], reduction_loops=[8]
+        )
+        sums, means, m2, weight = (p.view(channels, splits).t() for p in partials)
+        return sums, means, m2, weight
+
+    return run
+
+
+def _instance_combine(
+    port: types.ModuleType, partials: _Partials
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The combine of an InstanceNorm port, which reads the partials as
+    ``[channels, splits]``."""
+    return port.in_welford_combine(*(p.t().contiguous() for p in partials))
+
+
+# Three ports, one case each, for the reason of the twelve above: a port's
+# kernels are its own copy. The LayerNorm's blocks are a dim of a
+# ``[blocks, elements, rows]`` view and its combine reads ``[blocks, rows]``;
+# the InstanceNorms' blocks are rows of ``[channels * blocks, elements]`` and
+# their combines read ``[channels, blocks]``, here with the ports' 8 blocks
+# and with 16. The configs and the row counts are chosen as those above.
+SPLITS: dict[str, _Split] = {
+    # 3 blocks of 1281 elements, the port's number of blocks.
+    "var_mean_0b4143d6fc46": _Split(
+        rows=3 * 1281,
+        levels=[_bounds(3 * 1281, 1281)],
+        first_level=lambda port, x: output_only(
+            port.ln_welford_partials,
+            (x.view(3, 1281, x.size(1)),),
+            block_sizes=[4, 16],
+            reduction_loops=[8],
+        ),
+        combine=lambda port, partials: port.ln_welford_combine(*partials),
+    ),
+    # 8 blocks of 482 elements.
+    "var_mean_02476d05a5a4": _Split(
+        rows=8 * 482,
+        levels=[_bounds(8 * 482, 482)],
+        first_level=_instance_partials(8),
+        combine=_instance_combine,
+    ),
+    # 16 blocks of 255 elements.
+    "var_mean_129ad79a9b02": _Split(
+        rows=16 * 255,
+        levels=[_bounds(16 * 255, 255)],
+        first_level=_instance_partials(16),
+        combine=_instance_combine,
+    ),
 }
 
 
@@ -268,9 +717,8 @@ def _activation(rows: int) -> torch.Tensor:
         ),
     )
     # Small values, whose variance is about 2**-18 (3.8e-6): 0.004 of the eps
-    # 1e-3 of var_mean_42fad1ece813 and var_mean_mean_e790938418f4, where rstd
-    # follows eps, and 0.38 of the other three ports' 1e-5, where eps is the
-    # larger term of `var + eps`.
+    # 1e-3 of five ports, where rstd follows eps, and 0.38 of the other
+    # seven's 1e-5, where eps is the larger term of `var + eps`.
     x = torch.where(family == 4, 2.0**-9 * (z + 1.0), x)
     x[rows // 2 + 1, INFINITY] = float("inf")
     x[:, HUGE] = 1e25
@@ -412,12 +860,13 @@ def _last_level(
 
 
 def _statistics_of(
-    x64: torch.Tensor, spec: _Port
+    x64: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """float64 mean, variance and rstd of each channel of the rows ``x64``."""
+    """float64 mean, variance and rstd of each channel of the rows ``x64``,
+    with the graph's literal ``eps`` as the fp32 constant it is there."""
     exact_mean = x64.mean(dim=0)
     exact_var = x64.var(dim=0, correction=0)
-    return exact_mean, exact_var, torch.rsqrt(exact_var + _f32(spec.eps))
+    return exact_mean, exact_var, torch.rsqrt(exact_var + _f32(eps))
 
 
 @onlyOn(["cuda", "xpu"])
@@ -443,7 +892,7 @@ def test_every_kernel_stores_the_statistics_of_what_it_read(repro: str) -> None:
     # End to end: the mean and rstd are the activation's float64 statistics
     # rounded once (partials that were rounded to fp32 on the way would add
     # their own roundings, a few ulps where blocks have few rows).
-    exact_mean, _, exact_rstd = _statistics_of(x64[:, columns], spec)
+    exact_mean, _, exact_rstd = _statistics_of(x64[:, columns], spec.eps)
     _assert_correctly_rounded("mean", mean[columns], exact_mean)
     _assert_correctly_rounded("rstd", rstd[columns], exact_rstd)
 
@@ -485,14 +934,14 @@ def test_every_kernel_stores_the_statistics_of_what_it_read(repro: str) -> None:
 
 
 @onlyOn(["cuda", "xpu"])
-@pytest.mark.parametrize("repro", list(PORTS))
+@pytest.mark.parametrize("repro", [*PORTS, *SPLITS])
 def test_the_block_moments_are_taken_about_a_pivot(repro: str) -> None:
     # An fp32 activation whose offset is a million times its spread: sums of
     # the values and of their squares would lose the variance, where sums of
     # the deviations from one of the block's rows keep it. And an infinity
     # in a block's first row, the pivot, reaches the statistics as NaN like
     # any other.
-    spec = PORTS[repro]
+    spec = PORTS.get(repro) or SPLITS[repro]
     port = _port(repro)
     channels = 64
     generator = torch.Generator(device=DEVICE).manual_seed(spec.rows)
@@ -516,7 +965,7 @@ def test_the_block_moments_are_taken_about_a_pivot(repro: str) -> None:
 # jobs give every test.
 @pytest.mark.timeout(180)
 @onlyOn(["cuda", "xpu"])
-@pytest.mark.parametrize("repro", list(PORTS))
+@pytest.mark.parametrize("repro", [*PORTS, *LOOPED_BATCHNORMS])
 def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:
     # forward() end to end, on images that give its blocks few rows: every
     # statistic it returns or stores is the graph's math on the activation in
@@ -525,7 +974,7 @@ def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:
     # in fp32, an fp32 momentum update, fp32 rsqrt, or a scalar handed on as
     # the literal's fp64 value each leave elements that are not the rounded
     # value.
-    spec = PORTS[repro]
+    spec = PORTS.get(repro) or LOOPED_BATCHNORMS[repro]
     port = _port(repro)
     n, h, w = spec.image
     rows = _activation(n * h * w)
@@ -537,7 +986,7 @@ def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:
     finite = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
     finite[INFINITY] = False
     exact_mean, exact_var, exact_rstd = _statistics_of(
-        rows.to(torch.float64)[:, finite], spec
+        rows.to(torch.float64)[:, finite], spec.eps
     )
     unbias, momentum, keep = _f32(spec.unbias), _f32(MOMENTUM), _f32(KEEP)
     _assert_correctly_rounded("mean", mean[finite], exact_mean)
@@ -559,19 +1008,28 @@ def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:
 @onlyOn(["cuda", "xpu"])
 # The counts for which var_mean_var_mean_5cc92f5d49c1's four blocks of
 # ceil(count / 4) elements leave a block (three of them for one element)
-# past the end.
-@pytest.mark.parametrize("count", [1, 2, 3, 5, 6, 9])
-def test_a_block_past_the_end_has_no_weight(count: int) -> None:
+# past the end; and two for var_mean_4b4d0668d167's own copy of that kernel,
+# whose 13 blocks leave eight past 5 elements and six past 14.
+@pytest.mark.parametrize(
+    ("repro", "splits", "count"),
+    [
+        *(("var_mean_var_mean_5cc92f5d49c1", 4, n) for n in (1, 2, 3, 5, 6, 9)),
+        ("var_mean_4b4d0668d167", 13, 5),
+        ("var_mean_4b4d0668d167", 13, 14),
+    ],
+)
+def test_a_block_past_the_end_has_no_weight(
+    repro: str, splits: int, count: int
+) -> None:
     # Five elements in four blocks are two, two, one and none. A block past
     # the end stores zeros of zero weight, which the combine does not see.
-    repro = "var_mean_var_mean_5cc92f5d49c1"
     port = _port(repro)
     channels = 64
     generator = torch.Generator(device=DEVICE).manual_seed(count)
     z = torch.randn([count, channels], generator=generator, device=DEVICE)
     x = (z + 3.0).to(torch.bfloat16)
-    partials = port.bn_welford_partials(x.view(1, count, channels), 4)
-    block = (count + 3) // 4
+    partials = port.bn_welford_partials(x.view(1, count, channels), splits)
+    block = (count + splits - 1) // splits
     bounds = _bounds(count, block)
     exact = _block_moments(x.to(torch.float64), bounds)
     everything = torch.ones([channels], dtype=torch.bool, device=DEVICE)
@@ -581,7 +1039,7 @@ def test_a_block_past_the_end_has_no_weight(count: int) -> None:
     for name, stored in zip(("sum", "mean", "m2", "weight"), partials, strict=True):
         assert (stored[len(bounds) :] == 0).all(), name
     mean, rstd = _last_level("last level", PORTS[repro], port, partials, everything)
-    exact_mean, _, exact_rstd = _statistics_of(x.to(torch.float64), PORTS[repro])
+    exact_mean, _, exact_rstd = _statistics_of(x.to(torch.float64), PORTS[repro].eps)
     _assert_correctly_rounded("mean", mean, exact_mean)
     _assert_correctly_rounded("rstd", rstd, exact_rstd)
 
@@ -644,3 +1102,361 @@ def test_the_looped_kernels_sum_in_fp64_at_a_folding_config() -> None:
     )
     exact = _combined_moments(partials, _bounds(397, 128))
     _assert_partials("e790 level 1", combined, exact, everything)
+
+
+# The ports whose split kernel multiplies a gradient by an input shifted by
+# a saved mean, over blocks of rows or elements whose last one is partial.
+PADDED_SPLIT_SUMS = (
+    "sum_sum_643db2887a01",
+    "sum_sum_sum_ca662cf33758",
+    "sum_sum_sum_fb3a1658dadb",
+)
+
+
+def _padded_dot_partials(repro: str) -> tuple[int, int, list[torch.Tensor]]:
+    """What ``repro``'s split kernel stores for ``sum(grad * (x - mean))``
+    on two channels of ones that end five elements into their second block,
+    with a saved mean of +inf for the first channel and 0 for the second:
+    the block length, an element's gradient, and each workspace as
+    ``[channel, block]``."""
+    port = _port(repro)
+    fill = torch.zeros([], dtype=torch.bfloat16, device=DEVICE)
+    mean = torch.tensor([float("inf"), 0.0], device=DEVICE)
+    if repro == "sum_sum_sum_ca662cf33758":
+        # [C, elems] activations and [C, splits] workspaces.
+        block = port.ELEMS_PER_SPLIT
+        ones = torch.ones([2, block + 5], dtype=torch.bfloat16, device=DEVICE)
+        dot, _ = output_only(
+            port.relu_bn_bwd_partial_sums, (ones, fill, ones, ones, mean, block)
+        )
+        return block, 1, [dot]
+    block = port.ROWS_PER_SPLIT
+    ones = torch.ones([block + 5, 2], dtype=torch.bfloat16, device=DEVICE)
+    if repro == "sum_sum_sum_fb3a1658dadb":
+        # Two BatchNorms on the sum of two gradients.
+        dot_1, _, dot_2, _ = output_only(
+            port.relu_two_bn_bwd_partial_sums,
+            (ones, fill, ones, ones, ones, mean, ones, mean, block),
+        )
+        return block, 2, [dot_1.t(), dot_2.t()]
+    dot, _ = output_only(
+        port.relu_bn_bwd_partial_sums, (ones, fill, ones, ones, mean, block)
+    )
+    return block, 1, [dot.t()]
+
+
+# CUDA only, as the six tests below that carry skipIfNotCUDA: written and run
+# on CUDA, not tried on XPU; onlyOn needs an XPU run first.
+@skipIfNotCUDA()
+@pytest.mark.parametrize("repro", PADDED_SPLIT_SUMS)
+def test_a_lane_past_the_data_adds_nothing_to_a_split_sum(repro: str) -> None:
+    # A channel's last block is shorter than the others, and its lanes past
+    # the data load zeros. They add no term, also where the block's terms
+    # are infinite: with a saved mean of +inf and no zero gradient, every
+    # block of sum(grad * (x - mean)) is -inf as in the graph, where a lane
+    # that added 0 * inf would make the short block's sum NaN.
+    block, grad, workspaces = _padded_dot_partials(repro)
+    expected = [[float("-inf")] * 2, [float(grad * block), float(grad * 5)]]
+    for dot in workspaces:
+        assert dot.tolist() == expected
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("repro", list(SPLITS))
+def test_a_split_norm_stores_the_mean_and_m2_rounded_once(repro: str) -> None:
+    spec = SPLITS[repro]
+    port = _port(repro)
+    x = _activation(spec.rows)
+    x64 = x.to(torch.float64)
+    columns = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    columns[INFINITY] = False
+
+    # Each kernel against a float64 evaluation of what it read: the combine
+    # stores the mean and m2 of its partials, each rounded once.
+    first = spec.first_level(port, x)
+    _assert_partials("level 0", first, _block_moments(x64, spec.levels[0]), columns)
+    mean, m2 = spec.combine(port, first)
+    exact = _combined_moments(first, [(0, first[0].size(0))])
+    _assert_correctly_rounded("combine mean", mean[columns], exact[1][0, columns])
+    _assert_correctly_rounded("combine m2", m2[columns], exact[2][0, columns])
+
+    # End to end: the float64 mean and sum of squared deviations of the
+    # activation, rounded once. A constant channel has its value as the mean
+    # and no m2, however large the value; one huge element leaves a finite
+    # mean and an m2 past fp32's range, which rounds to infinity.
+    exact_mean = x64[:, columns].mean(dim=0)
+    exact_m2 = ((x64[:, columns] - exact_mean) ** 2).sum(dim=0)
+    _assert_correctly_rounded("mean", mean[columns], exact_mean)
+    _assert_correctly_rounded("m2", m2[columns], exact_m2)
+    huge = x[0, HUGE].to(torch.float32)
+    assert mean[HUGE] == huge and mean[CONSTANT] == 1000.0
+    assert m2[HUGE] == 0.0 and m2[CONSTANT] == 0.0
+    assert torch.isfinite(mean[HUGE_ONE]) and m2[HUGE_ONE] == float("inf")
+
+    # A block that holds an infinity stores NaN statistics, as Inductor's
+    # recurrence does (inf - inf), and so does the combine; the other blocks
+    # do not.
+    row = spec.rows // 2 + 1
+    block = next(i for i, (lo, hi) in enumerate(spec.levels[0]) if lo < row < hi)
+    others = [i for i in range(first[0].size(0)) if i != block]
+    assert torch.isnan(first[0][block, INFINITY])
+    assert not torch.isfinite(first[1][block, INFINITY])
+    assert torch.isnan(first[2][block, INFINITY])
+    for stored in first[:3]:
+        assert torch.isfinite(stored[others, INFINITY]).all()
+    assert torch.isnan(mean[INFINITY]) and torch.isnan(m2[INFINITY])
+
+    # The combine takes its second moment about a pivot too: partial means
+    # whose common offset is a million times their spread.
+    generator = torch.Generator(device=DEVICE).manual_seed(1)
+    noise = torch.randn(first[0].shape, generator=generator, device=DEVICE)
+    means = (2.0**20 + noise).to(torch.float32).to(torch.float64)
+    spread = torch.rand(first[0].shape, generator=generator, device=DEVICE) + 0.5
+    partials = (means * first[3], means, spread.to(torch.float64), first[3])
+    mean, m2 = spec.combine(port, partials)
+    exact = _combined_moments(partials, [(0, first[0].size(0))])
+    _assert_correctly_rounded("offset mean", mean, exact[1][0])
+    _assert_correctly_rounded("offset m2", m2, exact[2][0])
+
+
+def _row_statistics(
+    spec: _LayerNorm,
+    port: types.ModuleType,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    finite: torch.Tensor,
+) -> _RowStatistics:
+    """Run a LayerNorm port's ``forward`` and check what it returns of each
+    row in ``finite`` against the float64 statistics of the fp32 sum that it
+    stored, the graph's math with eps as its fp32 constant, rounded once."""
+    summed, rstd, mean, normalized = spec.forward_statistics(port, x, residual)
+    sums = summed[finite]
+    exact_mean, _, exact_rstd = _statistics_of(sums.to(torch.float64).t(), spec.eps)
+    _assert_correctly_rounded("rstd", rstd[finite], exact_rstd)
+    if mean is not None:
+        _assert_correctly_rounded("mean", mean[finite], exact_mean)
+    else:
+        # `(sum - mean) * rstd` are fp32 statements of the kernel, as of
+        # Inductor's: the correctly rounded mean and the rstd above give
+        # every element.
+        assert normalized is not None
+        centered = sums - exact_mean.to(torch.float32)[:, None]
+        expected = centered * rstd[finite][:, None]
+        assert torch.equal(normalized[finite], expected), "mean"
+    return summed, rstd, mean, normalized
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("repro", list(LAYERNORMS))
+def test_a_looped_layernorm_returns_its_rows_statistics_rounded_once(
+    repro: str,
+) -> None:
+    # forward() end to end. A row of the LayerNorm is a channel of the test
+    # activation, handed over as two halves, which bf16 and fp32 hold
+    # exactly: the sum is the activation, or behind a dropout the activation
+    # times 0.5 where it drops and times 1.0556 where it keeps. A row that
+    # holds an infinity gets NaN statistics.
+    spec = LAYERNORMS[repro]
+    port = _layernorm_port(repro)
+    half = (_activation(spec.hidden) * 0.5).t().contiguous()
+    finite = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    finite[INFINITY] = False
+    _, rstd, mean, normalized = _row_statistics(
+        spec, port, half, half.to(torch.float32), finite
+    )
+    lost = normalized if mean is None else mean
+    assert lost is not None
+    assert torch.isnan(rstd[INFINITY]) and torch.isnan(lost[INFINITY]).all()
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("repro", list(LAYERNORMS))
+def test_a_looped_layernorm_takes_its_moments_about_a_pivot(repro: str) -> None:
+    # Rows whose offset is a million times their spread: sums of the values
+    # and of their squares would lose the variance. They are the fp32 input,
+    # beside a bf16 input of zeros, so that the sum is the fp32 input with or
+    # without a dropout. And an infinity in a row's first element, the
+    # pivot, reaches the statistics as NaN like any other.
+    spec = LAYERNORMS[repro]
+    port = _layernorm_port(repro)
+    generator = torch.Generator(device=DEVICE).manual_seed(spec.hidden)
+    z = torch.randn([CHANNELS, spec.hidden], generator=generator, device=DEVICE)
+    residual = (2.0**20 + z).to(torch.float32)
+    residual[INFINITY, 0] = float("-inf")
+    x = torch.zeros_like(residual, dtype=torch.bfloat16)
+    finite = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    finite[INFINITY] = False
+    summed, rstd, _, _ = _row_statistics(spec, port, x, residual, finite)
+    assert torch.equal(summed, residual)
+    assert torch.isnan(rstd[INFINITY])
+
+
+def _looped_batchnorm(
+    x: torch.Tensor, columns: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the kernel of var_mean_0c1c9fc832f4 on a ``[count, channels]``
+    activation as 5 images, with block sizes of 64 for its two loops over a
+    channel's elements, and check the statistics it returns and stores for
+    ``columns`` against the float64 statistics of the activation, rounded
+    once; returns the mean and rstd."""
+    repro = "var_mean_0c1c9fc832f4"
+    spec, port = LOOPED_BATCHNORMS[repro], _port(repro)
+    count, channels = x.shape
+    images = x.view(5, count // 5, channels).permute(0, 2, 1).contiguous()
+    running_mean, running_var = _running_statistics(channels)
+    old_mean = running_mean.to(torch.float64)[columns]
+    old_var = running_var.to(torch.float64)[columns]
+    scalars = (port.EPS, port.MOMENTUM, port.KEEP, port.UNBIAS)
+    mean, rstd, _ = output_only(
+        port.bn_shortcut_add_relu,
+        (
+            images,
+            torch.zeros_like(images),
+            running_mean,
+            running_var,
+            *_affine(channels),
+            *scalars,
+        ),
+        block_sizes=[16, 64, 64],
+    )
+    exact_mean, exact_var, exact_rstd = _statistics_of(
+        x.to(torch.float64)[:, columns], spec.eps
+    )
+    unbias, momentum, keep = _f32(spec.unbias), _f32(MOMENTUM), _f32(KEEP)
+    _assert_correctly_rounded("mean", mean[columns], exact_mean)
+    _assert_correctly_rounded("rstd", rstd[columns], exact_rstd)
+    _assert_correctly_rounded(
+        "running_var",
+        running_var[columns],
+        exact_var * unbias * momentum + old_var * keep,
+    )
+    _assert_correctly_rounded(
+        "running_mean",
+        running_mean[columns],
+        mean[columns].to(torch.float64) * momentum + old_mean * keep,
+    )
+    return mean, rstd
+
+
+@skipIfNotCUDA()
+def test_the_looped_batchnorm_stores_the_statistics_of_what_it_read() -> None:
+    # 5 images of 767 elements per channel: 3835 elements, 59 blocks of 64
+    # and 59 more. A channel that holds an infinity gets NaN statistics;
+    # finite values never do, as in the split ports.
+    x = _activation(5 * 767)
+    columns = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    columns[INFINITY] = False
+    mean, rstd = _looped_batchnorm(x, columns)
+    assert torch.isnan(mean[INFINITY]) and torch.isnan(rstd[INFINITY])
+    huge = x[0, HUGE].to(torch.float32)
+    assert mean[HUGE] == huge and mean[CONSTANT] == 1000.0
+    assert rstd[HUGE] == rstd[CONSTANT] and torch.isfinite(rstd[CONSTANT])
+    assert torch.isfinite(mean[HUGE_ONE]) and rstd[HUGE_ONE] > 0
+
+
+@skipIfNotCUDA()
+def test_the_looped_batchnorm_takes_its_moments_about_a_pivot() -> None:
+    # An fp32 activation whose offset is a million times its spread, and an
+    # infinity in a channel's first element, the pivot.
+    channels = 64
+    generator = torch.Generator(device=DEVICE).manual_seed(5 * 767)
+    z = torch.randn([5 * 767, channels], generator=generator, device=DEVICE)
+    x = (2.0**20 + z).to(torch.float32)
+    x[0, INFINITY] = float("-inf")
+    columns = torch.ones([channels], dtype=torch.bool, device=DEVICE)
+    columns[INFINITY] = False
+    mean, rstd = _looped_batchnorm(x, columns)
+    assert torch.isnan(mean[INFINITY]) and torch.isnan(rstd[INFINITY])
+
+
+def _block_sums(values: torch.Tensor, block: int) -> torch.Tensor:
+    """float64 sums of each ``block`` consecutive elements of every row of
+    the float64 ``[channels, elems]`` ``values``, the last block partial:
+    ``[channels, splits]``."""
+    bounds = _bounds(values.size(1), block)
+    return torch.stack([values[:, lo:hi].sum(dim=1) for lo, hi in bounds], dim=1)
+
+
+# The port whose split kernels sum their blocks in fp64 accumulators
+# (PORTING.md, "Long split sums").
+LONG_SPLIT_SUM = "sum_sum_sum_ca662cf33758"
+
+
+def _long_split_block_sums(
+    config: dict,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """What the split kernels of ``LONG_SPLIT_SUM`` store in their three
+    workspaces at ``config`` and the float64 sums of their blocks' terms, by
+    the name of the sum: two blocks of 55797 elements and one of 1000 per
+    channel, of a ReLU backward (the gradient is zero where
+    ``relu_out <= 0``) whose gradient and centered input have means of 0,
+    0.5 and 2 standard deviations."""
+    port = _port(LONG_SPLIT_SUM)
+    channels, block = 12, port.ELEMS_PER_SPLIT
+    elems = 2 * block + 1000
+    generator = torch.Generator(device=DEVICE).manual_seed(block)
+
+    def randn() -> torch.Tensor:
+        return torch.randn([channels, elems], generator=generator, device=DEVICE)
+
+    offset = torch.tensor([0.0, 0.5, 2.0], device=DEVICE).repeat(channels // 3)
+    relu_out = randn().to(torch.bfloat16)
+    fill = torch.zeros([], dtype=torch.bfloat16, device=DEVICE)
+    grad_out = (offset[:, None] + randn()).to(torch.bfloat16)
+    saved_mean = torch.randn([channels], generator=generator, device=DEVICE)
+    bn_input = (saved_mean[:, None] + offset[:, None] + randn()).to(torch.bfloat16)
+    grad_input = (offset[:, None] + randn()).to(torch.bfloat16)
+    dot_partial, grad_partial = output_only(
+        port.relu_bn_bwd_partial_sums,
+        (relu_out, fill, grad_out, bn_input, saved_mean, block),
+        **config,
+    )
+    partial = output_only(port.grad_input_partial_sums, (grad_input, block), **config)
+    # The fp32 terms the kernels add, summed in float64.
+    grad = torch.where(relu_out.float() <= 0.0, fill.float(), grad_out.float())
+    terms = grad * (bn_input.float() - saved_mean[:, None])
+    return {
+        "sum(grad * (x - mean))": (
+            dot_partial,
+            _block_sums(terms.to(torch.float64), block),
+        ),
+        "sum(grad)": (grad_partial, _block_sums(grad.to(torch.float64), block)),
+        "sum(grad_input)": (
+            partial,
+            _block_sums(grad_input.to(torch.float64), block),
+        ),
+    }
+
+
+# The configs of the test below. At its shapes the default config gives
+# every lane of the element block an accumulator: on CuTe 16 lanes with a
+# thread each, on Triton thousands of lanes per step.
+# `folded` has four lanes per CuTe thread: each thread adds its lanes to one
+# accumulator and 16 threads' accumulators are summed across threads after
+# the loop (64 accumulators per cell on Triton, which ignores num_threads).
+# `in_order` adds a block's terms one by one to a single accumulator per
+# cell: one element per step and, on CuTe, one thread per cell.
+_LONG_SPLIT_CONFIGS = {
+    "default": {},
+    "folded": {"block_sizes": [64, 4, 4], "num_threads": [16, 4, 4]},
+    "in_order": {"block_sizes": [1, 4, 4]},
+}
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("layout", list(_LONG_SPLIT_CONFIGS))
+def test_the_long_split_blocks_sum_to_their_float64_sums_rounded_once(
+    layout: str,
+) -> None:
+    # Blocks of tens of thousands of terms that are not centered. Whatever
+    # order a config adds them in, the fp64 accumulators round at 2**-53 of
+    # the partial sums and hold each block's sum within that of its
+    # correctly rounded fp32 value. fp32 accumulators would not: one per
+    # block that adds each step's sum is off by up to 39 ulps (Triton) and
+    # 477 (CuTe) at the default config and by 640 with one element per step;
+    # one per lane of the element block, summed after the loop, by 33 and
+    # 137 at the default config and by about 600 with one element per step.
+    blocks = _long_split_block_sums(_LONG_SPLIT_CONFIGS[layout])
+    for what, (cells, exact) in blocks.items():
+        assert cells.shape == exact.shape, what
+        _assert_correctly_rounded(what, cells, exact)

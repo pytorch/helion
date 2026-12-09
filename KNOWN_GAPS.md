@@ -7147,6 +7147,48 @@ these labelled lines.
   of every `float8_e4m3fn` kernel hold bytes.
 - Pinned by: none.
 
+## cute-if-branch-load-slots
+
+- Area: CuTe backend, the `load_eviction_policies` slots of a kernel whose
+  device code has an `if` that the config's block sizes decide.
+  `ConfigSpec.memory_op_facts` and `DeviceIR.config_memory_op_facts` give
+  the slots, and what sets a policy by them reads a false fact: the
+  streaming-input and row-stream-retention seeds
+  (`_cute_streaming_input_cache_policies` in
+  `helion/_compiler/cute/autotune/heuristics/cute.py`,
+  `cute_row_stream_retention.py`) and the cache-hint polish of the
+  better-benchmark harness, which leaves such kernels' load policies out
+  (`polish.bound_hints`).
+- What is wrong: the facts number the loads of both branches of an `if`.
+  Where the block sizes decide its condition, the CuTe lowering emits the
+  live branch alone and numbers its loads without the other branch's, so
+  every load behind the `if` has an earlier slot in the code than its fact
+  gives it, and a policy set at a fact's slot lands on a later load.
+
+  ```python
+  for tile_m, tile_n in hl.tile([m, n]):
+      scale = b[tile_n]
+      if tile_n.block_size > 64:
+          scale = scale + s[tile_n]
+      out[tile_m, tile_n] = x[tile_m, tile_n] * scale[None, :] + b[tile_n][None, :]
+  ```
+
+  At `block_sizes=[8, 32]` the facts give `b` slot 0, `s` slot 1, `x` slot 2
+  and the second `b` slot 3. The generated code has three loads, and
+  `load_eviction_policies=["", "", "first", ""]` puts the policy on the
+  second load of `b`; `x` loads without one (rendered on the CPU). The
+  Triton lowering emits both branches and its slots are the facts'.
+- Since: on `main` when this entry was added; the docstrings of
+  `memory_op_facts` and `config_memory_op_fact_pairs` name it.
+- Why deferred: a fix renumbers the slots, either in the code (the CuTe
+  lowering counting the dropped branch's loads) or in the facts (leaving
+  them out for a config that drops the branch). Either changes which loads
+  the policy lists of existing configs of such kernels reach: their
+  generated code and timing change, pinned configs and autotune caches
+  among them, and the seeds above have to be measured again on a GPU.
+- Pinned by: `test/test_better_benchmark_polish.py`
+  (`test_a_pick_that_lowers_an_if_has_no_load_moves`).
+
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
 
 - Area: Triton scans over a load indexed by a non-power-of-two

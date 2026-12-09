@@ -2,8 +2,10 @@
 """Profile one implementation of a better-benchmark repro under Nsight Compute.
 
 Builds the implementation the way ``bench.py`` does (one of Inductor's
-compiles: default, coordinate descent or the options of
-``mode="max-autotune"``; the oracle; or a Helion port pinned to its
+compiles: default, coordinate descent, coordinate descent with multi-kernel
+reductions, the options of ``mode="max-autotune"`` or those without
+Inductor's bounds checks,
+``inductor_noassert``; the oracle; or a Helion port pinned to its
 autotuned decorators), warms it up, captures it in a CUDA graph as
 ``bench.py``'s timers do, and profiles one replay of the graph with ``ncu``
 (an implementation may take another path under capture: the dropout oracles
