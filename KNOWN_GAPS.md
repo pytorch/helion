@@ -6683,3 +6683,203 @@ these labelled lines.
   `test_gated_exact_math_matches_reference_on_gpu` and
   `test/test_cute_flash_gated_row_mma.py` (references with
   `_causal_keep`).
+
+## torch-compile-loses-the-leaves-of-container-arguments
+
+- Area: the capture of a Helion kernel's container arguments (tuples,
+  lists and dicts that hold a tensor) under torch.compile, on every
+  backend that captures kernels as the Helion HOP:
+  `call_function` and `_bind_param_tensors` in
+  `helion/_compiler/_dynamo/variables.py`, and `_rebuild_container_args`
+  and `plain_constant_args` in `helion/_compiler/_dynamo/higher_order_ops.py`.
+- What is wrong: measured with `torch.compile(..., backend="inductor",
+  fullgraph=True)`, CUDA tensors and fresh compiler caches on an MI350, on
+  origin/main and with `plain_constant_args`:
+  - A container argument is captured item by item, while
+    `_rebuild_container_args` unflattens the leaves of
+    `pytree.tree_flatten(var.as_proxy())`. A kernel taking
+    `arg: tuple[torch.Tensor, list[int]]`, called with `(y, [64])`,
+    raises `TypeError: unsupported argument type: immutable_list`: the
+    list is one item, which the graph node holds as an `immutable_list`
+    and the binding rejects. With the items turned back into lists as
+    well, the kernel received `[[8]]` for `(y, [8])` ("TypeInferenceError:
+    Eq not supported on SequenceType([SymIntType(u0)]) and LiteralType(8)"
+    from its `shape[0] == x.size(1)`).
+  - The tensors of a container argument are not tracked as mutated inputs
+    (`_bind_param_tensors` keeps the top-level tensor parameters). A kernel
+    taking `arg: tuple[torch.Tensor]` that writes `dst[tile] = 1.0` into
+    its tensor and returns None, called with `(dst,)` on a zero `dst`,
+    leaves `dst` and the compiled function's `dst.clone()` all zeros.
+    Because a call that binds could lose such a write, `plain_constant_args`
+    leaves every constant of a call with a container argument as the graph
+    node holds it, so its list and dict constants keep raising the
+    TypeError above.
+- Since: on `main` (`4c10a917f`) when this entry was added.
+- Why deferred: the fix is one traversal of a container argument that gives
+  the numbered leaves, the treespec and the names that mutation and alias
+  detection track, by pytree's rules (a symbolic `torch.Size` is one leaf,
+  named tuples and registered dataclasses are nodes, a named tuple's
+  treespec needs a serialized type name), with the tensors among the
+  leaves tracked as mutated inputs through the capture, functionalization
+  and Inductor's mutation outputs: a redesign of how the HOP captures
+  container arguments, which every backend's torch.compile path reads, the
+  first meaning of too large in `AGENTS.md` (Fix What You Find).
+- Pinned by: none.
+
+## inductor-rejects-a-named-tuple-constant-of-a-kernel
+
+- Area: a Helion kernel called with a named tuple as a constant argument
+  under `torch.compile` with Inductor, on every backend that captures
+  kernels as the Helion HOP: `HelionKernelVariable.call_function` in
+  `helion/_compiler/_dynamo/variables.py`, which puts the named tuple into
+  the HOP's `constant_args`, and `lower_helion_kernel` and
+  `_call_order_and_constant_repr` in
+  `helion/_compiler/_inductor/template_buffer.py`. The `aot_eager` backend
+  runs such calls.
+- What is wrong: with a CUDA tensor `x` of shape (4, 8),
+
+  ```python
+  class Cols(NamedTuple):
+      n: int
+
+  @helion.kernel(autotune_effort="none")
+  def k(x: torch.Tensor, spec: Cols) -> torch.Tensor:
+      out = torch.empty_like(x)
+      for tile in hl.tile(x.size()):
+          out[tile] = x[tile] + 1.0
+      return out
+
+  torch.compile(lambda x: k(x, Cols(8)), backend="inductor", fullgraph=True)(x)
+  ```
+
+  raises `InductorError: AssertionError: <class '__main__.Cols'> is not an
+  OpOverload`, and so does a named tuple with a list field
+  (`ShapeSpec([8])`). torch.fx's `Tracer.create_arg`
+  (`torch/fx/_symbolic_trace.py`), which Dynamo's and make_fx's tracers
+  inherit, makes a named tuple found among a node's arguments a
+  `call_function` node that constructs it, so the graph holds `cols =
+  Cols(8)` and the HOP's `constant_args = {'spec': cols}`; Inductor's
+  `GraphLowering.call_function` takes only OpOverloads and the targets it
+  has lowerings for. With `backend="aot_eager"` both calls return the
+  right result. Given lowerings for the two classes (in a probe, not in
+  the tree), the call fails further on: `ShapeSpec([8])`'s field reaches
+  the binding as an `immutable_list` (`TypeError: unsupported argument
+  type: immutable_list`), and `Cols(8)` binds, but
+  `_call_order_and_constant_repr` writes each constant into Inductor's
+  wrapper code as its `repr()`, here `triton_unk_fused_0(arg0_1,
+  Cols(n=8))`, which raises `NameError: name 'Cols' is not defined` when
+  the compiled function runs. Measured with CUDA tensors and fresh
+  compiler caches on an MI350, at origin/main and with
+  `plain_constant_args`, which leaves named tuples as they are.
+- Since: on `main` (`4c10a917f`) when this entry was added.
+- Why deferred: a fix has to carry a constant of a user's class from
+  Dynamo's graph into Inductor's generated wrapper code: keep it out of
+  FX's constructor node or lower that node, give its fields back as plain
+  lists and dicts, and give the wrapper, which Inductor writes as Python
+  source and its caches load in other processes, a reference to the class
+  where `repr()` is no source that the wrapper can run (a class defined in
+  a script's `__main__` or inside a function). That is a new way for the
+  HOP to pass constants other than literals into Inductor's output code,
+  which every backend's Inductor lowering and its caches read: a redesign
+  of how the HOP's constants reach generated code, the first meaning of
+  too large in `AGENTS.md` (Fix What You Find).
+- Pinned by: none.
+
+## mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size
+
+- Area: the dims of full slices beside device-loop factory tensors, on the
+  Triton backend. Type propagation pads a factory tensor of a static size
+  to the next power of two (`tensor_utils._PadTensorFactoryMode`), and an
+  op between that tensor and a full slice of the same extent pins the
+  slice's dim to the power of two.
+  `CompileEnvironment.renew_factory_pinned_extents` gives the slice a dim
+  of its own extent again only where `Backend.joins_factory_extents` asks
+  for it, which CuTe does for serial row nests and Triton never does.
+  `torch.mean`, `torch.var` and `torch.var_mean` over the pinned dim then
+  divide by the power of two. Pallas does not pad factory tensors; Metal
+  was not checked. `examples/rms_norm.py`'s `rms_norm_bwd` has the form.
+- What is wrong: with `x` of [64, 96] and `w` of [96],
+
+  ```python
+  n = hl.specialize(w.size(0))
+  for mb in hl.tile(x.size(0)):
+      acc = w.new_zeros(n)
+      x_m = x[mb, :]
+      out[mb, :] = x_m * x_m.mean(-1)[:, None] + acc[None, :]
+  ```
+
+  divides the mean by 128 (Triton backend, default config, code generated
+  on CPU) and is off by up to 0.28 against eager (FP32 `torch.randn`
+  inputs after `torch.manual_seed(0)`, Triton interpreter on CPU). The
+  variance forms are off by more: by 1.3 for
+  `out[mb, :] = x_m * torch.var(x_m, -1, unbiased=False)[:, None] + acc[None, :]`
+  and by 1.6 for `v, m = torch.var_mean(x_m, -1, unbiased=False)` with
+  `out[mb, :] = x_m * (v + m)[:, None] + acc[None, :]`, both with the
+  correction 0. Without the `+ acc[None, :]` (the tensor allocated and
+  stored on its own) the mean is right; `x.new_zeros(x.size(1))` without
+  `hl.specialize` pins the dim as well. The lowering's count of the
+  reduced elements (`_reduced_dim_extent` in
+  `helion/_compiler/inductor_lowering_extra.py`) receives the integer 128
+  for the joined forms and the unpadded dim's symbol for the other.
+  `rms_norm_bwd` adds into `weight.new_zeros(weight_shape)`
+  (`grad_w_m += ...`) beside
+  `(w_m * do_m * x_m).mean(-1)`, so on Triton its `grad_x` is wrong for a
+  hidden size that is no power of two while its weight gradient is right:
+  max-abs 0.22 against eager at (1000, 96) with the default config and 0.21
+  at (1024, 1100) with `block_sizes=[32, 1]` (the same inputs and
+  interpreter), with weight-gradient errors below 2e-5. The Triton tests of
+  `rms_norm_bwd` (`test/test_examples.py`, `test_rms_norm_bwd`, 2048
+  columns) and the `rms_norm-bwd` benchmark's hidden sizes are powers of
+  two. CuTe gives this kernel's slices their own extent
+  (`test/test_cute_resident_row_widths.py` renders it at 6144 columns
+  without an extent of 8192).
+- Since: on `main` (`4c10a917f`) when this entry was added.
+- Why deferred: by the time the reductions are lowered the joined dim is
+  the literal 128, which the lowering cannot tell from a dim of 128
+  elements: the reduction dim whose block-size entry records the extent
+  96 is tied to it only by the value 128 (as
+  `renew_factory_pinned_extents` finds it), so the count of the reduced
+  elements cannot be corrected in the lowering alone. The extent has to be
+  kept per dim when type propagation joins the slice with the padded
+  tensor, which is what giving Triton's full slices their own extent as
+  CuTe does amounts to (`renew_factory_pinned_extents` behind
+  `joins_factory_extents`). That changes the generated code of every
+  Triton kernel with a padded factory tensor beside a full slice,
+  including those that compute right today because no mean or variance
+  reads the dim (such as `layer_norm_bwd`, which divides its sums by `n`
+  itself), so judging it takes measurements of its own: the second
+  meaning of too large in `AGENTS.md` (Fix What You Find).
+  `rms_norm_bwd` stays as written, since the CuTe, Metal and
+  pretuned-kernel tests and benchmarks compile it. On Triton
+  `RMSNormFunction` launches `rms_norm_bwd_partials`, which divides the
+  row sum by N and so does not reach the defect; it launches
+  `rms_norm_bwd` on the other backends, and on Triton under
+  torch.compile.
+- Pinned by: none.
+
+## layer-norm-bwd-returns-the-bias-gradient-in-the-weights-dtype
+
+- Area: `examples/layer_norm.py`'s `layer_norm_bwd` called directly, on
+  every backend. `LayerNormFunction` does not reach it: for a bias of
+  another dtype than the weight's it asks its backward kernel for no bias
+  gradient and takes the column sums of `grad_out` itself, and
+  `layer_norm_bwd_sum_partials` takes the bias's dtype.
+- What is wrong: the kernel receives the weight but not the bias, and
+  returns the bias gradient in the weight's dtype
+  (`grad_bias_blocks.sum(0).to(weight.dtype)`), so for a bias of another
+  dtype the gradient is rounded to the weight's: with FP16 `x` of
+  [65536, 16] and weight of [16] and an all-ones FP16 output gradient,
+  `layer_norm_bwd(dy, x, mean, rstd, weight, True)` returns an FP16 bias
+  gradient of `inf` where each column sums to 65536, which an FP32 bias
+  would hold (default config, Triton interpreter on CPU, origin/main).
+- Since: on `main` (`4c10a917f`) when this entry was added.
+- Why deferred: the fix gives `layer_norm_bwd` the bias or its dtype, a
+  new argument and another host sum, in a kernel whose signature and host
+  sums the CuTe backend's host partial sums
+  (`test/test_cute_host_partial_sums.py`), the CuTe pretuned kernel
+  `pretuned_kernels/layer_norm_bwd_cute` and the Metal benchmark read, so
+  it alters the generated code of programs that work today in backends
+  this change does not otherwise touch, and judging it takes their
+  hardware: the second meaning of too large in `AGENTS.md` (Fix What You
+  Find).
+- Pinned by: none.

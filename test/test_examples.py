@@ -38,6 +38,7 @@ from helion._testing import import_path
 from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
+from helion._testing import output_only
 from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfFn
@@ -45,6 +46,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasInterpret
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
@@ -1131,6 +1133,61 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=1e-2,
         )
 
+    @skipIfNotTriton("RMSNormFunction launches rms_norm_bwd_partials on Triton")
+    def test_rms_norm_bwd_partials(self):
+        """The backward that RMSNormFunction launches on Triton: the partial
+        weight gradients of 67 blocks of 32 rows in tiles of 16 (the last
+        block 8 rows) and a gradient for the input whose hidden size is no
+        power of two, then the partials' sum in chunks of 16 rows and 64-wide
+        tiles (the last ones short), into the weight's dtype."""
+        mod = import_example("rms_norm")
+        self.assertTrue(mod._rms_norm_bwd_on_triton())
+        m, n, rows_per_block = 2120, 1000, 32
+        x = torch.randn([m, n], device=DEVICE)
+        weight = torch.randn([n], device=DEVICE)
+        grad_out = torch.randn([m, n], device=DEVICE)
+        # The fewest rows, a power of two, that make at most one block per
+        # compute unit for the Helion sum, and a quarter as many for ATen's.
+        num_sm = helion.runtime.get_num_sm(x.device)
+        for helion_sum, max_blocks in ((True, num_sm), (False, max(num_sm // 4, 1))):
+            rows = mod.rms_norm_bwd_rows_per_block(m, x.device, helion_sum)
+            self.assertEqual(rows, helion.next_power_of_2(rows))
+            self.assertLessEqual(helion.cdiv(m, rows), max_blocks)
+            if rows > 1:
+                self.assertGreater(helion.cdiv(m, rows // 2), max_blocks)
+        rsqrt = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5)
+        x_ref = x.detach().clone().requires_grad_(True)
+        weight_ref = weight.detach().clone().requires_grad_(True)
+        torch.nn.functional.rms_norm(x_ref, [n], weight_ref, 1e-5).backward(grad_out)
+        products = torch.nn.functional.pad(
+            x * grad_out * rsqrt, (0, 0, 0, -m % rows_per_block)
+        )
+        expected_blocks = products.view(-1, rows_per_block, n).sum(1)
+
+        grad_x, grad_weight_blocks = output_only(
+            mod.rms_norm_bwd_partials,
+            (grad_out, x, weight, rsqrt, rows_per_block),
+            block_sizes=[16],
+            num_warps=4,
+        )
+        torch.testing.assert_close(grad_x, x_ref.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            grad_weight_blocks, expected_blocks, rtol=1e-4, atol=1e-4
+        )
+        for dtype in (torch.float32, HALF_DTYPE):
+            grad_weight = output_only(
+                mod.rms_norm_bwd_sum_partials,
+                (grad_weight_blocks, weight.to(dtype)),
+                block_sizes=[64],
+                reduction_loops=[16],
+            )
+            torch.testing.assert_close(
+                grad_weight,
+                weight_ref.grad.to(dtype),
+                rtol=1e-4 if dtype == torch.float32 else 1e-2,
+                atol=1e-3 if dtype == torch.float32 else 1e-1,
+            )
+
     def test_embedding_pointers(self):
         args = (
             torch.randint(0, 1024, [8, 128], device=DEVICE, dtype=torch.int32),
@@ -1568,6 +1625,22 @@ class TestExamples(RefEagerTestBase, TestCase):
             split_k=8,
         )
 
+    @onlyBackends(["triton", "pallas"])
+    @skipIfFn(
+        lambda: _get_backend() == "pallas" and not is_pallas_interpret(),
+        "uint8 and bool rows on a TPU are not checked here",
+    )
+    def test_sum_integer_dtypes(self):
+        # A row of 256 uint8 or bool ones sums to 256, which neither input
+        # dtype holds: such rows sum to int32, as int32 rows do.
+        sum_kernel = import_example("sum").sum_kernel
+        expected = torch.full([8], 256, device=DEVICE, dtype=torch.int32)
+        for dtype in (torch.uint8, torch.bool, torch.int32):
+            x = torch.ones([8, 256], device=DEVICE, dtype=dtype)
+            torch.testing.assert_close(
+                output_only(sum_kernel, (x,), block_sizes=[8]), expected
+            )
+
     def test_sum(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -1577,6 +1650,31 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="sum_kernel",
             block_sizes=[8],
         )
+
+    def test_sum_1d_split(self):
+        # A long 1D sum runs as two launches of sum_kernel: the rows of a view,
+        # then their partial sums (and the elements past the last full row).
+        mod = import_example("sum")
+        kernel = helion.kernel(
+            mod.sum_kernel.fn, config=helion.Config(block_sizes=[1], num_warps=4)
+        )
+        shapes = []
+
+        def sum_kernel(x: torch.Tensor) -> torch.Tensor:
+            shapes.append(tuple(x.shape))
+            return kernel(x)
+
+        with patch.object(mod, "sum_kernel", sum_kernel):
+            for n in (65536, 65536 + 5):
+                x = torch.randn([n], device=DEVICE, dtype=torch.float32)
+                # The FP64 reference on the host: a TPU has no 64-bit types.
+                torch.testing.assert_close(
+                    mod.sum_1d(x).cpu(),
+                    x.cpu().double().sum().float(),
+                    rtol=1e-5,
+                    atol=1e-3,
+                )
+        self.assertEqual(shapes, [(16, 4096), (1, 16), (16, 4096), (1, 21)])
 
     def test_long_sum_manual(self):
         # longsum_manual uses hl.register_block_size to get a static bound for the
@@ -1810,7 +1908,14 @@ class TestExamples(RefEagerTestBase, TestCase):
             reduction_loops=32,
         )
 
-    def _run_layernorm_bwd(self, batch_size: int, dim: int, seed: int = 0) -> None:
+    def _run_layernorm_bwd(
+        self,
+        batch_size: int,
+        dim: int,
+        seed: int = 0,
+        fn_name: str = "layer_norm_bwd",
+        compute_bias_grad: bool = True,
+    ) -> None:
         eps = 1e-4
         atol = 3e-2
         rtol = 5e-2
@@ -1839,22 +1944,25 @@ class TestExamples(RefEagerTestBase, TestCase):
         expected = (
             x_ref.grad.detach(),
             weight_ref.grad.detach(),
-            bias_ref.grad.detach(),
+            bias_ref.grad.detach() if compute_bias_grad else None,
         )
 
-        args = (grad_out, x, mean, rstd, weight, True)
+        args = (grad_out, x, mean, rstd, weight, compute_bias_grad)
+        config = {"block_sizes": [32, 1], "num_warps": 4, "num_stages": 3}
 
         check_example(
             "layer_norm",
             args,
             expected,
-            fn_name="layer_norm_bwd",
-            block_sizes=[32, 1],
-            num_warps=4,
-            num_stages=3,
+            fn_name=fn_name,
             rtol=rtol,
             atol=atol,
+            **config,
         )
+        if not compute_bias_grad:
+            # check_example reads an expected None as "any value".
+            kernel = getattr(import_example("layer_norm"), fn_name)
+            self.assertIsNone(output_only(kernel, args, **config)[2])
 
     @skipIfA10G("accuracy check fails on A10G GPUs")
     def test_layernorm_bwd(self):
@@ -1866,6 +1974,144 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_layernorm_bwd_large_batch(self):
         """Regression test: large batch, small dim."""
         self._run_layernorm_bwd(batch_size=1152 * 1000, dim=16, seed=1)
+
+    @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
+    @skipIfA10G("accuracy check fails on A10G GPUs")
+    def test_layernorm_bwd_one_sum(self):
+        """The backward that LayerNormFunction launches on Triton: the dW and
+        dB partial rows of 64 blocks of rows in one buffer and one host sum,
+        with and without the bias gradient."""
+        mod = import_example("layer_norm")
+        self.assertIs(mod._layer_norm_bwd_kernel(), mod.layer_norm_bwd_one_sum)
+        for compute_bias_grad in (True, False):
+            self._run_layernorm_bwd(
+                batch_size=2048,
+                dim=64,
+                fn_name="layer_norm_bwd_one_sum",
+                compute_bias_grad=compute_bias_grad,
+            )
+
+    @skipIfNotTriton(
+        "LayerNormFunction sums the partials with layer_norm_bwd_sum_partials on Triton"
+    )
+    @skipIfA10G("accuracy check fails on A10G GPUs")
+    def test_layernorm_bwd_partials(self):
+        """The backward that LayerNormFunction launches on Triton: the partial
+        weight and bias gradients of 67 blocks of 32 rows in tiles of 16 (the
+        last block 8 rows), then their sums in chunks of 16 rows and 64-wide
+        tiles (the last ones short), with and without the bias gradient, and
+        into a bias of another dtype than the weight's."""
+        mod = import_example("layer_norm")
+        m, n, rows_per_block, eps = 2120, 1000, 32, 1e-5
+        x = -2.3 + 0.5 * torch.randn([m, n], device=DEVICE)
+        weight = torch.randn([n], device=DEVICE)
+        bias = torch.randn([n], device=DEVICE)
+        # Inputs up to 16 MiB keep layer_norm_bwd_one_sum and its host sum.
+        big = x.new_empty([4096, 1025])
+        self.assertTrue(mod._layer_norm_bwd_sums_partials_in_helion(big))
+        self.assertFalse(mod._layer_norm_bwd_sums_partials_in_helion(big[:, :1024]))
+        # At most one block of rows per compute unit, the fewest rows that do.
+        rows = mod.layer_norm_bwd_rows_per_block(4096, big.device)
+        num_sm = helion.runtime.get_num_sm(big.device)
+        self.assertEqual(rows, helion.next_power_of_2(rows))
+        self.assertLessEqual(helion.cdiv(4096, rows), num_sm)
+        if rows > 1:
+            self.assertGreater(helion.cdiv(4096, rows // 2), num_sm)
+        grad_out = torch.randn([m, n], device=DEVICE)
+        mean = x.mean(dim=-1)
+        rstd = torch.rsqrt(x.var(dim=-1, unbiased=False) + eps)
+        x_ref, weight_ref, bias_ref = (
+            t.detach().clone().requires_grad_(True) for t in (x, weight, bias)
+        )
+        torch.nn.functional.layer_norm(x_ref, [n], weight_ref, bias_ref, eps).backward(
+            grad_out
+        )
+        x_hat = (x - mean[:, None]) * rstd[:, None]
+
+        def per_block(products: torch.Tensor) -> torch.Tensor:
+            products = torch.nn.functional.pad(products, (0, 0, 0, -m % rows_per_block))
+            return products.view(-1, rows_per_block, n).sum(1)
+
+        sum_config = {"block_sizes": [64], "reduction_loops": [16]}
+        for compute_bias_grad in (True, False):
+            grad_x, grad_weight_blocks, grad_bias_blocks = output_only(
+                mod.layer_norm_bwd_partials,
+                (grad_out, x, mean, rstd, weight, rows_per_block, compute_bias_grad),
+                block_sizes=[16],
+                num_warps=4,
+            )
+            torch.testing.assert_close(grad_x, x_ref.grad, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(
+                grad_weight_blocks, per_block(grad_out * x_hat), rtol=1e-4, atol=1e-4
+            )
+            if compute_bias_grad:
+                torch.testing.assert_close(
+                    grad_bias_blocks, per_block(grad_out), rtol=1e-4, atol=1e-4
+                )
+            else:
+                self.assertIsNone(grad_bias_blocks)
+            grad_weight, grad_bias = output_only(
+                mod.layer_norm_bwd_sum_partials,
+                (
+                    grad_weight_blocks,
+                    grad_bias_blocks,
+                    weight,
+                    bias if compute_bias_grad else None,
+                ),
+                **sum_config,
+            )
+            torch.testing.assert_close(
+                grad_weight, weight_ref.grad, rtol=1e-4, atol=1e-3
+            )
+            if compute_bias_grad:
+                torch.testing.assert_close(
+                    grad_bias, bias_ref.grad, rtol=1e-4, atol=1e-3
+                )
+            else:
+                self.assertIsNone(grad_bias)
+        # The bias gradient takes the bias's dtype, FP32 beside a HALF_DTYPE
+        # weight, where rounding to HALF_DTYPE would miss the tolerance.
+        grad_weight, grad_bias = output_only(
+            mod.layer_norm_bwd_sum_partials,
+            (grad_weight_blocks, per_block(grad_out), weight.to(HALF_DTYPE), bias),
+            **sum_config,
+        )
+        self.assertEqual(grad_weight.dtype, HALF_DTYPE)
+        self.assertEqual(grad_bias.dtype, torch.float32)
+        torch.testing.assert_close(grad_bias, bias_ref.grad, rtol=1e-4, atol=1e-3)
+
+    @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
+    def test_layernorm_function_bias_of_another_dtype(self):
+        """LayerNormFunction below 16 MiB, with a HALF_DTYPE weight and an
+        FP32 bias: the bias gradient comes in FP32, at column sums of 65536,
+        which HALF_DTYPE would round (float16 to infinity)."""
+        mod = import_example("layer_norm")
+        m, n = 65536, 16
+        x = torch.randn([m, n], device=DEVICE, requires_grad=True)
+        weight = torch.randn([n], device=DEVICE, dtype=HALF_DTYPE).requires_grad_()
+        bias = torch.randn([n], device=DEVICE, requires_grad=True)
+        self.assertFalse(mod._layer_norm_bwd_sums_partials_in_helion(x))
+
+        def configured(kernel: helion.Kernel, **config: object) -> helion.Kernel:
+            return helion.kernel(
+                kernel.fn,
+                config=helion.Config(**config),
+                ignore_warnings=list(kernel.settings.ignore_warnings),
+            )
+
+        with (
+            patch.object(
+                mod, "layer_norm_fwd", configured(mod.layer_norm_fwd, block_sizes=[32])
+            ),
+            patch.object(
+                mod,
+                "layer_norm_bwd_one_sum",
+                configured(mod.layer_norm_bwd_one_sum, block_sizes=[64, 16]),
+            ),
+        ):
+            mod.layer_norm(x, [n], weight, bias, 1e-5).backward(torch.ones_like(x))
+        self.assertEqual(bias.grad.dtype, torch.float32)
+        torch.testing.assert_close(bias.grad, torch.full_like(bias, float(m)))
 
     def test_softmax_bwd(self):
         m, n = 2048, 2048
@@ -1890,6 +2136,53 @@ class TestExamples(RefEagerTestBase, TestCase):
             rtol=1e-3,
             atol=1e-3,
         )
+
+    def test_softmax_bwd_tile_sums_keep_fp32(self):
+        # Each row's sum of softmax_output * grad_output is 1 + eps / 2, exact
+        # in FP32 and a tie that rounds to 1 in the inputs' dtype. With the
+        # tile sums in FP32 the first two columns' gradients are -eps / 4 and
+        # eps / 4; tile sums rounded to the inputs' dtype give 0 and eps / 2.
+        m, n = 8, 128
+        eps = torch.finfo(HALF_DTYPE).eps
+        softmax_output = torch.zeros([m, n], device=DEVICE, dtype=HALF_DTYPE)
+        softmax_output[:, :2] = 0.5
+        grad_out = torch.zeros([m, n], device=DEVICE, dtype=HALF_DTYPE)
+        grad_out[:, 0] = 1.0
+        grad_out[:, 1] = 1.0 + eps
+        expected = torch.zeros_like(grad_out)
+        expected[:, 0] = -eps / 4
+        expected[:, 1] = eps / 4
+        check_example(
+            "softmax",
+            (grad_out, softmax_output),
+            expected,
+            fn_name="softmax_bwd",
+            block_sizes=[8, 128, 128],
+            rtol=0,
+            atol=0,
+        )
+
+    @skipIfNotTriton("FP64 sums are checked on Triton")
+    def test_softmax_bwd_fp64_sums_in_fp64(self):
+        # Each row's products, about 2**23 + 0.125 and -2**23 + 0.125, sum to
+        # 0.25 in FP64 and to 0 in FP32, which rounds both to +-2**23: the
+        # third column's gradient is 0.5 * (0 - 0.25) only with FP64 sums. An
+        # FP64 softmax_output makes the sums FP64 whatever grad_output's dtype.
+        m, n = 8, 128
+        softmax_output = torch.zeros([m, n], device=DEVICE, dtype=torch.float64)
+        softmax_output[:, :3] = torch.tensor(
+            [0.25 + 2**-28, 0.25 - 2**-28, 0.5], dtype=torch.float64
+        )
+        for dtype in (torch.float64, torch.float32):
+            grad_out = torch.zeros([m, n], device=DEVICE, dtype=dtype)
+            grad_out[:, :2] = torch.tensor([2.0**25, -(2.0**25)], dtype=dtype)
+            result = output_only(
+                import_example("softmax").softmax_bwd,
+                (grad_out, softmax_output),
+                block_sizes=[8, 128, 128],
+            )
+            expected = softmax_output * (grad_out.double() - 0.25)
+            torch.testing.assert_close(result, expected.to(dtype), rtol=0, atol=0)
 
     def test_layernorm_without_bias(self):
         x = -2.3 + 0.5 * torch.randn([32, 64], device=DEVICE, dtype=torch.bfloat16)
@@ -2861,10 +3154,10 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_fused_linear_jsd_flushed_probabilities(self):
         """Rows whose softmax probabilities are fp32 subnormals.
 
-        fast_math's approximate exp and division flush them to zero; both JSD
-        kernels clamp the mixture before its log, otherwise the loss is
-        p * (log p - log 0) = NaN.  student == teacher, so the JSD and the
-        gradient are zero.
+        fast_math's approximate exp and division flush them to zero; the JSD
+        kernels clamp the mixture before its log, otherwise the loss and the
+        gradient are p * (log p - log 0) = NaN.  student == teacher, so the
+        JSD and the gradient are zero.
         """
         beta = 0.5
         ignore_index = -100
@@ -2886,99 +3179,308 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=1e-6,
             rtol=0,
         )
+        # Every row's max is 0, its sum of exp is 1 (log sum 0), and the loss
+        # and both KL terms are 0.
+        zeros = torch.zeros(16, device=DEVICE)
         check_example(
             "fused_linear_jsd",
-            args,
-            (torch.zeros(16, device=DEVICE), torch.zeros_like(student_logits)),
-            fn_name="jsd_kernel",
+            (beta, temperature, student_logits, teacher_logits),
+            (zeros,) * 7,
+            fn_name="jsd_loss_kernel",
             emit_code=False,
-            block_sizes=[1],
+            block_sizes=[1, 256],
+            atol=1e-6,
+            rtol=0,
+        )
+        check_example(
+            "fused_linear_jsd",
+            (1 - beta, beta, temperature, student_logits, teacher_logits)
+            + (zeros,) * 5,
+            torch.zeros_like(student_logits),
+            fn_name="jsd_grad_kernel",
+            emit_code=False,
+            block_sizes=[1, 256],
             atol=1e-6,
             rtol=0,
         )
 
     def test_fused_linear_jsd_fwd(self):
-        """Exercise the autograd-wrapped FusedLinearJSDFunction path
-        (FusedLinearJSDFunction.forward -> jsd_kernel per chunk).
+        """Exercise both autograd functions: FusedLinearJSDFunction, which
+        takes the gradients in its chunked forward, and LinearJSDFunction,
+        which computes the loss only and the gradients in its backward.
 
         This is the user-facing API; the existing `test_fused_linear_jsd`
         only covers the simpler `fused_linear_jsd_kernel` JSD-only path.
         The default budget makes this shape a single chunk; four chunks of
         32 rows of fp32 [chunk, k] logits exercise the multi-chunk loop.
+        Both heads' inputs and weights require gradients.
         """
-        self._check_fused_linear_jsd_fwd(m=128, n=512, k=1024, chunk_rows=32)
+        self._check_fused_linear_jsd_fwd(
+            m=128,
+            n=512,
+            k=1024,
+            chunk_rows=32,
+            train_teacher=True,
+            check_linear_jsd_fwd=True,
+        )
 
     def test_fused_linear_jsd_fwd_ragged_chunks(self):
-        """Chunking whose last chunk is partial (48 rows in chunks of 32 and
-        16): the forward writes grad_input row slices and the weight
+        """Chunking whose last chunk is shorter (49 rows in chunks of 25 and
+        24): the forward writes grad_input row slices and the weight
         gradient without zero fills, so every row must be covered exactly
-        once and the first chunk must initialize the accumulators.
+        once and the first chunk must initialize the accumulators.  The
+        teacher is frozen, so only the student's gradients are taken.
+        linear_jsd_fwd does not chunk, test_fused_linear_jsd_fwd covers it.
         """
-        self._check_fused_linear_jsd_fwd(m=48, n=256, k=512, chunk_rows=32)
+        self._check_fused_linear_jsd_fwd(
+            m=49,
+            n=256,
+            k=512,
+            chunk_rows=32,
+            train_teacher=False,
+            check_linear_jsd_fwd=False,
+        )
 
-    def _check_fused_linear_jsd_fwd(self, m: int, n: int, k: int, chunk_rows: int):
-        beta = 0.5
+    def test_fused_linear_jsd_fwd_bf16(self):
+        """bf16 heads, every gradient: linear_jsd_fwd casts the logits
+        gradient to bf16 for the GEMMs, as autograd of the reference does,
+        and matches it in bf16.  fused_linear_jsd_fwd takes no bf16 head's
+        input gradient (test_fused_linear_jsd_fwd_half_input_gradients).
+        """
+        self._check_fused_linear_jsd_fwd(
+            m=48,
+            n=256,
+            k=512,
+            chunk_rows=24,
+            train_teacher=True,
+            check_linear_jsd_fwd=True,
+            dtype=torch.bfloat16,
+            check_fused_linear_jsd_fwd=False,
+        )
+
+    @skipIfPallasTpu("float16 is not supported on TPU")
+    def test_fused_linear_jsd_fwd_half_input_gradients(self):
+        """fp16 heads whose input gradient of the per-row loss sum is 2.7
+        times fp16's largest value per row, where eager's, of the mean over
+        16 rows, fits.  FusedLinearJSDFunction's forward takes the gradient
+        of that sum (it cannot know grad_output) with an fp32 input-gradient
+        GEMM, which refuses an fp16 or bf16 weight.  LinearJSDFunction scales
+        the logits gradient by grad_output / batch before the cast, as
+        autograd of the reference does, and gives the reference's finite
+        gradients.
+        """
+        m = k = 16
+        temperature = 1 / 32
+        mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
+        self._pin_jsd_kernels(mod, chunk_rows=8, k=k)
+
+        def operand(column_1: torch.Tensor | float) -> torch.Tensor:
+            """An fp16 input or weight (both [16, 2]): column 1 as given,
+            column 0 zero."""
+            t = torch.zeros([m, 2], device=DEVICE, dtype=torch.float16)
+            t[:, 1] = column_1
+            return t
+
+        # Hidden size 2.  Column 1 makes the logits: the student prefers the
+        # last classes, the teacher the first.  Column 0 of the weights, which
+        # the inputs leave at zero, is set below to +-32768 with the sign of
+        # the head's logits gradient for each class, so column 0 of a row's
+        # input gradient is 32768 times the L1 norm of its logits gradient.
+        preference = torch.linspace(-1 / 16, 1 / 16, k, device=DEVICE)
+        tensors = [operand(1), operand(preference), operand(1), operand(-preference)]
+
+        def loss_and_grads(
+            fn: typing.Callable[..., torch.Tensor], tensors: list[torch.Tensor]
+        ) -> tuple[torch.Tensor, ...]:
+            leaves = [t.clone().requires_grad_(True) for t in tensors]
+            x, w, tx, tw = leaves
+            loss = fn(0.5, -100, temperature, w, tw, x, tx)
+            return loss.detach(), *torch.autograd.grad(loss, leaves)
+
+        # The weights' gradients (column 1: the mean over rows of the logits
+        # gradient) give each class's sign.
+        grads = loss_and_grads(mod.fused_linear_jsd_pytorch, tensors)
+        for weight, grad in zip(tensors[1::2], grads[2::2], strict=True):
+            weight[:, 0] = torch.where(grad[:, 1] >= 0, 32768.0, -32768.0)
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch, tensors)
+        result = loss_and_grads(mod.linear_jsd_fwd, tensors)
+        for grad, expected_grad in zip(result, expected, strict=True):
+            self.assertTrue(expected_grad.isfinite().all().item())
+            torch.testing.assert_close(grad, expected_grad, atol=1e-2, rtol=1e-2)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.assertRaisesRegex(RuntimeError, "same dtype"):
+                loss_and_grads(mod.fused_linear_jsd_fwd, [t.to(dtype) for t in tensors])
+
+    @onlyOn(["cuda", "rocm", "xpu"])
+    def test_fused_linear_jsd_fwd_autocast(self):
+        """Mixed precision: fp32 weights, bf16 activations, the forward under
+        bf16 autocast and the backward outside it.  LinearJSDFunction's
+        backward runs its GEMMs in the logits' bf16, as autograd of the
+        reference does, and keeps no operand of the frozen teacher's GEMM,
+        whose input here is an inference tensor (which cannot be saved).
+        Neither backward is differentiable again: asking for a second
+        derivative raises instead of returning a partial one.
+        """
+        m, n, k = 48, 256, 512
+        beta = 0.25
+        ignore_index = -100
+        temperature = float(n) ** 0.5
+        mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
+        self._pin_jsd_kernels(mod, chunk_rows=24, k=k)
+        student_input = torch.randn([m, n], device=DEVICE, dtype=torch.bfloat16)
+        student_weight = torch.randn([k, n], device=DEVICE)
+        teacher_weight = torch.randn([k, n], device=DEVICE)
+        with torch.inference_mode():
+            teacher_input = torch.randn([m, n], device=DEVICE, dtype=torch.bfloat16)
+
+        def loss_and_grads(
+            fn: typing.Callable[..., torch.Tensor],
+        ) -> tuple[torch.Tensor, ...]:
+            x = student_input.clone().requires_grad_(True)
+            w = student_weight.clone().requires_grad_(True)
+            with torch.enable_grad():
+                with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
+                    loss = fn(
+                        beta,
+                        ignore_index,
+                        temperature,
+                        w,
+                        teacher_weight,
+                        x,
+                        teacher_input,
+                    )
+                return loss.detach(), *torch.autograd.grad(loss, (x, w))
+
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch)
+        for fn in (mod.fused_linear_jsd_fwd, mod.linear_jsd_fwd):
+            result = loss_and_grads(fn)
+            torch.testing.assert_close(result[0], expected[0], atol=1e-1, rtol=1e-2)
+            for grad, expected_grad in zip(result[1:], expected[1:], strict=True):
+                torch.testing.assert_close(grad, expected_grad, atol=2e-6, rtol=2e-2)
+            x = student_input.clone().requires_grad_(True)
+            w = student_weight.clone().requires_grad_(True)
+            with torch.enable_grad():
+                with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
+                    loss = fn(
+                        beta,
+                        ignore_index,
+                        temperature,
+                        w,
+                        teacher_weight,
+                        x,
+                        teacher_input,
+                    )
+                (grad_x,) = torch.autograd.grad(loss, x, create_graph=True)
+                with self.assertRaises(RuntimeError):
+                    torch.autograd.grad(grad_x.sum(), w)
+
+    def test_fused_linear_jsd_fwd_empty_batch(self):
+        """No rows: both functions give the loss and gradients of autograd of
+        the reference, a NaN mean, empty input gradients and zero weight
+        gradients.  FusedLinearJSDFunction's chunking divided by zero there,
+        and scaling its weight gradients by grad_output / 0 makes NaNs."""
+        n, k = 64, 256
+        mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
+        self._pin_jsd_kernels(mod, chunk_rows=32, k=k)
+        leaves = [
+            torch.randn(shape, device=DEVICE).requires_grad_(True)
+            for shape in ([0, n], [k, n], [0, n], [k, n])
+        ]
+        x, w, tx, tw = leaves
+
+        def loss_and_grads(
+            fn: typing.Callable[..., torch.Tensor],
+        ) -> tuple[torch.Tensor, ...]:
+            loss = fn(0.25, -100, 8.0, w, tw, x, tx)
+            return loss.detach(), *torch.autograd.grad(loss, leaves)
+
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch)
+        for fn in (mod.fused_linear_jsd_fwd, mod.linear_jsd_fwd):
+            result = loss_and_grads(fn)
+            self.assertTrue(result[0].isnan().item())
+            for grad, expected_grad in zip(result, expected, strict=True):
+                torch.testing.assert_close(grad, expected_grad, equal_nan=True)
+
+    def _pin_jsd_kernels(self, mod: typing.Any, chunk_rows: int, k: int) -> None:
+        """Pin the JSD kernels' configs so we skip autotune (CI speed) and
+        shrink the logits byte budget to chunk_rows rows of fp32 [chunk, k].
+        Block sizes [16, 128] are a small safe pick across backends.  The
+        kernels are process-wide singletons (``import_path`` caches the
+        module); restore the mutated ``configs`` / ``settings.static_shapes``
+        and budget on teardown so the changes don't leak into other tests.
+        """
+        for kernel in (mod.jsd_loss_kernel, mod.jsd_grad_kernel):
+            self.addCleanup(setattr, kernel, "configs", kernel.configs)
+            self.addCleanup(
+                setattr,
+                kernel.settings,
+                "static_shapes",
+                kernel.settings.static_shapes,
+            )
+            kernel.settings.static_shapes = True
+            kernel.configs = [helion.Config(block_sizes=[16, 128], num_warps=16)]
+        self.addCleanup(setattr, mod, "LOGITS_CHUNK_BYTES", mod.LOGITS_CHUNK_BYTES)
+        mod.LOGITS_CHUNK_BYTES = chunk_rows * k * 4
+
+    def _check_fused_linear_jsd_fwd(
+        self,
+        m: int,
+        n: int,
+        k: int,
+        chunk_rows: int,
+        train_teacher: bool,
+        check_linear_jsd_fwd: bool,
+        dtype: torch.dtype = torch.float32,
+        check_fused_linear_jsd_fwd: bool = True,
+    ):
+        # Not 0.5, so that swapping the mixture weights in the teacher's
+        # gradient would change it.
+        beta = 0.25
         ignore_index = -100
         # Use temperature = sqrt(hidden_dim) so logits/temperature has std ~1
         # and softmax stays in fp32 range.
         temperature = float(n) ** 0.5
 
-        student_input = torch.randn([m, n], device=DEVICE, dtype=torch.float32)
-        teacher_input = torch.randn([m, n], device=DEVICE, dtype=torch.float32)
-        student_weight = torch.randn([k, n], device=DEVICE, dtype=torch.float32)
-        teacher_weight = torch.randn([k, n], device=DEVICE, dtype=torch.float32)
+        student_input = torch.randn([m, n], device=DEVICE, dtype=dtype)
+        teacher_input = torch.randn([m, n], device=DEVICE, dtype=dtype)
+        student_weight = torch.randn([k, n], device=DEVICE, dtype=dtype)
+        teacher_weight = torch.randn([k, n], device=DEVICE, dtype=dtype)
 
         mod = import_path(EXAMPLES_DIR / "fused_linear_jsd.py")
-        # Pin jsd_kernel's config so we skip autotune (CI speed). Block size 16
-        # is a small safe pick across backends.  ``mod.jsd_kernel`` is a
-        # process-wide singleton (``import_path`` caches the module); restore
-        # the mutated ``configs`` / ``settings.static_shapes`` on teardown so
-        # the changes don't leak into other tests.
-        original_configs = mod.jsd_kernel.configs
-        original_static_shapes = mod.jsd_kernel.settings.static_shapes
-        self.addCleanup(setattr, mod.jsd_kernel, "configs", original_configs)
-        self.addCleanup(
-            setattr, mod.jsd_kernel.settings, "static_shapes", original_static_shapes
-        )
-        mod.jsd_kernel.settings.static_shapes = True
-        mod.jsd_kernel.configs = [helion.Config(block_sizes=[16], num_warps=16)]
-        # Shrink the logits byte budget to chunk_rows rows of fp32 [chunk, k].
-        original_budget = mod.LOGITS_CHUNK_BYTES
-        self.addCleanup(setattr, mod, "LOGITS_CHUNK_BYTES", original_budget)
-        mod.LOGITS_CHUNK_BYTES = chunk_rows * k * 4
+        self._pin_jsd_kernels(mod, chunk_rows, k)
 
         def loss_and_grads(
             fn: typing.Callable[..., torch.Tensor],
         ) -> tuple[torch.Tensor, ...]:
-            # The forward precomputes the gradients of the mean loss w.r.t.
-            # the student input and weight; compare them with autograd of
-            # the reference, not only the loss.
-            x = student_input.detach().clone().requires_grad_(True)
-            w = student_weight.detach().clone().requires_grad_(True)
+            # Compare the gradients of the mean loss with autograd of the
+            # reference, not only the loss.
+            leaves = [
+                t.detach().clone().requires_grad_(True)
+                for t in (student_input, student_weight, teacher_input, teacher_weight)
+            ]
+            x, w, tx, tw = leaves
+            if not train_teacher:
+                tx, tw = teacher_input, teacher_weight
             with torch.enable_grad():
-                loss = fn(
-                    beta,
-                    ignore_index,
-                    temperature,
-                    w,
-                    teacher_weight,
-                    x,
-                    teacher_input,
-                )
-                grad_x, grad_w = torch.autograd.grad(loss, (x, w))
-            return loss.detach(), grad_x, grad_w
+                loss = fn(beta, ignore_index, temperature, w, tw, x, tx)
+                wrt = (x, w, tx, tw) if train_teacher else (x, w)
+                grads = torch.autograd.grad(loss, wrt)
+            return loss.detach(), *grads
 
-        result, grad_input, grad_weight = loss_and_grads(mod.fused_linear_jsd_fwd)
-        expected, expected_grad_input, expected_grad_weight = loss_and_grads(
-            mod.fused_linear_jsd_pytorch
-        )
-        torch.testing.assert_close(result, expected, atol=1e-1, rtol=1e-2)
-        torch.testing.assert_close(
-            grad_input, expected_grad_input, atol=1e-6, rtol=2e-2
-        )
-        torch.testing.assert_close(
-            grad_weight, expected_grad_weight, atol=1e-6, rtol=2e-2
-        )
+        expected = loss_and_grads(mod.fused_linear_jsd_pytorch)
+        fns = [mod.fused_linear_jsd_fwd] if check_fused_linear_jsd_fwd else []
+        if check_linear_jsd_fwd:
+            fns.append(mod.linear_jsd_fwd)
+        # In bf16 the reference and the functions round to bf16 at different
+        # steps (the logits gradient, GEMM outputs): a looser absolute tolerance.
+        grad_atol = 1e-6 if dtype == torch.float32 else 2e-6
+        for fn in fns:
+            result = loss_and_grads(fn)
+            torch.testing.assert_close(result[0], expected[0], atol=1e-1, rtol=1e-2)
+            for grad, expected_grad in zip(result[1:], expected[1:], strict=True):
+                torch.testing.assert_close(
+                    grad, expected_grad, atol=grad_atol, rtol=2e-2
+                )
 
     @xfailIfPallas("JAX tracer error")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")

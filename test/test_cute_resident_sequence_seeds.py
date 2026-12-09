@@ -18,6 +18,7 @@ from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.softmax_bwd_kernels import softmax_bwd_rounded_tile_sums
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.pattern_search import InitialPopulationStrategy
@@ -29,6 +30,7 @@ softmax_bwd = import_example("softmax").softmax_bwd
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
 
     from helion.runtime.kernel import BoundKernel
@@ -48,10 +50,15 @@ def _forbid_cuda() -> Iterator[None]:
 
 
 def _bind(
-    rows: int, columns: int, *, static: bool = True, flags: bool = True
+    rows: int,
+    columns: int,
+    *,
+    static: bool = True,
+    flags: bool = True,
+    fn: Callable[..., torch.Tensor] = softmax_bwd_rounded_tile_sums,
 ) -> tuple[BoundKernel, tuple[torch.Tensor, torch.Tensor]]:
     kernel = helion.kernel(
-        softmax_bwd.fn,
+        fn,
         backend="cute",
         static_shapes=static,
         autotune_effort="none",
@@ -179,6 +186,29 @@ def test_wide_reload_seed_finishes_one_reduction_per_original_tile(
                 and node.target.id.startswith(("lane_", "vec_lane_"))
             ):
                 assert not any(reduction in ast.walk(node) for reduction in reductions)
+
+
+def test_example_keeps_its_wide_reload_seed() -> None:
+    # The other tests bind a copy of the example's earlier form, whose rounded
+    # tile sums they read. The example keeps its tile sums in FP32, and its
+    # wide reload seed still finishes one reduction per original tile.
+    bound, _args = _bind(4096, 4096, fn=softmax_bwd.fn)
+    seeds = [
+        seed
+        for seed in _seeds(bound)
+        if seed.num_threads[1] >= 512 and seed["cute_reduction_sequence"] == "reload"
+    ]
+    assert seeds
+    source = bound.to_code(seeds[0])
+    assert "sequence_acc" in source
+    assert "sequence_values" not in source
+    reductions = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cute.arch.warp_reduction_sum"
+    ]
+    assert len(reductions) == 1
 
 
 def test_existing_seed_prefix_and_primary_remain_stable(

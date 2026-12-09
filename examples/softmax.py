@@ -118,10 +118,20 @@ def softmax_bwd(
     grad_input = torch.empty_like(grad_output)
 
     for tile_m in hl.tile(m):
-        sum_per_row = hl.zeros([tile_m], dtype=torch.float32)
+        # The row sums accumulate in FP32, or in FP64 when an input is FP64.
+        # Each tile's sum takes that dtype too: without it a half-precision
+        # tile's sum would be rounded to the inputs' dtype before the carry
+        # adds it.
+        acc_dtype = torch.promote_types(
+            torch.promote_types(grad_output.dtype, softmax_output.dtype),
+            torch.float32,
+        )
+        sum_per_row = hl.zeros([tile_m], dtype=acc_dtype)
         for tile_n in hl.tile(n):
             sum_per_row += torch.sum(
-                softmax_output[tile_m, tile_n] * grad_output[tile_m, tile_n], dim=1
+                softmax_output[tile_m, tile_n] * grad_output[tile_m, tile_n],
+                dim=1,
+                dtype=acc_dtype,
             )
         for tile_n in hl.tile(n):
             grad_input[tile_m, tile_n] = softmax_output[tile_m, tile_n] * (
