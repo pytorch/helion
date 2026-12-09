@@ -165,7 +165,8 @@ def record_host_structural_facts(
     # last-arriver check; the knob needs a body whose only side effect is
     # that store.
     config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function
+        host_function,
+        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).

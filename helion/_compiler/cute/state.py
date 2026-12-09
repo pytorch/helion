@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .tcgen05.dual_b import DualBMatch
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
@@ -577,6 +578,10 @@ class CuteTcgen05State:
     # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
     # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
     compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): secondary -> primary
+    # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.
+    dual_b_primary: dict[Node, Node] = dataclasses.field(default_factory=dict)
+    dual_b_matches: dict[Node, DualBMatch] = dataclasses.field(default_factory=dict)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``

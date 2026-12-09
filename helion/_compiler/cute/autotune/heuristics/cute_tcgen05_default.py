@@ -377,6 +377,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        if env.config_spec.tcgen05.dual_b_count > 1:
+            return False
         return cls._pick(env, device_ir) is not None
 
     @classmethod

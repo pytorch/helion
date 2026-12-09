@@ -135,9 +135,11 @@ if TYPE_CHECKING:
 
 
 def stacked_bn(state: CuteTcgen05Config, bn: int) -> int:
-    """The MMA N of a tile N ``bn``: a members loop stacks its members' B
-    tiles into one MMA (``CuteTcgen05Config.member_count``), so its B stage
-    and its epilogue tile are that many tiles wide."""
+    """The MMA N of a tile N ``bn``: a members loop or dual-B stacked-B pair
+    stacks its B tiles into one MMA, so its B stage and accumulator are that
+    many tiles wide."""
+    if state.dual_b_count > 1:
+        return bn * state.dual_b_count
     return bn * (1 if state.member_major else state.member_count)
 
 
@@ -2636,7 +2638,8 @@ def max_ab_stages_that_fit(
     if cluster_m not in (1, 2, 4):
         return 0
 
-    # Calculate SMEM cost for ab_stages=1 (baseline)
+    # Calculate SMEM cost for ab_stages=1 (baseline); stacked_bn above already
+    # scales bn by member_count / dual_b_count.
     bytes_per_stage = tcgen05_ab_smem_bytes_per_cta(
         bm=bm,
         bn=bn,
@@ -2645,16 +2648,31 @@ def max_ab_stages_that_fit(
         ab_stages=1,
         cluster_m=cluster_m,
     )
+    budget_bytes = constraints.per_cta_smem_budget_bytes
+    if state.dual_b_count > 1:
+        epi_m = bm // 2 if cluster_m == 2 else bm
+        out_elem_bytes = constraints.output_dtype_bytes or constraints.dtype_bytes
+        pre_elem_bytes = state.dual_b_preact_dtype_bytes or out_elem_bytes
+        # Base per_cta_smem_budget_bytes already reserves a (128, 32, 2) sD
+        # buffer; charge any dual-B epilogue SMEM (sD, sPre/sPre1, bm=128
+        # sXchg) that exceeds that reservation.
+        base_epi_bytes = 128 * 32 * 2 * out_elem_bytes
+        actual_epi_bytes = epi_m * 32 * 2 * out_elem_bytes
+        if state.dual_b_has_preact:
+            actual_epi_bytes += epi_m * 64 * 2 * pre_elem_bytes
+        if cluster_m == 2 and bm == 128:
+            actual_epi_bytes += 2 * 64 * (16 + 4) * 4
+        budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
 
     # Edge cases: invalid calculation or even ab_stages=1 doesn't fit
-    if bytes_per_stage <= 0:
+    if bytes_per_stage <= 0 or budget_bytes <= 0:
         return 0
-    if bytes_per_stage > constraints.per_cta_smem_budget_bytes:
+    if bytes_per_stage > budget_bytes:
         return 0
 
     # Direct calculation: SMEM usage scales linearly with ab_stages
     # Solve: N * bytes_per_stage <= budget
-    max_from_budget = constraints.per_cta_smem_budget_bytes // bytes_per_stage
+    max_from_budget = budget_bytes // bytes_per_stage
 
     # Apply hard cap (dtype-specific default if not provided)
     if hard_cap is None:

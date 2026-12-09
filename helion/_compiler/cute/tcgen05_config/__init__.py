@@ -262,6 +262,13 @@ class CuteTcgen05Config:
         # codegen refuses it beside the CtaGroup.TWO pair's shared tiles
         # (``reject_atomics_beside_warp_roles``). Set at bind.
         self.kernel_has_atomics: bool = False
+        # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): 2 when the
+        # kernel's K-loop carries two contractions sharing A lowered into one
+        # ``2 * block_n``-wide tcgen05 UMMA; 1 otherwise.
+        self.dual_b_count: int = 1
+        self.dual_b_has_preact: bool = False
+        self.dual_b_preact_dtype_bytes: int = 0
+        self.dual_b_allowed_stores: tuple[object, ...] | None = None
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)

@@ -237,6 +237,12 @@ class _CurrentTensorExpr:
     actual_dtype: torch.dtype = torch.float32
 
 
+@dataclasses.dataclass(frozen=True)
+class _SecondCarrierTensorExpr:
+    """The second accumulator value of a dual-accumulator epilogue (e.g. the up
+    branch of ``act(acc_g) * acc_u``)."""
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class _AuxiliaryTensorLoadExpr:
     """One identity-keyed aux-load leaf, including scalar/cast wrappers."""
@@ -334,6 +340,7 @@ class _PointwiseTensorExpr:
 
 _TensorExpr = (
     _CurrentTensorExpr
+    | _SecondCarrierTensorExpr
     | _AuxiliaryTensorLoadExpr
     | _UnaryTensorExpr
     | _BinaryTensorExpr
@@ -658,6 +665,7 @@ class _AuxiliaryTensorExprStep:
         local_name_factory: object,
         prelude_indent: str,
         bound_locals: dict[int, str] | None = None,
+        second_carrier_name: str = "",
     ) -> tuple[str, str]:
         """Render this step with an explicit local binding for each load leaf."""
         assert all(operand in aux_locals_by_expr for operand in self.operands)
@@ -668,6 +676,7 @@ class _AuxiliaryTensorExprStep:
             local_name_factory,
             prelude_indent,
             bound_locals=bound_locals,
+            second_carrier_name=second_carrier_name,
         )
 
 
@@ -1428,7 +1437,13 @@ _LeafExpr = TypeVar("_LeafExpr", _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
 
 def _tensor_expr_children(expr: _TensorExpr) -> tuple[_TensorExpr, ...]:
     if isinstance(
-        expr, (_CurrentTensorExpr, _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+        expr,
+        (
+            _CurrentTensorExpr,
+            _SecondCarrierTensorExpr,
+            _AuxiliaryTensorLoadExpr,
+            _RuntimeScalarExpr,
+        ),
     ):
         return ()
     if isinstance(expr, _UnaryTensorExpr):
@@ -1505,7 +1520,7 @@ def _select_has_tensor_branch(expr: _SelectTensorExpr) -> bool:
 def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
     """Whether ``expr`` references the accumulator carrier, evaluated
     iteratively so deep epilogue DAGs never hit Python's recursion limit."""
-    if isinstance(expr, _CurrentTensorExpr):
+    if isinstance(expr, (_CurrentTensorExpr, _SecondCarrierTensorExpr)):
         return True
     if isinstance(expr, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)):
         return False
@@ -1527,7 +1542,13 @@ def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
         node, expanded = stack.pop()
         if (
             isinstance(
-                node, (_CurrentTensorExpr, _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+                node,
+                (
+                    _CurrentTensorExpr,
+                    _SecondCarrierTensorExpr,
+                    _AuxiliaryTensorLoadExpr,
+                    _RuntimeScalarExpr,
+                ),
             )
             or "contains_current" in node.__dict__
         ):
@@ -1535,7 +1556,7 @@ def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
         if expanded:
             val = any(
                 True
-                if isinstance(c, _CurrentTensorExpr)
+                if isinstance(c, (_CurrentTensorExpr, _SecondCarrierTensorExpr))
                 else (
                     False
                     if isinstance(c, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr))
@@ -1552,6 +1573,7 @@ def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
                         child,
                         (
                             _CurrentTensorExpr,
+                            _SecondCarrierTensorExpr,
                             _AuxiliaryTensorLoadExpr,
                             _RuntimeScalarExpr,
                         ),
@@ -1560,6 +1582,13 @@ def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
                 ):
                     stack.append((child, False))
     return bool(expr.__dict__["contains_current"])
+
+
+def _tensor_expr_uses_second_carrier(expr: _TensorExpr) -> bool:
+    return any(
+        isinstance(node, _SecondCarrierTensorExpr)
+        for node in _distinct_tensor_expr_nodes((expr,))
+    )
 
 
 def _render_runtime_scalar(expr: _RuntimeScalarExpr) -> str:
@@ -1591,6 +1620,8 @@ def _render_auxiliary_tensor_expr(
     local_name_factory: object,
     prelude_indent: str,
     bound_locals: dict[int, str] | None = None,
+    *,
+    second_carrier_name: str = "",
 ) -> tuple[str, str]:
     """Render an expression tree into bound TensorSSA locals.
 
@@ -1617,6 +1648,7 @@ def _render_auxiliary_tensor_expr(
                 local_name_factory,
                 prelude_indent,
                 bound_locals,
+                second_carrier_name=second_carrier_name,
             )
             bound_locals[id(current)] = local
             parts.append(prelude)
@@ -1635,6 +1667,8 @@ def _render_auxiliary_tensor_expr_node(
     local_name_factory: object,
     prelude_indent: str,
     bound_locals: dict[int, str],
+    *,
+    second_carrier_name: str = "",
 ) -> tuple[str, str]:
     if isinstance(expr, _RuntimeScalarExpr):
         # A splice site that bound the scalar once per output tile (ahead of
@@ -1644,6 +1678,11 @@ def _render_auxiliary_tensor_expr_node(
         return "", bound if bound is not None else _render_runtime_scalar(expr)
     if isinstance(expr, _CurrentTensorExpr):
         return "", carrier_name
+    if isinstance(expr, _SecondCarrierTensorExpr):
+        assert second_carrier_name, (
+            "dual-accumulator epilogue expression requires second_carrier_name"
+        )
+        return "", second_carrier_name
     if isinstance(expr, _AuxiliaryTensorLoadExpr):
         assert expr in aux_locals_by_expr, "auxiliary load leaf has no local binding"
         aux_local = aux_locals_by_expr[expr]
@@ -1661,6 +1700,7 @@ def _render_auxiliary_tensor_expr_node(
             local_name_factory,
             prelude_indent,
             bound_locals,
+            second_carrier_name=second_carrier_name,
         )
         local_prefix = (
             "tcgen05_chain_step"
@@ -1679,6 +1719,7 @@ def _render_auxiliary_tensor_expr_node(
             local_name_factory,
             prelude_indent,
             bound_locals,
+            second_carrier_name=second_carrier_name,
         )
         rhs_prelude, rhs = _render_auxiliary_tensor_expr(
             expr.rhs,
@@ -1687,6 +1728,7 @@ def _render_auxiliary_tensor_expr_node(
             local_name_factory,
             prelude_indent,
             bound_locals,
+            second_carrier_name=second_carrier_name,
         )
         if _tensor_expr_contains_current(expr):
             local_prefix = "tcgen05_chain_step"
@@ -1715,6 +1757,7 @@ def _render_auxiliary_tensor_expr_node(
                 local_name_factory,
                 prelude_indent,
                 bound_locals,
+                second_carrier_name=second_carrier_name,
             )
             prelude += child_prelude
             operands.append(name)
@@ -1900,6 +1943,11 @@ class Tcgen05UnaryEpilogueChain:
             bindings[leaf] = local
         return "".join(lines), bindings
 
+    @property
+    def uses_second_carrier(self) -> bool:
+        """Whether any step references the second accumulator of a dual-B pair."""
+        return any(_tensor_expr_uses_second_carrier(step.expr) for step in self.steps)
+
     def render_prelude_and_expr(
         self,
         carrier_name: str,
@@ -1907,6 +1955,8 @@ class Tcgen05UnaryEpilogueChain:
         prelude_indent: str,
         aux_locals_by_expr: _LeafBindings | None = None,
         hoisted_expr_locals: dict[int, str] | None = None,
+        *,
+        second_carrier_name: str = "",
     ) -> tuple[str, str]:
         """Return ``(prelude, final_expr)``.
 
@@ -1965,6 +2015,7 @@ class Tcgen05UnaryEpilogueChain:
                 local_name_factory,
                 prelude_indent,
                 bound_locals=bound_locals,
+                second_carrier_name=second_carrier_name,
             )
             prelude_lines.append(step_prelude)
             cur_expr = local
@@ -3680,6 +3731,89 @@ def analyze_tcgen05_unary_epilogue_chain(
             return _chain_of(steps), anchor
         cur = carrier
     return None
+
+
+def analyze_tcgen05_dual_acc_epilogue_chain(
+    value_node: torch.fx.Node,
+    *,
+    primary_anchor: torch.fx.Node,
+    secondary_anchor: torch.fx.Node,
+    inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]],
+    output_global_shape: tuple[object, ...] | None = None,
+) -> Tcgen05UnaryEpilogueChain | None:
+    """Classify an elementwise epilogue expression rooted at TWO tcgen05
+    accumulators ``(primary_anchor, secondary_anchor)`` of a dual-B pair
+    (e.g. ``act(acc_g) * acc_u``).
+
+    Returns a ``Tcgen05UnaryEpilogueChain`` whose steps read ``_CurrentTensorExpr``
+    for ``primary_anchor`` and ``_SecondCarrierTensorExpr`` for
+    ``secondary_anchor``, or ``None`` if any op is unsupported or neither
+    accumulator is read.
+    """
+    chain_input: object = value_node
+    if (
+        value_node.op == "call_function"
+        and value_node.target is torch.ops.prims.convert_element_type.default
+    ):
+        if value_node.kwargs:
+            return None
+        chain_input = value_node.args[0] if value_node.args else None
+    if not isinstance(chain_input, torch.fx.Node):
+        return None
+
+    # Identify every carrier node (``_phi`` / ``getitem``) in ``chain_input``'s
+    # graph that directly resolves to primary_anchor or secondary_anchor.
+    primary_set = {primary_anchor}
+    secondary_set = {secondary_anchor}
+    memo: dict[torch.fx.Node, _TensorExpr | None] = {}
+    visited: set[torch.fx.Node] = set()
+    stack: list[torch.fx.Node] = [chain_input]
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        if (
+            walk_carrier_to_tcgen05_matmul(node, primary_set, inner_outputs_by_graph_id)
+            is not None
+        ):
+            memo[node] = _CurrentTensorExpr()
+            continue
+        if (
+            walk_carrier_to_tcgen05_matmul(
+                node, secondary_set, inner_outputs_by_graph_id
+            )
+            is not None
+        ):
+            memo[node] = _SecondCarrierTensorExpr()
+            continue
+        for inp in node.all_input_nodes:
+            if inp not in visited:
+                stack.append(inp)
+
+    if chain_input in memo:
+        leaf = memo[chain_input]
+        if isinstance(leaf, _CurrentTensorExpr):
+            return Tcgen05UnaryEpilogueChain(steps=())
+        if isinstance(leaf, _SecondCarrierTensorExpr):
+            return Tcgen05UnaryEpilogueChain(
+                steps=(_AuxiliaryTensorExprStep(expr=leaf),)
+            )
+        return None
+
+    carrier_tile_shape = _carrier_tile_shape(chain_input)
+    carrier_tile_index_nodes = _carrier_tile_index_nodes(chain_input)
+    expr = _classify_auxiliary_tensor_expr_impl(
+        chain_input,
+        carrier_tile_shape=carrier_tile_shape,
+        carrier_tile_index_nodes=carrier_tile_index_nodes,
+        carrier_global_shape=output_global_shape,
+        depth=0,
+        memo=memo,
+    )
+    if expr is None or not _tensor_expr_contains_current(expr):
+        return None
+    return _chain_of([_AuxiliaryTensorExprStep(expr=expr)])
 
 
 def store_tile_index_nodes(

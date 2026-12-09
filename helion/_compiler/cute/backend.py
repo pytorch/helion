@@ -902,6 +902,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _mma_tiles_are_static_full
     from .cute_mma import _ragged_batched_tcgen05_config
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
+    from .cute_mma import _tcgen05_dual_b_planned
     from .cute_mma import _tcgen05_fp32_lowering_blocked
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import analyze_cute_mma_node
@@ -1015,7 +1016,7 @@ def _detect_specialized_mma_loop(
             bm=_tcgen05_cp_async_a_mma_bm(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
             ),
-            bn=bn,
+            bn=2 * bn if candidate.dual_b is not None else bn,
             bk=bk,
             config=config,
             input_device=lhs_val.device,
@@ -1026,6 +1027,10 @@ def _detect_specialized_mma_loop(
             # A members loop runs lane-free only through its tcgen05 plan:
             # declined, its chains take the lowering they had before, over
             # the K loop's lanes.
+            continue
+        if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
+            fn, candidate, bm=bm, bn=bn, bk=bk
+        ):
             continue
         if lhs_val.dtype == torch.int8 and (
             mma_impl != "warp" or candidate.requires_accumulator_seed

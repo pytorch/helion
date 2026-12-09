@@ -5832,12 +5832,360 @@ def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Compiler seeds for dual-accumulator stacked-B tcgen05 matmuls
+    (``tcgen05/dual_b.py``): CtaGroup.TWO ``[256, min(128, n_high), bk]`` pairs
+    (2x1 and 2x2, static and CLC with L2 swizzling for M >= 8192) for prefill,
+    CtaGroup.TWO ``[128, bn, bk]`` pairs for M <= 128 decode/RoPE, and
+    CtaGroup.ONE ``[64/128, bn, 64]`` tiles (including a 4-stage occupancy seed
+    and split-K where searched) for small-M shapes."""
+    fragments = facts._matmul_block_fragments(state)
+    extents = state.matmul_compile_time_static_extents
+    if fragments is None or extents is None:
+        return []
+    bm_frag, bn_frag, bk_frag = fragments
+    m_size = extents[0] or 0
+    n_size = extents[1] or 0
+    k_size = extents[2] or 0
+    seeds: list[Config] = []
+
+    def _add(
+        *,
+        bm: int,
+        bn: int,
+        bk: int,
+        cluster_m: int,
+        cluster_n: int,
+        pid_type: str,
+        ab_stages: int,
+        persistence: str | None = None,
+        l2_grouping: int | None = None,
+        split_k: int | None = None,
+        cta_group: str | None = None,
+        persistent_grid_cap: str | None = None,
+        l2_swizzle_size: int | None = None,
+    ) -> None:
+        if not (
+            bm_frag.low <= bm <= bm_frag.high
+            and bn_frag.low <= bn <= bn_frag.high
+            and bk_frag.low <= bk <= bk_frag.high
+        ):
+            return
+        if ab_stages < 1:
+            return
+        values: dict[str, Any] = {
+            "block_sizes": facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk),
+            "pid_type": pid_type,
+            "tcgen05_cluster_m": cluster_m,
+            "tcgen05_cluster_n": cluster_n,
+            "tcgen05_ab_stages": ab_stages,
+            "tcgen05_c_stages": 2,
+            "tcgen05_acc_stages": 2,
+        }
+        if cta_group is not None:
+            values[TCGEN05_CTA_GROUP_CONFIG_KEY] = cta_group
+        if persistence is not None:
+            values[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = persistence
+            if persistence == Tcgen05PersistenceModel.CLC_PERSISTENT.value:
+                values[TCGEN05_STRATEGY_CONFIG_KEY] = (
+                    Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+                )
+                values[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 1
+        if (
+            persistent_grid_cap is not None
+            and not state.matmul_has_leading_passthrough
+            and cluster_n == 2
+            and persistence != Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        ):
+            values[TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY] = persistent_grid_cap
+        if l2_swizzle_size is not None:
+            values[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = l2_swizzle_size
+        if l2_grouping is not None and state.config_spec.l2_groupings:
+            values["l2_groupings"] = [l2_grouping]
+        if split_k is not None:
+            values["tcgen05_split_k"] = split_k
+        seeds.append(Config(**values))
+
+    # Prefill 2-CTA pairs: [256, 128, 64|128] -> physical 256x256 UMMA.
+    if m_size >= 256 and n_size >= 128:
+        ab64 = smem.max_ab_stages_that_fit(state, bm=256, bn=128, bk=64, cluster_m=2)
+        if k_size > 0:
+            ab64 = min(ab64, max(1, (k_size + 63) // 64))
+        ab128 = smem.max_ab_stages_that_fit(state, bm=256, bn=128, bk=128, cluster_m=2)
+        if k_size > 0:
+            ab128 = min(ab128, max(1, (k_size + 127) // 128))
+        allow_c2 = n_size >= 256
+        if ab64 >= 2:
+            _add(
+                bm=256,
+                bn=128,
+                bk=64,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab64,
+                l2_grouping=1,
+            )
+        if ab64 >= 3:
+            clc_swizzles = (8, 1) if m_size >= 8192 else (1,)
+            for swz in clc_swizzles:
+                _add(
+                    bm=256,
+                    bn=128,
+                    bk=64,
+                    cluster_m=2,
+                    cluster_n=1,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab64,
+                    persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                    l2_grouping=1,
+                    l2_swizzle_size=swz if swz > 1 else None,
+                )
+                if allow_c2:
+                    _add(
+                        bm=256,
+                        bn=128,
+                        bk=64,
+                        cluster_m=2,
+                        cluster_n=2,
+                        pid_type="persistent_interleaved",
+                        ab_stages=ab64,
+                        persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                        l2_grouping=1,
+                        l2_swizzle_size=swz if swz > 1 else None,
+                    )
+        if ab64 >= 2:
+            _add(
+                bm=256,
+                bn=128,
+                bk=64,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab64,
+                l2_grouping=8,
+            )
+            if allow_c2:
+                _add(
+                    bm=256,
+                    bn=128,
+                    bk=64,
+                    cluster_m=2,
+                    cluster_n=2,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab64,
+                    l2_grouping=1,
+                    persistent_grid_cap=TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS,
+                )
+        if ab128 >= 2:
+            _add(
+                bm=256,
+                bn=128,
+                bk=128,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab128,
+                l2_grouping=1,
+            )
+            if allow_c2:
+                _add(
+                    bm=256,
+                    bn=128,
+                    bk=128,
+                    cluster_m=2,
+                    cluster_n=2,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab128,
+                    l2_grouping=1,
+                    persistent_grid_cap=TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS,
+                )
+        if ab64 >= 5:
+            _add(
+                bm=256,
+                bn=128,
+                bk=64,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab64 - 1,
+                l2_grouping=8,
+            )
+            if allow_c2:
+                _add(
+                    bm=256,
+                    bn=128,
+                    bk=64,
+                    cluster_m=2,
+                    cluster_n=2,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab64 - 1,
+                    l2_grouping=1,
+                    persistent_grid_cap=TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS,
+                )
+        if ab64 >= 2:
+            _add(
+                bm=256,
+                bn=128,
+                bk=64,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab64,
+                l2_grouping=4,
+            )
+
+    # Small-M / decode 128-row CtaGroup.TWO pairs (64 rows per CTA, 1 B TMA per
+    # CTA): matches QuACK 128x128c2x1 on decode.
+    if m_size <= 128:
+        pair128_tiles = (
+            (
+                (128, 128, 128),
+                (128, 128, 64),
+                (128, 64, 128),
+                (128, 64, 64),
+            )
+            if m_size < 16
+            else (
+                (128, 64, 128),
+                (128, 64, 64),
+                (128, 128, 64),
+                (128, 128, 128),
+                (128, 32, 64),
+            )
+        )
+        for bm, bn, bk in pair128_tiles:
+            ab = smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=2)
+            if k_size > 0:
+                ab = min(ab, max(1, (k_size + bk - 1) // bk))
+            if ab < 2:
+                continue
+            _add(
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                cluster_m=2,
+                cluster_n=1,
+                pid_type="persistent_interleaved",
+                ab_stages=ab,
+                l2_grouping=1,
+                cta_group="two",
+            )
+            if n_size >= 2 * bn:
+                _add(
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    cluster_m=2,
+                    cluster_n=2,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab,
+                    l2_grouping=1,
+                    cta_group="two",
+                    persistent_grid_cap=TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS,
+                )
+            if bk == 64 and ab >= 3:
+                _add(
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    cluster_m=2,
+                    cluster_n=1,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab,
+                    persistence=Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+                    l2_grouping=1,
+                    cta_group="two",
+                )
+
+    # 1-CTA tiles for decode (M < 256) and narrow-N / small-grid shapes.
+    # CtaGroup.ONE dual-B keeps bk=64 so each B half fits one 128B swizzle atom.
+    if m_size < 256:
+        one_cta_tiles: tuple[tuple[int, int, int], ...] = (
+            (
+                (64, 128, 64),
+                (64, 64, 64),
+                (64, 32, 64),
+                (128, 64, 64),
+            )
+            if m_size < 16
+            else (
+                (64, 64, 64),
+                (64, 128, 64),
+                (64, 32, 64),
+                (128, 64, 64),
+            )
+        )
+    else:
+        one_cta_tiles = ((128, 128, 64), (128, 64, 64))
+    split_k_choices = surface.split_k_search_choices(state)
+    split_k_m_limit = 64
+    split_k_values = (2, 4)
+    for bm, bn, bk in one_cta_tiles:
+        if m_size > 1024 and n_size >= 256:
+            # Skip 1-CTA fallback on large prefill shapes where 2-CTA dominates.
+            continue
+        ab_max = smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1)
+        if k_size > 0:
+            ab_max = min(ab_max, max(1, (k_size + bk - 1) // bk))
+        if ab_max < 2:
+            continue
+        _add(
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=1,
+            cluster_n=1,
+            pid_type="flat",
+            ab_stages=ab_max,
+        )
+        if not state.dual_b_has_preact and (bm, bn, bk) == (64, 64, 64) and ab_max > 4:
+            # 4 AB stages keeps per-CTA SMEM <= 104 KiB so 2 CTAs co-reside per
+            # SM, turning a 1.5-wave decode grid (e.g. 224 tiles on 148 SMs)
+            # into a single wave.
+            _add(
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                cluster_m=1,
+                cluster_n=1,
+                pid_type="flat",
+                ab_stages=4,
+            )
+        if (
+            m_size <= split_k_m_limit
+            and split_k_choices
+            and k_size >= 1024
+            and bk == 64
+        ):
+            for sk in split_k_values:
+                if sk in split_k_choices:
+                    _add(
+                        bm=bm,
+                        bn=bn,
+                        bk=bk,
+                        cluster_m=1,
+                        cluster_n=1,
+                        pid_type="flat",
+                        ab_stages=ab_max,
+                        split_k=sk,
+                    )
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
         return _member_seed_configs(state)
     if state.has_col_reduction_sink:
         return _col_reduction_seed_configs(state)
+    if state.dual_b_count > 1:
+        seeds = _dual_b_seed_configs(state)
+        if surface._pdl_searched(state):
+            seeds = [
+                Config.from_dict({**seed.config, "cute_pdl": True}) for seed in seeds
+            ]
+        return seeds
     seeds: list[Config] = _batched_aux_clc_seed_configs(state)
     paired_pipeline_seeds = _paired_pipeline_seed_configs(state)
     deferred_seeds: list[Config] = []

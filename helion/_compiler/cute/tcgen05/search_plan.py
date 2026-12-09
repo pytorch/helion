@@ -1743,10 +1743,10 @@ def _plan_cute_tcgen05_search_candidate(
     operands_permuted: bool = False,
     lhs_permuted: bool = False,
     rhs_permuted: bool = False,
-    rhs_is_grouped: bool = False,
     operand_casts: bool = False,
     batched_ab_tma: bool = False,
     contraction_under_device_if: bool = False,
+    dual_b_count: int = 1,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1855,7 +1855,7 @@ def _plan_cute_tcgen05_search_candidate(
         or rhs.dtype != lhs.dtype
         or tcgen05_shape_rejected(
             m_hint,
-            n_hint,
+            n_hint * dual_b_count,
             k_hint,
             lhs.dtype,
             tf32=is_tf32,
@@ -1969,7 +1969,7 @@ def _plan_cute_tcgen05_search_candidate(
         max_tcgen05_n = TCGEN05_TWO_CTA_NARROW_BLOCK_N
     max_tcgen05_m = (
         256
-        if max_tcgen05_n >= 128
+        if (max_tcgen05_n >= 128 or (dual_b_count > 1 and max_tcgen05_n >= 32))
         and (static_m is None or static_m >= 256)
         # (the one-CTA carrier of rows no TMA store addresses, above)
         and not tall_narrow_odd_rows
@@ -2156,7 +2156,7 @@ def _plan_cute_tcgen05_search_candidate(
                 min_search_m = 64
             if (
                 not has_3d_operand
-                or max_search_n < RAGGED_BATCHED_MIN_BLOCK_N
+                or max_search_n * dual_b_count < RAGGED_BATCHED_MIN_BLOCK_N
                 or not env.settings.cute_flat_edge_tma
             ):
                 # The passthrough axis is the kernel's, not an operand's (a
@@ -2383,6 +2383,9 @@ def enable_cute_tcgen05_search(
     member_b_k_major: bool = True,
     member_major: bool = False,
     member_major_offered: bool = False,
+    dual_b_count: int = 1,
+    dual_b_has_preact: bool = False,
+    dual_b_preact_dtype_bytes: int = 0,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2470,6 +2473,25 @@ def enable_cute_tcgen05_search(
         # store clipped there (``tcgen05_batched_pair128_m_edge``).
         max_search_m = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
     spec.tcgen05.search_enabled = True
+    spec.tcgen05.dual_b_count = dual_b_count
+    spec.tcgen05.dual_b_has_preact = dual_b_has_preact
+    spec.tcgen05.dual_b_preact_dtype_bytes = dual_b_preact_dtype_bytes
+    if dual_b_count > 1:
+        max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
+        if (
+            static_m is not None
+            and static_m < 128
+            and static_k is not None
+            and static_k >= 128
+            and _n_block_admits(env, lhs.shape[-2], 128)
+        ):
+            # Dual-B decode/small-M kernels (M < 128) run bm=128 CtaGroup.TWO
+            # (64 rows per CTA, 1 B TMA per CTA), matching QuACK/qk 128x{64,128}c2x1.
+            max_search_m = max(max_search_m, 128)
+            with contextlib.suppress(KeyError):
+                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+                m_block_spec.allow_overshoot(128)
+                m_block_spec.pads_unit_extent = True
     if static_m is not None and static_m < plan.min_search_m:
         # The frontend left the M search ceiling at the extent; the tcgen05
         # tile needs ``min_search_m`` rows (TMA zero-fills the rows past M
@@ -2667,6 +2689,7 @@ def enable_cute_tcgen05_search(
             # tiles clipped by the TMA loads and stores (8000x1000x4096 and
             # 4000x712x1024 exact on GB300)
             or member_count > 1
+            or (dual_b_count > 1 and static_n % max_search_n == 0)
         )
         allow_small_n_persistent_pid_types = (
             plan.is_small_n
@@ -2739,15 +2762,26 @@ def enable_cute_tcgen05_search(
             spec._cute_tcgen05_config.k_tail_persistent_n = widest_whole_n
         allow_full_tile_cluster_m2_search = (
             allow_whole_k_persistent_pid_types
-            and max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
+            and (
+                (
+                    max_search_m >= 128
+                    and (
+                        _n_block_admits(env, lhs.shape[-2], 128)
+                        or _n_block_admits(env, lhs.shape[-2], TCGEN05_TWO_CTA_BLOCK_M)
+                    )
+                )
+                if dual_b_count > 1
+                else max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
+            )
             and (
                 # a members loop's pair stacks its members' B tiles: a
                 # 192-column stack (three 64-wide members) runs it as well
                 (
                     max_search_n * member_count >= 192
                     if member_count > 1 and not member_major
-                    else max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
+                    else max_search_n >= TCGEN05_TWO_CTA_BLOCK_N // dual_b_count
                 )
+                or (dual_b_count > 1 and max_search_n >= 32)
                 # a GEMM one narrow N tile wide runs the 256 x N pair, unless
                 # a registered block size leaves its 256 x 128 tile out
                 or facts.narrow_n_pair_gemm(spec.tcgen05)
@@ -2858,7 +2892,7 @@ def enable_cute_tcgen05_search(
                 cluster_n = TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
             else:
                 cluster_m = TCGEN05_TWO_CTA_BLOCK_M
-                cluster_n = TCGEN05_TWO_CTA_BLOCK_N
+                cluster_n = TCGEN05_TWO_CTA_BLOCK_N // dual_b_count
             # Partial last tiles run too (the persistent pair schedules clip
             # them): a 1000x2560 GEMM is 40 256x256 pairs, not 30.
             work_clusters = (
