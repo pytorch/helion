@@ -77,6 +77,7 @@ from .lane_fold import BF16_TRUNC
 from .lane_fold import BF16_TRUNC_PREAMBLE
 from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
+from .lane_fold import is_lane_loop
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import names_in
 from .lane_fold import pointer_base
@@ -89,6 +90,7 @@ from .lane_vectors import VECTOR_ALIGNED
 from .lane_vectors import VECTOR_LOADS
 from .lane_vectors import VECTOR_PREAMBLE
 from .lane_vectors import VECTOR_STORE
+from .lane_vectors import run_buffer
 from .lane_vectors import vector_lane_accesses
 from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
@@ -276,7 +278,7 @@ class _MetalKernel:
         """
         gx, gy, gz = _grid_dims(grid)
         key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
-        if self._keys_lane_relations or self._may_replay_visible_max:
+        if self._plan_keys_relations:
             key = (*key, lane_arg_relations(args))
         if self._has_atomic_add:
             # The atomic alias check runs when a plan is made: a plan cached
@@ -311,6 +313,28 @@ class _MetalKernel:
     @functools.cached_property
     def _has_atomic_add(self) -> bool:
         return any(is_atomic_add(node) for node in ast.walk(self._fn_def()))
+
+    @functools.cached_property
+    def _has_lane_loops(self) -> bool:
+        """Whether the body has lane loops: their vector runs store into, and
+        read lanes at a safe index of, only buffers the call proves apart
+        (``lane_vectors``)."""
+        return any(
+            isinstance(loop, ast.For) and is_lane_loop(loop)
+            for loop in ast.walk(self._fn_def())
+        )
+
+    @functools.cached_property
+    def _plan_keys_relations(self) -> bool:
+        """Whether a launch plan keys on which buffers the call proves apart
+        (``buffer_overlap.lane_arg_relations``), so the shader may depend on
+        them: its scalar masked loads, too, then select only buffers apart
+        from every written one (``_generate_msl_kernel``)."""
+        return (
+            self._keys_lane_relations
+            or self._may_replay_visible_max
+            or self._has_lane_loops
+        )
 
     @functools.cached_property
     def _keys_lane_relations(self) -> bool:
@@ -518,6 +542,7 @@ class _MetalKernel:
                     for i in by_value
                 },
                 apart=apart,
+                keyed_on_relations=self._plan_keys_relations,
                 compensate_sums=compensate_sums,
             )
 
@@ -593,7 +618,7 @@ def _buffer_access(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id in (VECTOR_STORE, VECTOR_ALIGNED)
-            and isinstance(base := node.args[0], ast.Name)
+            and isinstance(base := run_buffer(node.args[0]), ast.Name)
             and base.id in params
         ):
             (stores if node.func.id == VECTOR_STORE else unread)[base.id] += 1
@@ -781,6 +806,7 @@ def _generate_msl_kernel(
     by_value: Mapping[str, str] = _NO_SCALARS,
     apart: Mapping[str, frozenset[str]] = _NOTHING_APART,
     *,
+    keyed_on_relations: bool = False,
     compensate_sums: bool = True,
 ) -> MSLKernel:
     """Generate a kernel's MSL from Python AST body and actual args.
@@ -789,7 +815,10 @@ def _generate_msl_kernel(
     the args, apart from the ``by_value`` parameters: runtime scalars, each
     mapped to the MSL type it binds as.  Reads block sizes from fn_globals.
     ``apart`` maps each tensor parameter to those the call's buffers prove
-    apart from it (:meth:`_MetalKernel._msl`).
+    apart from it (:meth:`_MetalKernel._msl`); ``keyed_on_relations``, whether
+    the launch plan keys on ``lane_arg_relations``
+    (:attr:`_MetalKernel._plan_keys_relations`), so the shader may depend on
+    which buffers the call proves apart.
     """
     from .lane_fold import BF16_CAST
     from .lane_fold import round_bf16_scalar_casts
@@ -1097,10 +1126,16 @@ def _generate_msl_kernel(
         )
     )
     shared = {i for group in _shared_storage(args) for i in group}
+    # A vector run loads before it stores, so a buffer it stores is apart from
+    # every other argument: it shares no storage, and the call proves a
+    # distinct storage apart (a foreign MPS buffer may cover the same bytes,
+    # and without torch's ownership check no MPS pair is proven apart).
+    relations = lane_arg_relations(args)
+    may_overlap = {k for i, j, _ in relations for k in (i, j)}
     unshared = frozenset(
         name
         for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
-        if isinstance(arg, torch.Tensor) and i not in shared
+        if isinstance(arg, torch.Tensor) and i not in shared and i not in may_overlap
     )
     # The buffers with an element 0 that no other parameter shares storage
     # with: those the kernel only loads load at a safe index.
@@ -1117,11 +1152,33 @@ def _generate_msl_kernel(
             body_stmts,
             tensor_types,
             unshared,
-            read_only_buffers(body_stmts, loadable),
+            # A run that can't move together reads a read-only buffer's lanes
+            # at a safe index, element 0; a buffer the call can't prove apart
+            # may meanwhile be written through another storage, so its lanes
+            # load under their masks instead.
+            read_only_buffers(
+                body_stmts,
+                loadable - {param_names[k] for k in may_overlap},
+            ),
             reserved={*param_names, *fn_globals, *LAUNCH_DIM_VARS},
         )
     body_stmts = branch_masked_steps(body_stmts)
-    body_stmts = select_masked_loads(body_stmts, loadable)
+    # A masked-off lane of a selected load reads element 0
+    # (``select_masked_loads``), which another thread may meanwhile write
+    # through a storage the call can't prove apart. Where the plan keys on
+    # those relations, a buffer that may overlap a written one loads under its
+    # mask instead; other kernels keep selecting (KNOWN_GAPS.md,
+    # metal-selected-loads-unproven-storage).
+    selectable = loadable
+    if keyed_on_relations:
+        written = _buffer_access(body_stmts, param_names)[0]
+        selectable = loadable - {
+            param_names[k]
+            for i, j, _ in relations
+            if param_names[i] in written or param_names[j] in written
+            for k in (i, j)
+        }
+    body_stmts = select_masked_loads(body_stmts, selectable)
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
     # code too, as the only one would, so codegen refuses kernels with
