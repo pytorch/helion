@@ -5598,29 +5598,21 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                 num_warps=1,
             )
             torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
-            self.assertNotIn("tile_dependency_root_barrier", code, pipeline)
-            task = ast.unparse(
-                _generated_function(code, "tile_dependency_root_2_scheduled_task")
-            )
+            # Every join task reads each producer whole: all-to-all, one root
+            # barrier per producer.
+            self.assertNotIn("tile_dependency_readiness_wait", code, pipeline)
+            self.assertIn("tile_dependency_root_barrier_wait", code, pipeline)
             if pipeline == "static":
-                # The join's wait runs once a worker, in its first task, after
-                # the loads it does not order.
-                body = task + ast.unparse(
-                    _generated_function(code, "tile_dependency_root_2")
-                )
+                # Each wait runs once a worker, in its first task, at the
+                # first read of what it orders (after the loads it does not).
+                body = ast.unparse(_generated_function(code, "tile_dependency_root_2"))
+                first = body.index("tile_dependency_root_barrier_wait =")
+                self.assertLess(body.index("tl.load(x"), first)
+                self.assertLess(body.index("if virtual_pid =="), first)
                 self.assertLess(
-                    body.index("tl.load(x"),
-                    body.index("tile_dependency_readiness_wait ="),
+                    body.index("tl.load(a"),
+                    body.index("while tile_dependency_root_barrier_wait_1"),
                 )
-                self.assertLess(
-                    body.index("if virtual_pid =="),
-                    body.index("tile_dependency_readiness_wait ="),
-                )
-            else:
-                # A program running one packet waits in it (at the task's
-                # first read of what the wait orders).
-                root = ast.unparse(_generated_function(code, "tile_dependency_root_2"))
-                self.assertIn("tile_dependency_readiness_wait", task + root)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
@@ -5980,9 +5972,16 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(out, torch.sum(x * 2, dim=-1))
-        self.assertUsesExactReadiness(code)
-        self.assertIn("tl.cast(8, tl.uint32)", code)
-        self.assertNotIn("tile_dependency_root_barrier", code)
+        # The one task reads both producers whole: a root barrier on each (4
+        # tasks), each waited for at its own first read.
+        self.assertNotIn("tile_dependency_readiness_wait", code)
+        root = ast.unparse(_generated_function(code, "tile_dependency_root_2"))
+        self.assertEqual(root.count("while tile_dependency_root_barrier_wait"), 2)
+        self.assertIn("tl.cast(4, tl.uint32)", root)
+        self.assertLess(
+            root.index("tl.load(left"),
+            root.index("while tile_dependency_root_barrier_wait_1"),
+        )
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
