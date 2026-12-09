@@ -883,6 +883,278 @@ these labelled lines.
 - Pinned by: `test/test_rolled_control_flow.py::test_a_for_loop_that_binds_a_reduction_is_refused_by_name`
   (CuTe's refusal).
 
+## shared-holders-keyed-per-path
+
+- Area: the keys of a call, `helion/runtime/kernel.py`
+  (`_nested_fast_dispatch_key`, `_specialization_key` with `_sequence_key`,
+  `_walk_input_tensors`), every backend: a tuple or list whose items share
+  holders of numbers, as a kernel argument or as the default of a function
+  argument.
+- What is wrong: a holder that several items share is keyed, and walked for
+  tensors, once for every path to it, so the time of each call's key and
+  the size of the key double with every level of sharing. No result is
+  wrong; a call with enough levels does not return.
+
+  ```python
+  level = [1.5]
+  for _ in range(16):
+      level = [level, level]  # 17 lists, 2**16 paths to the number
+
+  def scale(t, held=level):
+      return t * 3.0
+
+  kernel(x, scale)  # the kernel: `out[tile] = fn(x[tile])`
+  ```
+
+  Measured on CPU without compiling, at 10, 14 and 16 levels. With the list
+  as the default above, the fast key (`Kernel._fast_dispatch_key`) takes
+  1.5 ms, 27 ms and 0.35 s for each call and the specialization key as much,
+  and the key's repr, which the autotune cache hashes, has 96 thousand, 1.5
+  million and 6.2 million characters. With the list as the kernel's own
+  argument the fast key takes 2.4 ms, 43 ms and 0.18 s, and the
+  specialization key 1.9 ms, 36 ms and 0.16 s. A tuple costs what the list
+  costs. Binding keys the default again (`guard_fragment_call_input`):
+  about 0.5 s at 14 levels and 1.5 to 2 s at 16.
+- Since: on `main` when the entry was added.
+- Why deferred: the key of such a value is its items' keys, nested as the
+  value nests, so the key itself is as large as the unfolding, and Python's
+  own `hash` of such a tuple visits every path as well. Skipping a holder
+  that was walked before, as the walks for fragments do, does not help: the
+  key would have to share what the value shares, in the three walks and in
+  what compares, hashes and prints a key (`CacheKeyBase.stable_hash` hashes
+  the repr). That is a redesign of the key.
+- Pinned by: none.
+
+## dataclass-field-never-assigned
+
+- Area: the keys and the typing of a call's arguments,
+  `helion/runtime/kernel.py`, every backend: a dataclass with a field that
+  was never assigned (`init=False` without a default), held by the default
+  of a function argument or passed as an argument.
+- What is wrong: the call raises AttributeError for the unset field before
+  it has a key, though nothing reads the field; eager runs the function.
+
+  ```python
+  @dataclasses.dataclass(eq=False)
+  class Options:
+      scale: float = 2.5
+      later: object = dataclasses.field(init=False)
+
+  def scaled(t, options=Options()):
+      return t * options.scale
+
+  kernel(x, scaled)  # the kernel: `out[tile] = fn(x[tile])`
+  # AttributeError: 'Options' object has no attribute 'later'
+  ```
+
+  As a default the object raises in one of three places, by what Python's
+  `hash` of the default does. `_constant_key` hashes the default: a
+  dataclass with `unsafe_hash=True` or `frozen=True` raises there, in its
+  generated `__hash__`, as the default, a keyword default or in a default
+  tuple (only TypeError is caught). An `eq=False` object hashes by identity
+  and raises next in those three, in `_contains_tensor`, which reads every
+  field. A plain dataclass, and every kind in a default list or dict,
+  cannot be hashed and is keyed by identity; the walk for tunable fragments
+  (`_input_fragment_aliases`) then reads every field. As an argument (the
+  kernel's argument, in a tuple, list, dict or dataclass argument, in a
+  closure cell of a function argument) every kind raises in the
+  `"dataclass"` entry of `_specialization_extractors`, which reads every
+  field into the key. Measured on CPU, nothing compiled: four kinds of
+  dataclass in five places of a default and six of an argument, 44 calls,
+  under Triton and CuTe alike; on a B200 the default, a default list and a
+  default tuple raise at each of two calls.
+- Since: on `main` when the entry was added.
+- Why deferred: reading the field with a `dataclasses.MISSING` default is
+  no fix. For a default, reading it so in the walks for fragments and in
+  `_contains_tensor`, and catching the hash's AttributeError, makes the
+  call return with the default keyed by its identity (an `eq=False`
+  object's own equality is its identity): the key reads none of the
+  object's fields. Measured with those changes in place: `held.scale = 3.0`
+  between two calls leaves the key equal, and the second call returns the
+  first call's result in 24 of 24 forms (the four kinds, the unset field
+  first and last, the default, a default list and a default tuple), where
+  the call raises today. A key that reads the fields of what a default
+  holds, as the key of a default that has one does, is not enough either.
+  With such a key for these defaults the call after a change is wrong
+  where it raises today in 52 of the 56 kinds of default that hold a part
+  which that key does not read, on a B200 under Triton and CuTe (the four
+  kinds of dataclass, the unset field first and last, by seven kinds of
+  part, the part changed between two calls: a NumPy array of numbers, a
+  writable and a read-only `memoryview`, an instance, an enum member, a
+  container of the user's own, an attribute of the object outside its
+  fields; the other 4 raise `ValueError`, a writable `memoryview` in a
+  dataclass that is hashed by its fields). And with a key only where every
+  part of the default keys by value, the attribute outside the fields, set
+  between two calls, still leaves the key equal in 8 of 8 kinds. The body
+  reads such an object through its class and through the metadata of the
+  functions it holds as well (kinds (1) and (2) of
+  `function-argument-key-misses-baked-values`), so no key of it reads all
+  that the kernel bakes, and a sound fix is the fix of those kinds. For an
+  argument the read moves the error from one function that types an
+  argument field by field to the next: the key has no extractor for a field
+  without a value (`TypeError: unsupported argument type`); given one,
+  `_walk_input_tensors` raises on the field; with that read, the bind
+  raises in `CompileEnvironment.to_fake`, which has no fake value for it.
+  `TypeInfo.from_example`, `_has_unspecialized_numeric_value`, the
+  container identities (`helion/_compiler/container_identity.py`) and the
+  autotuner's reads of a record's fields (`_record_field_values` in
+  `helion/autotuner/accuracy.py`, `record_fields` in
+  `helion/autotuner/kernel_args.py`) read every field as well. A fix
+  decides what such a field is in each: a key, so that assigning the field
+  later is a new specialization; a dataclass type without the attribute; a
+  fake that leaves it unset. That changes how defaults are keyed and how
+  arguments are typed, and is no local correction.
+- Pinned by: none.
+
+## function-argument-key-misses-baked-values
+
+- Area: the keys of a function that is a kernel argument
+  (`helion/runtime/kernel.py`: `_function_key`, `_constant_key`, the fast
+  dispatch key and the prepared guard), on every compiling backend.
+  Reference mode runs the function as it is.
+- What is wrong: a kernel bakes whatever its trace reads of a function
+  argument's defaults, of what they reach and of the functions it holds,
+  and the key reads less. The call after such a value changes reuses the
+  kernel compiled for the old value: a wrong result, silently. The kinds
+  deferred here: (1) an attribute: of an instance of a class, of a class,
+  of an enum member, of a function, of a `functools.partial`, of a tensor,
+  of an instance of a subclass of a built-in type, of a dataclass outside
+  its fields, and the cells of a function that an attribute holds; (2) a
+  function's `__name__` and the rest of its metadata, where its body reads
+  them; (3) what the key of a dict does not tell apart, where the dict is
+  in a cell or holds only values that key by value: the order of its
+  entries, and `1` and `1.0` as a key; (4) the elements of a NumPy array
+  or record whose dtype holds no object (numbers, strings, records of
+  them), the items of a `memoryview` and of any other object that holds
+  items and is neither one of the standard library's containers nor a
+  NumPy array or record that holds objects (a subclass of `bytearray` or
+  of `array.array`, a container of the user's own); (5) what a default
+  holds more than 100 holders and functions deep, where the read of it
+  ends: counted on the way by which the read first comes to it, since the
+  read goes through a holder's items in order and enters each holder
+  once.
+
+      class Scale:
+          def __init__(self, value):
+              self.value = value
+
+      scale = Scale(2)
+
+      def fn(x, tile, d=scale):
+          return x + d.value
+
+      kernel(x, fn)   # x + 2
+      scale.value = 5
+      kernel(x, fn)   # x + 2 again; x + 5 in reference mode
+
+  where the kernel's tile loop does `out[tile] = fn(x[tile], tile)`.
+  Measured on a B200 under Triton and CuTe: 70 kinds of value by their
+  place (a default of the argument, a cell of it, a cell of a helper that
+  a tuple default holds) by a change between two calls, 1,358 cells, each
+  call against the function run in eager PyTorch. The call after a change
+  of kinds (1) and (3) is wrong in 68 cells: 63 by an attribute (39 set in
+  place, 20 on a value that compares equal to the one it replaces, 4 a
+  cell of a function that an attribute holds) and 5 by a dict (3 its
+  entries in another order, 2 a key that is `1` or `1.0`). None is wrong
+  with `HELION_INTERPRET=1`. Run apart, each wrong at the call after the
+  change: an instance that holds a list, an item of the list replaced in
+  place; kind (2), a helper renamed whose name the body reads, the helper
+  in a cell of the argument, as a default and in a tuple default; kind
+  (3), a dict of two names to numbers, or of two numbers to names, as the
+  default and in a tuple default, built again with its entries in the
+  other order, where the body reads the first entry (6 kinds of call);
+  kind (4), a NumPy array of numbers as a default and in a list default
+  and a `memoryview` in a list default, an item replaced in place; kind
+  (5), a helper below 2,000 nested `collections.deque`, its cell rebound. A
+  function argument whose cells or defaults reach a function that reaches
+  itself (the argument, a helper it holds, a Helion API function) has no
+  key and is refused with a `TypeError` (`_function_key`).
+- Since: on `main` when the entry was added.
+- Why deferred: a project of its own. The rule to reach is that every call
+  behaves as a first call with its values would, and none of the five
+  kinds has a local end. Kind (1): the few lines that read `vars()` of an
+  instance miss a slot, a class attribute behind the instance, a property,
+  what `__getattr__` answers, and the attributes of a tensor, of a function
+  and of an instance of a subclass of a built-in type. Four review rounds
+  of a version that read attributes fixed the kinds each had named and
+  drew 1, 2, 4 and 4 new findings, each one more thing a trace can read
+  off a Python value. Kind (2): the two lines that add `__name__` to a
+  function's key leave `__qualname__`, `__doc__`, `__module__`, the
+  annotations and the function's own `__dict__`, which are kind (1) on a
+  function. Kind (3): the few lines that read a dict default entry by
+  entry leave the fast dispatch key of the same default, which sorts the
+  entries and compares the keys as the specialization key does
+  (`_function_defaults_fast_dispatch_key`), serving the old kernel; the
+  order and the key types belong in the one key that a dict has as an
+  argument, in a cell, as a constexpr and as a default (`_mapping_key`),
+  and that changes the key of every dict argument. Kind (4): the few lines
+  that key a NumPy array without objects or a `memoryview` by a digest of
+  its bytes read the whole buffer on every call, 37 milliseconds for 64 MiB,
+  where such a default is a lookup table or a memory-mapped file
+  (`numpy.memmap`); and the items of a container of the user's own are
+  what its own methods answer, which a key cannot ask without running
+  the user's code on every call. Kind (5): the key is as nested as what
+  was read, and Python 3.12 raises `RecursionError` from the comparison
+  and the repr of a tuple nested 10,000 deep, which the caches and the
+  autotune cache's file name ask of a key. So the read ends at a fixed
+  depth, the same one wherever the key is asked, and a key for a value
+  nested deeper has to be flat. What is left takes a design that says
+  which values a default may be, keys those by value and refuses the
+  rest, in all three walks: the specialization key, the fast
+  dispatch key and the prepared guard must agree on every read, since a
+  read added to one leaves the other two serving the old kernel. It needs
+  timing of its own: each read costs every call with a function argument,
+  and the version with attribute reads took the fast key of a plain
+  closure from 3.86 to 4.36 microseconds.
+- Pinned by: `test/test_fast_dispatch_key.py::TestFastDispatchKey::test_attribute_of_a_default_is_not_in_the_key`
+  (`"The attribute set in place is the key it was."`, `"The element of a
+  NumPy array set in place is the key it was."`, `"The cell of a helper
+  below 2,000 nested deques rebound is the key it was."`).
+
+## lifted-function-reads-a-cell-type
+
+- Area: a function that is a kernel argument and whose body the trace
+  runs with its closure cells lifted (`helion/_compiler/lift_closures.py`),
+  on every compiling backend. Reference mode runs the function as it is.
+- What is wrong: Python runs the lifted function's body while the kernel
+  is traced, each closure cell holding the fake that the trace made of its
+  value. A number in a cell is a runtime input of the kernel, and its fake
+  is a symbolic scalar (`torch.SymInt`, `torch.SymFloat`, `torch.SymBool`),
+  no instance of `int`, `float` or `bool`. A body that reads the type of
+  such a cell, or of a number in a tuple or list in one, is answered "not
+  that type" and takes another branch than eager PyTorch, from the first
+  call on: a wrong result, silently.
+
+      def make(k):
+          def fn(x, tile):
+              return x + (2 if isinstance(k, float) else 5)
+
+          return fn
+
+      kernel(x, make(1.0))   # x + 5; x + 2 in reference mode
+
+  where the kernel's tile loop does `out[tile] = fn(x[tile], tile)`.
+  Measured on a B200 under Triton and CuTe, 14 forms, one call each
+  against the function run in eager PyTorch. The 8 where eager answers
+  True are wrong: `isinstance(k, float)` of a float; `isinstance(k, int)`
+  of an int and of a bool; `isinstance(k, bool)` of a bool; `type(k) is
+  float` of a float; `isinstance(d[1], float)` of a float in a tuple and
+  in a list; `isinstance(d[1], int)` of an int in a tuple. The 6 where it
+  answers False are right. None is wrong with `HELION_INTERPRET=1`.
+- Since: on `main` when the entry was added.
+- Why deferred: a redesign of what a number in a cell is in the trace. It
+  is a runtime input, so that a cell rebound to another number reuses the
+  kernel; a body that reads its type needs the number itself. Baking the
+  number, with a key by its value, compiles a kernel per value for every
+  program that passes a closure over a number, which works today: its
+  generated code and its compile count change. A fake that answers as its
+  number would is no local change either: `torch.SymFloat` is no subclass
+  of `float`, and of the spellings a body can use (`isinstance`, `type(k)
+  is`, `k.__class__`, a `match` class pattern) only the first two go
+  through names that the lifted function's builtins could replace, and a
+  replaced `type` is no class any more.
+- Pinned by: none.
+
 ## aot-heuristic-result-ignores-stride
 
 - Area: result caching for an unversioned model in static AOT compile mode.
