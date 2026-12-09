@@ -22,6 +22,9 @@ from .. import exc
 from .._utils import counters
 from ..runtime.structural_policy import StructuralConfig
 from .base_search import BaseAutotuner
+from .base_search import BaseSearch
+from .base_search import _worker_replays_stand_in_for_the_trace
+from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import _format_selected_multi_shape_measurement
 from .benchmark_provider import _has_valid_multi_shape_measurement
 from .benchmark_provider import _materialize_multi_shape_config
@@ -33,7 +36,6 @@ if TYPE_CHECKING:
 
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
-    from .base_search import BaseSearch
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -247,6 +249,10 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     """
 
     _supports_fresh_bindings = False
+    # Whether a best-of-K trial ranked its config on batched graph replays
+    # (``BaseSearch.ranks_by_graph_replays``), which the round that picks
+    # among the trials then reads on ROCm (``_run_rebench_round``).
+    _best_of_k_trials_read_replays: bool = False
 
     def __init__(
         self,
@@ -527,6 +533,12 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         self.autotuner.log(f"Best-of-K trial {i + 1}/{k} starting (seed={trial_seed})")
         trial_config = trial_autotuner.autotune(skip_cache=skip_cache)
         trial_low_water_perf = trial_autotuner.best_perf_so_far
+        if (
+            # (a custom autotuner need not be a search)
+            isinstance(trial_autotuner, BaseSearch)
+            and trial_autotuner.ranks_by_graph_replays
+        ):
+            self._best_of_k_trials_read_replays = True
         self.autotuner.log(
             f"Best-of-K trial {i + 1}/{k} complete: "
             f"low-water perf={self._format_performance(trial_low_water_perf)} "
@@ -594,6 +606,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         )
 
         trial_results: list[tuple[int, Config, float]] = []
+        self._best_of_k_trials_read_replays = False
         is_multi_shape = isinstance(self.args, _MultiShapeAutotuneArgs)
         cute_flash_search = bool(
             getattr(
@@ -734,14 +747,35 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # ``BaseSearch.autotune`` runs internally, its timers' L2 flush
         # sweep included (``autotune_l2_flush_sweep``).
         with l2_flush_sweep(rebench_autotuner.settings.autotune_l2_flush_sweep):
-            rebench_autotuner._prepare()
-            rebench_autotuner.benchmark_provider.setup()
             try:
-                results = rebench_autotuner.benchmark_batch(
-                    configs, desc="Best-of-K rebench"
-                )
+                rebench_autotuner._prepare()
+                provider = rebench_autotuner.benchmark_provider
+                if (
+                    self._best_of_k_trials_read_replays
+                    and _worker_replays_stand_in_for_the_trace()
+                    and isinstance(provider, LocalBenchmarkProvider)
+                ):
+                    # On ROCm the trials ranked their candidates on batched
+                    # graph replays (``_settle_on_graph_replays``), whose
+                    # order CUDA events, which read every short kernel at
+                    # one floor there, cannot reproduce: the round reads
+                    # the trials' configs on the same replays, where the
+                    # trials read them (a config that cannot be captured is
+                    # read with events, above them). A CuTe search's trials
+                    # on NVIDIA are read with events still (KNOWN_GAPS.md,
+                    # best-of-k-picks-by-cuda-events).
+                    provider.replay_search_candidates = True
+                provider.setup()
+                try:
+                    results = rebench_autotuner.benchmark_batch(
+                        configs, desc="Best-of-K rebench"
+                    )
+                finally:
+                    provider.cleanup()
             finally:
-                rebench_autotuner.benchmark_provider.cleanup()
+                # (``_prepare`` seeded the global RNG; also when the setup or
+                # the cleanup raised)
+                rebench_autotuner._restore_caller_random_state()
         return [r.perf for r in results]
 
 

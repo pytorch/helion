@@ -121,6 +121,12 @@ class TritonSkinnyGemmHeuristic(AutotunerHeuristic):
             or fact.k_block_id is None
         ):
             return False
+        # The seed sizes M, N and K, each in a slot of its own; a spec with
+        # another tunable axis would not take it.
+        mnk = {fact.m_block_id, fact.n_block_id, fact.k_block_id}
+        slots = {block_spec.block_id for block_spec in env.config_spec.block_sizes}
+        if len(mnk) != 3 or slots != mnk:
+            return False
         if max(fact.static_m, fact.static_n) < cls.MIN_ASPECT_RATIO * min(
             fact.static_m, fact.static_n
         ):
@@ -156,13 +162,267 @@ class TritonSkinnyGemmHeuristic(AutotunerHeuristic):
             ],
         )
         assert block_sizes is not None
-        return Config(block_sizes=block_sizes)
+        # The sizes come in M, N, K order; a config lists its block sizes in
+        # the order of the spec's slots (an [n, m] tile loop puts N first),
+        # which are those three (``is_eligible``).
+        by_block_id = dict(
+            zip(
+                (fact.m_block_id, fact.n_block_id, fact.k_block_id),
+                block_sizes,
+                strict=True,
+            )
+        )
+        return Config(
+            block_sizes=[
+                by_block_id[block_spec.block_id]
+                for block_spec in env.config_spec.block_sizes
+            ]
+        )
+
+
+class TritonAmdCdnaMatmulHeuristic(AutotunerHeuristic):
+    """Search seeds for a kernel that is one GEMM tile loop, on AMD gfx950
+    (MI350): one matmul of fp16, bf16 or fp8 (e4m3fn, e5m2) operands
+    (``_batched_static_matmul_fact``) whose result a store writes, in a
+    kernel whose only root loop tiles its M and N axes and, besides them,
+    only tunable axes other than the matmul's K block (batch axes), every
+    one of them and the K loop of int extent (not symbolic).
+
+    A full-effort search of such a GEMM starts from random configs whose
+    best, on MI350, runs several times slower than the config the search
+    ends on, and a quick search starts from the default and the compiler's
+    seeds alone; so where a search settles depends on which tiles it finds
+    early. These seeds are the MFMA tile families that searches on MI350
+    selected for fp16, bf16 and fp8 GEMMs (256x256, 128x256, 256x128 and
+    128x128 output tiles over 128 bytes of K), with the epilogue those
+    searches paired them with: 16x16 MFMA, two waves per EU and flat
+    non-temporal stores of the dot result, with L2 grouping along the
+    longer output axis where the tile loop is over the two output axes. A
+    family is offered only where the problem has at least
+    ``MIN_WAVE_FRACTION`` of a wave of its output tiles, so that no seed
+    leaves most compute units idle.
+
+    The seeds are search candidates only: they never become the
+    autotune-off default (``promote_seed_to_default`` stays False). Each
+    one is normalized by the kernel's own spec, and a seed the spec rejects
+    is left out.
+    """
+
+    name = "triton_amd_cdna_matmul"
+    backend = "triton"
+    HARDWARE_TARGETS: ClassVar[tuple[HardwareTarget, ...]] = (("rocm", "gfx950"),)
+    # The tiles offered depend on how many of them fill the device
+    # (``ConfigSpec.num_sm``).
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+    # (block_m, block_n, num_warps, num_stages) of each family, best first;
+    # block_k is K_BYTES of the operand dtype.
+    TILES: ClassVar[tuple[tuple[int, int, int, int], ...]] = (
+        (256, 256, 8, 2),
+        (128, 256, 16, 3),
+        (256, 128, 16, 3),
+        (128, 128, 4, 2),
+    )
+    # The operand dtypes (both operands alike) the families were chosen for.
+    # Packed fp4 and the e8m0 scale type are 1-byte floats as well, and not
+    # these.
+    DTYPES: ClassVar[frozenset[torch.dtype]] = frozenset(
+        {torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2}
+    )
+    # Bytes of K per tile: 64 bf16/fp16 or 128 fp8 elements.
+    K_BYTES = 128
+    # A family is offered when its output tiles cover at least this share of
+    # the device's compute units.
+    MIN_WAVE_FRACTION = 0.75
+    L2_GROUPING = 4
+    WAVES_PER_EU = 2
+    MATRIX_INSTR_NONKDIM = 16
+
+    @classmethod
+    def _eligible_fact(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> MatmulFact | None:
+        spec = env.config_spec
+        if not spec.has_dot_stores or not matches_hardware(env, cls.HARDWARE_TARGETS):
+            return None
+        fact = _batched_static_matmul_fact(spec)
+        if (
+            fact is None
+            or fact.lhs_dtype != fact.rhs_dtype
+            or fact.lhs_dtype not in cls.DTYPES
+        ):
+            return None
+        # The kernel's one root loop tiles the GEMM's M and N, and besides
+        # them only tunable axes other than the matmul's K block: batch axes,
+        # which ``_seeds`` counts. With another root loop, the K block or a
+        # fixed tile in it, the programs of the grid are no longer the GEMM's
+        # output tiles alone. (A partition of K that the kernel indexes
+        # itself, with a chunk of int extent, is a batch axis of a batched
+        # GEMM over the chunk.)
+        roots = device_ir.grid_block_ids
+        tunable = {block_spec.block_id for block_spec in spec.block_sizes}
+        if len(roots) != 1 or not (
+            {fact.m_block_id, fact.n_block_id}
+            <= {*roots[0]}
+            <= tunable - {fact.k_block_id}
+        ):
+            return None
+        if not all(
+            block_id is not None and isinstance(env.block_sizes[block_id].size, int)
+            for block_id in (*roots[0], fact.k_block_id)
+        ):
+            # A symbolic extent of an axis the seeds size or count (a
+            # ``static_shapes=False`` kernel, an int argument, a split-K
+            # kernel's K loop over the range of an outer tile) leaves a size
+            # hint (``MatmulFact``, ``BlockSizeSpec.size_hint``) in place of
+            # the extent that every call of the bound kernel has.
+            return None
+        return fact
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return bool(cls._seeds(env, device_ir))
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls._seeds(env, device_ir)
+        return seeds[0] if seeds else None
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        return cls._seeds(env, device_ir) or None
+
+    @classmethod
+    def _seeds(cls, env: CompileEnvironment, device_ir: DeviceIR) -> list[Config]:
+        fact = cls._eligible_fact(env, device_ir)
+        if fact is None:
+            return []
+        assert fact.static_m is not None
+        assert fact.static_n is not None
+        assert fact.static_k is not None
+        spec = env.config_spec
+        num_sm = max(1, spec.num_sm)
+        block_k = cls.K_BYTES // fact.lhs_dtype.itemsize
+        # Programs along the batch axes, which the seeds tile one at a time
+        # (``_seed``). Every tunable axis besides M/N/K is a root-loop axis
+        # (``_batched_static_matmul_fact``), and the GEMM's tile loop is the
+        # only root loop (``_eligible_fact``).
+        batch = math.prod(
+            math.ceil(block_spec.size_hint / cls._batch_block(block_spec))
+            for block_spec in spec.block_sizes
+            if block_spec.block_id
+            not in (fact.m_block_id, fact.n_block_id, fact.k_block_id)
+        )
+        seeds: list[Config] = []
+        for block_m, block_n, num_warps, num_stages in cls.TILES:
+            tiles = (
+                math.ceil(fact.static_m / block_m)
+                * math.ceil(fact.static_n / block_n)
+                * batch
+            )
+            if tiles < cls.MIN_WAVE_FRACTION * num_sm:
+                continue
+            seed = cls._seed(
+                env, fact, (block_m, block_n, block_k), num_warps, num_stages
+            )
+            if seed is not None:
+                seeds.append(seed)
+        return dedupe_configs(seeds)
+
+    @staticmethod
+    def _batch_block(block_spec: BlockSizeSpec) -> int:
+        """The block size of a batch axis in a seed: its least."""
+        return max(1, block_spec.min_size, block_spec.autotuner_min)
+
+    @staticmethod
+    def _loop_order(block_ids: list[int], output_sizes: dict[int, int]) -> list[int]:
+        """The order of one loop in a seed. A group holds L2_GROUPING tiles of
+        the tile loop's first axis and every tile of its second
+        (``L2GroupingProgramIDs``): in a loop over just the two output axes,
+        written either way round, the longer goes first, so that the programs
+        running together cover a squarer block of the output. Any other loop
+        keeps its written order."""
+        if len(block_ids) == 2 and {*block_ids} == {*output_sizes}:
+            first, second = block_ids
+            if output_sizes[first] < output_sizes[second]:
+                return [1, 0]
+        return [*range(len(block_ids))]
+
+    @classmethod
+    def _seed(
+        cls,
+        env: CompileEnvironment,
+        fact: MatmulFact,
+        targets: tuple[int, int, int],
+        num_warps: int,
+        num_stages: int,
+    ) -> Config | None:
+        spec = env.config_spec
+        assert fact.static_m is not None
+        assert fact.static_n is not None
+        assert fact.static_k is not None
+        assert fact.m_block_id is not None
+        assert fact.n_block_id is not None
+        assert fact.k_block_id is not None
+        mnk = clamp_block_size_targets(
+            env,
+            [
+                (fact.m_block_id, fact.static_m, targets[0]),
+                (fact.n_block_id, fact.static_n, targets[1]),
+                (fact.k_block_id, fact.static_k, targets[2]),
+            ],
+        )
+        if mnk is None or tuple(mnk[:2]) != targets[:2]:
+            # A tile the problem cannot hold is no member of the family.
+            return None
+        by_block_id = dict(
+            zip((fact.m_block_id, fact.n_block_id, fact.k_block_id), mnk, strict=True)
+        )
+        raw: dict[str, Any] = {
+            # Every other tunable axis is a batch axis of the tile loop
+            # (``_seeds``): one tile of it a program.
+            "block_sizes": [
+                by_block_id.get(block_spec.block_id, cls._batch_block(block_spec))
+                for block_spec in spec.block_sizes
+            ],
+            "num_warps": num_warps,
+            "num_stages": num_stages,
+        }
+        if spec.l2_groupings:
+            raw["l2_groupings"] = [cls.L2_GROUPING] * len(spec.l2_groupings)
+            output_sizes = {
+                fact.m_block_id: fact.static_m,
+                fact.n_block_id: fact.static_n,
+            }
+            raw["loop_orders"] = [
+                cls._loop_order(order.block_ids, output_sizes)
+                for order in spec.loop_orders
+            ]
+        if spec.supports_config_key("waves_per_eu"):
+            raw["waves_per_eu"] = cls.WAVES_PER_EU
+        if spec.supports_config_key("matrix_instr_nonkdim"):
+            raw["matrix_instr_nonkdim"] = cls.MATRIX_INSTR_NONKDIM
+        if spec.supports_config_key("flatten_dot_stores"):
+            raw["flatten_dot_stores"] = True
+            if len(spec.store_indices) == 1 and spec.store_cache_modifiers.length == 1:
+                # The kernel's one store writes the dot result: non-temporal,
+                # which only pays off with the flat form.
+                raw["store_cache_modifiers"] = [".cs"]
+        try:
+            spec.normalize(raw)
+        except InvalidConfig:
+            return None
+        return Config(**raw)
 
 
 def _is_fp8_matmul_fact(fact: MatmulFact) -> bool:
-    """True when BOTH dot operands are fp8 (a 1-byte floating dtype). A 1-byte float is fp8
-    by construction (int8/uint8/bool are not ``is_floating_point``), so this needs no explicit
-    enum of the fp8 variants. The budget seed deliberately declines this case — see
+    """True when BOTH dot operands have a 1-byte floating dtype (int8/uint8/bool are
+    not ``is_floating_point``): the fp8 operand formats, but also the e8m0 scale
+    format (``float8_e8m0fnu``) and packed fp4 (``float4_e2m1fn_x2``), which PyTorch
+    counts as floating point too. The budget seed deliberately declines this case — see
     ``TritonH100MatmulHeuristic.is_eligible`` for the (Triton fp8-accumulator) reason."""
     return all(
         d.is_floating_point and d.itemsize == 1
@@ -5973,6 +6233,8 @@ TRITON_HEURISTICS: tuple[type[AutotunerHeuristic], ...] = (
     TritonH100FormulaMatmulHeuristic,
     TritonH100MultiMatmulHeuristic,
     TritonSkinnyGemmHeuristic,
+    # gfx950 only: search seeds, no default.
+    TritonAmdCdnaMatmulHeuristic,
     # The three sm100 heuristics are disjoint and all provide fast
     # autotune-off defaults as well as autotuner seeds.  The last seed that
     # promotes is the default (``compiler_seed_configs``): the packed MXFP8

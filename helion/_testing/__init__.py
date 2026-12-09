@@ -1962,6 +1962,10 @@ def run_example(
                 repeat=repeat,
                 desc="Benchmarking",
                 default_cudagraph=True,
+                # (the ranks agree on captures and batch sizes, as do_bench's
+                # do below: a collective launched a different number of
+                # times on each rank hangs)
+                process_group_name=process_group_name,
             )
         else:
             timings = typing.cast(

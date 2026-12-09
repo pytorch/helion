@@ -1075,7 +1075,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # this process sets it once, after its initial population
     # (``PopulationBasedSearch._settle_candidate_timer``). An event pair
     # around one launch also holds the launch's time on the host, which a
-    # replay leaves out. False: CUDA events time them.
+    # replay leaves out. A search on ROCm, whose benchmark worker cannot
+    # trace, sets it as well, and the worker's jobs then read the same
+    # batches (``_worker_replay_batch_us``). False: CUDA events time them.
     replay_search_candidates: bool = False
     # Whether the benchmark worker was asked for a profiling session (the
     # trace probe, a traced window, a ``kernel`` window) since
@@ -1277,8 +1279,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         of the size of a batch of candidates, which the budget covers as it
         covers theirs.  The hook is asked as it is, without agreeing the
         cutoff across a process group: only a search that reads its
-        candidates from the CUDA activity trace runs such a pass, and none
-        in a process group does.  Without ``autotune_budget_seconds`` the
+        candidates from the CUDA activity trace, or from graph replays in
+        the worker on ROCm, runs such a pass, and none in a process group
+        does.  Without ``autotune_budget_seconds`` the
         hook never says stop and every function is timed.
         """
         previous = self._isolated_timings_budgeted
@@ -4209,6 +4212,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     warmup=1,
                     rep=CANDIDATE_WINDOW_MS,
                     fixed_repetitions=retry_repetitions,
+                    candidate=True,
                 )
             if latency is None:
                 return None
@@ -4381,7 +4385,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         try:
             return self._run_subprocess_benchmark_job(
-                fn, warmup=1, rep=CANDIDATE_WINDOW_MS
+                fn, warmup=1, rep=CANDIDATE_WINDOW_MS, candidate=True
             )
         except BenchmarkCompileTimeout as error:
             if error.cold_start_seconds is None or self.budget_exceeded_fn():
@@ -4391,7 +4395,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"compile deadline ({error}) as the first job of a fresh worker "
                 f"that took {error.cold_start_seconds:.1f}s to start"
             )
-        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=CANDIDATE_WINDOW_MS)
+        return self._run_subprocess_benchmark_job(
+            fn, warmup=1, rep=CANDIDATE_WINDOW_MS, candidate=True
+        )
 
     def _run_subprocess_accuracy_check_job(
         self, fn: CompiledConfig
@@ -4453,7 +4459,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         args_slot: int | None = None,
         timeout: float | None = None,
         l2_flush_mode: str | None = None,
+        candidate: bool = False,
     ) -> float | None:
+        """Time ``fn`` in the benchmark worker; ``None`` when the worker
+        cannot take it (the caller falls back in-process, or a re-timing has
+        no reading). A ``candidate``'s first reading is the one that may fall
+        back to the CUDA events in a search that reads graph replays
+        (``replay_timer_kwargs``); any other window of such a search that the
+        replays do not read, which the worker's timer returns as ``inf``, is
+        no reading."""
         if self._precompile_args_path is None or self._subprocess_wrapper_unloadable:
             return None
         try:
@@ -4464,6 +4478,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return None
 
         worker = self._get_benchmark_worker()
+        # a search that reads graph replays in the worker reads them in its
+        # candidates', re-timings' and per-call flushed final windows, as
+        # the in-process timers do (``replay_timer_kwargs``)
+        replay_batch_us = self._worker_replay_batch_us(l2_flush_mode)
 
         job = BenchmarkJob(
             fn_spec=fn_spec,
@@ -4486,6 +4504,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             trace_kernel_durations=(
                 self.trace_search_candidates and l2_flush_mode is None
             ),
+            replay_batch_us=replay_batch_us,
+            replay_batch_only=replay_batch_us is not None and not candidate,
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
@@ -4495,7 +4515,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # the window runs a profiling session in the worker
             self.worker_profiled = True
         try:
-            return float(
+            timing = float(
                 worker.run(
                     job,
                     timeout=timeout,
@@ -4510,6 +4530,55 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 raise
             self._disable_unloadable_benchmark_worker(error)
             return None
+        if job.replay_batch_only and not math.isfinite(timing):
+            # (a launch or a batch that could not be captured, samples the
+            # flushes left nothing of: the member keeps the reading it has)
+            return None
+        return timing
+
+    def _worker_replay_batch_us(self, l2_flush_mode: str | None) -> float | None:
+        """The kernel time of a batched graph replay that a benchmark job in
+        the window of ``l2_flush_mode`` reads (``BenchmarkJob.replay_batch_us``)
+        in a search that settled on graph replays in the worker
+        (``replay_search_candidates``; the in-process timers take
+        ``replay_timer_kwargs``): the search's own windows (no regime named)
+        and the final selection's per-call flushed ones. ``None`` for other
+        regimes, other searches and a wall-clock worker."""
+        if (
+            not self.replay_search_candidates
+            or l2_flush_mode not in (None, "call")
+            or self._subprocess_benchmark_uses_wall_clock()
+        ):
+            return None
+        return SEARCH_REPLAY_BATCH_US
+
+    def worker_graph_replay_window(
+        self, fn: CompiledConfig
+    ) -> IsolatedBenchmarkTiming | None:
+        """One re-timing window of ``fn`` in the benchmark worker on the
+        batched graph replays of a search that settles on them there
+        (``_worker_replay_batch_us``): whether the worker reads ``fn`` from
+        them. A reading says it does. ``None`` says it does not: a launch
+        or a batch that cannot be captured (one that synchronizes with the
+        host), a job the worker cannot take or that fails, a worker that
+        cannot time at all. An ``IsolatedBenchmarkFailure`` is a window
+        that timed out or left a sticky device error (``benchmark_isolated``).
+        ``graph_replay_reads`` asks this process the same; asking the worker
+        keeps the probe's graph capture out of the autotuning process, whose
+        cooperative launches side-stream launches can slow on ROCm
+        (``benchmarking._capture_stream``)."""
+        previous = self.replay_search_candidates
+        self.replay_search_candidates = True
+        try:
+            timings = self.benchmark_isolated(
+                [fn],
+                warmup=1,
+                rep=CANDIDATE_WINDOW_MS,
+                desc="Graph replay probe",
+            )
+        finally:
+            self.replay_search_candidates = previous
+        return None if timings is None else timings[0]
 
     def _get_benchmark_worker(self) -> BenchmarkWorker:
         if self._benchmark_worker is None:
@@ -4801,6 +4870,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return None
         if args_slots is None:
             args_slots = [None] * len(fns)
+        run_job = self._run_subprocess_benchmark_job
+        if fixed_repetitions is not None:
+            # (named only where given: a job without them is asked as before)
+            run_job = functools.partial(run_job, fixed_repetitions=fixed_repetitions)
 
         timings: list[IsolatedBenchmarkTiming] = []
         for index, (fn, args_slot) in enumerate(zip(fns, args_slots, strict=True)):
@@ -4813,18 +4886,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._shutdown_isolated_worker(index - 1 if index else None, timings)
             try:
                 try:
-                    timing = self._run_subprocess_benchmark_job(
+                    timing = run_job(
                         cast("CompiledConfig", fn),
                         warmup=warmup,
                         rep=rep,
                         args_slot=args_slot,
                         timeout=timeout,
                         l2_flush_mode=l2_flush_mode,
-                        **(
-                            {"fixed_repetitions": fixed_repetitions}
-                            if fixed_repetitions is not None
-                            else {}
-                        ),
                     )
                 except BenchmarkWorkerUnkillable as error:
                     # the worker that could not be reaped ran this candidate;

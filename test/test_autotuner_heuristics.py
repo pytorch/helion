@@ -4551,6 +4551,7 @@ class TestHeuristicRegistry(TestCase):
                 "triton_h100_formula_matmul",
                 "triton_h100_multi_matmul",
                 "triton_skinny_gemm",
+                "triton_amd_cdna_matmul",
                 "triton_b200_packed_mxfp8",
                 "triton_b200_formula_matmul",
                 "triton_b200_multi_matmul",
@@ -5091,6 +5092,54 @@ class TestTritonSkinnyGemmHeuristic(TestCase):
 
         assert config is not None
         self.assertEqual(config.config["block_sizes"], [16, 64, 128])
+
+    def test_triton_skinny_gemm_seed_follows_the_block_slots(self) -> None:
+        # An [n, m] tile loop: block id 0 (the helper's first slot) is N, of
+        # 8192, and block id 1 is M, of 16.
+        env = self._make_triton_env_with_block_sizes(m_max=8192, n_max=16, k_max=128)
+        env.config_spec.matmul_facts.append(
+            self._matmul_fact(
+                static_m=16,
+                static_n=8192,
+                static_k=128,
+                m_block_id=1,
+                n_block_id=0,
+            )
+        )
+
+        with patch("helion._hardware.get_hardware_info", return_value=MI350_HARDWARE):
+            self.assertTrue(TritonSkinnyGemmHeuristic.is_eligible(env, MagicMock()))
+        config = TritonSkinnyGemmHeuristic.get_seed_config(env, MagicMock())
+
+        assert config is not None
+        self.assertEqual(config.config["block_sizes"], [64, 16, 128])
+        # A config of the spec: the search takes it as it is.
+        env.config_spec.compiler_seed_configs = [config]
+        generation = env.config_spec.create_config_generation()
+        ((_, transferred),) = generation.seed_flat_config_pairs()
+        self.assertEqual(transferred.config["block_sizes"], [64, 16, 128])
+
+    def test_triton_skinny_gemm_seed_declines_other_slots(self) -> None:
+        # A fourth tunable axis, which the seed would not size, and M and K
+        # in one slot (of the two the spec has), which would take one of
+        # their sizes only.
+        extra = self._make_triton_env_with_block_sizes()
+        extra.config_spec.block_sizes.append(BlockSizeSpec(block_id=3, size_hint=64))
+        extra.config_spec.matmul_facts.append(self._matmul_fact())
+        shared = self._make_triton_env_with_block_sizes()
+        shared.config_spec.block_sizes.disable_block_id(2)
+        shared.config_spec.matmul_facts.append(self._matmul_fact(k_block_id=0))
+        for name, env in {"fourth axis": extra, "M and K shared": shared}.items():
+            with (
+                self.subTest(name=name),
+                patch(
+                    "helion._hardware.get_hardware_info",
+                    return_value=MI350_HARDWARE,
+                ),
+            ):
+                self.assertFalse(
+                    TritonSkinnyGemmHeuristic.is_eligible(env, MagicMock())
+                )
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler seed configs are not generated in ref eager mode")

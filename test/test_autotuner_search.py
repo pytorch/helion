@@ -24,6 +24,7 @@ import torch
 from test._autotuner_test_utils import AutotunerTestCase
 from test._autotuner_test_utils import _get_examples_matmul
 from test._autotuner_test_utils import basic_kernels
+from test._autotuner_test_utils import clean_final_rebenchmark_env
 from test._autotuner_test_utils import without_env_var
 
 import helion
@@ -33,20 +34,27 @@ from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfXPU
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.search_harness import mock_kernel
+from helion._testing.search_harness import prepare_search
+from helion._testing.search_harness import skip_accuracy_baseline
 from helion.autotuner import DESurrogateHybrid
 from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import LFBOPatternSearch
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import PatternSearch
+from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.base_cache import AutotuneCacheBase
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import PreludeStep
 from helion.autotuner.benchmark_provider import BenchmarkResult
+from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+from helion.autotuner.benchmarking import CUDA_EVENT_TICK_US
 from helion.autotuner.benchmarking import KERNEL_TRACE_TICK_US
 from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
 from helion.autotuner.benchmarking import KernelTraceUnreadable
@@ -63,6 +71,7 @@ from helion.autotuner.config_fragment import PowerOfTwoFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.handoff import _active_handoff
+from helion.autotuner.llm_seeded_lfbo import LLMSeededSearch
 from helion.autotuner.local_cache import _search_policy_hash
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import InitialPopulationStrategy
@@ -192,12 +201,16 @@ class TestAutotunerSearch(AutotunerTestCase):
         # The settings belong to the matmul example's kernel, which other tests
         # share: restore them afterwards.  Smoke test of the RandomSearch loop
         # itself; skip the benchmark worker subprocess (seconds of startup
-        # overhead).
+        # overhead).  The search draws its population from
+        # autotune_random_seed (a time-based seed unless
+        # HELION_AUTOTUNE_RANDOM_SEED is set), not from the caller's
+        # ``random``: pin it, so that every run compiles and times the same
+        # configs.
         with (
             patch.object(bound_kernel.settings, "autotune_precompile", None),
             patch.object(bound_kernel.settings, "autotune_benchmark_subprocess", False),
+            patch.object(bound_kernel.settings, "autotune_random_seed", 123),
         ):
-            random.seed(123)
             best = RandomSearch(bound_kernel, args, 5).autotune()
         fn = bound_kernel.compile_config(best)
         torch.testing.assert_close(fn(*args), args[0] @ args[1], rtol=1e-2, atol=1e-1)
@@ -380,6 +393,90 @@ class TestAutotunerSearch(AutotunerTestCase):
         # the last decision ended the path, before the generation limit
         self.assertTrue(decisions[-1][0])
         self.assertLess(len(decisions), max_generations)
+
+    @pytest.mark.slow
+    @onlyBackends(["triton"])
+    @unittest.skipIf(torch.version.hip is None, "ROCm's short-kernel timer")
+    def test_rocm_short_kernel_search_reads_graph_replays_in_its_worker(self):
+        """A real pattern search of a kernel of a few microseconds on ROCm:
+        the benchmark worker cannot trace there and its CUDA events read a
+        floor of about 6.5 us (MI350), so after its initial population the
+        search reads its candidates and re-timings from batched graph
+        replays in the worker, its single-pass final verification
+        interleaves the finalists' batched replays in this process (as
+        Triton's verification interleaves their events), and its best
+        reading is well below what the events read for the config it
+        returns."""
+        args = (
+            torch.randn([64, 64], device=DEVICE),
+            torch.randn([64, 64], device=DEVICE),
+        )
+        bound_kernel = basic_kernels.add.bind(args)
+        passes: list[tuple[object, object, object]] = []
+        # The search and the events baseline below run in an environment of
+        # the test's own: what the shell exports (the final verification's
+        # isolation, graph timing, the L2 flush) changes what they read.
+        with (
+            patch.dict(
+                os.environ, {"HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS": "0"}, clear=False
+            ),
+            clean_final_rebenchmark_env(),
+        ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            # (the search reads the final-selection rounds when it is built)
+            search = PatternSearch(
+                bound_kernel,
+                args,
+                initial_population=10,
+                max_generations=4,
+                copies=1,
+                num_neighbors_cap=16,
+            )
+            rebenchmark = search.rebenchmark
+
+            def recorded_rebenchmark(
+                members: list[PopulationMember], **kwargs: object
+            ) -> None:
+                # (the replay arguments an in-process pass would take)
+                passes.append(
+                    (
+                        kwargs.get("desc"),
+                        kwargs.get("use_isolated", True),
+                        search._replay_timer_kwargs(interleaved_bench),
+                    )
+                )
+                rebenchmark(members, **kwargs)
+
+            search.rebenchmark = recorded_rebenchmark
+            best = search.autotune()
+            provider = search.benchmark_provider
+            assert isinstance(provider, LocalBenchmarkProvider)
+            self.assertTrue(search.replays_candidates)
+            self.assertTrue(provider.replay_search_candidates)
+            self.assertFalse(search.traces_candidates)
+            self.assertEqual(
+                passes[0][:2], ("Reading the initial population by graph replays", True)
+            )
+            final = [
+                entry
+                for entry in passes
+                if str(entry[0]).startswith("Final verification top")
+            ]
+            self.assertEqual(len(final), 1)
+            _, use_isolated, replay_kwargs = final[0]
+            self.assertFalse(use_isolated)
+            self.assertEqual(
+                replay_kwargs.get("replay_batch_us"), SEARCH_REPLAY_BATCH_US
+            )
+            fn = bound_kernel.compile_config(best)
+            torch.testing.assert_close(fn(*args), sum(args), rtol=1e-2, atol=1e-1)
+            # CUDA events around one flushed launch, as the search's initial
+            # population was read: the event floor
+            events_us = 1000.0 * do_bench(  # pyrefly: ignore[unsupported-operation]
+                functools.partial(fn, *args), return_mode="median", warmup=1, rep=20
+            )
+            self.assertLess(search.best_perf_so_far * 1000.0 + 1.0, events_us)
 
     def test_pattern_search_neighbor_values(self):
         self.assertEqual(
@@ -1292,6 +1389,137 @@ class TestAutotunerSearch(AutotunerTestCase):
             add(*args)
 
 
+class TestSearchRandomState(TestCase):
+    """A search seeds the global RNG with ``autotune_random_seed`` and draws
+    its configs from it; the caller's stream goes on afterwards as if no
+    search had run (a benchmark that draws its inputs from ``random`` sees
+    the same inputs whether a shape was tuned or found in the cache)."""
+
+    @staticmethod
+    def _search(seed: int) -> BaseSearch:
+        kernel = mock_kernel(
+            Settings(autotune_random_seed=seed, autotune_log_level=logging.CRITICAL)
+        )
+        return BaseSearch(cast("_AutotunableKernel", kernel), ())
+
+    @pytest.mark.cpu_only
+    def test_the_search_draws_from_its_seed_and_puts_the_callers_stream_back(
+        self,
+    ) -> None:
+        caller = random.Random(1)
+        expected = [caller.random() for _ in range(4)]
+        random.seed(1)
+        search = self._search(7)
+        drawn: list[float] = []
+
+        def autotune_and_log(*, skip_cache: bool) -> helion.Config:
+            prepare_search(search)
+            drawn.append(random.random())
+            return helion.Config()
+
+        search._autotune_and_log = autotune_and_log  # pyrefly: ignore[bad-assignment]
+        search._autotune_with_logging(skip_cache=False)
+        # the search's draws are those of its seed, as before
+        self.assertEqual(drawn, [random.Random(7).random()])
+        self.assertEqual([random.random() for _ in range(3)], expected[:3])
+        # (once: a later call does not rewind the caller's stream)
+        search._restore_caller_random_state()
+        self.assertEqual(random.random(), expected[3])
+
+    @pytest.mark.cpu_only
+    def test_a_failed_search_puts_the_callers_stream_back(self) -> None:
+        random.seed(2)
+        expected = [random.random() for _ in range(3)]
+        random.seed(2)
+        search = self._search(7)
+
+        def autotune_and_log(*, skip_cache: bool) -> helion.Config:
+            prepare_search(search)
+            random.random()
+            raise RuntimeError("the search failed")
+
+        search._autotune_and_log = autotune_and_log  # pyrefly: ignore[bad-assignment]
+        with pytest.raises(RuntimeError, match="the search failed"):
+            search._autotune_with_logging(skip_cache=False)
+        self.assertEqual([random.random() for _ in range(3)], expected)
+
+    @pytest.mark.cpu_only
+    def test_the_best_of_k_round_puts_the_callers_stream_back(self) -> None:
+        """The best-of-K round prepares a search of its own; the caller's
+        stream goes on after it, also when its provider's setup raises."""
+        caller = random.Random(3)
+        expected = [caller.random() for _ in range(3)]
+        random.seed(3)
+        search = self._search(7)
+        cache = SimpleNamespace(
+            _autotuner_factory=lambda: search, _best_of_k_trials_read_replays=False
+        )
+        with (
+            skip_accuracy_baseline(),
+            patch.object(
+                LocalBenchmarkProvider,
+                "setup",
+                side_effect=RuntimeError("no device"),
+            ),
+            pytest.raises(RuntimeError, match="no device"),
+        ):
+            AutotuneCacheBase._run_rebench_round(cache, [])  # pyrefly: ignore[bad-argument-type]
+        self.assertEqual([random.random() for _ in range(3)], expected)
+
+    @pytest.mark.cpu_only
+    def test_aot_measurement_puts_the_callers_stream_back(self) -> None:
+        """AOT ``measure`` mode prepares the search and times its stored
+        configs without searching; the caller's stream goes on after it.
+        Without stored configs it then searches on the same, prepared
+        search (``AOTAutotuneCache.autotune``), which draws its seed's
+        stream and puts the caller's back as any search does."""
+        caller = random.Random(4)
+        expected = [caller.random() for _ in range(6)]
+        random.seed(4)
+        search = self._search(7)
+
+        def measure_all_configs() -> list[tuple[helion.Config, float]]:
+            prepare_search(search)
+            random.random()
+            return []
+
+        cache = SimpleNamespace(
+            autotuner=search, _measure_all_configs=measure_all_configs
+        )
+        self.assertEqual(AOTAutotuneCache.measure_all_configs(cache), [])  # pyrefly: ignore[bad-argument-type]
+        self.assertEqual([random.random() for _ in range(3)], expected[:3])
+        drawn: list[float] = []
+
+        def autotune_and_log(*, skip_cache: bool) -> helion.Config:
+            prepare_search(search)
+            drawn.append(random.random())
+            return helion.Config()
+
+        search._autotune_and_log = autotune_and_log  # pyrefly: ignore[bad-assignment]
+        search._autotune_with_logging(skip_cache=False)
+        self.assertEqual(drawn, [random.Random(7).random()])
+        self.assertEqual([random.random() for _ in range(3)], expected[3:])
+
+    @pytest.mark.cpu_only
+    def test_random_search_draws_its_population_from_its_seed(self) -> None:
+        """A random search draws its population when it is built, from
+        ``autotune_random_seed`` as every search draws its configs, and
+        leaves the caller's stream where it was (a search built only for a
+        cache lookup draws nothing from it)."""
+        args = (torch.randn([64, 64]), torch.randn([64, 64]))
+        bound = cpu_bind(basic_kernels.add, args)
+        caller = random.Random(5)
+        expected = [caller.random() for _ in range(3)]
+        populations = []
+        with patch.object(bound.settings, "autotune_random_seed", 11):
+            for state in (5, 6):
+                random.seed(state)
+                populations.append(RandomSearch(bound, args, count=4).configs)
+                if state == 5:
+                    self.assertEqual([random.random() for _ in range(3)], expected)
+        self.assertEqual(populations[0], populations[1])
+
+
 class TestCandidateTimer(TestCase):
     """``PopulationBasedSearch._settle_candidate_timer``: a search chooses
     the timer of its candidates once, after its initial population."""
@@ -1300,6 +1528,17 @@ class TestCandidateTimer(TestCase):
     def _no_graph_replay(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # (a search under HELION_BENCHMARK_CUDAGRAPH=1 keeps the events)
         monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+        # An NVIDIA build, whatever the host's: a worker without the trace
+        # keeps the events, and replay samples step by CUDA event ticks
+        # (the ROCm cases name theirs, ``_rocm``).
+        monkeypatch.setattr(
+            "helion.autotuner.base_search._worker_replays_stand_in_for_the_trace",
+            lambda: False,
+        )
+        monkeypatch.setattr(
+            "helion.autotuner.benchmarking.event_tick_us",
+            lambda: CUDA_EVENT_TICK_US,
+        )
 
     @staticmethod
     def _search(bound: float | None = 64.0) -> PopulationBasedSearch:
@@ -1952,6 +2191,375 @@ class TestCandidateTimer(TestCase):
                     )
                 else:
                     search.log.assert_not_called()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _rocm(
+        search: PopulationBasedSearch, window: object = 0.0019
+    ) -> Generator[Mock, None, None]:
+        """A ROCm build under ``search``: its benchmark worker cannot trace
+        (the build has no trace timer, so ``_kernel_timer_usable`` says no
+        without a profiling session), times with CUDA events, not the wall
+        clock, and gives a config's window on batched graph replays the
+        result ``window`` (``None``: it cannot capture the launch); yields
+        the stand-in that the worker's window is asked of."""
+        search._kernel_timer_usable = Mock(return_value=False)
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        provider._subprocess_benchmark_uses_wall_clock = lambda: False
+        provider.mutated_arg_indices = []
+        provider.worker_graph_replay_window = Mock(return_value=window)
+        with patch(
+            "helion.autotuner.base_search._worker_replays_stand_in_for_the_trace",
+            return_value=True,
+        ):
+            yield provider.worker_graph_replay_window
+
+    @pytest.mark.cpu_only
+    def test_rocm_worker_short_kernel_search_settles_on_graph_replays(self) -> None:
+        """On ROCm the benchmark worker cannot trace and its CUDA events
+        read a floor of about 6.5 us for every short kernel: a search whose
+        initial population's best config reads below the backend's bound
+        reads batched graph replays in the worker from then on. The
+        population is read again there, within the budget, no profiling
+        session is asked for and the worker keeps its process; the worker's
+        jobs read the search's own windows and the final selection's
+        per-call flushed ones from the replays, and no other regime's.
+        Whether the best config's launch can be captured is asked of the
+        worker: this process captures no graph."""
+        search = self._search()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        worker = provider._benchmark_worker
+        population = self._measured(search, 0.0065)
+        read_again = search.rebenchmark
+        budgeted: list[bool] = []
+
+        def rebenchmark(members: list[PopulationMember], **kwargs: object) -> None:
+            budgeted.append(provider._isolated_timings_budgeted)
+            read_again(members, **kwargs)
+
+        search.rebenchmark = rebenchmark
+        self.assertIsNone(provider._worker_replay_batch_us(None))
+        with (
+            self._rocm(search) as worker_capture,
+            self._graphs() as capture,
+            patch.dict(os.environ),
+        ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search._settle_candidate_timer(population)
+        # asked of the best config, in the worker
+        worker_capture.assert_called_once_with(population[0].fn)
+        capture.assert_not_called()
+        self.assertTrue(search.replays_candidates)
+        self.assertTrue(provider.replay_search_candidates)
+        self.assertTrue(search.reads_kernel_durations)
+        self.assertFalse(search.traces_candidates)
+        self.assertFalse(provider.trace_search_candidates)
+        self.assertFalse(provider.worker_profiled)
+        worker.shutdown.assert_not_called()
+        self.assertEqual(budgeted, [True])
+        self.assertFalse(provider._isolated_timings_budgeted)
+        said = search.log.call_args.args[0]
+        self.assertIn("6.5 us (under 64 us)", said)
+        self.assertIn("benchmark worker cannot trace on ROCm", said)
+        self.assertIn("batched CUDA graph replays (best there: 1.9 us)", said)
+        self.assertEqual(len(population[0].perfs), 1)
+        self.assertAlmostEqual(search.best_perf_so_far, 0.0065 - 0.0046)
+        for regime, batch in (
+            (None, SEARCH_REPLAY_BATCH_US),
+            ("call", SEARCH_REPLAY_BATCH_US),
+            ("kernel", None),
+            ("off", None),
+            ("replay", None),
+        ):
+            self.assertEqual(provider._worker_replay_batch_us(regime), batch)
+        provider._subprocess_benchmark_uses_wall_clock = lambda: True
+        self.assertIsNone(provider._worker_replay_batch_us(None))
+
+    @pytest.mark.cpu_only
+    def test_rocm_worker_search_keeps_the_event_timer(self) -> None:
+        """A search in the benchmark worker keeps the events where graph
+        replays do not stand in for the trace: on an NVIDIA build (a worker
+        that cannot trace there keeps the events, as before), for a best
+        reading at or above the backend's bound, in a wall-clock worker
+        (whose timer has no graph replays), behind a prelude, on a device
+        without graphs and for a best config whose launch cannot be
+        captured."""
+
+        def nvidia(search: PopulationBasedSearch) -> None:
+            search._kernel_timer_usable = Mock(return_value=False)
+
+        def at_the_bound(search: PopulationBasedSearch) -> None:
+            pass
+
+        def wall_clock(search: PopulationBasedSearch) -> None:
+            search.benchmark_provider._subprocess_benchmark_uses_wall_clock = lambda: (
+                True
+            )
+
+        def prelude(search: PopulationBasedSearch) -> None:
+            search._benchmark_prelude = BenchmarkPrelude((PreludeStep(len, ((),)),), ())
+
+        def no_graphs(search: PopulationBasedSearch) -> None:
+            pass
+
+        def uncapturable(search: PopulationBasedSearch) -> None:
+            pass
+
+        for change in (
+            nvidia,
+            at_the_bound,
+            wall_clock,
+            prelude,
+            no_graphs,
+            uncapturable,
+        ):
+            with self.subTest(change=change.__name__), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                provider = search.benchmark_provider
+                assert isinstance(provider, LocalBenchmarkProvider)
+                best_ms = 0.064 if change is at_the_bound else 0.0065
+                population = self._measured(search, best_ms)
+                worker_capture = Mock(return_value=True)
+                build = (
+                    contextlib.nullcontext(worker_capture)
+                    if change is nvidia
+                    else self._rocm(
+                        search, window=None if change is uncapturable else 0.0019
+                    )
+                )
+                with (
+                    build as worker_capture,
+                    self._graphs(available=change is not no_graphs) as capture,
+                ):
+                    change(search)
+                    search._settle_candidate_timer(population)
+                self.assertFalse(search.replays_candidates)
+                self.assertFalse(provider.replay_search_candidates)
+                self.assertFalse(search.traces_candidates)
+                self.assertIsNone(provider._worker_replay_batch_us(None))
+                self.assertEqual(population[0].perfs, [best_ms])
+                # (the worker is asked last, this process never)
+                self.assertEqual(worker_capture.call_count, change is uncapturable)
+                capture.assert_not_called()
+                search.log.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_rocm_worker_probe_fails_a_config_with_a_sticky_device_error(
+        self,
+    ) -> None:
+        """A best config whose window on the replays leaves a sticky device
+        error in the benchmark worker has failed: it is quarantined (its
+        readings [inf], its status "error"), so no earlier low-water reading
+        keeps it a finalist, and the search keeps the events. A window that
+        timed out says nothing about the config, which keeps its reading."""
+        for status in ("error", "timeout"):
+            with self.subTest(status=status), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                search.log.trace_enabled = False
+                population = self._measured(search, 0.0065)
+                with (
+                    self._rocm(search, window=IsolatedBenchmarkFailure(status)),
+                    self._graphs() as capture,
+                ):
+                    search._settle_candidate_timer(population)
+                self.assertFalse(search.replays_candidates)
+                self.assertFalse(search.benchmark_provider.replay_search_candidates)
+                capture.assert_not_called()
+                self.assertEqual(
+                    population[0].perfs,
+                    [math.inf] if status == "error" else [0.0065],
+                )
+                self.assertEqual(
+                    search._finalist_history_perf(population[0]),
+                    math.inf if status == "error" else 0.0065,
+                )
+                if status == "error":
+                    self.assertEqual(population[0].status, "error")
+
+    @pytest.mark.cpu_only
+    def test_a_seed_population_that_settling_leaves_unread_falls_back(
+        self,
+    ) -> None:
+        """A seed-only initial population whose one viable seed fails while
+        the search settles its timer (on ROCm its window on the replays, or
+        its reading there, leaves a sticky device error in the worker; on
+        an NVIDIA build its reading on the trace) has no reading left: the
+        search goes on with the random fallback, as when no seed compiles,
+        instead of ending in NoConfigFound, and reads it on the timer it
+        kept (the events). The seed is quarantined first, with its snapshot
+        in the final selection's history."""
+        seed, drawn = helion.Config(), helion.Config(num_warps=8)
+        for failure in ("window", "reading", "trace"):
+            with (
+                self.subTest(failure=failure),
+                patch.dict(os.environ),
+                # (a final selection that keeps a history: the seed's
+                # snapshot below)
+                clean_final_rebenchmark_env(
+                    HELION_AUTOTUNE_FINAL_REBENCHMARK_TOP_K="2"
+                ),
+            ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                search.log.trace_enabled = False
+                provider = search.benchmark_provider
+                assert isinstance(provider, LocalBenchmarkProvider)
+                provider._no_viable_config_error = None
+                population = self._measured(search, 0.0065)
+                if failure != "window":
+
+                    def faults(
+                        members: list[PopulationMember], **kwargs: object
+                    ) -> None:
+                        # (as a re-timing outside the CuTe flash search
+                        # leaves it: an infinite reading, the status as it
+                        # was)
+                        for member in members:
+                            member.perfs.append(math.inf)
+
+                    search.rebenchmark = faults
+                batches: list[str] = []
+
+                def benchmark(
+                    members: list[PopulationMember],
+                    *,
+                    desc: str,
+                    batches: list[str] = batches,
+                    search: PopulationBasedSearch = search,
+                    **kwargs: object,
+                ) -> None:
+                    batches.append(desc)
+                    for member in members:
+                        if not member.perfs:
+                            # (slower than the seed read: the best reading
+                            # is the fallback's only once the seed's is gone)
+                            member.perfs.append(0.009)
+                            search.best_perf_so_far = min(
+                                search.best_perf_so_far, 0.009
+                            )
+
+                search._benchmark_initial_batch = benchmark  # pyrefly: ignore[bad-assignment]
+                # (the padding re-adds the seeds first)
+                search._pad_initial_population_with_unique_random = (  # pyrefly: ignore[bad-assignment]
+                    lambda population, target, **kwargs: [(0,), (1,)]
+                )
+                search.make_unbenchmarked = lambda flat: PopulationMember(  # pyrefly: ignore[bad-assignment]
+                    lambda: None, [], flat, seed if flat == (0,) else drawn
+                )
+                window = (
+                    IsolatedBenchmarkFailure("error") if failure == "window" else 0.0019
+                )
+                # (the seed's snapshot in the final selection's history)
+                search._record_benchmarked_member(population[0])
+                self.assertEqual(len(search._benchmarked_members), 1)
+                with (
+                    contextlib.nullcontext()
+                    if failure == "trace"
+                    else self._rocm(search, window=window),
+                    self._graphs() as capture,
+                ):
+                    members = search.benchmark_initial_population(
+                        population, random_fallback_target=1
+                    )
+                self.assertEqual(
+                    batches, ["Initial population", "Random fallback population"]
+                )
+                self.assertEqual([member.config for member in members], [seed, drawn])
+                # The seed is quarantined, its history snapshot with it: no
+                # reading from before keeps it a finalist.
+                self.assertEqual(members[0].perfs, [math.inf])
+                self.assertEqual(members[0].status, "error")
+                self.assertEqual(search._finalist_history_perf(members[0]), math.inf)
+                (snapshot,) = search._benchmarked_members.values()
+                self.assertIsNot(snapshot, members[0])
+                self.assertEqual(snapshot.perfs, [math.inf])
+                self.assertEqual(members[1].perfs, [0.009])
+                self.assertEqual(search.best_perf_so_far, 0.009)
+                self.assertFalse(search.replays_candidates)
+                self.assertFalse(provider.replay_search_candidates)
+                self.assertFalse(search.traces_candidates)
+                self.assertFalse(provider.trace_search_candidates)
+                capture.assert_not_called()
+                self.assertIn(
+                    "None of the 1 seed/default/cache configs has a reading left",
+                    search.log.warning.call_args.args[0],
+                )
+
+    @pytest.mark.cpu_only
+    def test_the_best_of_k_round_reads_rocm_trials_on_their_replays(self) -> None:
+        """On ROCm the best-of-K round reads its trials' configs on batched
+        graph replays when a trial settled on them: CUDA events there read
+        every short kernel at one floor. A trial records it; on an NVIDIA
+        build, or after trials on the events, the round keeps the events."""
+        trial = self._search()
+        trial.autotune = Mock(return_value=helion.Config())  # pyrefly: ignore[bad-assignment]
+        trial.best_perf_so_far = 0.002
+        cache = SimpleNamespace(
+            _autotuner_factory=lambda: trial,
+            _format_performance=str,
+            _best_of_k_trials_read_replays=False,
+            autotuner=None,
+        )
+        AutotuneCacheBase._run_one_trial(cache, 0, 2, 7, skip_cache=False)  # pyrefly: ignore[bad-argument-type]
+        self.assertFalse(cache._best_of_k_trials_read_replays)
+        trial.replays_candidates = True
+        AutotuneCacheBase._run_one_trial(cache, 1, 2, 8, skip_cache=False)  # pyrefly: ignore[bad-argument-type]
+        self.assertTrue(cache._best_of_k_trials_read_replays)
+        # (the LLM-seeded hybrid ranks on its second stage's timer)
+        for breakdown, ranks in (
+            (None, False),
+            ({"second_stage_replayed": False}, False),
+            ({"second_stage_replayed": True}, True),
+        ):
+            hybrid = SimpleNamespace(hybrid_stage_breakdown=breakdown)
+            self.assertIs(
+                LLMSeededSearch.ranks_by_graph_replays.fget(hybrid),  # pyrefly: ignore[missing-attribute]
+                ranks,
+            )
+        for rocm, trials_read_replays in ((True, True), (True, False), (False, True)):
+            with self.subTest(rocm=rocm, trials_read_replays=trials_read_replays):
+                kernel = mock_kernel(Settings(autotune_log_level=logging.CRITICAL))
+                search = BaseSearch(cast("_AutotunableKernel", kernel), ())
+                read_on_replays: list[bool] = []
+
+                def benchmark_batch(
+                    configs: list[helion.Config],
+                    *,
+                    desc: str,
+                    search: BaseSearch = search,
+                    read_on_replays: list[bool] = read_on_replays,
+                ) -> list[BenchmarkResult]:
+                    provider = search.benchmark_provider
+                    assert isinstance(provider, LocalBenchmarkProvider)
+                    read_on_replays.append(provider.replay_search_candidates)
+                    return [
+                        BenchmarkResult(config, Mock(), 0.002, "ok", None)
+                        for config in configs
+                    ]
+
+                search.benchmark_batch = benchmark_batch  # pyrefly: ignore[bad-assignment]
+                cache = SimpleNamespace(
+                    _autotuner_factory=lambda search=search: search,
+                    _best_of_k_trials_read_replays=trials_read_replays,
+                )
+                with (
+                    skip_accuracy_baseline(),
+                    patch.object(LocalBenchmarkProvider, "setup"),
+                    patch.object(LocalBenchmarkProvider, "cleanup"),
+                    patch(
+                        "helion.autotuner.base_cache._worker_replays_stand_in_for_the_trace",
+                        return_value=rocm,
+                    ),
+                ):
+                    perfs = AutotuneCacheBase._run_rebench_round(  # pyrefly: ignore[bad-argument-type]
+                        cache, [helion.Config()]
+                    )
+                self.assertEqual(perfs, [0.002])
+                self.assertEqual(read_on_replays, [rocm and trials_read_replays])
 
     @pytest.mark.cpu_only
     def test_final_selection_reads_per_call_flushed_windows_from_the_replays(

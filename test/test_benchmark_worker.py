@@ -54,6 +54,7 @@ from helion.autotuner.benchmark_job import BenchmarkJob
 from helion.autotuner.benchmark_job import CompiledFunctionLoadError
 from helion.autotuner.benchmark_job import _load_compiled_fn_for_worker
 from helion.autotuner.benchmark_prelude import PreludeFailed
+from helion.autotuner.benchmark_provider import CANDIDATE_WINDOW_MS
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
@@ -70,6 +71,7 @@ from helion.autotuner.benchmark_worker import PhasedJob
 from helion.autotuner.benchmark_worker import _PhaseReport
 from helion.autotuner.benchmark_worker import _set_job_phase
 from helion.autotuner.benchmark_worker import job_phase
+from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
 from helion.autotuner.benchmarking import KernelTraceUnreadable
 from helion.autotuner.benchmarking import _estimate_runtime_and_warmup
 from helion.autotuner.benchmarking import do_bench
@@ -1847,12 +1849,13 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(
             run_job.call_args_list,
             [
-                unittest.mock.call(fn, warmup=1, rep=50),
+                unittest.mock.call(fn, warmup=1, rep=50, candidate=True),
                 unittest.mock.call(
                     fn,
                     warmup=1,
                     rep=50,
                     fixed_repetitions=3,
+                    candidate=True,
                 ),
             ],
         )
@@ -2493,6 +2496,48 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                                 members, use_isolated=False, use_interleaved=True
                             )
                         provider._benchmark_worker.run.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_the_worker_is_asked_whether_it_reads_graph_replays(self) -> None:
+        """Before a search on ROCm settles on graph replays in the benchmark
+        worker, it asks the worker for one re-timing window of the best
+        config on them (``worker_graph_replay_window``). A window that no
+        batch reads (the launch or the batch cannot be captured) and a job
+        that fails give no reading; a sticky device error is reported as
+        one, for the search to fail the config; the provider's timer is
+        left as it was."""
+        provider = self._job_recording_provider()
+        provider.log = Mock()
+        fn = cast("CompiledConfig", object())
+        run = provider._benchmark_worker.run
+        with patch(
+            "helion.autotuner.benchmark_provider._serialize_compiled_fn",
+            return_value=cast("SerializedCompiledFunction", object()),
+        ):
+            self.assertEqual(provider.worker_graph_replay_window(fn), 1.25)
+            (job,) = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(job.replay_batch_us, SEARCH_REPLAY_BATCH_US)
+            self.assertTrue(job.replay_batch_only)
+            self.assertEqual(job.rep, CANDIDATE_WINDOW_MS)
+            self.assertFalse(provider.replay_search_candidates)
+            run.return_value = math.inf
+            self.assertIsNone(provider.worker_graph_replay_window(fn))
+            run.side_effect = BenchmarkWorkerDied("the worker died")
+            self.assertIsNone(provider.worker_graph_replay_window(fn))
+            self.assertFalse(provider.replay_search_candidates)
+            provider.log.warning.assert_called_once()
+            run.side_effect = RuntimeError("an illegal memory access was encountered")
+            self.assertEqual(
+                provider.worker_graph_replay_window(fn),
+                IsolatedBenchmarkFailure("error"),
+            )
+            self.assertFalse(provider.replay_search_candidates)
+            # (a search that settled already keeps its timer)
+            run.side_effect = None
+            run.return_value = 1.25
+            provider.replay_search_candidates = True
+            self.assertEqual(provider.worker_graph_replay_window(fn), 1.25)
+            self.assertTrue(provider.replay_search_candidates)
 
     def test_long_kernel_probe_uses_search_or_backend_policy(self) -> None:
         # The probe applies to flash searches on both timer paths: the

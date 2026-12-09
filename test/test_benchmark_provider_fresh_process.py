@@ -26,10 +26,13 @@ pytestmark = pytest.mark.cpu_only
 class _UpdateCachedArgument:
     path: str
     fail: bool
-    # The BenchmarkJob fields LocalBenchmarkProvider reads before it sends a job.
+    # The BenchmarkJob fields LocalBenchmarkProvider reads: before it sends a
+    # job, and ``replay_batch_only`` once the reading is back (False: this
+    # search reads no graph replays).
     use_wall_clock: bool = False
     trace_kernel_durations: bool = False
     l2_flush_mode: str | None = None
+    replay_batch_only: bool = False
 
     def __call__(self) -> float:
         (value,) = load_trusted_kernel_args(self.path)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from typing import TYPE_CHECKING
 
 from .base_search import normalize_autotune_seed_configs
@@ -43,14 +44,20 @@ class RandomSearch(FiniteSearch):
             process_group_name=kernel.env.process_group_name,
         )
         seed_configs = list(normalize_autotune_seed_configs(kernel.settings))
-        super().__init__(
-            kernel,
-            args,
-            configs=config_gen.random_population(
+        # Drawn from ``autotune_random_seed``, as every other search draws its
+        # configs (``BaseSearch._prepare``), and with the caller's stream put
+        # back: a search built only to look its result up in the cache draws
+        # nothing from it.
+        caller_random_state = random.getstate()
+        random.seed(kernel.settings.autotune_random_seed)
+        try:
+            configs = config_gen.random_population(
                 count,
                 user_seed_configs=seed_configs,
-            ),
-        )
+            )
+        finally:
+            random.setstate(caller_random_state)
+        super().__init__(kernel, args, configs=configs)
         # ``config_gen`` above is a throwaway generator used only to build the
         # random population; FiniteSearch created ``self.config_gen`` separately.
         # Carry over the count of configs it rejected as InvalidConfig so the

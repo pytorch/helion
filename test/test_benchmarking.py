@@ -11026,8 +11026,10 @@ def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):
         seen.append(("compute_repeat", default_cudagraph))
         return 1
 
-    def interleaved_bench(fns, *, repeat, desc=None, default_cudagraph=False):
-        seen.append(("interleaved_bench", default_cudagraph))
+    def interleaved_bench(
+        fns, *, repeat, desc=None, default_cudagraph=False, process_group_name=None
+    ):
+        seen.append(("interleaved_bench", default_cudagraph, process_group_name))
         return [1.0, 2.0]
 
     monkeypatch.setattr(testing, "compute_repeat", compute_repeat)
@@ -11035,8 +11037,86 @@ def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):
 
     testing.run_example(lambda x: x + 1, lambda x: x + 1, (torch.ones(1),))
 
-    assert seen == [("compute_repeat", True), ("interleaved_bench", True)]
+    assert seen == [("compute_repeat", True), ("interleaved_bench", True, None)]
     assert "HELION_BENCHMARK_CUDAGRAPH" not in os.environ
+    # The interleaved pass runs in the example's group, as do_bench does: its
+    # ranks agree on captures and batch sizes, so a kernel that holds a
+    # collective is launched as often on every rank.
+    seen.clear()
+    monkeypatch.setattr(
+        testing, "_clone_args", lambda args, process_group_name=None: args
+    )
+    testing.run_example(
+        lambda x: x + 1, lambda x: x + 1, (torch.ones(1),), process_group_name="pg"
+    )
+    assert seen == [("compute_repeat", True), ("interleaved_bench", True, "pg")]
+
+
+def test_generic_interleaved_bench_agrees_its_cap_across_ranks(monkeypatch):
+    """The wall-clock interleaved bench captures nothing, so its ranks run
+    each function as often as its repeat says: under ``max_total_ms`` each
+    rank sizes the cap from its own sweep, and they take one count."""
+    synced: list[tuple[object, str | None]] = []
+
+    def sync_object(obj, process_group_name=None):
+        synced.append((obj, process_group_name))
+        return 2
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        benchmarking, "_interleaved_repeat_cap", lambda fns, clear, max_total_ms: 5
+    )
+    monkeypatch.setattr(benchmarking, "sync_object", sync_object)
+    timings = benchmarking.interleaved_bench_generic(
+        [lambda: calls.append(1)], repeat=10, max_total_ms=1.0, process_group_name="pg"
+    )
+    assert synced == [(5, "pg")]
+    assert len(timings) == 1
+    # one warm-up call and the agreed two
+    assert len(calls) == 3
+
+
+def test_ranks_agree_on_each_graph_capture(monkeypatch):
+    """A capture that fails on one rank of a process group leaves every
+    rank's call eager: the timers size batches and repetitions from whether
+    a call is a replay, and a collective launched a different number of
+    times on each rank hangs."""
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    replay = object()
+    asked: list[tuple[bool, str | None]] = []
+    agree = [True]
+
+    def all_ranks_agree(flag, process_group_name=None):
+        asked.append((flag, process_group_name))
+        return flag and agree[0]
+
+    def fn() -> None:
+        pass
+
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", lambda fn: replay)
+    monkeypatch.setattr(benchmarking, "all_ranks_agree", all_ranks_agree)
+    got = benchmarking._maybe_cudagraph_replay(
+        fn, default_enabled=True, process_group_name="pg"
+    )
+    assert got is replay
+    agree[0] = False
+    got = benchmarking._maybe_cudagraph_replay(
+        fn, default_enabled=True, process_group_name="pg"
+    )
+    assert got is fn
+
+    def fails(fn):
+        raise RuntimeError("operation not permitted when stream is capturing")
+
+    agree[0] = True
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", fails)
+    got = benchmarking._maybe_cudagraph_replay(
+        fn, default_enabled=True, process_group_name="pg"
+    )
+    assert got is fn
+    # (each rank says whether its capture worked, the failed one included)
+    assert asked == [(True, "pg"), (True, "pg"), (False, "pg")]
 
 
 def test_cudagraph_auto_falls_back_when_unavailable(monkeypatch):

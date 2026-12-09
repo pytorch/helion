@@ -6583,3 +6583,61 @@ these labelled lines.
   process runs one search at a time, or which of the above the autotuner
   does, is a rule for searches as a whole and the user's decision.
 - Pinned by: none.
+
+## best-of-k-picks-by-cuda-events
+
+- Area: `autotune_best_of_k > 1` (`AutotuneCacheBase._run_rebench_round`)
+  of a CuTe pattern, LFBO or differential-evolution search that settles
+  on a finer timer than CUDA events after its initial population
+  (`PopulationBasedSearch._settle_candidate_timer`): the CUDA activity
+  trace in the benchmark worker for a kernel under 64 us, or batched graph
+  replays in the autotuning process for one under 1024 us. (On ROCm the
+  round reads its trials' configs on the replays the trials settled on.)
+- What is wrong: every trial ranks its candidates on the settled timer, but
+  the round that picks among the trials' configs builds a fresh search and
+  times them with `benchmark_batch`, whose provider has not settled:
+  `trace_search_candidates` and `replay_search_candidates` are False, so
+  each config is read between CUDA events around one flushed launch, which
+  on a B200 reads in steps of about 2 us with the launch latency in it.
+  Trial configs that the trials' timer tells apart can therefore tie in the
+  round, and `min` over the round's readings returns the first of the tied
+  trials, whichever is faster.
+- Since: on `main` since best-of-K (#2652) met the trace-timed searches.
+- Why deferred: the round would have to read the configs on the timer the
+  trials settled on (settle the fresh search's timer as a search does, the
+  trace in the worker), which changes which config best-of-K returns for
+  CuTe on NVIDIA, where it has to be measured.
+- Pinned by: none.
+
+## retimed-device-fault-stays-a-finalist
+
+- Area: the final selection of every search but the CuTe flash search, on
+  every backend; the CuTe flash search quarantines such a config, and so
+  does the ROCm search's probe of its best initial config's graph replays
+  in the worker (`PopulationBasedSearch._settle_on_graph_replays`), and so
+  does a seed-only initial population that settling its timer leaves
+  without a reading, for its seeds that ran, before it takes the random
+  fallback (`PopulationBasedSearch.benchmark_initial_population`).
+- What is wrong: a re-timing in the benchmark worker that leaves a sticky
+  device error (an illegal memory access) gives the member an infinite
+  reading and leaves its benchmark status as it was
+  (`_resolve_isolated_rebenchmark_results`), but the final-selection
+  history ranks a config by its lowest finite reading
+  (`_finalist_history_perf`, `_member_low_water_perf`), in the snapshots
+  it refreshes after a re-timing too
+  (`_refresh_benchmarked_members_after_rebenchmark`). The config can stay
+  a finalist, and Triton's single-pass
+  final verification (quick effort, or
+  `HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0`), which interleaves its
+  finalists in the autotuning process, launches it there again, where the
+  same fault leaves the caller's device context unusable.
+  `best_perf_so_far` also keeps the faulted config's reading.
+- Since: on `main` when the entry was added.
+- Why deferred: the history ranks by low-water readings and keeps a failed
+  duplicate's last successful snapshot by design; dropping a config whose
+  re-timing faulted takes the
+  quarantine of the CuTe flash search's verified history (its member, its
+  snapshots, its source aliases,
+  `_invalidate_cute_flash_rebenchmark_failures`) to every search, which
+  changes which configs reach the final selection on every backend.
+- Pinned by: none.

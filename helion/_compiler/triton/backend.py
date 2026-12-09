@@ -649,6 +649,22 @@ class TritonBackend(Backend):
     def probe_long_autotune_kernels(self, config_spec: ConfigSpec) -> bool:
         return True
 
+    def autotune_short_kernel_below_us(self, config_spec: ConfigSpec) -> float | None:
+        # On ROCm the search's CUDA event pair around one flushed launch
+        # reads a floor of about 6.5 us in 40 ns steps (MI350, ROCm 7.0.2):
+        # every vector_add config of 16384-131072 elements, which the
+        # benchmark harness's graph timer reads at 2.0-3.7 us, read
+        # 6.48-6.68 us, 30-130 of them tied at the best reading, and the
+        # search returned configs up to 1.5 us behind the best tied one. A
+        # search whose best initial config reads below 64 us therefore
+        # reads every later candidate from batched graph replays in its
+        # benchmark worker, which rank those configs as the harness does
+        # (``PopulationBasedSearch._settle_on_graph_replays``). NVIDIA
+        # builds keep the event timer.
+        if torch.version.hip is None:
+            return None
+        return 64.0
+
     def setup_compile_cache_dir(self, device_index: int) -> None:
         if "TRITON_CACHE_DIR" not in os.environ:
             from ...autotuner.local_cache import helion_triton_cache_dir

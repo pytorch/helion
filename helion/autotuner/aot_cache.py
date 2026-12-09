@@ -1025,7 +1025,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
         """
         # (with the search's L2 flush sweep, ``autotune_l2_flush_sweep``)
         with l2_flush_sweep(self.autotuner.settings.autotune_l2_flush_sweep):
-            return self._measure_all_configs()
+            try:
+                return self._measure_all_configs()
+            finally:
+                # (``_prepare`` seeded the global RNG: the caller's stream
+                # goes on as after a search)
+                self.autotuner._restore_caller_random_state()
 
     def _measure_all_configs(self) -> list[tuple[Config, float]]:
         self.autotuner._prepare()

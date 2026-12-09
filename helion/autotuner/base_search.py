@@ -294,6 +294,22 @@ _kernel_timer_fallback_warned = False
 _CUTE_FLASH_CONFIG_GENERATION_POLICY_VERSION = 8
 
 
+def _worker_replays_stand_in_for_the_trace() -> bool:
+    """Whether a short kernel's search whose benchmark worker cannot trace
+    reads its candidates from batched graph replays in that worker
+    (``PopulationBasedSearch._settle_on_graph_replays``) instead of keeping
+    the CUDA events: on ROCm. Its build has no trace timer
+    (``kernel_timer_available``), and its timers cannot rank short kernels:
+    on MI350 (ROCm 7.0.2) an event pair around one flushed launch reads a
+    floor of about 6.5 us for every vector_add config of 2-3.7 us (as the
+    benchmark harness's graph timer reads them), and roctracer's kernel
+    durations read 4.9-5.3 us for all of them, so dozens of configs tie
+    and the search picks among them at random. Batched replays rank them
+    as the harness does. On an NVIDIA build a worker without a trace (one
+    that another tool's profiler holds) keeps the events, as before."""
+    return torch.version.hip is not None
+
+
 class _HasDeviceAndProcessGroupName(Protocol):
     device: torch.device
     process_group_name: str | None
@@ -561,6 +577,9 @@ class BaseSearch(BaseAutotuner):
     # Set by an actual unversioned AOT cache, including when it wraps an
     # already constructed search. Such a search may only price deployable slots.
     _requires_unversioned_aot_export: bool = False
+    # The global RNG's state before ``_prepare`` seeded it, until the search
+    # puts it back (``_restore_caller_random_state``).
+    _caller_random_state: tuple[object, ...] | None = None
     # Snapshot the timing policy for all queued measurements in this search.
     _input_bank_count: int = 1
     # The prelude this search's candidates are timed behind, read when the
@@ -828,6 +847,13 @@ class BaseSearch(BaseAutotuner):
         This is called at the start of autotune() so that cache hits skip it.
         """
         if self._prepared:
+            if self._caller_random_state is None:
+                # Prepared before, with the caller's stream put back since
+                # (AOT ``measure`` mode prepares the search to time its
+                # stored configs, and searches when it has none): seeded
+                # again, so a search draws its seed's stream whatever ran
+                # on it before.
+                self._seed_random()
             return
         if active_prelude() is not self._benchmark_prelude or (
             self._benchmark_prelude is not None
@@ -854,9 +880,7 @@ class BaseSearch(BaseAutotuner):
         self._prepared = True
         self._autotune_budget_start = time.perf_counter()
         self._budget_exceeded_logged = ()
-        seed = self.settings.autotune_random_seed
-        random.seed(seed)
-        self.log(f"Autotune random seed: {seed}")
+        self._seed_random()
         budget = self.settings.autotune_budget_seconds
         if budget is not None:
             self.log(f"Autotune budget: {budget}s")
@@ -1386,7 +1410,41 @@ class BaseSearch(BaseAutotuner):
         # setting asks (in this process; the benchmark worker's jobs carry
         # the block, ``LocalBenchmarkProvider``).
         with l2_flush_sweep(self.settings.autotune_l2_flush_sweep):
-            return self._autotune_and_log(skip_cache=skip_cache)
+            try:
+                return self._autotune_and_log(skip_cache=skip_cache)
+            finally:
+                self._restore_caller_random_state()
+
+    @property
+    def ranks_by_graph_replays(self) -> bool:
+        """Whether this search ranked the config it returns on batched CUDA
+        graph replays (``PopulationBasedSearch.replays_candidates``): the
+        timer that the round picking among best-of-K trials reads them with
+        on ROCm (``AutotuneCacheBase._run_rebench_round``)."""
+        return False
+
+    def _seed_random(self) -> None:
+        """Seed the global RNG with ``autotune_random_seed`` for the search,
+        which draws its configs from it, so that a seed reproduces the
+        search; the caller's stream is recorded first and put back when the
+        search ends (``_restore_caller_random_state``)."""
+        seed = self.settings.autotune_random_seed
+        self._caller_random_state = random.getstate()
+        random.seed(seed)
+        self.log(f"Autotune random seed: {seed}")
+
+    def _restore_caller_random_state(self) -> None:
+        """Put the global RNG back in the state ``_prepare`` found it in,
+        once: the search seeds it (``autotune_random_seed``) and draws its
+        configs from it, which used to leave every later draw of the caller
+        on the search's stream. A benchmark that draws its inputs from
+        ``random`` (TritonBench's jagged sequence lengths) then measured other
+        inputs after its first autotuned shape than a run whose configs were
+        cached, or given."""
+        state = self._caller_random_state
+        if state is not None:
+            self._caller_random_state = None
+            random.setstate(state)
 
     def _autotune_and_log(self, *, skip_cache: bool) -> Config:
         self._skip_cache = skip_cache
@@ -2275,12 +2333,13 @@ class PopulationBasedSearch(BaseSearch):
     # differential-evolution search counts a move of the best within it as
     # no improvement (``DifferentialEvolutionSearch._stop_tolerance``).
     traces_candidates: bool = False
-    # Whether this search settled on batched CUDA graph replays in this
-    # process (``_settle_on_graph_replays``): the timer of a short kernel's
-    # search whose candidates are not timed in the benchmark worker, where
-    # the trace timer cannot run. Its candidates, re-timings and final
-    # selection are then read from replays, and its steps within their
-    # repeatability are ties as on the trace (``reads_kernel_durations``).
+    # Whether this search settled on batched CUDA graph replays
+    # (``_settle_on_graph_replays``): the timer of a short kernel's search
+    # whose candidates are not timed in the benchmark worker, where the
+    # trace timer cannot run, and on ROCm of one whose worker cannot trace.
+    # Its candidates, re-timings and final selection are then read from
+    # replays, and its steps within their repeatability are ties as on the
+    # trace (``reads_kernel_durations``).
     replays_candidates: bool = False
     _candidate_timer_settled: bool = False
 
@@ -3826,7 +3885,14 @@ class PopulationBasedSearch(BaseSearch):
         trace read in neither of two passes: a caller that kept its own
         list of the population holds configs that are no longer in it. A
         member whose re-timing there leaves a sticky device error reads
-        infinite afterwards, whichever timer the search goes on with.
+        infinite afterwards, whichever timer the search goes on with, and so
+        does one whose window on graph replays leaves one when a ROCm search
+        settles on them (``_settle_on_graph_replays``). A seed-only
+        population that this leaves without a reading takes the random
+        fallback, as one whose configs all failed to compile or run does,
+        and the fallback is read on the timer the search kept; the seeds
+        that ran are quarantined first (``_apply_rebenchmark_timings``), so
+        that no reading from before keeps one a finalist.
         """
         self._benchmark_initial_batch(
             members,
@@ -3834,11 +3900,26 @@ class PopulationBasedSearch(BaseSearch):
             raise_if_no_viable_config=random_fallback_target is None,
             visited=visited,
         )
-        if random_fallback_target is None or any(
-            math.isfinite(member.perf) for member in members
-        ):
+        ran = [member for member in members if math.isfinite(member.perf)]
+        if random_fallback_target is None or ran:
             self._settle_candidate_timer(members, visited)
-            return members
+            # Settling can fail the seeds that ran: one whose reading on
+            # the new timer left a sticky device error reads infinite from
+            # then on. Without a seed left, the search falls back as when
+            # none ran, on the timer it kept.
+            if random_fallback_target is None or any(
+                math.isfinite(member.perf) for member in members
+            ):
+                return members
+            # Each of them is quarantined (readings [inf], status "error",
+            # with its aliases and history snapshots), so that no reading
+            # from before settling keeps one a finalist beside the fallback.
+            self._apply_rebenchmark_timings(
+                ran,
+                [inf] * len(ran),
+                failure_statuses=["error"] * len(ran),
+                record_trace=False,
+            )
         compile_error = self.benchmark_provider.take_no_viable_config_error()
         seen = (
             ConfigSet(member.config for member in members)
@@ -3863,7 +3944,13 @@ class PopulationBasedSearch(BaseSearch):
             if compile_error is not None:
                 raise compile_error
             return members
-        if members:
+        if ran:
+            self.log.warning(
+                f"None of the {len(members)} seed/default/cache configs has a "
+                "reading left (those that ran failed when the search settled its "
+                f"timer); continuing with {len(fallback)} random configs."
+            )
+        elif members:
             self.log.warning(
                 f"None of the {len(members)} seed/default/cache configs compiled "
                 "or ran (the backend may not support the default config for "
@@ -3939,7 +4026,10 @@ class PopulationBasedSearch(BaseSearch):
         A search whose population was not timed in a benchmark worker
         cannot trace (a profiling session stays out of this process). It
         moves to batched CUDA graph replays in this process instead, below
-        a bound of its own (``_settle_on_graph_replays``).
+        a bound of its own (``_settle_on_graph_replays``). So does a search
+        on ROCm, whose build has no trace timer, in its benchmark worker
+        and below the backend's bound
+        (``_worker_replays_stand_in_for_the_trace``).
 
         Whether the worker can trace is asked last, of a search that would
         move otherwise. The first answer runs a profiling session in the
@@ -4017,6 +4107,8 @@ class PopulationBasedSearch(BaseSearch):
             # the initial population was read before the probe's session,
             # where it ran one
             provider.restart_profiled_benchmark_worker()
+            if _worker_replays_stand_in_for_the_trace():
+                self._settle_on_graph_replays(members, visited, bound, in_worker=True)
             return
         best_us = self.best_perf_so_far * 1000.0
         why = (
@@ -4053,6 +4145,10 @@ class PopulationBasedSearch(BaseSearch):
         )
 
     @property
+    def ranks_by_graph_replays(self) -> bool:
+        return self.replays_candidates
+
+    @property
     def reads_kernel_durations(self) -> bool:
         """Whether this search settled on a timer that reads a kernel's
         duration without its launch latency, in steps far below the event
@@ -4077,6 +4173,8 @@ class PopulationBasedSearch(BaseSearch):
         members: list[PopulationMember],
         visited: MutableSet[Config] | None,
         bound_us: float,
+        *,
+        in_worker: bool = False,
     ) -> None:
         """The timer choice of a search whose candidates are timed in this
         process (``_settle_candidate_timer`` found no benchmark worker:
@@ -4131,6 +4229,29 @@ class PopulationBasedSearch(BaseSearch):
         launches low, so graph replays are single ones there
         (``_build_batched_replays``), each with its graph launch inside,
         and nothing of what the batches resolve is left.
+
+        With ``in_worker`` it is the choice of a search on ROCm whose
+        candidates are timed in the benchmark worker, which cannot trace
+        there (``_worker_replays_stand_in_for_the_trace``), and whose best
+        initial config reads below the backend's bound (``bound_us``). The
+        worker reads the candidates, the re-timings and the final
+        selection's per-call flushed windows from the same batched replays
+        (``LocalBenchmarkProvider.replay_search_candidates``), with the
+        same exceptions, and a wall-clock worker keeps the events. A pass
+        of re-timings there asks the budget before each kernel, as on the
+        trace (``LocalBenchmarkProvider.isolated_timings_within_budget``).
+        Whether the best config's launch can be captured is asked of the
+        worker (``LocalBenchmarkProvider.worker_graph_replay_window``), so
+        settling captures no graph in this process; a best config whose
+        window there leaves a sticky device error is quarantined there and
+        then, with its aliases (readings [inf], status "error"). Replays
+        are read in this process only by the
+        single-pass final verification of a backend that interleaves it
+        here (Triton's, ``final_rebenchmark_isolated``), which compares its
+        finalists' replays pairwise as it would their events, and by the
+        candidates and re-timing passes that the worker cannot take (they
+        fall back to this process, ``replay_timer_kwargs``), all on the
+        device's one capture stream (``benchmarking._capture_stream``).
         """
         provider = self.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
@@ -4150,18 +4271,47 @@ class PopulationBasedSearch(BaseSearch):
             or self._steady_bench() is not do_bench
             or self.config_spec.backend.get_interleaved_bench() is not None
             or self._input_bank_count > 1
-            # (a provider that times in the worker but started none: its
-            # re-timings would run there, with CUDA events)
-            or provider.steady_window_benchmark_available()
-            or not graph_replay_reads(
-                functools.partial(best.fn, *self._shared_benchmark_args())
-            )
+            # In this process: not a provider that times in the worker but
+            # started none (its re-timings would run there, with CUDA
+            # events). In the worker: one whose timer knows the regimes.
+            or provider.steady_window_benchmark_available() != in_worker
+            or (in_worker and provider._subprocess_benchmark_uses_wall_clock())
+        ):
+            return
+        if in_worker:
+            # (asked of the worker that would read the replays: settling
+            # captures no graph in this process, ``_capture_stream``)
+            window = provider.worker_graph_replay_window(best.fn)
+            if (
+                isinstance(window, IsolatedBenchmarkFailure)
+                and window.status == "error"
+            ):
+                # A sticky device error is a failure of the kernel: the
+                # config, and its aliases, are quarantined there and then
+                # (readings [inf], status "error"), so no low-water reading
+                # from before keeps it a finalist that the final
+                # verification would launch in this process.
+                self._apply_rebenchmark_timings(
+                    [best], [inf], failure_statuses=["error"], trace_results=[window]
+                )
+            if not isinstance(window, float):
+                return
+        elif not graph_replay_reads(
+            functools.partial(best.fn, *self._shared_benchmark_args())
         ):
             return
         best_us = self.best_perf_so_far * 1000.0
         provider.replay_search_candidates = True
         self.replays_candidates = True
-        if not self._read_on_settled_timer(members, visited):
+        with (
+            # reading the population again in the worker stops when the
+            # budget runs out
+            provider.isolated_timings_within_budget()
+            if in_worker
+            else contextlib.nullcontext()
+        ):
+            moved = self._read_on_settled_timer(members, visited)
+        if not moved:
             provider.replay_search_candidates = False
             self.replays_candidates = False
             reason = (
@@ -4176,11 +4326,15 @@ class PopulationBasedSearch(BaseSearch):
                 "candidates with CUDA events"
             )
             return
+        where = (
+            "its benchmark worker cannot trace on ROCm"
+            if in_worker
+            else "this search times its candidates in this process"
+        )
         self.log(
             f"The best initial config reads {best_us:.1f} us (under "
-            f"{bound_us:g} us) and this search times its candidates in this "
-            "process: timing them by batched CUDA graph replays (best there: "
-            f"{self.best_perf_so_far * 1000.0:.1f} us)"
+            f"{bound_us:g} us) and {where}: timing them by batched CUDA graph "
+            f"replays (best there: {self.best_perf_so_far * 1000.0:.1f} us)"
         )
 
     def _read_on_settled_timer(

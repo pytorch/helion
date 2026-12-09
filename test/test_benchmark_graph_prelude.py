@@ -38,6 +38,9 @@ def mock_graph_timer(monkeypatch):
                 return 3.0
 
         monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+        # (an NVIDIA build, whatever the host's: the GPU-only graph timer
+        # refuses HIP)
+        monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(benchmarking, "steady_graph_dispatch", lambda: None)
         monkeypatch.setattr(torch.cuda, "Stream", Stream)
         monkeypatch.setattr(
@@ -49,6 +52,18 @@ def mock_graph_timer(monkeypatch):
         monkeypatch.setattr(runtime, "cute_cuda_graph", capture)
 
     return install
+
+
+def test_the_gpu_only_graph_timer_refuses_hip(monkeypatch):
+    """Graph captures time on ROCm, but not the GPU-only graph timer: the
+    flush of its ``replay`` regime does nothing on HIP and its events inside
+    the graph need ROCm 7.0, so its callers (rotating input banks, the
+    handoff evaluation) keep the refusal they had."""
+    pytest.importorskip("triton")
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    with pytest.raises(RuntimeError, match="graph timer is NVIDIA-only"):
+        benchmarking.do_bench_cuda_graph(lambda: None)
 
 
 @pytest.mark.parametrize("mode", [None, "replay", "off"])
@@ -140,6 +155,7 @@ def test_graph_prelude_order_reset_and_output_lifetime(
 def test_graph_timer_rejects_per_call_bank_flush_before_capture(monkeypatch):
     pytest.importorskip("triton")
     monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(benchmarking, "steady_graph_dispatch", lambda: None)
     with pytest.raises(ValueError, match="replay or off"):
         benchmarking.do_bench_cuda_graph(lambda: None, l2_flush_mode="call")

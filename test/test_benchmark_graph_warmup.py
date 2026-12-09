@@ -9,13 +9,16 @@ helper calls it first."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
 import torch
 
+import helion
 from helion.autotuner import benchmarking
 
 if TYPE_CHECKING:
@@ -23,8 +26,11 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(autouse=True)
-def fresh_warmup_state() -> Iterator[None]:
+def fresh_warmup_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     benchmarking._reset_graph_warmup_for_tests()
+    # An NVIDIA build, whatever the host's (ROCm skips the warm-up; the
+    # GPU test below runs where the warm-up runs).
+    monkeypatch.setattr(torch.version, "hip", None)
     yield
     benchmarking._reset_graph_warmup_for_tests()
 
@@ -97,6 +103,106 @@ def test_the_warmup_is_skipped_without_graphs_or_when_opted_out(
     round_.assert_not_called()
     assert benchmarking._graph_warmup_kept == []
     assert benchmarking._graph_warmup_notes == {}
+
+
+def test_the_warmup_is_skipped_on_rocm(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Side-stream launches ahead of a process's first cooperative launch slow
+    # every later cooperative launch of the process on ROCm (an hl.barrier
+    # kernel read 247-250 us between events after them, 52-56 us without,
+    # on MI350), and the benchmark worker warms up before any job.
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    with (
+        patch.object(benchmarking, "_cudagraph_unavailable_reason", return_value=None),
+        patch.object(benchmarking, "_graph_warmup_launch") as round_,
+    ):
+        assert benchmarking.steady_graph_dispatch() == benchmarking._GRAPH_WARMUP_HIP
+        assert benchmarking.steady_graph_dispatch(device=torch.device("cuda", 1)) == (
+            benchmarking._GRAPH_WARMUP_HIP
+        )
+    round_.assert_not_called()
+    assert benchmarking._graph_warmup_kept == []
+    assert benchmarking._graph_warmup_notes == {}
+
+
+def test_rocm_graph_captures_share_one_side_stream_per_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # For the same reason graph captures on ROCm do not take a new side
+    # stream each, as they do on CUDA: every capture on a device takes the
+    # device's one capture stream, behind the current stream's work.
+    device = [0]
+    made: list[Mock] = []
+    current = object()
+
+    def new_stream() -> Mock:
+        made.append(Mock())
+        return made[-1]
+
+    monkeypatch.setattr(benchmarking, "_hip_capture_streams", {})
+    monkeypatch.setattr(torch.cuda, "Stream", new_stream)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: device[0])
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    assert benchmarking._capture_stream() is not benchmarking._capture_stream()
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    first = benchmarking._capture_stream()
+    assert benchmarking._capture_stream() is first
+    device[0] = 1
+    other = benchmarking._capture_stream()
+    assert other is not first
+    assert benchmarking._capture_stream() is other
+    device[0] = 0
+    assert benchmarking._capture_stream() is first
+    assert len(made) == 4
+    for stream in made:
+        stream.wait_stream.assert_called_with(current)
+    assert first.wait_stream.call_count == 3
+
+
+def test_a_failed_capture_retires_a_stuck_rocm_capture_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # HIP of ROCm 7.2 never resets a stream whose capture was invalidated:
+    # after a capture on the device's capture stream raises and leaves it
+    # capturing, the next capture there takes a new stream. One that works,
+    # or fails and leaves the stream reset (ROCm 7.0.2), keeps it: every
+    # new side stream counts towards the ones that slow cooperative launches.
+    graphs: list[object] = []
+    capturing = [False]
+
+    @contextlib.contextmanager
+    def capture(*, stream: object) -> Iterator[object]:
+        graphs.append(stream)
+        yield stream
+
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setattr(benchmarking, "_hip_capture_streams", {})
+    monkeypatch.setattr(torch.cuda, "Stream", Mock)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    monkeypatch.setattr(helion.runtime, "cute_cuda_graph", capture)
+    first = benchmarking._capture_stream()
+    with benchmarking._graph_capture(first):
+        pass
+    assert benchmarking._capture_stream() is first
+    with (
+        pytest.raises(RuntimeError, match="capture failed"),
+        benchmarking._graph_capture(first),
+    ):
+        raise RuntimeError("capture failed")
+    assert benchmarking._capture_stream() is first
+    capturing[0] = True
+    with (
+        pytest.raises(RuntimeError, match="capture invalidated"),
+        benchmarking._graph_capture(first),
+    ):
+        raise RuntimeError("capture invalidated")
+    capturing[0] = False
+    second = benchmarking._capture_stream()
+    assert second is not first
+    assert benchmarking._capture_stream() is second
+    assert graphs == [first, first, first]
 
 
 def test_a_malformed_opt_out_value_warns_and_keeps_the_warmup_on(
@@ -178,7 +284,7 @@ def test_the_graph_timer_warms_up_before_touching_cuda() -> None:
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="CUDA graphs",
+    reason="the warm-up runs on NVIDIA builds",
 )
 def test_the_warmup_launches_and_keeps_its_outputs() -> None:
     note = benchmarking.steady_graph_dispatch()
