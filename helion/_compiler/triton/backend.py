@@ -247,6 +247,24 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def squeezes_unit_tile_loads(self) -> bool:
+        # On gfx950 a 3-D ``[1, N, D]`` load reshaped into a ``tl.dot``
+        # operand is copied to LDS 2 elements at a time (8 for the 2-D tile)
+        # and adds cross-lane shuffles: about 10% of flash attention at seq
+        # 2048-8192.  The 2-D tiles' 16-byte copies are what Triton's
+        # pingpong schedule races on (``loop_pipeline_stages``), which keeps
+        # attention loops out of it.  Other targets were not measured: on
+        # gfx942 Triton gives the 2-D form of an attention loop the
+        # chained-dot pingpong schedule, which it does not give the 3-D one.
+        # Gluon and TileIR keep their loads.
+        # Not at module level: that import is circular.
+        from ..compile_environment import CompileEnvironment
+
+        return self.name == "triton" and _compat.is_amd_gfx950(
+            CompileEnvironment.current().device
+        )
+
+    @property
     def supports_debug_dtype_asserts(self) -> bool:
         return True
 
@@ -259,6 +277,97 @@ class TritonBackend(Backend):
     @property
     def supports_eager_prepared_call(self) -> bool:
         return True
+
+    def _chained_dot_pingpong(self, config: Config) -> bool:
+        """Whether ``config`` gives a chained-dot loop pipelined 4 deep
+        Triton's block-pingpong schedule: a kernel ``num_stages`` of 4 on a
+        GPU where Triton runs the schedule (Triton 3.9: gfx942 and gfx950):
+        the device the kernel compiles for."""
+        # Not at module level: that import is circular.
+        from ..compile_environment import CompileEnvironment
+
+        return (
+            config.num_stages == 4
+            and self.name == "triton"
+            and _compat.uses_amd_block_pingpong(CompileEnvironment.current().device)
+        )
+
+    def loop_pipeline_stages(
+        self, config: Config, block_id: int, stages: int, *, program_ids: bool = False
+    ) -> int:
+        # With a kernel num_stages of 4, Triton 3.9 gives a gfx950 loop of
+        # two chained dots pipelined 4 deep its block-pingpong schedule
+        # (``amdg.cond_barrier``), which returns wrong, run-to-run different
+        # attention outputs when the operands are 2-D tiles (16-byte LDS
+        # copies) and the exp2 is the bare instruction (``tl.exp2`` under
+        # ``fast_math``).  The same loop pipelined 3 deep under the same
+        # kernel option computes the right result as fast.  gfx942 gives
+        # such a loop the same schedule over ordinary loads; it could not be
+        # checked there, so it gets 3 stages too.
+        # A persistent kernel's ``tl.range`` over the root (``program_ids``)
+        # takes the option of the root's first grid block, and holds chained
+        # dots when the root does (``persistent_root_range_chains_matmuls``):
+        # lowered where the config gives that block 4. Without an option of
+        # its own the range runs at the kernel's stages, which
+        # ``kernel_num_stages`` lowers; a range that several roots share gets
+        # no option it did not have, also where a device loop of another
+        # root shares that block (``hl.register_block_size``) and chains dots.
+        # Not at module level: these imports are circular.
+        from ..compile_environment import CompileEnvironment
+        from ..device_ir_analysis import loop_holds_chained_matmuls
+        from ..device_ir_analysis import persistent_root_range_chains_matmuls
+
+        if stages == 4 and self._chained_dot_pingpong(config):
+            if not program_ids:
+                if loop_holds_chained_matmuls(block_id):
+                    return 3
+                return stages
+            explicit = CompileEnvironment.current().config_spec.range_num_stages
+            if explicit.config_get(
+                config.range_num_stages, block_id, 0
+            ) == 4 and persistent_root_range_chains_matmuls(block_id):
+                return 3
+        return stages
+
+    def kernel_num_stages(self, config: Config) -> int:
+        # 3 for 4 when an axis of a chained-dot loop cannot take a per-loop
+        # option (``TileStrategy.takes_loop_num_stages``: no slot, or one
+        # pinned for triton#8259), so ``loop_pipeline_stages`` cannot lower
+        # its ``tl.range``: that range then runs 3 deep under the kernel
+        # option, out of the schedule, as do the loops without an option of
+        # their own.  A loop emitted as a ``tl.static_range`` is unrolled
+        # into its parent, which counts its matmuls.  Also 3, conservatively,
+        # for a persistent kernel whose root chains dots, its device loops
+        # included (``persistent_root_chains_matmuls``): on an MI350 the
+        # kernel option of 4 gives the persistent ``tl.range`` around the
+        # root the schedule (``amdg.cond_barrier``) with the dots in the
+        # root's body, or in a device loop of one trip, which Triton folds
+        # into it; that range runs at the kernel's stages unless the config
+        # gives the root's grid block an option of its own, which
+        # ``loop_pipeline_stages`` lowers from 4.
+        # Not at module level: these imports are circular.
+        from ..compile_environment import CompileEnvironment
+        from ..device_ir_analysis import chained_matmul_loops
+        from ..device_ir_analysis import persistent_root_chains_matmuls
+        from ..tile_strategy import TileStrategy
+
+        if self._chained_dot_pingpong(config):
+            if persistent_root_chains_matmuls():
+                return 3
+            static_ranges = CompileEnvironment.current().config_spec.static_ranges
+            for loop in chained_matmul_loops():
+                if all(
+                    static_ranges.config_get(config.static_ranges, block_id, None)
+                    is True
+                    for block_id in loop.block_ids
+                ):
+                    continue
+                if not all(
+                    TileStrategy.takes_loop_num_stages(block_id)
+                    for block_id in loop.block_ids
+                ):
+                    return 3
+        return config.num_stages
 
     def range_warp_specializes(self, config: Config) -> list[bool | None]:
         specialized = config.range_warp_specializes
@@ -336,6 +445,10 @@ class TritonBackend(Backend):
             return self.uses_triton_compiler and not _compat.is_hip()
         if key == "waves_per_eu":
             return _compat.is_hip()
+        if key == "transposed_dot_loads":
+            # The transposing shared-memory reads it relies on are ROCm's
+            # (``memory_ops._dot_operand_load_order``).
+            return self.name == "triton" and _compat.is_hip()
         if key == "matrix_instr_nonkdim":
             return _compat.supports_amd_cdna_tunables()
         if key == "xcd_remap":
@@ -343,10 +456,53 @@ class TritonBackend(Backend):
             # no-op (ConfigSpec.normalize) and is excluded from the search space
             # (ConfigSpec.flat_config) rather than rejected.
             return _compat.supports_amd_cdna_tunables()
+        if key == "flatten_dot_stores":
+            # ``dot_stores``.  ConfigSpec accepts it only for an AMD CDNA
+            # compile device; a kernel without a store of a dot result drops
+            # it (ConfigSpec.normalize).
+            return self.name == "triton" and _compat.is_hip()
 
         if key in _compat.get_mtia_tunable_fragments():
             return _compat.supports_mtia_tunables()
         return super().supports_config_key(key)
+
+    def register_search_surface(
+        self, device_ir: DeviceIR, config_spec: ConfigSpec
+    ) -> None:
+        """Search ``transposed_dot_loads`` when a load inside a device loop
+        (in its body or a branch nested in it) can take the transposed order
+        (``memory_ops.transposed_dot_load_permute``).  Codegen checks the loop
+        again (``memory_ops._in_device_loop``), with what only the config
+        decides: a reduction loop exists only when the config rolls it.
+        Search ``flatten_dot_stores`` when a store writes a dot result
+        (``dot_stores.has_dot_store``)."""
+        from ..device_ir import ForLoopGraphInfo
+        from ..device_ir import control_flow_parent_ids
+        from .memory_ops import transposed_dot_load_permute
+
+        super().register_search_surface(device_ir, config_spec)
+        if config_spec.supports_config_key("flatten_dot_stores"):
+            from .dot_stores import has_dot_store
+
+            config_spec.has_dot_stores = has_dot_store(device_ir.graphs)
+        if not config_spec.supports_config_key("transposed_dot_loads"):
+            return
+        parents = control_flow_parent_ids(device_ir.graphs)
+        graphs = {graph_info.graph_id: graph_info for graph_info in device_ir.graphs}
+
+        def in_device_loop(graph_id: int | None) -> bool:
+            while graph_id is not None:
+                if isinstance(graphs[graph_id], ForLoopGraphInfo):
+                    return True
+                graph_id = parents.get(graph_id)
+            return False
+
+        config_spec.transposed_dot_loads_available = any(
+            transposed_dot_load_permute(node) is not None
+            for graph_info in device_ir.graphs
+            if in_device_loop(graph_info.graph_id)
+            for node in graph_info.graph.nodes
+        )
 
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from ..autotuner_heuristics.triton import TRITON_HEURISTICS
@@ -870,7 +1026,7 @@ class TritonBackend(Backend):
 
         args = [
             f"num_warps={self.effective_num_warps(config)}",
-            f"num_stages={config.num_stages}",
+            f"num_stages={self.kernel_num_stages(config)}",
             *(["launch_cooperative_grid=True"] if has_barrier else []),
         ]
         # Kernels register ``_triton_config_<option>`` tunables for options of

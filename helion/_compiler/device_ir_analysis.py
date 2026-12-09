@@ -32,6 +32,7 @@ from ..autotuner.config_spec import RootGridFact
 from ..autotuner.config_spec import SymbolicLoopBound
 from ..language import _tracing_ops
 from ..language._decorators import is_api_func
+from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _has_unbacked
 from .compile_environment import _symint_free_symbols
@@ -58,8 +59,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..autotuner.config_spec import ConfigSpec
-    from .compile_environment import CompileEnvironment
     from .device_ir import DeviceIR
+    from .device_ir import ForLoopGraphInfo
     from .device_ir import GraphInfo
     from .host_function import CompilerState
     from .host_function import HostFunction
@@ -84,6 +85,203 @@ def matmul_operand_positions() -> dict[object, tuple[int, int]]:
         torch.ops.aten.addmm.default: (1, 2),
         torch.ops.aten.baddbmm.default: (1, 2),
     }
+
+
+def chained_matmul_loops() -> list[ForLoopGraphInfo]:
+    """The device loops in which Triton may see a matmul whose operand is
+    computed from another matmul (attention's ``qk = q @ k.T`` ... ``acc +=
+    p @ v``), under the current config (``_matmul_chains``)."""
+    return _matmul_chains()[0]
+
+
+def persistent_root_chains_matmuls() -> bool:
+    """Whether the kernel is persistent and a root graph chains matmuls as
+    ``chained_matmul_loops`` reads a loop, with every graph nested in it:
+    the persistent ``tl.range`` around the root runs its body once a trip,
+    as a device loop runs its own, and Triton folds a device loop of one
+    trip into it (``_matmul_chains``)."""
+    from .device_function import DeviceFunction
+
+    pid_type = DeviceFunction.current().config.pid_type
+    return pid_type.startswith("persistent") and _matmul_chains()[1]
+
+
+def persistent_root_range_chains_matmuls(block_id: int) -> bool:
+    """Whether ``block_id`` is a grid block of a persistent kernel whose root
+    chains matmuls (``persistent_root_chains_matmuls``): the persistent
+    ``tl.range`` takes the ``range_num_stages`` option of the root's first
+    grid block."""
+    from .host_function import HostFunction
+
+    grid = HostFunction.current().device_ir.grid_block_ids
+    return any(block_id in ids for ids in grid) and persistent_root_chains_matmuls()
+
+
+def _matmul_chains() -> tuple[list[ForLoopGraphInfo], bool]:
+    """The device loops in which Triton may see a matmul whose operand is
+    computed from another matmul, under the current config, and whether it
+    may see one in a root graph (read as a loop that is not unrolled).
+
+    Code generation folds branches and Triton folds, unrolls and flattens
+    nested loops, so a loop counts with every graph nested in it (all sides
+    of its branches, its nested loops, recursively), conservatively: it
+    counts when one of those graphs
+
+    - holds a matmul with an operand computed from another matmul of that
+      graph;
+    - holds a matmul with an operand computed from a value that crosses
+      into the graph (a placeholder, or the result of a branch or loop of
+      the graph) rather than read by a load in it, while the graphs hold
+      two matmuls or more: a chain through the nesting;
+    - is unrolled (the loop itself with a ``range_unroll_factors`` entry of
+      2 or more, or a nested loop) and holds a matmul with such an operand:
+      a chain through the value carried from one trip to the next.
+
+    ``hl.inline_triton`` and ``hl.triton_kernel`` code is opaque: such a
+    call counts as a chain of matmuls on its own (its code can hold two dots,
+    one reading the other), as a matmul that reads all its inputs, and an
+    operand computed by one is not a loaded tile.
+    """
+    from ..language import memory_ops
+    from ..language.inline_triton_ops import inline_triton
+    from ..language.inline_triton_ops import triton_kernel
+    from .device_function import DeviceFunction
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import RootGraphInfo
+    from .device_ir import control_flow_child_graph_ids
+    from .host_function import HostFunction
+
+    graphs = HostFunction.current().device_ir.graphs
+    config = DeviceFunction.current().config
+    unroll_factors = CompileEnvironment.current().config_spec.range_unroll_factors
+    positions = matmul_operand_positions()
+
+    opaque = (inline_triton, triton_kernel)
+
+    def operands(node: torch.fx.Node) -> list[torch.fx.Node]:
+        if node.target in opaque:
+            return list(node.all_input_nodes)
+        return [
+            arg
+            for index in positions[node.target]
+            if index < len(node.args)
+            and isinstance(arg := node.args[index], torch.fx.Node)
+        ]
+
+    def matmuls(graph: torch.fx.Graph) -> list[torch.fx.Node]:
+        return [
+            node
+            for node in graph.nodes
+            if node.op == "call_function"
+            and (node.target in positions or node.target in opaque)
+        ]
+
+    def loaded(operand: torch.fx.Node) -> bool:
+        """``trace_back_to_load`` that does not pass opaque code."""
+        node: object = operand
+        for _ in range(8):
+            if not isinstance(node, torch.fx.Node) or node.target in opaque:
+                return False
+            if node.target is memory_ops.load:
+                return True
+            tensor_inputs = [
+                value
+                for value in node.args
+                if isinstance(value, torch.fx.Node)
+                and isinstance(value.meta.get("val"), torch.Tensor)
+            ]
+            if len(tensor_inputs) != 1:
+                return False
+            node = tensor_inputs[0]
+        return False
+
+    def reaches(value: torch.fx.Node, found: Callable[[torch.fx.Node], bool]) -> bool:
+        """Whether ``value`` is computed from a node ``found`` accepts, not
+        looking past loads."""
+        pending = [value]
+        seen: set[torch.fx.Node] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if found(node):
+                return True
+            if node.target is not memory_ops.load:
+                pending.extend(node.all_input_nodes)
+        return False
+
+    def crosses_in(node: torch.fx.Node) -> bool:
+        return node.op == "placeholder" or (
+            node.target is operator.getitem
+            and isinstance(source := node.args[0], torch.fx.Node)
+            and bool(control_flow_child_graph_ids(source))
+        )
+
+    def nested(graph_id: int) -> list[int]:
+        found = [graph_id]
+        for node in graphs[graph_id].graph.nodes:
+            if node.op == "call_function":
+                for child in control_flow_child_graph_ids(node):
+                    found.extend(nested(child))
+        return found
+
+    def chained(graph_id: int, *, unrolled: bool) -> bool:
+        graph_ids = nested(graph_id)
+        # The graphs that run more than once per trip of the body once
+        # Triton unrolls: all of them when the loop is unrolled, else those
+        # of its nested loops.
+        if unrolled:
+            repeated = set(graph_ids)
+        else:
+            repeated = {
+                inner
+                for i in graph_ids[1:]
+                if isinstance(graphs[i], ForLoopGraphInfo)
+                for inner in nested(i)
+            }
+        graph_id_of = {id(graphs[i].graph): i for i in graph_ids}
+        nodes = [node for i in graph_ids for node in matmuls(graphs[i].graph)]
+        if any(node.target in opaque for node in nodes):
+            return True
+        for node in nodes:
+            same_graph = set(matmuls(node.graph)) - {node}
+            for operand in operands(node):
+                if reaches(operand, same_graph.__contains__):
+                    return True
+                if loaded(operand):
+                    continue
+                if (
+                    len(nodes) >= 2 or graph_id_of[id(node.graph)] in repeated
+                ) and reaches(operand, crosses_in):
+                    return True
+        return False
+
+    loops = [
+        graph_info
+        for graph_info in graphs
+        if isinstance(graph_info, ForLoopGraphInfo)
+        and chained(
+            graph_info.graph_id,
+            unrolled=any(
+                (unroll_factors.config_get(config.range_unroll_factors, block, 0) or 0)
+                >= 2
+                for block in graph_info.block_ids
+            ),
+        )
+    ]
+    roots = any(
+        isinstance(graph_info, RootGraphInfo)
+        and chained(graph_info.graph_id, unrolled=False)
+        for graph_info in graphs
+    )
+    return loops, roots
+
+
+def loop_holds_chained_matmuls(block_id: int) -> bool:
+    """Whether a device loop over ``block_id`` is one of
+    ``chained_matmul_loops``."""
+    return any(block_id in loop.block_ids for loop in chained_matmul_loops())
 
 
 def trace_back_to_load(arg: object, load_op: object) -> torch.fx.Node | None:

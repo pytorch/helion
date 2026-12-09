@@ -708,6 +708,69 @@ these labelled lines.
   was qualified on homogeneous B200s.
 - Pinned by: No test pins the incorrect indexing choices.
 
+## amd-cdna-tunables-follow-the-first-current-gpu
+
+- Area: the Triton backend's AMD CDNA tunables, which
+  `TritonBackend.supports_config_key`, `ConfigSpec` and its cache-modifier
+  and eviction-policy menus gate on `_compat.supports_amd_cdna_tunables()`:
+  `matrix_instr_nonkdim`, `xcd_remap` and the `.cg`, `.cs` and `.wt` cache
+  modifiers (`flatten_dot_stores` asks the compile device instead,
+  `_compat.is_amd_cdna_device`). Reached on a ROCm host whose GPUs mix CDNA
+  and RDNA architectures.
+- What is wrong: `supports_amd_cdna_tunables()` reads the architecture of
+  `torch.cuda.current_device()` through the `functools.cache`d
+  `_amd_base_arch()` and `_is_amd_cdna()`, so every kernel of the process
+  gets the answer for the GPU that was current at the first call, not for
+  the device it is compiled for. Simulated with device 0 an RDNA gfx1100
+  and device 1 a CDNA gfx942 (patched `torch.cuda.current_device` and
+  `get_device_properties`, `_compat._is_hip` forced true), a fresh process
+  that first asks with device 0 current answers False again with device 1
+  current, and `TritonBackend().supports_config_key("matrix_instr_nonkdim")`
+  (likewise `xcd_remap`) stays False, so a kernel whose tensors are on
+  device 1 rejects such a config as `Unsupported config keys` and leaves
+  the tunables out of its search. In the other order both answers are
+  True, and a kernel on the RDNA device is offered `matrix_instr_nonkdim`
+  and the CDNA cache modifiers in its search; `xcd_remap` is accepted there
+  but stays out of the search, since `ConfigSpec.num_xcd` follows the
+  compile device. Not measured on mixed hardware.
+- Since: on `main` when the entry was added (reproduced at `4c10a917f`).
+- Why deferred: the same gate also sets the `num_warps` and `num_stages`
+  ranges, the eviction-policy and cache-modifier menus and the backend's
+  `matrix_instr_nonkdim` fragment; neither the gate nor
+  `Backend.supports_config_key(key)` takes a device. Making all of them
+  follow the compile device changes the search spaces, fingerprints and
+  normalized configs of existing AMD kernels on the hosts it reaches, for
+  tunables the change that added this entry does not otherwise touch, and
+  judging that takes a host that mixes CDNA and RDNA GPUs.
+- Pinned by: none.
+
+## amd-cdna-gate-counts-gcn5-apus
+
+- Area: the Triton backend's AMD CDNA tunables gated on
+  `_compat.supports_amd_cdna_tunables()` (`matrix_instr_nonkdim`,
+  `xcd_remap`, the `.cg`, `.cs` and `.wt` cache modifiers, the AMD
+  `num_warps` and `num_stages` ranges and eviction-policy menu), on a ROCm
+  host whose GPU is a GCN 5 APU, `gfx909` or `gfx90c`.
+- What is wrong: `_compat._is_amd_cdna()` counts every architecture from
+  `gfx908` to `gfx9ff` as CDNA, so it answers True for these two APUs, which
+  LLVM's AMDGPUUsage lists as GFX9 APUs without MFMA instructions. With
+  `torch.cuda.get_device_properties` patched to report `gfx90c:xnack-` and
+  `_compat._is_hip` forced true, `supports_amd_cdna_tunables()` is True and
+  the search of a Triton matmul offers `matrix_instr_nonkdim` (0, 16, 32)
+  and the CDNA cache modifiers. What Triton does with those choices on such
+  a GPU was not measured (no such hardware here). `flatten_dot_stores`
+  leaves the two out (`_compat.is_amd_cdna_device`).
+- Since: on `main` when the entry was added (reproduced at `4c10a917f`).
+- Why deferred: normalization fills in `matrix_instr_nonkdim` for every
+  Triton kernel there, so configs saved on these GPUs carry it. Leaving the
+  APUs out of the gate makes those configs fail with `Unsupported config
+  keys`, which the rule that saved Triton configs keep loading forbids. A
+  fix needs these keys accepted and dropped on such targets while RDNA keeps
+  rejecting them, and judging what the narrower menus do to the search there
+  takes the hardware.
+- Pinned by: `test_saved_amd_tunables_keep_loading_on_a_gcn5_apu` in
+  `test/test_flatten_dot_stores.py` (saved configs keep loading).
+
 ## index-tensor-out-of-bounds
 
 - Area: compiled kernels, Triton and CuTe backends: a load or a store in a

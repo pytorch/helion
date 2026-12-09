@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from .device_ir import GraphInfo
     from .generate_ast import GenerateAST
     from .inductor_lowering import CodegenState
+    from .tile_dispatch import TileStrategyDispatch
 
     SymIntLike = torch.SymInt | int
     ShapeLike = Sequence[SymIntLike]
@@ -818,6 +819,129 @@ def _resolve_codegen_block_id(state: CodegenState, block_id: int) -> int:
     env = CompileEnvironment.current()
     graph = state.fx_node.graph if state.fx_node is not None else None
     return env.resolve_codegen_block_id(block_id, state.codegen, graph)
+
+
+def _feeds_matmul(load: torch.fx.Node | None) -> bool:
+    """Whether a matmul of ``load``'s graph reads it as an operand, through
+    ops of one tensor input (``trace_back_to_load``)."""
+    if load is None:
+        return False
+    # device_ir_analysis imports this module.
+    from ..language import memory_ops
+    from .device_ir_analysis import matmul_operand_positions
+    from .device_ir_analysis import trace_back_to_load
+
+    positions = matmul_operand_positions()
+    for node in load.graph.nodes:
+        operands = positions.get(node.target) if node.op == "call_function" else None
+        for index in operands or ():
+            if (
+                index < len(node.args)
+                and trace_back_to_load(node.args[index], memory_ops.load) is load
+            ):
+                return True
+    return False
+
+
+def _unit_tile_dims(
+    state: CodegenState,
+    fake_tensor: torch.Tensor,
+    subscript: list[object],
+    extra_mask: ast.AST | None,
+) -> frozenset[int]:
+    """The dims of a load's result that a tile of block size 1 indexes, which
+    the load can drop (``Backend.squeezes_unit_tile_loads``), for a load that
+    a matmul operand reads.
+
+    Such a tile's index is its offset, a scalar, and it needs no mask.  Only
+    plain subscripts qualify: tile indices, slices, ints, scalars and
+    ``None``, with a block shaped term left after the drop.  The load keeps
+    its dims when it has an extra mask (shaped like the result), a tensor
+    index, a jagged tile, a masked one-wide tile, a piece of a tile
+    (epilogue subtiling), a one-wide tile of another strategy than
+    ``NDTileStrategy`` (whose offset is the tile's start; a flattened tile
+    has none), a size-1 tensor dim under a tile or slice (the result
+    broadcasts it; a dynamic size is settled first, as the load's indexing
+    does), an epilogue fusion's transform, or when no dim, or every dim,
+    would be dropped.
+    """
+    from .tile_strategy import NDTileStrategy
+
+    env = CompileEnvironment.current()
+    if (
+        not env.backend.squeezes_unit_tile_loads
+        or extra_mask is not None
+        or state.codegen.load_transform is not None
+        or not _feeds_matmul(state.fx_node)
+    ):
+        return frozenset()
+    output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
+    if len(state.tile_strategy.compact_shape(output_size)) != len(output_size):
+        return frozenset()
+    squeeze: set[int] = set()
+    block_shaped = False
+    output_idx = 0
+    tensor_dim = 0
+    for n, k in enumerate(subscript):
+        if k is None:
+            output_idx += 1
+            continue
+        if isinstance(k, torch.Tensor):
+            return frozenset()
+        size = fake_tensor.size(tensor_dim)
+        tensor_dim += 1
+        if isinstance(k, int):
+            continue
+        tile_info = _get_tile_with_offset_info(k, state.fx_node, n)
+        if tile_info is not None:
+            block_id = _resolve_codegen_block_id(state, tile_info.block_id)
+            if tile_info.block_size is not None and not env.known_equal(
+                tile_info.block_size,
+                env.block_sizes[env.canonical_block_id(block_id)].var,
+            ):
+                return frozenset()
+            # Before the size is compared with 1, as ``SubscriptIndexing``
+            # settles it: a dynamic size-1 dim under a wider tile broadcasts.
+            env.resolve_broadcast_dim(size, block_id, tile_info.offset)
+        elif isinstance(k, torch.SymInt):
+            origin = _block_size_origin(k)
+            if origin is None:
+                continue
+            block_id = _resolve_codegen_block_id(state, origin.block_id)
+            env.resolve_broadcast_dim(size, block_id)
+        elif isinstance(k, slice):
+            if not env.is_singleton_size(compute_slice_size(k, size)):
+                if env.known_equal(size, 1):
+                    return frozenset()
+                block_shaped = True
+            output_idx += 1
+            continue
+        else:
+            return frozenset()
+        if env.is_jagged_tile(block_id):
+            return frozenset()
+        if state.device_function.resolved_block_size(block_id) == 1:
+            loops = state.codegen.active_device_loops.get(block_id)
+            if (
+                not loops
+                or not isinstance(loops[-1].strategy, NDTileStrategy)
+                or state.codegen.mask_var(block_id) is not None
+            ):
+                return frozenset()
+            squeeze.add(output_idx)
+        elif env.known_equal(size, 1):
+            return frozenset()
+        else:
+            block_shaped = True
+        output_idx += 1
+    if (
+        output_idx != len(output_size)
+        or tensor_dim != fake_tensor.ndim
+        or not squeeze
+        or not block_shaped
+    ):
+        return frozenset()
+    return frozenset(squeeze)
 
 
 def _scalar_symint_can_codegen_as_scalar(k: torch.SymInt) -> bool:
@@ -1672,9 +1796,29 @@ class PointerIndexingStrategy(IndexingStrategy):
         extra_mask: ast.AST | None,
         eviction_policy: ast.AST | None,
         cache_modifier: ast.AST | None,
+        *,
+        output_order: Sequence[int] | None = None,
     ) -> ast.AST:
+        """``output_order`` loads ``permute(tensor[subscript], output_order)``
+        directly: the offsets and mask are laid out in that order
+        (``SubscriptIndexing.compute_per_dim_indexing``).  It is only for a
+        subscript whose offset stays block shaped and broadcasts nothing
+        (``triton.memory_ops._dot_operand_load_order`` checks that)."""
+        squeeze = _unit_tile_dims(state, fake_tensor, subscript, extra_mask)
         indexing = SubscriptIndexing.create(
-            state, fake_tensor, subscript, extra_mask, wide_offsets=self.wide_offsets
+            state,
+            fake_tensor,
+            subscript,
+            extra_mask,
+            wide_offsets=self.wide_offsets,
+            squeeze=squeeze,
+            output_order=output_order,
+        )
+        assert not squeeze or (
+            indexing.block_shaped_offset and not indexing.needs_broadcast()
+        )
+        assert output_order is None or (
+            indexing.block_shaped_offset and not indexing.needs_broadcast()
         )
         extra = ""
         if indexing.has_mask():
@@ -1698,12 +1842,13 @@ class PointerIndexingStrategy(IndexingStrategy):
                 f"{{offset}} + {env.backend.zeros_expr(shape_str, env.index_type())}",
                 offset=offset_ast,
             )
-        # Optional hint for the allowlisted blocked-gather pattern.
+        # Optional hint for the allowlisted blocked-gather pattern (a tensor
+        # index, which keeps every dim).
         try:
             contiguity = _PointerLoadContiguity(state, fake_tensor, subscript).derive()
         except Exception:
             contiguity = None
-        if contiguity is not None:
+        if contiguity is not None and not squeeze:
             # Triton propagates the hint from ``index``, but not ``index * 1``.
             inner_ast = offset_ast
             if (
@@ -1730,6 +1875,17 @@ class PointerIndexingStrategy(IndexingStrategy):
             f"tl.load({name} + {{offset}}, {{mask}}{extra})",
             **load_placeholders,
         )
+        if squeeze:
+            # Put back the dropped size-1 dims.
+            shape_str = state.tile_strategy.shape_str(
+                SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
+            )
+            load_expr = expr_from_string(
+                CompileEnvironment.current().backend.reshape_expr(
+                    "{load_expr}", shape_str
+                ),
+                load_expr=load_expr,
+            )
         # If any dimensions need broadcasting from size-1 to block_size, apply broadcast_to
         if indexing.needs_broadcast():
             output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
@@ -1758,7 +1914,26 @@ class PointerIndexingStrategy(IndexingStrategy):
         value: ast.AST,
         extra_mask: ast.AST | None,
         cache_modifier: ast.AST | None,
+        *,
+        flatten: bool = False,
     ) -> ast.AST:
+        """``flatten`` stores a multi-dimensional tile as one 1-D tensor (the
+        same values to the same addresses), for a value the store gives in its
+        own shape (``Config.flatten_dot_stores``)."""
+        output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
+        flat_dims = self._flat_dims(state, output_size) if flatten else None
+        if flat_dims is not None and extra_mask is not None:
+            # tl.store broadcasts a mask of lower rank by prepending dims; the
+            # flat store expands its mask to the tile, which takes equal ranks,
+            # so prepend them here.
+            mask_rank = self._extra_mask_rank(state)
+            missing = 0 if mask_rank is None else len(flat_dims) - mask_rank
+            if mask_rank is None or missing < 0:
+                # The plain store broadcasts the mask whatever its rank.
+                flat_dims = None
+            elif missing > 0 and mask_rank > 0:
+                index = ", ".join(["None"] * missing + [":"] * mask_rank)
+                extra_mask = expr_from_string(f"{{mask}}[{index}]", mask=extra_mask)
         indexing = SubscriptIndexing.create(
             state,
             fake_tensor,
@@ -1768,7 +1943,10 @@ class PointerIndexingStrategy(IndexingStrategy):
             wide_offsets=self.wide_offsets,
         )
         name = state.device_function.tensor_arg(fake_tensor).name
-        output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
+        if flat_dims is not None and indexing.block_shaped_offset:
+            return self._flat_store(
+                state, indexing, name, output_size, flat_dims, value, cache_modifier
+            )
 
         # Check if the pointer is effectively scalar but the value has dimensions.
         # This happens when all block-indexed dimensions have size 1 in the target tensor.
@@ -1805,6 +1983,88 @@ class PointerIndexingStrategy(IndexingStrategy):
             f"tl.store({name} + {{offset}}, {{value}}, {{mask}}{extra})",
             **store_placeholders,
         )
+
+    @staticmethod
+    def _flat_dims(
+        state: CodegenState, output_size: list[int | torch.SymInt]
+    ) -> list[str] | None:
+        """The tile's dims for a flat store, or None where the tile has fewer
+        than two dimensions (or shares one between flattened dims) or the
+        stored value is not a tile of the store's shape (a broadcast value,
+        which ``tl.store`` would expand to the pointer's shape)."""
+        env = CompileEnvironment.current()
+        value_node = (
+            state.fx_node.args[2]
+            if state.fx_node is not None and len(state.fx_node.args) > 2
+            else None
+        )
+        value_fake = (
+            value_node.meta.get("val")
+            if isinstance(value_node, torch.fx.Node)
+            else None
+        )
+        if (
+            len(output_size) < 2
+            or not isinstance(value_fake, torch.Tensor)
+            or value_fake.ndim != len(output_size)
+            or not all(map(env.known_equal, value_fake.shape, output_size))
+        ):
+            return None
+        dims = state.tile_strategy.shape_dims(output_size)
+        # A flattened tile's dims share one physical dimension.
+        return dims if len(dims) == len(output_size) else None
+
+    @staticmethod
+    def _flat_store(
+        state: CodegenState,
+        indexing: SubscriptIndexing,
+        name: str,
+        output_size: list[int | torch.SymInt],
+        dims: list[str],
+        value: ast.AST,
+        cache_modifier: ast.AST | None,
+    ) -> ast.AST:
+        """The store as one 1-D ``tl.store`` of the tile's elements in
+        row-major order (``dims`` from ``_flat_dims``)."""
+        env = CompileEnvironment.current()
+        backend = env.backend
+        shape_str = f"[{', '.join(dims)}]"
+        flat_shape = f"[{' * '.join(dims)}]"
+        offset = indexing.broadcast_offset(state, output_size)
+        placeholders: dict[str, ast.AST] = {"value": value, "offset": offset}
+        mask = "None"
+        if indexing.has_mask():
+            # A tile mask covers the dims it guards ([BLOCK, 1]); expand it
+            # to the tile before flattening.
+            mask = backend.reshape_expr(
+                backend.broadcast_to_expr("{mask}", shape_str), flat_shape
+            )
+            placeholders["mask"] = indexing.mask_expr
+        extra = ", cache_modifier={cm}" if cache_modifier is not None else ""
+        if cache_modifier is not None:
+            placeholders["cm"] = cache_modifier
+        pointer = backend.reshape_expr(f"{name} + {{offset}}", flat_shape)
+        flat_value = backend.reshape_expr("{value}", flat_shape)
+        return expr_from_string(
+            f"tl.store({pointer}, {flat_value}, {mask}{extra})", **placeholders
+        )
+
+    @staticmethod
+    def _extra_mask_rank(state: CodegenState) -> int | None:
+        """Physical rank of the store's ``extra_mask``, where a flattened
+        tile's dims are one (0 for a scalar or a constant), or None for a
+        mask with a dim that no tile indexes, whose rank as emitted its shape
+        does not give (the load of a one-element slice, of shape [1], is a
+        scalar)."""
+        node = state.fx_node
+        mask = node.args[3] if node is not None and len(node.args) > 3 else None
+        fake = mask.meta.get("val") if isinstance(mask, torch.fx.Node) else None
+        if not isinstance(fake, torch.Tensor):
+            return 0
+        env = CompileEnvironment.current()
+        if any(env.resolve_block_id(size) is None for size in fake.shape):
+            return None
+        return len(state.tile_strategy.physical_dims([*fake.shape]))
 
     def codegen_atomic(
         self,
@@ -2621,6 +2881,40 @@ class StackIndexingStrategy:
         )
 
 
+class _PermutedExpansion:
+    """``TileStrategyDispatch``'s index expansion for an access laid out as
+    ``permute(result, order)``.
+
+    An index or mask that broadcasts onto result dim ``i`` lands on the dim
+    that ``i`` moves to, ``order.index(i)``, of the permuted shape: the
+    offsets then address the same elements as the result's in the permuted
+    order.  Only ``expand_str`` is permuted; the multi-dim expansions of
+    tensor indices and jagged tile masks are not supported.
+    """
+
+    def __init__(
+        self,
+        tile_strategy: TileStrategyDispatch,
+        output_size: list[int | torch.SymInt],
+        order: Sequence[int],
+    ) -> None:
+        assert sorted(order) == list(range(len(output_size))), order
+        self._tile_strategy = tile_strategy
+        self._output_size = output_size
+        self.permuted_size = [output_size[dim] for dim in order]
+        self.position = {dim: position for position, dim in enumerate(order)}
+
+    def expand_str(self, shape: ShapeLike, i: int) -> str:
+        assert shape is self._output_size
+        return self._tile_strategy.expand_str(self.permuted_size, self.position[i])
+
+    def expand_dims_str(self, shape: ShapeLike, start_idx: int, num_dims: int) -> str:
+        raise AssertionError("a permuted access has no tensor indices")
+
+    def jagged_tile_expand_str(self, src_shape: ShapeLike, dst_shape: ShapeLike) -> str:
+        raise AssertionError("a permuted access has no jagged tiles")
+
+
 @dataclasses.dataclass
 class PerDimIndexing:
     """Per-dimension index expressions and mask from walking a subscript."""
@@ -2819,6 +3113,8 @@ class SubscriptIndexing(NamedTuple):
         *,
         for_store: bool = False,
         dtype: str | None = None,
+        squeeze: frozenset[int] = frozenset(),
+        output_order: Sequence[int] | None = None,
     ) -> PerDimIndexing:
         """Walk a subscript and return per-dimension index expressions and mask.
 
@@ -2833,8 +3129,20 @@ class SubscriptIndexing(NamedTuple):
         ``for_store`` does not guard its dynamic sizes to 1; a dim known to be
         1 anyway (static, or guarded by a load) keeps the tile's mask, since
         every masked-off lane would otherwise write the same element.
+
+        ``squeeze`` names result dims that a one-wide tile indexes
+        (``_unit_tile_dims``): their index is the tile's offset, a scalar,
+        and the other dims' indices and masks are expanded to the rank
+        without them.
+
+        ``output_order`` lays the access out as ``permute(result,
+        output_order)``: each index and mask lands on the dim its result dim
+        moves to (``_PermutedExpansion``), so the offsets address the same
+        elements in that order, and ``output_size`` is in that order too.
+        Tensor indices, jagged tiles, an ``extra_mask`` and broadcast dims are
+        not supported with it.
         """
-        tile_strategy = state.tile_strategy
+        tile_strategy: TileStrategyDispatch | _PermutedExpansion = state.tile_strategy
         output_idx = 0
         index_values: list[str] = []
         # Parallel to index_values: whether that dimension's index is block shaped.
@@ -2842,9 +3150,38 @@ class SubscriptIndexing(NamedTuple):
         mask_values: dict[str, None] = {}
         broadcast_masks: dict[str, None] = {}
         output_size = SubscriptIndexing.compute_shape(fake_value, index, state)
+        if output_order is not None:
+            assert extra_mask is None
+            tile_strategy = _PermutedExpansion(
+                state.tile_strategy, output_size, output_order
+            )
+        squeezed_size = [s for i, s in enumerate(output_size) if i not in squeeze]
+
+        def expand_at(position: int) -> str:
+            """The expansion of an index or mask of result dim ``position``."""
+            if not squeeze:
+                return tile_strategy.expand_str(output_size, position)
+            assert position not in squeeze
+            return tile_strategy.expand_str(
+                squeezed_size, position - sum(1 for i in squeeze if i < position)
+            )
+
         env = CompileEnvironment.current()
         dtype = dtype or env.index_type()
+
+        def scalar_index(expr: str) -> str:
+            """The index of a squeezed dim, the tile's offset, a scalar, in
+            the dtype the full-rank index ``offset + arange(...).to(dtype)``
+            has: Triton promotes the offset (an int32 loop counter, or a
+            root coordinate of either width) with a zero of the index dtype
+            as it does with the ``arange``.  The default int32 index keeps
+            the plain offset, which that promotion leaves as it is."""
+            if dtype == env.backend.dtype_str(torch.int32):
+                return f"({expr})"
+            return f"(({expr}) + {env.backend.zeros_expr('[]', dtype)})"
+
         group = env.tensor_indexer_broadcast_group(index)
+        assert group is None or not squeeze
         tensor_indexer_broadcast_dims = 0
         # Track dimensions where we need to broadcast from size-1 to block_size
         size1_broadcast_dims: list[tuple[int, int | torch.SymInt]] = []
@@ -2980,12 +3317,22 @@ class SubscriptIndexing(NamedTuple):
                 # Tensor marked as tile.index + offset
                 block_id = _resolve_codegen_block_id(state, tile_info.block_id)
                 full_block_size = env.block_sizes[env.canonical_block_id(block_id)].var
-                expand = tile_strategy.expand_str(output_size, output_idx)
                 i = len(index_values)
                 if not for_store:
                     env.resolve_broadcast_dim(
                         fake_value.size(i), block_id, tile_info.offset
                     )
+                if output_idx in squeeze:
+                    offset_expr = state.device_function.literal_expr(tile_info.offset)
+                    block_dims.append(False)
+                    index_values.append(
+                        scalar_index(
+                            f"({state.codegen.offset_var(block_id)}) + {offset_expr}"
+                        )
+                    )
+                    output_idx += 1
+                    continue
+                expand = expand_at(output_idx)
                 # Tensor size is 1 but the output has the tile's block size
                 broadcast = _is_size_one(fake_value.size(i)) and not _is_size_one(
                     output_size[output_idx]
@@ -3052,11 +3399,18 @@ class SubscriptIndexing(NamedTuple):
             elif isinstance(k, torch.SymInt):
                 if (origin := _block_size_origin(k)) is not None:
                     block_id = _resolve_codegen_block_id(state, origin.block_id)
-                    index_var = state.codegen.index_var(block_id)
-                    expand = tile_strategy.expand_str(output_size, output_idx)
                     i = len(index_values)
                     if not for_store:
                         env.resolve_broadcast_dim(fake_value.size(i), block_id)
+                    if output_idx in squeeze:
+                        block_dims.append(False)
+                        index_values.append(
+                            scalar_index(state.codegen.offset_var(block_id))
+                        )
+                        output_idx += 1
+                        continue
+                    index_var = state.codegen.index_var(block_id)
+                    expand = expand_at(output_idx)
                     broadcast = _is_size_one(fake_value.size(i)) and not _is_size_one(
                         output_size[output_idx]
                     )
@@ -3093,7 +3447,7 @@ class SubscriptIndexing(NamedTuple):
                     block_dims.append(False)
                     index_values.append(f"({val})")
             elif isinstance(k, slice):
-                expand = tile_strategy.expand_str(output_size, output_idx)
+                expand = expand_at(output_idx)
                 size = fake_value.size(len(index_values))
                 start = k.start if k.start is not None else 0
 
@@ -3216,6 +3570,9 @@ class SubscriptIndexing(NamedTuple):
         if extra_mask is not None:
             mask_values.setdefault("{_extra_mask}")
             kwargs["_extra_mask"] = extra_mask
+        if isinstance(tile_strategy, _PermutedExpansion):
+            assert not size1_broadcast_dims, size1_broadcast_dims
+            output_size = tile_strategy.permuted_size
         return PerDimIndexing(
             tuple(index_values),
             expr_from_string("&".join(mask_values) or "None", **kwargs),
@@ -3234,11 +3591,20 @@ class SubscriptIndexing(NamedTuple):
         *,
         for_store: bool = False,
         wide_offsets: bool = False,
+        squeeze: frozenset[int] = frozenset(),
+        output_order: Sequence[int] | None = None,
     ) -> SubscriptIndexing:
         env = CompileEnvironment.current()
         dtype = env.backend.dtype_str(torch.int64) if wide_offsets else env.index_type()
         per_dim = SubscriptIndexing.compute_per_dim_indexing(
-            state, fake_value, index, extra_mask, for_store=for_store, dtype=dtype
+            state,
+            fake_value,
+            index,
+            extra_mask,
+            for_store=for_store,
+            dtype=dtype,
+            squeeze=squeeze,
+            output_order=output_order,
         )
 
         def _is_size_one(size: int | torch.SymInt) -> bool:
@@ -3259,9 +3625,10 @@ class SubscriptIndexing(NamedTuple):
                 index_expr.append(f"{idx} * {stride}")
                 block_shaped |= per_dim.block_dims[i]
         if not index_expr:
-            shape_str = state.tile_strategy.shape_str(per_dim.output_size)
+            shape = [s for i, s in enumerate(per_dim.output_size) if i not in squeeze]
+            shape_str = state.tile_strategy.shape_str(shape)
             index_expr.append(env.backend.zeros_expr(shape_str, dtype))
-            block_shaped = bool(per_dim.output_size)
+            block_shaped = bool(shape)
         return SubscriptIndexing(
             expr_from_string("+".join(index_expr)),
             per_dim.mask_expr,

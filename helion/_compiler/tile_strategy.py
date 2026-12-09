@@ -1374,10 +1374,12 @@ class TileStrategy:
 
     @staticmethod
     def get_tl_range_options(
-        config: Config, block_idx: int
+        config: Config, block_idx: int, *, program_ids: bool = False
     ) -> list[tuple[str, object]]:
         """The ``tl.range`` options (name, value) of the loop over ``block_idx``:
-        unroll factor, warp specialization, num_stages and the rest, from config."""
+        unroll factor, warp specialization, num_stages and the rest, from config.
+        ``program_ids``: the loop is a persistent kernel's range over its
+        program ids (``get_range_call_str``)."""
         env = CompileEnvironment.current()
         kwargs: list[tuple[str, object]] = []
 
@@ -1446,6 +1448,15 @@ class TileStrategy:
                         max(1, unrolled_iterations), range_num_stages
                     )
 
+        if TileStrategy.takes_loop_num_stages(block_idx):
+            stages = range_num_stages or num_stages
+            if (
+                adjusted := env.backend.loop_pipeline_stages(
+                    config, block_idx, stages, program_ids=program_ids
+                )
+            ) != stages:
+                range_num_stages = adjusted
+
         if range_unroll_factor > 0:
             kwargs.append(("loop_unroll_factor", range_unroll_factor))
         if range_warp_specialize is not None:
@@ -1481,11 +1492,27 @@ class TileStrategy:
         return kwargs
 
     @staticmethod
-    def get_tl_range_kwargs(config: Config, block_idx: int) -> list[str]:
+    def takes_loop_num_stages(block_idx: int) -> bool:
+        """Whether a device loop over ``block_idx`` can get a per-loop
+        ``num_stages``: its block has a ``range_num_stages`` slot, and the
+        slot is not pinned for triton#8259 (a loop that reads and writes
+        argument storage; ``RangeNumStagesSpec.pinned``)."""
+        specs = CompileEnvironment.current().config_spec.range_num_stages
+        return (
+            block_idx in specs.valid_block_ids()
+            and not specs.block_id_lookup(block_idx).pinned
+        )
+
+    @staticmethod
+    def get_tl_range_kwargs(
+        config: Config, block_idx: int, *, program_ids: bool = False
+    ) -> list[str]:
         """``get_tl_range_options`` as ``tl.range`` keyword arguments."""
         return [
             f"{name}={value}"
-            for name, value in TileStrategy.get_tl_range_options(config, block_idx)
+            for name, value in TileStrategy.get_tl_range_options(
+                config, block_idx, program_ids=program_ids
+            )
         ]
 
     @staticmethod
@@ -1493,7 +1520,9 @@ class TileStrategy:
         """The stages of the ``tl.range`` loop over ``block_idx``: its
         ``num_stages`` option, else the kernel's."""
         options = dict(TileStrategy.get_tl_range_options(config, block_idx))
-        return cast("int", options.get("num_stages", config.num_stages))
+        if "num_stages" in options:
+            return cast("int", options["num_stages"])
+        return CompileEnvironment.current().backend.kernel_num_stages(config)
 
     @staticmethod
     def get_range_call_str(
@@ -1533,7 +1562,9 @@ class TileStrategy:
         if use_static_range:
             return f"tl.static_range({', '.join(range_args)})"
 
-        range_kwargs = TileStrategy.get_tl_range_kwargs(config, block_ids[0])
+        range_kwargs = TileStrategy.get_tl_range_kwargs(
+            config, block_ids[0], program_ids=program_ids
+        )
         return f"tl.range({', '.join(range_args + range_kwargs)})"
 
     def user_size(self, block_index: int) -> sympy.Expr:
