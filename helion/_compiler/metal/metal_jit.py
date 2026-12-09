@@ -161,6 +161,10 @@ from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
 from .slice_epilogue import distribute_slice_epilogue
+from .staged_stores import STAGE_FLUSH
+from .staged_stores import STAGE_HELPERS
+from .staged_stores import STAGE_PREAMBLE
+from .staged_stores import stage_lane_stores
 from .strict_row_scan import CountedPair
 from .strict_row_scan import canonical_tail_max_load
 from .strict_row_scan import match_counted_pair
@@ -659,8 +663,9 @@ def _buffer_access(
     body_stmts: list[ast.stmt], param_names: list[str]
 ) -> tuple[set[str], set[str]]:
     """The parameters the body writes and the ones it reads.  A buffer is
-    written through the base pointer of a ``tl.store(buf + offset, ...)``
-    or of a run's vector store (``lane_vectors``), the ways the generated
+    written through the base pointer of a ``tl.store(buf + offset, ...)``,
+    of a run's vector store (``lane_vectors``) or of a staged flush
+    (``staged_stores``), the ways the generated
     code writes one (``msl_ast_walker``) but for a phased launch's ticket
     counters, which its atomics update (:meth:`_MetalKernel.capture` marks
     those); a run's alignment check names it without an access, and any
@@ -681,7 +686,7 @@ def _buffer_access(
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id in (VECTOR_STORE, RUN_STORE, VECTOR_ALIGNED)
+            and node.func.id in (VECTOR_STORE, RUN_STORE, STAGE_FLUSH, VECTOR_ALIGNED)
             and isinstance(base := run_buffer(node.args[0]), ast.Name)
             and base.id in params
         ):
@@ -750,14 +755,15 @@ class MSLKernel:
     #: in ``constant`` memory, as MLX does, cannot run.
     device_views: frozenset[str]
     #: The threadgroup arrays the body stores four elements at a time
-    #: (``EmitState.vector_tiles``), declared aligned to 16 bytes.
+    #: (``EmitState.vector_tiles``) or reads 8 bytes at a time (a staged
+    #: store's tile, ``staged_stores``), declared aligned to 16 bytes.
     aligned: frozenset[str] = frozenset()
     #: The buffers a straight-line run reads a vector of at element 0 where
     #: its mask doesn't hold (``lane_vectors.RUN_LOAD_AT``): each holds that
     #: many elements at every size the kernel runs at.
     vector_reads: frozenset[str] = frozenset()
-    #: Whether the body moves straight-line runs, which rest on the
-    #: arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
+    #: Whether the body moves straight-line runs or stages byte stores, which
+    #: rest on the arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
     straight_runs: bool = False
 
     def scratch_decl(self, t: str, n: str, slots: int) -> str:
@@ -833,10 +839,15 @@ def _possible_overlaps(
     param_names: Sequence[str], args: tuple[object, ...]
 ) -> frozenset[str]:
     """The tensor parameters that may share memory with another argument
-    without sharing its storage, as :func:`_atomic_overlaps` tells them: a
-    straight-line run moves no access across theirs
-    (``lane_vectors.vector_straight_runs``)."""
-    return frozenset(param_names[i] for pair in _atomic_overlaps(args) for i in pair)
+    without sharing its storage: the pairs :func:`_atomic_overlaps` takes,
+    and also the pairs :func:`lane_arg_relations` cannot prove apart where
+    torch can't check which MPS buffers its allocator owns, which that
+    function counts as disjoint.  A straight-line run moves no access across
+    theirs (``lane_vectors.vector_straight_runs``), nor does a staged store
+    (``staged_stores``): on such a Torch, neither applies across two MPS
+    buffers."""
+    pairs = {(i, j) for i, j, _ in lane_arg_relations(args)} | set(_overlapping(args))
+    return frozenset(param_names[i] for pair in pairs for i in pair)
 
 
 def _wide(param_names: Sequence[str], args: tuple[object, ...]) -> frozenset[str]:
@@ -1282,6 +1293,7 @@ def _generate_msl_kernel(
         body_stmts, loadable - {param_names[k] for k in may_overlap}
     )
     reserved = {*param_names, *fn_globals, *LAUNCH_DIM_VARS}
+    overlaps = _possible_overlaps(param_names, args)
     if vectors:
         body_stmts = vector_lane_accesses(
             body_stmts, tensor_types, unshared, read_only, reserved=reserved
@@ -1291,7 +1303,6 @@ def _generate_msl_kernel(
         # After the masked steps' branches, which a version would hide from
         # each other (``vector_straight_runs``), and before the masked loads'
         # selects, which take the runs' loads apart.
-        overlaps = _possible_overlaps(param_names, args)
         body_stmts = vector_straight_runs(
             body_stmts,
             tensor_types,
@@ -1318,6 +1329,21 @@ def _generate_msl_kernel(
             for k in (i, j)
         }
     body_stmts = select_masked_loads(body_stmts, selectable)
+    planned_bytes = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
+    stage_tile = None
+    if vectors and layout is not None and not any(_matmul_kinds(body_stmts)):
+        # Byte stores a SIMD group makes a row at a time (``staged_stores``),
+        # in the threadgroup memory the planned buffers leave.
+        body_stmts, stage_tile = stage_lane_stores(
+            body_stmts,
+            tensor_types,
+            unshared - overlaps,
+            layout,
+            MAX_THREADGROUP_MEMORY_BYTES
+            - planned_bytes
+            - cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
+            reserved=reserved,
+        )
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
     # code too, as the only one would, so codegen refuses kernels with
@@ -1431,14 +1457,17 @@ def _generate_msl_kernel(
         for stmt in body_stmts
         for node in ast.walk(stmt)
         if isinstance(node, ast.Name)
-        and node.id in (*VECTOR_LOADS, VECTOR_STORE, *RUN_LOADS, RUN_STORE)
+        and node.id
+        in (*VECTOR_LOADS, VECTOR_STORE, *RUN_LOADS, RUN_STORE, *STAGE_HELPERS)
     }
-    if helpers:
+    if helpers - STAGE_HELPERS:
         # A straight-line run's version tests alignment with the lane runs'
         # helper.
         msl_parts.append(VECTOR_PREAMBLE)
     if helpers & {*RUN_LOADS, RUN_STORE}:
         msl_parts.append(RUN_PREAMBLE)
+    if helpers & STAGE_HELPERS:
+        msl_parts.append(STAGE_PREAMBLE)
     msl_parts.append("")
 
     params: list[MSLParam] = []
@@ -1525,6 +1554,8 @@ def _generate_msl_kernel(
     # to the kernel's scratch from the generated ``_METAL_TG_BUF_*`` module
     # globals.
     scratch = [(dtype, name, slots) for name, dtype, slots in threadgroup_buffers]
+    if stage_tile is not None:
+        scratch.append(stage_tile)
 
     # The stepped form's kernels only: over the 4-bit view form's W4A8 GEMMs
     # the 32-bit quotient ran 0.99-1.05x as fast on the M5 Max, but 0.92x on
@@ -1580,8 +1611,9 @@ def _generate_msl_kernel(
     # threadgroup memory with the planned buffers; the tiles' leading
     # dimensions and the lane bases of the register operands' layouts open
     # the body.
-    planned = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
-    planned += MSL_SCALAR_BYTES["float"] * state.line_exchange
+    planned = planned_bytes + MSL_SCALAR_BYTES["float"] * state.line_exchange
+    if stage_tile is not None:
+        planned += stage_tile[2]
     tiles, lds, used = grid_tiles(state.grid_runs, planned)
     if (tiles or state.line_exchange) and used > MAX_THREADGROUP_MEMORY_BYTES:
         users = "MPP staging and grid runs' tiles"
@@ -1628,8 +1660,9 @@ def _generate_msl_kernel(
         scratch=tuple(scratch),
         body=tuple(body),
         device_views=frozenset(state.device_views),
-        aligned=frozenset(state.vector_tiles),
-        straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE}),
+        aligned=frozenset(state.vector_tiles)
+        | (frozenset() if stage_tile is None else frozenset({stage_tile[1]})),
+        straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE, *STAGE_HELPERS}),
         vector_reads=frozenset(
             node.args[0].id
             for stmt in body_stmts
