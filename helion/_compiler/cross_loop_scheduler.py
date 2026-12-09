@@ -55,7 +55,8 @@ _ALL_TO_ALL = "every consumer task waits for every producer task (exact)"
 _OUT_OF_BUDGET = "the scheduler's work budget ran out"
 _NOT_PROGRESS_SAFE = "the schedule with its counter is not progress-safe"
 _NO_DISPATCH = "the {} dispatch admits no schedule with its counter"
-_CHOSEN_BARRIERS = (_ALL_TO_ALL, _OUT_OF_BUDGET, _NOT_PROGRESS_SAFE)
+_EXPLICIT_BARRIER = "an hl.barrier() lies between its roots"
+_CHOSEN_BARRIERS = (_ALL_TO_ALL, _OUT_OF_BUDGET, _NOT_PROGRESS_SAFE, _EXPLICIT_BARRIER)
 _COARSENED_TO_ONE = "its event's readiness keys coarsen to one key"
 
 
@@ -2211,7 +2212,11 @@ def _build_readiness_events(
     for dependency in symbolic_dependencies:
         incidence = dependency.incidence
         reason = dependency.failure or "no tile incidence"
-        if incidence is not None:
+        if dependency_graph.barrier_ordered(
+            dependency.producer_root, dependency.consumer_root
+        ):
+            reason = _EXPLICIT_BARRIER
+        elif incidence is not None:
             if incidence.items_by_key.source_axes_affecting_targets() is None:
                 reason = (
                     "which producer tasks a consumer task needs is no function of "

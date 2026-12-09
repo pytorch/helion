@@ -6639,3 +6639,85 @@ def test_a_killing_guarded_task_waits_before_its_guard(
         waits_after_guard
     ), code
     assert waits_after_guard or "atomic_add" not in inside, code
+
+
+def _barrier_between_dependent_roots(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    n = x.size(0)
+    a = torch.empty_like(x)
+    b = torch.empty_like(x)
+    c = torch.empty_like(x)
+    d = torch.empty_like(x)
+    e = torch.empty_like(x)
+    for t in hl.tile(n, block_size=128):
+        a[t] = x[t] + 1
+    for t in hl.tile(n, block_size=128):
+        b[t] = a[t] * 2
+    hl.barrier()
+    for t in hl.tile(n, block_size=128):
+        c[t] = b[t] + 3
+    for t in hl.tile(n, block_size=128):
+        d[t] = y[t] * 5
+    for t in hl.tile(n, block_size=128):
+        e[t] = c[t] + d[t]
+    return e
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("pipeline", ["static", "dynamic", "barrier"])
+def test_a_barrier_orders_only_the_dependencies_it_separates(pipeline: str) -> None:
+    """Root 1 -> 2 crosses the hl.barrier(): a root barrier, not a counter.
+    Root 3 depends on nothing and stays unordered; 0 -> 1 and 2, 3 -> 4 keep
+    their counters.  A megakernel's barrier is its root barriers, so it does
+    not launch cooperatively; the 'barrier' pipeline keeps its grid barrier."""
+    plans: list[Any] = []
+    build = cross_loop_codegen.build_static_pipeline_plan
+
+    def plan(**kwargs: Any) -> Any:
+        plans.append(build(**kwargs))
+        return plans[-1]
+
+    args = (torch.empty(128 * 300), torch.empty(128 * 300))
+    config = helion.Config(
+        pid_type="persistent_blocked", cross_loop_pipeline=pipeline, num_warps=4
+    )
+    with (
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_barrier_between_dependent_roots, static_shapes=True)
+        code = cpu_bind(kernel, args).to_triton_code(config)
+    if pipeline == "barrier":
+        assert "grid_barrier(" in code and "launch_cooperative_grid=True" in code
+        return
+    assert "launch_cooperative_grid" not in code
+    assert plans[-1].root_barrier_edges == {(1, 2)}, plans[-1]
+    assert {
+        (producer.producer_root, consumer.consumer_root)
+        for counter in plans[-1].readiness_counters
+        for producer in counter.producers
+        for consumer in counter.consumers
+    } == {(0, 1), (2, 4), (3, 4)}, plans[-1]
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+class TestExplicitBarrierInMegakernel(RefEagerTestBase, TestCase):
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_a_barrier_between_dependent_roots_matches_eager(self) -> None:
+        x = torch.randn(128 * 300, device=DEVICE)
+        y = torch.randn(128 * 300, device=DEVICE)
+        kernel = helion.kernel(_barrier_between_dependent_roots, static_shapes=True)
+        for pipeline in ("static", "dynamic", "barrier"):
+            with self.subTest(pipeline=pipeline):
+                out = output_only(
+                    kernel,
+                    (x, y),
+                    pid_type="persistent_blocked",
+                    cross_loop_pipeline=pipeline,
+                    num_warps=4,
+                )
+                torch.testing.assert_close(out, (x + 1) * 2 + 3 + y * 5)
