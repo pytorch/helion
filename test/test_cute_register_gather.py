@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import torch
 
-from test.cute_register_model import gather_registers
 from test.test_cute_register_tensor import gather
 from test.test_cute_register_tensor import graph
 
@@ -17,6 +16,7 @@ from helion._compiler.cute.register_tensor import plan_register_tensor
 from helion._compiler.cute.row_fragment import RowFragment
 from helion._compiler.cute.row_fragment import RowFragmentLayout
 from helion._compiler.cute.row_fragment import emit_replicated_register_gather
+from helion._testing.cute_register_model import gather_registers
 
 pytestmark = pytest.mark.cpu_only
 

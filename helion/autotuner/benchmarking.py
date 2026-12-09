@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import gc
 import glob
 import itertools
 import logging
@@ -36,6 +37,7 @@ from torch.utils._pytree import tree_flatten
 from ..runtime.settings import _env_get_bool
 from ..runtime.settings import is_pallas_interpret
 from .progress_bar import iter_with_progress
+from helion._dist_utils import all_gather_object
 from helion._dist_utils import all_ranks_agree
 from helion._dist_utils import sync_object
 
@@ -790,27 +792,64 @@ def _back_to_back_batch_calls(
     return sized
 
 
-def _batch_memory_calls(fns: Sequence[Callable[[], object]], calls: int) -> int:
-    """The largest batch of at most ``calls`` whose graph pools fit: a batch
-    that keeps every call's outputs (``_make_batched_cudagraph_replay``) holds
-    ``calls`` times what one call allocates, every candidate of an interleaved
-    bench holds its own batch at the same time, and together they must stay
-    within ``_BATCH_MEMORY_FRACTION`` of the free device memory. Runs one
-    call of every ``fn`` (the same count on every rank)."""
+def _gc_collections() -> int:
+    """How many garbage collections this process has run."""
+    return sum(stats["collections"] for stats in gc.get_stats())
+
+
+def _allocated_bytes() -> tuple[int, int]:
+    """The device memory allocated now, and allocated in all so far (a count
+    that no free lowers; ``cudaMallocAsync`` keeps it at 0, and a reset of
+    the accumulated statistics zeroes it)."""
+    stats = torch.cuda.memory_stats()
+    return stats["allocated_bytes.all.current"], stats["allocated_bytes.all.allocated"]
+
+
+def _batch_memory_calls(
+    fns: Sequence[Callable[[], object]],
+    calls: int,
+    process_group_name: str | None = None,
+) -> int:
+    """The largest batch of at most ``calls`` whose graph pools fit on every
+    rank: a batch that keeps every call's outputs
+    (``_make_batched_cudagraph_replay``) holds ``calls`` times what one call
+    allocates, every candidate of an interleaved bench holds its own batch at
+    the same time, and together they must stay within
+    ``_BATCH_MEMORY_FRACTION`` of the free device memory. Every rank answers
+    the smallest of the ranks' caps. Runs one call of every ``fn`` (the same
+    count on every rank).
+
+    What a call keeps is read as the allocated memory after it less before
+    it. A garbage collection between the two readings frees memory that the
+    call did not allocate and reads as the call keeping less, down to
+    nothing, which would leave the batch uncapped. So when the process's
+    collection count, read before the first reading and after the last,
+    shows one, the call reads as the larger of that and what it allocated in
+    all: never below the live increase, and, where that count runs through
+    the window without a reset, an upper bound of what the call keeps that
+    no free lowers, equal to it for a call that allocates only what it
+    returns. Where the allocator keeps no such count (``cudaMallocAsync``),
+    the reading is the live increase."""
     if calls <= 1 or not torch.cuda.is_available():
         return calls
     per_call = 0
     for fn in fns:
         torch.cuda.synchronize()
-        before = torch.cuda.memory_allocated()
+        collections = _gc_collections()
+        now, in_all = _allocated_bytes()
         kept = fn()
-        per_call = max(per_call, torch.cuda.memory_allocated() - before)
+        now_after, in_all_after = _allocated_bytes()
+        reading = now_after - now
+        if _gc_collections() != collections:
+            reading = max(reading, in_all_after - in_all)
+        per_call = max(per_call, reading)
         del kept
-    if per_call <= 0:
-        return calls
-    free, _total = torch.cuda.mem_get_info()
-    budget = int(free * _BATCH_MEMORY_FRACTION) // max(len(fns), 1)
-    return max(1, min(calls, budget // per_call))
+    capped = calls
+    if per_call > 0:
+        free, _total = torch.cuda.mem_get_info()
+        budget = int(free * _BATCH_MEMORY_FRACTION) // max(len(fns), 1)
+        capped = max(1, min(calls, budget // per_call))
+    return min(all_gather_object(capped, process_group_name))
 
 
 def _batched_repetitions(warmup: float, rep: float, batch_ms: float) -> tuple[int, int]:
@@ -845,7 +884,7 @@ def _build_batched_replays(
     holding a collective hangs when ranks launch it different numbers of
     times): the single-replay estimate's sizing is agreed, then the probe
     batch it sizes runs, its sizing is agreed, then the memory guard (one
-    call per candidate) runs and its result is agreed. Only the ``off`` and
+    call per candidate) runs; the ranks take the smallest cap. Only the ``off`` and
     ``replay`` regimes keep every call's outputs (the per-call flush between
     the calls of a ``call`` batch already evicts the previous call's stores),
     so only they pay the guard's extra call and the per-call pool. A capture
@@ -884,9 +923,7 @@ def _build_batched_replays(
         process_group_name=process_group_name,
     )
     if keep_outputs and calls > 1:
-        calls = sync_object(
-            _batch_memory_calls(fns, calls), process_group_name=process_group_name
-        )
+        calls = _batch_memory_calls(fns, calls, process_group_name)
     batch_of_one = replay_batch_us is not None and mode == "call"
     while calls > 1 or batch_of_one:
         batched = _batched_flushed_replays(

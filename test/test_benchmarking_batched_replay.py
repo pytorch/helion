@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import math
 import re
@@ -478,8 +479,9 @@ def _fake_builder_parts(monkeypatch, *, per_call_us: float, fail_above: int | No
         events.append(("probe", calls))
         return 256 if mode == "replay" else 16
 
-    def fake_memory(fns, calls):
-        events.append(("memory", calls))
+    def fake_memory(fns, calls, process_group_name=None):
+        # the guard agrees its cap itself (the smallest of the ranks')
+        events.append(("memory", (calls, process_group_name)))
         return calls
 
     def fake_batched(fns, clear_cache, calls, keep_outputs=False):
@@ -516,20 +518,20 @@ def test_batch_sizes_are_agreed_before_anything_runs_on_them(monkeypatch) -> Non
     )
     assert calls == 256 and replays == [("batch", 256)] and flush is None
     kinds = [kind for kind, _ in events]
-    # estimate -> agree(6) -> probe(6) -> agree(256) -> memory(256) -> agree -> capture
+    # estimate -> agree(6) -> probe(6) -> agree(256) -> memory(256, agreed in
+    # the guard among the group's ranks) -> capture
     assert kinds == [
         "estimate",
         "agree",
         "probe",
         "agree",
         "memory",
-        "agree",
         "capture",
     ]
     assert events[1] == ("agree", 6)  # ceil(64 / 11) single-replay sizing
     assert events[2] == ("probe", 6)
-    assert events[4] == ("memory", 256)
-    assert events[6][1] == (256, True, benchmarking._no_cache_clear)
+    assert events[4] == ("memory", (256, "pg"))
+    assert events[5][1] == (256, True, benchmarking._no_cache_clear)
 
 
 def test_call_regime_keeps_its_batches_light(monkeypatch) -> None:
@@ -1419,6 +1421,81 @@ def test_batch_memory_guard_counts_what_a_call_keeps(monkeypatch) -> None:
     assert benchmarking._batch_memory_calls([allocating] * 4, 256) == 4
     # a call that keeps nothing is not capped
     assert benchmarking._batch_memory_calls([in_place], 256) == 256
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_batch_memory_guard_reads_a_collected_call_by_what_it_allocated(
+    monkeypatch,
+) -> None:
+    """A garbage collection between a call's readings does not read as the
+    call keeping less: 32 MB of cyclic garbage, freed by a collection in a
+    call that keeps 16 MB, would read as -16 MB and leave the batch
+    uncapped. A call whose readings a collection falls between reads as all
+    that it allocated, a temporary included, so its cap can only be smaller
+    than the one of what it keeps; a call that no collection meets reads as
+    what it keeps. Under ``cudaMallocAsync``, which keeps no count of all
+    that was allocated, the guard reads as before."""
+    native = torch.cuda.get_allocator_backend() == "native"
+
+    def leave_cyclic_garbage() -> None:
+        cycle = SimpleNamespace()
+        cycle.me = cycle
+        cycle.tensor = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+
+    def collecting() -> torch.Tensor:
+        gc.collect()  # the guard counts it as it counts an automatic one
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)
+
+    def with_a_temporary() -> torch.Tensor:
+        temporary = torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)
+        del temporary
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)
+
+    def collecting_with_a_temporary() -> torch.Tensor:
+        gc.collect()
+        return with_a_temporary()
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
+    was_enabled = gc.isenabled()
+    gc.disable()  # only the calls' own collections free the garbage
+    try:
+        leave_cyclic_garbage()
+        # a quarter of 1 GB holds sixteen 16 MB outputs; read live, the call
+        # keeps -16 MB and the batch is uncapped: under cudaMallocAsync the
+        # case that remains, as on origin/main, not the answer meant
+        assert benchmarking._batch_memory_calls([collecting], 256) == (
+            16 if native else 256
+        )
+        # 32 MB allocated in all against 16 MB kept
+        assert benchmarking._batch_memory_calls([collecting_with_a_temporary], 256) == (
+            8 if native else 16
+        )
+        # without a collection the reading is the live one
+        assert benchmarking._batch_memory_calls([with_a_temporary], 256) == 16
+    finally:
+        gc.collect()  # no garbage of this test is left for a later one
+        if was_enabled:
+            gc.enable()
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_batch_memory_guard_caps_every_rank_alike(monkeypatch) -> None:
+    """Every rank answers the smallest of the ranks' caps: a rank with room for
+    16 calls and one with room for 4 both answer 4."""
+
+    def allocating() -> torch.Tensor:
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)  # 16 MB
+
+    # this rank fits sixteen 16 MB outputs in a quarter of 1 GB, the other 4
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
+    monkeypatch.setattr(benchmarking, "all_gather_object", lambda obj, group: [obj, 4])
+    assert benchmarking._batch_memory_calls([allocating], 256, "ranks") == 4
+    # this rank fits 4 in a quarter of 256 MB, the other 16
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 28, 1 << 31))
+    monkeypatch.setattr(benchmarking, "all_gather_object", lambda obj, group: [16, obj])
+    assert benchmarking._batch_memory_calls([allocating], 256, "ranks") == 4
 
 
 @pytest.mark.cpu_only
