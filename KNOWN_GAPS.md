@@ -5375,16 +5375,14 @@ these labelled lines.
 
 ## precompile-reap-has-no-deadline
 
-- Area: the autotuner's reaps of the children it kills or waits for. The
-  precompile queue (`PrecompileFuture.cancel`, the timeout branch of
+- Area: the precompile queue's reaps of the children it kills or waits
+  for (`PrecompileFuture.cancel`, the timeout branch of
   `PrecompileFuture._mark_complete`, and `PrecompileFuture.__call__`, which
   the baseline precompile uses), fork and spawn mode, every backend with a
-  precompile pool; and the render pool's workers (`RenderFuture.wait` and
-  `RenderFuture.cancel`).
+  precompile pool.
 - What is wrong: after it kills a child's process group with SIGKILL, the
   parent reaps the child with `process.join()` and no timeout
-  (`PrecompileFuture.cancel`, the timeout branch of `_mark_complete`,
-  `RenderFuture.wait` after a render timeout, `RenderFuture.cancel`). The
+  (`PrecompileFuture.cancel`, the timeout branch of `_mark_complete`). The
   join returns once the kernel has torn the child down. A child that stays
   in an uninterruptible state (a device driver that does not finish its
   teardown) is never reaped, and the search hangs in the join, past every
@@ -5393,17 +5391,15 @@ these labelled lines.
   required" before; `cancel` says nothing).
   The joins that are given a timeout above zero do not bound the wait
   either: `process.join(self.seconds_left())` in
-  `PrecompileFuture.__call__`, `process.join(10)` after the SIGTERM of
-  the timeout branch, and in `RenderFuture.wait` the join for the time
-  the render has left and the `process.join(10)` after its SIGTERM.
+  `PrecompileFuture.__call__` and `process.join(10)` after the SIGTERM of
+  the timeout branch.
   `multiprocessing`'s `Popen.wait(timeout)` waits that long for the
   child's sentinel only; once the sentinel reads end-of-file it calls
   `waitpid` without `WNOHANG`, unless the timeout is zero (CPython 3.13,
-  `multiprocessing/popen_fork.py`; `RenderFuture.wait` passes zero once
-  the render's deadline has passed, and that join does not block). A
+  `multiprocessing/popen_fork.py`). A
   child that has closed its descriptors and is still in teardown holds
   that call, for any timeout above zero. A spawn-mode precompile child
-  runs the kernel on the device. A render worker never touches the
+  runs the kernel on the device. A fork-mode child never touches the
   driver, but it can stall in uninterruptible I/O (the `fsync` of its
   result file in `_write_result_file`), which holds the reap after
   SIGKILL in the same way.
@@ -5412,7 +5408,11 @@ these labelled lines.
   that held such a `waitpid` for over a minute on a loaded GPU): it polls
   instead of blocking, refuses another worker while the killed one's
   sentinel stays open, and otherwise starts one beside it after a further
-  bounded wait, with a warning.
+  bounded wait, with a warning. The render pool bounds its workers' reaps
+  too (`render_pool._wait_for_exit`, `RenderFuture._reap_killed`): a
+  worker holds no device state, so one that outlives its kill is given up
+  with a warning and taken off `multiprocessing`'s list of children,
+  which its exit hook joins without a deadline.
   The timed join is reproduced with `multiprocessing` alone: a fork child
   that runs `os.closerange(3, 256); time.sleep(2)` holds the parent's
   `process.join(0.5)` for 2.0s (CPython 3.13.17). A child that stays

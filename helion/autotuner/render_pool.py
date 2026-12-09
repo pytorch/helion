@@ -215,6 +215,30 @@ def _render_in_child(
         os._exit(status)
 
 
+# How long a worker is waited for after SIGKILL before the pool gives it up
+# (``RenderFuture._reap_killed``).
+_REAP_TIMEOUT_SECONDS = 10.0
+
+
+def _wait_for_exit(process: mp.process.BaseProcess, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``process`` to exit and reap it;
+    whether it has.
+
+    ``process.join(timeout)`` is no such wait: once the child has closed its
+    end of the sentinel it calls ``waitpid`` without ``WNOHANG``, which a
+    child still in teardown holds for as long as that takes. Nor is a wait
+    on the sentinel: a process the worker left behind may hold it open
+    after the worker has exited. This polls (``process_exited``), as
+    ``benchmark_worker._poll_until_reaped`` does.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while not process_exited(process):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
 @dataclasses.dataclass
 class RenderFuture:
     """One config's render in a forked worker."""
@@ -245,7 +269,7 @@ class RenderFuture:
             and not process_exited(self.process)
         )
 
-    def wait(self) -> None:
+    def wait(self, log: AutotuningLogger) -> None:
         """Block until the render finished or timed out and record the outcome.
 
         The timeout is a deadline on this wait, counted from the worker's
@@ -255,16 +279,13 @@ class RenderFuture:
         process = self.process
         if process is None or self.status != "pending":
             return
-        process.join(max(0.0, self.seconds_left()))
-        # (``is_alive`` stays true for a worker the system reaped itself,
-        # with SIGCHLD ignored: its result would be taken for a timeout)
-        if not process_exited(process):
+        if not _wait_for_exit(process, self.seconds_left()):
             signal_process_tree(process, signal.SIGTERM)
-            process.join(10)
+            _wait_for_exit(process, 10)
+            # Also when the worker went at SIGTERM: for what it started
+            # and left in its process group.
             signal_process_tree(process, signal.SIGKILL)
-            process.join()
-            self.status = "timeout"
-            self._release_process()
+            self._reap_killed(log, "timeout")
             self._remove_result()
             return
         self._release_process()
@@ -302,17 +323,65 @@ class RenderFuture:
             self.record = None
             self.error = error
 
-    def cancel(self) -> None:
-        """Kill a render still in flight (its source is no longer wanted)."""
+    def kill(self) -> None:
+        """SIGKILL a render still in flight, without waiting for it."""
         process = self.process
-        if process is not None and self.status == "pending":
-            # (not a worker the system reaped: its pid may be another's by now)
-            if not process_exited(process):
-                signal_process_tree(process, signal.SIGKILL)
-            process.join()
-            self.status = "cancelled"
-            self._release_process()
+        # (not a worker the system reaped: its pid may be another's by now)
+        if (
+            process is not None
+            and self.status == "pending"
+            and not process_exited(process)
+        ):
+            signal_process_tree(process, signal.SIGKILL)
+
+    def cancel(self, log: AutotuningLogger, deadline: float) -> None:
+        """Kill a render still in flight (its source is no longer wanted)
+        and reap it, until ``deadline`` (``time.monotonic()``)."""
+        if self.process is not None and self.status == "pending":
+            self.kill()
+            self._reap_killed(log, "cancelled", deadline)
         self._remove_result()
+
+    def _reap_killed(
+        self,
+        log: AutotuningLogger,
+        status: RenderStatus,
+        deadline: float | None = None,
+    ) -> None:
+        """Reap the worker after its SIGKILL, until ``deadline`` (by default
+        ``_REAP_TIMEOUT_SECONDS`` from now); the future then gets ``status``.
+
+        A worker that has not gone by then (stuck in uninterruptible I/O:
+        the ``fsync`` of its result file) is given up with a warning, as the
+        benchmark worker gives up one it cannot reap
+        (``benchmark_worker._reap_exiting``): the search goes on without it.
+        It holds no device state. It is also taken off ``multiprocessing``'s
+        list of children (``multiprocessing.process._children``, a set,
+        private to CPython), which is joined without a timeout when the
+        process exits; nothing reaps it after that, so once it has exited it
+        stays a zombie until this process does.
+
+        An interrupt (Ctrl-C) during the wait leaves the future as it was,
+        pending with its killed worker: a later cancel reaps it, and
+        otherwise ``multiprocessing`` does when the process exits.
+        """
+        process = self.process
+        assert process is not None
+        if deadline is None:
+            deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
+        exited = _wait_for_exit(process, deadline - time.monotonic())
+        # (before the release: an interrupt inside it leaves a reaped worker)
+        self.status = status
+        if exited:
+            self._release_process()
+            return
+        self.process = None
+        mp.process._children.discard(process)  # pyrefly: ignore[missing-attribute]
+        log.warning(
+            f"Render worker {process.pid} did not exit within "
+            f"{_REAP_TIMEOUT_SECONDS:g}s of SIGKILL; the search goes on "
+            "without it"
+        )
 
     def _release_process(self) -> None:
         """Close the joined worker's process object.
@@ -343,7 +412,8 @@ class RenderAhead:
 
     ``take(i)`` returns the i-th config's future, complete: it starts workers
     for the configs up to ``jobs`` positions ahead (never more than ``jobs``
-    alive at once) and waits for the i-th. The consumer takes configs in
+    alive at once, but for workers given up after their kill:
+    ``RenderFuture._reap_killed``) and waits for the i-th. The consumer takes configs in
     order, as the provider's streaming loop does, so a budget cut wastes at
     most ``jobs`` renders; ``close`` kills whatever is still running and
     starts no more. Configs the consumer wants no worker for
@@ -391,18 +461,28 @@ class RenderAhead:
     def take(self, index: int) -> RenderFuture:
         self._start_ahead(index)
         future = self.futures[index]
-        future.wait()
+        future.wait(self.log)
         return future
 
     def close(self) -> None:
         self.closed = True
-        # The cancel of one future that raises (an interrupt inside a
-        # release) does not keep the others from theirs: the first error is
-        # raised afterwards.
+        # Every worker in flight is killed before any is waited for, and
+        # they share one deadline: a batch of stuck workers holds the
+        # caller for ``_REAP_TIMEOUT_SECONDS``, not for that long each.
+        # A step that raises (an interrupt inside a release) does not keep
+        # the other futures from their cancel: the first error is raised
+        # afterwards.
         error: BaseException | None = None
         for future in self.futures:
             try:
-                future.cancel()
+                future.kill()
+            except BaseException as e:
+                if error is None:
+                    error = e
+        deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
+        for future in self.futures:
+            try:
+                future.cancel(self.log, deadline)
             except BaseException as e:
                 if error is None:
                     error = e

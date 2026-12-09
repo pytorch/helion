@@ -1016,7 +1016,9 @@ class Settings(_Settings):
             "(autotune_budget_seconds), and on a kernel without static "
             "shapes the number of render workers can change the code a "
             "search times (KNOWN_GAPS.md, "
-            "to-code-specializes-sizes-for-later-configs)."
+            "to-code-specializes-sizes-for-later-configs). A render worker "
+            "that does not exit within a bounded wait after it was killed is "
+            "given up with a warning and no longer counts."
         ),
         "autotune_random_seed": "Seed used for autotuner random number generation. Defaults to HELION_AUTOTUNE_RANDOM_SEED or a time-based seed.",
         "autotune_best_of_k": (
