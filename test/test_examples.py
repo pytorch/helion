@@ -13,6 +13,8 @@ import pytest
 import torch
 from torch._decomp.decompositions import silu as core_silu
 import torch._inductor.decomposition as inductor_decomp
+from torch.nn.attention.flex_attention import create_block_mask
+from torch.nn.attention.flex_attention import create_mask
 import torch.nn.functional as F
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
@@ -3301,9 +3303,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         Yields ``(out, lse, expected, expected_lse)`` per mask, the references
         computed from the dense mask.
         """
-        from torch.nn.attention.flex_attention import create_block_mask
-        from torch.nn.attention.flex_attention import create_mask
-
         z, h, n_ctx, head_dim = 2, 2, 512, 64
         q, k, v = [
             torch.randn((z, h, n_ctx, head_dim), dtype=HALF_DTYPE, device=DEVICE)
@@ -3357,6 +3356,51 @@ class TestExamples(RefEagerTestBase, TestCase):
         ) in self._flex_attention_block_mask_cases():
             self.assertFalse(torch.isnan(out).any().item())
             torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+    @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
+    @onlyBackends(["triton"])
+    def test_flex_attention_backward(self):
+        """The example's backward against autograd through SDPA, for a
+        multi-block causal BlockMask (its Q-block walks have whole tiles)."""
+        z, h, n_ctx, head_dim = 2, 2, 256, 64
+        q, k, v = [
+            torch.randn(
+                (z, h, n_ctx, head_dim),
+                dtype=HALF_DTYPE,
+                device=DEVICE,
+                requires_grad=True,
+            )
+            for _ in range(3)
+        ]
+
+        def causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        mod = import_path(EXAMPLES_DIR / "flex_attention.py")
+        for kernel, block_sizes in (
+            (mod.helion_flex_attention_kernel, [64, 64]),
+            (mod._flex_attention_bwd_preprocess, [1, 1, 64]),
+            (mod.helion_flex_attention_backward_kernel, [64, 64]),
+        ):
+            self.addCleanup(setattr, kernel, "configs", kernel.configs)
+            kernel.configs = [helion.Config(block_sizes=block_sizes)]
+        block_mask = create_block_mask(causal, z, h, n_ctx, n_ctx, device=DEVICE)
+        out, lse = mod.helion_flex_attention(
+            q, k, v, block_mask=block_mask, return_lse=True
+        )
+        grad_out = torch.randn_like(out)
+        grads = mod.helion_flex_attention_backward(
+            q, k, v, out, lse, grad_out, block_mask=block_mask
+        )
+        dense = create_mask(causal, z, h, n_ctx, n_ctx, device=DEVICE)
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), attn_mask=dense
+        )
+        expected_grads = torch.autograd.grad(expected, (q, k, v), grad_out.float())
+        for grad, expected_grad in zip(grads, expected_grads, strict=True):
+            torch.testing.assert_close(
+                grad.float(), expected_grad.float(), atol=2e-2, rtol=2e-2
+            )
 
     @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
     @xfailIfPallas(

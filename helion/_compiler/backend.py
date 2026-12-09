@@ -1323,6 +1323,16 @@ class Backend(abc.ABC):
         """Whether an axis may be launched wider than the tile it indexes."""
         return False
 
+    def elides_tile_masks_by_loop_bounds(self) -> bool:
+        """Whether a device loop's tile mask may go when the arithmetic that
+        computes its bounds proves the extent a multiple of the block
+        (``loop_bounds.whole_tile_loops``: ``begin = idx * 128`` and ``end =
+        min(begin + 128, N)`` with a 128-divisible ``N``), as well as when the
+        extent is a static multiple.  The mask is all true either way; the
+        other rules for dropping it (``force_tile_mask``,
+        ``allows_elided_tile_mask``) still apply."""
+        return False
+
     # -- reference execution ---------------------------------------------------
 
     def reference_override(
