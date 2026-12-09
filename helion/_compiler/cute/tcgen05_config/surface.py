@@ -850,12 +850,12 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
 
 
 def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
-    """The ``tcgen05_split_k`` values the plain GEMM can take: splits no
-    deeper than the K loop of the smallest K tile the search admits, for an
-    unbatched static-shape GEMM whose 128x128 output tiles make less than
-    one and a half waves.  The flat one-CTA pipeline takes the powers of
-    two, the persistent role-local pipeline every value
-    (``repair._normalize_split_k``)."""
+    """The ``tcgen05_split_k`` values the GEMM can take: splits no deeper than
+    the K loop of the smallest K tile the search admits, for a static-shape
+    unbatched GEMM (or batched dual-B, whose wave count is scaled by the
+    leading batch multiplier) whose 128x128 output tiles make less than one
+    and a half waves.  The flat one-CTA pipeline takes the powers of two, the
+    persistent role-local pipeline every value (``repair._normalize_split_k``)."""
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
     if (
@@ -865,17 +865,18 @@ def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
         or not state.split_k_plain_body
         or extents is None
         or fragments is None
-        or state.matmul_leading_work_multiplier != 1
-        # a batch of one: codegen splits no leading passthrough axis
-        or state.matmul_has_leading_passthrough
+        or (state.matmul_leading_work_multiplier != 1 and state.dual_b_count == 1)
+        # a batch of one: codegen splits no leading passthrough axis except dual-B
+        or (state.matmul_has_leading_passthrough and state.dual_b_count == 1)
         or state.grouped_worklist_smem_facts is not None
         or any(value is None or value <= 0 for value in extents)
     ):
         return ()
     m, n, k = cast("tuple[int, int, int]", extents)
+    batch_mult = max(1, state.matmul_leading_work_multiplier)
     if (
         state.device_sm_count > 0
-        and 2 * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
+        and 2 * batch_mult * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
     ):
         # At least one and a half waves of 128x128 output tiles: their
         # quantization costs at most a third of a wave, which splitting

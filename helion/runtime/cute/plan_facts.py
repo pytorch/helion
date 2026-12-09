@@ -167,6 +167,7 @@ class Tcgen05StaticTensorMap:
     radix_store: tuple[tuple[int, int | None], ...] | None = None
     interleaved_pair: bool = False
     chunk_pair: bool = False
+    rhs_slot_axis: int | None = None
 
     def refuse_unless_described(
         self,
@@ -225,21 +226,26 @@ class Tcgen05StaticTensorMap:
                 )
             return
         if self.interleaved_pair:
-            # Contiguous [M, I, 2] destination viewed as [M, 2*I]: trailing pair
-            # dim has size 2 & unit stride, middle dim has stride 2 elements,
-            # and outer row stride is 16-byte aligned.
+            # Contiguous interleaved-pair destination: [M, I, 2] (rank 3) viewed
+            # as [M, 2*I], or batched [M, H, J, 2] (rank 4) viewed as [M, 2*J, H].
+            # Trailing pair dim has size 2 & unit stride, the penultimate dim
+            # has stride 2 elements, and all outer dims have 16B-aligned strides.
             if (
-                len(layout) != 3
-                or layout[2][0] != 2
-                or not layout[2][1]
-                or layout[1][2] != 2 * layout[2][2]
-                or (layout[0][2] % 16 != 0 and not (baked and layout[0][0] == 1))
+                len(layout) != self.rank
+                or self.rank not in (3, 4)
+                or layout[-1][0] != 2
+                or not layout[-1][1]
+                or layout[-2][2] != 2 * layout[-1][2]
+                or any(
+                    layout[d][2] % 16 != 0 and not (baked and layout[d][0] == 1)
+                    for d in range(self.rank - 2)
+                )
             ):
                 raise exc.BackendUnsupported(
                     "cute",
                     f"tcgen05 {self.maps} interleaved-pair TensorMaps require "
-                    "a contiguous [M, I, 2] destination with 16-byte-aligned "
-                    "row stride",
+                    f"a contiguous rank-{self.rank} [..., 2] destination with "
+                    "16-byte-aligned outer strides",
                 )
             return
         if self.chunk_pair:
@@ -266,6 +272,33 @@ class Tcgen05StaticTensorMap:
                     f"tcgen05 {self.maps} chunk-pair TensorMaps require "
                     "a contiguous [M, 2, I] destination with 16-byte-aligned "
                     "slot and row strides",
+                )
+            return
+        if self.rhs_slot_axis is not None:
+            # 2-slot RHS view (rank 3 [2, J, K]/[J, 2, K] or rank 4
+            # [H, 2, J, K]/[H, J, 2, K]): contiguous trailing K dim, static
+            # size-2 slot axis with 16B-aligned slot offset, and 16B-aligned
+            # outer strides.
+            slot_ax = self.rhs_slot_axis
+            if (
+                len(layout) != self.rank
+                or self.rank not in (3, 4)
+                or not (0 <= slot_ax < self.rank - 1)
+                or not layout[-1][1]
+                or layout[slot_ax][0] != 2
+                or layout[slot_ax][2] % 16 != 0
+                or any(
+                    d != slot_ax
+                    and layout[d][2] % 16 != 0
+                    and not (baked and layout[d][0] == 1)
+                    for d in range(self.rank - 1)
+                )
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"tcgen05 {self.maps} 2-slot RHS TensorMaps require a "
+                    f"rank-{self.rank} tensor with contiguous K, size-2 slot "
+                    f"axis {slot_ax}, and 16-byte-aligned non-K strides",
                 )
             return
         if not self._takes(alignment, layout, baked):
@@ -368,19 +401,53 @@ def tcgen05_static_tensor_maps(
                 else ()
             ),
         )
+        slot_axis = plan.get("rhs_slot_axis")
+        slot_rank = plan.get("rhs_slot_rank")
         maps: list[Tcgen05StaticTensorMap] = []
         for key, view, k_major in operands:
             index = _plan_argument(plan, key)
             if index is not None:
-                staged = view[1 if k_major else 0]
-                maps.append(Tcgen05StaticTensorMap("A/B", index, staged, len(view)))
+                if key == "rhs_idx" and isinstance(slot_axis, int):
+                    assert isinstance(slot_rank, int), (
+                        "rhs_slot_rank is required whenever rhs_slot_axis is set"
+                    )
+                    maps.append(
+                        Tcgen05StaticTensorMap(
+                            "A/B",
+                            index,
+                            slot_rank - 1,
+                            slot_rank,
+                            rhs_slot_axis=slot_axis,
+                        )
+                    )
+                else:
+                    staged = view[1 if k_major else 0]
+                    maps.append(Tcgen05StaticTensorMap("A/B", index, staged, len(view)))
         # a members loop's (or 1-CTA dual-B's) own operands, one map each: its
         # B tensors (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``)
         b_staged = rhs_view[1 if plan.get("b_k_major") else 0]
-        maps.extend(
-            Tcgen05StaticTensorMap("A/B", index, b_staged, len(rhs_view))
-            for index in cast("Sequence[int]", plan.get("rhs_member_idxs") or ())
-        )
+        seen_member_b: set[int] = set()
+        for index in cast("Sequence[int]", plan.get("rhs_member_idxs") or ()):
+            if isinstance(slot_axis, int):
+                if index in seen_member_b:
+                    continue
+                seen_member_b.add(index)
+                assert isinstance(slot_rank, int), (
+                    "rhs_slot_rank is required whenever rhs_slot_axis is set"
+                )
+                maps.append(
+                    Tcgen05StaticTensorMap(
+                        "A/B",
+                        index,
+                        slot_rank - 1,
+                        slot_rank,
+                        rhs_slot_axis=slot_axis,
+                    )
+                )
+            else:
+                maps.append(
+                    Tcgen05StaticTensorMap("A/B", index, b_staged, len(rhs_view))
+                )
         a_staged = lhs_view[1 if plan.get("a_k_major", True) else 0]
         maps.extend(
             Tcgen05StaticTensorMap("A/B", index, a_staged, len(lhs_view))
@@ -398,7 +465,12 @@ def tcgen05_static_tensor_maps(
         if plan.get("d_chunk_slot") is not None:
             return (Tcgen05StaticTensorMap("D", d_idx, 2, 3, chunk_pair=True),)
         if plan.get("d_interleaved_pair"):
-            return (Tcgen05StaticTensorMap("D", d_idx, 2, 3, interleaved_pair=True),)
+            rank = 4 if plan.get("d_leading_passthrough") else 3
+            return (
+                Tcgen05StaticTensorMap(
+                    "D", d_idx, rank - 1, rank, interleaved_pair=True
+                ),
+            )
         if plan.get("rank3_mnl_tensor"):
             # (a swapped GEMM's map addresses the destination's transposed
             # view too, ``d_transposed``: its M is the destination's N)

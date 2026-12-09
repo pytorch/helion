@@ -268,6 +268,7 @@ class CuteTcgen05Config:
         self.dual_b_count: int = 1
         self.dual_b_has_preact: bool = False
         self.dual_b_preact_dtype_bytes: int = 0
+        self.dual_b_interleaved_only: bool = False
         self.dual_b_allowed_stores: tuple[object, ...] | None = None
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the

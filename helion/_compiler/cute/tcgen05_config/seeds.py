@@ -5906,19 +5906,34 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             values["tcgen05_split_k"] = split_k
         seeds.append(Config(**values))
 
-    # Prefill 2-CTA pairs: [256, 128, 64|128] -> physical 256x256 UMMA.
-    if m_size >= 256 and n_size >= 128:
-        ab64 = smem.max_ab_stages_that_fit(state, bm=256, bn=128, bk=64, cluster_m=2)
+    # Prefill 2-CTA pairs: [256, min(128, n_high), 64|128] -> physical 256x(2*bn) UMMA.
+    batched = state.matmul_has_leading_passthrough
+    two_cta_bn = min(128, fragments[1].high) if batched else 128
+    if (
+        m_size >= 256
+        and two_cta_bn >= 32
+        and two_cta_bn % 32 == 0
+        and (batched or n_size >= 128)
+    ):
+        ab64 = smem.max_ab_stages_that_fit(
+            state, bm=256, bn=two_cta_bn, bk=64, cluster_m=2
+        )
         if k_size > 0:
             ab64 = min(ab64, max(1, (k_size + 63) // 64))
-        ab128 = smem.max_ab_stages_that_fit(state, bm=256, bn=128, bk=128, cluster_m=2)
+        ab128 = smem.max_ab_stages_that_fit(
+            state, bm=256, bn=two_cta_bn, bk=128, cluster_m=2
+        )
         if k_size > 0:
             ab128 = min(ab128, max(1, (k_size + 127) // 128))
-        allow_c2 = n_size >= 256
+        allow_c2 = n_size >= 2 * two_cta_bn and (
+            not batched
+            or (n_size % two_cta_bn == 0 and (n_size // two_cta_bn) % 2 == 0)
+        )
+        default_l2g = 1 if batched else 8
         if ab64 >= 2:
             _add(
                 bm=256,
-                bn=128,
+                bn=two_cta_bn,
                 bk=64,
                 cluster_m=2,
                 cluster_n=1,
@@ -5927,11 +5942,11 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 l2_grouping=1,
             )
         if ab64 >= 3:
-            clc_swizzles = (8, 1) if m_size >= 8192 else (1,)
+            clc_swizzles = (8, 1) if (not batched and m_size >= 8192) else (1,)
             for swz in clc_swizzles:
                 _add(
                     bm=256,
-                    bn=128,
+                    bn=two_cta_bn,
                     bk=64,
                     cluster_m=2,
                     cluster_n=1,
@@ -5944,7 +5959,7 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 if allow_c2:
                     _add(
                         bm=256,
-                        bn=128,
+                        bn=two_cta_bn,
                         bk=64,
                         cluster_m=2,
                         cluster_n=2,
@@ -5955,20 +5970,21 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                         l2_swizzle_size=swz if swz > 1 else None,
                     )
         if ab64 >= 2:
-            _add(
-                bm=256,
-                bn=128,
-                bk=64,
-                cluster_m=2,
-                cluster_n=1,
-                pid_type="persistent_interleaved",
-                ab_stages=ab64,
-                l2_grouping=8,
-            )
+            if not batched:
+                _add(
+                    bm=256,
+                    bn=two_cta_bn,
+                    bk=64,
+                    cluster_m=2,
+                    cluster_n=1,
+                    pid_type="persistent_interleaved",
+                    ab_stages=ab64,
+                    l2_grouping=8,
+                )
             if allow_c2:
                 _add(
                     bm=256,
-                    bn=128,
+                    bn=two_cta_bn,
                     bk=64,
                     cluster_m=2,
                     cluster_n=2,
@@ -5980,7 +5996,7 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if ab128 >= 2:
             _add(
                 bm=256,
-                bn=128,
+                bn=two_cta_bn,
                 bk=128,
                 cluster_m=2,
                 cluster_n=1,
@@ -5991,7 +6007,7 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             if allow_c2:
                 _add(
                     bm=256,
-                    bn=128,
+                    bn=two_cta_bn,
                     bk=128,
                     cluster_m=2,
                     cluster_n=2,
@@ -6003,18 +6019,18 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if ab64 >= 5:
             _add(
                 bm=256,
-                bn=128,
+                bn=two_cta_bn,
                 bk=64,
                 cluster_m=2,
                 cluster_n=1,
                 pid_type="persistent_interleaved",
                 ab_stages=ab64 - 1,
-                l2_grouping=8,
+                l2_grouping=default_l2g,
             )
             if allow_c2:
                 _add(
                     bm=256,
-                    bn=128,
+                    bn=two_cta_bn,
                     bk=64,
                     cluster_m=2,
                     cluster_n=2,
@@ -6023,10 +6039,10 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     l2_grouping=1,
                     persistent_grid_cap=TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS,
                 )
-        if ab64 >= 2:
+        if ab64 >= 2 and not batched:
             _add(
                 bm=256,
-                bn=128,
+                bn=two_cta_bn,
                 bk=64,
                 cluster_m=2,
                 cluster_n=1,
@@ -6036,22 +6052,26 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             )
 
     # Small-M / decode 128-row CtaGroup.TWO pairs (64 rows per CTA, 1 B TMA per
-    # CTA): matches QuACK 128x128c2x1 on decode.
+    # CTA): matches QuACK 128x128c2x1 / qk 128x64c2x1 on decode and M<=128 RoPE.
     if m_size <= 128:
         pair128_tiles = (
-            (
-                (128, 128, 128),
-                (128, 128, 64),
-                (128, 64, 128),
-                (128, 64, 64),
-            )
-            if m_size < 16
+            ((128, 32, 128), (128, 32, 64), (128, 64, 64), (128, 64, 128))
+            if batched
             else (
-                (128, 64, 128),
-                (128, 64, 64),
-                (128, 128, 64),
-                (128, 128, 128),
-                (128, 32, 64),
+                (
+                    (128, 128, 128),
+                    (128, 128, 64),
+                    (128, 64, 128),
+                    (128, 64, 64),
+                )
+                if m_size < 16
+                else (
+                    (128, 64, 128),
+                    (128, 64, 64),
+                    (128, 128, 64),
+                    (128, 128, 128),
+                    (128, 32, 64),
+                )
             )
         )
         for bm, bn, bk in pair128_tiles:
@@ -6071,7 +6091,10 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 l2_grouping=1,
                 cta_group="two",
             )
-            if n_size >= 2 * bn:
+            allow_pair128_c2 = n_size >= 2 * bn and (
+                not batched or (n_size % bn == 0 and (n_size // bn) % 2 == 0)
+            )
+            if allow_pair128_c2:
                 _add(
                     bm=bm,
                     bn=bn,
@@ -6101,26 +6124,41 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     # 1-CTA tiles for decode (M < 256) and narrow-N / small-grid shapes.
     # CtaGroup.ONE dual-B keeps bk=64 so each B half fits one 128B swizzle atom.
     if m_size < 256:
-        one_cta_tiles: tuple[tuple[int, int, int], ...] = (
-            (
-                (64, 128, 64),
-                (64, 64, 64),
+        if batched:
+            # Head-batched small-M shapes (e.g. M=16/128 RoPE) need finer tiles
+            # like 64x32 to fill the SM grid.
+            one_cta_tiles = (
                 (64, 32, 64),
-                (128, 64, 64),
-            )
-            if m_size < 16
-            else (
                 (64, 64, 64),
-                (64, 128, 64),
-                (64, 32, 64),
                 (128, 64, 64),
+                (128, 32, 64),
+                (128, 128, 64),
             )
-        )
+        else:
+            one_cta_tiles = (
+                (
+                    (64, 128, 64),
+                    (64, 64, 64),
+                    (64, 32, 64),
+                    (128, 64, 64),
+                )
+                if m_size < 16
+                else (
+                    (64, 64, 64),
+                    (64, 128, 64),
+                    (64, 32, 64),
+                    (128, 64, 64),
+                )
+            )
     else:
-        one_cta_tiles = ((128, 128, 64), (128, 64, 64))
+        one_cta_tiles = (
+            ((128, 128, 64), (128, 64, 64), (128, 32, 64))
+            if batched
+            else ((128, 128, 64), (128, 64, 64))
+        )
     split_k_choices = surface.split_k_search_choices(state)
-    split_k_m_limit = 64
-    split_k_values = (2, 4)
+    split_k_m_limit = 128 if batched else 64
+    split_k_values = (2, 4, 8) if batched else (2, 4)
     for bm, bn, bk in one_cta_tiles:
         if m_size > 1024 and n_size >= 256:
             # Skip 1-CTA fallback on large prefill shapes where 2-CTA dominates.
@@ -6139,7 +6177,12 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             pid_type="flat",
             ab_stages=ab_max,
         )
-        if not state.dual_b_has_preact and (bm, bn, bk) == (64, 64, 64) and ab_max > 4:
+        if (
+            not batched
+            and not state.dual_b_has_preact
+            and (bm, bn, bk) == (64, 64, 64)
+            and ab_max > 4
+        ):
             # 4 AB stages keeps per-CTA SMEM <= 104 KiB so 2 CTAs co-reside per
             # SM, turning a 1.5-wave decode grid (e.g. 224 tiles on 148 SMs)
             # into a single wave.
