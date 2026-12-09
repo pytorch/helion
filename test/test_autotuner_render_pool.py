@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import itertools
 import logging
 import multiprocessing as mp
 import multiprocessing.context
@@ -43,6 +44,7 @@ from helion.autotuner import process_utils
 from helion.autotuner import render_pool
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.process_utils import isolate_forked_worker
@@ -57,6 +59,21 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from helion.autotuner.render_pool import RenderFuture
+
+
+class _VaryingDefault(EnumFragment):
+    """A tunable whose ``default()`` differs from call to call: a config that
+    leaves it out normalizes to another config every time. No fragment may
+    do that (``ConfigSpecFragment.default``); here it makes every resolution
+    of a default visible to a test."""
+
+    def default(self) -> object:
+        return next(_varying_defaults)
+
+
+# Many more values than a test resolves defaults: none comes around again.
+_VARYING_CHOICES = tuple(range(1, 1025))
+_varying_defaults = itertools.cycle(_VARYING_CHOICES)
 
 
 def _kernel_settings(**settings: object) -> dict[str, object]:
@@ -90,6 +107,24 @@ def _make_bound(**settings: object) -> tuple[object, tuple[torch.Tensor, torch.T
         out = torch.empty_like(a)
         for tile in hl.tile(out.size()):
             out[tile] = a[tile] + b[tile]
+        return out
+
+    args = _args()
+    return add.bind(args), args
+
+
+def _make_bound_with_varying_default() -> tuple[
+    object, tuple[torch.Tensor, torch.Tensor]
+]:
+    """``_make_bound`` with a tunable ``scale`` whose default varies; the
+    kernel's result does not depend on it."""
+
+    @helion.kernel(**_kernel_settings())  # pyrefly: ignore[bad-argument-type]
+    def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        scale = hl.register_tunable("scale", _VaryingDefault(_VARYING_CHOICES))
+        out = torch.empty_like(a)
+        for tile in hl.tile(out.size()):
+            out[tile] = a[tile] + b[tile] * (scale // scale)
         return out
 
     args = _args()
@@ -513,7 +548,7 @@ class TestForkedWorkerIsolation(TestCase):
 
 @onlyBackends(["triton", "cute"])
 class TestRenderAheadBookkeeping(TestCase):
-    """The pool's handling of its workers."""
+    """The pool's handling of its workers, and the provider's plan for them."""
 
     def test_finished_and_cancelled_workers_are_closed(self) -> None:
         started: list[mp.process.BaseProcess] = []
@@ -679,6 +714,42 @@ class TestRenderAheadBookkeeping(TestCase):
             self.assertIn("KeyError", future.error or "")
             self.assertIsNone(future.code)
             self.assertEqual(os.listdir(tmp), [])
+
+    @skipIfRefEager("A ref eager binding has no config spec to normalize against")
+    def test_no_worker_for_a_config_the_parent_cannot_or_need_not_render(
+        self,
+    ) -> None:
+        @helion.kernel(autotune_log_level=logging.CRITICAL)
+        def add2d(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(a)
+            for tile in hl.tile(out.size()):
+                out[tile] = a[tile] + b[tile]
+            return out
+
+        a = torch.randn([64, 64], device=DEVICE)
+        bound = add2d.bind((a, a))
+        # A loop order that is no permutation: normalization rejects it.
+        # The provider asks for every config of a batch before the first
+        # compile: such a config gets no worker, and its own compile
+        # reports it.
+        malformed = helion.Config(block_sizes=[16, 16], loop_orders=[[0, 0]])
+        needs_worker = LocalBenchmarkProvider._needs_render_worker
+        self.assertFalse(needs_worker(bound, malformed))
+        with self.assertRaises(helion.exc.InvalidConfig):
+            bound.compile_config(malformed)
+        config = helion.Config(block_sizes=[16, 16])
+        self.assertTrue(needs_worker(bound, config))
+        # Whatever the error, it stays with that config's own compile.
+        with patch.object(
+            bound, "_normalized_config_copy", side_effect=ZeroDivisionError
+        ):
+            self.assertFalse(needs_worker(bound, config))
+        # A config that leaves out a user-defined tunable gets a worker too.
+        varying, _args = _make_bound_with_varying_default()
+        self.assertTrue(needs_worker(varying, helion.Config(block_sizes=[16])))  # pyrefly: ignore[bad-argument-type]
+        # A compiled config needs no worker either.
+        bound.compile_config(config)
+        self.assertFalse(needs_worker(bound, config))
 
 
 @skipIfRefEager("Rendering requires compilation, not supported in ref eager mode")
@@ -983,6 +1054,89 @@ class TestRenderPool(TestCase):
         self.assertEqual([f.status for f in pool.futures], ["error"] * 2)
         for future in pool.futures:
             self.assertIn("does not load: ModuleNotFoundError", str(future.error))
+
+    def test_config_leaving_out_a_user_tunable_loads_its_worker_source(self) -> None:
+        bound, args = _make_bound_with_varying_default()
+        search = PatternSearch(bound, args, initial_population=4, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        complete = _configs(bound, 4)
+        partial = [
+            helion.Config(**{k: v for k, v in config.config.items() if k != "scale"})  # pyrefly: ignore[bad-argument-type]
+            for config in complete[:2]
+        ]
+        configs = partial + complete[2:]
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        timed: list[helion.Config] = []
+
+        def time_config(config: helion.Config, fn: object, **kwargs: object) -> float:
+            timed.append(config)
+            return 1.0
+
+        with (
+            _record_pools() as pools,
+            patch.object(bound, "to_triton_code", parent_renders),
+            # One value on every call, as a fragment's default is.
+            patch.object(_VaryingDefault, "default", return_value=7),
+            patch.object(provider, "_benchmark_function", side_effect=time_config),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 4)
+        futures = pools.created[0].futures
+        self.assertEqual([future.status for future in futures], ["ok"] * 4)
+        # The worker and the parent's compile each normalize the config as
+        # it was given, filling in the default: the compile loads the
+        # worker's source, and the parent renders nothing.
+        parent_renders.assert_not_called()
+        with patch.object(_VaryingDefault, "default", return_value=7):
+            compiled = [_normalized(bound, config) for config in partial]
+        for config in compiled:
+            self.assertEqual(config.config["scale"], 7)
+            self.assertIn(config, bound._compile_cache)  # pyrefly: ignore[missing-attribute]
+        # The batch hands on, times and reports every config as the caller's
+        # object, as it was written.
+        for index in range(4):
+            self.assertIs(futures[index].config, configs[index])
+            self.assertIs(timed[index], configs[index])
+            self.assertIs(results[index].config, configs[index])
+        for config in partial:
+            self.assertNotIn("scale", config.config)
+
+    def test_rejected_config_ends_a_run_of_worker_failures(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=6, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        good = _configs(bound, 3)
+        # A config the strict normalization rejects gets no worker; its
+        # compile fails in the parent, as its worker's render would have.
+        rejected = helion.Config(block_sizes=["sixteen"])
+        with self.assertRaises(helion.exc.InvalidConfig):
+            bound.compile_config(rejected)  # pyrefly: ignore[missing-attribute]
+        configs = [good[0], rejected, good[1], rejected, good[2]]
+        pools = _record_pools()
+        with (
+            patch.object(render_pool, "_render_in_child", _fail_in_child),
+            pools,
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs, raise_if_no_viable_config=False)
+        self.assertEqual(
+            [r.status for r in results], ["ok", "error", "ok", "error", "ok"]
+        )
+        (pool,) = pools.created
+        self.assertEqual(
+            [f.status for f in pool.futures],
+            ["error", "cached", "error", "cached", "error"],
+        )
+        # Three workers failed where the parent rendered, but never three in
+        # a row: a config that fails in the parent too ends the run, with or
+        # without a worker. The workers stay on.
+        self.assertTrue(provider._render_pool_enabled())
 
     def test_fork_failure_mid_batch_falls_back_for_the_rest(self) -> None:
         bound, args = _make_bound()

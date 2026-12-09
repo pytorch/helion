@@ -230,7 +230,10 @@ def register_tunable(name: str, fragment: ConfigSpecFragment) -> int | float | b
     objects and equality. Repeated declarations must agree, including the types
     of scalar choices. Built-in Boolean and thread-count fragments allow repeated
     construction with the same domain. For custom fragments, reuse one instance
-    or define value equality.
+    or define value equality. A fragment's ``default()`` must return the same
+    value on every call: a config that leaves the tunable out is normalized
+    by more than one step of a search (its compile, its timing, the
+    installation of the winner), and each fills the tunable in with that call.
 
     Integer and thread-count fragments return ``int`` and Boolean fragments
     return ``bool``. Enum and custom fragments return ``int | float | bool``;

@@ -51,7 +51,15 @@ class ConfigSpecFragment:
         return Category.UNSET
 
     def default(self) -> object:
-        """Return the default value for this fragment."""
+        """Return the default value for this fragment.
+
+        The same value on every call: a config that leaves the fragment's
+        knob out is normalized by more than one step of a search (its
+        compile, its timing, the installation of the winner), and each
+        normalization fills the knob in with a call of this method. A
+        fragment whose default varies would have those steps work on
+        different configs.
+        """
         raise NotImplementedError
 
     def random(self) -> object:
