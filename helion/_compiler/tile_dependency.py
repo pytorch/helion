@@ -6738,6 +6738,8 @@ class _Evaluator:
         from ..language import memory_ops
         from ..language import tile_ops
         from ..language._tracing_ops import _host_tensor
+        from .device_ir import HelperFunctionGraphInfo
+        from .device_ir import NodeArgsGraphInfo
 
         target = node.target
         name = getattr(target, "__name__", str(target))
@@ -6745,7 +6747,10 @@ class _Evaluator:
         val = node.meta.get("val")
         if node.op == "placeholder":
             info = self.graph_info.get(node.graph)
-            if info is None or not hasattr(info, "placeholder_to_outer_arg"):
+            # A combine function's parameters capture nothing.
+            if not isinstance(info, NodeArgsGraphInfo) or isinstance(
+                info, HelperFunctionGraphInfo
+            ):
                 if isinstance(val, (int, torch.SymInt)):
                     return self.scalar(val)
                 raise Unsupported("a placeholder without an outer argument")
@@ -6773,6 +6778,7 @@ class _Evaluator:
             tile_ops.tile_end,
             tile_ops.tile_id,
             tile_ops.tile_block_size,
+            tile_ops.tile_count,
         ):
             block_id = self.env.resolve_block_id(
                 cast("torch.fx.Node", node.args[0]).meta.get("val")
@@ -6783,6 +6789,10 @@ class _Evaluator:
                 return self.tile_index(block_id)
             if target is tile_ops.tile_block_size:
                 return Range.at(self.block(block_id))
+            if target is tile_ops.tile_count:
+                block = self.block(block_id)
+                # pyrefly: ignore [unsupported-operation]
+                return Range.at(FloorDiv(self.extent(block_id) + block - 1, block))
             begin = self.tile_begin(block_id)
             if target is tile_ops.tile_begin:
                 return begin
@@ -6848,12 +6858,15 @@ class _Evaluator:
             count = length.lo
             start = node.kwargs.get("start", 0)
             step = node.kwargs.get("step", 1)
-            if not (isinstance(start, int) and isinstance(step, int) and step >= 1):
+            if not (isinstance(start, int) and isinstance(step, int) and step):
                 raise Unsupported("an iota of symbolic start or step")
+            # pyrefly: ignore [unsupported-operation]
+            last = start + (count - 1) * step
+            lo, hi = (last, start + 1) if step < 0 else (start, last + 1)
             return Range(
-                sympy.Integer(start),
-                start + (count - 1) * step + 1,
-                step,
+                sympy.sympify(lo),
+                sympy.sympify(hi),
+                abs(step),
                 "exact",
                 frozenset({-1}),
             )
@@ -6978,14 +6991,16 @@ def loop_carried(graphs: Sequence[GraphInfo]) -> dict[int, set[torch.fx.Node]]:
 def kernel_evaluator(
     graphs: Sequence[GraphInfo] = (),
     copies: Callable[[int], tuple[int, ...]] = lambda axis: (axis,),
+    sizes: Mapping[int, int] | None = None,
 ) -> _Evaluator:
     """The evaluator of a kernel's index values in one iteration of every
     loop over ``graphs`` (the device IR's by default): a coordinate per tile
     of each loop (root grids and device loops), on each axis of
-    ``copies(block_id)``.  A block size no config fixes is a positive symbol,
-    so the values hold for every config; one fixed to a value not provably
-    positive (a step), or a reduction's (its chunks, or the whole dim), has
-    none.  A reduction is no loop here: its tile is its whole dim."""
+    ``copies(block_id)``.  A block size no config fixes is its size in
+    ``sizes`` (a config's), else a positive symbol, so the values hold for
+    every config; one fixed to a value not provably positive (a step), or a
+    reduction's (its chunks, or the whole dim), has none.  A reduction is no
+    loop here: its tile is its whole dim."""
     from ..language._tracing_ops import is_for_loop_target
     from .compile_environment import FixedBlockSizeSource
     from .device_ir import ForLoopGraphInfo
@@ -7004,6 +7019,8 @@ def kernel_evaluator(
             fixed = None if fixed is None else fixed.xreplace(renames)
             if fixed is not None and _nonnegative(fixed - 1):
                 blocks[info.block_id] = fixed
+        elif sizes and info.block_id in sizes:
+            blocks[info.block_id] = sympy.Integer(sizes[info.block_id])
         else:
             name = f"block_{info.symbol().name}"
             blocks[info.block_id] = sympy.Symbol(name, integer=True, positive=True)
