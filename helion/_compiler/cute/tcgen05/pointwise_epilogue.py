@@ -466,6 +466,21 @@ class _TensorSSAOpsHandler(DefaultHandler):
     def identity(self, x: object) -> _Val:  # type: ignore[override]
         return _unwrap_val(x)
 
+    def _round_tensor_to(self, val: _Val, dtype: torch.dtype) -> _Val:
+        """Round a TensorSSA value through a low-precision float dtype and back
+        to Float32, using packed ``_cute_bf16_roundtrip_f32x2`` for FP32->BF16."""
+        if dtype == torch.bfloat16 and val.dtype == torch.float32:
+            self.uses_tensor_only_ops = True
+            return self._bind(
+                f"_cute_bf16_roundtrip_f32x2({val.expr})",
+                torch.float32,
+                True,
+                rounded_dtype=dtype,
+            )
+        rounded = self._cast_tensor(val, dtype)
+        widened = self._cast_tensor(rounded, torch.float32)
+        return dataclasses.replace(widened, rounded_dtype=dtype)
+
     def to_dtype(  # type: ignore[override]
         self,
         x: object,
@@ -485,9 +500,7 @@ class _TensorSSAOpsHandler(DefaultHandler):
         if dtype in _LOW_PRECISION_FLOAT_DTYPES and val.is_tensor:
             # Preserve exact 16-bit rounding while keeping compute values in
             # Float32 so downstream arithmetic matches cute_epilogue's contract.
-            rounded = self._cast_tensor(val, dtype)
-            widened = self._cast_tensor(rounded, torch.float32)
-            return dataclasses.replace(widened, rounded_dtype=dtype)
+            return self._round_tensor_to(val, dtype)
         return self._to_dtype_val(val, dtype)
 
     def add(self, a: object, b: object) -> _Val:  # type: ignore[override]
@@ -511,6 +524,12 @@ class _TensorSSAOpsHandler(DefaultHandler):
     def truediv(self, a: object, b: object) -> _Val:  # type: ignore[override]
         va = self._ensure_float32(_unwrap_val(a))
         vb = self._ensure_float32(_unwrap_val(b))
+        if self._fast_math and vb.is_tensor:
+            return self._bind(
+                f"(({va.expr}) * cute.math.rcp(({vb.expr}), approx=True, ftz=True))",
+                torch.float32,
+                True,
+            )
         return self._bind(
             f"(({va.expr}) / ({vb.expr}))", torch.float32, va.is_tensor or vb.is_tensor
         )
@@ -1019,8 +1038,7 @@ def lower_pointwise_to_tensorssa(
                     # Keep 16-bit rounding explicit while returning Float32 for
                     # interoperability with downstream epilogue steps.
                     if out.rounded_dtype != result_dtype:
-                        rounded = handler._cast_tensor(out, result_dtype)
-                        out = handler._cast_tensor(rounded, torch.float32)
+                        out = handler._round_tensor_to(out, result_dtype)
                 else:
                     out = handler._cast_scalar(out, result_dtype)
                     out = handler._cast_scalar(out, torch.float32)

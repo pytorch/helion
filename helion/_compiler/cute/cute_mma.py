@@ -46,6 +46,7 @@ from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
 from ...language import _tracing_ops
+from ...language._decorators import is_api_func
 from ...runtime.cute.arg_signature import tensor_map_describes
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
@@ -1327,7 +1328,9 @@ def _operand_infos_exclusive_for_mma(
         if shared is not None:
             # a members loop's chains share the A load (``_mma_member_chains``),
             # or the B load (the transposed form or a swapped loop)
-            shared_node = fx_node.args[shared]
+            dot_ops = _member_dot_operands(fx_node)
+            assert dot_ops is not None
+            shared_node = dot_ops[shared]
             if lhs_info.terminal is shared_node:
                 shared_info, own_info = lhs_info, rhs_info
             elif rhs_info.terminal is shared_node:
@@ -1463,12 +1466,33 @@ def _is_members_loop_graph(graph: torch.fx.Graph) -> bool:
         (
             graph_node
             for graph_node in graph.nodes
-            if graph_node.op == "call_function"
-            and graph_node.target is torch.ops.aten.addmm.default
+            if _member_dot_operands(graph_node) is not None
         ),
         None,
     )
     return first is not None and bool(_mma_member_chains(first))
+
+
+def _member_dot_operands(node: Node) -> tuple[Node, Node, Node] | None:
+    """Return ``(acc, lhs, rhs)`` for an accumulating ``aten.addmm`` or
+    ``hl.dot(..., acc=acc)`` node admissible in a multi-dot K-loop, or ``None``."""
+    if node.op != "call_function" or node.kwargs:
+        return None
+    if node.target is torch.ops.aten.addmm.default:
+        if len(node.args) != 3:
+            return None
+        acc, lhs, rhs = node.args
+    else:
+        if not (is_api_func(node.target) and node.target.__name__ == "dot"):
+            return None
+        if len(node.args) not in (3, 4):
+            return None
+        if len(node.args) == 4 and node.args[3] not in (None, torch.float32):
+            return None
+        lhs, rhs, acc = node.args[0], node.args[1], node.args[2]
+    if not (isinstance(acc, Node) and isinstance(lhs, Node) and isinstance(rhs, Node)):
+        return None
+    return acc, lhs, rhs
 
 
 def _mma_member_chains(node: Node) -> tuple[Node, ...]:
@@ -1502,24 +1526,22 @@ def _mma_member_chains(node: Node) -> tuple[Node, ...]:
     weights on the MMA's M side, ``_member_shared_operand``), which runs
     member-major tiles.
     """
-    if node.op != "call_function" or node.target is not torch.ops.aten.addmm.default:
+    if _member_dot_operands(node) is None:
         return ()
-    chains = tuple(
-        graph_node
+    chains_with_ops = tuple(
+        (graph_node, ops)
         for graph_node in node.graph.nodes
-        if graph_node.op == "call_function"
-        and graph_node.target is torch.ops.aten.addmm.default
+        if (ops := _member_dot_operands(graph_node)) is not None
     )
+    chains = tuple(chain for chain, _ops in chains_with_ops)
     if len(chains) < 2 or node not in chains:
-        return ()
-    if any(len(chain.args) != 3 or chain.kwargs for chain in chains):
         return ()
     shared = _member_shared_operand(chains)
     if shared is None:
         return ()
-    accumulators = [chain.args[0] for chain in chains]
+    accumulators = [ops[0] for _chain, ops in chains_with_ops]
     # each chain's own operand: B over a shared A, or A over a shared B
-    operands = [chain.args[3 - shared] for chain in chains]
+    operands = [ops[3 - shared] for _chain, ops in chains_with_ops]
     if len(set(accumulators)) != len(chains) or len(set(operands)) != len(chains):
         return ()
     if not all(_mma_result_can_be_deferred(chain) for chain in chains):
@@ -1533,16 +1555,19 @@ def _mma_member_chains(node: Node) -> tuple[Node, ...]:
 
 
 def _member_shared_operand(chains: Sequence[Node]) -> int | None:
-    """The ``addmm`` argument index every chain of a members loop shares: 1
-    for one A over the members' own B operands (``x @ w_g``), 2 for one B
-    under their own A operands (helion.inductor's transposed form,
+    """The logical ``(acc, lhs, rhs)`` index every chain of a members loop
+    shares: 1 for one A over the members' own B operands (``x @ w_g``), 2 for
+    one B under their own A operands (helion.inductor's transposed form,
     ``w_g^T @ x^T``), or None."""
     if not chains:
         return None
+    ops_list = [_member_dot_operands(chain) for chain in chains]
+    if any(ops is None for ops in ops_list):
+        return None
     for index in (1, 2):
-        operand = chains[0].args[index]
-        if isinstance(operand, Node) and all(
-            chain.args[index] is operand for chain in chains
+        operand = cast("tuple[Node, Node, Node]", ops_list[0])[index]
+        if all(
+            cast("tuple[Node, Node, Node]", ops)[index] is operand for ops in ops_list
         ):
             return index
     return None
@@ -7383,8 +7408,8 @@ def analyze_cute_mma_node(
                             member_chains, member_graphs
                         )
                         and all(
-                            isinstance(acc := chain.args[0], Node)
-                            and _is_zero_init_acc_node(acc, graphs=member_graphs)
+                            (ops := _member_dot_operands(chain)) is not None
+                            and _is_zero_init_acc_node(ops[0], graphs=member_graphs)
                             for chain in member_chains
                         )
                     )
@@ -7632,6 +7657,65 @@ TCGEN05_SWAP_AB_MIN_M = 8
 TCGEN05_SWAP_AB_MIN_N = 128
 
 
+def _tcgen05_dual_b_swap_ab_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether a dual-B pair may run swapped (``C^T = [Wg; Wu] @ X^T``) on
+    1-CTA tcgen05: unbatched rank-2 combined-output dual-B with K-major
+    weights (``[N, K]``) and K-major input (``[M, K]``), broadcast-only aux
+    loads (if any), and K a multiple of one 128B swizzle atom."""
+    dual_b = candidate.dual_b
+    operands = candidate.operands
+    if (
+        dual_b is None
+        or dual_b.combined_store is None
+        or dual_b.combined_tensor is None
+        or dual_b.combined_chain is None
+        or dual_b.interleaved_store is not None
+        or dual_b.rhs_slot_axis is not None
+        or operands.swapped
+        or operands.has_leading_passthrough
+        or operands.lhs.logical_fake.ndim != 2
+        or operands.rhs.logical_fake.ndim != 2
+        or operands.lhs.cast_dtype is not None
+        or operands.rhs.cast_dtype is not None
+        or operands.lhs.mma_dtype
+        not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+        or not (candidate.with_acc or (candidate.is_dot and candidate.acc is not None))
+        or candidate.requires_accumulator_seed
+    ):
+        return False
+    swapped = operands.swapped_view()
+    if swapped.lhs.matrix_major != "row" or swapped.rhs.matrix_major != "col":
+        return False
+    rhs2 = dual_b.rhs2_tensor
+    if rhs2.ndim != 2 or _tcgen05_tma_matrix_major(rhs2) != "row":
+        return False
+    out = dual_b.combined_tensor
+    extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
+    if (
+        out.ndim != 2
+        or tuple(out.shape) != extents
+        or _tcgen05_tma_matrix_major(out) != "row"
+    ):
+        return False
+    k_extent = operands.lhs.logical_fake.shape[-1]
+    min_k = 128 if operands.lhs.mma_dtype == torch.float8_e4m3fn else 64
+    if not isinstance(k_extent, int) or k_extent <= 0 or k_extent % min_k != 0:
+        return False
+    # Swapped 1-CTA dual-B requires whole MMA M tiles (program N % bm == 0 with
+    # bm in {64, 128}) so the 1-CTA role-local TMA/MMA path runs without falling
+    # back to a scalar edge loop; require N % 64 == 0 here and N % bm == 0 in
+    # _dual_b_config_supported.
+    n_extent = operands.rhs.matrix_cols
+    if not isinstance(n_extent, int) or n_extent <= 0 or n_extent % 64 != 0:
+        return False
+    return not any(
+        aux.broadcast_axis not in (0, 1, 2)
+        for aux in dual_b.combined_chain.auxiliary_tensor_loads
+    )
+
+
 def _tcgen05_swap_ab_common_admissible(
     candidate: _CuteMmaNode,
     node: Node,
@@ -7758,10 +7842,13 @@ def _tcgen05_swap_ab_admissible(
     allow_unary_scalar_epilogue: bool = False,
 ) -> bool:
     """Whether ``candidate`` may run swapped at bind time
-    (``CuteTcgen05Config.swap_ab_nodes``): a plain rank-2 16-bit GEMM or
-    shared-A members loop over few tokens whose swapped operands are both
-    K-major. ``allow_unary_scalar_epilogue`` is enabled only for multi-phase
-    skinny-M GEMM chains (``tcgen05_swap_ab_multi_phase_admissible``)."""
+    (``CuteTcgen05Config.swap_ab_nodes``): a plain rank-2 16-bit GEMM,
+    dual-B matmul, or shared-A members loop over few tokens whose swapped
+    operands are both K-major. ``allow_unary_scalar_epilogue`` is enabled only
+    for multi-phase skinny-M GEMM chains
+    (``tcgen05_swap_ab_multi_phase_admissible``)."""
+    if candidate.dual_b is not None:
+        return _tcgen05_dual_b_swap_ab_admissible(candidate, node, graphs)
     if not _tcgen05_swap_ab_common_admissible(
         candidate,
         node,
@@ -7904,7 +7991,13 @@ def _tcgen05_swapped_candidate(candidate: _CuteMmaNode) -> _CuteMmaNode:
     its accumulator is the program's output tile transposed, so the
     epilogue stores it column-major in the MMA's frame."""
     store_analysis = candidate.output_store_analysis
-    assert store_analysis is not None
+    if store_analysis is None:
+        assert candidate.dual_b is not None
+        return replace(
+            candidate,
+            operands=candidate.operands.swapped_view(),
+            output_column_major=not candidate.output_column_major,
+        )
     return replace(
         candidate,
         operands=candidate.operands.swapped_view(),
@@ -7951,19 +8044,18 @@ def tcgen05_swap_ab_multi_phase_admissible(
 def tcgen05_swap_ab_preferred(
     candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
 ) -> bool:
-    """Whether the kernel's one plain GEMM or shared-A members loop runs
-    swapped (``CuteTcgen05Config.swap_ab``): ``TCGEN05_SWAP_AB_MIN_M`` to
-    ``TCGEN05_SWAP_AB_MAX_M`` rows of A (or a single-tile count in
-    ``TCGEN05_SWAP_AB_MEMBERS_MS`` for a members loop), known at bind, over
-    at least ``TCGEN05_SWAP_AB_MIN_N`` columns of B
-    (``_tcgen05_swap_ab_admissible``), unless the register-MMA family takes
-    the plain GEMM (the caller's check). The MMA's M side, 64 rows or more,
-    then holds the weights' columns instead of a few tokens zero-filled to a
-    whole tile: bf16 16 x 4096 x 4096 (GB300, cold, the best of each
-    orientation's seeds) ran 7.1 us swapped, 9.8 us plain and 10.9 us in
-    cuBLAS."""
+    """Whether the kernel's one plain GEMM, shared-A members loop, or dual-B
+    pair runs swapped (``CuteTcgen05Config.swap_ab``)."""
     m = candidate.operands.lhs.matrix_rows
     n = candidate.operands.rhs.matrix_cols
+    if candidate.dual_b is not None:
+        return (
+            isinstance(m, int)
+            and TCGEN05_SWAP_AB_MIN_M <= m <= TCGEN05_SWAP_AB_MAX_M
+            and isinstance(n, int)
+            and n >= TCGEN05_SWAP_AB_MIN_N
+            and _tcgen05_dual_b_swap_ab_admissible(candidate, node, graphs)
+        )
     m_ok = (
         isinstance(m, int)
         and TCGEN05_SWAP_AB_MIN_M <= m <= TCGEN05_SWAP_AB_MAX_M
@@ -10215,11 +10307,27 @@ def _dual_b_config_supported(
     bk: int,
     dtype_bytes: int,
     b_k_major: bool,
+    swapped: bool = False,
+    m_size: int | None = None,
 ) -> bool:
     """Shared dual-B config envelope used by both lane-loop suppression and
     ``plan_tcgen05_pipeline`` so suppression never leaves zero placeholders for
     a config the planner subsequently declines."""
     cluster_m = config.get("tcgen05_cluster_m", 1)
+    if swapped:
+        allowed_bns = (16, 32, 64) if dtype_bytes == 1 else (8, 16, 32, 64)
+        allowed_bks = (128,) if dtype_bytes == 1 else (64, 128)
+        return (
+            cluster_m == 1
+            and config.get("tcgen05_cluster_n", 1) == 1
+            and bm in (64, 128)
+            and bn in allowed_bns
+            and bk in allowed_bks
+            and (m_size is None or m_size % bm == 0)
+            and _is_persistent_pid_config(config)
+            and config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+            == TCGEN05_C_STORE_MODE_NORMAL
+        )
     if cluster_m not in (1, 2):
         return False
     if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M:
@@ -10439,7 +10547,29 @@ def prepare_cute_collective_lane_loop_suppression(
                 cg.device_function, candidate, bm=bm, bn=bn, bk=bk
             ):
                 continue
-            effective_bn = 2 * bn if candidate.dual_b is not None else bn
+            swapped_dual_b = candidate.dual_b is not None and analysis.swapped
+            effective_bn = (
+                2 * bn if candidate.dual_b is not None and not swapped_dual_b else bn
+            )
+            if candidate.dual_b is not None:
+                if not _dual_b_config_supported(
+                    cg.device_function.config,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    dtype_bytes=lhs_fake.element_size(),
+                    b_k_major=rhs_operand.matrix_major == "col",
+                    swapped=swapped_dual_b,
+                    m_size=int(lhs_operand.matrix_rows)
+                    if isinstance(lhs_operand.matrix_rows, int)
+                    else None,
+                ) or not _dual_b_tensors_base_aligned(
+                    env,
+                    candidate.dual_b,
+                    lhs_tensor=lhs_fake,
+                    rhs0_tensor=rhs_operand.source_fake,
+                ):
+                    continue
             if (
                 _choose_mma_impl(
                     lhs_fake.dtype,
@@ -10570,6 +10700,11 @@ def prepare_cute_collective_lane_loop_suppression(
             ):
                 continue
         elif can_codegen_cute_mma_dot(node):
+            if any(
+                c.dual_b is not None and c.dual_b.secondary_dot is node
+                for c in analyzed_candidates.values()
+            ):
+                continue
             lhs_node = node.args[0]
             rhs_node = node.args[1]
         else:
@@ -10980,6 +11115,15 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
     mcast = f", mcast_mask={args.tma_a_mcast_mask}" if args.is_two_cta else ""
     desc = f", tma_desc_ptr={args.tma_desc_ptr_a}" if args.tma_desc_ptr_a else ""
     if args.member_a:
+        if not args.member_select:
+            # Swapped 1-CTA dual-B: load every A member into its own A ring.
+            return "".join(
+                f"    cute.copy({atom}, "
+                f"{gmem}[None, {k_offset}], "
+                f"{smem}[None, {args.tma_producer_state}.index], "
+                f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+                for atom, gmem, smem in args.member_a
+            )
         # member-major tiles over the members' own A: the tile's member loads
         return "".join(
             f"    if {args.member_select} == cutlass.Int32({g}):\n"
@@ -11475,6 +11619,8 @@ def _build_tcgen05_mma_issue_stmt(
     runtime_instr_desc: str | None = None,
     static_mma_n: int | None = None,
     paired_subtile: tuple[str, str, str, str] | None = None,
+    dual_a_frag_a2: str = "",
+    dual_a_acc_frag2: str = "",
 ) -> ast.stmt:
     runtime_args = (runtime_mma_n, runtime_instr_desc, static_mma_n)
     assert all(arg is None for arg in runtime_args) or all(
@@ -11494,6 +11640,17 @@ def _build_tcgen05_mma_issue_stmt(
             "    )\n"
             f"    {tiled_mma2}.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, True)"
         )
+    second_gemm = (
+        f"    cute.gemm(\n"
+        f"        {tiled_mma},\n"
+        f"        {dual_a_acc_frag2},\n"
+        f"        [{dual_a_frag_a2}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
+        f"        [{tcgen05_frag_b}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
+        f"        {dual_a_acc_frag2},\n"
+        f"    )\n"
+        if dual_a_frag_a2 and dual_a_acc_frag2
+        else ""
+    )
     full_issue_src = (
         f"for _tcgen05_kblk_idx in range(cute.size({tcgen05_frag_a}, mode=[2])):\n"
         f"    cute.gemm(\n"
@@ -11503,6 +11660,7 @@ def _build_tcgen05_mma_issue_stmt(
         f"        [{tcgen05_frag_b}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
         f"        {acc_frag},\n"
         "    )\n"
+        f"{second_gemm}"
         f"    {tiled_mma}.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, True)"
         f"{paired_src}"
     )
@@ -12064,6 +12222,8 @@ def _build_tma_l2_prefetch(
             "",
         )
     ]
+    if not args.member_select:
+        a_boxes = [(atom, views, "") for atom, views, _guard in a_boxes]
     for atom, views, tile_offset, tile, sharers, guard in (
         *(
             (
@@ -16168,6 +16328,7 @@ class Tcgen05PipelinePlan:
     tcgen05_dual_b: bool = False
     tcgen05_dual_b_rhs2_name: str = ""
     tcgen05_dual_b_match: DualBMatch | None = None
+    tcgen05_dual_b_swapped: bool = False
     tcgen05_k_parts: KPartsMatch | None = None
     tcgen05_k_parts_lhs_names: tuple[str, ...] = ()
     tcgen05_k_parts_rhs_names: tuple[str, ...] = ()
@@ -16668,7 +16829,8 @@ def _tcgen05_dual_b_planned(
         return False
     lhs = candidate.operands.lhs
     rhs = candidate.operands.rhs
-    stacked_bn = 2 * bn
+    swapped = candidate.operands.swapped
+    stacked_bn = bn if swapped else 2 * bn
     if (
         _choose_mma_impl(
             lhs.source_fake.dtype,
@@ -16688,6 +16850,8 @@ def _tcgen05_dual_b_planned(
         bk=bk,
         dtype_bytes=lhs.source_fake.dtype.itemsize,
         b_k_major=rhs.matrix_major == "col",
+        swapped=swapped,
+        m_size=int(lhs.matrix_rows) if isinstance(lhs.matrix_rows, int) else None,
     ):
         return False
     return _dual_b_tensors_base_aligned(
@@ -18013,10 +18177,15 @@ def plan_tcgen05_pipeline(
     else:
         tcgen05_mma_bm = tcgen05_source_bm = bm
         tcgen05_mma_bn = tcgen05_source_bn = bn
-        if isinstance(mma, _CuteMmaNode) and mma.dual_b is not None:
+        if (
+            isinstance(mma, _CuteMmaNode)
+            and mma.dual_b is not None
+            and not mma.operands.swapped
+        ):
             # Dual-accumulator stacked-B: both contractions run in one
             # ``2 * bn``-wide tcgen05 UMMA so ``acc_0`` sits in TMEM columns
-            # ``0..bn-1`` and ``acc_1`` in ``bn..2*bn-1``.
+            # ``0..bn-1`` and ``acc_1`` in ``bn..2*bn-1``. Swapped dual-B
+            # stacks its two A tiles instead, leaving N at ``bn``.
             tcgen05_mma_bn = 2 * bn
         if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M:
             # M-paired tiles (nvjet's B-reuse design): block_m=512 lowers as
@@ -19632,6 +19801,9 @@ def plan_tcgen05_pipeline(
         mma.dual_b if isinstance(mma, _CuteMmaNode) and mma.dual_b is not None else None
     )
     tcgen05_dual_b = tcgen05_dual_b_match is not None
+    tcgen05_dual_b_swapped = (
+        tcgen05_dual_b and analysis is not None and analysis.swapped
+    )
     tcgen05_dual_b_rhs2_name = ""
     if tcgen05_dual_b:
         assert tcgen05_dual_b_match is not None
@@ -19647,6 +19819,8 @@ def plan_tcgen05_pipeline(
                 bk=bk,
                 dtype_bytes=input_dtype.itemsize,
                 b_k_major=tcgen05_b_k_major,
+                swapped=tcgen05_dual_b_swapped,
+                m_size=m_size,
             )
             or not _dual_b_tensors_base_aligned(
                 env,
@@ -19786,6 +19960,7 @@ def plan_tcgen05_pipeline(
         and not tcgen05_direct_store_requested
         and not tcgen05_cluster_split_k_thread_owned
         and (not tcgen05_skinny_swap_ab or tcgen05_skinny_tma_store_ok)
+        and not tcgen05_dual_b_swapped
         and tcgen05_output_tma_store_proven
         and (
             not tcgen05_merged_shapes
@@ -19802,7 +19977,11 @@ def plan_tcgen05_pipeline(
         and tcgen05_role_local_codegen_allowed
         and (not _is_persistent_pid_config(df.config) or tcgen05_use_role_local_epi)
     )
-    if tcgen05_dual_b and not tcgen05_use_tma_store_epilogue:
+    if (
+        tcgen05_dual_b
+        and not tcgen05_dual_b_swapped
+        and not tcgen05_use_tma_store_epilogue
+    ):
         if lhs_info.load in df.cute_state.collective_handled_loads:
             return refused(
                 exc.BackendUnsupported(
@@ -19810,6 +19989,18 @@ def plan_tcgen05_pipeline(
                 )
             )
         return Declined("dual-B stacked tcgen05 requires TMA store epilogue")
+    if (
+        tcgen05_dual_b
+        and tcgen05_dual_b_swapped
+        and not tcgen05_use_role_local_mma_exec
+    ):
+        if lhs_info.load in df.cute_state.collective_handled_loads:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute", "swapped dual-B tcgen05 requires role-local MMA execution"
+                )
+            )
+        return Declined("swapped dual-B tcgen05 requires role-local MMA execution")
     # A proven compact fragment destination can use the same SMEM-staged TMA
     # store pipeline as a same-shape epilogue.  The store renderer builds the
     # destination-sized TMA descriptor and keeps the source T2R ownership
@@ -21822,6 +22013,7 @@ def plan_tcgen05_pipeline(
         tcgen05_dual_b=tcgen05_dual_b,
         tcgen05_dual_b_rhs2_name=tcgen05_dual_b_rhs2_name,
         tcgen05_dual_b_match=tcgen05_dual_b_match,
+        tcgen05_dual_b_swapped=tcgen05_dual_b_swapped,
         tcgen05_k_parts=tcgen05_k_parts,
         tcgen05_k_parts_lhs_names=tcgen05_k_parts_lhs_names,
         tcgen05_k_parts_rhs_names=tcgen05_k_parts_rhs_names,
@@ -22861,6 +23053,7 @@ def _tcgen05_member_smem_setup(
     smem_b_ptr: str,
     smem_b: str,
     smem_a: str = "",
+    smem_a2: str = "",
 ) -> list[ast.AST]:
     """The members' views of the stacked B ring (on member-major tiles, of
     the plain A or B ring, which each tile's member fills). Each CTA's
@@ -22889,6 +23082,13 @@ def _tcgen05_member_smem_setup(
     """
     share = plan.tcgen05_source_bn // (2 if plan.tcgen05_is_two_cta else 1)
     k_major = plan.tcgen05_mma_b_k_major
+    if plan.tcgen05_dual_b_swapped:
+        assert smem_a and smem_a2 and len(names.smem_views) == 2
+        return [
+            statement_from_string(f"{names.tiled_mma} = {plan.tiled_mma}"),
+            statement_from_string(f"{names.smem_views[0]} = {smem_a}"),
+            statement_from_string(f"{names.smem_views[1]} = {smem_a2}"),
+        ]
     if plan.tcgen05_member_major:
         # Member-major tiles are one member's: every member loads into the
         # plain ring of its operand, whose stage is one member's tile.
@@ -22954,7 +23154,7 @@ def _tcgen05_member_partition_lines(
     """Each member's TMA partition: its ``(bn, bk)`` B tiles (or, members
     over their own A, its ``(bm, bk)`` A tiles) of its own tensor through
     its own atom into its view of the ring."""
-    varies_a = plan.tcgen05_member_varies_a
+    varies_a = plan.tcgen05_member_varies_a or plan.tcgen05_dual_b_swapped
     tile_rows = plan.tcgen05_mma_bm if varies_a else plan.tcgen05_source_bn
     partition = "partition_A" if varies_a else "partition_B"
     lines: list[str] = []
@@ -23416,12 +23616,26 @@ def _emit_mma_pipeline(
         # that producer state once per UMMA fence, so under the persistent
         # path each tile sees a different index. Mark per-tile so the
         # alias is recomputed inside the work-tile loop.
-        emitted.per_tile_stmt(
-            f"{plan.acc_frag} = "
-            f"{plan.tcgen05_exec_acc_frag_base}[None, None, None, "
-            f"{plan.tcgen05_plan.acc_producer_state}.index]",
-            mma_exec=plan.tcgen05_use_role_local_mma_exec,
-        )
+        if plan.tcgen05_dual_b_swapped:
+            emitted.per_tile_stmt(
+                f"{plan.acc_frag} = "
+                f"{plan.tcgen05_exec_acc_frag_base}[None, None, None, "
+                f"{plan.tcgen05_plan.acc_producer_state}.index * cutlass.Int32(2)]",
+                mma_exec=plan.tcgen05_use_role_local_mma_exec,
+            )
+            emitted.per_tile_stmt(
+                f"{plan.acc_frag2} = "
+                f"{plan.tcgen05_exec_acc_frag_base}[None, None, None, "
+                f"{plan.tcgen05_plan.acc_producer_state}.index * cutlass.Int32(2) + cutlass.Int32(1)]",
+                mma_exec=plan.tcgen05_use_role_local_mma_exec,
+            )
+        else:
+            emitted.per_tile_stmt(
+                f"{plan.acc_frag} = "
+                f"{plan.tcgen05_exec_acc_frag_base}[None, None, None, "
+                f"{plan.tcgen05_plan.acc_producer_state}.index]",
+                mma_exec=plan.tcgen05_use_role_local_mma_exec,
+            )
         if plan.tcgen05_subtile_count > 1:
             emitted.per_tile_stmt(
                 f"{plan.acc_frag2} = "
@@ -25601,6 +25815,7 @@ def _emit_mma_pipeline(
             bm=plan.tcgen05_mma_bm,
             bn=plan.tcgen05_mma_bn,
             bk=plan.bk,
+            input_dtype_bytes=plan.input_dtype.itemsize,
             # (the K tiles each CTA's pipeline walks: a K-split cluster's pair
             # runs half of them)
             k_tile_count=(plan.k_total_size + plan.bk - 1)
@@ -26139,12 +26354,15 @@ def _emit_mma_pipeline(
             and plan.rhs_rank3_worklist_store_info.program is not None
         ):
             _commit_worklist_program(cg, plan, fx_node, prefix)
+        tcgen05_acc_tmem_slots = tcgen05_effective_acc_stages * (
+            2 if plan.tcgen05_dual_b_swapped else 1
+        )
         prefix.append(
             statement_from_string(
                 f"{plan.acc_frag_base} = {plan.tiled_mma}.make_fragment_C("
                 f"cute.append({plan.tiled_mma}.partition_shape_C("
                 f"({plan.tcgen05_mma_bm}, {plan.tcgen05_mma_bn})), "
-                f"{tcgen05_effective_acc_stages}))"
+                f"{tcgen05_acc_tmem_slots}))"
             )
         )
         prefix.append(
@@ -27074,8 +27292,14 @@ def _emit_mma_pipeline(
     k_parts_tma_gB: tuple[str, ...] = tuple(
         df.new_var(f"tma_gB_p{p}") for p in range(k_parts_count)
     )
-    dual_b_two_cta = plan.tcgen05_dual_b and plan.tcgen05_is_two_cta
-    dual_b_one_cta = plan.tcgen05_dual_b and not plan.tcgen05_is_two_cta
+    dual_b_swapped = plan.tcgen05_dual_b_swapped
+    dual_b_two_cta = (
+        plan.tcgen05_dual_b and plan.tcgen05_is_two_cta and not dual_b_swapped
+    )
+    dual_b_one_cta = (
+        plan.tcgen05_dual_b and not plan.tcgen05_is_two_cta and not dual_b_swapped
+    )
+    member_varies_a = plan.tcgen05_member_varies_a or dual_b_swapped
     tcgen05_members = (
         _tcgen05_member_names(
             df,
@@ -27083,6 +27307,8 @@ def _emit_mma_pipeline(
             operand="a" if plan.tcgen05_member_varies_a else "b",
         )
         if plan.tcgen05_member_count > 1
+        else _tcgen05_member_names(df, 2, operand="a")
+        if dual_b_swapped
         else _tcgen05_member_names(df, 2, operand="b")
         if dual_b_one_cta
         else None
@@ -27314,6 +27540,7 @@ def _emit_mma_pipeline(
         and plan.tcgen05_grouped_plan is None
         and plan.row_union_plan is None
         and not plan.rhs_rank3_segment_metadata
+        and not plan.tcgen05_dual_b
         and not plan.tcgen05_nm_orientation
         and plan.tcgen05_static_full_tiles
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
@@ -27373,6 +27600,7 @@ def _emit_mma_pipeline(
         and plan.tcgen05_grouped_plan is None
         and plan.row_union_plan is None
         and not plan.rhs_rank3_segment_metadata
+        and not plan.tcgen05_dual_b
         and not plan.tcgen05_nm_orientation
         and plan.tcgen05_static_full_tiles
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
@@ -28165,7 +28393,7 @@ def _emit_mma_pipeline(
                 ]
                 ab_kernel_args = (
                     [*member_args, tma_atom_b, tma_tensor_b]
-                    if plan.tcgen05_member_varies_a
+                    if member_varies_a
                     else [tma_atom_a, tma_tensor_a, *member_args]
                 )
             df.wrapper_only_params.extend(ab_kernel_args)
@@ -28210,7 +28438,13 @@ def _emit_mma_pipeline(
                 )
             elif tcgen05_members is not None:
                 ab_wrapper_plan["kernel_args"] = ab_kernel_args
-                if dual_b_one_cta:
+                if dual_b_swapped:
+                    lhs0_name = cast("str", ab_wrapper_plan["lhs_name"])
+                    ab_wrapper_plan["lhs_member_names"] = [
+                        lhs0_name,
+                        plan.tcgen05_dual_b_rhs2_name,
+                    ]
+                elif dual_b_one_cta:
                     rhs0_name = cast("str", ab_wrapper_plan["rhs_name"])
                     if plan.tcgen05_dual_b_slot_axis is not None:
                         assert plan.tcgen05_dual_b_match is not None
@@ -28263,14 +28497,14 @@ def _emit_mma_pipeline(
                 else ()
                 if plan.tcgen05_cp_async_a
                 else tcgen05_members.tma_atoms
-                if tcgen05_members is not None and plan.tcgen05_member_varies_a
+                if tcgen05_members is not None and member_varies_a
                 else (tma_atom_a,)
             )
             b_atoms = (
                 k_parts_b_atoms
                 if k_parts_match is not None
                 else tcgen05_members.tma_atoms
-                if tcgen05_members is not None and not plan.tcgen05_member_varies_a
+                if tcgen05_members is not None and not member_varies_a
                 else (tma_atom_b, tma_atom_b2)
                 if dual_b_two_cta
                 else (tma_atom_b,)
@@ -28349,19 +28583,10 @@ def _emit_mma_pipeline(
                 f"{plan.tcgen05_plan.smem_b_layout}.outer)"
             )
         )
-        if tcgen05_members is not None:
-            prefix.extend(
-                _tcgen05_member_smem_setup(
-                    plan,
-                    tcgen05_members,
-                    smem_b_ptr=smem_b_ptr,
-                    smem_b=smem_b,
-                    smem_a=smem_a,
-                )
-            )
-        if plan.tcgen05_m_subtile_count > 1:
-            # Second A staging buffer for the M-paired subtile; B is staged
-            # once per K stage and shared by both subtiles.
+        if plan.tcgen05_m_subtile_count > 1 or dual_b_swapped:
+            # Second A staging buffer for the M-paired subtile or swapped
+            # dual-B's second weight matrix; B is staged once per K stage and
+            # shared by both A buffers.
             prefix.append(
                 statement_from_string(
                     f"{smem_a2_ptr} = cute.arch.alloc_smem("
@@ -28391,12 +28616,23 @@ def _emit_mma_pipeline(
                     f"{plan.tcgen05_plan.smem_b_layout}.outer)"
                 )
             )
+        if tcgen05_members is not None:
+            prefix.extend(
+                _tcgen05_member_smem_setup(
+                    plan,
+                    tcgen05_members,
+                    smem_b_ptr=smem_b_ptr,
+                    smem_b=smem_b,
+                    smem_a=smem_a,
+                    smem_a2=smem_a2,
+                )
+            )
         prefix.append(
             statement_from_string(
                 f"{tcgen05_frag_a} = {plan.tiled_mma}.make_fragment_A({smem_a})"
             )
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_m_subtile_count > 1 or dual_b_swapped:
             prefix.append(
                 statement_from_string(
                     f"{tcgen05_frag_a2} = {plan.tiled_mma}.make_fragment_A({smem_a2})"
@@ -29236,12 +29472,8 @@ def _emit_mma_pipeline(
                 # members over their own A operands (``tcgen05_member_varies_a``)
                 # partition each member's A; the others (and 1-CTA dual-B) each
                 # member's B.
-                member_a_names = (
-                    tcgen05_members if plan.tcgen05_member_varies_a else None
-                )
-                member_b_names = (
-                    None if plan.tcgen05_member_varies_a else tcgen05_members
-                )
+                member_a_names = tcgen05_members if member_varies_a else None
+                member_b_names = None if member_varies_a else tcgen05_members
                 dual_b_hoist_lines: tuple[str, ...] = ()
                 if dual_b_two_cta:
                     tma_gB2_tiles = df.new_var("tma_gB2_tiles")
@@ -29527,10 +29759,13 @@ def _emit_mma_pipeline(
                     + "))"
                 )
             )
+            tcgen05_a_stage_copies = (
+                2 if dual_b_swapped else plan.tcgen05_m_subtile_count
+            )
             prefix.append(
                 statement_from_string(
                     f"{tma_pipeline_tx_count} = "
-                    f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(plan.tcgen05_m_subtile_count) if plan.tcgen05_m_subtile_count > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a else '0'} + "
+                    f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(tcgen05_a_stage_copies) if tcgen05_a_stage_copies > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a else '0'} + "
                     f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b else '0'})"
                     + (
                         f" * cute.size({plan.tiled_mma}.thr_id.shape)"
@@ -29710,10 +29945,10 @@ def _emit_mma_pipeline(
                         ),
                         cp_async_a=plan.tcgen05_cp_async_a,
                         member_b=_tcgen05_member_copies(
-                            None if plan.tcgen05_member_varies_a else tcgen05_members
+                            None if member_varies_a else tcgen05_members
                         ),
                         member_a=_tcgen05_member_copies(
-                            tcgen05_members if plan.tcgen05_member_varies_a else None
+                            tcgen05_members if member_varies_a else None
                         ),
                         member_select=_tcgen05_member_select(df, plan),
                         dual_b=dual_b_two_cta,
@@ -30507,10 +30742,10 @@ def _emit_mma_pipeline(
             )
             tma_kloop_args = _PerKiterTmaArgs(
                 member_b=_tcgen05_member_copies(
-                    None if plan.tcgen05_member_varies_a else tcgen05_members
+                    None if member_varies_a else tcgen05_members
                 ),
                 member_a=_tcgen05_member_copies(
-                    tcgen05_members if plan.tcgen05_member_varies_a else None
+                    tcgen05_members if member_varies_a else None
                 ),
                 member_select=_tcgen05_member_select(df, plan),
                 cp_async_a=tcgen05_cpa_plan is not None,
@@ -30918,6 +31153,12 @@ def _emit_mma_pipeline(
                                     if plan.tcgen05_n_subtile_count > 1
                                     else None
                                 ),
+                                dual_a_frag_a2=tcgen05_frag_a2
+                                if dual_b_swapped
+                                else "",
+                                dual_a_acc_frag2=plan.acc_frag2
+                                if dual_b_swapped
+                                else "",
                             ),
                         ]
                     )
@@ -31129,6 +31370,8 @@ def _emit_mma_pipeline(
                         if plan.tcgen05_runtime_n_specialization
                         else None
                     ),
+                    dual_a_frag_a2=tcgen05_frag_a2 if dual_b_swapped else "",
+                    dual_a_acc_frag2=plan.acc_frag2 if dual_b_swapped else "",
                 )
                 assert plan.tcgen05_n_subtile_count == 1
                 if plan.tcgen05_m_subtile_count > 1:
@@ -31777,6 +32020,7 @@ def _emit_mma_pipeline(
                 split_k_addend=tcgen05_split_k_addend,
                 dual_b=plan.tcgen05_dual_b,
                 dual_b_source_bn=plan.tcgen05_source_bn if plan.tcgen05_dual_b else 0,
+                dual_b_swapped=dual_b_swapped,
             ),
         )
         if (
@@ -32146,6 +32390,17 @@ def _tcgen05_candidate_exceeds_smem(
             assert limit is not None
             stages = int_knob(config, "tcgen05_ab_stages", 2)
             return not 1 <= stages <= limit
+        if state.dual_b_count > 1 and state.swap_ab:
+            limit = smem.max_ab_stages_that_fit(
+                state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+            )
+            if limit > 0:
+                stages = int_knob(
+                    config,
+                    "tcgen05_ab_stages",
+                    _tcgen05_ab_stage_count(int_knob(config, "num_stages", 3)),
+                )
+                return stages > limit
         parameters = seeds._one_cta_pipeline_parameters(state, values)
         if parameters is not None and parameters[:3] == (bm, bn, bk):
             limit = smem._one_cta_pipeline_stage_limit(state, values)
@@ -32170,8 +32425,15 @@ def _tcgen05_candidate_exceeds_smem(
         "tcgen05_ab_stages",
         _tcgen05_ab_stage_count(num_stages),
     )
+    ab_bm = (
+        smem.stacked_ab_bm(
+            CompileEnvironment.current().config_spec._cute_tcgen05_config, bm
+        )
+        if CompileEnvironment.has_current()
+        else bm
+    )
     required = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=ab_bm,
         bn=bn,
         bk=bk,
         dtype_bytes=input_dtype.itemsize,
@@ -33713,11 +33975,32 @@ def codegen_cute_mma_dot(state: CodegenState) -> object | None:
         return None
     if state.fx_node is None:
         return None
+    if state.fx_node in state.device_function.cute_state.tcgen05.dual_b_primary:
+        primary_dot = state.device_function.cute_state.tcgen05.dual_b_primary[
+            state.fx_node
+        ]
+        dead_nodes = _collect_node_dependencies(
+            state.fx_node
+        ) - _collect_node_dependencies(primary_dot)
+        dead_nodes.discard(state.fx_node)
+        if len(state.fx_node.args) > 2 and isinstance(state.fx_node.args[2], Node):
+            dead_nodes.discard(state.fx_node.args[2])
+        state.codegen.allow_dead_assignments_owned_by_nodes(tuple(dead_nodes))
+        return state.ast_arg(2)
     candidate = analyze_cute_mma_node(
         state.fx_node, graphs=state.codegen.codegen_graphs
     )
     if candidate is None or not candidate.is_dot:
         return None
+    if state.fx_node in candidate.member_chains[1:]:
+        if (
+            candidate.member_chains[0]
+            not in state.device_function.cute_state.tcgen05.member_owner_results
+        ):
+            # the first chain kept its lowering (no tcgen05 plan admitted the
+            # loop), and so does every other chain
+            return None
+        return _member_chain_result(state.codegen, candidate, state.fx_node)
 
     acc_expr = None
     k_parts_active = (

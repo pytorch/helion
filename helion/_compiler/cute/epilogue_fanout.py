@@ -368,7 +368,7 @@ def _output_rounding_step(dtype: torch.dtype) -> _AuxiliaryTensorExprStep:
     cast_template = (
         "{inner}.to(cutlass.Float32)"
         if dtype is torch.float32
-        else _round_epilogue_expression("{inner}", dtype)
+        else _round_epilogue_expression("{inner}", dtype, packed_bf16=True)
     )
     return _AuxiliaryTensorExprStep(
         _UnaryTensorExpr(_UnaryOp(f"to_{dtype}", cast_template), _CurrentTensorExpr())

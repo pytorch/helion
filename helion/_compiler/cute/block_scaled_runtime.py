@@ -41,6 +41,7 @@ from .block_scaled_config import accumulator_frees_at_load
 from .block_scaled_config import balanced_worker_grid
 from .block_scaled_config import block_scaled_workspace_shape
 from .block_scaled_config import paired_direct_tiles
+from .block_scaled_config import tma_output_stage_count
 from .block_scaled_window_program import valid_window_program
 from .block_scaled_window_runtime import store_gate_window
 from .device.ptx import l2_policy_evict_first
@@ -50,6 +51,8 @@ from .device.sync import mbar_arrive_relaxed_cluster
 from .device.sync import mbar_wait_shared_cluster
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ._mlir_compat import ir
 
 
@@ -602,7 +605,7 @@ def _transform_stage(
     ab_pipe: pipeline.PipelineAsyncUmma,
     raw_state: pipeline.PipelineState,
     ab_state: pipeline.PipelineState,
-    sides: tuple[_TransformSide, _TransformSide],
+    sides: tuple[_TransformSide, ...],
     tail: tuple[cutlass.Int32 | int, int, int],
 ) -> tuple[pipeline.PipelineState, pipeline.PipelineState]:
     """Transform one stage: wait for its raw data and K-major buffer, issue
@@ -771,7 +774,7 @@ def _fold_direct_stage(
     ab_pipe: pipeline.PipelineAsyncUmma,
     raw_state: pipeline.PipelineState,
     ab_state: pipeline.PipelineState,
-    sides: tuple[_TransformSide, _TransformSide],
+    sides: tuple[_TransformSide, ...],
     tail: tuple[cutlass.Int32 | int, int, int],
 ) -> tuple[pipeline.PipelineState, pipeline.PipelineState]:
     """``_transform_stage`` of two direct sides, which leave nothing to
@@ -792,7 +795,7 @@ def _fold_direct_stage(
     - one arrival per warp (``_commit_direct_stage``), with a cluster-scope
       release and relaxed cluster arrival on a CTA pair.
     """
-    assert not (sides[0].transpose or sides[1].transpose) and threads % 32 == 0
+    assert not any(side.transpose for side in sides) and threads % 32 == 0
     raw_full = cast("Any", raw_pipe.sync_object_full).get_barrier(raw_state.index)
     _spin_wait(cutlass.Int32(raw_full.toint()), cutlass.Int32(raw_state.phase))
     raw_pipe.consumer_wait(raw_state)
@@ -905,8 +908,29 @@ class Sm100BlockScaledGemm:
         window_program: tuple | None = None,
         companion: tuple[int, Any] | None = None,
         rows_first: bool = False,
+        l2_group_m: int = 1,
+        dual_b: bool = False,
+        epilogue_fn: Callable[..., object] | None = None,
     ) -> None:
-        assert operand_format in ("nvfp4", "mxfp8")
+        assert operand_format in ("nvfp4", "mxfp4", "mxfp8")
+        assert not dual_b or (
+            block_scaled_batch_size is None
+            and not fused_scales
+            and fused is not None
+            and bn in (64, 128)
+            and epilogue_fn is not None
+            and not gated_columns
+            and epilogue_teams == 1
+            and window_program is None
+        )
+        assert epilogue_fn is None or (
+            block_scaled_batch_size is None
+            and not gated_columns
+            and window_program is None
+            and epilogue_teams == 1
+        )
+        self.dual_b = dual_b
+        self.epilogue_fn = epilogue_fn
         # The batched direct consumer in its MXFP8 form: dense E4M3 rows and
         # native E8M0 scale atoms, read by TMA as they are (``direct_entry``).
         # It shares the batch axis, the live-row bound and every epilogue
@@ -914,23 +938,47 @@ class Sm100BlockScaledGemm:
         self.direct_mxfp8 = (
             operand_format == "mxfp8" and block_scaled_batch_size is not None
         )
-        # NVFP4 epilogue chunk width (``cute_scaled_epilogue_n``); the
-        # single-matrix MXFP8 epilogue modes choose their own below.
-        assert epilogue_n in (32, 64) and (
-            epilogue_n == 64 or operand_format == "nvfp4" or self.direct_mxfp8
+        # Direct zero-transform TMA consumer: no workspace kernel and no
+        # sign-folding transform warps. Covers batched MXFP8 plus 2-D whole-K
+        # ``hl.dot_scaled`` (MXFP8, MXFP4, and unsigned-UE4M3 NVFP4).
+        self.direct_unfolded = self.direct_mxfp8 or (
+            fused is not None
+            and not fused_scales
+            and block_scaled_batch_size is None
+            and (
+                operand_format == "mxfp4"
+                or (operand_format in ("nvfp4", "mxfp8") and scale_fold_threads == 0)
+            )
+        )
+        # NVFP4 / direct-unfolded epilogue chunk width (``cute_scaled_epilogue_n``);
+        # the single-matrix MXFP8 epilogue modes choose their own below.
+        assert epilogue_n in (16, 32, 64) and (
+            epilogue_n == 64
+            or operand_format in ("nvfp4", "mxfp4")
+            or self.direct_unfolded
         )
         self.operand_format = operand_format
         self.fused_scales = fused_scales
         # The single-matrix MXFP8 consumer (its scale warp, its output modes)
         # knows neither a row prefix nor a leading batch axis (grid.y).
+        row_bytes = k if operand_format == "mxfp8" else k // 2
         assert operand_format == "nvfp4" or (
             block_scaled_batch_size is None and row_prefix_indices is None
-            if not self.direct_mxfp8
-            else fused == dict.fromkeys(("lhs", "rhs"), ("direct", k))
-            and row_prefix_indices == (1, 0)
-            and scale_fold_threads == 256
+            if not self.direct_unfolded
+            else fused == dict.fromkeys(("lhs", "rhs"), ("direct", row_bytes))
+            and (
+                row_prefix_indices == (1, 0)
+                if self.direct_mxfp8
+                else row_prefix_indices is None
+            )
+            and (
+                scale_fold_threads == 256
+                if self.direct_mxfp8
+                else scale_fold_threads == 0
+            )
             and logical_m_per_cta == 128
-            and not (fused_scales or sf_tma or tma_output or compact_m)
+            and not (fused_scales or sf_tma or compact_m)
+            and (not tma_output if self.direct_mxfp8 else True)
             and not prefetch_output_registers
         )
         # Batched MXFP8 whose right operand's planes are ``[K, N]`` matrices
@@ -1010,6 +1058,9 @@ class Sm100BlockScaledGemm:
             and not fused_scales
         )
         self.rows_first = rows_first
+        assert type(l2_group_m) is int and l2_group_m in (1, 4, 8, 16)
+        assert l2_group_m == 1 or (not rows_first and block_scaled_batch_size is None)
+        self.l2_group_m = l2_group_m
         assert gated_columns in (0, 1, 2, 4, 8, 16)
         assert not gated_columns or (
             block_scaled_batch_size is not None
@@ -1078,7 +1129,17 @@ class Sm100BlockScaledGemm:
         self.accumulator_stages = accumulator_stages
         self.prefetch_output_registers = prefetch_output_registers
         self.tma_output = tma_output
-        self.output_stages = 2 if tma_output else 1
+        self.output_stages = (
+            tma_output_stage_count(
+                bn,
+                epilogue_n,
+                direct_unfolded=self.direct_unfolded,
+                operand_format=operand_format,
+                dual_b=dual_b,
+            )
+            if tma_output
+            else 1
+        )
         self.compact_m = compact_m and logical_m_per_cta < 128 and m > 1
         self.logical_m_per_cta = logical_m_per_cta
         assert logical_m_per_cta in (32, 64, 128)
@@ -1095,37 +1156,53 @@ class Sm100BlockScaledGemm:
         # transpose into K-major words by ldmatrix.  The scales are read from their
         # swizzled source layout; the transform warps clear the sign bits
         # and fold them into the data, as the preparation kernel does.
-        self.fused = fused is not None and operand_format == "nvfp4"
+        self.fused = (
+            fused is not None and operand_format == "nvfp4" and not self.direct_unfolded
+        )
+        self.in_place_operands = self.fused or self.direct_unfolded
         self.lhs_mode, self.lhs_stride = fused["lhs"] if fused else ("direct", 0)
         self.rhs_mode, self.rhs_stride = fused["rhs"] if fused else ("direct", 0)
-        # Both paired variants use the same two-CTA shape and batch-indexed
-        # TMA operands. Only sign folding needs local TMA completion before
+        # Both paired variants use the same two-CTA shape and direct TMA
+        # operands. Only sign folding needs local TMA completion before
         # the transform warps release the cluster's UMMA input ring.
         self.paired_batch = fused is not None and cluster_m == 2
         self.paired_direct = self.fused and self.paired_batch
         assert not self.fused or operand_format == "nvfp4"
         assert not self.paired_batch or (
-            block_scaled_batch_size is not None
-            and 1 < block_scaled_batch_size <= 65535
+            (
+                (
+                    block_scaled_batch_size is not None
+                    and 1 < block_scaled_batch_size <= 65535
+                    and row_prefix_indices == (1, 0)
+                    and not (pdl or tma_output)
+                )
+                or (block_scaled_batch_size is None and row_prefix_indices is None)
+            )
             and paired_direct_tiles(m, n, k, bn, bk)
             and self.lhs_mode == self.rhs_mode == "direct"
-            and self.lhs_stride
-            == self.rhs_stride
-            == (k if self.direct_mxfp8 else k // 2)
+            and self.lhs_stride == self.rhs_stride == row_bytes
             and persistent
-            and row_prefix_indices == (1, 0)
-            and scale_fold_threads == 256
-            and not (pdl or tma_output or fused_scales)
+            and (
+                scale_fold_threads == 256
+                if self.fused
+                else scale_fold_threads in (0, 256)
+            )
+            and not fused_scales
         )
         assert not (self.fused and fused_scales)
         # Transform warps of the fused consumer (warps 6 and up).
         if type(scale_fold_threads) is not int or scale_fold_threads not in (
+            0,
             64,
             128,
             256,
         ):
-            raise ValueError("expected 64, 128 or 256 scale transform threads")
-        if scale_fold_threads != 256 and not (
+            raise ValueError("expected 0, 64, 128 or 256 scale transform threads")
+        if scale_fold_threads == 0 and not self.direct_unfolded:
+            raise ValueError(
+                "zero scale transform threads requires direct unfolded mode"
+            )
+        if scale_fold_threads not in (0, 256) and not (
             self.fused and self.lhs_mode == self.rhs_mode == "direct"
         ):
             raise ValueError(
@@ -1178,24 +1255,25 @@ class Sm100BlockScaledGemm:
         # first workspace load.
         self.pdl = pdl
         self.operand_dtype = (
-            cutlass.Float4E2M1FN if operand_format == "nvfp4" else cutlass.Float8E4M3FN
+            cutlass.Float4E2M1FN
+            if operand_format in ("nvfp4", "mxfp4")
+            else cutlass.Float8E4M3FN
         )
         self.scale_dtype = (
             cutlass.Float8E4M3FN if operand_format == "nvfp4" else cutlass.Float8E8M0FNU
         )
         self.scale_vector_size = 16 if operand_format == "nvfp4" else 32
-        self.mma_k = 64 if operand_format == "nvfp4" else 32
+        self.mma_k = 64 if operand_format in ("nvfp4", "mxfp4") else 32
         self.scale_chunk_k = 4 * self.scale_vector_size
         assert m > 0 and n > 0 and k > 0 and k % self.scale_vector_size == 0
         assert bn in (
             (8, 16, 32, 64, 128, 224, 256)
-            if operand_format == "mxfp8" and not self.direct_mxfp8
+            if operand_format == "mxfp8" and not self.direct_unfolded
             else (64, 128, 192, 256)
         )
         assert bn != 8 or cluster_m == 1
         # Only the batched direct producer follows a tile into the middle of
         # a scale chunk (and bn=64 its half chunk), in either format.
-        row_bytes = k if self.direct_mxfp8 else k // 2
         assert bn != 192 or (
             block_scaled_batch_size is not None
             and cluster_m == 1
@@ -1218,10 +1296,12 @@ class Sm100BlockScaledGemm:
         self.stages = stages
         self.epi_n = (
             min(gcd(bn, 64), 32)
+            if tma_output and operand_format == "mxfp8" and not self.direct_unfolded
+            else min(gcd(bn, 64), epilogue_n)
             if tma_output
             else gcd(bn, 64)
             if operand_format == "mxfp8"
-            and not self.direct_mxfp8
+            and not self.direct_unfolded
             and (accumulator_stages > 1 or prefetch_output_registers)
             else min(bn, epilogue_n)
         )
@@ -1229,7 +1309,10 @@ class Sm100BlockScaledGemm:
         assert epilogue_teams == 1 or (
             bn % self.epi_n == 0 and bn // self.epi_n >= epilogue_teams
         )
-        scale_columns = (1 + self.sf_n_chunks) * bk // self.scale_vector_size
+        self.acc_width = 2 * bn if dual_b else bn
+        scale_columns = (
+            (1 + (2 if dual_b else 1) * self.sf_n_chunks) * bk // self.scale_vector_size
+        )
         # Two accumulators too wide to stand beside the scales share the
         # missing columns (``mxfp8_accumulator_overlap``,
         # ``nvfp4_accumulator_overlap``): the last of the first slot are the
@@ -1239,31 +1322,39 @@ class Sm100BlockScaledGemm:
         # products, in the other slot, run under the rest of the drain; that
         # tile's drain follows this one in the same threads, and releases
         # only then.
-        self.accumulator_overlap = max(0, bn * accumulator_stages + scale_columns - 512)
+        self.accumulator_overlap = max(
+            0, self.acc_width * accumulator_stages + scale_columns - 512
+        )
         # The chunks of a drain that hold shared columns: its first ones
         # (one under E8M0 scales; two of 32 columns under the E4M3 scales of
         # 256 K elements). Some chunk has none, or nothing would overlap.
         self.shared_chunks = -(-self.accumulator_overlap // self.epi_n)
         assert self.accumulator_overlap == 0 or (
-            block_scaled_batch_size is not None
-            and fused is not None
+            fused is not None
             and accumulator_stages == 2
             and bn % self.epi_n == 0
             and self.shared_chunks < bn // self.epi_n
         )
         # Columns from one slot to the next, and the stages of their pipeline.
-        self.accumulator_pitch = bn - self.accumulator_overlap
+        self.accumulator_pitch = self.acc_width - self.accumulator_overlap
         self.accumulator_ring = 1 if self.accumulator_overlap else accumulator_stages
         assert not prefetch_output_registers or bn <= 224
         assert not tma_output or (
-            operand_format == "mxfp8" and logical_m_per_cta == 128
+            logical_m_per_cta == 128
+            and block_scaled_batch_size is None
+            and not gated_columns
+            and epilogue_teams == 1
         )
         self.cluster_m = cluster_m
         self.round_dtypes = round_dtypes
         self.group = tcgen05.CtaGroup.ONE if cluster_m == 1 else tcgen05.CtaGroup.TWO
         self.tile = (self.bm, bn, bk)
-        self.qa_bytes = self.mp * self.kp // 2 if operand_format == "nvfp4" else 0
-        self.qb_bytes = self.np * self.kp // 2 if operand_format == "nvfp4" else 0
+        self.qa_bytes = (
+            self.mp * self.kp // 2 if operand_format in ("nvfp4", "mxfp4") else 0
+        )
+        self.qb_bytes = (
+            self.np * self.kp // 2 if operand_format in ("nvfp4", "mxfp4") else 0
+        )
         self.sa_bytes = self.mp * self.kp // self.scale_vector_size
         self.sb_bytes = self.np * self.kp // self.scale_vector_size
         self.qb_offset = self.qa_bytes
@@ -1337,6 +1428,7 @@ class Sm100BlockScaledGemm:
         output_scales: tuple = (),
         placement: tuple = (),
         window_codes: tuple = (),
+        dual_b_operands: tuple = (),
     ) -> None:
         """Consume the packed sources and swizzled scales directly."""
         assert self.operand_format == "nvfp4" and self.fused
@@ -1408,6 +1500,26 @@ class Sm100BlockScaledGemm:
             cute.recast_ptr(cast("cute.Pointer", sb.iterator), dtype=cutlass.Int16),
             cute.make_layout((256, self.kp // 64, sb_planes)),
         )
+        if cutlass.const_expr(self.dual_b):
+            assert len(dual_b_operands) == 2
+            assert self.rhs_mode == "direct" and self.block_scaled_batch_size is None
+            b1_ptr = cast("cute.Pointer", dual_b_operands[0].iterator)
+            qb1 = cute.make_tensor(
+                cute.recast_ptr(b1_ptr, dtype=cutlass.Float4E2M1FN),
+                cute.make_layout(
+                    (self.n, self.k, 1), stride=(2 * self.rhs_stride, 1, 0)
+                ),
+            )
+            sfb1 = cute.make_tensor(
+                cute.recast_ptr(
+                    cast("cute.Pointer", dual_b_operands[1].iterator),
+                    dtype=cutlass.Int16,
+                ),
+                cute.make_layout((256, self.kp // 64, sb_planes)),
+            )
+            dual_launch: tuple = (qb1, sfb1)
+        else:
+            dual_launch = ()
         self._launch(
             qa,
             qb,
@@ -1422,6 +1534,7 @@ class Sm100BlockScaledGemm:
             output_scales,
             placement,
             window_codes=window_codes,
+            dual_b_operands=dual_launch,
         )
 
     @cute.jit
@@ -1441,23 +1554,40 @@ class Sm100BlockScaledGemm:
         row_base: tuple = (),
         window_codes: tuple = (),
         companion: tuple = (),
+        dual_b_operands: tuple = (),
     ) -> None:
-        """Batched MXFP8: consume dense E4M3 rows and E8M0 scale atoms directly.
+        """Direct unfolded consumer: consume dense rows and blocked scale atoms directly.
 
-        Each batch owns one plane of ``a`` (M rows of K bytes) and of ``b``
-        (N rows of K bytes), and its scales are 512-byte atoms of 128 rows by
-        four K groups, the layout the tensor cores take. E8M0 has no sign to
-        fold, so the TMA producer feeds the MMA pipeline with no transform.
+        Covers batched MXFP8 plus 2-D whole-K ``hl.dot_scaled`` (MXFP8, MXFP4,
+        and unsigned-UE4M3 NVFP4). No sign bit is folded, so the TMA producer
+        feeds the MMA pipeline with no transform warps.
         """
-        assert self.direct_mxfp8 and self.block_scaled_batch_size is not None
+        assert self.direct_unfolded
         assert not self.fused and self.lhs_mode == self.rhs_mode == "direct"
-        assert self.lhs_stride == self.rhs_stride == self.k == self.kp
-        assert self.k % self.scale_chunk_k == 0 and self.n % 128 == 0
-        batches = self.block_scaled_batch_size
+        row_bytes = self.k if self.operand_format == "mxfp8" else self.k // 2
+        assert self.lhs_stride == self.rhs_stride == row_bytes
+        assert (
+            self.k == self.kp and self.k % self.scale_chunk_k == 0 and self.n % 128 == 0
+        )
+        batches = (
+            cast("int", self.block_scaled_batch_size)
+            if cutlass.const_expr(self.block_scaled_batch_size is not None)
+            else 1
+        )
+        a_batch_stride = (
+            self.m * self.k
+            if cutlass.const_expr(self.block_scaled_batch_size is not None)
+            else 0
+        )
+        b_batch_stride = (
+            self.n * self.k
+            if cutlass.const_expr(self.block_scaled_batch_size is not None)
+            else 0
+        )
         qa = cute.make_tensor(
             cute.recast_ptr(cast("cute.Pointer", a.iterator), dtype=self.operand_dtype),
             cute.make_layout(
-                (self.m, self.k, batches), stride=(self.k, 1, self.m * self.k)
+                (self.m, self.k, batches), stride=(self.k, 1, a_batch_stride)
             ),
         )
         qb = cute.make_tensor(
@@ -1465,9 +1595,9 @@ class Sm100BlockScaledGemm:
             cute.make_layout(
                 (self.n, self.k, batches),
                 stride=(
-                    (1, self.n, self.n * self.k)
+                    (1, self.n, b_batch_stride)
                     if self.rhs_k_leading
-                    else (self.k, 1, self.n * self.k)
+                    else (self.k, 1, b_batch_stride)
                 ),
             ),
         )
@@ -1484,6 +1614,25 @@ class Sm100BlockScaledGemm:
                 (256, self.k // self.scale_chunk_k, batches * (self.n // 128))
             ),
         )
+        if cutlass.const_expr(self.dual_b):
+            assert len(dual_b_operands) == 2 and self.block_scaled_batch_size is None
+            qb1 = cute.make_tensor(
+                cute.recast_ptr(
+                    cast("cute.Pointer", dual_b_operands[0].iterator),
+                    dtype=self.operand_dtype,
+                ),
+                cute.make_layout((self.n, self.k, 1), stride=(self.k, 1, 0)),
+            )
+            sfb1 = cute.make_tensor(
+                cute.recast_ptr(
+                    cast("cute.Pointer", dual_b_operands[1].iterator),
+                    dtype=cutlass.Int16,
+                ),
+                cute.make_layout((256, self.k // self.scale_chunk_k, self.n // 128)),
+            )
+            dual_launch: tuple = (qb1, sfb1)
+        else:
+            dual_launch = ()
         self._launch(
             qa,
             qb,
@@ -1501,6 +1650,7 @@ class Sm100BlockScaledGemm:
             row_base,
             window_codes=window_codes,
             companion=companion,
+            dual_b_operands=dual_launch,
         )
 
     @cute.jit
@@ -1579,8 +1729,10 @@ class Sm100BlockScaledGemm:
         row_base: tuple = (),
         window_codes: tuple = (),
         companion: tuple = (),
+        dual_b_operands: tuple = (),
     ) -> None:
         assert (len(row_base) != 0) == (self.row_base is not None)
+        assert (len(dual_b_operands) != 0) == self.dual_b
         mma = blackwell_helpers.make_blockscaled_trivial_tiled_mma(
             self.operand_dtype,
             self.operand_dtype,
@@ -1766,15 +1918,36 @@ class Sm100BlockScaledGemm:
             assert cute.rank(d_tma.iterator) == 2
         else:
             d_atom, d_tma, d_layout = None, None, None
+        if cutlass.const_expr(self.dual_b):
+            assert len(dual_b_operands) == 2
+            qb1, sfb1 = dual_b_operands
+            b1_atom, b1_tma = cute.nvgpu.make_tiled_tma_atom_B(
+                cpasync.CopyBulkTensorTileG2SOp(raw_group),
+                qb1,
+                cute.slice_(bl, (None, None, None, 0)),
+                self.tile,
+                mma,
+                cluster.shape,
+            )
+            sb1_atom, sb1_tma = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(raw_group),
+                sfb1,
+                sb_window,
+                sb_window.shape,
+            )
+            dual_b_tma: tuple = (b1_atom, b1_tma, sb1_atom, sb1_tma)
+        else:
+            dual_b_tma = ()
+        b_factor = 2 if self.dual_b else 1
         self.tx_bytes = (1 if self.paired_direct else self.cluster_m) * (
             (
                 self.logical_m_per_cta * self.bk
                 if self.compact_m
                 else cute.size_in_bytes(self.operand_dtype, al) // self.stages
             )
-            + cute.size_in_bytes(self.operand_dtype, bl) // self.stages
+            + b_factor * (cute.size_in_bytes(self.operand_dtype, bl) // self.stages)
             + (0 if self.fused_scales else cute.cosize(sal) // self.stages)
-            + (0 if self.fused_scales else cute.cosize(sbl) // self.stages)
+            + b_factor * (0 if self.fused_scales else cute.cosize(sbl) // self.stages)
         )
         # Raw staging tiles of the transposed sides: [bk/2 k-bytes][rows]
         # under the TMA swizzle of the row width (64 or 128 bytes), which
@@ -1822,7 +1995,28 @@ class Sm100BlockScaledGemm:
         )
         # The batched consumer's operands follow in the kernel's parameter
         # order; a plan without them passes nothing in their place.
-        if cutlass.const_expr(len(companion) != 0):
+        if cutlass.const_expr(len(dual_b_tma) != 0):
+            assert (
+                bounds is None
+                and len(output_scales) == 0
+                and len(placement) == 0
+                and len(window_codes) == 0
+                and len(k_prefix) == 0
+                and len(row_base) == 0
+                and len(companion) == 0
+            )
+            args = (
+                *args,
+                bounds,
+                output_scales,
+                placement,
+                window_codes,
+                k_prefix,
+                row_base,
+                companion,
+                dual_b_tma,
+            )
+        elif cutlass.const_expr(len(companion) != 0):
             # The launch state and the producer's arguments close the list:
             # every parameter before them takes its place.
             assert self.companion is not None
@@ -1917,6 +2111,7 @@ class Sm100BlockScaledGemm:
         k_prefix: tuple = (),
         row_base: tuple = (),
         companion: tuple = (),
+        dual_b_tma: tuple = (),
     ) -> None:
         if cutlass.const_expr(self.companion is not None):
             # The CTA is counted before any thread of it can ask which launch
@@ -2069,6 +2264,7 @@ class Sm100BlockScaledGemm:
                 bounds=bounds if cutlass.const_expr(self.pooled) else None,
                 window_codes=window_codes,
                 companion=companion,
+                dual_b_tma=dual_b_tma,
             )
         elif cutlass.const_expr(self.companion is not None):
             # A CTA without a tile still runs the producer on its companion
@@ -2124,6 +2320,14 @@ class Sm100BlockScaledGemm:
         tiles of a column tile first: the tiles in flight are then every
         live row tile, whatever a row placement makes of each row.
         """
+        if cutlass.const_expr(self.l2_group_m > 1):
+            g = self.l2_group_m
+            group_tiles = g * self.n_tiles
+            group_id = tile // group_tiles
+            first_m = group_id * g
+            group_m = cutlass.min(live_tiles - first_m, g)
+            in_group = tile - group_id * group_tiles
+            return first_m + in_group % group_m, in_group // group_m
         if self.rows_first:
             return tile % live_tiles, tile // live_tiles
         return tile // self.n_tiles, tile % self.n_tiles
@@ -2434,6 +2638,7 @@ class Sm100BlockScaledGemm:
         bounds: cute.Tensor | None = None,
         window_codes: tuple = (),
         companion: tuple = (),
+        dual_b_tma: tuple = (),
     ) -> None:
         """Run this CTA's grid-stride tiles, from TMEM allocation to its release.
 
@@ -2598,6 +2803,37 @@ class Sm100BlockScaledGemm:
             cute.size_in_bytes(self.operand_dtype, bl),
             alignment=1024,
         )
+        if cutlass.const_expr(self.dual_b):
+            bp1 = cute.arch.alloc_smem(
+                cutlass.Uint8,
+                cute.size_in_bytes(self.operand_dtype, bl),
+                alignment=1024,
+            )
+            b1 = cute.make_tensor(
+                cute.recast_ptr(bp1, bl.inner, dtype=self.operand_dtype), bl.outer
+            )
+        else:
+            bp1, b1 = None, None
+        # Allocate epilogue staging right behind the 1024-byte-aligned A/B rings
+        # (and ahead of the 128B/8B scale and barrier buffers) so a 1024-byte
+        # aligned TMA output buffer never wastes alignment padding behind small
+        # barrier arrays.
+        _epi_stage_type = (
+            cutlass.BFloat16 if self.gated_columns != 0 else output.element_type
+        )
+        if cutlass.const_expr(self.tma_output):
+            assert isinstance(d_layout, cute.ComposedLayout)
+            cp = cute.arch.alloc_smem(
+                output.element_type, cute.cosize(d_layout), alignment=1024
+            )
+        elif cutlass.const_expr(self.window_program is not None):
+            cp = None
+        else:
+            cp = cute.arch.alloc_smem(
+                _epi_stage_type,
+                128 * self.epi_n * self.epilogue_teams,
+                alignment=128,
+            )
         a = cute.make_tensor(
             cute.recast_ptr(ap, al.inner, dtype=self.operand_dtype), al.outer
         )
@@ -2633,6 +2869,19 @@ class Sm100BlockScaledGemm:
                 (256, self.bk // self.scale_chunk_k, self.sf_n_chunks, self.stages)
             ),
         )
+        if cutlass.const_expr(self.dual_b):
+            sbp1 = cute.arch.alloc_smem(
+                self.scale_dtype, cute.cosize(sbl), alignment=128
+            )
+            sb1 = cute.make_tensor(sbp1, sbl)
+            sb1_chunks = cute.make_tensor(
+                cute.recast_ptr(sbp1, dtype=cutlass.Int16),
+                cute.make_layout(
+                    (256, self.bk // self.scale_chunk_k, self.sf_n_chunks, self.stages)
+                ),
+            )
+        else:
+            sbp1, sb1, sb1_chunks = None, None, None
         ab_barriers = cute.arch.alloc_smem(cutlass.Int64, 2 * self.stages, alignment=8)
         c_barriers = cute.arch.alloc_smem(
             cutlass.Int64, 2 * self.accumulator_ring, alignment=8
@@ -2642,32 +2891,38 @@ class Sm100BlockScaledGemm:
         # Fused: raw [k-byte][row] staging tiles of the transposed sides and a
         # TMA -> transform-warps pipeline in front of the transform -> UMMA one.
         # 1024-byte alignment: the swizzle is a function of the address.
-        rap = cute.arch.alloc_smem(
-            cutlass.Uint8,
-            cute.cosize(ral) * self.stages if lhs_transpose else 16,
-            alignment=1024,
-        )
-        rbp = cute.arch.alloc_smem(
-            cutlass.Uint8,
-            cute.cosize(rbl) * self.stages if rhs_transpose else 16,
-            alignment=1024,
-        )
-        raw_a = cute.make_tensor(
-            cute.recast_ptr(rap, ral.inner, dtype=cutlass.Uint8),
-            cute.make_layout(
-                (self.bk // 2, self.bm, self.stages),
-                stride=(self.bm, 1, cute.cosize(ral)),
-            ),
-        )
-        raw_b = cute.make_tensor(
-            cute.recast_ptr(rbp, rbl.inner, dtype=cutlass.Uint8),
-            cute.make_layout(
-                (self.bk // 2, self.bn, self.stages),
-                stride=(self.bn, 1, cute.cosize(rbl)),
-            ),
-        )
-        raw_barriers = cute.arch.alloc_smem(
-            cutlass.Int64, 2 * self.stages if self.fused else 2, alignment=8
+        if cutlass.const_expr(lhs_transpose):
+            rap = cute.arch.alloc_smem(
+                cutlass.Uint8, cute.cosize(ral) * self.stages, alignment=1024
+            )
+            raw_a = cute.make_tensor(
+                cute.recast_ptr(rap, ral.inner, dtype=cutlass.Uint8),
+                cute.make_layout(
+                    (self.bk // 2, self.bm, self.stages),
+                    stride=(self.bm, 1, cute.cosize(ral)),
+                ),
+            )
+        else:
+            rap = None
+            raw_a = None
+        if cutlass.const_expr(rhs_transpose):
+            rbp = cute.arch.alloc_smem(
+                cutlass.Uint8, cute.cosize(rbl) * self.stages, alignment=1024
+            )
+            raw_b = cute.make_tensor(
+                cute.recast_ptr(rbp, rbl.inner, dtype=cutlass.Uint8),
+                cute.make_layout(
+                    (self.bk // 2, self.bn, self.stages),
+                    stride=(self.bn, 1, cute.cosize(rbl)),
+                ),
+            )
+        else:
+            rbp = None
+            raw_b = None
+        raw_barriers = (
+            cute.arch.alloc_smem(cutlass.Int64, 2 * self.stages, alignment=8)
+            if cutlass.const_expr(self.fused)
+            else None
         )
         if cutlass.const_expr(self.fused):
             # The TMA-async consumer releases a stage from one lane per warp;
@@ -2876,10 +3131,13 @@ class Sm100BlockScaledGemm:
         )
         # Layout footprints are TMEM columns when inspected through a fake
         # pointer. Real pointers are retrieved only after allocation completes.
-        c_columns = self.accumulator_pitch * (self.accumulator_stages - 1) + self.bn
+        c_columns = (
+            self.accumulator_pitch * (self.accumulator_stages - 1) + self.acc_width
+        )
         sa_columns = self.bk // self.scale_vector_size
         sb_columns = self.sf_n_chunks * (self.bk // self.scale_vector_size)
-        columns = max(32, 1 << (c_columns + sa_columns + sb_columns - 1).bit_length())
+        total_sf_columns = sa_columns + (2 if self.dual_b else 1) * sb_columns
+        columns = max(32, 1 << (c_columns + total_sf_columns - 1).bit_length())
         assert columns <= 512
         allocator.allocate(columns)
         allocator.wait_for_alloc()
@@ -2892,6 +3150,16 @@ class Sm100BlockScaledGemm:
             cute.recast_ptr(tmem + c_columns + sa_columns, dtype=self.scale_dtype),
             sb_layout,
         )
+        if cutlass.const_expr(self.dual_b):
+            tsb1 = cute.make_tensor(
+                cute.recast_ptr(
+                    tmem + c_columns + sa_columns + sb_columns,
+                    dtype=self.scale_dtype,
+                ),
+                sb_layout,
+            )
+        else:
+            tsb1 = None
         assert tcgen05.find_tmem_tensor_col_offset(acc) == self.bn
         assert tcgen05.find_tmem_tensor_col_offset(tsa) == sa_columns, (
             f"SFA columns {tcgen05.find_tmem_tensor_col_offset(tsa)} != {sa_columns}"
@@ -2900,7 +3168,7 @@ class Sm100BlockScaledGemm:
             f"SFB columns {tcgen05.find_tmem_tensor_col_offset(tsb)} != {sb_columns}"
         )
         pipeline.pipeline_init_wait(cluster_shape_mn=cluster)
-        if cutlass.const_expr(self.pdl and self.fused):
+        if cutlass.const_expr(self.pdl and self.in_place_operands):
             # Let the next grid in the stream launch now so its launch and
             # prologue overlap this kernel's mainloop and tail.  Measured
             # back to back against a release after the MMA warp's last MMA
@@ -2934,6 +3202,10 @@ class Sm100BlockScaledGemm:
             if cutlass.const_expr(not self.fused_scales or self.sf_tma):
                 cpasync.prefetch_descriptor(sa_atom)
                 cpasync.prefetch_descriptor(sb_atom)
+            if cutlass.const_expr(self.dual_b):
+                assert len(dual_b_tma) == 4
+                cpasync.prefetch_descriptor(dual_b_tma[0])
+                cpasync.prefetch_descriptor(dual_b_tma[2])
             if cutlass.const_expr(lhs_transpose):
                 cpasync.prefetch_descriptor(ra_atom)
             if cutlass.const_expr(rhs_transpose):
@@ -3135,11 +3407,67 @@ class Sm100BlockScaledGemm:
                         cute.group_modes(grb, 0, 2),
                     )
                     b_views = (rb_atom, grb, drb)
+                if cutlass.const_expr(self.dual_b):
+                    assert (
+                        len(dual_b_tma) == 4
+                        and b1 is not None
+                        and sb1_chunks is not None
+                    )
+                    b1_atom, b1_tma, sb1_atom, sb1_tma = dual_b_tma
+                    gb1 = thread_mma.partition_B(
+                        cute.local_tile(
+                            b1_tma[None, None, 0], (self.bn, self.bk), (ni, None)
+                        )
+                    )
+                    db1, gb1 = cpasync.tma_partition(
+                        b1_atom,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(b1, 0, 3),
+                        cute.group_modes(gb1, 0, 3),
+                    )
+                    gsb1 = cute.local_tile(
+                        sb1_tma,
+                        (256, self.bk // self.scale_chunk_k, self.sf_n_chunks),
+                        (
+                            0,
+                            None,
+                            ni // 2 if cutlass.const_expr(self.bn == 64) else ni,
+                        ),
+                    )
+                    dsb1, gsb1 = cpasync.tma_partition(
+                        sb1_atom,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(sb1_chunks, 0, 3),
+                        cute.group_modes(gsb1, 0, 3),
+                    )
+                else:
+                    b1_atom, gb1, db1, sb1_atom, gsb1, dsb1 = (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                # Direct zero-transform TMA loop: peek empty stage with
+                # producer_try_acquire so ready stages skip the suspending
+                # mbarrier wait.
+                direct_tma_peek = self.direct_unfolded
+                peek_empty = (
+                    ab_pipe.producer_try_acquire(state)
+                    if cutlass.const_expr(direct_tma_peek)
+                    else cutlass.Boolean(False)
+                )
                 for ki in cutlass.range(k_count, unroll=1):
                     if cutlass.const_expr(self.fused):
                         raw_pipe.producer_acquire(state)
                         ab_pipe.producer_acquire(free_state)
                         barrier = raw_pipe.producer_get_barrier(state)
+                    elif cutlass.const_expr(direct_tma_peek):
+                        ab_pipe.producer_acquire(state, peek_empty)
+                        barrier = ab_pipe.producer_get_barrier(state)
                     else:
                         if cutlass.const_expr(self.sf_inplace):
                             # The same empty signal protects operands and scales.
@@ -3187,12 +3515,37 @@ class Sm100BlockScaledGemm:
                         (sb_atom, gsb, dsb),
                         rhs_cache_policy,
                     )
+                    if cutlass.const_expr(self.dual_b):
+                        assert (
+                            b1_atom is not None
+                            and gb1 is not None
+                            and db1 is not None
+                            and sb1_atom is not None
+                            and gsb1 is not None
+                            and dsb1 is not None
+                        )
+                        cute.copy(
+                            b1_atom,
+                            gb1[None, ki],
+                            db1[None, state.index],
+                            tma_bar_ptr=barrier,
+                        )
+                        cute.copy(
+                            sb1_atom,
+                            gsb1[None, ki],
+                            dsb1[None, state.index],
+                            tma_bar_ptr=barrier,
+                        )
                     if cutlass.const_expr(self.fused):
                         raw_pipe.producer_commit(state)
                         free_state.advance()
                     else:
                         ab_pipe.producer_commit(state)
                     state.advance()
+                    if cutlass.const_expr(direct_tma_peek):
+                        peek_empty = cutlass.Boolean(True)
+                        if ki + 1 < k_count:
+                            peek_empty = ab_pipe.producer_try_acquire(state)
             if cutlass.const_expr(self.fused):
                 raw_pipe.producer_tail(state)
             else:
@@ -3277,6 +3630,31 @@ class Sm100BlockScaledGemm:
                     cute.recast_ptr(sbp, dtype=cutlass.Uint64),
                     cute.make_layout((cute.cosize(sbl) // 8,)),
                 )
+                if cutlass.const_expr(self.dual_b):
+                    assert bp1 is not None and sbp1 is not None
+                    b1_words = cute.make_tensor(
+                        cute.recast_ptr(bp1, dtype=cutlass.Uint64),
+                        cute.make_layout((b_bytes // 8,)),
+                    )
+                    b1_words32 = cute.make_tensor(
+                        cute.recast_ptr(bp1, dtype=cutlass.Uint32),
+                        cute.make_layout((b_bytes // 4,)),
+                    )
+                    sfb1_words = cute.make_tensor(
+                        cute.recast_ptr(sbp1, dtype=cutlass.Uint32),
+                        cute.make_layout((cute.cosize(sbl) // 4,)),
+                    )
+                    sfb1_pairs = cute.make_tensor(
+                        cute.recast_ptr(sbp1, dtype=cutlass.Uint64),
+                        cute.make_layout((cute.cosize(sbl) // 8,)),
+                    )
+                else:
+                    b1_words, b1_words32, sfb1_words, sfb1_pairs = (
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                 for tile_index in cutlass.range(
                     first_tile, tile_stop, tile_stride, unroll=1
                 ):
@@ -3293,6 +3671,16 @@ class Sm100BlockScaledGemm:
                         # Both CTAs scrub every SFB page. Each has only
                         # its contiguous BN/2 columns of the B payload.
                         half = v * (self.bn // 2)
+                    rap_int = (
+                        cutlass.Int32(rap.toint())
+                        if rap is not None
+                        else cutlass.Int32(0)
+                    )
+                    rbp_int = (
+                        cutlass.Int32(rbp.toint())
+                        if rbp is not None
+                        else cutlass.Int32(0)
+                    )
                     sides = (
                         _TransformSide(
                             lhs_transpose,
@@ -3305,7 +3693,7 @@ class Sm100BlockScaledGemm:
                             a_words,
                             a_words32,
                             a_bytes // self.stages,
-                            cutlass.Int32(rap.toint()),
+                            rap_int,
                             cute.cosize(ral),
                         ),
                         _TransformSide(
@@ -3319,10 +3707,34 @@ class Sm100BlockScaledGemm:
                             b_words,
                             b_words32,
                             b_bytes // self.stages,
-                            cutlass.Int32(rbp.toint()),
+                            rbp_int,
                             cute.cosize(rbl),
                         ),
                     )
+                    if cutlass.const_expr(self.dual_b):
+                        assert (
+                            b1_words is not None
+                            and b1_words32 is not None
+                            and sfb1_words is not None
+                            and sfb1_pairs is not None
+                        )
+                        sides = (
+                            *sides,
+                            _TransformSide(
+                                False,
+                                self.bn // 2 if self.paired_direct else self.bn,
+                                self.bk,
+                                half,
+                                sfb1_words,
+                                sfb1_pairs,
+                                cute.cosize(sbl) // self.stages // 4,
+                                b1_words,
+                                b1_words32,
+                                b_bytes // self.stages,
+                                cutlass.Int32(0),
+                                cute.cosize(rbl),
+                            ),
+                        )
                     for _ki in cutlass.range(self.kp // self.bk, unroll=1):
                         raw_state, ab_state = fold_stage(
                             ttid,
@@ -3339,6 +3751,11 @@ class Sm100BlockScaledGemm:
             if leader:
                 ra = mma.make_fragment_A(a)
                 rb = mma.make_fragment_B(b)
+                rb1 = (
+                    mma.make_fragment_B(b1)
+                    if cutlass.const_expr(self.dual_b and b1 is not None)
+                    else None
+                )
                 state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.stages
                 )
@@ -3349,6 +3766,7 @@ class Sm100BlockScaledGemm:
                     first_tile, tile_stop, tile_stride, unroll=1
                 ):
                     mma_sfb = tsb
+                    mma_sfb1 = tsb1
                     if cutlass.const_expr(self.bn % 128 == 64):
                         # Two N64 tiles share one prepared 128-row SFB chunk.
                         # The upper 64 rows start two Float32 TMEM columns past
@@ -3368,6 +3786,14 @@ class Sm100BlockScaledGemm:
                             ),
                             sb_layout,
                         )
+                        if cutlass.const_expr(self.dual_b):
+                            mma_sfb1 = cute.make_tensor(
+                                cute.recast_ptr(
+                                    tmem + c_columns + sa_columns + sb_columns + offset,
+                                    dtype=self.scale_dtype,
+                                ),
+                                sb_layout,
+                            )
                     c_pipe.producer_acquire(cstate)
                     # Overlapped slots alternate under one pipeline stage.
                     slot = (
@@ -3378,7 +3804,20 @@ class Sm100BlockScaledGemm:
                     tile_acc = cute.make_tensor(
                         tmem + slot * self.accumulator_pitch, c_layout
                     )
+                    tile_acc1 = (
+                        cute.make_tensor(
+                            tmem + slot * self.accumulator_pitch + self.bn, c_layout
+                        )
+                        if cutlass.const_expr(self.dual_b)
+                        else None
+                    )
                     mma.set(tcgen05.Field.ACCUMULATE, False)
+                    direct_mma_peek = self.direct_unfolded
+                    peek_full = (
+                        ab_pipe.consumer_try_wait(state)
+                        if cutlass.const_expr(direct_mma_peek)
+                        else cutlass.Boolean(False)
+                    )
                     for _ki in cutlass.range(k_count, unroll=1):
                         if cutlass.const_expr(
                             self.paired_direct
@@ -3394,7 +3833,7 @@ class Sm100BlockScaledGemm:
                                 ab_pipe.producer_get_barrier(state), state.phase
                             )
                         else:
-                            ab_pipe.consumer_wait(state)
+                            ab_pipe.consumer_wait(state, peek_full)
                         if cutlass.const_expr(
                             self.fused_scales and not self.sf_inplace
                         ):
@@ -3417,6 +3856,26 @@ class Sm100BlockScaledGemm:
                                 rb[None, None, kk, state.index],
                                 tile_acc,
                             )
+                            if cutlass.const_expr(self.dual_b):
+                                assert (
+                                    mma_sfb1 is not None
+                                    and tile_acc1 is not None
+                                    and rb1 is not None
+                                )
+                                if cutlass.const_expr(kk == 0):
+                                    assert sb1 is not None and tsb1 is not None
+                                    _scale_copy(sb1, tsb1, state.index, self.group)
+                                mma.set(
+                                    tcgen05.Field.SFB,
+                                    mma_sfb1[None, None, kk].iterator,
+                                )
+                                cute.gemm(
+                                    mma,
+                                    tile_acc1,
+                                    ra[None, None, kk, state.index],
+                                    rb1[None, None, kk, state.index],
+                                    tile_acc1,
+                                )
                             mma.set(tcgen05.Field.ACCUMULATE, True)
                         ab_pipe.consumer_release(state)
                         if cutlass.const_expr(
@@ -3425,6 +3884,10 @@ class Sm100BlockScaledGemm:
                             assert sf_pipe is not None
                             sf_pipe.consumer_release(state)
                         state.advance()
+                        if cutlass.const_expr(direct_mma_peek):
+                            peek_full = cutlass.Boolean(True)
+                            if _ki + 1 < k_count:
+                                peek_full = ab_pipe.consumer_try_wait(state)
                     c_pipe.producer_commit(cstate)
                     cstate.advance()
                 c_pipe.producer_tail(cstate)
@@ -3642,10 +4105,7 @@ class Sm100BlockScaledGemm:
             assert not (float_gate and self.gated_lane_pairs)
             if cutlass.const_expr(self.tma_output):
                 assert isinstance(d_layout, cute.ComposedLayout)
-                assert d_atom is not None
-                cp = cute.arch.alloc_smem(
-                    output.element_type, cute.cosize(d_layout), alignment=1024
-                )
+                assert d_atom is not None and cp is not None
                 shared_d = cute.make_tensor(
                     cute.recast_ptr(cp, d_layout.inner, dtype=output.element_type),
                     d_layout.outer,
@@ -3663,12 +4123,8 @@ class Sm100BlockScaledGemm:
                 shared_d, store_pipe, store_buffer = None, None, None
                 shared_c = None
             else:
+                assert cp is not None
                 shared_d, store_pipe, store_buffer = None, None, None
-                cp = cute.arch.alloc_smem(
-                    stage_type,
-                    128 * self.epi_n * self.epilogue_teams,
-                    alignment=128,
-                )
                 cl = cute.make_composed_layout(
                     cute.make_swizzle(3, 3, 3),
                     0,
@@ -3752,6 +4208,34 @@ class Sm100BlockScaledGemm:
                 destination = thread.partition_D(shared_c)
                 fragment = destination.shape
             regs = cute.make_rmem_tensor(fragment, cutlass.Float32)
+            regs1 = (
+                cute.make_rmem_tensor(fragment, cutlass.Float32)
+                if cutlass.const_expr(self.dual_b)
+                else None
+            )
+            # On dual-B with overlapping accumulator slots (e.g. NVFP4 e=32/16,
+            # MXFP4 e=16), only ONE of the two accumulators occupies the shared
+            # TMEM columns (acc_u for slot 0, acc_g for slot 1). Pre-reading
+            # those 1-2 overlapped chunks at step 0 lets c_pipe release before
+            # running any epilogue math or TMA store.
+            dual_b_ov_prefetch = cutlass.const_expr(
+                self.dual_b
+                and self.accumulator_overlap > 0
+                and self.shared_chunks in (2, 3)
+                and self.epilogue_teams == 1
+                and not self.prefetch_output_registers
+                and not early_release
+            )
+            regs_ov1 = (
+                cute.make_rmem_tensor(fragment, cutlass.Float32)
+                if cutlass.const_expr(dual_b_ov_prefetch)
+                else None
+            )
+            regs_ov2 = (
+                cute.make_rmem_tensor(fragment, cutlass.Float32)
+                if cutlass.const_expr(dual_b_ov_prefetch and self.shared_chunks == 3)
+                else None
+            )
             narrowed = cute.make_rmem_tensor(fragment, stage_type)
             if cutlass.const_expr(self.prefetch_output_registers):
                 full_regs = cute.make_rmem_tensor(
@@ -3870,6 +4354,17 @@ class Sm100BlockScaledGemm:
                     (128, self.epi_n),
                     (0, None),
                 )
+                if cutlass.const_expr(self.dual_b):
+                    current_acc1 = cute.make_tensor(
+                        tmem + slot * self.accumulator_pitch + self.bn, c_layout
+                    )
+                    current_c_tiles1 = cute.local_tile(
+                        transform_partitioned_tensor_layout(current_acc1),
+                        (128, self.epi_n),
+                        (0, None),
+                    )
+                else:
+                    current_c_tiles1 = None
                 if cutlass.const_expr(self.prefetch_output_registers):
                     assert full_regs is not None
                     for ni in cutlass.range_constexpr(self.bn // self.epi_n):
@@ -3885,7 +4380,9 @@ class Sm100BlockScaledGemm:
                     team,
                     chunks,
                     self.epilogue_teams,
-                    unroll_full=self.prefetch_output_registers,
+                    unroll_full=(
+                        self.prefetch_output_registers or self.tma_output or self.dual_b
+                    ),
                 ):
                     # The first slot shares its last columns, the second its
                     # first: each is drained from its shared end.
@@ -3898,32 +4395,166 @@ class Sm100BlockScaledGemm:
                         assert full_regs is not None
                         rounded = full_regs[None, None, None, ni].load() * alpha
                     else:
-                        cute.copy(
-                            copy,
-                            thread.partition_S(current_c_tiles[None, None, ni]),
-                            regs,
-                        )
-                        if cutlass.const_expr(early_release):
-                            # This team's only chunk of the tile.
-                            cute.arch.fence_view_async_tmem_load()
-                            c_pipe.consumer_release(cstate)
-                        elif cutlass.const_expr(self.accumulator_overlap != 0):
-                            # The shared columns are in the first chunks of
-                            # the drain. A thread says the stage is free
-                            # behind the last of them it reads, behind its
-                            # first chunk when it reads none; the stage is
-                            # free once every thread has said so. With a
-                            # team for each shared chunk that is every
-                            # thread's first chunk.
-                            if step == release_step:
+                        if cutlass.const_expr(dual_b_ov_prefetch):
+                            assert (
+                                current_c_tiles1 is not None
+                                and regs1 is not None
+                                and regs_ov1 is not None
+                            )
+                            if step == 0:
+                                cute.copy(
+                                    copy,
+                                    thread.partition_S(current_c_tiles[None, None, ni]),
+                                    regs,
+                                )
+                                cute.copy(
+                                    copy,
+                                    thread.partition_S(
+                                        current_c_tiles1[None, None, ni]
+                                    ),
+                                    regs1,
+                                )
+                                ni1 = 1 + (1 - slot) * (chunks - 3)
+                                if slot == 0:
+                                    cute.copy(
+                                        copy,
+                                        thread.partition_S(
+                                            current_c_tiles1[None, None, ni1]
+                                        ),
+                                        regs_ov1,
+                                    )
+                                else:
+                                    cute.copy(
+                                        copy,
+                                        thread.partition_S(
+                                            current_c_tiles[None, None, ni1]
+                                        ),
+                                        regs_ov1,
+                                    )
+                                if cutlass.const_expr(self.shared_chunks == 3):
+                                    assert regs_ov2 is not None
+                                    ni2 = 2 + (1 - slot) * (chunks - 5)
+                                    if slot == 0:
+                                        cute.copy(
+                                            copy,
+                                            thread.partition_S(
+                                                current_c_tiles1[None, None, ni2]
+                                            ),
+                                            regs_ov2,
+                                        )
+                                    else:
+                                        cute.copy(
+                                            copy,
+                                            thread.partition_S(
+                                                current_c_tiles[None, None, ni2]
+                                            ),
+                                            regs_ov2,
+                                        )
                                 cute.arch.fence_view_async_tmem_load()
                                 c_pipe.consumer_release(cstate)
+                            elif (
+                                step == 1
+                                or cutlass.const_expr(self.shared_chunks == 3)
+                                and step == 2
+                            ):
+                                if slot == 0:
+                                    cute.copy(
+                                        copy,
+                                        thread.partition_S(
+                                            current_c_tiles[None, None, ni]
+                                        ),
+                                        regs,
+                                    )
+                                else:
+                                    cute.copy(
+                                        copy,
+                                        thread.partition_S(
+                                            current_c_tiles1[None, None, ni]
+                                        ),
+                                        regs1,
+                                    )
+                            else:
+                                cute.copy(
+                                    copy,
+                                    thread.partition_S(current_c_tiles[None, None, ni]),
+                                    regs,
+                                )
+                                cute.copy(
+                                    copy,
+                                    thread.partition_S(
+                                        current_c_tiles1[None, None, ni]
+                                    ),
+                                    regs1,
+                                )
+                        else:
+                            cute.copy(
+                                copy,
+                                thread.partition_S(current_c_tiles[None, None, ni]),
+                                regs,
+                            )
+                            if cutlass.const_expr(self.dual_b):
+                                assert (
+                                    current_c_tiles1 is not None and regs1 is not None
+                                )
+                                cute.copy(
+                                    copy,
+                                    thread.partition_S(
+                                        current_c_tiles1[None, None, ni]
+                                    ),
+                                    regs1,
+                                )
+                            if cutlass.const_expr(early_release):
+                                # This team's only chunk of the tile.
+                                cute.arch.fence_view_async_tmem_load()
+                                c_pipe.consumer_release(cstate)
+                            elif cutlass.const_expr(self.accumulator_overlap != 0):
+                                # The shared columns are in the first chunks of
+                                # the drain. A thread says the stage is free
+                                # behind the last of them it reads, behind its
+                                # first chunk when it reads none; the stage is
+                                # free once every thread has said so. With a
+                                # team for each shared chunk that is every
+                                # thread's first chunk.
+                                if step == release_step:
+                                    cute.arch.fence_view_async_tmem_load()
+                                    c_pipe.consumer_release(cstate)
+                        if cutlass.const_expr(self.tma_output):
+                            assert store_pipe is not None
+                            if warp == 0:
+                                with cute.arch.elect_one():
+                                    store_pipe.producer_acquire()
                         if cutlass.const_expr(k_tiles is not None):
                             # No MMA wrote this accumulator: the sum is zero.
                             if k_count == 0:
                                 regs.fill(cutlass.Float32(0.0))
-                        rounded = regs.load() * alpha
-                    if cutlass.const_expr(len(output_scales) != 0):
+                        if cutlass.const_expr(self.epilogue_fn is not None):
+                            assert self.epilogue_fn is not None
+                            if cutlass.const_expr(self.dual_b):
+                                assert regs1 is not None
+                                if cutlass.const_expr(dual_b_ov_prefetch):
+                                    assert regs_ov1 is not None
+                                    if step == 1:
+                                        if slot == 0:
+                                            regs1.store(regs_ov1.load())
+                                        else:
+                                            regs.store(regs_ov1.load())
+                                    if cutlass.const_expr(self.shared_chunks == 3):
+                                        assert regs_ov2 is not None
+                                        if step == 2:
+                                            if slot == 0:
+                                                regs1.store(regs_ov2.load())
+                                            else:
+                                                regs.store(regs_ov2.load())
+                                rounded = cast(
+                                    "Any", self.epilogue_fn(regs.load(), regs1.load())
+                                )
+                            else:
+                                rounded = cast("Any", self.epilogue_fn(regs.load()))
+                        else:
+                            rounded = regs.load() * alpha
+                    if cutlass.const_expr(
+                        self.epilogue_fn is None and len(output_scales) != 0
+                    ):
                         assert (
                             not self.prefetch_output_registers
                             and len(output_scales) == 2
@@ -3952,17 +4583,21 @@ class Sm100BlockScaledGemm:
                                     factor = row_scale[row]
                                 regs[j] = (regs[j] * factor) * post
                             rounded = regs.load()
-                    for round_index in cutlass.range_constexpr(len(self.round_dtypes)):
-                        rounded = rounded.to(self.round_dtypes[round_index])
+                    if cutlass.const_expr(self.epilogue_fn is None):
+                        for round_index in cutlass.range_constexpr(
+                            len(self.round_dtypes)
+                        ):
+                            rounded = rounded.to(self.round_dtypes[round_index])
                     narrowed.store(rounded.to(stage_type))
                     if cutlass.const_expr(self.tma_output):
                         assert store_pipe is not None and store_buffer is not None
                         assert r2s_copy is not None and r2s_source is not None
                         assert r2s_target is not None
                         assert tma_shared is not None and tma_global is not None
-                        if warp == 0:
-                            with cute.arch.elect_one():
-                                store_pipe.producer_acquire()
+                        if cutlass.const_expr(self.prefetch_output_registers):
+                            if warp == 0:
+                                with cute.arch.elect_one():
+                                    store_pipe.producer_acquire()
                         epi_barrier.arrive_and_wait()
                         cute.copy(
                             r2s_copy,

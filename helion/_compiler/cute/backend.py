@@ -279,6 +279,7 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_constant_bits",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_bf16_roundtrip_f32x2",
         "_cute_erf_exact_f32x2",
         "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
@@ -1079,7 +1080,9 @@ def _detect_specialized_mma_loop(
             bm=_tcgen05_cp_async_a_mma_bm(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
             ),
-            bn=2 * bn if candidate.dual_b is not None else bn,
+            bn=2 * bn
+            if (candidate.dual_b is not None and not candidate.operands.swapped)
+            else bn,
             bk=cand_bk,
             config=config,
             input_device=lhs_val.device,
@@ -4118,6 +4121,10 @@ class CuteBackend(Backend):
             "_cute_sigmoid_approx_ftz_f32": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "sigmoid_approx_ftz_f32 as _cute_sigmoid_approx_ftz_f32"
+            ),
+            "_cute_bf16_roundtrip_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2"
             ),
             "_cute_silu_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "

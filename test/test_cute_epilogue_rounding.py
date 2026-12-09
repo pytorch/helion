@@ -106,6 +106,7 @@ def _render(
     )
     namespace = {
         "values": values,
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
         "cutlass": SimpleNamespace(
             Float16=torch.float16, BFloat16=torch.bfloat16, Float32=torch.float32
         ),
@@ -215,6 +216,7 @@ def test_auxiliary_arithmetic_rounds_before_a_later_expression(
     values = torch.linspace(-3.125, 3.125, 64).reshape(4, 16).to(dtype)
     namespace = {
         "values": values,
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
         "cutlass": SimpleNamespace(
             Float16=torch.float16, BFloat16=torch.bfloat16, Float32=torch.float32
         ),

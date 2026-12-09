@@ -47,14 +47,17 @@ from ...language.matmul_ops import dot_scaled
 from ..compile_environment import CompileEnvironment
 from ..mxfp8 import unmask_zero_operand
 from .block_scaled_config import extent_hint
+from .block_scaled_config import tma_output_supported
 from .block_scaled_k_prefix import k_prefix_block
 from .block_scaled_k_prefix import same_k_prefix
+from .block_scaled_match import is_zero_float32_carry
 from .block_scaled_provenance import IntegerRecipe
 from .block_scaled_provenance import PackedOperand
 from .block_scaled_provenance import _plain_load
 from .block_scaled_provenance import index_dimensions
 from .block_scaled_provenance import integer_recipe
 from .block_scaled_provenance import packed_subscript_coordinate
+from .block_scaled_provenance import same_packed_operand
 from .block_scaled_window_program import match_window_program
 
 if TYPE_CHECKING:
@@ -85,12 +88,18 @@ BLOCK_SCALED_PAIRED_FORMS_ABI = 1
 # coordinate (no tile owns the K groups of a whole-K contraction).
 GROUP_ELEMENTS = 32
 GROUP_AXIS = -1
-_SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
+_E8M0_SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
+_NVFP4_SCALE_DTYPES = (torch.float8_e4m3fn,)
+_FP4_DATA_DTYPES = (torch.float4_e2m1fn_x2, torch.uint8)
 
 
 @dataclass(frozen=True)
 class ScaledDot:
-    """One whole-K E4M3 contraction: ``node`` is its FP32 result.
+    """One whole-K block-scaled ``hl.dot_scaled`` contraction: ``node`` is its FP32 result.
+
+    Supports ``"mxfp8"`` (E4M3 data + E8M0 scales, 32 K/group), ``"mxfp4"``
+    (packed E2M1 data + E8M0 scales, 32 K/group), and ``"nvfp4"`` (packed E2M1
+    data + unsigned UE4M3 scales, 16 K/group).
 
     An operand's ``byte_indices`` holds one entry, the recipes of the data
     subscripts in front of the full K slice; ``scale_indices`` are those of
@@ -107,14 +116,31 @@ class ScaledDot:
     # over their rows, and their scales under the same test of the scale
     # groups (``block_scaled_k_prefix``); None for plain loads.
     k_mask: Node | None = None
+    # ``"mxfp8"``, ``"mxfp4"``, or ``"nvfp4"``.
+    format: str = "mxfp8"
+
+    @property
+    def group_elements(self) -> int:
+        return 16 if self.format == "nvfp4" else 32
+
+    @property
+    def group_bytes(self) -> int:
+        if self.format == "nvfp4":
+            return 8
+        if self.format == "mxfp4":
+            return 16
+        return 32
 
 
 def _row_major(
-    node: object, *, k_leading: bool = False
+    node: object,
+    *,
+    k_leading: bool = False,
+    data_dtypes: tuple[torch.dtype, ...] = (torch.float8_e4m3fn,),
 ) -> tuple[Node, list[object], Node | None] | None:
-    """An E4M3 load over the complete K axis, its other subscripts and the
-    test of the K axis it is masked by (None for a plain load): K is the last
-    subscript, or with ``k_leading`` the one in front of the row tile."""
+    """A packed or FP8 load over the complete K axis, its other subscripts and
+    the test of the K axis it is masked by (None for a plain load): K is the
+    last subscript, or with ``k_leading`` the one in front of the row tile."""
     load = unmask_zero_operand(node)
     if (
         not isinstance(load, torch.fx.Node)
@@ -126,7 +152,7 @@ def _row_major(
     ):
         return None
     tensor = load.args[0].meta.get("val")
-    if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float8_e4m3fn:
+    if not isinstance(tensor, torch.Tensor) or tensor.dtype not in data_dtypes:
         return None
     indices = load.args[1]
     if not isinstance(indices, (list, tuple)) or len(indices) < 2:
@@ -152,7 +178,11 @@ def _row_major(
     return load, [index for at, index in enumerate(indices) if at != position], test
 
 
-def _scale_load(scale: object, k_test: Node | None) -> Node | None:
+def _scale_load(
+    scale: object,
+    k_test: Node | None,
+    scale_dtypes: tuple[torch.dtype, ...] = _E8M0_SCALE_DTYPES,
+) -> Node | None:
     """The gathered scale bytes of an operand: a plain load, or under the K
     test of the data the same test of the scale groups, broadcast over the
     rows."""
@@ -160,7 +190,7 @@ def _scale_load(scale: object, k_test: Node | None) -> Node | None:
         return next(
             (
                 load
-                for dtype in _SCALE_DTYPES
+                for dtype in scale_dtypes
                 if (load := _plain_load(scale, dtype)) is not None
             ),
             None,
@@ -178,7 +208,7 @@ def _scale_load(scale: object, k_test: Node | None) -> Node | None:
     mask = scale.args[2]
     if (
         not isinstance(tensor, torch.Tensor)
-        or tensor.dtype not in _SCALE_DTYPES
+        or tensor.dtype not in scale_dtypes
         or not isinstance(mask, torch.fx.Node)
         or mask.target is not view_ops.subscript
         or len(mask.args) != 2
@@ -217,13 +247,19 @@ def _gathered_axes(
 
 
 def _operand(
-    data: object, scale: object, env: CompileEnvironment, *, k_leading: bool = False
+    data: object,
+    scale: object,
+    env: CompileEnvironment,
+    *,
+    k_leading: bool = False,
+    data_dtypes: tuple[torch.dtype, ...] = (torch.float8_e4m3fn,),
+    scale_dtypes: tuple[torch.dtype, ...] = _E8M0_SCALE_DTYPES,
 ) -> tuple[PackedOperand, Node | None] | None:
-    loaded = _row_major(data, k_leading=k_leading)
+    loaded = _row_major(data, k_leading=k_leading, data_dtypes=data_dtypes)
     if loaded is None:
         return None
     load, leading, k_test = loaded
-    scale_load = _scale_load(scale, k_test)
+    scale_load = _scale_load(scale, k_test, scale_dtypes=scale_dtypes)
     if scale_load is None:
         return None
     tensor = load.args[0].meta["val"]  # pyrefly: ignore [missing-attribute]
@@ -275,45 +311,49 @@ def _operand(
     return operand, k_test
 
 
-def match_scaled_dot(graphs: Sequence[GraphInfo], ir: DeviceIR) -> ScaledDot | None:
-    """The single root's only ``dot_scaled``, when it is a whole-K E4M3
-    contraction of two row-major operands with gathered scale bytes."""
-    if len(ir.root_ids) != 1 or len(ir.phases) != 1:
-        return None
-    dots = [
-        node
-        for info in graphs
-        for node in info.graph.find_nodes(op="call_function", target=dot_scaled)
-    ]
-    root = graphs[ir.root_ids[0]]
-    if len(dots) != 1 or dots[0].graph is not root.graph:
-        return None
-    dot = dots[0]
+def _match_single_scaled_dot(dot: Node, env: CompileEnvironment) -> ScaledDot | None:
     if (
         len(dot.args) != 8
         or dot.kwargs
-        or dot.args[2] != "e4m3"
-        or dot.args[5] != "e4m3"
-        or dot.args[6] is not None
+        or dot.args[2] not in ("e4m3", "e2m1")
+        or dot.args[5] != dot.args[2]
+        or (dot.args[6] is not None and not is_zero_float32_carry(dot.args[6]))
         or dot.args[7] not in (None, torch.float32)
         or dot.meta["val"].dtype != torch.float32
     ):
         return None
+    is_fp4 = dot.args[2] == "e2m1"
+    data_dtypes: tuple[torch.dtype, ...] = (
+        _FP4_DATA_DTYPES if is_fp4 else (torch.float8_e4m3fn,)
+    )
+    scale_dtypes: tuple[torch.dtype, ...] = (
+        (*_E8M0_SCALE_DTYPES, *_NVFP4_SCALE_DTYPES) if is_fp4 else _E8M0_SCALE_DTYPES
+    )
     rhs = unmask_zero_operand(dot.args[3])
     if not isinstance(rhs, torch.fx.Node):
         return None
     # ``w[e, n, :].T`` reads K-contiguous rows; a plain ``w[e, :, n]`` reads
-    # the same kind of matrix along its leading axis.
+    # the same kind of matrix along its leading axis (E4M3 only; FP4 tcgen05
+    # requires both operands K-major).
     transposed = rhs.target is torch.ops.aten.permute.default
     if transposed and (rhs.args[1:] != ([1, 0],) or rhs.kwargs):
         return None
-    env = CompileEnvironment.current()
-    lhs_operand = _operand(dot.args[0], dot.args[1], env)
+    if is_fp4 and not transposed:
+        return None
+    lhs_operand = _operand(
+        dot.args[0],
+        dot.args[1],
+        env,
+        data_dtypes=data_dtypes,
+        scale_dtypes=scale_dtypes,
+    )
     rhs_operand = _operand(
         rhs.args[0] if transposed else rhs,
         dot.args[4],
         env,
         k_leading=not transposed,
+        data_dtypes=data_dtypes,
+        scale_dtypes=scale_dtypes,
     )
     if (
         lhs_operand is None
@@ -324,13 +364,66 @@ def match_scaled_dot(graphs: Sequence[GraphInfo], ir: DeviceIR) -> ScaledDot | N
         or lhs_operand[1] is not rhs_operand[1]
     ):
         return None
+    if is_fp4:
+        lhs_e8m0 = lhs_operand[0].scale.dtype in _E8M0_SCALE_DTYPES
+        rhs_e8m0 = rhs_operand[0].scale.dtype in _E8M0_SCALE_DTYPES
+        if lhs_e8m0 != rhs_e8m0:
+            return None
+        fmt = "mxfp4" if lhs_e8m0 else "nvfp4"
+    else:
+        fmt = "mxfp8"
     return ScaledDot(
         dot,
         lhs_operand[0],
         rhs_operand[0],
         rhs_k_leading=not transposed,
         k_mask=lhs_operand[1],
+        format=fmt,
     )
+
+
+def match_scaled_dots(
+    graphs: Sequence[GraphInfo], ir: DeviceIR
+) -> tuple[ScaledDot, ...]:
+    """Match one whole-K ``hl.dot_scaled``, or two sharing one ``(A, scale_a)``."""
+    if len(ir.root_ids) != 1 or len(ir.phases) != 1:
+        return ()
+    dots = [
+        node
+        for info in graphs
+        for node in info.graph.find_nodes(op="call_function", target=dot_scaled)
+    ]
+    root = graphs[ir.root_ids[0]]
+    if len(dots) not in (1, 2) or any(d.graph is not root.graph for d in dots):
+        return ()
+    env = CompileEnvironment.current()
+    matched = [_match_single_scaled_dot(dot, env) for dot in dots]
+    if any(m is None for m in matched):
+        return ()
+    results = tuple(m for m in matched if m is not None)
+    if len(results) == 2:
+        m0, m1 = results
+        if (
+            m0.format != m1.format
+            or not same_packed_operand(m0.lhs, m1.lhs)
+            or m0.rhs.row_axis != m1.rhs.row_axis
+            or m0.rhs_k_leading
+            or m1.rhs_k_leading
+            or m0.k_mask is not None
+            or m1.k_mask is not None
+            or m0.lhs.tensor.ndim != 2
+            or m0.rhs.tensor.ndim != 2
+            or m1.rhs.tensor.ndim != 2
+        ):
+            return ()
+    return results
+
+
+def match_scaled_dot(graphs: Sequence[GraphInfo], ir: DeviceIR) -> ScaledDot | None:
+    """The single root's only ``dot_scaled``, when it is a whole-K E4M3 or E2M1
+    contraction of two row-major operands with gathered scale bytes."""
+    matched = match_scaled_dots(graphs, ir)
+    return matched[0] if len(matched) == 1 else None
 
 
 def group_coordinate(recipe: IntegerRecipe, groups: int) -> IntegerRecipe | None:
@@ -369,13 +462,13 @@ def group_coordinate(recipe: IntegerRecipe, groups: int) -> IntegerRecipe | None
 
 
 def expose_scaled_dot(device_ir: DeviceIR) -> bool:
-    """Open the native search choice for a batched whole-K MXFP8 contraction.
+    """Open the native search choice for a whole-K ``hl.dot_scaled`` contraction
+    (batched MXFP8, or 2-D NVFP4 / MXFP4 / MXFP8 with blocked scale atoms).
 
-    Only where a batch is offered (``block_scaled_mma.batch_offered``: the
-    kernel holds no statement with an effect beside the contraction's own
-    stores); any other kernel is bound as without this form. Beyond that
-    only the shape of the operation is known here. Lowering still proves the
-    batch index of every operand, the scale layout, the store and its bounds.
+    Only where no statement with an effect sits beside the contraction's own
+    stores (``block_scaled_mma.batch_offered``); any other kernel is bound as
+    without this form. Beyond that only the shape of the operation is known
+    here. Lowering still proves the scale layout, the store and its bounds.
     """
     env = CompileEnvironment.current()
     spec = env.config_spec
@@ -386,19 +479,49 @@ def expose_scaled_dot(device_ir: DeviceIR) -> bool:
         or len(device_ir.grid_block_ids) != 1
     ):
         return False
-    match = match_scaled_dot(device_ir.graphs, device_ir)
-    if match is None:
+    matches = match_scaled_dots(device_ir.graphs, device_ir)
+    if not matches:
         return False
+    match = matches[0]
+    dual_b = len(matches) == 2
     axes = tuple(env.canonical_block_id(axis) for axis in device_ir.grid_block_ids[0])
     stores = device_ir.graphs[device_ir.root_ids[0]].graph.find_nodes(
         op="call_function", target=memory_ops.store
     )
-    if len(axes) != 3 or axes[1:] != (match.lhs.row_axis, match.rhs.row_axis):
-        return False
     # ``block_scaled_mma`` imports this module: the rule is imported at
     # the call.
     from .block_scaled_mma import batch_offered
 
+    if len(axes) == 2 and axes == (match.lhs.row_axis, match.rhs.row_axis):
+        cap = spec.target_device_capability
+        if cap is not None and cap[0] == 12 and match.format in ("nvfp4", "mxfp4"):
+            # Let SM120's own warp-MMA NVFP4 path evaluate 2-D FP4 dots.
+            return False
+        if (
+            match.k_mask is not None
+            or match.rhs_k_leading
+            or len(stores) != 1
+            or match.lhs.tensor.ndim != 2
+            or match.rhs.tensor.ndim != 2
+            or (
+                isinstance(stores[0].args[1], (list, tuple))
+                and len(stores[0].args[1]) != 2
+            )
+            or not batch_offered(device_ir, env)
+        ):
+            return False
+        spec.cute_scaled_mma_available = True
+        spec.tcgen05.direct_2d_scaled_offered = True
+        spec.tcgen05.direct_2d_dot_format = match.format
+        spec.tcgen05.direct_2d_dual_b = dual_b
+        return True
+    if (
+        dual_b
+        or match.format != "mxfp8"
+        or len(axes) != 3
+        or axes[1:] != (match.lhs.row_axis, match.rhs.row_axis)
+    ):
+        return False
     program = match_window_program(list(stores), env)
     if not batch_offered(device_ir, env, window_program=program is not None):
         return False
@@ -525,3 +648,64 @@ def batched_dot_shape(
     ):
         return None
     return batches, m, n, k
+
+
+def direct_2d_shape_and_dtype(
+    env: CompileEnvironment, device_ir: DeviceIR, *, allow_static: bool = False
+) -> tuple[int, int, int, torch.dtype, bool] | None:
+    """(M, N, K, output_dtype, allow_tma_output) of an exposed 2-D block-scaled
+    kernel (whole-K ``hl.dot_scaled`` or explicit 2-D ``scaled_contraction``)."""
+    spec = env.config_spec
+    fmt = spec.tcgen05.direct_2d_dot_format
+    grid = spec.kernel_grid_fact
+    exact = env.exact_input_metadata_holds()
+    if (
+        not (spec.tcgen05.direct_2d_scaled_offered or fmt is not None)
+        or not (exact or (allow_static and env.settings.static_shapes))
+        or grid is None
+        or len(spec.matmul_facts) not in (1, 2)
+        or len(device_ir.root_ids) != 1
+    ):
+        return None
+    root_graph = device_ir.graphs[device_ir.root_ids[0]].graph
+    stores = root_graph.find_nodes(op="call_function", target=memory_ops.store)
+    if len(stores) != 1 or not isinstance(stores[0].args[0], torch.fx.Node):
+        return None
+    out_val = stores[0].args[0].meta.get("val")
+    if not isinstance(out_val, torch.Tensor):
+        return None
+    fact = spec.matmul_facts[0]
+    if fact.m_block_id is None or fact.n_block_id is None:
+        return None
+    blocks = [env.block_sizes[axis] for axis in (fact.m_block_id, fact.n_block_id)]
+    if not all(isinstance(block.size, (int, torch.SymInt)) for block in blocks):
+        return None
+    m, n = (extent_hint(env, block.numel, exact=exact) for block in blocks)
+    if fmt is not None:
+        dots = root_graph.find_nodes(op="call_function", target=dot_scaled)
+        if len(dots) not in (1, 2):
+            return None
+        data_dtypes: tuple[torch.dtype, ...] = (
+            _FP4_DATA_DTYPES if fmt in ("nvfp4", "mxfp4") else (torch.float8_e4m3fn,)
+        )
+        loaded = _row_major(dots[0].args[0], data_dtypes=data_dtypes)
+        if loaded is None:
+            return None
+        tensor = loaded[0].args[0].meta["val"]  # pyrefly: ignore [missing-attribute]
+        k_raw = extent_hint(env, tensor.shape[-1], exact=exact)
+        if k_raw is None:
+            return None
+        k = k_raw * 2 if fmt in ("nvfp4", "mxfp4") else k_raw
+    else:
+        k = fact.static_k
+    if m is None or m <= 1 or n is None or n <= 1 or k is None or k <= 0:
+        return None
+    allow_tma = tma_output_supported(
+        out_val,
+        m,
+        n,
+        env,
+        resolve=lambda v: extent_hint(env, v, exact=exact),
+        is_fresh=out_val not in env.input_sources,
+    )
+    return m, n, k, out_val.dtype, allow_tma

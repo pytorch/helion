@@ -408,7 +408,7 @@ def test_fused_consumer_triggers_its_dependents_early() -> None:
         r"\s*cute\.arch\.griddepcontrol_launch_dependents\(\)",
         source,
     )
-    assert triggers == ["self.pdl and self.fused"]
+    assert triggers == ["self.pdl and self.in_place_operands"]
     alloc = source.index("allocator.wait_for_alloc()")
     init = source.index("pipeline_init_wait(")
     trigger = source.index("griddepcontrol_launch_dependents()")
