@@ -872,10 +872,12 @@ class Settings(_Settings):
             "enable_fp_fusion=False and CuTe with libNVVM's -fma=0, and CuTe's "
             "own FMA-forming rewrites skip it (its attention templates keep the "
             "FMAs they write). An FMA the program asks for "
-            "(torch.addcmul) and the internal steps of math functions (exp, erf, "
-            "IEEE division) stay fused. Triton, Gluon and CuTe only: other "
-            "backends raise for False. Set HELION_FP_CONTRACTION=0 to disable "
-            "contraction."
+            "(torch.addcmul, which Inductor lowers to one on CUDA and XPU; Metal "
+            "rounds its product) and the internal steps of math functions (exp, "
+            "erf, IEEE division) stay fused. Metal compiles the kernel under "
+            "#pragma clang fp contract(off) and its own FMA fusion skips it. "
+            "Triton, Gluon, CuTe and Metal only: other backends raise for "
+            "False. Set HELION_FP_CONTRACTION=0 to disable contraction."
         ),
         "split_k_reduction": (
             "The split-K reductions the compiler may introduce into a dot's K loop: "

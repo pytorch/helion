@@ -51,6 +51,17 @@ def _compiled_msl(module: ModuleType) -> str:
     return msl
 
 
+@helion.kernel(backend="metal", static_shapes=True, fp_contraction=False)
+def mul_add_without_contraction(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+) -> torch.Tensor:
+    """``a * b + c``, each rounded on its own (``fp_contraction=False``)."""
+    out = torch.empty_like(a)
+    for tile in hl.tile(a.size(0)):
+        out[tile] = a[tile] * b[tile] + c[tile]
+    return out
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def lane_copy(load_run: torch.Tensor) -> torch.Tensor:
     """A copy whose input is named like a vector run's temporary (``load_run``
