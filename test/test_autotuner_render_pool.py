@@ -267,14 +267,17 @@ def _fail_in_child(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    setup: object = None,
 ) -> None:
-    """Fork target standing in for a render that fails in the worker only."""
+    """Fork target standing in for a render that fails in the worker only,
+    with an error of several lines, as a lowering error's is."""
+    error = "RuntimeError: tensor data is not readable here\n\nWhile processing:\n  x"
     render_pool._write_result_file(
         result_path,
         {
             "status": "error",
-            "error": "RuntimeError: tensor data is not readable here",
-            "traceback": "Traceback\nRuntimeError: tensor data is not readable here",
+            "error": error,
+            "traceback": f"Traceback\n{error}",
         },
     )
     os._exit(1)
@@ -286,6 +289,7 @@ def _sleep_in_child(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    setup: object = None,
 ) -> None:
     """Fork target standing in for a worker that does not finish."""
     time.sleep(600)
@@ -298,6 +302,7 @@ def _leave_a_deaf_sleeper(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    setup: object = None,
 ) -> None:
     """Fork target standing in for a worker whose code generation started a
     process that ignores SIGTERM."""
@@ -349,6 +354,7 @@ def _leave_malformed_result(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    setup: object = None,
 ) -> None:
     """Fork target standing in for a worker whose result loads and is not
     what a render leaves: a source without its record and time."""
@@ -377,7 +383,10 @@ def _stub_pool(tmp: str, count: int = 1, **kwargs: object) -> RenderAhead:
         settings=SimpleNamespace(print_output_code=False),
         to_triton_code=_generate_code_collecting_garbage,
         env=SimpleNamespace(
-            backend=SimpleNamespace(render_record=lambda kernel, config: None)
+            backend=SimpleNamespace(
+                render_record=lambda kernel, config: None,
+                render_worker_setup=lambda kernel: None,
+            )
         ),
     )
     counter = iter(range(count))
@@ -1254,10 +1263,11 @@ class TestRenderPool(TestCase):
             facts: object,
             result_path: str,
             shape_state: object = None,
+            setup: object = None,
         ) -> None:
             if config == slow:
                 time.sleep(3600)
-            real_render(kernel, config, facts, result_path, shape_state)  # pyrefly: ignore[bad-argument-type]
+            real_render(kernel, config, facts, result_path, shape_state, setup)  # pyrefly: ignore[bad-argument-type]
 
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
         log = Mock(wraps=provider.log)
@@ -1344,6 +1354,7 @@ class TestRenderPool(TestCase):
             facts: object,
             result_path: str,
             shape_state: object = None,
+            setup: object = None,
         ) -> None:
             # A result with a record of the backend that the searching
             # process cannot unpickle: its class is not importable there.
@@ -1835,7 +1846,7 @@ class TestRenderPoolTriton(TestCase):
         bound, args = _make_bound(autotune_baseline_fn=None)
         backend = bound.config_spec.backend  # pyrefly: ignore[missing-attribute]
         # onlyBackends(["triton"]) also runs under TileIR, whose code
-        # generation (like Gluon's) was not measured and renders in the parent.
+        # generation was not measured and renders in the parent.
         workers = backend.name == "triton"
         self.assertEqual(backend.supports_parallel_render(), workers)
         # A backend derived from Triton's (helion.backend_api) may keep state
@@ -2062,13 +2073,16 @@ class TestRenderPoolTriton(TestCase):
             facts: object,
             result_path: str,
             shape_state: object = None,
+            setup: object = None,
         ) -> None:
             """Fork target: every other config fails in the worker; the ones
             between render there to a state the parent does not have."""
             if repr(config) in failing:
                 _fail_in_child(kernel, config, facts, result_path)
             else:
-                render(kernel, config, facts, result_path, lambda kernel: "changed")  # pyrefly: ignore[bad-argument-type]
+                render(
+                    kernel, config, facts, result_path, lambda kernel: "changed", setup
+                )  # pyrefly: ignore[bad-argument-type]
 
         pools = _record_pools()
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
@@ -2105,9 +2119,11 @@ class TestRenderPoolTriton(TestCase):
         # Every worker fails where the parent renders fine: the parent renders
         # each config itself, and gives the workers up after the streak.
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        log = Mock(wraps=provider.log)
         with (
             patch.object(render_pool, "_render_in_child", _fail_in_child),
             patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(provider, "log", log),
             patch.object(
                 LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
             ),
@@ -2116,3 +2132,8 @@ class TestRenderPoolTriton(TestCase):
         self.assertEqual([r.status for r in results], ["ok"] * 3)
         self.assertEqual(parent_renders.call_count, 3)
         self.assertTrue(provider._render_pool_unavailable)
+        # The warning names the exception the workers raised, not the last
+        # line of its message.
+        warnings = [str(call.args[0]) for call in log.warning.call_args_list]
+        (streak,) = [m for m in warnings if m.startswith("Render workers fail")]
+        self.assertIn("last: RuntimeError: tensor data is not readable here)", streak)
