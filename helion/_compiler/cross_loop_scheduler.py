@@ -3301,8 +3301,10 @@ class _WaitPlacement:
 
     def __init__(self, dependency_graph: TileDependencyGraph | None = None) -> None:
         self.by_root: dict[int, list[tuple[int, int]]] = {}
-        # Per dependency id: the allocation its consumer access reads.
+        # Per dependency id: the allocation its consumer access reads, and
+        # its producer root.
         self.allocation: dict[int, int] = {}
+        self.producer_root: dict[int, int] = {}
         if dependency_graph is None:
             return
         for access in dependency_graph.accesses:
@@ -3314,6 +3316,7 @@ class _WaitPlacement:
                 self.allocation[dependency.dependency_id] = dependency_graph.accesses[
                     dependency.consumer_access_id
                 ].allocation_id
+                self.producer_root[dependency.dependency_id] = edge.producer_root
 
     def first(self, root: int, obligations: Iterable[DependencyObligation]) -> int:
         """Where ``root``'s wait for ``obligations`` goes."""
@@ -3326,6 +3329,71 @@ class _WaitPlacement:
             ),
             default=_NEVER,
         )
+
+
+def _split_by_covers(
+    counters: tuple[ReadinessCounterPlan, ...],
+    wait_placement: _WaitPlacement,
+    root_domains: tuple[CoordinateDomain, ...],
+) -> tuple[ReadinessCounterPlan, ...]:
+    """Split each counter whose waits allocation covers place (no
+    continuation, which does not wait; no nested-site consumer, whose wait its
+    site places) into one counter per set of producers feeding the same
+    allocations in every consumer, each with the counter's keys: each wait
+    then sits at the first read of what it orders.  The consumers wait on
+    every piece, so the pieces order what the counter ordered."""
+    allocation = wait_placement.allocation
+    result: list[ReadinessCounterPlan] = []
+    for counter in counters:
+        producers = {p.producer_root: p for p in counter.producers}
+        owner = {
+            o: wait_placement.producer_root.get(o[0])
+            for c in counter.consumers
+            for o in c.covered_obligations
+        }
+        if (
+            counter.continuation_consumer_index is not None
+            or any(c.consumer_site_id is not None for c in counter.consumers)
+            or len(producers) != len(counter.producers)
+            or not set(owner.values()) <= producers.keys()
+        ):
+            result.append(counter)
+            continue
+        pieces: dict[tuple[frozenset[int], ...], list[ReadinessProducer]] = {}
+        for root, producer in producers.items():
+            covers = tuple(
+                frozenset(
+                    allocation[o[0]] for o in c.covered_obligations if owner[o] == root
+                )
+                for c in counter.consumers
+            )
+            pieces.setdefault(covers, []).append(producer)
+        split = []
+        for piece in pieces.values():
+            roots = {p.producer_root for p in piece}
+            consumers = tuple(
+                dataclasses.replace(
+                    c,
+                    covered_obligations=frozenset(
+                        o for o in c.covered_obligations if owner[o] in roots
+                    ),
+                )
+                for c in counter.consumers
+                if any(owner[o] in roots for o in c.covered_obligations)
+            )
+            split.append(
+                dataclasses.replace(
+                    counter, producers=tuple(piece), consumers=consumers
+                )
+            )
+        if len(split) > 1 and all(
+            _supports_emitted_counter_plan_lowering(piece, root_domains)
+            for piece in split
+        ):
+            result.extend(split)
+        else:
+            result.append(counter)
+    return tuple(result)
 
 
 def _barrier_cover(
@@ -4088,6 +4156,22 @@ def build_static_pipeline_plan(
                     "the requested dynamic cross-loop pipeline does not admit a "
                     "progress-safe cross-loop schedule"
                 )
+        # Last, after the all-to-all rule and the continuations (which see
+        # whole events): the waits allocation covers place split by cover.
+        split = _merged_identical_counters(
+            _split_by_covers(proposal.readiness_counters, wait_placement, root_domains),
+            charge,
+        )
+        if split != proposal.readiness_counters:
+            proposal = (
+                try_plan(
+                    split,
+                    proposal.root_barrier_edges,
+                    proposal.barrier_cover_sources,
+                    proposal.dispatch_mode,
+                )
+                or proposal
+            )
         barrier_reasons, form_failures = _barrier_reasons(
             proposal,
             obligations_by_root_pair,
