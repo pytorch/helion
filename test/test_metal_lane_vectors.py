@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import re
 import unittest
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -15,6 +17,7 @@ from helion._compiler.metal.lane_fold import BF16_CAST
 from helion._compiler.metal.lane_fold import BF16_TRUNC
 from helion._compiler.metal.lane_fold import MASKED_LOAD
 from helion._compiler.metal.lane_vectors import VECTOR_ALIGNED
+from helion._compiler.metal.lane_vectors import VECTOR_BF16_BITS
 from helion._compiler.metal.lane_vectors import VECTOR_LOADS
 from helion._compiler.metal.lane_vectors import VECTOR_STORE
 from helion._compiler.metal.mpp_matmul import ROUND
@@ -67,6 +70,74 @@ def scale_rows_then_mark(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def add_every_other(x: torch.Tensor) -> torch.Tensor:
+    """A row of x plus x read at twice the column: one load of x at unit
+    stride, one stepping two elements per lane."""
+    r, h = x.size()
+    out = torch.empty([r, h // 2], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h // 2]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] + x[tile_r, tile_c.index * 2]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Each row of x summed into out: x loads in an accumulating lane loop,
+    out stores after it."""
+    r, h = x.size()
+    for tile_r in hl.tile(r):
+        acc = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_c in hl.tile(h):
+            acc = acc + x[tile_r, tile_c].float().sum(-1)
+        out[tile_r] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def pair_sums_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Each row of x, read at the column and at twice it, summed into out:
+    one load to vectorize and one stepping two elements per lane, both in
+    one accumulating lane loop."""
+    r, h = x.size()
+    for tile_r in hl.tile(r):
+        acc = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_c in hl.tile(h // 2):
+            pair = x[tile_r, tile_c].float() + x[tile_r, tile_c.index * 2].float()
+            acc = acc + pair.sum(-1)
+        out[tile_r] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def strided_copy_and_sum(
+    x: torch.Tensor, scratch: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """x read at twice the column, stored to scratch at the column and summed
+    into out: a store run and a scalar load in one accumulating lane loop."""
+    r, h = scratch.size()
+    for tile_r in hl.tile(r):
+        acc = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_c in hl.tile(h):
+            v = x[tile_r, tile_c.index * 2]
+            scratch[tile_r, tile_c] = v
+            acc = acc + v.float().sum(-1)
+        out[tile_r] = acc.to(out.dtype)
+    return out
+
+
+def _overlapping_rows() -> tuple[torch.Tensor, ...]:
+    """x, w, an output apart from x, and one on a distinct storage over x's
+    bytes, a row into them."""
+    memory = bytearray(9 * 1000 * 2)
+    x = torch.frombuffer(memory, dtype=torch.float16, count=8 * 1000).view(8, 1000)
+    alias = torch.frombuffer(
+        memory, dtype=torch.float16, count=8 * 1000, offset=1000 * 2
+    ).view(8, 1000)
+    assert alias.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    return x, torch.randn(1000).half(), torch.empty(8, 1000).half(), alias
+
+
 def _calls(msl: str, name: str) -> int:
     """The calls of preamble helper ``name`` in the kernel's body."""
     return len(re.findall(rf"\b{name}\(", msl[msl.index("kernel void") :]))
@@ -101,10 +172,13 @@ class TestLaneVectors(unittest.TestCase):
         with CompileEnvironment(torch.device("cpu"), helion.Settings(backend="metal")):
             reserved = CompileEnvironment.current().backend.reserved_device_names()
         helpers = {BF16_CAST, BF16_TRUNC, MASKED_LOAD, ROUND, VECTOR_ALIGNED}
+        helpers |= {VECTOR_BF16_BITS}
         assert helpers | VECTOR_LOADS | {VECTOR_STORE} <= reserved
         # Metal's type names and the other words the MSL spells unqualified.
         assert {"uint", "uint3", "float2", "bfloat4", "half"} <= reserved
-        assert {"device", "new", "vec", "int32_t", "tensor", "metal"} <= reserved
+        assert {"device", "new", "vec", "as_type", "int32_t", "tensor", "metal"} <= (
+            reserved
+        )
 
     def test_an_input_named_like_a_helper_is_renamed(self) -> None:
         x = torch.empty(7, dtype=torch.float32)
@@ -200,10 +274,109 @@ class TestLaneVectors(unittest.TestCase):
         self.assertNotIn("_helion_vload4", msl)
         self.assertNotIn("_helion_vstore4", msl)
 
-    def test_bfloat_keeps_its_lanes(self) -> None:
+    def test_bfloat_moves_as_its_bits(self) -> None:
+        """A bfloat run moves its elements' bits: ``ushort`` arrays, each
+        buffer through ``_helion_bf16_bits``, each element ``as_type``."""
         x, w = torch.randn(8, 1000).bfloat16(), torch.randn(1000).bfloat16()
         msl = render_msl(lane_scale_rows, (x, w), LANES_4)
-        self.assertNotIn("_helion_vload4", msl)
+        body = msl[msl.index("kernel void") :]
+        self.assertEqual(_calls(body, "_helion_vload4_selected"), 2)
+        self.assertEqual(_calls(body, "_helion_vstore4"), 1)
+        self.assertRegex(body, r"_helion_vload4_selected\(\w+, _helion_bf16_bits\(x\),")
+        self.assertRegex(body, r"_helion_vstore4\(_helion_bf16_bits\(out\),")
+        self.assertRegex(body, r"\bushort \w+\[4\];")
+        self.assertRegex(body, r"as_type<bfloat>\(\w+\[")
+        self.assertNotRegex(body, r"\bbfloat \w+\[4\];")
+
+    def test_a_bfloat_buffer_read_as_bits_stays_read_only(self) -> None:
+        """x's unit-stride load moves as bits through ``_helion_bf16_bits``,
+        and x still counts as only loaded: its stride-two load keeps the
+        safe-index masked load."""
+        x = torch.randn(8, 2000).bfloat16()
+        body = render_msl(add_every_other, (x,), LANES_4)
+        body = body[body.index("kernel void") :]
+        self.assertRegex(body, r"_helion_vload4_selected\(\w+, _helion_bf16_bits\(x\),")
+        self.assertIn(f"{MASKED_LOAD}(", body)
+
+    def test_a_load_overlapping_a_stored_buffer_keeps_its_masks(self) -> None:
+        """A run that can't move together reads a read-only buffer's lanes at
+        element 0; one that another argument's distinct storage covers, and
+        the kernel writes there, loads each lane under its mask instead."""
+        memory = bytearray(8 * 1000 * 2)
+        x = torch.frombuffer(memory, dtype=torch.bfloat16, count=8 * 1000)
+        x = x.view(8, 1000)
+        alias = torch.frombuffer(memory, dtype=torch.bfloat16, count=8, offset=2)
+        config = helion.Config(block_sizes=[1, 1024], num_threads=[0, 256])
+        apart = render_msl(row_sums_into, (x, torch.empty(8).bfloat16()), config)
+        self.assertRegex(
+            apart, r"_helion_vload4_selected\(\w+, _helion_bf16_bits\(x\),"
+        )
+        over = render_msl(row_sums_into, (x, alias), config)
+        self.assertNotIn("_helion_vload4_selected(", over[over.index("kernel void") :])
+        self.assertRegex(over, r"_helion_vload4\(\w+, _helion_bf16_bits\(x\),")
+
+    def test_a_scalar_load_beside_a_run_keeps_its_mask(self) -> None:
+        """A run leaves its accumulating step unbranched; the scalar load
+        beside it reads x at a safe index only while x is apart from the
+        stored buffer."""
+        memory = bytearray(8 * 2000 * 2)
+        x = torch.frombuffer(memory, dtype=torch.bfloat16, count=8 * 2000)
+        x = x.view(8, 2000)
+        alias = torch.frombuffer(memory, dtype=torch.bfloat16, count=8, offset=2)
+        config = helion.Config(block_sizes=[1, 1024], num_threads=[0, 256])
+        apart = render_msl(pair_sums_into, (x, torch.empty(8).bfloat16()), config)
+        apart = apart[apart.index("kernel void") :]
+        self.assertIn("_helion_bf16_bits(x)", apart)
+        self.assertIn(f"{MASKED_LOAD}(", apart)
+        over = render_msl(pair_sums_into, (x, alias), config)
+        over = over[over.index("kernel void") :]
+        self.assertIn("_helion_bf16_bits(x)", over)
+        self.assertNotIn(f"{MASKED_LOAD}(", over)
+
+    def test_a_scalar_load_beside_a_store_run_keeps_its_mask(self) -> None:
+        """A store run alone leaves its accumulating step unbranched too: the
+        scalar load beside it reads x at a safe index only while x is apart
+        from the stored buffers."""
+        memory = bytearray(8 * 2000 * 2)
+        x = torch.frombuffer(memory, dtype=torch.bfloat16, count=8 * 2000)
+        x = x.view(8, 2000)
+        alias = torch.frombuffer(memory, dtype=torch.bfloat16, count=8, offset=2)
+        scratch = torch.empty(8, 1000).bfloat16()
+        config = helion.Config(block_sizes=[1, 1024], num_threads=[0, 256])
+        for out, selected in ((torch.empty(8).bfloat16(), True), (alias, False)):
+            body = render_msl(strided_copy_and_sum, (x, scratch, out), config)
+            body = body[body.index("kernel void") :]
+            self.assertIn("_helion_vstore4(_helion_bf16_bits(scratch)", body)
+            self.assertEqual(f"{MASKED_LOAD}(" in body, selected)
+
+    def test_a_store_overlapping_an_input_keeps_its_lanes(self) -> None:
+        """A run loads before it stores: a stored buffer whose bytes another
+        argument's distinct storage covers keeps its lanes."""
+        x, w, disjoint, alias = _overlapping_rows()
+        args = (x, w, disjoint)
+        self.assertIn(
+            "_helion_vstore4", render_msl(lane_scale_rows_into, args, LANES_4)
+        )
+        args = (x, w, alias)
+        body = render_msl(lane_scale_rows_into, args, LANES_4)
+        body = body[body.index("kernel void") :]
+        self.assertNotIn("_helion_vstore4", body)
+        # Nor does a masked-off lane of x, whose bytes the store may write,
+        # load it at a safe index; w still does.
+        self.assertNotIn(f"{MASKED_LOAD}(x[", body)
+        self.assertIn(f"{MASKED_LOAD}(w[", body)
+
+    def test_a_warm_plan_is_not_reused_for_an_overlapping_store(self) -> None:
+        x, w, disjoint, alias = _overlapping_rows()
+        compiled = lane_scale_rows_into.bind((x, w, disjoint)).compile_config(LANES_4)
+        compiler = Mock()
+        with patch.object(torch.mps, "compile_shader", compiler, create=True):
+            compiled(x, w, disjoint)
+            compiled(x, w, alias)
+        sources = [call.args[0] for call in compiler.call_args_list]
+        self.assertEqual(len(sources), 2)
+        self.assertIn("_helion_vstore4", sources[0])
+        self.assertNotIn("_helion_vstore4", sources[1])
 
 
 if __name__ == "__main__":

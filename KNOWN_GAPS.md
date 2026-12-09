@@ -8014,6 +8014,47 @@ these labelled lines.
   `test/test_metal.py`,
   `TestMetalLaneLoopReductions.test_store_loop_repeated_per_lane_runs_without_ownership_check`.
 
+## metal-selected-loads-unproven-storage
+
+- Area: Metal backend, masked loads that `select_masked_loads`
+  (`helion/_compiler/metal/msl_ast_walker.py`) makes unconditional, in a
+  kernel whose launch plans don't key on `lane_arg_relations` (no lane
+  loops, slice epilogues or visible-max replays,
+  `metal_jit._MetalKernel._plan_keys_relations`), called with tensors whose
+  storages the call cannot prove apart: any two MPS tensors on Torch 2.9 to 2.11, which lack
+  `torch._C._mps_host_alias_storage`, or a foreign `MTLBuffer` that DLPack
+  hands over on later Torch.
+- What is wrong: a selected load's masked-off lanes read element 0 of their
+  buffer and discard it. A buffer that only loads, with no other parameter
+  on its storage, is selected even where another argument's distinct storage
+  covers its bytes, so a masked-off lane may read element 0 while another
+  thread writes those bytes through the other argument: a data race on a
+  value the select discards. Rendered on a CPU at `block_sizes=[8]`,
+  `num_threads=[8]` (one element a thread, no lane loop),
+
+  ```python
+  @helion.kernel(backend="metal", static_shapes=True)
+  def shifted_copy(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+      for t in hl.tile(x.size(0)):
+          out[t] = hl.load(x, [t], extra_mask=t.index > 0)
+      return out
+  ```
+
+  with `x` and `out` 7-element float32 `torch.frombuffer` views of one
+  allocation, `out` starting 6 elements before `x`, never reads `x[0]` and
+  never writes what it reads, yet loads `x` as
+  `_helion_masked(x[(mask ? index : 0)], ...)`: the masked-off lane of
+  `t = 0` reads `x[0]` while the thread of `t = 6` writes those bytes as
+  `out[6]`.
+- Since: on `main` when this entry was added. "[metal] Move bfloat lane runs
+  four lanes at a time as their bits" loads such buffers under their masks
+  in the kernels whose launch plans key on `lane_arg_relations`.
+- Why deferred: the same check in every kernel keys every kernel's launch
+  plan on `lane_arg_relations` (about 2 us more host time a launch on an
+  M4 Pro) and changes the generated code of masked loads in kernels that
+  work today with tensors PyTorch allocated.
+- Pinned by: none.
+
 ## inductor-compute-cast-skips-emulated-rounding
 
 - Area: helion.inductor's casts under `emulate_precision_casts`, Triton and
