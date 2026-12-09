@@ -107,6 +107,17 @@ class TestSplitKReductionSetting(TestCase):
             Settings(split_k_reduction="fp32")
 
 
+class TestAutotunePrecompileSetting(TestCase):
+    @pytest.mark.cpu_only
+    def test_defaults_to_fork(self) -> None:
+        # The default mode, which starts CuTe's render workers and Triton's
+        # precompile pool; the render pool's tests bind with it explicitly.
+        with without_env_var("HELION_AUTOTUNE_PRECOMPILE"):
+            self.assertEqual(Settings().autotune_precompile, "fork")
+        with patch.dict(os.environ, {"HELION_AUTOTUNE_PRECOMPILE": "0"}):
+            self.assertIsNone(Settings().autotune_precompile)
+
+
 class _NarrowingSearch(BaseSearch):
     """A search that narrows the compile deadline, as
     ``set_adaptive_compile_timeout`` does, then picks the default config or,

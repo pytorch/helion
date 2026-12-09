@@ -5325,6 +5325,54 @@ these labelled lines.
   reaper consumed the exit status. The numeric-ID reuse window has no
   direct test.
 
+## render-history-changes-source
+
+- Area: code generation for kernels bound with `static_shapes=False`
+  (`CompileEnvironment.resolve_broadcast_dim`,
+  `DeviceFunction.tensor_size`), every backend; read by the autotuner,
+  which times one render of a config and runs another.
+- What is wrong: the source a config renders to depends on what the bound
+  kernel rendered before. A render that compares a size with 1 records the
+  answer in the shape environment, and a later render emits the constant
+  where the earlier one passed the size as an argument. For
+
+      out = torch.empty_like(x)
+      for tile in hl.tile(x.size(0)):
+          scale = bias.size(0)
+          out[tile] = x[tile] * scale + bias[tile]
+
+  with `x` of 256 elements and `bias` of one, the first render of a config
+  on a fresh binding passes `bias_size_0` to the kernel and casts it, and
+  the render of the same config after any other render has `symnode_0 = 1`
+  and no such argument (Triton, H200, at a1a127c35). Both are right for the
+  bound arguments, and the guard is published before either runs. But the
+  autotuner's timing of a candidate is of the source its render produced
+  then, and the selected config can be rendered again before it runs, so
+  the source that was timed need not be the one that runs. It is rendered
+  again where its compiled kernel is no longer cached: Triton's ephemeral
+  compile cache drops the winner's entry when the search ends
+  (`finalize_ephemeral_cache`), which is the case above. It is also
+  rendered again where its source came from a render worker of a backend
+  whose renders register specializations (CuTe). Where the timed kernel
+  stays in the compile cache (a config that CuTe rendered in the parent),
+  it is the one that runs.
+  A render worker's source is the render in the parent's state at the
+  worker's fork, and what the worker's render records is lost with it. The
+  parent's state therefore stays where it was while workers render, and
+  the render of the selected config after the search gives the source that
+  was timed, unless the parent rendered a config itself in between: a
+  batch of one config (which gets no workers), a config whose worker
+  failed, timed out or could not be forked, and every config once the
+  workers are off for the kernel.
+- Since: on `main` when the entry was added.
+- Why deferred: making a render independent of earlier ones means
+  resolving size-1 comparisons the same way on every render (replaying the
+  recorded replacements before the first, or undoing them after each),
+  which changes the generated code of every `static_shapes=False` kernel
+  that compares a size with 1, on every backend; judging it takes
+  measurements of its own.
+- Pinned by: none.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

@@ -98,6 +98,7 @@ from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import _immutable_fragment_key
 from ..autotuner.config_fragment import _plain_builtin_fragment_key
+from ..autotuner.render_pool import in_render_worker
 from ..language.constexpr import ConstExpr
 from .config import Config
 from .config import _config_key
@@ -4590,7 +4591,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         ``static_shapes=False`` that state holds the sizes the parent's own
         renders have specialized so far, so ``code`` can differ from what
         this process generates for ``config`` at another time
-        (``KNOWN_GAPS.md``, to-code-specializes-sizes-for-later-configs). See
+        (``KNOWN_GAPS.md``, to-code-specializes-sizes-for-later-configs and
+        render-history-changes-source). See
         :mod:`helion.autotuner.render_pool`.
         """
         normalized = self._normalized_config_copy(self._normalize_config(config))
@@ -5516,7 +5518,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def _publish_guarded_input_facts(self) -> None:
         """Extend the dispatch schema with guard facts it does not check yet."""
-        if self._cache_managed:
+        if self._cache_managed and not in_render_worker():
             self.kernel._publish_guard_facts(self, self._guarded_input_facts())
 
     def _guarded_input_facts(
@@ -5698,7 +5700,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         one that the signature keys already is checked against the key of
         the binding (``Kernel._key_holds_for_generated_code``).
         """
-        if not descriptors:
+        if not descriptors or in_render_worker():
             return
         signature = self._base_spec_key
         # Serialize descriptor discovery with schema extension so concurrent

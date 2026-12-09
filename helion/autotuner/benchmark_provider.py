@@ -3356,6 +3356,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     renders.kernel.prime_rendered_code(
                         config, rendered.code, rendered.record
                     )
+                    # The kernel has the source now; the batch's futures live
+                    # until it is timed and need not hold every source too.
+                    rendered.code = None
                     self._render_fork_only_failures = 0
                 elif rendered is not None and rendered.status == "timeout":
                     # Rendering in-process now costs the same render again; a
