@@ -9,6 +9,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import EXAMPLES_DIR
 from helion._testing import TestCase
+from helion._testing import _get_backend
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
@@ -41,9 +42,12 @@ class TestExampleCUDAGraph(TestCase):
         mod = import_path(EXAMPLES_DIR / "jagged_softmax.py")
         x = torch.randn(64, 4, device=DEVICE)
         offsets = torch.tensor([0, 0, 9, 42, 43, 43, 64], device=DEVICE)
+        # On CuTe, jagged_softmax_kernel is the example's rows-only kernel
+        # (_jagged_softmax_kernel_cute), with a block size for each of its loops.
+        block_sizes = [16, 8, 16, 16] if _get_backend() == "cute" else [8, 16, 16]
         kernel = helion.kernel(
             mod.jagged_softmax_kernel.fn,
-            config=helion.Config(block_sizes=[16, 8, 16, 16]),
+            config=helion.Config(block_sizes=block_sizes),
         )
         graph, output = _capture(lambda: kernel(x, offsets))
         for _ in range(3):

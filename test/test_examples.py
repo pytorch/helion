@@ -36,12 +36,14 @@ from helion._testing import float32_matmul_precision
 from helion._testing import get_test_float32_matmul_precision
 from helion._testing import import_example
 from helion._testing import import_path
+from helion._testing import in_ref_eager_mode
 from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
@@ -1708,8 +1710,51 @@ class TestExamples(RefEagerTestBase, TestCase):
             )
 
     @xfailIfPallas("JAX tracer error with dynamic shapes")
-    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfFn(
+        lambda: _get_backend() == "cute" and in_ref_eager_mode(),
+        "hl.jagged_tile does not support ref mode yet",
+    )
     def test_jagged_mean(self):
+        if _get_backend() == "cute":
+            self._check_cute_jagged_mean()
+            return
+        num_rows, max_cols = 32, 64
+        M = 8  # number of features
+        lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
+        # Rows without elements: the kernel stores their zeros itself.
+        lengths[::7] = 0
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        x_data = torch.randn(nnz, M, dtype=torch.float32, device=DEVICE)
+        # Rows without valid features, and rows whose features end before
+        # the second feature tile, which reads none of their elements.
+        feature_counts = torch.randint(
+            0, M + 1, (num_rows,), dtype=torch.int32, device=DEVICE
+        )
+        args = (x_data, x_offsets, feature_counts, M)
+
+        mod = import_path(EXAMPLES_DIR / "jagged_mean.py")
+        expected = mod.reference_jagged_mean_kernel_pytorch(
+            x_data, x_offsets, feature_counts, M
+        )
+
+        check_example(
+            "jagged_mean",
+            args,
+            expected,
+            fn_name="jagged_mean_kernel",
+            block_sizes=[16, 4],
+            rows_per_tile=2,
+        )
+
+    def _check_cute_jagged_mean(self):
+        # On CuTe, jagged_mean_kernel is the example's rows-only kernel
+        # (_jagged_mean_kernel_cute), checked with its own inputs and config.
         num_rows, max_cols = 32, 64
         M = 8  # number of features
         lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
@@ -2206,6 +2251,38 @@ class TestExamples(RefEagerTestBase, TestCase):
     @xfailIfPallas("JAX tracer error with dynamic shapes")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
     def test_jagged_softmax(self):
+        if _get_backend() == "cute":
+            self._check_cute_jagged_softmax()
+            return
+        num_rows, max_cols = 128, 64
+        M = 13  # number of features: a second feature tile, cut short
+        lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        x_data = torch.randn(nnz, M, dtype=torch.float32, device=DEVICE)
+        args = (x_data, x_offsets)
+
+        # Import and use the reference implementation
+        mod = import_path(EXAMPLES_DIR / "jagged_softmax.py")
+        expected = mod.reference_jagged_softmax_pytorch(x_data, x_offsets)
+
+        check_example(
+            "jagged_softmax",
+            args,
+            expected,
+            fn_name="jagged_softmax_kernel",
+            block_sizes=[8, 16, 16],
+            rows_per_tile=2,
+        )
+
+    def _check_cute_jagged_softmax(self):
+        # On CuTe, jagged_softmax_kernel is the example's rows-only kernel
+        # (_jagged_softmax_kernel_cute), checked with its own inputs and config.
         num_rows, max_cols = 128, 64
         M = 8  # number of features
         lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
@@ -2229,6 +2306,32 @@ class TestExamples(RefEagerTestBase, TestCase):
             expected,
             fn_name="jagged_softmax_kernel",
             block_sizes=[16, 8, 16, 16],
+        )
+
+    @xfailIfPallas("JAX tracer error with dynamic shapes")
+    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfCute(
+        "checks the tiled kernel's float32 statistics and -inf guard; the CuTe "
+        "backend's jagged_softmax_kernel is the rows-only kernel"
+    )
+    def test_jagged_softmax_bfloat16_and_infinities(self):
+        # Row 0: feature 0 starts with a block of -inf (no NaN may come of
+        # it). Row 1: 8192 zeros, whose sum a bfloat16 accumulator stops
+        # at 4096.
+        x_data = torch.randn(17 + 8192, 2, device=DEVICE).to(torch.bfloat16)
+        x_data[:16, 0] = float("-inf")
+        x_data[17:] = 0
+        x_offsets = torch.tensor([0, 17, 17 + 8192], device=DEVICE)
+        mod = import_path(EXAMPLES_DIR / "jagged_softmax.py")
+        expected = mod.reference_jagged_softmax_pytorch(x_data, x_offsets)
+        check_example(
+            "jagged_softmax",
+            (x_data, x_offsets),
+            expected,
+            fn_name="jagged_softmax_kernel",
+            block_sizes=[2, 16, 16],
+            atol=1e-6,
+            rtol=2e-2,
         )
 
     @skipIfRefEager("checks the decomposition cache; runs no kernel")
@@ -3056,8 +3159,45 @@ class TestExamples(RefEagerTestBase, TestCase):
             mod.nvfp4_gemv_bf16in(bad_k_weight, x_bf16[:-2], weight_scale)
 
     @xfailIfPallas("JAX tracer error")
-    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfFn(
+        lambda: _get_backend() == "cute" and in_ref_eager_mode(),
+        "hl.jagged_tile does not support ref mode yet",
+    )
     def test_jagged_sum(self):
+        if _get_backend() == "cute":
+            self._check_cute_jagged_sum()
+            return
+        num_rows, max_cols = 128, 64
+        M = 13  # number of features: a second feature tile, cut short
+        lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
+        # Rows without elements: the kernel stores their zeros itself.
+        lengths[::7] = 0
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        x_data = torch.randn(nnz, M, dtype=torch.float32, device=DEVICE)
+        args = (x_data, x_offsets)
+
+        # Import and use the reference implementation
+        mod = import_path(EXAMPLES_DIR / "jagged_sum.py")
+        expected = mod.reference_jagged_sum_kernel_pytorch(x_data, x_offsets)
+
+        check_example(
+            "jagged_sum",
+            args,
+            expected,
+            fn_name="jagged_sum_kernel",
+            block_sizes=[16, 8],
+            rows_per_tile=4,
+        )
+
+    def _check_cute_jagged_sum(self):
+        # On CuTe, jagged_sum_kernel is the example's rows-only kernel
+        # (_jagged_sum_kernel_cute), checked with its own inputs and config.
         num_rows, max_cols = 128, 64
         M = 8  # number of features
         lengths = torch.randint(1, max_cols + 1, (num_rows,), device=DEVICE)
@@ -3082,6 +3222,54 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="jagged_sum_kernel",
             block_sizes=[16, 8, 16],
         )
+
+    # Checks the tiled kernels' own accumulator dtypes, which every backend but
+    # CuTe (it runs the rows-only kernels) inherits; float64 and int64 values
+    # are out of the other backends' way.
+    @onlyBackends(["triton"])
+    def test_jagged_sum_and_mean_keep_wide_dtypes(self):
+        lengths = torch.tensor([3, 0, 1, 9, 256], device=DEVICE)
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        nnz = int(x_offsets[-1])
+        sum_mod = import_path(EXAMPLES_DIR / "jagged_sum.py")
+        mean_mod = import_path(EXAMPLES_DIR / "jagged_mean.py")
+        # float64 values add up in float64 ...
+        x64 = torch.randn(nnz, 8, dtype=torch.float64, device=DEVICE)
+        result = output_only(
+            sum_mod.jagged_sum_kernel, (x64, x_offsets), block_sizes=[16, 8]
+        )
+        expected = sum_mod.reference_jagged_sum_kernel_pytorch(x64, x_offsets)
+        torch.testing.assert_close(result, expected, atol=1e-12, rtol=1e-12)
+        counts = torch.tensor([8, 3, 8, 5, 8], dtype=torch.int32, device=DEVICE)
+        result = output_only(
+            mean_mod.jagged_mean_kernel,
+            (x64, x_offsets, counts, 8),
+            block_sizes=[16, 8],
+        )
+        expected = mean_mod.reference_jagged_mean_kernel_pytorch(
+            x64, x_offsets, counts, 8
+        )
+        torch.testing.assert_close(result, expected, atol=1e-12, rtol=1e-12)
+        # ... integers exactly (float32 would round 2**24 + 1) ...
+        x_int = torch.full((nnz, 8), 2**24 + 1, dtype=torch.int64, device=DEVICE)
+        result = output_only(
+            sum_mod.jagged_sum_kernel, (x_int, x_offsets), block_sizes=[16, 8]
+        )
+        expected = sum_mod.reference_jagged_sum_kernel_pytorch(x_int, x_offsets)
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+        # ... and the mean, like torch.mean, takes no integers.
+        x_int8 = torch.ones((nnz, 8), dtype=torch.int8, device=DEVICE)
+        with self.assertRaisesRegex(AssertionError, "floating-point"):
+            output_only(
+                mean_mod.jagged_mean_kernel,
+                (x_int8, x_offsets, counts, 8),
+                block_sizes=[16, 8],
+            )
 
     @skipIfXPU("Timeout on XPU")
     def test_fused_linear_jsd(self):
@@ -3511,6 +3699,46 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="jagged_layer_norm_kernel",
             block_sizes=[4, 8, 8, 8, 8, 8, 8],
         )
+
+    @xfailIfPallas("JAX tracer error")
+    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    @skipIfCute(
+        "checks the autotuned kernel's float32 statistics; the CuTe backend's "
+        "jagged_layer_norm_kernel keeps the values' dtype"
+    )
+    def test_jagged_layer_norm_dtypes(self):
+        # The mean and variance of float16 values accumulate in float32, each
+        # block cast before its sum: the last row's block of eight 16384s adds
+        # up to 131072, past float16's largest value.
+        lengths = torch.tensor([7, 1, 30, 12, 8], device=DEVICE)
+        x_offsets = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=DEVICE),
+                torch.cumsum(lengths, dim=0),
+            ]
+        )
+        x_data = torch.randn(int(x_offsets[-1]), 8, device=DEVICE).half()
+        x_data[-8:] = 16384
+        mod = import_path(EXAMPLES_DIR / "jagged_layer_norm.py")
+        expected = mod.reference_jagged_layer_norm_pytorch(
+            x_data.float(), x_offsets, 1e-6
+        ).half()
+        check_example(
+            "jagged_layer_norm",
+            (x_data, x_offsets, 1e-6),
+            expected,
+            fn_name="jagged_layer_norm_kernel",
+            block_sizes=[4, 8, 8, 8, 8, 8, 8],
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        # Integers, which layer_norm rejects as well, would truncate the output.
+        with self.assertRaisesRegex(AssertionError, "floating-point"):
+            output_only(
+                mod.jagged_layer_norm_kernel,
+                (x_data.to(torch.int32), x_offsets, 1e-6),
+                block_sizes=[4, 8, 8, 8, 8, 8, 8],
+            )
 
     @skipIfFn(
         lambda: _get_backend() != "cute",

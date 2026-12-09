@@ -2514,6 +2514,102 @@ these labelled lines.
   `test/test_cute_fragment_value_codegen.py` check the compiled rule.
   No test requires the eager discrepancy.
 
+## ref-eager-block-sized-accumulator-beside-a-clipped-tile
+
+- Area: ref-eager mode (`HELION_INTERPRET=1`, `helion.RefMode.EAGER`), every
+  backend: an element-wise op between a tensor sized by a registered block
+  size and the tile of a loop over that block size.
+- What is wrong: in ref mode `hl.register_block_size(n)` is the whole extent
+  `n`, while a tile of `hl.tile(0, end, block_size=block)` stops at `end`.
+  `RefModeTorchFunctionMode._handle_binary_op` adds such operands over
+  their overlap only when no dimension of either is 1; otherwise PyTorch
+  broadcasts them. With a one-element row tile:
+
+  ```python
+  block_k = hl.register_block_size(cols)
+  for tile_r in hl.tile(rows, block_size=1):
+      n = lengths[tile_r]
+      acc = hl.zeros([tile_r, block_k], dtype=torch.float32)
+      for tile_k in hl.tile(0, n.amax(), block_size=block_k):
+          in_row = tile_k.index[None, :] < n[:, None]
+          acc = acc + hl.load(x, [tile_r, tile_k], extra_mask=in_row)
+      out[tile_r] = acc.sum(dim=1)
+  ```
+
+  `x` of shape `(4, 16)` and `lengths = [5, 0, 16, 9]` raise `RuntimeError:
+  The size of tensor a (16) must match the size of tensor b (5) at
+  non-singleton dimension 1`, and with `lengths = [1, 16, 0, 16]` the row of
+  length 1 broadcasts its one element across the accumulator and sums to 16
+  times its value. Compiled code computes the masked sums.
+- Since: reproduced on `main` at `4c10a917f`.
+- Why deferred: ref mode infers tiling from tensor shapes, and a tile
+  clipped to one element is indistinguishable from a broadcast dimension.
+  Treating a dimension of size 1 in both operands as no broadcast would
+  meet `[1, 16]` and `[1, 5]` over their overlap, but that overlap also
+  drops lanes: with a block narrower than the extent
+  (`hl.register_block_size(4, 4)`, a row of 6), the second tile's
+  `[1, 4] + [1, 2]` keeps two lanes and the row sums to 4, not 6, where the
+  RuntimeError stops today. Ref mode would have to keep the longer
+  operand's lanes (pad the shorter one, as masked loads do) inside device
+  loops and tell tiles from broadcast dimensions, a redesign of its shape
+  handling.
+- Pinned by: none. The jagged sum and mean examples avoid the form: they
+  index whole blocks, `tile_k.begin + hl.arange(block_k)` masked to each
+  row, so that the loaded block has the accumulator's extent in ref mode
+  too, and `test_jagged_sum` and `test_jagged_mean` run in ref-eager mode
+  on Triton, the backend of CI's ref-eager lane. Under CuTe they skip in
+  ref-eager mode: CuTe takes the rows-only kernels
+  (cute-jagged-example-kernels-statistics), whose `hl.jagged_tile` has no
+  ref mode yet.
+
+## cute-jagged-example-kernels-statistics
+
+- Area: the kernels that `examples/jagged_sum.py`, `jagged_mean.py`,
+  `jagged_softmax.py` and `jagged_layer_norm.py` export under
+  `HELION_BACKEND=cute`, the rows-only kernels as `main` has them; every
+  other backend takes the examples' tiled kernels, which keep float32
+  statistics and guard the softmax shift.
+- What is wrong: their statistics keep the values' dtype, and the softmax
+  shifts by its running maximum while that is still `-inf`. Measured on
+  `main` at `0c822514a` with the Triton backend on an MI350 (the defects
+  are in the kernels' statements, which CuTe compiles as well):
+  - sum and mean of one float16 row of eight 16384s then eight -16384s,
+    sequence tiles of 8: NaN for each feature, where the sum and mean are
+    0 (each tile's subtotal overflows float16);
+  - softmax, sequence tiles of 16: a feature whose first tile is sixteen
+    `-inf` and then a 0 comes out 17 NaN (`exp(-inf - -inf)`), where it is
+    sixteen zeros and a one; 8192 bfloat16 zeros give probabilities
+    summing to 2 (the bfloat16 running sum stops at 4096);
+  - layer_norm of float16 values fails to bind
+    (`ControlFlowTensorMismatch: ... dtype torch.float16 !=
+    torch.float32`); of the float64 row `2**30`, `2**30 + 2`: -0.9999995
+    twice (the values are rounded to float32 before the mean is
+    subtracted), where it is -1 and 1.
+- Since: on `main` when this entry was added.
+- Why deferred: a fix alters the code CuTe generates, and its results and
+  timing, for kernels that compile and pass on CuTe today (in `main`'s CuTe
+  lanes), so judging it takes the CuTe CPU and B200 lanes and a B200
+  timing, with the CuTe DSL and an NVIDIA GPU. CuTe's code generation has
+  paths written against these kernels and checked on them: the flat gather
+  sink and affine jagged codegen (`test/test_cute_flat_gather_sink.py`,
+  `test/test_cute_affine_jagged_codegen.py`), the nested-row seeds and
+  lane-loop reductions of jagged_layer_norm
+  (`test/test_cute_nested_row_seeds.py`,
+  `test/test_cute_lane_loop_reduce_two_pass.py`) and the nested-reduction
+  flattening, which for statistics named by a `torch.promote_types` prelude
+  assignment needs a resolution of that name in `flatten_nested_reductions`
+  as well. The tiled kernels are no alternative there: CuTe does not lower
+  the max of a row tile sized by the `rows_per_tile` tunable, and the
+  autotuned jagged_layer_norm takes CuTe's automatic structural policy,
+  which changes its loops. What a fix can build on: on CI's CuTe B200 job,
+  the tiled jagged_layer_norm's float32 statistics passed
+  `test_jagged_layer_norm_dtypes` (float16 values); on CuTe the kernel
+  would also need `autotune_effort="none"` and either that resolution in
+  `flatten_nested_reductions` or flattening tests that no longer use the
+  example.
+- Pinned by: none. `test_jagged_softmax_bfloat16_and_infinities` and
+  `test_jagged_layer_norm_dtypes` check the tiled kernels and skip on CuTe.
+
 ## cute-fragment-captures-across-reused-tile-blocks
 
 - Area: CuTe computed fragments in nested loops using the same

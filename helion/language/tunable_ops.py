@@ -532,10 +532,10 @@ def _(name: str, fragment: ConfigSpecFragment) -> int | float | bool:
     context = RefModeContext.current()
     config = context.config
 
-    # Determine the value to use
+    # Ref mode does not autotune, so a kernel called without a config takes
+    # each tunable's default, as a config that omits the tunable does.
     value: object
-    assert config is not None
-    if name in config:
+    if config is not None and name in config:
         value = config[name]
     else:
         value = fragment.default()
