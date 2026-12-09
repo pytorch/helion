@@ -40,6 +40,20 @@ def _(state: CodegenState) -> None:
     assert isinstance(subscript, (list, tuple))
     value = state.ast_arg(2)
     assert isinstance(tensor, torch.Tensor)
+    pallas_codegen.decline_paired_tile_index_store(
+        state, subscript, tensor, state.proxy_arg(2)
+    )
+    # A float for an integer tensor, and a number for a 16-bit float tensor,
+    # is converted where eager's store is known to take it, and refused
+    # otherwise.
+    if pallas_codegen.float_number_is_converted(
+        tensor,
+        state.proxy_arg(2),
+        stored_as_float=True,
+        use="the value stored into",
+        assigned=True,
+    ):
+        value = pallas_codegen.scalar_in_tensor_dtype(tensor, value, state.proxy_arg(2))
     value = pallas_codegen.broadcast_value_for_store(
         state, tensor, subscript, value, state.proxy_arg(2)
     )
@@ -50,17 +64,30 @@ def _(state: CodegenState) -> None:
     device_fn = state.device_function
     device_fn.device_store_index += 1
     device_fn.device_memory_op_index += 1
-    parts, _ = pallas_codegen.index_parts(state, subscript, tensor)
+    parts, none_dims = pallas_codegen.index_parts(state, subscript, tensor)
     idx_str = ", ".join(parts)
     plan = state.fx_node.meta.get(TENSORCORE_PLAN_META) if state.fx_node else None
     from .ordered_carry import emit_carry_store
 
+    if not isinstance(plan, (DmaScatterPlan, OneHotScatterPlan)):
+        # The ref takes the block that its index names, which has no axis
+        # for a ``None``.  A store through an index tensor keeps the value of
+        # its subscript's shape: ``gather.build_scatter_plan`` declines a
+        # ``None`` beside the one-hot projection.
+        if none_dims:
+            pallas_codegen.note_new_axis_write(state, tensor)
+        value = pallas_codegen.without_unit_axes(value, none_dims)
     if not isinstance(plan, (DmaScatterPlan, OneHotScatterPlan)) and (
         state.device_function.carry_tiles
     ):
         if emit_carry_store(state, tensor, name, parts, value):
             return
-    if state.fx_node is not None and state.fx_node.args[3] is not None:
+    # ``extra_mask=True`` masks nothing: the store writes its block.
+    if (
+        state.fx_node is not None
+        and state.fx_node.args[3] is not None
+        and state.fx_node.args[3] is not True
+    ):
         raise exc.BackendUnsupported("pallas", "extra_mask on stores is not supported")
     value = pallas_codegen.sliced_value_for_store(
         state,
@@ -100,9 +127,15 @@ def _apply_extra_mask(
     assert state.fx_node is not None
     if state.fx_node.args[2] is not None:
         dtype_str = CompileEnvironment.current().backend.dtype_str(tensor.dtype)
+        subscript = state.proxy_arg(1)
+        assert isinstance(subscript, (list, tuple))
         return expr_from_string(
             f"jnp.where({{mask}}, {{val}}, jnp.asarray(0, dtype={dtype_str}))",
-            mask=state.ast_arg(2),
+            # Dims of one ahead of the block's are dropped, as reference mode
+            # drops them; a mask known not to fit the block is declined.
+            mask=pallas_codegen.mask_in_block_dims(
+                state.ast_arg(2), state.proxy_arg(2), tensor, subscript, "hl.load"
+            ),
             val=expr,
         )
     return expr

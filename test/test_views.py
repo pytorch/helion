@@ -21,6 +21,7 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfPallas
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessChunkLowering
 from helion._testing import skipUnlessTensorDescriptor
@@ -856,7 +857,7 @@ class TestViews(RefEagerTestBase, TestCase):
         ).view(128, 64)
         torch.testing.assert_close(result, expected)
 
-    @skipIfPallas("hl.split/hl.join over pair views is not verified on Pallas")
+    @skipIfPallasTpu("hl.split/hl.join over pair views is not verified on a TPU")
     @skipIfRefEager("checks the backend lowering of hl.split over a masked load")
     def test_split_join_masked_load(self):
         # The pair tile comes from a load with ``extra_mask``: positions where

@@ -19,7 +19,6 @@ from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessTensorDescriptor
-from helion._testing import xfailIfPallas
 import helion.language as hl
 
 
@@ -473,10 +472,6 @@ class TestGrid(RefEagerTestBase, TestCase):
         code, result = code_and_output(range_begin_end_kernel, (x,))
         torch.testing.assert_close(result, expected)
 
-    @xfailIfPallas(
-        "range(begin, end, step) lowers to _for_loop_step which has no "
-        "emit_pipeline codegen"
-    )
     def test_range_with_step(self):
         """Test that range(begin, end, step) works as alias for hl.grid(begin, end, step)."""
 

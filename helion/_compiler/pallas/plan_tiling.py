@@ -97,6 +97,23 @@ class ContiguousRangeIndexPattern(IndexingPattern):
     alignment: int
 
 
+def pattern_value_dims(pattern: object) -> int:
+    """How many dims of the loaded value the subscript entry of an
+    ``IndexingPattern`` makes.
+
+    An entry that selects one element (an int, a scalar of a tile such as
+    ``tile.begin``, an ``hl.grid`` index) makes none, an index tensor makes
+    as many as it has, and every other entry (a tile, a slice,
+    ``tile.index + k``, a contiguous range, ``None``) makes one.  The position
+    of an entry in its subscript is therefore not a dim of the value.
+    """
+    if isinstance(pattern, (ArbitraryIndexPattern, TileBeginWithOffsetPattern)):
+        return 0
+    if isinstance(pattern, TensorIndexPattern):
+        return pattern.index_ndim
+    return 1
+
+
 @dataclass
 class DimensionTiling:
     """Tiling decision for a specific dimension of a tensor
@@ -996,9 +1013,28 @@ def minimum_resident_block_elements(
     env = CompileEnvironment.current()
     patterns: list[IndexingPattern] = []
     tensor_dim = 0
+    new_axis_ahead = False
+    float_index_tensor_ahead = False
     for position, index in enumerate(subscript):
         if tensor_dim >= tensor.ndim:
             return None
+        if index is None:
+            if float_index_tensor_ahead:
+                # A dim of the table is still to come.  The gathered value
+                # goes through the one-hot product, which spreads a NaN or
+                # an infinity of the table (KNOWN_GAPS.md,
+                # pallas-one-hot-products-spread-non-finite): the form is
+                # declined rather than added to those that reach it.
+                raise exc.BackendUnsupported(
+                    "pallas",
+                    "a new axis (None) between the index tensor and a later "
+                    "dim of the table in the subscript of a gather from a "
+                    "floating-point table",
+                )
+            # A new axis indexes no dim of the table and holds no elements.
+            new_axis_ahead = True
+            patterns.append(NonePattern())
+            continue
         pattern = _detect_indexing_pattern(
             index,
             tensor,
@@ -1007,9 +1043,28 @@ def minimum_resident_block_elements(
             position,
             env,
         )
+        if (
+            new_axis_ahead
+            and tensor.dtype.is_floating_point
+            and isinstance(pattern, TensorIndexPattern)
+            and pattern.index_ndim > 0
+        ):
+            # The float path of ``gather.emit_gather`` takes the position of
+            # the index tensor in the subscript for the table dim it indexes,
+            # which it is not behind a new axis.
+            raise exc.BackendUnsupported(
+                "pallas",
+                "a new axis (None) ahead of the index tensor in the subscript "
+                "of a gather from a floating-point table",
+            )
+        if (
+            tensor.dtype.is_floating_point
+            and isinstance(pattern, TensorIndexPattern)
+            and pattern.index_ndim > 0
+        ):
+            float_index_tensor_ahead = True
         patterns.append(pattern)
-        if not isinstance(pattern, NonePattern):
-            tensor_dim += 1
+        tensor_dim += 1
     patterns.extend(
         ArbitrarySlicePattern(slice(None)) for _ in range(tensor_dim, tensor.ndim)
     )

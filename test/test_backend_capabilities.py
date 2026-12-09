@@ -4,6 +4,7 @@ predicates they replaced, the loop-graph walker descends for-loops only, and
 
 from __future__ import annotations
 
+import ast
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -223,9 +224,17 @@ class TestCapabilityHooks(unittest.TestCase):
                         backend.finish_device_loop_body(arg, arg, outputs, {})
                     )
                 self.assertEqual(outputs, [arg])
+                if name == "pallas":
+                    # pallas reads the kernel's name (it refuses a kernel
+                    # named like a helper its code calls) and leaves a kernel
+                    # of an ordinary name as it is
+                    kernel = ast.parse("def _helion_k():\n    pass").body[0]
+                    before = ast.dump(kernel)
+                    self.assertEqual(backend.finalize_kernel_def(kernel, [], ctx), [])
+                    self.assertEqual(ast.dump(kernel), before)
                 # gluon finalizes its ring and pipelining; Metal records the
                 # alias checks of the kernel's stores on its device function.
-                if name not in ("gluon", "metal"):
+                elif name not in ("gluon", "metal"):
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
                 result = backend.finalize_host_statements(arg, arg, statements)

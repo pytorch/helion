@@ -3783,7 +3783,16 @@ class WalkDeviceAST(NodeVisitor):
 
         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
             # pyrefly: ignore [bad-argument-type]
-            return hl.arange(lower, upper)
+            positions = hl.arange(lower, upper)
+            # The range holds a slice's positions, not an index tensor's
+            # elements: the slice's bounds go with it, for a backend that
+            # counts an index tensor's element below zero from the end.
+            mode = proxy_tensor.get_proxy_mode()
+            assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
+            slot = proxy_tensor.get_proxy_slot(positions, mode.tracer, default=None)
+            if isinstance(slot, proxy_tensor._ProxyTensor):
+                slot.proxy.node.meta["slice_range"] = (lower, upper)
+            return positions
 
         return slice(lower, upper, step)
 
